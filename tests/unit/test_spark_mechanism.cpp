@@ -41,6 +41,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -617,6 +618,55 @@ TEST_CASE("Registry name-verdict test seams: declared everywhere, default off, a
     CHECK_FALSE(set_registry_test_controls_for_test(fake, std::move(ctl)));
 #ifndef _WIN32
     // Off Windows there is no Registry mechanism at all, so the observer has nothing to read.
+    CHECK(make_registry_mechanism() == nullptr);
+#endif
+}
+
+// #7877 R3 A-3: the chain test controls default to unset and the chain counters to zero, with one
+// slot per cause, on every platform; the lock-free callback accessor refuses a non-Registry
+// mechanism. It asserts the defaults of the chain controls (chain, chain_floor,
+// chain_traversal_budget, chain_hook) and of the later ones (failed_result_hook, warn_holdoff,
+// log_hook), and that the two counters added by the governance reviews (chain_repair_pulls,
+// chain_unnamed_strikes) start at zero. It is tagged [7877] only (no [r3chain]), so it runs in
+// shard D, not in shard F.
+TEST_CASE("Registry chain test surface: controls unset, counters zero, one slot per cause "
+          "(#7877 R3 A-3)",
+          "[spark][mechanism][7877]") {
+    RegistryMechanismTestControls ctl;
+    CHECK_FALSE(ctl.chain.has_value());
+    CHECK(ctl.chain_floor.count() == 0);
+    CHECK(ctl.chain_traversal_budget.count() == 0);
+    CHECK_FALSE(static_cast<bool>(ctl.chain_hook));
+    CHECK_FALSE(static_cast<bool>(ctl.failed_result_hook));
+    CHECK_FALSE(ctl.warn_holdoff.has_value());
+    CHECK_FALSE(static_cast<bool>(ctl.log_hook));
+    const RegistryMechanismDebugCounters zero;
+    CHECK(zero.chain_nodes_live == 0);
+    CHECK(zero.chain_partial_now == 0);
+    CHECK(zero.chain_debt_owed_now == 0);
+    CHECK(zero.chain_installed_total == 0);
+    CHECK(zero.chain_installed_partial == 0);
+    CHECK(zero.chain_repair_pulls == 0);
+    CHECK(zero.chain_unnamed_strikes == 0);
+    CHECK(zero.chain_partial_total.size() == registry_chain::kChainCauseCount);
+    for (const auto n : zero.chain_partial_total)
+        CHECK(n == 0);
+    CHECK(zero.chain_signals == 0);
+    CHECK(zero.chain_callbacks_entered == 0);
+    CHECK(zero.chain_kept_stale == 0);
+    CHECK(zero.chain_verify_launched == 0);
+    CHECK(zero.chain_verify_same == 0);
+    CHECK(zero.chain_verify_lost == 0);
+    CHECK(zero.chain_verify_unverifiable == 0);
+    CHECK(zero.chain_verify_refused == 0);
+    CHECK(zero.chain_same_resync == 0);
+    CHECK(zero.chain_debt_starved == 0);
+    CHECK(zero.warns_claimed_chain_debt_starved == 0);
+
+    FakeMechanism fake;
+    CHECK_FALSE(registry_chain_callbacks_entered_for_test(fake).has_value());
+#ifndef _WIN32
+    // Off Windows there is no Registry mechanism at all, so the accessor has nothing to read.
     CHECK(make_registry_mechanism() == nullptr);
 #endif
 }
@@ -3436,32 +3486,40 @@ TEST_CASE("Establishment: the live watch gate rejects a key superseded while que
 //    for any N) actually holds — thread count alone would hide a per-unit-
 //    connection regression (stage0-resource-baseline.md).
 //
-//    NOTE on bus-collapse/reconnect: killing the system bus in a test would
-//    kill the host session, so there is deliberately no live test for that
-//    path here. The fault-channel plumbing itself is proven by the
-//    cross-platform FakeMechanism-driven cases above (B1); the PER-UNIT
-//    resolve/arm/read logic mirrors guard_systemd.cpp's soak-tested pattern
-//    closely, but the reopen-then-re-arm-ALL-units fan-out is structurally
-//    NEW here (guard_systemd only ever had one unit per connection) and has
-//    NO test coverage, live or fake — a governance Gate-3 finding this
-//    session (a real bus-unref leak was found and fixed in this exact path;
-//    a mock/fake-bus-driven test of the reopen fan-out is a tracked
-//    follow-up). The churn case below (arm N, disarm all) proves no fd/slot
-//    leak across repeated arm/disarm, which is the only property a unit
-//    test here can directly observe without mocking sd-bus.
+//    NOTE on bus-collapse/reconnect: killing the HOST system bus in a test would kill the
+//    host session, so the cases that lose the bus run a PRIVATE dbus-daemon in a hidden child
+//    (the private-bus harness below: the #5719 deaf-watch case proves the fault reaches an armed
+//    key, the #8985 bus-loss case proves `backend_down`/`inert` set and clear across a daemon
+//    restart on the same socket). Both need `dbus-daemon`, which nothing in CI provisions, so
+//    on CI they are skips unless YUZU_REQUIRE_SPARK_DBUS_TESTS turns that into a failure. Still
+//    uncovered, live or fake: the reopen-then-re-arm-ALL-units fan-out with MANY units (the
+//    bus-unref leak found in that path was fixed on review; a mock/fake-bus-driven test of the
+//    fan-out is a tracked follow-up). The churn case below (arm N, disarm all) proves no
+//    fd/slot leak across repeated arm/disarm, which is the only property a unit test here can
+//    directly observe without mocking sd-bus.
 #if defined(__linux__) && defined(YUZU_HAVE_LIBSYSTEMD)
 
 #include <fcntl.h>  // open flags, pipe2
 #include <poll.h>   // poll
 #include <signal.h> // kill
+#include <sys/prctl.h> // PR_SET_PDEATHSIG (the fake systemd1 owner child, #8985)
+#include <sys/resource.h> // setrlimit (the #8985 poll-failure child)
 #include <spawn.h>  // posix_spawn (the private-bus child, #5719 item 5)
 #include <sys/wait.h> // waitpid
 #include <unistd.h> // getpid
 
 #include <yuzu/agent/scoped_fd.hpp> // ScopedFd
+#include <yuzu/agent/guard_systemd.hpp> // SystemdServiceGuard: the legacy guard's ServiceUnknown cases (#8985)
+
+#include <systemd/sd-bus.h> // the private-bus harness: a fake systemd1 owner and its parent-side probe (#8985)
+
+#include <spdlog/sinks/base_sink.h>     // SvcLogCapture (#8985)
+#include <spdlog/sinks/callback_sink.h> // the guard child's transient-error tap (#8985)
+#include <spdlog/spdlog.h>
 
 #include <cstdlib>     // getenv
 #include <cstring>     // strlen
+#include <ctime>       // clock_gettime (the #8985 pacing child)
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -3489,10 +3547,37 @@ std::size_t linux_thread_count() {
     }
     return 0;
 }
+
+/// The thread count once it has stopped moving: unchanged over five consecutive reads spaced
+/// 10 ms apart (at least 50 ms), bounded by a kSpinScale-scaled timeout (the last value read is
+/// returned then). A thread that an earlier section joined can still be counted for a moment
+/// after join() returns, so a baseline taken straight away can be one too high and a later
+/// equality check then fails once in a while (#8985).
+std::size_t settled_linux_thread_count() {
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(2000) * yuzu::test::kSpinScale;
+    std::size_t last = linux_thread_count();
+    int stable = 0;
+    while (stable < 5 && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const std::size_t now = linux_thread_count();
+        stable = (now == last) ? stable + 1 : 0;
+        last = now;
+    }
+    return last;
+}
+} // namespace
+
+namespace {
+/// Defined below with the other [8985] helpers: true (after skip_or_fail_dbus) when the host system
+/// bus has no org.freedesktop.systemd1 owner, so the mechanism arms but stays runtime-inert.
+bool host_bus_lacks_systemd1_8985(const std::string& what);
 } // namespace
 
 TEST_CASE("Service spark (real mechanism): an absent unit gets an initial Stopped emit",
           "[spark][mechanism][linux]") {
+    if (host_bus_lacks_systemd1_8985("absent-unit"))
+        return;
     SparkEngine engine;
     REQUIRE(engine.register_mechanism(SparkType::Service, make_service_mechanism()).has_value());
     Collector got;
@@ -3536,6 +3621,8 @@ TEST_CASE("Service spark (real mechanism): an absent unit gets an initial Stoppe
 TEST_CASE("Service spark (real mechanism): two spark keys coalescing onto one unit each "
           "get their own emit",
           "[spark][mechanism][linux]") {
+    if (host_bus_lacks_systemd1_8985("coalescing"))
+        return;
     // "yuzu-coalesce-<pid>" and "yuzu-coalesce-<pid>.service" are DISTINCT
     // engine-level spark keys (different ServiceSparkParams::service_name,
     // no engine-level dedup) but normalize_unit_name folds them onto the
@@ -3589,6 +3676,8 @@ TEST_CASE("Service spark (real mechanism): two spark keys coalescing onto one un
 
 TEST_CASE("Service spark (real mechanism): a real active unit resolves to Running",
           "[spark][mechanism][linux]") {
+    if (host_bus_lacks_systemd1_8985("active-unit"))
+        return;
     // systemd-journald.service is present and active on virtually any systemd
     // host, needs no privilege to READ (only start/stop needs polkit auth), so
     // this exercises the Resolved+Active real-bus path without any live-env
@@ -3629,6 +3718,8 @@ TEST_CASE("Service spark (real mechanism): a real active unit resolves to Runnin
 TEST_CASE("Service spark (real mechanism): a disarm racing a re-arm (adoption) still lets "
           "the mechanism report establishment against the fresh incarnation (M1)",
           "[spark][mechanism][linux]") {
+    if (host_bus_lacks_systemd1_8985("adoption"))
+        return;
     SparkEngine engine;
     REQUIRE(engine.register_mechanism(SparkType::Service, make_service_mechanism()).has_value());
     Collector got;
@@ -3700,6 +3791,8 @@ TEST_CASE("Service mechanism (Linux, direct): set_established_sink seals at star
 
 TEST_CASE("Service spark (real mechanism): fd/thread collapse holds across N absent watches",
           "[spark][mechanism][linux][resource]") {
+    if (host_bus_lacks_systemd1_8985("fd-collapse"))
+        return;
     SparkEngine engine;
     REQUIRE(engine.register_mechanism(SparkType::Service, make_service_mechanism()).has_value());
     Collector got;
@@ -3803,7 +3896,7 @@ TEST_CASE("Service spark (real mechanism): live unit transition fires Running th
 // POSIX posix_spawn of /proc/self/exe (no fork-without-exec, no shell).
 //
 // Protocol (one token per line on a pipe the child inherits as
-// YUZU_5719_REPORT_FD): "R" = armed on the private bus and not yet faulted (the
+// YUZU_PRIVATE_BUS_REPORT_FD): "R" = armed on the private bus and not yet faulted (the
 // precondition, so the oracle cannot pass vacuously); then "F" = armed_faulted
 // reached 1 inside the bound after the parent killed the daemon, or "N" = it
 // did not. "I" = the mechanism reported inert (no bus reachable).
@@ -3820,18 +3913,24 @@ void deaf_child_report(int fd, const char* token) {
     const ssize_t w = ::write(fd, token, n);
     (void)w;
 }
-} // namespace
 
-TEST_CASE(YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME, "[.][5719-service-child]") {
-    const char* fd_env = std::getenv("YUZU_5719_REPORT_FD");
+/// Child-side preamble of every private-bus hidden case: the report pipe the parent advertised
+/// in YUZU_PRIVATE_BUS_REPORT_FD, and a refusal to run against anything but a private daemon (the
+/// parent points DBUS_SYSTEM_BUS_ADDRESS at it; killing a real system bus is not an option).
+int private_bus_child_report_fd() {
+    const char* fd_env = std::getenv("YUZU_PRIVATE_BUS_REPORT_FD");
     REQUIRE(fd_env != nullptr);
     const int report_fd = std::atoi(fd_env);
     REQUIRE(report_fd > 0);
-    // The parent points this at its private daemon. Refuse to run against
-    // anything else: killing a real system bus is not an option.
     const char* addr = std::getenv("DBUS_SYSTEM_BUS_ADDRESS");
     REQUIRE(addr != nullptr);
     REQUIRE(std::string_view{addr}.starts_with("unix:path="));
+    return report_fd;
+}
+} // namespace
+
+TEST_CASE(YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME, "[.][5719-service-child]") {
+    const int report_fd = private_bus_child_report_fd();
 
     SparkEngine engine;
     REQUIRE(engine.register_mechanism(SparkType::Service, make_service_mechanism()).has_value());
@@ -3840,9 +3939,9 @@ TEST_CASE(YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME, "[.][5719-service-child]") {
     REQUIRE(c.has_value());
     engine.start();
 
-    // The private bus has no org.freedesktop.systemd1, so LoadUnit answers
-    // ServiceUnknown, which the mechanism reads as an absent unit: Stopped
-    // plus Poll coverage, not a fault.
+    // The private bus carries a fake org.freedesktop.systemd1 owner that answers every Manager
+    // call with NoSuchUnit, which the mechanism reads as an absent unit: Stopped plus Poll
+    // coverage, not a fault.
     const std::string name = "yuzu-5719-nosuch-" + std::to_string(::getpid()) + ".service";
     auto sub = engine.arm(*c, service_spec(name));
     if (!sub.has_value()) {
@@ -3922,6 +4021,11 @@ public:
     SpawnedChild(const SpawnedChild&) = delete;
     SpawnedChild& operator=(const SpawnedChild&) = delete;
     ~SpawnedChild() { kill_and_reap(); }
+    /// Takes ownership of `pid` (killing and reaping any child held before).
+    void adopt(pid_t pid) {
+        kill_and_reap();
+        pid_ = pid;
+    }
     [[nodiscard]] pid_t pid() const { return pid_; }
     void kill_and_reap() {
         if (pid_ <= 0)
@@ -3979,7 +4083,372 @@ std::string slurp(const std::filesystem::path& p) {
     std::ifstream f(p, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
+
+/// Absolute path of this test binary (a hidden child case is this binary re-executed).
+std::string self_exe() {
+    char exe[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    REQUIRE(n > 0);
+    return std::string(exe, static_cast<std::size_t>(n));
+}
+
+#define YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME \
+    "Service 8985 child: a fake org.freedesktop.systemd1 owner on the private bus"
+
+pid_t spawn_hidden_case(const std::string& exe, const char* case_name,
+                        const std::vector<std::string>& env_overrides, int report_w,
+                        const std::string& log_path);
+
+/// Parent-side check on the private bus at `address`: does `name` have an owner? One bounded
+/// `org.freedesktop.DBus.NameHasOwner` call on a connection opened to that address explicitly
+/// (DBUS_SYSTEM_BUS_ADDRESS is process-global and is never touched in the parent). False on any
+/// failure, which for a readiness wait is the same as "not yet".
+/// Owns an `sd_bus_error`: the destructor frees it on every path. Not copyable or movable.
+struct ScopedBusError8985 {
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    ScopedBusError8985() = default;
+    ScopedBusError8985(const ScopedBusError8985&) = delete;
+    ScopedBusError8985& operator=(const ScopedBusError8985&) = delete;
+    ~ScopedBusError8985() { sd_bus_error_free(&err); }
+};
+
+/// NameHasOwner on an already-started connection; false on any failure.
+bool started_bus_name_has_owner(sd_bus* bus, const char* name) {
+    ScopedBusError8985 err;
+    sd_bus_message* raw_reply = nullptr;
+    const int r = sd_bus_call_method(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                     "org.freedesktop.DBus", "NameHasOwner", &err.err, &raw_reply,
+                                     "s", name);
+    std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{raw_reply,
+                                                                           sd_bus_message_unref};
+    int has_owner = 0;
+    return r >= 0 && sd_bus_message_read(reply.get(), "b", &has_owner) >= 0 && has_owner != 0;
+}
+
+bool private_bus_name_has_owner(const std::string& address, const char* name) {
+    sd_bus* raw = nullptr;
+    if (sd_bus_new(&raw) < 0 || raw == nullptr)
+        return false;
+    std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> bus{raw, sd_bus_flush_close_unref};
+    if (sd_bus_set_address(bus.get(), address.c_str()) < 0 ||
+        sd_bus_set_bus_client(bus.get(), 1) < 0 ||
+        sd_bus_set_method_call_timeout(bus.get(), 2'000'000) < 0 ||
+        sd_bus_start(bus.get()) < 0)
+        return false;
+    return started_bus_name_has_owner(bus.get(), name);
+}
+
+/// NameHasOwner on the HOST system bus (sd_bus_open_system, which honours
+/// DBUS_SYSTEM_BUS_ADDRESS); false when the bus is unreachable or the call fails. The direct
+/// host-bus [8985] cases use it: a host whose bus has no org.freedesktop.systemd1 owner (a
+/// container with D-Bus and no systemd) starts the mechanism, which is then runtime-inert, not
+/// boot-inert, so the boot_inert check alone would not skip there.
+bool host_system_bus_name_has_owner(const char* name) {
+    sd_bus* raw = nullptr;
+    if (sd_bus_open_system(&raw) < 0 || raw == nullptr)
+        return false;
+    std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> bus{raw, sd_bus_flush_close_unref};
+    if (sd_bus_set_method_call_timeout(bus.get(), 2'000'000) < 0)
+        return false;
+    return started_bus_name_has_owner(bus.get(), name);
+}
+
+/// A private `dbus-daemon` on a socket under a caller-owned (salted) directory. The config has no
+/// <servicedir>, so nothing can auto-activate org.freedesktop.systemd1 (the stock session config
+/// does, and a failed activation reads as a bus fault before the test has done anything). The
+/// daemon is killed and reaped on every exit path. `restart()` brings it back on the SAME socket
+/// path (the stale socket a SIGKILLed daemon leaves is unlinked first), which is what a client
+/// reopening through DBUS_SYSTEM_BUS_ADDRESS needs.
+///
+/// With `with_systemd1` (the default) a second child, the fake org.freedesktop.systemd1 owner,
+/// holds that bus name for as long as the daemon is up: the Service mechanism reads a bus with
+/// no systemd1 owner as a bus fault and is not capable there (#8985), so a bus meant to look like
+/// a systemd host needs an owner. The fake answers every Manager method call with the error
+/// NoSuchUnit, which the mechanism classifies as unit ABSENCE on a bus that has an owner.
+/// `start_systemd1()`/`stop_systemd1()` start and stop just that child.
+class PrivateBus {
+public:
+    PrivateBus(const std::filesystem::path& dir, std::string daemon, bool with_systemd1 = true)
+        : daemon_(std::move(daemon)), sock_((dir / "bus").string()),
+          conf_((dir / "bus.conf").string()), with_systemd1_(with_systemd1) {}
+    [[nodiscard]] bool path_fits() const { return sock_.size() < 100; }
+    [[nodiscard]] const std::string& sock() const { return sock_; }
+    [[nodiscard]] std::string address() const { return "unix:path=" + sock_; }
+
+    /// Configures the NEXT fake owner (#8985, `[ownerloss][readstate]`): it serves every unit whose
+    /// name starts with `active_prefix` as loaded and `active` (a unit-object ActiveState read
+    /// answers it), and, when `drop_unit` is non-empty, releases the org.freedesktop.systemd1 name
+    /// before it answers LoadUnit(`drop_unit`). Empty `active_prefix` is the default: every
+    /// Manager call answers NoSuchUnit and no unit has an object path.
+    void set_fake_units(std::string active_prefix, std::string drop_unit = {}) {
+        fake_active_prefix_ = std::move(active_prefix);
+        fake_drop_unit_ = std::move(drop_unit);
+    }
+
+    /// Spawns the daemon, and the fake systemd1 owner when `with_systemd1`; true once the daemon
+    /// printed its listening address (the readiness signal) and the owner holds its name.
+    bool start() { return start_daemon() && (!with_systemd1_ || start_systemd1()); }
+
+    /// Spawns only the daemon; true once it printed its listening address.
+    bool start_daemon() {
+        {
+            std::ofstream conf(conf_, std::ios::binary | std::ios::trunc);
+            conf << "<busconfig>\n"
+                 << "  <type>session</type>\n"
+                 << "  <listen>" << address() << "</listen>\n"
+                 << "  <auth>EXTERNAL</auth>\n"
+                 << "  <policy context=\"default\">\n"
+                 << "    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n"
+                 << "    <allow eavesdrop=\"true\"/>\n"
+                 << "    <allow own=\"*\"/>\n"
+                 << "  </policy>\n"
+                 << "</busconfig>\n";
+            REQUIRE(conf.good());
+        }
+        int dpipe[2];
+        REQUIRE(::pipe2(dpipe, O_CLOEXEC) == 0);
+        yuzu::agent::ScopedFd daemon_out_r{dpipe[0]};
+        yuzu::agent::ScopedFd daemon_out_w{dpipe[1]};
+        // argv storage first (the C strings below only borrow it; posix_spawn does not retain it).
+        const std::string conf_arg = "--config-file=" + conf_;
+        std::vector<char*> dargv{const_cast<char*>(daemon_.c_str()),  // argv is non-const by the C
+                                 const_cast<char*>(conf_arg.c_str()), // signature; posix_spawn does
+                                 const_cast<char*>("--nofork"),       // not write through it
+                                 const_cast<char*>("--print-address"), nullptr};
+        pid_t dpid = -1;
+        {
+            SpawnFileActions dfa;
+            REQUIRE(dfa.inited);
+            REQUIRE(::posix_spawn_file_actions_adddup2(&dfa.fa, daemon_out_w.get(), 1) == 0);
+            REQUIRE(::posix_spawn_file_actions_addopen(&dfa.fa, 2, "/dev/null", O_WRONLY, 0) == 0);
+            REQUIRE(::posix_spawn(&dpid, daemon_.c_str(), &dfa.fa, nullptr, dargv.data(),
+                                  environ) == 0);
+        }
+        proc_.adopt(dpid);
+        daemon_out_w.reset(); // the daemon holds the only write end now
+        const std::string printed =
+            read_until(daemon_out_r.get(), 10000ms,
+                       [](const std::string& b) { return b.find('\n') != std::string::npos; });
+        return printed.find("unix:path=") != std::string::npos;
+    }
+
+    /// Spawns the fake org.freedesktop.systemd1 owner (replacing a running one); true once the
+    /// daemon reports the name owned, checked from this process over the bus address, never
+    /// through DBUS_SYSTEM_BUS_ADDRESS.
+    bool start_systemd1() {
+        stop_systemd1();
+        int rpipe[2];
+        REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
+        owner_report_r_.reset(rpipe[0]);
+        yuzu::agent::ScopedFd report_w{rpipe[1]};
+        const std::string log = (std::filesystem::path{sock_}.parent_path() / "systemd1.log").string();
+        std::vector<std::string> env = {"DBUS_SYSTEM_BUS_ADDRESS=" + address(),
+                                        "YUZU_FAKE_SYSTEMD1_PARENT_PID=" +
+                                            std::to_string(::getpid()),
+                                        "YUZU_FAKE_SYSTEMD1_UNIT_PREFIX=" + fake_active_prefix_,
+                                        "YUZU_FAKE_SYSTEMD1_DROP_UNIT=" + fake_drop_unit_};
+        owner_.adopt(spawn_hidden_case(self_exe(), YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME,
+                                       env, report_w.get(), log));
+        report_w.reset();
+        return yuzu::test::spin_until(
+            [&] { return private_bus_name_has_owner(address(), "org.freedesktop.systemd1"); },
+            10000ms);
+    }
+
+    /// Kills and reaps the fake owner. When the daemon is up, also waits until it has noticed the
+    /// loss (the name has no owner), so a caller never sees the old owner linger.
+    void stop_systemd1() {
+        const bool had = owner_.pid() > 0;
+        owner_.kill_and_reap();
+        owner_report_r_.reset();
+        if (had && proc_.pid() > 0) {
+            const bool gone = yuzu::test::spin_until(
+                [&] { return !private_bus_name_has_owner(address(), "org.freedesktop.systemd1"); },
+                5000ms);
+            CHECK(gone);
+        }
+    }
+
+    /// Kills and reaps the daemon and the fake owner.
+    void kill() {
+        owner_.kill_and_reap();
+        owner_report_r_.reset();
+        proc_.kill_and_reap();
+    }
+    /// Kills everything and brings it back on the same socket (the fake owner too, when asked for).
+    bool restart() {
+        kill();
+        std::error_code ec;
+        std::filesystem::remove(sock_, ec); // the stale socket of a killed daemon
+        return start();
+    }
+    /// Kills everything and brings back ONLY the daemon, on the same socket: a bus with no
+    /// systemd1 owner, until `start_systemd1()`.
+    bool restart_daemon_only() {
+        kill();
+        std::error_code ec;
+        std::filesystem::remove(sock_, ec);
+        return start_daemon();
+    }
+
+private:
+    std::string daemon_;
+    std::string sock_;
+    std::string conf_;
+    bool with_systemd1_{true};
+    std::string fake_active_prefix_;
+    std::string fake_drop_unit_;
+    SpawnedChild proc_;
+    SpawnedChild owner_;
+    yuzu::agent::ScopedFd owner_report_r_; // held so the fake's one report write never raises SIGPIPE
+};
+
+/// Re-executes this binary on the hidden case `case_name` (selected by exact name, no shell).
+/// `env_overrides` ("K=V") replace inherited variables of the same name; `report_w` is dup'd to
+/// kDeafChildReportFd in the child and advertised in YUZU_PRIVATE_BUS_REPORT_FD; the child's stdout
+/// and stderr go to `log_path`. Returns the pid; the caller owns it (SpawnedChild).
+pid_t spawn_hidden_case(const std::string& exe, const char* case_name,
+                        const std::vector<std::string>& env_overrides, int report_w,
+                        const std::string& log_path) {
+    // Environment and argv storage are built BEFORE the file actions exist, so nothing between
+    // the init and the spawn can throw (the guard would handle it, but the window is shut).
+    std::vector<std::string> overrides = env_overrides;
+    overrides.push_back("YUZU_PRIVATE_BUS_REPORT_FD=" + std::to_string(kDeafChildReportFd));
+    std::vector<std::string> env_store;
+    for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
+        const std::string_view kv{*e};
+        const bool replaced = std::ranges::any_of(overrides, [&](const std::string& o) {
+            return kv.starts_with(std::string_view{o}.substr(0, o.find('=') + 1));
+        });
+        if (!replaced)
+            env_store.emplace_back(kv);
+    }
+    env_store.insert(env_store.end(), overrides.begin(), overrides.end());
+    std::vector<char*> envp;
+    for (auto& e : env_store)
+        envp.push_back(e.data());
+    envp.push_back(nullptr);
+    // argv is non-const by the C signature; posix_spawn only reads it.
+    char* cargv[] = {const_cast<char*>(exe.c_str()), const_cast<char*>(case_name), nullptr};
+    pid_t cpid = -1;
+    SpawnFileActions cfa;
+    REQUIRE(cfa.inited);
+    REQUIRE(::posix_spawn_file_actions_adddup2(&cfa.fa, report_w, kDeafChildReportFd) == 0);
+    REQUIRE(::posix_spawn_file_actions_addopen(&cfa.fa, 1, log_path.c_str(),
+                                               O_WRONLY | O_CREAT | O_TRUNC, 0600) == 0);
+    REQUIRE(::posix_spawn_file_actions_adddup2(&cfa.fa, 1, 2) == 0);
+    REQUIRE(::posix_spawn(&cpid, exe.c_str(), &cfa.fa, nullptr, cargv, envp.data()) == 0);
+    return cpid;
+}
 } // namespace
+
+namespace {
+/// The object path every unit the fake serves resolves to.
+constexpr const char* kFakeUnitPath8985 = "/org/freedesktop/systemd1/unit/yuzu_2dfake_2d8985";
+
+/// The fake owner's state. `active_prefix` and `drop_unit` come from the parent through the
+/// environment (see PrivateBus::set_fake_units); `pending_drop` holds the LoadUnit call the main
+/// loop answers only after the name has been released.
+struct FakeSystemd1State8985 {
+    std::string active_prefix;
+    std::string drop_unit;
+    std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> pending_drop{
+        nullptr, sd_bus_message_unref};
+};
+
+/// The fake owner's filter. By default every method call on org.freedesktop.systemd1.Manager is
+/// answered with the error NoSuchUnit: LoadUnit therefore reads as unit absence (the unit-level
+/// answer on a bus that has an owner), and Subscribe fails the same way it fails on a bus with
+/// no systemd1. With an `active_prefix`, LoadUnit of a unit with that prefix answers an object
+/// path and the unit object answers an ActiveState Get with `active`. LoadUnit of `drop_unit` is
+/// held back: the main loop releases the bus name first and only then sends the reply, so the
+/// caller's next call (the state read) finds a destination with no owner, deterministically.
+int fake_systemd1_filter(sd_bus_message* m, void* userdata, sd_bus_error* /*ret_error*/) {
+    auto* st = static_cast<FakeSystemd1State8985*>(userdata);
+    if (!st->active_prefix.empty()) {
+        if (sd_bus_message_is_method_call(m, "org.freedesktop.systemd1.Manager", "LoadUnit") > 0) {
+            const char* unit = nullptr;
+            if (sd_bus_message_read(m, "s", &unit) >= 0 && unit != nullptr &&
+                std::string_view{unit}.starts_with(st->active_prefix)) {
+                if (!st->drop_unit.empty() && std::string_view{unit} == st->drop_unit) {
+                    st->pending_drop.reset(sd_bus_message_ref(m));
+                    return 1; // answered by the main loop, after the name is released
+                }
+                (void)sd_bus_reply_method_return(m, "o", kFakeUnitPath8985);
+                return 1;
+            }
+            (void)sd_bus_message_rewind(m, true);
+        } else if (sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "Get") >
+                       0 &&
+                   sd_bus_message_get_path(m) != nullptr &&
+                   std::string_view{sd_bus_message_get_path(m)} == kFakeUnitPath8985) {
+            const char* iface = nullptr;
+            const char* prop = nullptr;
+            if (sd_bus_message_read(m, "ss", &iface, &prop) >= 0 && iface != nullptr &&
+                prop != nullptr && std::string_view{iface} == "org.freedesktop.systemd1.Unit" &&
+                std::string_view{prop} == "ActiveState") {
+                (void)sd_bus_reply_method_return(m, "v", "s", "active");
+                return 1;
+            }
+            (void)sd_bus_message_rewind(m, true);
+        }
+    }
+    if (sd_bus_message_is_method_call(m, "org.freedesktop.systemd1.Manager", nullptr) <= 0)
+        return 0;
+    (void)sd_bus_reply_method_errorf(m, "org.freedesktop.systemd1.NoSuchUnit",
+                                     "no such unit (test double)");
+    return 1; // handled: no second, generic reply
+}
+} // namespace
+
+// The fake org.freedesktop.systemd1 owner (hidden; started by PrivateBus). It does nothing unless
+// the parent set YUZU_FAKE_SYSTEMD1_PARENT_PID and a private DBUS_SYSTEM_BUS_ADDRESS, so a stray
+// run of this binary on its own is a no-op and never touches the real system bus. It runs until
+// its bus connection is lost or its parent is gone (PR_SET_PDEATHSIG plus a parent-pid check on
+// every bounded wait), and the parent kills it on every exit path.
+TEST_CASE(YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME, "[.][8985-fake-systemd1-child]") {
+    const char* parent_env = std::getenv("YUZU_FAKE_SYSTEMD1_PARENT_PID");
+    const char* bus_addr = std::getenv("DBUS_SYSTEM_BUS_ADDRESS");
+    // Never request the name on a real system bus: both the parent-pid and a private address
+    // must be set, or a stray manual run of this hidden case does nothing.
+    if (parent_env == nullptr || parent_env[0] == '\0' || bus_addr == nullptr ||
+        !std::string_view{bus_addr}.starts_with("unix:path="))
+        return;
+    const pid_t parent = static_cast<pid_t>(std::atol(parent_env));
+    ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (parent <= 0 || ::getppid() != parent)
+        return; // the parent is already gone
+    const int report_fd = private_bus_child_report_fd();
+
+    FakeSystemd1State8985 state;
+    if (const char* v = std::getenv("YUZU_FAKE_SYSTEMD1_UNIT_PREFIX"))
+        state.active_prefix = v;
+    if (const char* v = std::getenv("YUZU_FAKE_SYSTEMD1_DROP_UNIT"))
+        state.drop_unit = v;
+    sd_bus* raw = nullptr;
+    REQUIRE(sd_bus_open_system(&raw) >= 0);
+    std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> bus{raw, sd_bus_flush_close_unref};
+    REQUIRE(sd_bus_add_filter(bus.get(), nullptr, fake_systemd1_filter, &state) >= 0);
+    REQUIRE(sd_bus_request_name(bus.get(), "org.freedesktop.systemd1", 0) >= 0);
+    deaf_child_report(report_fd, "O\n");
+    while (::getppid() == parent) {
+        const int pr = sd_bus_process(bus.get(), nullptr);
+        if (pr < 0)
+            break; // the connection to the daemon is gone
+        if (state.pending_drop) {
+            // The held LoadUnit: give the name up (the daemon has acknowledged it when this
+            // returns), then answer, so the caller's next call has no owner to reach.
+            (void)sd_bus_release_name(bus.get(), "org.freedesktop.systemd1");
+            (void)sd_bus_reply_method_return(state.pending_drop.get(), "o", kFakeUnitPath8985);
+            state.pending_drop.reset();
+            continue;
+        }
+        if (pr > 0)
+            continue;
+        if (sd_bus_wait(bus.get(), 200'000) < 0)
+            break;
+    }
+}
 
 TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an armed unit "
           "inside the bound (#5719 item 5, precondition (e))",
@@ -3996,97 +4465,24 @@ TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an
     std::error_code ec;
     std::filesystem::create_directories(scratch.path, ec);
     REQUIRE(!ec);
-    const std::string sock = (scratch.path / "bus").string();
+    PrivateBus bus(scratch.path, daemon);
     // sockaddr_un.sun_path is 108 bytes including the NUL: a long TMPDIR cannot host the
     // socket, which is an environment limit, not a mechanism fault.
-    if (sock.size() >= 100)
-        skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + sock);
-    const std::string bus_addr = "unix:path=" + sock;
+    if (!bus.path_fits())
+        skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus.sock());
     const std::string child_log = (scratch.path / "child.log").string();
 
-    // 1) The private daemon, on a minimal config of its own: no <servicedir>,
-    //    so nothing can auto-activate org.freedesktop.systemd1 (the stock
-    //    session config does, and a failed activation reads as a bus fault
-    //    before the test has done anything). --print-address writes the
-    //    address once the socket is listening, which is the readiness signal.
-    const std::string conf_path = (scratch.path / "bus.conf").string();
-    {
-        std::ofstream conf(conf_path, std::ios::binary | std::ios::trunc);
-        conf << "<busconfig>\n"
-             << "  <type>session</type>\n"
-             << "  <listen>" << bus_addr << "</listen>\n"
-             << "  <auth>EXTERNAL</auth>\n"
-             << "  <policy context=\"default\">\n"
-             << "    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n"
-             << "    <allow eavesdrop=\"true\"/>\n"
-             << "    <allow own=\"*\"/>\n"
-             << "  </policy>\n"
-             << "</busconfig>\n";
-        REQUIRE(conf.good());
-    }
-    int dpipe[2];
-    REQUIRE(::pipe2(dpipe, O_CLOEXEC) == 0);
-    yuzu::agent::ScopedFd daemon_out_r{dpipe[0]};
-    yuzu::agent::ScopedFd daemon_out_w{dpipe[1]};
-    // argv storage first (the C strings below only borrow it; posix_spawn does not retain it).
-    const std::string conf_arg = "--config-file=" + conf_path;
-    std::vector<char*> dargv{const_cast<char*>(daemon.c_str()),  // argv is non-const by the C
-                             const_cast<char*>(conf_arg.c_str()), // signature; posix_spawn does
-                             const_cast<char*>("--nofork"),       // not write through it
-                             const_cast<char*>("--print-address"), nullptr};
-    pid_t dpid = -1;
-    {
-        SpawnFileActions dfa;
-        REQUIRE(dfa.inited);
-        REQUIRE(::posix_spawn_file_actions_adddup2(&dfa.fa, daemon_out_w.get(), 1) == 0);
-        REQUIRE(::posix_spawn_file_actions_addopen(&dfa.fa, 2, "/dev/null", O_WRONLY, 0) == 0);
-        REQUIRE(::posix_spawn(&dpid, daemon.c_str(), &dfa.fa, nullptr, dargv.data(), environ) == 0);
-    }
-    SpawnedChild daemon_proc{dpid};
-    daemon_out_w.reset(); // the daemon holds the only write end now
-    const std::string printed = read_until(daemon_out_r.get(), 10000ms, [](const std::string& b) {
-        return b.find('\n') != std::string::npos;
-    });
-    REQUIRE(printed.find("unix:path=") != std::string::npos); // listening
+    // 1) The private daemon (readiness: it printed its listening address).
+    REQUIRE(bus.start());
 
     // 2) The child: this binary, the hidden case selected by exact name.
-    char exe[4096];
-    const ssize_t exe_len = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    REQUIRE(exe_len > 0);
-    exe[exe_len] = '\0';
-
     int rpipe[2];
     REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
     yuzu::agent::ScopedFd report_r{rpipe[0]};
     yuzu::agent::ScopedFd report_w{rpipe[1]};
-    // Environment and argv storage are built BEFORE the file actions exist, so nothing between
-    // the init and the spawn can throw (the guard would handle it, but the window is shut).
-    std::vector<std::string> env_store;
-    for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
-        const std::string_view kv{*e};
-        if (kv.starts_with("DBUS_SYSTEM_BUS_ADDRESS=") || kv.starts_with("YUZU_5719_REPORT_FD="))
-            continue;
-        env_store.emplace_back(kv);
-    }
-    env_store.push_back("DBUS_SYSTEM_BUS_ADDRESS=" + bus_addr);
-    env_store.push_back("YUZU_5719_REPORT_FD=" + std::to_string(kDeafChildReportFd));
-    std::vector<char*> envp;
-    for (auto& e : env_store)
-        envp.push_back(e.data());
-    envp.push_back(nullptr);
-    // argv is non-const by the C signature; the macro is a string literal posix_spawn only reads.
-    char* cargv[] = {exe, const_cast<char*>(YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME), nullptr};
-    pid_t cpid = -1;
-    {
-        SpawnFileActions cfa;
-        REQUIRE(cfa.inited);
-        REQUIRE(::posix_spawn_file_actions_adddup2(&cfa.fa, report_w.get(), kDeafChildReportFd) == 0);
-        REQUIRE(::posix_spawn_file_actions_addopen(&cfa.fa, 1, child_log.c_str(),
-                                                   O_WRONLY | O_CREAT | O_TRUNC, 0600) == 0);
-        REQUIRE(::posix_spawn_file_actions_adddup2(&cfa.fa, 1, 2) == 0);
-        REQUIRE(::posix_spawn(&cpid, exe, &cfa.fa, nullptr, cargv, envp.data()) == 0);
-    }
-    SpawnedChild child{cpid};
+    SpawnedChild child{spawn_hidden_case(self_exe(), YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME,
+                                         {"DBUS_SYSTEM_BUS_ADDRESS=" + bus.address()},
+                                         report_w.get(), child_log)};
     report_w.reset();
 
     // 3) Wait for the child to be armed on the private bus, then kill the daemon.
@@ -4095,7 +4491,7 @@ TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an
     });
     INFO("child output:\n" << slurp(child_log));
     REQUIRE(reports.find('R') != std::string::npos); // armed, not yet faulted
-    daemon_proc.kill_and_reap();
+    bus.kill();
 
     // 4) The child reports whether the mechanism faulted inside its bound.
     reports += read_until(report_r.get(), 20000ms, [&](const std::string& b) {
@@ -4108,6 +4504,1921 @@ TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an
     INFO("child output after the bus was killed:\n" << slurp(child_log));
     CHECK(reports.find('F') != std::string::npos); // fault() was called: armed_faulted == 1
     CHECK(reports.find('N') == std::string::npos);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+// ── #8985: a dead or wedged Linux Service poll thread must not read healthy ─────────────────
+//
+// Direct-mechanism cases on the host system bus (no private bus, no child process): an absent
+// unit is watched, so the worker stages an establishment report, which reaches the sink the
+// case installs. A sink that throws kills the worker through run()'s catch blocks.
+
+namespace {
+
+/// The one absent unit every [8985] case watches.
+SparkParams absent_unit_params_8985(const std::string& tag = "a") {
+    return SparkParams{ServiceSparkParams{"yuzu-nosuch-8985" + tag + "-" +
+                                          std::to_string(::getpid()) + ".service"}};
+}
+
+/// True when the mechanism started on a host with no usable system bus (boot-inert): the
+/// caller then skips, or fails when YUZU_REQUIRE_SPARK_DBUS_TESTS demands the bus.
+bool boot_inert_host_8985(ISparkMechanism& mech) {
+    return mech.stats().boot_inert;
+}
+
+/// True (after skip_or_fail_dbus) when the host system bus is missing or has no
+/// org.freedesktop.systemd1 owner: a host-bus case that waits for an emit cannot run there (the
+/// mechanism arms on a bus with no owner but stays runtime-inert). Under
+/// YUZU_REQUIRE_SPARK_DBUS_TESTS that is a failure. `what` names the case in the message.
+bool host_bus_lacks_systemd1_8985(const std::string& what) {
+    if (!host_system_bus_name_has_owner("org.freedesktop.systemd1")) {
+        skip_or_fail_dbus("the host system bus is missing or has no org.freedesktop.systemd1 "
+                          "owner: the Service " +
+                          what + " case cannot run");
+        return true;
+    }
+    return false;
+}
+
+/// True (after skip_or_fail_dbus) when a direct host-bus case that holds a mechanism cannot run:
+/// the mechanism is boot-inert (no system bus), or the host bus has no systemd1 owner (above).
+bool host_bus_case_cannot_run_8985(ISparkMechanism& mech, const std::string& what) {
+    if (boot_inert_host_8985(mech)) {
+        skip_or_fail_dbus("no system bus on this host: the Service " + what + " case cannot run");
+        return true;
+    }
+    return host_bus_lacks_systemd1_8985(what);
+}
+
+void expect_all_stats_false_8985(const SparkMechanismStats& s) {
+    CHECK_FALSE(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.stalled);
+    CHECK_FALSE(s.worker_dead);
+    CHECK_FALSE(s.backend_down);
+}
+
+/// Kills the poll thread with whatever `thrower` throws from the establishment sink, then
+/// checks the death reads inert (and never boot_inert), refuses a fresh watch(), and that
+/// stop() returns and clears every stat.
+template <typename Thrower> void service_exception_death_case_8985(Thrower thrower) {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([thrower](const std::string&, SparkIncarnation,
+                                                  std::chrono::steady_clock::time_point,
+                                                  SparkCoverage) { thrower(); }));
+    mech->start([](const std::string&, SparkData) {},
+                [](const std::string&, bool, std::string_view) {});
+    if (host_bus_case_cannot_run_8985(*mech, "worker-death")) {
+        mech->stop();
+        return;
+    }
+    const auto params = absent_unit_params_8985();
+    REQUIRE(mech->watch("k-8985-a", params).has_value());
+
+    REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    const auto s = mech->stats();
+    CHECK(s.worker_dead);
+    CHECK(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.backend_down);
+    CHECK_FALSE(s.stalled);
+
+    // watch() is refused once the thread has cleared started_ (a moment after worker_dead is
+    // published: Option B stores worker_dead first), so poll for the refusal.
+    std::string refusal;
+    CHECK(eventually([&] {
+        auto r = mech->watch("k-8985-b", params);
+        if (r.has_value())
+            return false;
+        refusal = r.error();
+        return true;
+    }));
+    CHECK(refusal.find("not started") != std::string::npos);
+
+    mech->stop(); // must return: the worker is already gone
+    expect_all_stats_false_8985(mech->stats());
+}
+
+} // namespace
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread killed by a std::exception reads "
+          "inert, never boot_inert (#8985)",
+          "[spark][mechanism][linux][8985]") {
+    service_exception_death_case_8985([] { throw std::runtime_error("sink threw (8985)"); });
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread killed by a non-std exception reads "
+          "inert, never boot_inert (#8985)",
+          "[spark][mechanism][linux][8985]") {
+    service_exception_death_case_8985([] { throw 8985; });
+}
+
+// ── #8985 stall detection: a Linux Service poll thread stuck inside a pass reads inert ─────
+
+namespace {
+
+/// A one-shot gate for the establishment sink: arm() makes the NEXT sink call block until
+/// release(); once released it never blocks again. The worker is parked inside the sink, which
+/// is a callback running on the stamped poll thread, so the pass is genuinely stuck.
+struct SinkGate8985 {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool armed{false};
+    bool entered{false};
+    bool released{false};
+    std::atomic<int> calls{0};
+
+    void arm() {
+        std::lock_guard lk(mu);
+        armed = true;
+    }
+    void on_report() {
+        calls.fetch_add(1, std::memory_order_acq_rel);
+        std::unique_lock lk(mu);
+        if (!armed || released)
+            return;
+        armed = false;
+        entered = true;
+        cv.notify_all();
+        cv.wait(lk, [this] { return released; });
+    }
+    [[nodiscard]] bool wait_entered(std::chrono::milliseconds timeout = 5000ms) {
+        std::unique_lock lk(mu);
+        return cv.wait_for(lk, timeout * yuzu::test::kSpinScale, [this] { return entered; });
+    }
+    void release() {
+        {
+            std::lock_guard lk(mu);
+            released = true;
+        }
+        cv.notify_all();
+    }
+};
+
+/// Releases the gate on every exit path. Declared AFTER the mechanism, so it is destroyed
+/// FIRST: a failed REQUIRE can then never leave stop() joining a worker parked in the sink.
+struct GateReleaser8985 {
+    SinkGate8985& gate;
+    explicit GateReleaser8985(SinkGate8985& g) : gate(g) {}
+    ~GateReleaser8985() { gate.release(); }
+    GateReleaser8985(const GateReleaser8985&) = delete;
+    GateReleaser8985& operator=(const GateReleaser8985&) = delete;
+};
+
+/// Captures the warn lines the mechanism writes through the process default logger (those
+/// that carry "spark_service:"). The RegLogCapture technique: nothing else may log through
+/// spdlog's free functions while an instance is alive, and an instance is declared BEFORE the
+/// mechanism so the worker is joined before the previous logger is restored. Zero captured
+/// lines MUST be read as "the swap did not reach the library" (#3355), never as "no warn".
+class SvcLogCapture {
+public:
+    SvcLogCapture() : sink_(std::make_shared<Sink>()), prev_(spdlog::default_logger()) {
+        INFO("default logger level " << static_cast<int>(prev_->level()));
+        REQUIRE(prev_->level() <= spdlog::level::warn);
+        std::vector<spdlog::sink_ptr> sinks = prev_->sinks();
+        sinks.push_back(sink_);
+        auto logger = std::make_shared<spdlog::logger>(kName, sinks.begin(), sinks.end());
+        logger->set_level(prev_->level());
+        spdlog::set_default_logger(std::move(logger));
+    }
+    ~SvcLogCapture() {
+        spdlog::set_default_logger(prev_);
+        spdlog::drop(kName);
+    }
+    SvcLogCapture(const SvcLogCapture&) = delete;
+    SvcLogCapture& operator=(const SvcLogCapture&) = delete;
+
+    /// The first captured line containing `needle`, or "" when none.
+    [[nodiscard]] std::string find(std::string_view needle) const {
+        std::lock_guard lk(sink_->mu_lines);
+        for (const auto& l : sink_->lines)
+            if (l.find(needle) != std::string::npos)
+                return l;
+        return {};
+    }
+
+private:
+    static constexpr const char* kName = "svc_warn_capture";
+    struct Sink final : spdlog::sinks::base_sink<std::mutex> {
+        void sink_it_(const spdlog::details::log_msg& msg) override {
+            const std::string_view payload(msg.payload.data(), msg.payload.size());
+            if (payload.find("spark_service:") == std::string_view::npos)
+                return;
+            std::lock_guard lk(mu_lines);
+            lines.emplace_back(payload);
+        }
+        void flush_() override {}
+        mutable std::mutex mu_lines;
+        std::vector<std::string> lines;
+    };
+    std::shared_ptr<Sink> sink_;
+    std::shared_ptr<spdlog::logger> prev_;
+};
+
+SparkEstablishedFn gate_sink_8985(SinkGate8985& gate) {
+    return [&gate](const std::string&, SparkIncarnation, std::chrono::steady_clock::time_point,
+                   SparkCoverage) { gate.on_report(); };
+}
+
+void start_mechanism_8985(ISparkMechanism& mech) {
+    mech.start([](const std::string&, SparkData) {},
+               [](const std::string&, bool, std::string_view) {});
+}
+
+void set_stall_deadline_8985(ISparkMechanism& mech, std::chrono::milliseconds d) {
+    ServiceMechanismTestControls c;
+    c.stall_deadline = d;
+    REQUIRE(set_service_test_controls_for_test(mech, std::move(c)));
+}
+
+/// One consistent snapshot: stalled, therefore inert, never boot_inert, never worker_dead.
+bool reads_stalled_8985(const ISparkMechanism& mech) {
+    const auto s = mech.stats();
+    return s.stalled && s.inert && !s.boot_inert && !s.worker_dead;
+}
+
+bool reads_healthy_8985(const ISparkMechanism& mech) {
+    const auto s = mech.stats();
+    return !s.stalled && !s.inert;
+}
+
+/// `eventually` for the hidden 8985 child processes: the bound is stretched under a sanitizer
+/// (kSpinScale), like every other deadline in the 8985 cases.
+template <typename Pred>
+bool eventually_8985(Pred pred, std::chrono::milliseconds deadline = 5000ms) {
+    return eventually(std::move(pred), deadline * yuzu::test::kSpinScale);
+}
+
+} // namespace
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread stuck in its first pass reads stalled "
+          "and inert, and logs when it resumes (#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    // Declaration order matters: the gate and the log capture outlive the mechanism; the
+    // releaser is destroyed FIRST so a failed REQUIRE cannot leave stop() joining a parked worker.
+    SinkGate8985 gate;
+    SvcLogCapture log;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    set_stall_deadline_8985(*mech, 50ms);
+    gate.arm();
+    start_mechanism_8985(*mech);
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
+        return;
+    // Queued right after start(), usually while the worker is still in its initial subscribe():
+    // the first report is then made in the first pass, before the first poll, and only the
+    // entry stamp covers it. When the worker has already reached poll, the post-poll stamp
+    // covers the pass instead, so this case cannot tell the two apart reliably (the 8985 stall
+    // mutant that drops the entry stamp is therefore only usually killed here).
+    REQUIRE(mech->watch("k-8985-first", absent_unit_params_8985()).has_value());
+    REQUIRE(gate.wait_entered());
+
+    CHECK(eventually([&] { return reads_stalled_8985(*mech); }));
+
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985(*mech); }));
+    // The pass ran well past the 50 ms deadline, so the worker says so as it resumes (the
+    // peek sits before its next wait, off every lock).
+    std::string line;
+    const bool logged = eventually([&] {
+        line = log.find("read inert");
+        return !line.empty();
+    });
+    INFO("captured nothing: the default-logger swap may not reach libyuzu_agent_core (#3355)");
+    CHECK(logged);
+    if (logged) {
+        CHECK(line.find("until the pass ended") != std::string::npos);
+        CHECK(line.find("(stall deadline 50 ms)") != std::string::npos); // the deadline is stated
+    }
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread stuck in a pass after a wait reads "
+          "stalled and inert (#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    SinkGate8985 gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    set_stall_deadline_8985(*mech, 50ms);
+    start_mechanism_8985(*mech);
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
+        return;
+    REQUIRE(mech->watch("k-8985-one", absent_unit_params_8985("one")).has_value());
+    REQUIRE(eventually([&] { return gate.calls.load(std::memory_order_acquire) >= 1; }));
+    // The first pass has reported to its sink (the count above). reads_healthy is only
+    // `!stalled && !inert`, so it is also true during the first deadline of an active pass: it
+    // does not prove the worker has parked in poll().
+    REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
+
+    gate.arm();
+    REQUIRE(mech->watch("k-8985-two", absent_unit_params_8985("two")).has_value());
+    REQUIRE(gate.wait_entered());
+    CHECK(eventually([&] { return reads_stalled_8985(*mech); }));
+
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985(*mech); }));
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a parked idle poll thread never reads stalled "
+          "(#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    SinkGate8985 gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    start_mechanism_8985(*mech);
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
+        return;
+    REQUIRE(mech->watch("k-8985-idle", absent_unit_params_8985()).has_value());
+    REQUIRE(eventually([&] { return gate.calls.load(std::memory_order_acquire) >= 1; }));
+    // The worker has finished its pass and is parked in poll() for its (long) backstop.
+    REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
+
+    const auto deadline = 200ms * yuzu::test::kSpinScale;
+    set_stall_deadline_8985(*mech, deadline);
+    const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+    int stalled_samples = 0;
+    int samples = 0;
+    while (std::chrono::steady_clock::now() < until) {
+        ++samples;
+        if (mech->stats().stalled)
+            ++stalled_samples;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(samples > 10);
+    CHECK(stalled_samples == 0);
+    CHECK(reads_healthy_8985(*mech));
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a zero stall_deadline control does not reset a "
+          "long deadline to zero (#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    SinkGate8985 gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    set_stall_deadline_8985(*mech, 10s);
+    ServiceMechanismTestControls zero; // every field zero: nothing to apply
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(zero)));
+    gate.arm();
+    start_mechanism_8985(*mech);
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
+        return;
+    REQUIRE(mech->watch("k-8985-zero", absent_unit_params_8985()).has_value());
+    REQUIRE(gate.wait_entered());
+    // The pass is genuinely stuck, but far inside the 10 s deadline: a zero control that reset
+    // the deadline to zero would read stalled here at once.
+    std::this_thread::sleep_for(300ms * yuzu::test::kSpinScale);
+    CHECK_FALSE(mech->stats().stalled);
+    CHECK_FALSE(mech->stats().inert);
+    gate.release();
+}
+
+// The twin of the case above with a LOWERED deadline: together they pin "unchanged" (this one
+// fails if a zero control restores the 180 s default, the one above fails if it writes zero).
+TEST_CASE("Service mechanism (Linux, direct): a zero stall_deadline control leaves a lowered "
+          "deadline in force (#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    SinkGate8985 gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    set_stall_deadline_8985(*mech, 50ms);
+    ServiceMechanismTestControls zero; // every field zero: nothing to apply
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(zero)));
+    gate.arm();
+    start_mechanism_8985(*mech);
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
+        return;
+    REQUIRE(mech->watch("k-8985-zero-low", absent_unit_params_8985()).has_value());
+    REQUIRE(gate.wait_entered());
+    // The pass is stuck: it reads stalled only if the 50 ms deadline is still the one in force.
+    CHECK(eventually([&] { return reads_stalled_8985(*mech); }));
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985(*mech); }));
+}
+
+TEST_CASE("Service mechanism (Linux): a control carrying a Windows-only field is refused, and a "
+          "mechanism that is not the Linux Service mechanism is refused (#8985)",
+          "[spark][mechanism][linux][8985]") {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    {
+        ServiceMechanismTestControls c;
+        c.stall_deadline = 50ms;
+        CHECK(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.probe_hook = [](std::wstring_view) {};
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.probe_lane_cap = 1;
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.health_grace = 1ms;
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.admission_backoff_seed = 1ms;
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.fail_next_wait = true;
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        FakeMechanism fake;
+        ServiceMechanismTestControls c;
+        c.stall_deadline = 50ms;
+        CHECK_FALSE(set_service_test_controls_for_test(fake, std::move(c)));
+    }
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread that died never reads stalled "
+          "(#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([](const std::string&, SparkIncarnation,
+                                           std::chrono::steady_clock::time_point,
+                                           SparkCoverage) { throw std::runtime_error("8985"); }));
+    const auto deadline = 50ms * yuzu::test::kSpinScale;
+    set_stall_deadline_8985(*mech, deadline);
+    start_mechanism_8985(*mech);
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
+        return;
+    REQUIRE(mech->watch("k-8985-dead", absent_unit_params_8985()).has_value());
+    REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    // The pulse Scope closed during unwinding, before the catch block published the death, so a
+    // dead worker's pulse is closed from the moment worker_dead is visible: hold that for three
+    // deadlines (a pulse that was never closed would read stalled after one).
+    const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+    int bad_samples = 0;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto s = mech->stats();
+        if (!(s.worker_dead && s.inert && !s.stalled && !s.boot_inert))
+            ++bad_samples;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(bad_samples == 0);
+}
+
+// ── #8985: a Linux Service poll() failure stops accepting watches and reads inert ───────────
+//
+// The route to a real poll() failure: ::poll returns EINVAL when nfds exceeds the soft
+// RLIMIT_NOFILE. The worker polls two descriptors while the bus is up, so a soft limit of 1,
+// lowered only AFTER start(), the first watch and the first settled report (lowering it before
+// start() takes the boot-inert path instead; 0 makes sd-bus's own poll fail first, which takes
+// the bus-lost path), fails the NEXT poll. The worker is woken by unwatch() of an unknown key.
+// setrlimit is process-wide, so this runs in a hidden CHILD process (the private-bus harness),
+// the window is short, nothing inside it opens a file or a socket, and the limit is restored by
+// an RAII guard on every exit path. The parent checks the child's captured log for the unique
+// "spark_service: poll failed" line: proof this branch, not a bus-lost path, ended the thread.
+//
+// Child report tokens: "R" = armed on the private bus (Poll coverage) before the limit is
+// lowered; "D" = worker_dead, inert and not boot_inert; "W" = a fresh watch() was refused as
+// not started; "Q" = never read stalled past three lowered stall deadlines; "T" = stop()
+// returned. "I" = the mechanism reported inert (no bus reachable).
+#define YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME \
+    "Service 8985 child: poll failure on a private bus then read inert"
+
+namespace {
+/// Lowers ONLY the soft RLIMIT_NOFILE and restores it on every exit path.
+class NofileSoftLimit8985 {
+public:
+    explicit NofileSoftLimit8985(rlim_t soft) {
+        if (::getrlimit(RLIMIT_NOFILE, &saved_) != 0)
+            return;
+        rlimit lowered = saved_;
+        lowered.rlim_cur = soft;
+        lowered_ = ::setrlimit(RLIMIT_NOFILE, &lowered) == 0;
+    }
+    ~NofileSoftLimit8985() {
+        if (lowered_)
+            ::setrlimit(RLIMIT_NOFILE, &saved_);
+    }
+    NofileSoftLimit8985(const NofileSoftLimit8985&) = delete;
+    NofileSoftLimit8985& operator=(const NofileSoftLimit8985&) = delete;
+    [[nodiscard]] bool lowered() const { return lowered_; }
+
+private:
+    rlimit saved_{};
+    bool lowered_{false};
+};
+
+/// Run once in the child BEFORE the limit is lowered. The "nothing opens a descriptor inside the
+/// window" assumption does not hold under -fsanitize=vptr: the first vtable check of a dynamic
+/// type (here the spdlog logger and its sinks, first reached by the worker's poll-failure
+/// spdlog::error) takes the UBSan type-cache miss path, whose IsAccessibleMemoryRange calls
+/// pipe(), and with a soft limit of 1 that CHECK-fails and aborts the child (#8985). One real
+/// call through the same default logger, at the level the worker uses, takes that miss here,
+/// where descriptors are still available; the cache is process-global and keyed by type, so the
+/// worker's later call hits it. A no-op without the sanitizer. The text must not contain the
+/// needle the parent greps for.
+void warm_logger_vptr_cache_8985() {
+    spdlog::error("8985 test: warming the logger type cache before the descriptor limit drops");
+}
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME, "[.][8985-pollfail-child]") {
+    const int report_fd = private_bus_child_report_fd();
+
+    std::atomic<bool> poll_coverage{false};
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([&](const std::string&, SparkIncarnation,
+                                           std::chrono::steady_clock::time_point,
+                                           SparkCoverage c) {
+        if (c == SparkCoverage::Poll)
+            poll_coverage.store(true, std::memory_order_release);
+    }));
+    const auto deadline = 50ms * yuzu::test::kSpinScale;
+    set_stall_deadline_8985(*mech, deadline);
+    start_mechanism_8985(*mech);
+    if (mech->stats().boot_inert) {
+        deaf_child_report(report_fd, "I\n");
+        mech->stop();
+        FAIL("service mechanism reported inert on the private bus");
+    }
+    // The private bus's fake systemd1 owner answers NoSuchUnit, so the unit reads as absent:
+    // Stopped plus Poll coverage.
+    REQUIRE(mech->watch("k-8985-pollfail", absent_unit_params_8985()).has_value());
+    REQUIRE(eventually_8985([&] { return poll_coverage.load(std::memory_order_acquire); }));
+    // The first pass has reported its coverage. reads_healthy is only `!stalled && !inert`, so
+    // it is also true during the first deadline of an active pass; it does not prove the
+    // worker is parked in poll().
+    REQUIRE(eventually_8985([&] { return reads_healthy_8985(*mech); }));
+    deaf_child_report(report_fd, "R\n");
+
+    // The window: nothing here opens a file or a socket, and plain locals carry the results out
+    // so that no assertion machinery runs while the limit is low.
+    bool limit_lowered = false;
+    bool dead = false;
+    SparkMechanismStats seen{};
+    bool refused = false;
+    std::string refusal;
+    bool never_stalled = true;
+    warm_logger_vptr_cache_8985();
+    {
+        NofileSoftLimit8985 limit{1};
+        limit_lowered = limit.lowered();
+        if (limit_lowered) {
+            mech->unwatch("no-such-key"); // wakes the worker; its NEXT poll fails with EINVAL
+            dead = eventually_8985([&] { return mech->stats().worker_dead; });
+            seen = mech->stats();
+            // worker_dead is stored a moment before started_ clears, so poll for the refusal.
+            refused = eventually_8985([&] {
+                auto r = mech->watch("k-8985-fresh", absent_unit_params_8985("fresh"));
+                if (r.has_value())
+                    return false;
+                refusal = r.error();
+                return true;
+            });
+            // A dead worker's pulse is closed: hold "not stalled" past three lowered deadlines
+            // (a pulse never closed on this exit would read stalled after one).
+            const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+            while (std::chrono::steady_clock::now() < until) {
+                if (mech->stats().stalled)
+                    never_stalled = false;
+                std::this_thread::sleep_for(5ms);
+            }
+        }
+    } // the limit is restored here
+
+    REQUIRE(limit_lowered);
+    CHECK(dead);
+    CHECK(seen.worker_dead);
+    CHECK(seen.inert);
+    CHECK_FALSE(seen.boot_inert);
+    CHECK(refused);
+    CHECK(refusal.find("not started") != std::string::npos);
+    CHECK(never_stalled);
+    const auto after = mech->stats();
+    CHECK(after.worker_dead);
+    CHECK(after.inert);
+    CHECK_FALSE(after.boot_inert);
+    CHECK_FALSE(after.stalled);
+    if (dead && seen.worker_dead && seen.inert && !seen.boot_inert)
+        deaf_child_report(report_fd, "D\n");
+    if (refused && refusal.find("not started") != std::string::npos)
+        deaf_child_report(report_fd, "W\n");
+    if (never_stalled)
+        deaf_child_report(report_fd, "Q\n");
+
+    mech->stop(); // must return: the worker is already gone
+    deaf_child_report(report_fd, "T\n");
+    expect_all_stats_false_8985(mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a poll() failure stops accepting watches and "
+          "reads inert, never boot_inert (#8985)",
+          "[spark][mechanism][linux][8985][pollfail]") {
+    // This scenario needs RLIMIT_NOFILE at 1 (poll() fails with EINVAL only when nfds exceeds the
+    // soft limit), and the ASan+UBSan runtime needs file descriptors of its own: UBSan's vptr
+    // check opens a pipe on its first sight of each polymorphic type, so the instrumented child
+    // aborts inside the one-descriptor window (measured, #8985: "CHECK failed:
+    // sanitizer_posix_libcdep.cpp ... pipe(fds)"). Pre-warming one type is not enough because
+    // the worker reaches several more (callbacks, sinks) inside the window. The two requirements
+    // are incompatible, so the case does not run in an address-sanitizer build; ThreadSanitizer
+    // and plain builds run it.
+#if defined(__SANITIZE_ADDRESS__)
+    SKIP("the poll-failure case lowers RLIMIT_NOFILE to 1, which the ASan+UBSan runtime cannot "
+         "tolerate");
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    SKIP("the poll-failure case lowers RLIMIT_NOFILE to 1, which the ASan+UBSan runtime cannot "
+         "tolerate");
+#endif
+#endif
+    const std::string daemon = find_on_path("dbus-daemon");
+    if (daemon.empty())
+        skip_or_fail_dbus("dbus-daemon is not installed: the private-bus poll-failure case needs "
+                          "it");
+    yuzu::test::TempDir scratch("yuzu_test_8985_");
+    std::error_code ec;
+    std::filesystem::create_directories(scratch.path, ec);
+    REQUIRE(!ec);
+    PrivateBus bus(scratch.path, daemon);
+    if (!bus.path_fits())
+        skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus.sock());
+    const std::string child_log = (scratch.path / "child.log").string();
+    REQUIRE(bus.start());
+
+    int rpipe[2];
+    REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
+    yuzu::agent::ScopedFd report_r{rpipe[0]};
+    yuzu::agent::ScopedFd report_w{rpipe[1]};
+    SpawnedChild child{spawn_hidden_case(self_exe(), YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME,
+                                         {"DBUS_SYSTEM_BUS_ADDRESS=" + bus.address()},
+                                         report_w.get(), child_log)};
+    report_w.reset();
+
+    // The child keeps its bus up throughout (nfds must stay 2), so the daemon stays alive until
+    // the child has reported everything it will report.
+    const std::string reports = read_until(report_r.get(), 30000ms, [](const std::string& b) {
+        return b.find('T') != std::string::npos || b.find('I') != std::string::npos;
+    });
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(child_log);
+    INFO("child tokens: " << reports << "\nchild output:\n" << log);
+    CHECK(reports.find('R') != std::string::npos); // armed with Poll coverage before the limit
+    CHECK(reports.find('D') != std::string::npos); // worker_dead, inert, not boot_inert
+    CHECK(reports.find('W') != std::string::npos); // a fresh watch() refused
+    CHECK(reports.find('Q') != std::string::npos); // dead worker never stalled
+    CHECK(reports.find('T') != std::string::npos); // stop() returned
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    // The proof that the poll-failure branch, not a bus-lost path, ended the worker.
+    CHECK(log.find("spark_service: poll failed") != std::string::npos);
+}
+
+// ── #8985: a lost system bus reads inert until a reconnect passes the check ────────────────────
+//
+// A hidden child arms an absent unit on a private bus, with the test-only retry constant
+// (`absent_retry`) lowered so the reopen is attempted within a fraction of a second rather
+// than after the 30 s backstop. The parent kills the daemon (the child must read
+// `backend_down`, hence `inert`, never `worker_dead` or `boot_inert`), then restarts it on the
+// same socket path (the child must read healthy again).
+//
+// Child report tokens: "R" = armed on the private bus and reading healthy; "B" = bus lost:
+// backend_down and inert, not worker_dead, not boot_inert; "C" = recovered: neither
+// backend_down nor inert; "T" = stop() returned. "I" = the mechanism reported inert at start.
+#define YUZU_SPARK_8985_BUSLOSS_CHILD_CASE_NAME \
+    "Service 8985 child: bus lost then recovered on a private bus"
+
+TEST_CASE(YUZU_SPARK_8985_BUSLOSS_CHILD_CASE_NAME, "[.][8985-busloss-child]") {
+    const int report_fd = private_bus_child_report_fd();
+
+    std::atomic<bool> poll_coverage{false};
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([&](const std::string&, SparkIncarnation,
+                                           std::chrono::steady_clock::time_point,
+                                           SparkCoverage c) {
+        if (c == SparkCoverage::Poll)
+            poll_coverage.store(true, std::memory_order_release);
+    }));
+    {
+        // BEFORE the watch: the retry delay is read when the unit is armed.
+        ServiceMechanismTestControls c;
+        c.absent_retry = 300ms;
+        REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    start_mechanism_8985(*mech);
+    if (mech->stats().boot_inert) {
+        deaf_child_report(report_fd, "I\n");
+        mech->stop();
+        FAIL("service mechanism reported inert on the private bus");
+    }
+    REQUIRE(mech->watch("k-8985-busloss", absent_unit_params_8985("bus")).has_value());
+    REQUIRE(eventually_8985([&] { return poll_coverage.load(std::memory_order_acquire); }));
+    REQUIRE(eventually_8985([&] { return reads_healthy_8985(*mech); }));
+    deaf_child_report(report_fd, "R\n");
+
+    // The parent now kills the daemon: the socket hangup wakes the worker (liveness only).
+    const bool lost = eventually_8985(
+        [&] {
+            const auto s = mech->stats();
+            return s.backend_down && s.inert && !s.worker_dead && !s.boot_inert;
+        },
+        10000ms);
+    CHECK(lost);
+    if (lost)
+        deaf_child_report(report_fd, "B\n");
+
+    // The parent now restarts the daemon on the same socket; the next retry reopens the bus.
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto s = mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    const auto after = mech->stats();
+    CHECK_FALSE(after.worker_dead);
+    CHECK_FALSE(after.boot_inert);
+    CHECK_FALSE(after.stalled);
+    if (recovered)
+        deaf_child_report(report_fd, "C\n");
+
+    mech->stop();
+    deaf_child_report(report_fd, "T\n");
+    expect_all_stats_false_8985(mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a lost system bus reads inert until a "
+          "reconnect passes the probe and the re-arm pass (#8985)",
+          "[spark][mechanism][linux][8985][busloss]") {
+    const std::string daemon = find_on_path("dbus-daemon");
+    if (daemon.empty())
+        skip_or_fail_dbus("dbus-daemon is not installed: the private-bus bus-loss case needs it");
+    yuzu::test::TempDir scratch("yuzu_test_8985_");
+    std::error_code ec;
+    std::filesystem::create_directories(scratch.path, ec);
+    REQUIRE(!ec);
+    PrivateBus bus(scratch.path, daemon);
+    if (!bus.path_fits())
+        skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus.sock());
+    const std::string child_log = (scratch.path / "child.log").string();
+    REQUIRE(bus.start());
+
+    int rpipe[2];
+    REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
+    yuzu::agent::ScopedFd report_r{rpipe[0]};
+    yuzu::agent::ScopedFd report_w{rpipe[1]};
+    SpawnedChild child{spawn_hidden_case(self_exe(), YUZU_SPARK_8985_BUSLOSS_CHILD_CASE_NAME,
+                                         {"DBUS_SYSTEM_BUS_ADDRESS=" + bus.address()},
+                                         report_w.get(), child_log)};
+    report_w.reset();
+
+    // 1) Wait for the child to be armed and healthy, then kill the daemon.
+    std::string reports = read_until(report_r.get(), 15000ms, [](const std::string& b) {
+        return b.find('R') != std::string::npos || b.find('I') != std::string::npos;
+    });
+    INFO("child tokens so far: " << reports << "\nchild output:\n" << slurp(child_log));
+    REQUIRE(reports.find('R') != std::string::npos);
+    bus.kill();
+
+    // 2) Wait for the child to read the loss, then bring the daemon back on the same socket.
+    reports += read_until(report_r.get(), 20000ms, [&](const std::string& b) {
+        return (reports + b).find('B') != std::string::npos;
+    });
+    REQUIRE(reports.find('B') != std::string::npos);
+    REQUIRE(bus.restart());
+
+    // 3) The child reports the recovery and then that stop() returned.
+    reports += read_until(report_r.get(), 70000ms, [&](const std::string& b) {
+        return (reports + b).find('T') != std::string::npos;
+    });
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(child_log);
+    INFO("child tokens: " << reports << "\nchild output:\n" << log);
+    CHECK(reports.find('R') != std::string::npos); // armed and healthy
+    CHECK(reports.find('B') != std::string::npos); // backend_down and inert after the daemon died
+    CHECK(reports.find('C') != std::string::npos); // healthy again after the daemon came back
+    CHECK(reports.find('T') != std::string::npos); // stop() returned
+    // One outage, one recovery: the reconnect line is logged exactly once (HP-1).
+    std::size_t reconnected_lines = 0;
+    for (auto at = log.find("system bus reconnected"); at != std::string::npos;
+         at = log.find("system bus reconnected", at + 1))
+        ++reconnected_lines;
+    CHECK(reconnected_lines == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+// ── #8985: reopening the system bus is paced, and the clear is not vacuous ───────────────────
+//
+// Two hidden children on a private bus, each with `absent_retry` lowered to 200 ms BEFORE the
+// watch (the retry delay is read when the unit is armed).
+//
+// Pacing (UP-1/CA-1): while the daemon stays dead, a failed reopen must advance every unit's
+// backstop so the next attempt is one absent_retry away. Before the fix the backstop of an armed
+// unit stayed in the past and the worker retried the reopen in a tight loop, about one full core.
+// The child measures CLOCK_PROCESS_CPUTIME_ID against wall time over a window of 7.5 retry
+// periods; the child process holds only the test thread (asleep) and the mechanism worker.
+// Tokens: "R" armed and healthy; "B" bus lost (backend_down, inert); "K" CPU/wall < 0.5 (paced);
+// "S" CPU/wall >= 0.5 (spinning); "T" stop() returned; "I" inert at start.
+//
+// Zero-unit recovery (UP-2): a pin that a reopen with nothing to re-arm still recovers. The unit
+// is unwatched while the bus is down (zero units, so the re-arm pass has nothing to find), then
+// the daemon returns: `backend_down` clears and the "system bus reconnected" line is logged
+// exactly then. Tokens: "R", "B", "U" unit unwatched while down, "C" recovered, "T", "I".
+// This case does NOT prove the probe. The probe's NoOwner branch is driven by the no-owner cases
+// further down; its NoAnswer branch (a connection that accepts and then fails every call) cannot
+// be produced with a stock dbus-daemon, so it is argued by reading, not driven.
+#define YUZU_SPARK_8985_PACING_CHILD_CASE_NAME \
+    "Service 8985 child: reopen retries are paced while the bus stays down"
+#define YUZU_SPARK_8985_ZEROUNIT_CHILD_CASE_NAME \
+    "Service 8985 child: a reopen with zero units recovers and logs the reconnect"
+
+namespace {
+/// What a child case saw from one mechanism: emits, fault edges, and the coverage values.
+struct Observed8985 {
+    std::mutex mu;
+    std::vector<std::pair<std::string, SparkData>> emits;
+    std::vector<std::tuple<std::string, bool, std::string>> faults;
+    std::atomic<bool> poll{false};
+    std::atomic<bool> none{false};
+
+    std::size_t emit_count() {
+        std::lock_guard lk(mu);
+        return emits.size();
+    }
+    bool fault_edge(bool faulted, std::string_view reason_part = {}) {
+        std::lock_guard lk(mu);
+        for (const auto& [k, f, r] : faults)
+            if (f == faulted && r.find(reason_part) != std::string::npos)
+                return true;
+        return false;
+    }
+};
+} // namespace
+
+namespace {
+double process_cpu_seconds_8985() {
+    timespec ts{};
+    ::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) / 1e9;
+}
+
+/// The mechanism, armed on one absent unit with absent_retry lowered, reading healthy.
+struct ReopenChild8985 {
+    std::atomic<bool> poll_coverage{false};
+    Observed8985 obs; // declared before `mech`: the worker's callbacks use it until stop()
+    std::unique_ptr<ISparkMechanism> mech;
+    int report_fd{-1};
+
+    /// Returns after "R" was reported. Reports "I" and fails when the bus is unreachable. The
+    /// watched unit is the absent one unless `params` names another.
+    void arm_and_report(const char* key, std::optional<SparkParams> params = std::nullopt) {
+        report_fd = private_bus_child_report_fd();
+        mech = make_service_mechanism();
+        REQUIRE(mech);
+        REQUIRE(mech->set_established_sink([this](const std::string&, SparkIncarnation,
+                                                  std::chrono::steady_clock::time_point,
+                                                  SparkCoverage c) {
+            if (c == SparkCoverage::Poll)
+                poll_coverage.store(true, std::memory_order_release);
+            else if (c == SparkCoverage::None)
+                obs.none.store(true, std::memory_order_release);
+        }));
+        ServiceMechanismTestControls c;
+        c.absent_retry = 200ms;
+        REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+        mech->start(
+            [this](const std::string& k, SparkData d) {
+                std::lock_guard lk(obs.mu);
+                obs.emits.emplace_back(k, std::move(d));
+            },
+            [this](const std::string& k, bool f, std::string_view r) {
+                std::lock_guard lk(obs.mu);
+                obs.faults.emplace_back(k, f, std::string{r});
+            });
+        if (mech->stats().boot_inert) {
+            deaf_child_report(report_fd, "I\n");
+            mech->stop();
+            FAIL("service mechanism reported inert on the private bus");
+        }
+        REQUIRE(mech->watch(key, params ? *params : absent_unit_params_8985("reopen")).has_value());
+        REQUIRE(eventually_8985([&] { return poll_coverage.load(std::memory_order_acquire); }));
+        REQUIRE(eventually_8985([&] { return reads_healthy_8985(*mech); }));
+        deaf_child_report(report_fd, "R\n");
+    }
+
+    /// True once the daemon's death reads as a lost bus; reports "B".
+    bool await_lost() {
+        const bool lost = eventually_8985(
+            [&] {
+                const auto s = mech->stats();
+                return s.backend_down && s.inert && !s.worker_dead && !s.boot_inert;
+            },
+            10000ms);
+        if (lost)
+            deaf_child_report(report_fd, "B\n");
+        return lost;
+    }
+};
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_PACING_CHILD_CASE_NAME, "[.][8985-pacing-child]") {
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-pacing");
+
+    REQUIRE(ch.await_lost());
+    // Settle past one full retry period, so any backstop left over from before the loss has
+    // expired: a tight loop, if there is one, is running by now.
+    std::this_thread::sleep_for(400ms);
+    const auto wall0 = std::chrono::steady_clock::now();
+    const double cpu0 = process_cpu_seconds_8985();
+    std::this_thread::sleep_for(1500ms);
+    const double cpu1 = process_cpu_seconds_8985();
+    const auto wall1 = std::chrono::steady_clock::now();
+    const double wall_s = std::chrono::duration<double>(wall1 - wall0).count();
+    const double ratio = (cpu1 - cpu0) / wall_s;
+    std::fprintf(stderr, "8985 pacing: cpu=%.4f s wall=%.4f s ratio=%.4f\n", cpu1 - cpu0, wall_s,
+                 ratio);
+    std::fflush(stderr);
+    // The bus must have stayed down for the whole window, or the ratio proves nothing.
+    CHECK(ch.mech->stats().backend_down);
+    CHECK(ratio < 0.5); // paced: a handful of failed connects; a tight loop reads about 1.0
+    deaf_child_report(ch.report_fd, ratio < 0.5 ? "K\n" : "S\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+TEST_CASE(YUZU_SPARK_8985_ZEROUNIT_CHILD_CASE_NAME, "[.][8985-zerounit-child]") {
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-zerounit");
+
+    REQUIRE(ch.await_lost());
+    // Zero units while the bus is down: the re-arm pass after the reopen has nothing to check.
+    ch.mech->unwatch("k-8985-zerounit");
+    // The worker handles the removal on its next wake (the eventfd), long before this ends.
+    std::this_thread::sleep_for(500ms * yuzu::test::kSpinScale);
+    deaf_child_report(ch.report_fd, "U\n");
+
+    // The parent now restarts the daemon on the same socket; the next retry reopens the bus.
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto s = ch.mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    const auto after = ch.mech->stats();
+    CHECK_FALSE(after.worker_dead);
+    CHECK_FALSE(after.boot_inert);
+    CHECK_FALSE(after.stalled);
+    if (recovered)
+        deaf_child_report(ch.report_fd, "C\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+namespace {
+/// Parent-side rig shared by the reopen cases: a private daemon, the report pipe and the child.
+struct ReopenRig8985 {
+    yuzu::test::TempDir scratch{"yuzu_test_8985_"};
+    std::unique_ptr<PrivateBus> bus;
+    std::string child_log;
+    yuzu::agent::ScopedFd report_r;
+    SpawnedChild child;
+    std::string reports;
+    /// Set before start(): the fake owner's served-unit prefix and held-LoadUnit unit
+    /// (PrivateBus::set_fake_units).
+    std::string fake_active_prefix;
+    std::string fake_drop_unit;
+
+    void start(const char* child_case, bool with_systemd1 = true,
+               std::vector<std::string> extra_env = {}) {
+        const std::string daemon = find_on_path("dbus-daemon");
+        if (daemon.empty())
+            skip_or_fail_dbus("dbus-daemon is not installed: the private-bus reopen case needs it");
+        std::error_code ec;
+        std::filesystem::create_directories(scratch.path, ec);
+        REQUIRE(!ec);
+        bus = std::make_unique<PrivateBus>(scratch.path, daemon, with_systemd1);
+        bus->set_fake_units(fake_active_prefix, fake_drop_unit);
+        if (!bus->path_fits())
+            skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus->sock());
+        child_log = (scratch.path / "child.log").string();
+        REQUIRE(bus->start());
+        int rpipe[2];
+        REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
+        report_r.reset(rpipe[0]);
+        yuzu::agent::ScopedFd report_w{rpipe[1]};
+        extra_env.push_back("DBUS_SYSTEM_BUS_ADDRESS=" + bus->address());
+        child.adopt(spawn_hidden_case(self_exe(), child_case, extra_env, report_w.get(),
+                                      child_log));
+        report_w.reset();
+    }
+
+    /// Reads until `token` shows up or `bound` passes; `reports` accumulates everything read.
+    bool await(char token, std::chrono::milliseconds bound) {
+        reports += read_until(report_r.get(), bound, [&](const std::string& b) {
+            return (reports + b).find(token) != std::string::npos;
+        });
+        return reports.find(token) != std::string::npos;
+    }
+};
+} // namespace
+
+TEST_CASE("Service mechanism (Linux, private bus): a dead bus is retried every absent_retry, not "
+          "in a tight loop (#8985)",
+          "[spark][mechanism][linux][8985][reopen]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_PACING_CHILD_CASE_NAME);
+    REQUIRE(rig.await('R', 15000ms));
+    rig.bus->kill(); // the daemon stays dead for the whole case
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('B') != std::string::npos);
+    CHECK(rig.reports.find('K') != std::string::npos); // CPU/wall under 0.5
+    CHECK(rig.reports.find('S') == std::string::npos); // not spinning
+    CHECK(rig.reports.find('T') != std::string::npos);
+    // The daemon stayed down for the child's whole 1.9 s window, at least 5 retry periods of
+    // 200 ms, so several reopens failed; the operator still reads exactly ONE info line for the
+    // outage (the failed reopens themselves log at debug).
+    std::size_t failed_lines = 0;
+    for (auto at = log.find("system bus reopen failed"); at != std::string::npos;
+         at = log.find("system bus reopen failed", at + 1))
+        ++failed_lines;
+    CHECK(failed_lines == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a reopen with zero units recovers, clearing "
+          "backend_down, and logs the reconnect exactly once (#8985)",
+          "[spark][mechanism][linux][8985][reopen]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_ZEROUNIT_CHILD_CASE_NAME);
+    REQUIRE(rig.await('R', 15000ms));
+    rig.bus->kill();
+    REQUIRE(rig.await('B', 20000ms));
+    REQUIRE(rig.await('U', 20000ms)); // the unit is unwatched while the bus is down
+    // Nothing has reconnected yet: the line must not exist before the daemon is back.
+    const std::string before = slurp(rig.child_log);
+    CHECK(before.find("system bus reconnected") == std::string::npos);
+    REQUIRE(rig.bus->restart());
+    rig.await('T', 70000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('C') != std::string::npos); // recovered with zero units
+    CHECK(rig.reports.find('T') != std::string::npos);
+    std::size_t lines = 0;
+    for (auto at = log.find("system bus reconnected"); at != std::string::npos;
+         at = log.find("system bus reconnected", at + 1))
+        ++lines;
+    CHECK(lines == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+// ── #8985: a system bus with no org.freedesktop.systemd1 owner is not capable ─────────────────
+//
+// A bus that answers but has no systemd on it cannot serve a Service spark: every unit would read
+// Stopped (absent) for ever, and `service` would be advertised as a capability. The worker asks
+// the bus daemon whether org.freedesktop.systemd1 has an owner as its first act and on every
+// reopen; no owner (or no answer) is a bus fault, retried every absent_retry, never boot-inert,
+// so a boot race or a systemd that starts late heals. Three hidden children on a private bus
+// whose fake systemd1 owner the parent controls.
+//
+// No owner at start: start() returns promptly (it makes no bus call), the mechanism reads inert
+// and backend_down but not boot_inert, a watch() is accepted and its key is faulted, never
+// reported Stopped, and when the owner appears the bus is accepted, the key arms and coverage
+// returns. Tokens: "N" backend_down and inert, not boot_inert, start() prompt; "W" a watch was
+// accepted; "F" the key was faulted with the bus-lost reason; "H" down, inert and no Stopped
+// across the whole no-owner window; "C" recovered; "P" Poll coverage and the key's Stopped
+// returned and the fault cleared; "T" stop() returned and every stat cleared.
+//
+// On reopen (no owner): the daemon returns WITHOUT an owner, so the reopened connection answers
+// but is not accepted: the mechanism stays down and inert, retrying every absent_retry, until the
+// owner returns. The parent drives the phases through marker files in the scratch directory
+// (YUZU_8985_GATE_DIR); the child has no other channel from the parent. Tokens: "R" armed and
+// healthy, "B" bus lost, "H" backend_down and inert held across the whole no-owner window,
+// "C" recovered once the owner returned, "P" Poll coverage returned, "T" stop() returned.
+//
+// Owner lost on a live connection (the daemon stays up): the unit's next resolve reads
+// ServiceUnknown, which is a bus fault, never the unit's absence, so no Stopped is fabricated.
+// Tokens as for the reopen case.
+//
+// The same loss met by the STATE read (read_state, not resolve_path): the fake owner serves two
+// units as loaded and active, and holds back its LoadUnit answer for the second until it has
+// released the org.freedesktop.systemd1 name, so the state read that follows finds no owner. The
+// bus answers ServiceUnknown, which must be a bus fault: reading it as the unit's absence would
+// fabricate a Stopped for the key. Tokens: "R" the first unit armed and Running with Poll
+// coverage, "B" backend_down and inert after the second watch, "H" held with no Stopped (and no
+// emit for the second key) across one second, "C" recovered once the parent restarted the owner,
+// "P" Poll coverage and the fault cleared and both keys Running, "T" stop() returned.
+#define YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME \
+    "Service 8985 child: no systemd1 owner at start reads as a bus fault and self-heals"
+#define YUZU_SPARK_8985_REOPEN_NOOWNER_CHILD_CASE_NAME \
+    "Service 8985 child: a reopened bus with no systemd1 owner stays down until one appears"
+#define YUZU_SPARK_8985_READSTATE_CHILD_CASE_NAME \
+    "Service 8985 child: an owner that vanishes before a state read is a bus fault"
+#define YUZU_SPARK_8985_OWNERLOSS_CHILD_CASE_NAME \
+    "Service 8985 child: a systemd1 owner lost on a live connection is a bus fault"
+
+TEST_CASE(YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME, "[.][8985-noowner-child]") {
+    const int report_fd = private_bus_child_report_fd();
+    Observed8985 obs; // outlives the mechanism: its callbacks run on the worker until stop()
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([&obs](const std::string&, SparkIncarnation,
+                                              std::chrono::steady_clock::time_point,
+                                              SparkCoverage c) {
+        (c == SparkCoverage::Poll ? obs.poll : obs.none).store(true, std::memory_order_release);
+    }));
+    ServiceMechanismTestControls c;
+    c.absent_retry = 200ms;
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+
+    // start() makes no bus call, so it returns promptly whether or not systemd is on the bus.
+    const auto t0 = std::chrono::steady_clock::now();
+    mech->start(
+        [&obs](const std::string& k, SparkData d) {
+            std::lock_guard lk(obs.mu);
+            obs.emits.emplace_back(k, std::move(d));
+        },
+        [&obs](const std::string& k, bool f, std::string_view r) {
+            std::lock_guard lk(obs.mu);
+            obs.faults.emplace_back(k, f, std::string{r});
+        });
+    const auto took = std::chrono::steady_clock::now() - t0;
+    CHECK(took < std::chrono::milliseconds{1000} * yuzu::test::kSpinScale);
+
+    // The worker's first probe finds no owner: a bus fault, not a boot-inert mechanism.
+    const bool down = eventually_8985([&] {
+        const auto s = mech->stats();
+        return s.backend_down && s.inert;
+    });
+    const auto s = mech->stats();
+    CHECK(down);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.worker_dead);
+    CHECK_FALSE(s.stalled);
+    if (down && !s.boot_inert && !s.worker_dead && !s.stalled)
+        deaf_child_report(report_fd, "N\n");
+
+    // A watch is accepted (a late systemd is expected to appear) and its key is faulted at once.
+    const auto r = mech->watch("k-8985-noowner", absent_unit_params_8985("noowner"));
+    CHECK(r.has_value());
+    if (r.has_value())
+        deaf_child_report(report_fd, "W\n");
+    REQUIRE(r.has_value());
+    const bool faulted =
+        eventually_8985([&] { return obs.fault_edge(true, "system bus lost"); });
+    CHECK(faulted);
+    if (faulted)
+        deaf_child_report(report_fd, "F\n");
+
+    // Held for at least three retry periods: still down and inert, and no Stopped is invented.
+    const auto until = std::chrono::steady_clock::now() + 700ms * yuzu::test::kSpinScale;
+    bool held = true;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto h = mech->stats();
+        if (!(h.backend_down && h.inert && !h.boot_inert && !h.worker_dead))
+            held = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(held);
+    CHECK(obs.emit_count() == 0);
+    CHECK_FALSE(obs.poll.load(std::memory_order_acquire));
+    if (held && obs.emit_count() == 0)
+        deaf_child_report(report_fd, "H\n");
+
+    // The owner appears (the parent starts it after "H"): the next retry accepts the bus.
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto h = mech->stats();
+            return !h.backend_down && !h.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    if (recovered)
+        deaf_child_report(report_fd, "C\n");
+    const bool back = eventually_8985(
+        [&] {
+            return obs.poll.load(std::memory_order_acquire) && obs.emit_count() == 1 &&
+                   obs.fault_edge(false);
+        },
+        20000ms);
+    CHECK(back);
+    if (back)
+        deaf_child_report(report_fd, "P\n");
+
+    mech->stop();
+    deaf_child_report(report_fd, "T\n");
+    expect_all_stats_false_8985(mech->stats());
+}
+
+namespace {
+/// Waits (bounded) for the parent's marker file `name` in the gate directory.
+bool await_gate_8985(const char* name, std::chrono::milliseconds bound) {
+    const char* dir = std::getenv("YUZU_8985_GATE_DIR");
+    if (dir == nullptr)
+        return false;
+    const auto path = std::filesystem::path{dir} / name;
+    return eventually_8985(
+        [&] {
+            std::error_code ec;
+            return std::filesystem::exists(path, ec);
+        },
+        bound);
+}
+
+/// Creates the marker file the child waits for.
+void open_gate_8985(const std::filesystem::path& dir, const char* name) {
+    std::ofstream f(dir / name, std::ios::binary | std::ios::trunc);
+    REQUIRE(f.good());
+}
+
+std::size_t count_lines_8985(const std::string& log, std::string_view needle) {
+    std::size_t n = 0;
+    for (auto at = log.find(needle); at != std::string::npos; at = log.find(needle, at + 1))
+        ++n;
+    return n;
+}
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_REOPEN_NOOWNER_CHILD_CASE_NAME, "[.][8985-reopen-noowner-child]") {
+    spdlog::set_level(spdlog::level::debug); // each failed reopen attempt names its cause at debug
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-reopen-noowner");
+    REQUIRE(ch.await_lost());
+
+    // The daemon is back with no owner once the parent opens the first gate.
+    REQUIRE(await_gate_8985("daemon_back", 30000ms));
+    ch.poll_coverage.store(false, std::memory_order_release);
+    // At least three retry periods of 200 ms: the mechanism must read down and inert throughout.
+    const auto until = std::chrono::steady_clock::now() + 1200ms * yuzu::test::kSpinScale;
+    bool held = true;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto s = ch.mech->stats();
+        if (!(s.backend_down && s.inert && !s.worker_dead && !s.boot_inert))
+            held = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(held);
+    CHECK_FALSE(ch.poll_coverage.load(std::memory_order_acquire));
+    if (held)
+        deaf_child_report(ch.report_fd, "H\n");
+
+    // The owner returns when the parent opens the second gate: the next retry accepts the bus.
+    REQUIRE(await_gate_8985("owner_back", 30000ms));
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto s = ch.mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    if (recovered)
+        deaf_child_report(ch.report_fd, "C\n");
+    const bool covered =
+        eventually_8985([&] { return ch.poll_coverage.load(std::memory_order_acquire); }, 20000ms);
+    CHECK(covered);
+    if (covered)
+        deaf_child_report(ch.report_fd, "P\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): no systemd1 owner at start reads as a bus "
+          "fault, faults a watch, and self-heals when the owner appears (#8985)",
+          "[spark][mechanism][linux][8985][noowner]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME, /*with_systemd1=*/false);
+    REQUIRE(rig.await('H', 30000ms));
+    // The first failure was the no-owner one: the once-per-outage info line names that reason.
+    const std::string before = slurp(rig.child_log);
+    CHECK(count_lines_8985(before, "system bus reopen failed (no org.freedesktop.systemd1 owner") ==
+          1);
+    CHECK(count_lines_8985(before, "system bus reconnected") == 0);
+    REQUIRE(rig.bus->start_systemd1()); // systemd registers late
+    rig.await('T', 70000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    for (const char t : {'N', 'W', 'F', 'H', 'C', 'P', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    // One outage, one info line, one recovery.
+    CHECK(count_lines_8985(log, "system bus reopen failed") == 1);
+    CHECK(count_lines_8985(log, "system bus reconnected") == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a reopened bus with no systemd1 owner stays "
+          "down and inert until an owner appears (#8985)",
+          "[spark][mechanism][linux][8985][reopen][noowner]") {
+    ReopenRig8985 rig;
+    // The gate directory is the rig's own scratch directory, which exists before the child runs.
+    rig.start(YUZU_SPARK_8985_REOPEN_NOOWNER_CHILD_CASE_NAME, /*with_systemd1=*/true,
+              {"YUZU_8985_GATE_DIR=" + rig.scratch.path.string()});
+    REQUIRE(rig.await('R', 15000ms));
+    rig.bus->kill(); // the daemon and the owner both go
+    REQUIRE(rig.await('B', 20000ms));
+    REQUIRE(rig.bus->restart_daemon_only()); // the daemon is back, with no systemd1 owner
+    open_gate_8985(rig.scratch.path, "daemon_back");
+    REQUIRE(rig.await('H', 30000ms));
+    // The no-owner window is over: nothing has reconnected yet.
+    const std::string before = slurp(rig.child_log);
+    CHECK(count_lines_8985(before, "system bus reconnected") == 0);
+    REQUIRE(rig.bus->start_systemd1()); // the owner returns
+    open_gate_8985(rig.scratch.path, "owner_back");
+    rig.await('T', 70000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    for (const char t : {'R', 'B', 'H', 'C', 'P', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    // The no-owner window held at least three retry periods, so at least three attempts were
+    // refused for that reason. Each attempt is one DEBUG line naming the cause; the needle
+    // names that line only, because the once-per-outage info line can carry the same reason
+    // (when the first failed attempt of the outage was this one) and would then count twice.
+    CHECK(count_lines_8985(before, "system bus reopen attempt failed (no org.freedesktop.systemd1 "
+                                   "owner on the system bus)") >= 3);
+    // One outage, one info line, one recovery.
+    CHECK(count_lines_8985(log, "system bus reopen failed") == 1);
+    CHECK(count_lines_8985(log, "system bus reconnected") == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE(YUZU_SPARK_8985_OWNERLOSS_CHILD_CASE_NAME, "[.][8985-ownerloss-child]") {
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-ownerloss");
+    // The unit's own Stopped (the fake answers NoSuchUnit) has been reported once.
+    REQUIRE(eventually_8985([&] { return ch.obs.emit_count() == 1; }));
+
+    // The parent stops the fake owner; the daemon stays up. The next resolve reads
+    // ServiceUnknown, which must be a bus fault and not the unit's absence.
+    REQUIRE(ch.await_lost());
+    ch.poll_coverage.store(false, std::memory_order_release);
+    CHECK(ch.obs.fault_edge(true, "system bus lost"));
+    const auto until = std::chrono::steady_clock::now() + 1000ms * yuzu::test::kSpinScale;
+    bool held = true;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto s = ch.mech->stats();
+        if (!(s.backend_down && s.inert && !s.worker_dead && !s.boot_inert))
+            held = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(held);
+    // No Stopped was reported again, and no Poll coverage came back while the owner was gone.
+    CHECK(ch.obs.emit_count() == 1);
+    CHECK_FALSE(ch.poll_coverage.load(std::memory_order_acquire));
+    if (held)
+        deaf_child_report(ch.report_fd, "H\n");
+
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto s = ch.mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    if (recovered)
+        deaf_child_report(ch.report_fd, "C\n");
+    const bool covered = eventually_8985(
+        [&] {
+            return ch.poll_coverage.load(std::memory_order_acquire) && ch.obs.fault_edge(false);
+        },
+        20000ms);
+    CHECK(covered);
+    if (covered)
+        deaf_child_report(ch.report_fd, "P\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a systemd1 owner lost on a live connection is a "
+          "bus fault, not unit absence, and recovers when the owner returns (#8985)",
+          "[spark][mechanism][linux][8985][ownerloss]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_OWNERLOSS_CHILD_CASE_NAME);
+    REQUIRE(rig.await('R', 15000ms));
+    rig.bus->stop_systemd1(); // the daemon stays up: only the owner of the name goes
+    REQUIRE(rig.await('B', 20000ms));
+    REQUIRE(rig.await('H', 30000ms));
+    const std::string before = slurp(rig.child_log);
+    CHECK(count_lines_8985(before, "system bus reconnected") == 0);
+    REQUIRE(rig.bus->start_systemd1()); // the owner returns
+    rig.await('T', 70000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    for (const char t : {'R', 'B', 'H', 'C', 'P', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    // One outage, one info line (naming the missing owner), one recovery.
+    CHECK(count_lines_8985(log, "system bus reopen failed (no org.freedesktop.systemd1 owner") ==
+          1);
+    CHECK(count_lines_8985(log, "system bus reconnected") == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+namespace {
+/// The units the [readstate] fake owner serves as active (prefix) and the one it drops the name on.
+constexpr const char* kReadstateUnitA8985 = "yuzu-active-8985-a.service";
+constexpr const char* kReadstateUnitB8985 = "yuzu-active-8985-b.service";
+constexpr const char* kReadstatePrefix8985 = "yuzu-active-8985-";
+
+/// How many emits `obs` holds for `key`, optionally only those carrying `state`.
+std::size_t count_emits_8985(Observed8985& obs, std::string_view key,
+                             std::optional<ServiceRunState> state = std::nullopt) {
+    std::lock_guard lk(obs.mu);
+    std::size_t n = 0;
+    for (const auto& [k, d] : obs.emits)
+        if (k == key && (!state || std::get<ServiceSparkData>(d).state == *state))
+            ++n;
+    return n;
+}
+
+std::size_t count_state_emits_8985(Observed8985& obs, ServiceRunState state) {
+    std::lock_guard lk(obs.mu);
+    std::size_t n = 0;
+    for (const auto& e : obs.emits)
+        if (std::get<ServiceSparkData>(e.second).state == state)
+            ++n;
+    return n;
+}
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_READSTATE_CHILD_CASE_NAME, "[.][8985-readstate-child]") {
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-rs-a", SparkParams{ServiceSparkParams{kReadstateUnitA8985}});
+    // The first unit reads Running through the unit object's ActiveState (an active unit is a
+    // positive control: the fake's state-read answer is what the classification is judged on).
+    REQUIRE(eventually_8985([&] {
+        return count_emits_8985(ch.obs, "k-8985-rs-a", ServiceRunState::Running) == 1;
+    }));
+    CHECK(count_state_emits_8985(ch.obs, ServiceRunState::Stopped) == 0);
+
+    // The second unit: the fake releases the name before it answers LoadUnit, so the state read
+    // that follows meets a destination with no owner (ServiceUnknown).
+    REQUIRE(ch.mech->watch("k-8985-rs-b", SparkParams{ServiceSparkParams{kReadstateUnitB8985}})
+                .has_value());
+    REQUIRE(ch.await_lost());
+    ch.poll_coverage.store(false, std::memory_order_release);
+    CHECK(ch.obs.fault_edge(true, "system bus lost"));
+    const auto until = std::chrono::steady_clock::now() + 1000ms * yuzu::test::kSpinScale;
+    bool held = true;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto s = ch.mech->stats();
+        if (!(s.backend_down && s.inert && !s.worker_dead && !s.boot_inert))
+            held = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(held);
+    // No Stopped for either key, nothing at all for the second, and no Poll coverage.
+    CHECK(count_state_emits_8985(ch.obs, ServiceRunState::Stopped) == 0);
+    CHECK(count_emits_8985(ch.obs, "k-8985-rs-b") == 0);
+    CHECK(count_emits_8985(ch.obs, "k-8985-rs-a") == 1);
+    CHECK_FALSE(ch.poll_coverage.load(std::memory_order_acquire));
+    if (held)
+        deaf_child_report(ch.report_fd, "H\n");
+
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto s = ch.mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    if (recovered)
+        deaf_child_report(ch.report_fd, "C\n");
+    const bool covered = eventually_8985(
+        [&] {
+            return ch.poll_coverage.load(std::memory_order_acquire) && ch.obs.fault_edge(false) &&
+                   count_emits_8985(ch.obs, "k-8985-rs-b", ServiceRunState::Running) == 1;
+        },
+        20000ms);
+    CHECK(covered);
+    // The first key's Running is the same edge: reported once, never again, never Stopped.
+    CHECK(count_emits_8985(ch.obs, "k-8985-rs-a") == 1);
+    CHECK(count_state_emits_8985(ch.obs, ServiceRunState::Stopped) == 0);
+    if (covered)
+        deaf_child_report(ch.report_fd, "P\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a systemd1 owner that vanishes before a state "
+          "read is a bus fault, not unit absence, and recovers when the owner returns (#8985)",
+          "[spark][mechanism][linux][8985][ownerloss][readstate]") {
+    ReopenRig8985 rig;
+    rig.fake_active_prefix = kReadstatePrefix8985;
+    rig.fake_drop_unit = kReadstateUnitB8985;
+    rig.start(YUZU_SPARK_8985_READSTATE_CHILD_CASE_NAME);
+    REQUIRE(rig.await('R', 15000ms));
+    REQUIRE(rig.await('B', 20000ms));
+    REQUIRE(rig.await('H', 30000ms));
+    const std::string before = slurp(rig.child_log);
+    CHECK(count_lines_8985(before, "system bus reconnected") == 0);
+    // The fake gave the name up itself; the parent reaps it and brings a fresh owner that no
+    // longer drops the name.
+    rig.bus->stop_systemd1();
+    rig.bus->set_fake_units(kReadstatePrefix8985);
+    REQUIRE(rig.bus->start_systemd1());
+    rig.await('T', 70000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    for (const char t : {'R', 'B', 'H', 'C', 'P', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    // The classification reached the state read: the second unit's LoadUnit succeeded (the
+    // fake answered it), so the fault came from the ActiveState read, not from resolving.
+    CHECK(count_lines_8985(log, "LoadUnit") == 0);
+    CHECK(count_lines_8985(log, "ActiveState read transient error") >= 1);
+    // One outage, one info line, one recovery.
+    CHECK(count_lines_8985(log, "system bus reopen failed") == 1);
+    CHECK(count_lines_8985(log, "system bus reconnected") == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+// ── #8985: a second start() never disturbs a running, boot-inert or dead mechanism ───────────
+//
+// The Linux worker has three death exits (the two run() catch blocks and the poll() failure) and
+// each clears started_. A second start() after one of them used to fall through: it opened a
+// second bus and eventfd over the held ones and move-assigned thread_ over a joinable thread,
+// which is std::terminate(). A hidden child runs the three situations in turn (a terminate would
+// take the whole test process down, hence the child). Tokens: "H" start() twice on a healthy
+// mechanism left descriptors and threads alone and kept the first callbacks; "R" the death
+// mechanism is armed with Poll coverage; "D" its poll() failed (worker_dead, inert, not
+// boot_inert); "S" a second start() with fresh callbacks changed no descriptor count and left
+// the death standing; "A" after stop() a start() works again and delivers to the fresh
+// callbacks; "N" start() twice on a boot-inert mechanism left everything alone; "T" done;
+// "I" the private bus was unreachable.
+#define YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME \
+    "Service 8985 child: a second start() leaves running inert and dead mechanisms alone"
+
+namespace {
+/// Counts emits; the Stopped emit of an absent unit is how a case sees a callback is live.
+struct EmitCount8985 {
+    std::atomic<int> n{0};
+    SparkEmitFn fn() {
+        return [this](const std::string&, SparkData) { n.fetch_add(1, std::memory_order_relaxed); };
+    }
+};
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME, "[.][8985-restart-child]") {
+    const int report_fd = private_bus_child_report_fd();
+    const auto no_fault = [](const std::string&, bool, std::string_view) {};
+
+    // 1) Healthy: a repeat start() is a no-op and the first callbacks stay installed.
+    {
+        // Declared before the mechanism: its destructor (stop()) must run first.
+        EmitCount8985 first;
+        EmitCount8985 second;
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        mech->start(first.fn(), no_fault);
+        if (mech->stats().boot_inert) {
+            deaf_child_report(report_fd, "I\n");
+            mech->stop();
+            FAIL("service mechanism reported inert on the private bus");
+        }
+        const auto fds = linux_fd_count();
+        const auto threads = settled_linux_thread_count();
+        mech->start(second.fn(), no_fault);
+        CHECK(linux_fd_count() == fds);
+        CHECK(linux_thread_count() == threads);
+        expect_all_stats_false_8985(mech->stats());
+        REQUIRE(mech->watch("k-8985-restart-h", absent_unit_params_8985("rh")).has_value());
+        REQUIRE(eventually_8985([&] { return first.n.load(std::memory_order_relaxed) >= 1; }));
+        CHECK(second.n.load(std::memory_order_relaxed) == 0);
+        mech->stop();
+        deaf_child_report(report_fd, "H\n");
+    }
+
+    // 2) Dead by a poll() failure (the RLIMIT route of the poll-failure case), then start().
+    {
+        std::atomic<bool> poll_coverage{false};
+        EmitCount8985 first;
+        EmitCount8985 fresh;
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        REQUIRE(mech->set_established_sink([&](const std::string&, SparkIncarnation,
+                                               std::chrono::steady_clock::time_point,
+                                               SparkCoverage c) {
+            if (c == SparkCoverage::Poll)
+                poll_coverage.store(true, std::memory_order_release);
+        }));
+        mech->start(first.fn(), no_fault);
+        REQUIRE_FALSE(mech->stats().boot_inert);
+        REQUIRE(mech->watch("k-8985-restart-d", absent_unit_params_8985("rd")).has_value());
+        REQUIRE(eventually_8985([&] { return poll_coverage.load(std::memory_order_acquire); }));
+        REQUIRE(eventually_8985([&] { return reads_healthy_8985(*mech); }));
+        deaf_child_report(report_fd, "R\n");
+
+        warm_logger_vptr_cache_8985();
+        bool limit_lowered = false;
+        bool dead = false;
+        {
+            NofileSoftLimit8985 limit{1};
+            limit_lowered = limit.lowered();
+            if (limit_lowered) {
+                mech->unwatch("no-such-key"); // wakes the worker; its NEXT poll fails
+                dead = eventually_8985([&] { return mech->stats().worker_dead; });
+            }
+        } // the limit is restored here: the second start() must not fail for want of descriptors
+        REQUIRE(limit_lowered);
+        REQUIRE(dead);
+        // started_ clears a moment after worker_dead is published.
+        std::string refusal;
+        REQUIRE(eventually_8985([&] {
+            auto r = mech->watch("k-8985-restart-d2", absent_unit_params_8985("rd2"));
+            if (r.has_value())
+                return false;
+            refusal = r.error();
+            return true;
+        }));
+        deaf_child_report(report_fd, "D\n");
+
+        const auto fds = linux_fd_count();
+        mech->start(fresh.fn(), no_fault); // before the guard: std::terminate
+        CHECK(linux_fd_count() == fds);
+        const auto s = mech->stats();
+        CHECK(s.worker_dead);
+        CHECK(s.inert);
+        CHECK_FALSE(s.boot_inert);
+        deaf_child_report(report_fd, "S\n");
+
+        // stop() joins the dead thread and releases everything; start() then works again.
+        mech->stop();
+        expect_all_stats_false_8985(mech->stats());
+        mech->start(fresh.fn(), no_fault);
+        REQUIRE_FALSE(mech->stats().boot_inert);
+        REQUIRE(mech->watch("k-8985-restart-a", absent_unit_params_8985("ra")).has_value());
+        CHECK(eventually_8985([&] { return fresh.n.load(std::memory_order_relaxed) >= 1; }));
+        expect_all_stats_false_8985(mech->stats());
+        mech->stop();
+        deaf_child_report(report_fd, "A\n");
+    }
+
+    // 3) Boot-inert (no bus reachable): a repeat start() changes nothing.
+    {
+        REQUIRE(::setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent-yuzu-8985/bus", 1) == 0);
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        mech->start([](const std::string&, SparkData) {}, no_fault);
+        REQUIRE(mech->stats().boot_inert);
+        const auto fds = linux_fd_count();
+        const auto threads = settled_linux_thread_count();
+        mech->start([](const std::string&, SparkData) {}, no_fault);
+        CHECK(linux_fd_count() == fds);
+        CHECK(linux_thread_count() == threads);
+        CHECK(mech->stats().boot_inert);
+        CHECK(mech->stats().inert);
+        CHECK_FALSE(mech->stats().worker_dead);
+        mech->stop();
+        expect_all_stats_false_8985(mech->stats());
+        deaf_child_report(report_fd, "N\n");
+    }
+    deaf_child_report(report_fd, "T\n");
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a second start() after a poll() failure death "
+          "returns early, and start() twice is a no-op when running or boot-inert (#8985)",
+          "[spark][mechanism][linux][8985][restart]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME);
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << slurp(rig.child_log));
+    for (const char t : {'H', 'R', 'D', 'S', 'A', 'N', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    REQUIRE(exited);
+    // A std::terminate() in the child would be SIGABRT here, not a normal exit.
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+// The harness itself (#8985): the fake org.freedesktop.systemd1 owner is there when asked for,
+// absent when not, and can be stopped and started on its own, with the daemon staying up.
+TEST_CASE("Service mechanism (Linux, private bus): the harness's fake systemd1 owner is present, "
+          "absent or restartable on request (#8985)",
+          "[spark][mechanism][linux][8985][harness]") {
+    const std::string daemon = find_on_path("dbus-daemon");
+    if (daemon.empty())
+        skip_or_fail_dbus("dbus-daemon is not installed: the private-bus harness case needs it");
+    yuzu::test::TempDir scratch("yuzu_test_8985_");
+    std::error_code ec;
+    std::filesystem::create_directories(scratch.path, ec);
+    REQUIRE(!ec);
+    constexpr const char* kName = "org.freedesktop.systemd1";
+    {
+        PrivateBus bus(scratch.path, daemon, /*with_systemd1=*/false);
+        if (!bus.path_fits())
+            skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus.sock());
+        REQUIRE(bus.start());
+        CHECK_FALSE(private_bus_name_has_owner(bus.address(), kName));
+        REQUIRE(bus.start_systemd1());
+        CHECK(private_bus_name_has_owner(bus.address(), kName));
+        bus.stop_systemd1();
+        CHECK_FALSE(private_bus_name_has_owner(bus.address(), kName));
+        REQUIRE(bus.start_systemd1());
+        CHECK(private_bus_name_has_owner(bus.address(), kName));
+        REQUIRE(bus.restart_daemon_only());
+        CHECK_FALSE(private_bus_name_has_owner(bus.address(), kName));
+    }
+    {
+        PrivateBus bus(scratch.path, daemon); // with_systemd1 defaults to true
+        REQUIRE(bus.start());
+        CHECK(private_bus_name_has_owner(bus.address(), kName));
+        REQUIRE(bus.restart()); // the daemon and the owner both come back
+        CHECK(private_bus_name_has_owner(bus.address(), kName));
+        bus.kill();
+        CHECK_FALSE(private_bus_name_has_owner(bus.address(), kName)); // no daemon, no owner
+    }
+}
+
+// ── #8985: the LEGACY Linux guard reads ServiceUnknown as an unavailable destination ────────
+//
+// SystemdServiceGuard (the legacy `service` guard, still the production path while prefer_spark_
+// is false) classified org.freedesktop.DBus.Error.ServiceUnknown as unit ABSENCE through the
+// shared systemd_error_name_is_absence(). On a reachable bus where org.freedesktop.systemd1 has no
+// owner that name means the DESTINATION is unavailable, so the guard fabricated Absent (a false
+// drift for a `service-running` rule). The guard now uses systemd_unit_error_is_absence
+// (the pure case is in test_guard_systemd.cpp) at both sites: the LoadUnit resolve and the
+// ActiveState read. These cases run the REAL guard in a hidden child against a private daemon.
+//
+// The guard watches a Desired::Running rule: Absent is not compliant for Running, so a fabricated
+// Absent is visible on the sink as a drift with detected_value "absent" (for Desired::Stopped
+// Absent is compliant and the sink stays silent, which would hide the defect). Tokens: "R" the
+// guard started; "D:<value>" a drift reached the sink; "T" done.
+#define YUZU_GUARD_8985_CHILD_CASE_NAME \
+    "Guard 8985 child: run the legacy systemd service guard on the private bus"
+
+TEST_CASE(YUZU_GUARD_8985_CHILD_CASE_NAME, "[.][8985-guard-child]") {
+    const int report_fd = private_bus_child_report_fd();
+    const char* unit = std::getenv("YUZU_GUARD_8985_UNIT");
+    REQUIRE(unit != nullptr);
+    const char* await_env = std::getenv("YUZU_GUARD_8985_AWAIT_DRIFT");
+    const bool await_drift = await_env != nullptr && std::string_view{await_env} == "1";
+
+    std::atomic<int> drifts{0};
+    // Counts the guard's transient-error lines, so the quiet window below starts only once the
+    // first reconcile has actually logged (not after a fixed delay from start()).
+    auto transient_seen = std::make_shared<std::atomic<int>>(0);
+    spdlog::default_logger()->sinks().push_back(std::make_shared<spdlog::sinks::callback_sink_mt>(
+        [transient_seen](const spdlog::details::log_msg& m) {
+            const std::string_view payload(m.payload.data(), m.payload.size());
+            if (payload.find("transient error") != std::string_view::npos)
+                transient_seen->fetch_add(1, std::memory_order_relaxed);
+        }));
+    yuzu::agent::ServiceGuard::Config cfg;
+    cfg.rule_id = "guard-8985";
+    cfg.rule_name = "guard 8985";
+    cfg.service_name = unit;
+    cfg.desired = yuzu::agent::ServiceGuard::Desired::Running;
+    cfg.event_debounce_ms = 0;
+    yuzu::agent::SystemdServiceGuard guard(cfg, [&](const yuzu::agent::GuardDrift& d) {
+        drifts.fetch_add(1, std::memory_order_relaxed);
+        const std::string tok = "D:" + d.detected_value + "\n";
+        deaf_child_report(report_fd, tok.c_str());
+    });
+    REQUIRE(guard.start()); // a bus with no systemd1 owner is still a bus: start() succeeds
+    deaf_child_report(report_fd, "R\n");
+    if (await_drift) {
+        (void)eventually_8985([&] { return drifts.load(std::memory_order_relaxed) >= 1; }, 20000ms);
+    } else {
+        // The first reconcile runs on the watch thread at start and the next is a 30 s retry
+        // away: wait for its transient-error line, then hold a quiet window so a second
+        // attempt (a tight loop) would show up as a second line.
+        (void)eventually_8985([&] { return transient_seen->load(std::memory_order_relaxed) >= 1; },
+                              20000ms);
+        std::this_thread::sleep_for(2500ms * yuzu::test::kSpinScale);
+    }
+    guard.stop();
+    deaf_child_report(report_fd, "T\n");
+}
+
+TEST_CASE("Legacy systemd guard (Linux, private bus): a bus with no systemd1 owner is a transient "
+          "fault at the LoadUnit resolve, never an absent unit, and is retried at the paced "
+          "cadence (#8985)",
+          "[spark][linux][8985][guard][noowner]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_GUARD_8985_CHILD_CASE_NAME, /*with_systemd1=*/false,
+              {"YUZU_GUARD_8985_UNIT=yuzu-nosuch-8985-guard.service",
+               "YUZU_GUARD_8985_AWAIT_DRIFT=0"});
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('R') != std::string::npos);
+    CHECK(rig.reports.find('T') != std::string::npos);
+    // Never a fabricated Absent: the sink saw no drift of any kind.
+    CHECK(rig.reports.find("D:") == std::string::npos);
+    // The resolve took the transient branch, and named the cause. One attempt in the window:
+    // the retry is kAbsentRetryMs (30 s) away, not a tight loop.
+    CHECK(count_lines_8985(log, "LoadUnit 'yuzu-nosuch-8985-guard.service' transient error") == 1);
+    CHECK(count_lines_8985(log, "org.freedesktop.DBus.Error.ServiceUnknown") >= 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Legacy systemd guard (Linux, private bus): a systemd1 owner that answers NoSuchUnit is a "
+          "genuine absent unit and still reads Absent (#8985)",
+          "[spark][linux][8985][guard][absent]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_GUARD_8985_CHILD_CASE_NAME, /*with_systemd1=*/true,
+              {"YUZU_GUARD_8985_UNIT=yuzu-nosuch-8985-guard.service",
+               "YUZU_GUARD_8985_AWAIT_DRIFT=1"});
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('R') != std::string::npos);
+    CHECK(rig.reports.find("D:absent\n") != std::string::npos);
+    CHECK(rig.reports.find('T') != std::string::npos);
+    // The owner answered, so the resolve was NOT the transient branch.
+    CHECK(count_lines_8985(log, "LoadUnit") == 0);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Legacy systemd guard (Linux, private bus): a systemd1 owner that vanishes before the "
+          "ActiveState read is a transient fault, never an absent unit (#8985)",
+          "[spark][linux][8985][guard][ownerloss][readstate]") {
+    ReopenRig8985 rig;
+    // The fake serves the unit and releases the systemd1 name before it answers LoadUnit, so the
+    // state read that follows meets a destination with no owner (ServiceUnknown).
+    rig.fake_active_prefix = "yuzu-guard-8985-";
+    rig.fake_drop_unit = "yuzu-guard-8985-a.service";
+    rig.start(YUZU_GUARD_8985_CHILD_CASE_NAME, /*with_systemd1=*/true,
+              {"YUZU_GUARD_8985_UNIT=yuzu-guard-8985-a.service",
+               "YUZU_GUARD_8985_AWAIT_DRIFT=0"});
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('R') != std::string::npos);
+    CHECK(rig.reports.find('T') != std::string::npos);
+    CHECK(rig.reports.find("D:") == std::string::npos);
+    // The fault came from the state read: the unit resolved (no LoadUnit warning), and the read
+    // named the cause.
+    CHECK(count_lines_8985(log, "LoadUnit") == 0);
+    CHECK(count_lines_8985(log, "ActiveState read transient error") == 1);
+    CHECK(count_lines_8985(log, "org.freedesktop.DBus.Error.ServiceUnknown") >= 1);
     REQUIRE(exited);
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
@@ -4130,6 +6441,7 @@ TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an
 
 #include <win_str.hpp> // yuzu::win::from_wide (real service-name widen/narrow, PR-A round 2)
 
+#include "guard_win_handle.hpp"          // yuzu::agent::detail::EventHandle: RAII for a HANDLE (the scratch-hive sweep)
 #include "win_junction_test_support.hpp" // yuzu::test::create_junction / JunctionCleanup (#5719 item 5)
 
 #include <sddl.h> // ConvertSidToStringSidW / ConvertStringSecurityDescriptorToSecurityDescriptorW (UP-2 closure test)
@@ -6918,40 +9230,55 @@ struct ScratchDir {
 };
 
 /// Parks every probe whose base directory matches until release(); counts
-/// what it saw. Mirrors ProbeGate above (including the `inside` count its destructor waits
-/// on, bounded) but keyed on File's std::wstring probe_hook signature
-/// (spark_mechanism.hpp's FileMechanismTestControls).
+/// what it saw, keyed on File's std::wstring probe_hook signature (spark_mechanism.hpp's
+/// FileMechanismTestControls). Unlike ProbeGate above, `mu`, `cv` and `open` are NOT exposed (they
+/// live in State): a case parks and unparks through hook_for() and release() only.
+///
+/// LIFETIME (#8985 adversarial review B1, applied here to every case that uses this type): the
+/// hook runs on a DETACHED probe worker, and a bounded drain is not a lifetime guarantee for a
+/// detached worker (docs/testing/unit-test-conventions.md). So the state the hook touches is
+/// shared-owned: the hook captures a shared_ptr by value and never `this`, and a worker that
+/// reaches the hook after the test frame is gone finds the state open and alive. `parked`,
+/// `seen` and `inside` are references into that state, so a case still reads `gate.parked`.
 struct FileProbeGate {
-    std::mutex mu;
-    std::condition_variable cv;
-    bool open{false};
-    std::atomic<int> parked{0};
-    std::atomic<int> seen{0};
-    std::atomic<int> inside{0};
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool open{false};
+        std::atomic<int> parked{0};
+        std::atomic<int> seen{0};
+        std::atomic<int> inside{0};
+    };
+    std::shared_ptr<State> st{std::make_shared<State>()};
+    std::atomic<int>& parked{st->parked};
+    std::atomic<int>& seen{st->seen};
+    std::atomic<int>& inside{st->inside};
+    FileProbeGate() = default;
+    FileProbeGate(const FileProbeGate&) = delete;
+    FileProbeGate& operator=(const FileProbeGate&) = delete;
     std::function<void(std::wstring_view)> hook_for(const std::filesystem::path& match_dir) {
-        const std::wstring match = match_dir.wstring();
-        return [this, match](std::wstring_view dir) {
+        return [st = this->st, match = match_dir.wstring()](std::wstring_view dir) {
             struct Inside {
                 std::atomic<int>& n;
                 explicit Inside(std::atomic<int>& n_) : n(n_) {
                     n.fetch_add(1, std::memory_order_acq_rel);
                 }
                 ~Inside() { n.fetch_sub(1, std::memory_order_acq_rel); }
-            } inside_scope{inside}; // declared first: destroyed last, after `lk` below
-            seen.fetch_add(1, std::memory_order_relaxed);
+            } inside_scope{st->inside}; // declared first: destroyed last, after `lk` below
+            st->seen.fetch_add(1, std::memory_order_relaxed);
             if (dir != match)
                 return;
-            parked.fetch_add(1, std::memory_order_acq_rel);
-            std::unique_lock lk(mu);
-            cv.wait(lk, [&] { return open; });
+            st->parked.fetch_add(1, std::memory_order_acq_rel);
+            std::unique_lock lk(st->mu);
+            st->cv.wait(lk, [&] { return st->open; });
         };
     }
     void release() {
         {
-            std::lock_guard lk(mu);
-            open = true;
+            std::lock_guard lk(st->mu);
+            st->open = true;
         }
-        cv.notify_all();
+        st->cv.notify_all();
     }
     ~FileProbeGate() {
         release(); // never leave a worker parked past the test
@@ -10466,8 +12793,7 @@ TEST_CASE("File mechanism (Windows, direct): an unwatch and a re-watch landing b
 
     {
         FileMechanismTestControls ctl;
-        // `st` rides along only to keep the gate alive for as long as any copy of this hook
-        // (a probe worker holds one) exists.
+        // `st` is captured redundantly: gate_hook already shares the gate's state.
         ctl.probe_hook = [st, gate_hook = occupy.hook_for(s.dir)](std::wstring_view dir) {
             gate_hook(dir);
         };
@@ -12637,6 +14963,1133 @@ struct ServiceEmitCollector {
 };
 
 } // namespace
+
+// ── #8985: a dead or wedged Windows Service SCM thread must not read healthy ───────────────
+//
+// Direct-mechanism cases against the real SCM (no engine). Winmgmt is always present and is
+// only ever watched here, never stopped or started. Watching it makes the worker stage an
+// establishment report on the Add, and that report reaches the sink the case installs on the
+// worker itself, so a sink that throws kills the SCM thread through run()'s catch blocks.
+
+namespace {
+
+void expect_all_stats_false_8985w(const SparkMechanismStats& s) {
+    CHECK_FALSE(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.stalled);
+    CHECK_FALSE(s.worker_dead);
+    CHECK_FALSE(s.backend_down);
+}
+
+void start_service_mechanism_8985w(ISparkMechanism& mech) {
+    mech.start([](const std::string&, SparkData) {},
+               [](const std::string&, bool, std::string_view) {});
+}
+
+/// Kills the SCM thread with whatever `thrower` throws from the establishment sink, then
+/// checks the death reads inert (and never boot_inert), refuses a fresh watch(), and that
+/// stop() returns and clears every stat.
+template <typename Thrower> void service_exception_death_case_8985w(Thrower thrower) {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([thrower](const std::string&, SparkIncarnation,
+                                                  std::chrono::steady_clock::time_point,
+                                                  SparkCoverage) { thrower(); }));
+    start_service_mechanism_8985w(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert); // the SCM must be reachable on a Windows host
+
+    const auto spec = service_spec("Winmgmt");
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+
+    REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    const auto s = mech->stats();
+    CHECK(s.worker_dead);
+    CHECK(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.backend_down);
+    CHECK_FALSE(s.stalled);
+
+    // watch() is refused once the thread has cleared scm_ok_ (a moment after worker_dead is
+    // published: the death stores worker_dead first), so poll for the refusal.
+    std::string refusal;
+    CHECK(eventually([&] {
+        auto r = mech->watch(spark_key(spec) + "-again", spec.params);
+        if (r.has_value())
+            return false;
+        refusal = r.error();
+        return true;
+    }));
+    CHECK(refusal.find("SCM unavailable") != std::string::npos);
+
+    mech->stop(); // must return: the worker is already gone, and started_ was never cleared
+    expect_all_stats_false_8985w(mech->stats());
+}
+
+} // namespace
+
+TEST_CASE("Service mechanism (Windows, direct): an SCM thread killed by a std::exception reads "
+          "inert, never boot_inert (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    service_exception_death_case_8985w([] { throw std::runtime_error("sink threw (8985)"); });
+}
+
+TEST_CASE("Service mechanism (Windows, direct): an SCM thread killed by a non-std exception "
+          "reads inert, never boot_inert (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    service_exception_death_case_8985w([] { throw 8985; });
+}
+
+TEST_CASE("Service mechanism (Windows, direct): a dead SCM thread is joined by the destructor "
+          "when stop() was never called (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    // started_ must stay set after a death: clearing it would make stop() return before the
+    // join, and destroying a joinable std::thread calls std::terminate.
+    {
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        REQUIRE(mech->set_established_sink([](const std::string&, SparkIncarnation,
+                                               std::chrono::steady_clock::time_point,
+                                               SparkCoverage) {
+            throw std::runtime_error("sink threw (8985)");
+        }));
+        start_service_mechanism_8985w(*mech);
+        REQUIRE_FALSE(mech->stats().boot_inert);
+        const auto spec = service_spec("Winmgmt");
+        REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+        REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    } // ~WindowsServiceMechanism() -> stop() -> join: reaching the next line is the assertion
+    SUCCEED("destroyed a mechanism with a dead worker without terminating");
+}
+
+// ── #8985 stall detection: a Windows Service SCM thread stuck inside a pass reads inert ────
+//
+// The worker brackets everything except its one alertable wait with its pulse. The report that
+// Add stages is dispatched on the worker AFTER the wait returns, so an establishment sink that
+// blocks there holds the worker inside a pass, with no lock held. There is deliberately NO
+// entry-stamp case on Windows: run() does nothing a test can block before its first wait (the
+// commands are drained after the wait), so the entry stamp is argued, not tested.
+
+namespace {
+
+/// A one-shot gate for the establishment sink: arm() makes the NEXT sink call block until
+/// release(); once released it never blocks again. The worker is parked inside the sink, a
+/// callback running on the stamped SCM thread, so the pass is genuinely stuck.
+struct SinkGate8985w {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool armed{false};
+    bool entered{false};
+    bool released{false};
+    std::atomic<int> calls{0};
+
+    void arm() {
+        std::lock_guard lk(mu);
+        armed = true;
+    }
+    void on_report() {
+        calls.fetch_add(1, std::memory_order_acq_rel);
+        std::unique_lock lk(mu);
+        if (!armed || released)
+            return;
+        armed = false;
+        entered = true;
+        cv.notify_all();
+        cv.wait(lk, [this] { return released; });
+    }
+    [[nodiscard]] bool wait_entered(std::chrono::milliseconds timeout = 5000ms) {
+        std::unique_lock lk(mu);
+        return cv.wait_for(lk, timeout * yuzu::test::kSpinScale, [this] { return entered; });
+    }
+    void release() {
+        {
+            std::lock_guard lk(mu);
+            released = true;
+        }
+        cv.notify_all();
+    }
+};
+
+/// Releases the gate on every exit path. Declared AFTER the mechanism, so it is destroyed
+/// FIRST: a failed REQUIRE can then never leave stop() joining a worker parked in the sink.
+struct GateReleaser8985w {
+    SinkGate8985w& gate;
+    explicit GateReleaser8985w(SinkGate8985w& g) : gate(g) {}
+    ~GateReleaser8985w() { gate.release(); }
+    GateReleaser8985w(const GateReleaser8985w&) = delete;
+    GateReleaser8985w& operator=(const GateReleaser8985w&) = delete;
+};
+
+/// Captures the warn lines the mechanism writes through the process default logger (those
+/// that carry "spark_service:"): the RegLogCapture technique, and the same precondition.
+/// Nothing else may log through spdlog's free functions while an instance is alive, and an
+/// instance is declared BEFORE the mechanism so the worker is joined before the previous
+/// logger is restored. Zero captured lines MUST be read as "the swap did not reach the
+/// library" (#3355), never as "no warn".
+class SvcLogCapture8985w {
+public:
+    SvcLogCapture8985w() : sink_(std::make_shared<Sink>()), prev_(spdlog::default_logger()) {
+        INFO("default logger level " << static_cast<int>(prev_->level()));
+        REQUIRE(prev_->level() <= spdlog::level::warn);
+        std::vector<spdlog::sink_ptr> sinks = prev_->sinks();
+        sinks.push_back(sink_);
+        auto logger = std::make_shared<spdlog::logger>(kName, sinks.begin(), sinks.end());
+        logger->set_level(prev_->level());
+        spdlog::set_default_logger(std::move(logger));
+    }
+    ~SvcLogCapture8985w() {
+        spdlog::set_default_logger(prev_);
+        spdlog::drop(kName);
+    }
+    SvcLogCapture8985w(const SvcLogCapture8985w&) = delete;
+    SvcLogCapture8985w& operator=(const SvcLogCapture8985w&) = delete;
+
+    /// The first captured line containing `needle`, or "" when none.
+    [[nodiscard]] std::string find(std::string_view needle) const {
+        std::lock_guard lk(sink_->mu_lines);
+        for (const auto& l : sink_->lines)
+            if (l.find(needle) != std::string::npos)
+                return l;
+        return {};
+    }
+
+private:
+    static constexpr const char* kName = "svc_warn_capture_win";
+    struct Sink final : spdlog::sinks::base_sink<std::mutex> {
+        void sink_it_(const spdlog::details::log_msg& msg) override {
+            const std::string_view payload(msg.payload.data(), msg.payload.size());
+            if (payload.find("spark_service:") == std::string_view::npos)
+                return;
+            std::lock_guard lk(mu_lines);
+            lines.emplace_back(payload);
+        }
+        void flush_() override {}
+        mutable std::mutex mu_lines;
+        std::vector<std::string> lines;
+    };
+    std::shared_ptr<Sink> sink_;
+    std::shared_ptr<spdlog::logger> prev_;
+};
+
+SparkEstablishedFn gate_sink_8985w(SinkGate8985w& gate) {
+    return [&gate](const std::string&, SparkIncarnation, std::chrono::steady_clock::time_point,
+                   SparkCoverage) { gate.on_report(); };
+}
+
+void set_stall_deadline_8985w(ISparkMechanism& mech, std::chrono::milliseconds d) {
+    ServiceMechanismTestControls c;
+    c.stall_deadline = d;
+    REQUIRE(set_service_test_controls_for_test(mech, std::move(c)));
+}
+
+/// One consistent snapshot: stalled, therefore inert, never boot_inert, never worker_dead.
+bool reads_stalled_8985w(const ISparkMechanism& mech) {
+    const auto s = mech.stats();
+    return s.stalled && s.inert && !s.boot_inert && !s.worker_dead;
+}
+
+bool reads_healthy_8985w(const ISparkMechanism& mech) {
+    const auto s = mech.stats();
+    return !s.stalled && !s.inert;
+}
+
+} // namespace
+
+TEST_CASE("Service mechanism (Windows, direct): an SCM thread stuck inside a pass reads stalled "
+          "and inert, and logs when it resumes (#8985)",
+          "[spark][mechanism][windows][8985][stall]") {
+    // Declaration order matters: the gate and the log capture outlive the mechanism; the
+    // releaser is destroyed FIRST so a failed REQUIRE cannot leave stop() joining a parked worker.
+    SinkGate8985w gate;
+    SvcLogCapture8985w log;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985w releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985w(gate)));
+    set_stall_deadline_8985w(*mech, 50ms);
+    gate.arm();
+    start_service_mechanism_8985w(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    const auto spec = service_spec("Winmgmt");
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+    REQUIRE(gate.wait_entered());
+
+    CHECK(eventually([&] { return reads_stalled_8985w(*mech); }));
+
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985w(*mech); }));
+    // The pass ran well past the 50 ms deadline, so the worker says so as it resumes (the peek
+    // sits before its next wait, off every lock).
+    std::string line;
+    const bool logged = eventually([&] {
+        line = log.find("read inert");
+        return !line.empty();
+    });
+    INFO("captured nothing: the default-logger swap may not reach libyuzu_agent_core (#3355)");
+    CHECK(logged);
+    if (logged) {
+        CHECK(line.find("service mechanism") != std::string::npos);
+        CHECK(line.find("until the pass ended") != std::string::npos);
+        CHECK(line.find("(stall deadline 50 ms)") != std::string::npos); // the deadline is stated
+    }
+}
+
+TEST_CASE("Service mechanism (Windows, direct): a parked idle SCM thread never reads stalled "
+          "(#8985)",
+          "[spark][mechanism][windows][8985][stall]") {
+    SinkGate8985w gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985w releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985w(gate)));
+    start_service_mechanism_8985w(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    const auto spec = service_spec("Winmgmt");
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+    REQUIRE(eventually([&] { return gate.calls.load(std::memory_order_acquire) >= 1; }));
+    // The worker has finished its pass and is parked in its alertable wait.
+    REQUIRE(eventually([&] { return reads_healthy_8985w(*mech); }));
+
+    const auto deadline = 200ms * yuzu::test::kSpinScale;
+    set_stall_deadline_8985w(*mech, deadline);
+    const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+    int stalled_samples = 0;
+    int samples = 0;
+    while (std::chrono::steady_clock::now() < until) {
+        ++samples;
+        if (mech->stats().stalled)
+            ++stalled_samples;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(samples > 10);
+    CHECK(stalled_samples == 0);
+    CHECK(reads_healthy_8985w(*mech));
+}
+
+TEST_CASE("Service mechanism (Windows, direct): a zero stall_deadline control does not reset "
+          "a long deadline to zero (#8985)",
+          "[spark][mechanism][windows][8985][stall]") {
+    SinkGate8985w gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985w releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985w(gate)));
+    set_stall_deadline_8985w(*mech, 10s);
+    ServiceMechanismTestControls zero; // every field zero: nothing to apply
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(zero)));
+    gate.arm();
+    start_service_mechanism_8985w(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    const auto spec = service_spec("Winmgmt");
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+    REQUIRE(gate.wait_entered());
+    // The pass is genuinely stuck, but far inside the 10 s deadline: a zero control that reset
+    // the deadline to zero would read stalled here at once.
+    std::this_thread::sleep_for(300ms * yuzu::test::kSpinScale);
+    CHECK_FALSE(mech->stats().stalled);
+    CHECK_FALSE(mech->stats().inert);
+    gate.release();
+}
+
+// The twin of the case above with a LOWERED deadline: together they pin "unchanged" (this one
+// fails if a zero control restores the 180 s default, the one above fails if it writes zero).
+TEST_CASE("Service mechanism (Windows, direct): a zero stall_deadline control leaves a lowered "
+          "deadline in force (#8985)",
+          "[spark][mechanism][windows][8985][stall]") {
+    SinkGate8985w gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985w releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985w(gate)));
+    set_stall_deadline_8985w(*mech, 50ms);
+    ServiceMechanismTestControls zero; // every field zero: nothing to apply
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(zero)));
+    gate.arm();
+    start_service_mechanism_8985w(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    const auto spec = service_spec("Winmgmt");
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+    REQUIRE(gate.wait_entered());
+    // The pass is stuck: it reads stalled only if the 50 ms deadline is still the one in force.
+    CHECK(eventually([&] { return reads_stalled_8985w(*mech); }));
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985w(*mech); }));
+}
+
+TEST_CASE("Service mechanism (Windows, direct): an SCM thread that died never reads stalled "
+          "(#8985)",
+          "[spark][mechanism][windows][8985][stall]") {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([](const std::string&, SparkIncarnation,
+                                           std::chrono::steady_clock::time_point,
+                                           SparkCoverage) { throw std::runtime_error("8985"); }));
+    const auto deadline = 50ms * yuzu::test::kSpinScale;
+    set_stall_deadline_8985w(*mech, deadline);
+    start_service_mechanism_8985w(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    const auto spec = service_spec("Winmgmt");
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+    REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    // The pulse Scope closed during unwinding, before the catch block published the death, so a
+    // dead worker's pulse is closed from the moment worker_dead is visible: hold that for three
+    // deadlines (a pulse that was never closed would read stalled after one).
+    const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+    int bad_samples = 0;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto s = mech->stats();
+        if (!(s.worker_dead && s.inert && !s.stalled && !s.boot_inert))
+            ++bad_samples;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(bad_samples == 0);
+}
+
+// ── #8985: a failed Windows Service wait stops accepting watches and reads inert ───────────
+//
+// The route to the WAIT_FAILED branch is the one-shot ServiceMechanismTestControls::fail_next_wait
+// seam: the worker treats the result of its next wait as failed, with the real wake handle
+// untouched. The control path ends with a wake, so the wait returns promptly.
+
+TEST_CASE("Service mechanism (Windows, direct): a failed SCM wait reads inert, never boot_inert, "
+          "faults the armed key, and refuses a fresh watch (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    ServiceEmitCollector got;
+    REQUIRE(mech->set_established_sink(got.established_fn()));
+    mech->start(got.emit_fn(), got.fault_fn());
+    REQUIRE_FALSE(mech->stats().boot_inert);
+
+    const auto spec = service_spec("Winmgmt");
+    const std::string key = spark_key(spec);
+    REQUIRE(mech->watch_incarnation(key, spec.params, 1).has_value());
+    // Armed and established: the worker is parked in its wait.
+    REQUIRE(eventually([&] { return got.notification_count_for(key) >= 1; }));
+    CHECK_FALSE(mech->stats().worker_dead);
+
+    ServiceMechanismTestControls c;
+    c.fail_next_wait = true;
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+
+    REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    const auto s = mech->stats();
+    CHECK(s.worker_dead);
+    CHECK(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.backend_down);
+    CHECK_FALSE(s.stalled);
+
+    // The armed key is told its watcher is gone (the fault is dispatched a moment after the
+    // death is published).
+    CHECK(eventually([&] {
+        std::lock_guard lk(got.mu);
+        return std::any_of(got.faults.begin(), got.faults.end(), [&](const auto& f) {
+            return std::get<0>(f) == key && std::get<1>(f) &&
+                   std::get<2>(f) == "mechanism thread terminating";
+        });
+    }));
+
+    // watch() is refused: scm_ok_ was cleared with the death (a fresh watch must not queue into
+    // a thread that will never drain it).
+    std::string refusal;
+    CHECK(eventually([&] {
+        auto r = mech->watch(key + "-again", spec.params);
+        if (r.has_value())
+            return false;
+        refusal = r.error();
+        return true;
+    }));
+    CHECK(refusal.find("SCM unavailable") != std::string::npos);
+
+    mech->stop(); // must join: started_ was never cleared
+    expect_all_stats_false_8985w(mech->stats());
+}
+
+TEST_CASE("Service mechanism (Windows, direct): a mechanism whose wait failed is joined by the "
+          "destructor when stop() was never called (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    {
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        start_service_mechanism_8985w(*mech);
+        REQUIRE_FALSE(mech->stats().boot_inert);
+        ServiceMechanismTestControls c;
+        c.fail_next_wait = true;
+        REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+        REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    } // ~WindowsServiceMechanism() -> stop() -> join: reaching the next line is the assertion
+    SUCCEED("destroyed a mechanism whose wait failed without terminating");
+}
+
+// ── #8985 stall detection: a Windows File worker stuck inside a pass reads inert ───────────
+//
+// Direct-mechanism cases on the real File mechanism (no engine). The worker brackets every
+// stretch of run() except its one GetQueuedCompletionStatus wait with its pulse, so a pass that
+// does not return reads `stalled` (and therefore `inert`, never `boot_inert`) once it has run
+// past the stall deadline, and reads healthy again when the pass ends.
+//
+// Park techniques used below:
+//  - FileMechanismTestControls::pass_fail_hook runs on the worker under mu_ at the top of every
+//    pass (a control wake from apply_test_controls() runs a pass even with no watch, so most
+//    cases need no watched directory and have no volume dependence);
+//  - PfStallLogger sleeps the worker in log_pass_outcome(), off every lock;
+//  - watch_register_fail_hook parks a CALLER thread under mu_ (the case that makes the worker
+//    block on the lock).
+// RULES while a worker is parked under mu_: the test thread may call ONLY mech->stats() (a
+// lock-free read). file_debug_counters_for_test, set_file_test_controls_for_test, watch,
+// unwatch and stop all take mu_ and would deadlock. apply_test_controls REPLACES every hook on
+// each call (a positive stall_deadline applies, zero leaves it unchanged), so every control call
+// below re-supplies the hook it needs, and sets stall_deadline in the SAME call as the hook. A
+// park hook is installed BORN ARMED (stall_controls_8985f), never armed by the test thread
+// before a control call, so a pass that an earlier call nudged cannot park the worker while the
+// test thread is still waiting for mu_.
+
+namespace {
+
+/// A park gate for a hook that returns void. park() blocks the calling thread until release();
+/// the caller decides WHEN to call it (every park below is a hook that is born armed, see
+/// stall_controls_8985f, so the test thread never arms a gate that a worker pass already in
+/// flight could trip while the test thread still needs mu_). Generation counters, not a plain
+/// flag, so that a later park can never be freed by an earlier release and a released worker
+/// that has not yet woken can never be stranded by the next park. close() (the releaser's
+/// call) frees every parked caller and turns every later park() into a no-op, so a hook that
+/// is still installed during teardown can never park a worker that stop() is about to join.
+struct HookGate8985f {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool entered{false};
+    bool closed{false};
+    unsigned long park_gen{0};
+    unsigned long release_gen{0};
+
+    /// Forgets that anyone entered. Call BEFORE installing the hook that will park.
+    void reset_entered() {
+        std::lock_guard lk(mu);
+        entered = false;
+    }
+    void park() {
+        std::unique_lock lk(mu);
+        if (closed)
+            return;
+        entered = true;
+        const unsigned long mine = ++park_gen;
+        cv.notify_all();
+        cv.wait(lk, [&] { return closed || release_gen >= mine; });
+    }
+    [[nodiscard]] bool wait_entered(std::chrono::milliseconds timeout = 5000ms) {
+        std::unique_lock lk(mu);
+        return cv.wait_for(lk, timeout * yuzu::test::kSpinScale, [this] { return entered; });
+    }
+    /// Frees the caller parked now (if any); a later park() blocks again.
+    void release() {
+        {
+            std::lock_guard lk(mu);
+            release_gen = park_gen;
+        }
+        cv.notify_all();
+    }
+    void close() {
+        {
+            std::lock_guard lk(mu);
+            closed = true;
+        }
+        cv.notify_all();
+    }
+};
+
+/// Closes the gate on every exit path. Declared AFTER the mechanism (and after any thread
+/// joiner), so it is destroyed FIRST: a failed REQUIRE can then never leave stop() (or a join)
+/// waiting on a worker or caller thread parked in the hook.
+struct GateReleaser8985f {
+    HookGate8985f& gate;
+    explicit GateReleaser8985f(HookGate8985f& g) : gate(g) {}
+    ~GateReleaser8985f() { gate.close(); }
+    GateReleaser8985f(const GateReleaser8985f&) = delete;
+    GateReleaser8985f& operator=(const GateReleaser8985f&) = delete;
+};
+
+/// Joins its thread on destruction. Declared before the GateReleaser8985f that frees the thread.
+struct ThreadJoiner8985f {
+    std::thread t;
+    ThreadJoiner8985f() = default;
+    ThreadJoiner8985f(const ThreadJoiner8985f&) = delete;
+    ThreadJoiner8985f& operator=(const ThreadJoiner8985f&) = delete;
+    ~ThreadJoiner8985f() {
+        if (t.joinable())
+            t.join();
+    }
+};
+
+/// Shared-owned park state for a File probe hook (case 8). It predates the same fix in
+/// FileProbeGate (above), which now also captures a shared_ptr and never `this`; case 8 keeps this
+/// separate type so the rig evidence recorded below for it stays valid (adversarial review B1).
+/// The hook runs on a DETACHED probe worker, so a failed REQUIRE can
+/// unwind the test frame while a launched worker has not yet entered the hook, and a bounded drain
+/// is not a lifetime guarantee for a detached worker (docs/testing/unit-test-conventions.md). Here
+/// the hook captures a shared_ptr to this state, so the state lives as long as the hook object
+/// does: probe_hook_ and every launched probe job share that one hook object. No test local is
+/// reachable from the hook.
+struct ProbeParkState8985f {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool open{false};
+    std::atomic<int> parked{0};
+    void release() {
+        {
+            std::lock_guard lk(mu);
+            open = true;
+        }
+        cv.notify_all();
+    }
+};
+
+/// A probe_hook that parks ONLY the probe whose base directory equals `match_dir`, until the
+/// state is released. Captures the state and the directory by value.
+std::function<void(std::wstring_view)>
+probe_park_hook_8985f(std::shared_ptr<ProbeParkState8985f> st, std::wstring match_dir) {
+    return [st = std::move(st), match = std::move(match_dir)](std::wstring_view dir) {
+        if (dir != match)
+            return;
+        st->parked.fetch_add(1, std::memory_order_acq_rel);
+        std::unique_lock lk(st->mu);
+        st->cv.wait(lk, [&] { return st->open; });
+    };
+}
+
+/// Opens the park state on every exit path, so no probe worker is left parked past the test.
+/// Declared AFTER the mechanism, so it is destroyed before it.
+struct ProbeParkReleaser8985f {
+    std::shared_ptr<ProbeParkState8985f> st;
+    explicit ProbeParkReleaser8985f(std::shared_ptr<ProbeParkState8985f> s) : st(std::move(s)) {}
+    ~ProbeParkReleaser8985f() { st->release(); }
+    ProbeParkReleaser8985f(const ProbeParkReleaser8985f&) = delete;
+    ProbeParkReleaser8985f& operator=(const ProbeParkReleaser8985f&) = delete;
+};
+
+/// Captures the warn lines the File mechanism writes through the process default logger (those
+/// that carry "spark_file:"): the SvcLogCapture8985w technique, and the same precondition.
+/// Nothing else may log through spdlog's free functions while an instance is alive, and an
+/// instance is declared BEFORE the mechanism so the worker is joined before the previous logger
+/// is restored. Zero captured lines MUST be read as "the swap did not reach the library"
+/// (#3355), never as "no warn": hits() exists so a case can assert it.
+class FileLogCapture8985f {
+public:
+    FileLogCapture8985f() : sink_(std::make_shared<Sink>()), prev_(spdlog::default_logger()) {
+        INFO("default logger level " << static_cast<int>(prev_->level()));
+        REQUIRE(prev_->level() <= spdlog::level::warn);
+        std::vector<spdlog::sink_ptr> sinks = prev_->sinks();
+        sinks.push_back(sink_);
+        auto logger = std::make_shared<spdlog::logger>(kName, sinks.begin(), sinks.end());
+        logger->set_level(prev_->level());
+        spdlog::set_default_logger(std::move(logger));
+    }
+    ~FileLogCapture8985f() {
+        spdlog::set_default_logger(prev_);
+        spdlog::drop(kName);
+    }
+    FileLogCapture8985f(const FileLogCapture8985f&) = delete;
+    FileLogCapture8985f& operator=(const FileLogCapture8985f&) = delete;
+
+    /// How many "spark_file:" lines were captured at all.
+    [[nodiscard]] std::size_t hits() const {
+        std::lock_guard lk(sink_->mu_lines);
+        return sink_->lines.size();
+    }
+    /// The first captured line containing `needle`, or "" when none.
+    [[nodiscard]] std::string find(std::string_view needle) const {
+        std::lock_guard lk(sink_->mu_lines);
+        for (const auto& l : sink_->lines)
+            if (l.find(needle) != std::string::npos)
+                return l;
+        return {};
+    }
+
+private:
+    static constexpr const char* kName = "file_warn_capture_win";
+    struct Sink final : spdlog::sinks::base_sink<std::mutex> {
+        void sink_it_(const spdlog::details::log_msg& msg) override {
+            const std::string_view payload(msg.payload.data(), msg.payload.size());
+            if (payload.find("spark_file:") == std::string_view::npos)
+                return;
+            std::lock_guard lk(mu_lines);
+            lines.emplace_back(payload);
+        }
+        void flush_() override {}
+        mutable std::mutex mu_lines;
+        std::vector<std::string> lines;
+    };
+    std::shared_ptr<Sink> sink_;
+    std::shared_ptr<spdlog::logger> prev_;
+};
+
+/// The control set every park case applies: the stall deadline and the pass hook in ONE call.
+/// `deadline` zero leaves the deadline unchanged (that is the rule under test in two cases).
+/// With `park_next_pass` the hook is BORN ARMED: it parks the first pass that runs it on the
+/// gate and never again (a per-install one-shot flag), and a hook without it does nothing.
+/// Arming at install, under the lock apply_test_controls() takes, is what keeps the test thread
+/// out of the one deadlock this technique has: a gate armed BEFORE the call could be tripped by a
+/// pass an earlier control call had already nudged, parking the worker under mu_ while the test
+/// thread still needs mu_ to finish this call.
+FileMechanismTestControls stall_controls_8985f(HookGate8985f& gate,
+                                               std::chrono::milliseconds deadline,
+                                               bool park_next_pass = false) {
+    FileMechanismTestControls c;
+    c.stall_deadline = deadline;
+    auto once = std::make_shared<std::atomic<bool>>(park_next_pass);
+    c.pass_fail_hook = [&gate, once] {
+        if (once->exchange(false, std::memory_order_acq_rel))
+            gate.park();
+    };
+    return c;
+}
+
+void start_file_8985f(ISparkMechanism& mech) {
+    mech.start(pf_noop_emit, pf_noop_fault);
+}
+
+/// One consistent snapshot: stalled, therefore inert, never boot_inert, never worker_dead.
+bool reads_stalled_8985f(const ISparkMechanism& mech) {
+    const auto s = mech.stats();
+    return s.stalled && s.inert && !s.boot_inert && !s.worker_dead;
+}
+
+bool reads_healthy_8985f(const ISparkMechanism& mech) {
+    const auto s = mech.stats();
+    return !s.stalled && !s.inert;
+}
+
+/// A control set whose hook never parks: it only counts the passes that run it, so a test can
+/// tell that a pass ran without parking the worker. `passes` must outlive the worker (the hook
+/// captures it by reference and runs on the worker thread), so the caller declares it BEFORE the
+/// mechanism. Like every control set it REPLACES every hook, and the call that applies it nudges
+/// the worker into one pass.
+FileMechanismTestControls counting_controls_8985f(std::atomic<int>& passes,
+                                                  std::chrono::milliseconds deadline) {
+    FileMechanismTestControls c;
+    c.stall_deadline = deadline;
+    c.pass_fail_hook = [&passes] { passes.fetch_add(1, std::memory_order_acq_rel); };
+    return c;
+}
+
+/// Installs a born-armed park hook (a control call, which also nudges the worker): the next
+/// pass parks in the hook under mu_. Returns once the worker is parked; from then until the
+/// gate is released the test thread may call only mech.stats(). The mechanism must already be
+/// started and the gate's releaser must already exist.
+void park_worker_8985f(ISparkMechanism& mech, HookGate8985f& gate,
+                       std::chrono::milliseconds deadline) {
+    gate.reset_entered();
+    REQUIRE(set_file_test_controls_for_test(mech, stall_controls_8985f(gate, deadline, true)));
+    REQUIRE(gate.wait_entered());
+}
+
+} // namespace
+
+// Case 1. DISCRIMINATES: the stat fold (inert includes stalled), pulse_.begin() after the wait
+// (a parked pass reads parked otherwise), the control apply, the recovery warn, and a warn
+// written for a pass that stayed inside the deadline (the unconditional-warn mutant). CANNOT
+// DISCRIMINATE: where exactly begin()/end() sit relative to the lock (the park is under mu_ but
+// the interval is the same either side of the relock), or the off-lock tail (cases 2 and 8).
+TEST_CASE("File worker (direct): a worker parked inside a pass reads stalled and inert, never "
+          "boot_inert, and logs when the pass ends (#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    // Declaration order matters: the gate, the log capture and the pass counter outlive the
+    // mechanism (the hooks run on its worker and capture them by reference); the releaser is
+    // destroyed FIRST so a failed REQUIRE cannot leave stop() joining a parked worker.
+    HookGate8985f gate;
+    FileLogCapture8985f log;
+    std::atomic<int> passes{0};
+    auto mech = make_file_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985f releaser{gate};
+    // A LARGE deadline for everything before the park, so no pass can be over the deadline here
+    // and a slow start-up can never write the recovery line. park_worker_8985f below sets 50 ms
+    // in its own control call, so the later assertions are unaffected.
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, 10s)));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+    // A short pass must not write the recovery line (kills an unconditional warn, for example
+    // `if (ran > deadline)` replaced by `if (true)`). No pass runs at start-up: the worker reaches
+    // its first loop boundary before its first wait, with no pass behind it, and its first pass
+    // is its first wake. So two control calls whose hook only counts (each replaces the hook
+    // and nudges the worker into one pass) are made, and the check waits until the counting hook
+    // has run twice. The loop is sequential: the warn site sits at the boundary BETWEEN one
+    // pass and the next wait, so when the second counted pass has begun, the boundary after the
+    // first counted pass has already run, and `hits()` is compared only after that. WHAT THIS
+    // PROVES: no "spark_file:" line was written at any boundary up to the first counted pass's,
+    // with a 10 s deadline no short pass can exceed. WHAT IT CANNOT PROVE: that the boundary
+    // after the second counted pass (or any later one) wrote nothing, and, if the default-logger
+    // swap did not reach the library (#3355), anything at all: `hits() > 0` after the real warn
+    // below guards that same swap.
+    const auto hits_before = log.hits();
+    REQUIRE(set_file_test_controls_for_test(*mech, counting_controls_8985f(passes, 10s)));
+    REQUIRE(set_file_test_controls_for_test(*mech, counting_controls_8985f(passes, 10s)));
+    REQUIRE(eventually([&] { return passes.load(std::memory_order_acquire) >= 2; }));
+    CHECK(log.hits() == hits_before);
+    CHECK(log.find("read inert").empty());
+
+    park_worker_8985f(*mech, gate, 50ms);
+    CHECK(eventually([&] { return reads_stalled_8985f(*mech); }));
+    CHECK_FALSE(mech->stats().boot_inert);
+    CHECK_FALSE(mech->stats().worker_dead);
+
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985f(*mech); }));
+    // The pass ran well past the 50 ms deadline, so the worker says so as it returns to its wait
+    // (the peek sits between its unlock and the wait, off every lock).
+    std::string line;
+    const bool logged = eventually([&] {
+        line = log.find("read inert");
+        return !line.empty();
+    });
+    INFO("captured nothing: the default-logger swap may not reach libyuzu_agent_core (#3355)");
+    CHECK(log.hits() > 0);
+    CHECK(logged);
+    if (logged) {
+        CHECK(line.find("file mechanism") != std::string::npos);
+        CHECK(line.find("until the pass ended") != std::string::npos);
+        CHECK(line.find("(stall deadline 50 ms)") != std::string::npos); // the deadline is stated
+    }
+}
+
+// Case 2. DISCRIMINATES: the off-lock TAIL of a pass (log_pass_outcome and the FilePassWork
+// destruction, which run after run() released mu_) is inside the interval, so a worker wedged
+// there reads stalled while mu_ is free. It is the only case that can tell end() placed before
+// the tail from end() placed at the wait. CANNOT DISCRIMINATE: the recovery line (no log capture
+// here: PfStallLogger and the capture both swap the default logger, so they never share a case).
+// The test thread samples stats() from its own thread, not from the hit callback: the callback
+// runs at the START of the tail, when the pass is microseconds old and cannot yet read stalled.
+TEST_CASE("File worker (direct): a worker stuck in the off-lock tail of a failed pass reads "
+          "stalled and inert (#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    std::atomic<int> throws_left{0};
+    // Declared BEFORE the mechanism (it restores the previous logger after the worker is joined).
+    PfStallLogger stall_log("consecutive #1", 1000ms * yuzu::test::kSpinScale);
+    auto mech = make_file_mechanism();
+    REQUIRE(mech);
+    // apply_test_controls REPLACES every hook on each call, so both installs supply the same set.
+    const auto controls = [&] {
+        FileMechanismTestControls c;
+        c.stall_deadline = 50ms;
+        c.pass_fail_hook = [&] {
+            if (throws_left.load(std::memory_order_acquire) > 0 &&
+                throws_left.fetch_sub(1, std::memory_order_acq_rel) > 0)
+                throw std::bad_alloc{};
+        };
+        return c;
+    };
+    REQUIRE(set_file_test_controls_for_test(*mech, controls()));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    throws_left.store(1, std::memory_order_release);
+    REQUIRE(set_file_test_controls_for_test(*mech, controls())); // nudge: the pass throws once
+    // The "consecutive #1" line was written: the sink reached the library's logger (a
+    // FALSE-GREEN guard, #3355), and the worker is now asleep in the off-lock tail. run()
+    // unlocked before log_pass_outcome(), so mu_ is free for that whole stretch.
+    REQUIRE(eventually([&] { return stall_log.hits() >= 1; }, 5000ms * yuzu::test::kSpinScale));
+    CHECK(eventually([&] { return reads_stalled_8985f(*mech); }));
+
+    // The tail ends, the retry pass succeeds (one failure never reaches the inert threshold of
+    // three), and the pulse closes at the wait.
+    CHECK(eventually([&] { return reads_healthy_8985f(*mech); }, 5000ms * yuzu::test::kSpinScale));
+}
+
+// Case 3. DISCRIMINATES: end() before the wait. A worker parked in GetQueuedCompletionStatus
+// is idle, not in a pass, so it never reads stalled however long it waits (Ruling 67). CANNOT
+// DISCRIMINATE anything else, and it is GREEN on the unmodified code (a regression constraint,
+// not a red-first case). The one timing-sensitive case here: a worker descheduled inside its
+// short first stretch for longer than the deadline would read stalled, so the deadline
+// is 500 ms (scaled under a sanitizer) and the case first waits for a healthy read.
+TEST_CASE("File worker (direct): a worker parked in its idle wait never reads stalled (#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    HookGate8985f gate;
+    auto mech = make_file_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985f releaser{gate};
+    const auto deadline = 500ms * yuzu::test::kSpinScale;
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, deadline)));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+    // One real pass (this call installs a hook that does not park), then the worker returns to its
+    // wait.
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, deadline)));
+
+    const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+    int stalled_samples = 0;
+    int samples = 0;
+    while (std::chrono::steady_clock::now() < until) {
+        ++samples;
+        if (mech->stats().stalled)
+            ++stalled_samples;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(samples > 10);
+    CHECK(stalled_samples == 0);
+    CHECK(reads_healthy_8985f(*mech));
+}
+
+// Case 4. DISCRIMINATES the "zero leaves the deadline unchanged" rule of the new control in
+// both directions. Phase 1: a long deadline is set, then a control with stall_deadline zero
+// parks the worker; a zero that WROTE zero (a `>= 0` guard) would read stalled at once, so the
+// parked worker must read healthy for 300 ms. Phase 2: the deadline is lowered to 50 ms, then a
+// zero control parks the worker again; a zero that RESTORED the 180 s default would never read
+// stalled, so it must. CANNOT DISCRIMINATE: the unit of the stored value in isolation (case 1's
+// "(stall deadline 50 ms)" text and the 50 ms stall of phase 2 cover that).
+TEST_CASE("File worker (direct): a zero stall_deadline control leaves the deadline in force "
+          "(#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    HookGate8985f gate;
+    auto mech = make_file_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985f releaser{gate};
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, 10s)));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    // Phase 1: the park control carries stall_deadline zero.
+    park_worker_8985f(*mech, gate, 0ms);
+    std::this_thread::sleep_for(300ms * yuzu::test::kSpinScale);
+    CHECK_FALSE(mech->stats().stalled); // genuinely parked, but far inside the 10 s deadline
+    CHECK_FALSE(mech->stats().inert);
+    gate.release();
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    // Phase 2: lower the deadline (this call installs a hook that does not park), then park
+    // again under a zero control.
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, 50ms)));
+    park_worker_8985f(*mech, gate, 0ms);
+    CHECK(eventually([&] { return reads_stalled_8985f(*mech); })); // still 50 ms
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985f(*mech); }));
+}
+
+// Case 5. DISCRIMINATES: a stall never sets boot_inert (a stalled worker stays armable for
+// Guardian), and a degraded episode (three failed passes) still reads inert with `stalled`
+// false, so the new cause did not displace the old one. CANNOT DISCRIMINATE the fold's
+// short-circuit order. Both halves go through the real mechanism's own stats() fold, never a
+// fake that does its own OR.
+TEST_CASE("File worker (direct): a stall leaves boot_inert false, and a degraded episode reads "
+          "inert without stalled (#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    HookGate8985f gate;
+    std::atomic<bool> throw_all{false};
+    auto mech = make_file_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985f releaser{gate};
+    // The born-armed park hook (see stall_controls_8985f) plus a switchable throw, in one hook
+    // (apply_test_controls replaces them all).
+    const auto controls = [&](std::chrono::milliseconds deadline, bool park_next_pass) {
+        FileMechanismTestControls c;
+        c.stall_deadline = deadline;
+        auto once = std::make_shared<std::atomic<bool>>(park_next_pass);
+        c.pass_fail_hook = [&gate, &throw_all, once] {
+            if (once->exchange(false, std::memory_order_acq_rel))
+                gate.park();
+            if (throw_all.load(std::memory_order_acquire))
+                throw std::bad_alloc{};
+        };
+        return c;
+    };
+    REQUIRE(set_file_test_controls_for_test(*mech, controls(50ms, false)));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    // Half 1: a stall.
+    gate.reset_entered();
+    REQUIRE(set_file_test_controls_for_test(*mech, controls(50ms, true)));
+    REQUIRE(gate.wait_entered());
+    REQUIRE(eventually([&] { return reads_stalled_8985f(*mech); }));
+    CHECK_FALSE(mech->stats().boot_inert);
+    gate.release();
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    // Half 2: three failed passes (a 50 ms doubling backoff, per the PF cases' comments: the
+    // passes land about 0, 50 and 150 ms after the nudge). The deadline is raised in the same
+    // call, so no sample of this half can read a stall, and the hook no longer parks.
+    throw_all.store(true, std::memory_order_release);
+    REQUIRE(set_file_test_controls_for_test(*mech, controls(10s, false)));
+    REQUIRE(eventually([&] { return mech->stats().inert; }, 10000ms * yuzu::test::kSpinScale));
+    for (int i = 0; i < 10; ++i) {
+        const auto s = mech->stats();
+        CHECK(s.inert);
+        CHECK_FALSE(s.stalled);
+        CHECK_FALSE(s.boot_inert);
+        CHECK_FALSE(s.worker_dead);
+        std::this_thread::sleep_for(5ms);
+    }
+}
+
+// Case 6. DISCRIMINATES: stop() and start() do not strand the pulse (a stopped worker never reads
+// stalled, a restarted one starts healthy), and the lowered deadline survives a restart (the
+// second park stalls at 50 ms with the second control call carrying a ZERO deadline). CANNOT
+// DISCRIMINATE either reset() alone: the Scope destructor and the other reset still close the
+// pulse, so each is UNOBSERVABLE through any seam this case has (not proven equivalent).
+TEST_CASE("File worker (direct): a stopped worker reads healthy, and a restarted one stalls again "
+          "(#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    HookGate8985f gate;
+    auto mech = make_file_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985f releaser{gate};
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, 50ms)));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    park_worker_8985f(*mech, gate, 50ms);
+    REQUIRE(eventually([&] { return reads_stalled_8985f(*mech); }));
+    gate.release();
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    mech->stop();
+    CHECK_FALSE(mech->stats().stalled);
+    CHECK_FALSE(mech->stats().inert);
+    std::this_thread::sleep_for(150ms * yuzu::test::kSpinScale); // three deadlines
+    CHECK_FALSE(mech->stats().stalled);
+    CHECK_FALSE(mech->stats().inert);
+
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    CHECK(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    // The hook and the deadline are re-supplied in the same call (a zero deadline: the 50 ms one
+    // set before the restart must still be in force).
+    park_worker_8985f(*mech, gate, 0ms);
+    CHECK(eventually([&] { return reads_stalled_8985f(*mech); }));
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985f(*mech); }));
+}
+
+// Case 7. A SHAPE CHECK, NOT A DISCRIMINATOR: the same round trip as case 1 on a mechanism built
+// with path verification off (make_file_mechanism(nullptr, 0ms)). The stall path does not depend
+// on the verify interval (it only changes how the wake is computed), and nothing here fails when
+// it does; the case exists so a future change that ties the two together has a test to break.
+TEST_CASE("File worker (direct, path verification off): a worker parked inside a pass reads "
+          "stalled, then healthy (#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    HookGate8985f gate;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    REQUIRE(mech);
+    GateReleaser8985f releaser{gate};
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, 50ms)));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    park_worker_8985f(*mech, gate, 50ms);
+    CHECK(eventually([&] { return reads_stalled_8985f(*mech); }));
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985f(*mech); }));
+}
+
+// Case 8. DISCRIMINATES pulse_.begin() BEFORE the relock: a worker that wakes from its wait and
+// then blocks on mu_ (held by a caller thread) is inside a pass. How it is built: the first
+// watch()'s discovery probe is parked on the detached probe lane, so that watch stays Pending and
+// wait_timeout_locked() wakes the worker every sweep_cadence (400 ms here) by GQCS timeout, with no
+// file I/O and no other thread involved. The pass counter shows passes keep arriving (three more
+// are awaited), which with no I/O pending are those timer wakes, and a moment after the latest one
+// the worker is idle in its wait. A SECOND thread then calls watch() for another directory and
+// parks in watch_register_fail_hook, which watch_incarnation() calls on that caller thread while it
+// holds mu_. The worker's next wake blocks on the lock. With begin() after the relock (the mutant)
+// the worker is not in a pass while it waits for the lock and reads healthy, so this case goes red.
+// The probe hook's park state is shared-owned by the hook (ProbeParkState8985f), because the hook
+// runs on a detached probe worker that can outlive this frame on a failed-REQUIRE unwind.
+// Evidence (weecolin Windows rig, manual run, 2026-12-05, build 26100, debug; commit 0522b50a58,
+// recorded in the message of commit 2038c9fda0): the begin-after-relock mutant (mutant M5 of the
+// #8985 mutation plan, not the "Mutation M5" further down this file) was killed by assertion in 20
+// of 20 runs of this case, the same 20 of 20 as the earlier version without the phase pin, and the
+// case passed 20 of 20 on the shipped code with the pin-lost warning never printed. The pin is a
+// robustness argument: no kill-rate improvement is claimed.
+// CANNOT DISCRIMINATE: that the caller took mu_ while the worker was idle rather than in one of the
+// short unlocked windows inside a pass, which is what the mutant could survive. The pin makes that
+// unlikely (a settle sleep of 40 ms assumes a pass is far shorter, not measured) and a lost pin is
+// only WARNed, because failing on it would make a correct build flaky. The warning cannot see a
+// pass longer than 40 ms that started before the pin, so a slow runner could let the mutant survive
+// unreported. Every park is released by a gate, never by a timer.
+TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by a caller thread "
+          "reads stalled, then healthy (#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    ScratchDir a("fs_wedge_a"), b("fs_wedge_b");
+    HookGate8985f reg_gate;
+    std::atomic<bool> reg_armed{false}; // the registration hook parks only once this is set
+    // Counts the passes that run the pass hook (worker thread, under mu_). Declared before the
+    // mechanism, so it outlives the worker that captures it by reference.
+    std::atomic<int> passes{0};
+    // Everything the second thread touches is declared BEFORE its joiner, so it outlives the join.
+    const auto spec_b = file_spec(b.file.string());
+    std::atomic<int> second_result{-1}; // -1 running, 1 accepted, 0 refused
+    auto mech = make_file_mechanism();
+    REQUIRE(mech);
+    // The probe hook runs on DETACHED probe workers, so its state is shared-owned by the hook
+    // itself (ProbeParkState8985f), never a stack object a worker could outlive.
+    const auto probe_state = std::make_shared<ProbeParkState8985f>();
+    // Declared AFTER the mechanism, destroyed before it: opens the parked probe on every exit.
+    ProbeParkReleaser8985f probe_release{probe_state};
+    ThreadJoiner8985f second;
+    // Destroyed first: frees the caller thread parked in the hook, then `second` joins it.
+    GateReleaser8985f reg_release{reg_gate};
+
+    FileMechanismTestControls c;
+    c.stall_deadline = 50ms;
+    c.caller_wait_budget = 100ms; // the first watch() returns Pending after this
+    // Assumed wide against the pass length (unmeasured) and the 50 ms stall_deadline: the worker
+    // idles in its wait for most of each cadence, the phase the second thread must lock in.
+    c.sweep_cadence = 400ms;
+    c.probe_hook = probe_park_hook_8985f(probe_state, a.dir.wstring()); // parks ONLY a's probe
+    c.pass_fail_hook = [&passes] { passes.fetch_add(1, std::memory_order_acq_rel); };
+    c.watch_register_fail_hook = [&reg_gate, &reg_armed](std::wstring_view) {
+        if (reg_armed.exchange(false, std::memory_order_acq_rel))
+            reg_gate.park();
+    };
+    REQUIRE(set_file_test_controls_for_test(*mech, std::move(c)));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+
+    const auto spec_a = file_spec(a.file.string());
+    REQUIRE(mech->watch(spark_key(spec_a), spec_a.params).has_value()); // Pending
+    REQUIRE(eventually([&] { return probe_state->parked.load() == 1; }, 2000ms));
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    // Pin the worker's phase. The Pending watch keeps the wake at sweep_cadence, so timer-driven
+    // passes must keep arriving: three more passes show it (measured, not read from
+    // wait_timeout_locked). The hook runs at the start of a pass, under mu_, so the latest count
+    // means a pass has just STARTED; the settle sleep then lets it finish, and the worker is idle
+    // in its wait for nearly a whole cadence. A caller that takes mu_ now makes the worker's NEXT
+    // wake block on the lock. Without this the second thread could take mu_ in one of the
+    // unlocked windows INSIDE a pass, where the begin-after-relock mutant still reads stalled.
+    const int p0 = passes.load(std::memory_order_acquire);
+    REQUIRE(eventually([&] { return passes.load(std::memory_order_acquire) >= p0 + 3; },
+                       5000ms * yuzu::test::kSpinScale));
+    const int pinned_at = passes.load(std::memory_order_acquire);
+    std::this_thread::sleep_for(40ms); // settle: assumes a pass is far shorter than this
+    // The hook is armed only now, so the first watch's own registration passed through it.
+    // Nothing needs mu_ from the test thread after this point, so arming here is safe.
+    reg_armed.store(true, std::memory_order_release);
+    second.t = std::thread([&] {
+        auto r = mech->watch(spark_key(spec_b), spec_b.params);
+        second_result.store(r.has_value() ? 1 : 0, std::memory_order_release);
+    });
+    REQUIRE(reg_gate.wait_entered()); // that thread now holds mu_
+    // A pass that started after the pin means the worker woke before the caller got the lock,
+    // so this run did not take it in the idle phase. Reported, never failed: it is timing noise
+    // in a correct build, and the rig rate is recorded in the PR.
+    if (passes.load(std::memory_order_acquire) != pinned_at)
+        WARN("case 8: the worker's phase pin was lost before the caller took the lock");
+
+    // The test thread may call only stats() while mu_ is held elsewhere.
+    CHECK(eventually([&] { return reads_stalled_8985f(*mech); }));
+
+    reg_gate.release();
+    REQUIRE(eventually([&] { return second_result.load(std::memory_order_acquire) != -1; },
+                       5000ms * yuzu::test::kSpinScale));
+    CHECK(second_result.load(std::memory_order_acquire) == 1);
+    CHECK(eventually([&] { return reads_healthy_8985f(*mech); }));
+}
 
 // Live transition, direct-mechanism variant — env-gated (YUZU_SPARK_LIVE_SERVICE),
 // mirrors the engine-level live test above but installs a test-local sink
@@ -21131,6 +24584,16 @@ RegistryMechanismTestControls rename_controls(std::chrono::milliseconds verify) 
     ctl.path_verify_interval = verify;
     return ctl;
 }
+
+/// #7877 R3 A-6c: the chain is seeded ON, so a case whose oracle is the PRE-chain behaviour of the
+/// sampled verification (its scripted hook answers, its exact counts or its premise that nothing
+/// above the key is watched) pins the chain off, PER CASE and at every controls call of that case
+/// (a re-apply that leaves the control unset restores the seed). Never applied inside a shared
+/// control factory.
+RegistryMechanismTestControls pre_chain(RegistryMechanismTestControls ctl) {
+    ctl.chain = false;
+    return ctl;
+}
 } // namespace
 
 namespace {
@@ -21173,12 +24636,17 @@ namespace {
 /// YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set to a non-empty value other than "0": the same
 /// semantics as skip_or_fail() in test_registry_win_internals.cpp and ci.yml's Windows leg, so a
 /// runner meant to run these cases cannot report them green without having run them. Every
-/// [7877] precondition skip that is about a missing privilege goes through here. The TWO
-/// deliberate bare SKIP()s are skip_hkcr_case_under_local_system() below (a LocalSystem token
-/// has no per-user class view, which is a premise mismatch, not a privilege to require) and
-/// skip_unless_root_serial_host() near the end of this file (an exact root-notify count only
-/// means something on a host that runs one job at a time, so YUZU_REGISTRY_ROOT_SERIAL=1 is a
-/// property of the host, not a privilege a CI leg is required to hold).
+/// [7877] precondition skip that is about a missing privilege goes through here. The deliberate
+/// bare SKIP()s are four: skip_hkcr_case_under_local_system() below (a LocalSystem token has no
+/// per-user class view, which is a premise mismatch, not a privilege to require);
+/// skip_unless_root_serial_host() near the end of this file (an exact root-notify count only means
+/// something on a host that runs one job at a time, so YUZU_REGISTRY_ROOT_SERIAL=1 is a property of
+/// the host, not a privilege a CI leg is required to hold); skip_hive_case() (a scratch-hive case
+/// whose token cannot enable SeBackupPrivilege or SeRestorePrivilege: the CI account holds both,
+/// since W20b, W20a and W9c ran for real on PR #9660's CI run 47676308782 (head 8a85db83ed), so
+/// the skip is for an account without them, not a standing gap in what CI proves);
+/// and chain_inconclusive_skip() (a chain case that could not reach its assertion, a FAILURE when
+/// YUZU_R3_REQUIRE_QUIET is set). docs/ci-architecture.md names each class.
 void skip_or_fail_registry(const std::string& why) {
     const char* req = std::getenv("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
     if (req != nullptr && req[0] != '\0' && std::string_view{req} != "0")
@@ -22040,6 +25508,7 @@ struct SweeperFirst {
     auto choreo = std::make_shared<SweeperFirst>();
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = gate.hook();
         c.sweep_hook = SweeperFirst::hook(choreo, gate.st, f3);
         // The natural order now takes two more sweeper passes after the release (the converted
@@ -22252,7 +25721,7 @@ TEST_CASE("Registry spark (real mechanism): an operator-enabled interval detects
     RegRenameRig rig("deaf5719_optin");
     REQUIRE(rig.ok);
     auto f3 = std::make_shared<std::atomic<std::size_t>>(0);
-    RegVerifyHarness h({rig.child}, rename_controls(0ms), [&] {
+    RegVerifyHarness h({rig.child}, pre_chain(rename_controls(0ms)), [&] {
         return make_registry_mechanism(f3, clamp_registry_path_verify(1));
     });
     const auto rsyn_pre = h.counters().synthetic_fires;
@@ -22280,7 +25749,7 @@ TEST_CASE("Registry spark (real mechanism): a parent key renamed away faults the
           "[spark][mechanism][windows][5719]") {
     RegRenameRig rig("deaf5719_rename");
     REQUIRE(rig.ok);
-    RegVerifyHarness h({rig.child}, rename_controls(50ms));
+    RegVerifyHarness h({rig.child}, pre_chain(rename_controls(50ms)));
     const auto rsyn_pre = h.counters().synthetic_fires;
 
     const LONG rr = rig.rename_parent();
@@ -22315,7 +25784,7 @@ TEST_CASE("Registry spark (real mechanism): an idle healthy watch is verified an
           "[spark][mechanism][windows][5719]") {
     RegRenameRig rig("deaf5719_healthy");
     REQUIRE(rig.ok);
-    RegVerifyHarness h({rig.child}, rename_controls(20ms));
+    RegVerifyHarness h({rig.child}, pre_chain(rename_controls(20ms)));
     const auto p0 = h.counters().probe_launched;
     REQUIRE(eventually([&] { return h.counters().probe_launched >= p0 + 3; }, kDeafBound));
 
@@ -22356,21 +25825,23 @@ TEST_CASE("Registry spark (real mechanism): an idle healthy watch is verified an
 // deaf on the renamed tree. The verification now reads the HELD handle's canonical name (a
 // duplicate, NtQueryKey) and compares it with the name recorded at commit: the held key has
 // moved, so the watch faults with its own reason, owes a synthetic fire, and the ordinary
-// backend retry re-opens the path onto the NEW key. Still NOT detected (stated in the
-// mechanism header, never claimed closed): a rename away and back inside one interval; a
-// watch whose commit recorded no name AND whose fresh open is refused.
+// backend retry re-opens the path onto the NEW key. This case runs with the ancestor chain
+// pinned off (`pre_chain`), so a rename away and back inside one interval is NOT detected here
+// (the sampled check cannot see it); with the chain armed the event verification catches it
+// (the chain cases). Still not detected either way: a watch whose commit recorded no name AND
+// whose fresh open is refused.
 TEST_CASE("Registry spark (real mechanism): a parent renamed away and its path re-created "
           "before the next verification faults the watch and recovers onto the new key "
           "(#7877 item 31)",
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("deaf5719_replaced");
     REQUIRE(rig.ok);
-    RegVerifyHarness h({rig.child}, rename_controls(60s)); // no verification until shortened
+    RegVerifyHarness h({rig.child}, pre_chain(rename_controls(60s))); // no verification until shortened
     REQUIRE(h.counters().commit_name_recorded >= 1);       // establishment recorded the name
     const auto rsyn_pre = h.counters().synthetic_fires;
     REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
     REQUIRE(rig.create_child()); // the original path resolves again, to a DIFFERENT key
-    h.apply(rename_controls(50ms));
+    h.apply(pre_chain(rename_controls(50ms)));
 
     // Oracle: the held key moved, so the watch is reported faulted (an event, not a poll of a
     // state the 500 ms retry clears) with the by-name reason, and the PATH-level verdict, which
@@ -22409,6 +25880,7 @@ TEST_CASE("Registry spark (real mechanism): three consecutive undecidable verifi
     ScriptedProbeHook probes; // before the harness: the hook runs on detached workers
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.probe_hook = probes.hook();
         return c;
     };
@@ -22467,6 +25939,7 @@ TEST_CASE("Registry spark (real mechanism): a fire while a verification is outst
     gate.open = true; // pass-through until the verification is to be parked
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.probe_hook = gate.hook_for(rig.child);
         return c;
     };
@@ -22523,6 +25996,7 @@ TEST_CASE("Registry spark (real mechanism): a verification launch refused by the
     // the verify lane's; the probe lane (arms, re-arms) is not involved and keeps its default.
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.verify_lane_cap = 1;
         c.admission_backoff_seed = 20ms;
         c.probe_hook = gate.hook_for(rig.child);
@@ -22582,10 +26056,10 @@ TEST_CASE("Registry spark (real mechanism): a parent renamed away with nothing r
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("name_pathlevel");
     REQUIRE(rig.ok);
-    RegVerifyHarness h({rig.child}, rename_controls(60s));
+    RegVerifyHarness h({rig.child}, pre_chain(rename_controls(60s)));
     REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
     REQUIRE(rig.original_path_gone());
-    h.apply(rename_controls(50ms));
+    h.apply(pre_chain(rename_controls(50ms)));
     CHECK(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
     CHECK(first_fault_reason(h) == kRegReasonPathLost);
     CHECK(h.counters().verify_lost >= 1);
@@ -22605,7 +26079,7 @@ TEST_CASE("Registry spark (real mechanism): a re-created path whose open is refu
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("name_denyace");
     REQUIRE(rig.ok);
-    RegVerifyHarness h({rig.child}, rename_controls(60s));
+    RegVerifyHarness h({rig.child}, pre_chain(rename_controls(60s)));
     const auto rsyn_pre = h.counters().synthetic_fires;
     REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
     REQUIRE(rig.create_child());
@@ -22627,7 +26101,7 @@ TEST_CASE("Registry spark (real mechanism): a re-created path whose open is refu
                                   std::to_string(rc) + ")");
     }
 
-    h.apply(rename_controls(50ms));
+    h.apply(pre_chain(rename_controls(50ms)));
     CHECK(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
     CHECK(first_fault_reason(h) == kRegReasonMoved);
     CHECK(h.counters().verify_name_lost >= 1);
@@ -22693,6 +26167,7 @@ TEST_CASE("Registry spark (real mechanism): a rename landing inside a verificati
     NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = gate.hook();
         return c;
     };
@@ -22740,7 +26215,7 @@ TEST_CASE("Registry spark (real mechanism): deleting the watched key and re-crea
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("name_delrecreate");
     REQUIRE(rig.ok);
-    RegVerifyHarness h({rig.child}, rename_controls(20ms));
+    RegVerifyHarness h({rig.child}, pre_chain(rename_controls(20ms)));
     for (int i = 0; i < 10; ++i) {
         INFO("iteration " << i);
         const auto fired0 = h.fired();
@@ -22790,7 +26265,7 @@ TEST_CASE("Registry spark (real mechanism): a name capture that fails never fail
     RegRenameRig rig("name_capture_throw");
     REQUIRE(rig.ok);
     auto calls = std::make_shared<std::atomic<int>>(0);
-    auto ctl = rename_controls(0ms); // zero leaves the construction-time seed: verification off
+    auto ctl = pre_chain(rename_controls(0ms)); // zero leaves the construction-time seed: verification off
     ctl.name_hook = [calls](std::string_view, bool held) -> NameResult {
         if (!held) {
             calls->fetch_add(1, std::memory_order_relaxed);
@@ -22833,6 +26308,7 @@ TEST_CASE("Registry spark (real mechanism): a watch that recorded no name is cov
     auto fail_fresh = std::make_shared<std::atomic<bool>>(true);
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = [fail_fresh](std::string_view, bool held) -> NameResult {
             if (!held && fail_fresh->load(std::memory_order_acquire))
                 return NameResult{std::in_place, kNtUnsuccessful, std::wstring{}};
@@ -22894,6 +26370,7 @@ TEST_CASE("Registry spark (real mechanism): a name query that cannot be answered
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
     };
@@ -22929,6 +26406,7 @@ TEST_CASE("Registry spark (real mechanism): STATUS_HIVE_UNLOADED on the held han
     auto st = std::make_shared<NameInject>();
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = inject_hook(st);
         return c;
     };
@@ -22963,6 +26441,7 @@ TEST_CASE("Registry spark (real mechanism): a fresh key whose name differs from 
     auto st = std::make_shared<NameInject>();
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = inject_hook(st);
         return c;
     };
@@ -23000,6 +26479,7 @@ TEST_CASE("Registry spark (real mechanism): a failed DuplicateHandle leaves the 
     REQUIRE(rig.ok);
     auto ctl = [&](std::chrono::milliseconds verify, bool fail_duplicate) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.verify_fail_duplicate = fail_duplicate;
         return c;
     };
@@ -23083,6 +26563,7 @@ TEST_CASE("Registry spark (real mechanism): a verification worker parked while h
     auto names = std::make_shared<NameInject>();
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.probe_hook = gate.hook_for(rig.child);
         c.name_hook = inject_hook(names);
         return c;
@@ -23150,6 +26631,7 @@ TEST_CASE("Registry spark (real mechanism): a verification refused by the verify
     auto names = std::make_shared<KeyedNameCount>(); // pass-through; counts queries per key
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.verify_lane_cap = 1;
         c.admission_backoff_seed = 20ms;
         c.probe_hook = gate.hook_for(rig.child);
@@ -23527,6 +27009,7 @@ void parked_worker_stop_cycle() {
     auto names = std::make_shared<NameInject>(); // pass-through; counts the held-name queries
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.probe_hook = gate.hook_for(rig.child);
         c.name_hook = inject_hook(names);
         return c;
@@ -23565,7 +27048,7 @@ TEST_CASE("Registry spark (real mechanism): a watched key whose canonical name i
     if (!rig.ok)
         skip_or_fail_registry("could not build a nine-level tree of 255-character key names under "
                               "HKCU with this token or this OS (or RegRenameKey is missing)");
-    RegVerifyHarness h({rig.deep}, rename_controls(60s));
+    RegVerifyHarness h({rig.deep}, pre_chain(rename_controls(60s)));
     const auto before = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
     REQUIRE(before.has_value());
     INFO("committed name has " << before->size() << " UTF-16 units");
@@ -23578,7 +27061,7 @@ TEST_CASE("Registry spark (real mechanism): a watched key whose canonical name i
     const auto rsyn_pre = h.counters().synthetic_fires;
     REQUIRE(rig.rename_level0() == ERROR_SUCCESS); // the held key's whole tree moves
     REQUIRE(rig.create_deep());                    // and the original path resolves again
-    h.apply(rename_controls(50ms));
+    h.apply(pre_chain(rename_controls(50ms)));
     CHECK(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
     CHECK(first_fault_reason(h) == kRegReasonMoved);
     CHECK(h.counters().verify_name_lost >= 1);
@@ -23622,6 +27105,7 @@ TEST_CASE("Registry spark (real mechanism): a name past the 64 KiB cap is a prov
         names.set_default(rig.child, /*held=*/false, nt_status(kNtUnsuccessful));
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
     };
@@ -23679,6 +27163,7 @@ TEST_CASE("Registry spark (real mechanism): a rename landing between a re-arm's 
     NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = gate.hook();
         return c;
     };
@@ -23728,6 +27213,7 @@ TEST_CASE("Registry spark (real mechanism): a re-arm whose confirming read is re
     NameHookGate gate;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = gate.hook();
         return c;
     };
@@ -23870,6 +27356,8 @@ TEST_CASE("Registry spark (real mechanism): a blind watch warns once per blind e
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
+        c.warn_holdoff = 0ms; // this case counts one warn per episode, on ONE watch (#8848: W24)
         c.backend_retry_base = 1000ms; // the warn counts below are read before the retry commits
         c.name_hook = names.hook();
         return c;
@@ -23928,6 +27416,8 @@ TEST_CASE("Registry spark (real mechanism): a watch that recorded no name warns 
     auto fail_fresh = std::make_shared<std::atomic<bool>>(true);
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit; it flaked chain-on under shared-node noise)
+        c.warn_holdoff = 0ms; // a second episode on the same watch must warn again (#8848: W24)
         c.name_hook = [fail_fresh](std::string_view, bool held) -> NameResult {
             if (!held && fail_fresh->load(std::memory_order_acquire))
                 return NameResult{std::in_place, kNtUnsuccessful, std::wstring{}};
@@ -23986,10 +27476,10 @@ TEST_CASE("Registry spark (real mechanism): a parent renamed away and back insid
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("name_awayback");
     REQUIRE(rig.ok);
-    RegVerifyHarness h({rig.child}, rename_controls(60s));
+    RegVerifyHarness h({rig.child}, pre_chain(rename_controls(60s)));
     REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
     REQUIRE(rig.rename_parent_back() == ERROR_SUCCESS);
-    h.apply(rename_controls(20ms));
+    h.apply(pre_chain(rename_controls(20ms)));
     const auto launched0 = h.counters().verify_launched;
     REQUIRE(eventually([&] { return h.counters().verify_launched >= launched0 + 3; }, kDeafBound));
     CHECK(stays_healthy(h, 400ms));
@@ -24025,6 +27515,7 @@ TEST_CASE("Registry spark (real mechanism): a held name that differs only in cas
     auto st = std::make_shared<OneShot>();
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = [st](std::string_view, bool held) -> NameResult {
             if (!held)
                 return std::nullopt;
@@ -24083,6 +27574,7 @@ TEST_CASE("Registry spark (real mechanism): an unreadable held name no longer hi
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
     };
@@ -24236,7 +27728,7 @@ TEST_CASE("Registry spark (real mechanism): an establishment whose confirming re
     REQUIRE(rig.ok);
     auto st = std::make_shared<ConfirmPoison>();
     st->budget.store(1);
-    auto ctl = rename_controls(60s); // the check is ON: the confirming read runs
+    auto ctl = pre_chain(rename_controls(60s)); // the check is ON: the confirming read runs
     ctl.caller_wait_budget = 5000ms; // the initial probe commits inside watch() itself
     ctl.name_hook = confirm_poison_hook(st);
     RegVerifyHarness h({rig.child}, ctl, nullptr, "HKCU", /*wait_healthy=*/false);
@@ -24266,7 +27758,7 @@ TEST_CASE("Registry spark (real mechanism): a confirming read that always disagr
     REQUIRE(rig.ok);
     auto st = std::make_shared<ConfirmPoison>();
     st->budget.store(1'000'000);
-    auto ctl = rename_controls(60s);
+    auto ctl = pre_chain(rename_controls(60s));
     ctl.caller_wait_budget = 5000ms;
     ctl.name_hook = confirm_poison_hook(st);
     RegVerifyHarness h({rig.child}, ctl, nullptr, "HKCU", /*wait_healthy=*/false);
@@ -24322,6 +27814,7 @@ TEST_CASE("Registry spark (real mechanism): a verification converted into the re
     auto fresh_calls = std::make_shared<std::atomic<int>>(0);
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = [fresh_calls, inner = gate.hook()](std::string_view key, bool held) {
             if (!held)
                 fresh_calls->fetch_add(1, std::memory_order_acq_rel);
@@ -24486,6 +27979,7 @@ TEST_CASE("Registry spark (real mechanism): a watch that recorded no name at est
     auto fail_fresh = std::make_shared<std::atomic<bool>>(true);
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.caller_wait_budget = 5000ms; // the initial probe commits inside watch(): nothing logged
         c.name_hook = [fail_fresh](std::string_view, bool held) -> NameResult {
             if (!held && fail_fresh->load(std::memory_order_acquire))
@@ -24535,6 +28029,7 @@ TEST_CASE("Registry spark (real mechanism): the blind-watch warn names its cause
     auto st = std::make_shared<NameInject>();
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = inject_hook(st);
         return c;
     };
@@ -24571,6 +28066,7 @@ TEST_CASE("Registry spark (real mechanism): two blind watches each warn once and
     ScriptedNameHook names; // per key: the held answers of watch 0 and watch 1 differ
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
     };
@@ -24611,7 +28107,7 @@ TEST_CASE("Registry spark (real mechanism): two blind watches each warn once and
 // is written beside the assertion that catches it. Hook state is owned by
 // shared_ptr-held fixtures (ScriptedNameHook, ScriptedProbeHook) declared before the harness, so
 // the detached workers never call into a destroyed stack local. The 2 s retry of
-// strike_controls() keeps the Faulted state, and the counters read at it, still.
+// pre_chain(strike_controls()) keeps the Faulted state, and the counters read at it, still.
 //
 // Decided-result fence (N1, N1b, N3c): a counter is a launch-time milestone, never a resolution
 // fence, so "a decided result happened" is proven by decided_result_after(): two further
@@ -24625,6 +28121,7 @@ TEST_CASE("Registry spark (real mechanism): two undecided results then a decided
     ScriptedProbeHook probes; // before the harness: the hook runs on detached workers
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.probe_hook = probes.hook();
         return c;
     };
@@ -24670,6 +28167,7 @@ TEST_CASE("Registry spark (real mechanism): a commit between strikes resets the 
     auto held_reads = std::make_shared<std::atomic<int>>(0);
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         // The fire below converts the PARKED verification into an overdue re-arm, to which the
         // ordinary grace applies from the fire: a grace wider than the park keeps a slow runner
         // from adding a grace fault this case does not assert on.
@@ -24727,6 +28225,7 @@ TEST_CASE("Registry spark (real mechanism): path and name both undecided in one 
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
     };
@@ -24763,6 +28262,7 @@ TEST_CASE("Registry spark (real mechanism): a deleted held key answers excused o
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
     };
@@ -24792,6 +28292,7 @@ TEST_CASE("Registry spark (real mechanism): an excused deleted result leaves the
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
     };
@@ -24824,6 +28325,7 @@ TEST_CASE("Registry spark (real mechanism): a commit replenishes the deleted exc
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
     };
@@ -24870,6 +28372,7 @@ TEST_CASE("Registry spark (real mechanism): a staged fault edge whose watch seri
     auto passes = std::make_shared<std::atomic<std::size_t>>(0);
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         c.sweep_hook = [passes] { passes->fetch_add(1, std::memory_order_relaxed); };
         c.staged_fault_serial_skew = 1;
@@ -24907,7 +28410,7 @@ TEST_CASE("Registry spark (real mechanism): a re-pointed link whose new target r
         skip_or_fail_registry("could not create a registry link under HKCU with this token "
                               "(Win32 error " +
                               std::to_string(rig.err) + ")");
-    RegVerifyHarness h({rig.link}, rename_controls(60s));
+    RegVerifyHarness h({rig.link}, pre_chain(rename_controls(60s)));
     const auto held = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
     REQUIRE(held.has_value());
     CHECK(name_names_key(*held, rig.t1)); // the watch holds the TARGET, not the link key
@@ -24918,7 +28421,7 @@ TEST_CASE("Registry spark (real mechanism): a re-pointed link whose new target r
     DenyNotifyScope deny(rig.t2);
     require_deny_applied(deny);
     require_deny_refuses_notify(rig.link, "the deny ACE on the link's new target");
-    h.apply(rename_controls(20ms));
+    h.apply(pre_chain(rename_controls(20ms)));
     REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
     CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
     CHECK(h.counters().verify_undecided == 3); // the fault is at the third result
@@ -24946,7 +28449,7 @@ TEST_CASE("Registry spark (real mechanism): a re-pointed link whose new target r
     REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
                        kDeafBound * 2));
     CHECK(eventually([&] { return recovered_events(h) >= 1; }, kDeafBound));
-    h.apply(rename_controls(60s)); // no further verification: settles_quietly samples launches too
+    h.apply(pre_chain(rename_controls(60s))); // no further verification: settles_quietly samples launches too
     REQUIRE(settles_quietly(h));
     CHECK(h.counters().synthetic_fires == rsyn_pre + 1); // the debt is paid once
     const auto recorded = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
@@ -25727,6 +29230,7 @@ void run_ancestor_strike_row(const char* tag, const StrikeRowSetup& row, bool du
     const std::shared_ptr<std::atomic<int>> parked(gate.st, &gate.st->arrival_parked);
     auto ctl = [&](std::chrono::milliseconds verify, bool park) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         if (park)
             c.probe_hook = gate.hook_for_arrival(rig.target, 1);
         c.sweep_hook = compose_sweep_hooks(
@@ -25846,6 +29350,7 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter is re-committed with
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
     };
@@ -25899,6 +29404,7 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter whose fresh name can
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
     };
@@ -25941,6 +29447,7 @@ TEST_CASE("Registry spark (real mechanism): a shelter whose name changed only in
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
     };
@@ -26008,6 +29515,7 @@ TEST_CASE("Registry spark (real mechanism): a key re-created above a moved shelt
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
     };
@@ -26085,6 +29593,7 @@ TEST_CASE("Registry spark (real mechanism): the re-arm staged for an appeared ta
         ProbeGate gate; // before the harness
         auto ctl = [&](std::chrono::milliseconds verify, bool park) {
             auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
             if (park) {
                 c.probe_hook = gate.hook_for_arrival(rig.target, 2);
                 c.health_grace = kAgedGrace; // from the apply on (the watch is older than this)
@@ -26122,6 +29631,7 @@ TEST_CASE("Registry spark (real mechanism): the re-arm staged for an appeared ta
         poison->budget.store(1'000'000, std::memory_order_release);
         auto ctl = [&](std::chrono::milliseconds verify, bool poisoned) {
             auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
             // Installed only at the apply that enables verification: the fresh calls then count
             // from 1, so the verification's own read is call 1 (odd, real), the retry's capture
             // call 2 (even, poisoned) and its confirming read call 3 (odd, real, so it disagrees
@@ -26184,7 +29694,7 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter with a refusing deco
           "[spark][mechanism][windows][5719][7877]") {
     RegShelterRig rig("anc_decoy", 0);
     REQUIRE(rig.ok);
-    RegVerifyHarness h({rig.target}, rename_controls(60s), nullptr, "HKCU",
+    RegVerifyHarness h({rig.target}, pre_chain(rename_controls(60s)), nullptr, "HKCU",
                        /*wait_healthy=*/false);
     REQUIRE(await_shelter(h, 0, rig.b));
     REQUIRE(rig.rename_a() == ERROR_SUCCESS);
@@ -26195,7 +29705,7 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter with a refusing deco
     require_deny_refuses_notify(rig.target, "the deny ACE on the decoy at the watched path");
     const auto fired0 = h.fired(0);
 
-    h.apply(rename_controls(20ms));
+    h.apply(pre_chain(rename_controls(20ms)));
     const FaultWait fw = wait_first_fault(h, 0);
     REQUIRE(fw.faulted); // without verification a lost shelter is never noticed
     CHECK(fw.coverage_none);
@@ -26239,7 +29749,7 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter with a refused fresh
           "[spark][mechanism][windows][5719][7877]") {
     RegShelterRig rig("anc_lostfac", 0);
     REQUIRE(rig.ok);
-    RegVerifyHarness h({rig.target}, rename_controls(60s), nullptr, "HKCU",
+    RegVerifyHarness h({rig.target}, pre_chain(rename_controls(60s)), nullptr, "HKCU",
                        /*wait_healthy=*/false);
     REQUIRE(await_shelter(h, 0, rig.b));
     REQUIRE(rig.rename_a() == ERROR_SUCCESS);
@@ -26248,7 +29758,7 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter with a refused fresh
     require_deny_applied(deny);
     require_deny_refuses_notify(rig.a, "the deny ACE on the re-created ancestor");
 
-    h.apply(rename_controls(20ms));
+    h.apply(pre_chain(rename_controls(20ms)));
     const FaultWait fw = wait_first_fault(h, 0);
     REQUIRE(fw.faulted);
     CHECK(fw.coverage_none);
@@ -26309,6 +29819,7 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter whose fresh walk rea
     REQUIRE(rig.create_mid(0)); // `top` and `top\A`; the target `top\A\X` stays absent
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = root_shelter_controls();
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.backend_retry_base = 500ms;
         c.path_verify_interval = verify;
         return c;
@@ -26373,6 +29884,7 @@ TEST_CASE("Registry spark (real mechanism): a verification converted by a root c
     ProbeGate gate; // before the harness
     auto ctl = [&](std::chrono::milliseconds verify, bool park) {
         auto c = root_shelter_controls();
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.backend_retry_base = 500ms;
         c.path_verify_interval = verify;
         if (park)
@@ -26485,6 +29997,8 @@ TEST_CASE("Registry spark (real mechanism): a shelter constrained at establishme
     require_deny_refuses_notify(rig.b, "the deny ACE on the key below the shelter");
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
+        c.warn_holdoff = 0ms; // a new refusal episode on the same watch must warn again (#8848: W24)
         c.caller_wait_budget = 5000ms; // the first commit is made inside watch()
         return c;
     };
@@ -26567,14 +30081,14 @@ TEST_CASE("Registry spark (real mechanism): a target that inherits the ancestor'
     InheritableDenyNotifyScope deny(rig.b); // before the harness: it stands while the watch arms
     require_deny_applied(deny);
     require_deny_refuses_notify(rig.b, "the inheritable deny ACE on the key below the shelter");
-    RegVerifyHarness h({rig.target}, strike_controls(60s), nullptr, "HKCU",
+    RegVerifyHarness h({rig.target}, pre_chain(strike_controls(60s)), nullptr, "HKCU",
                        /*wait_healthy=*/false);
     REQUIRE(await_shelter(h, 0, rig.a));
     REQUIRE(rig.create_target()); // created below the denied B: it inherits the deny
     deny.adopt(rig.target);
     require_deny_refuses_notify(rig.target, "the created target must have inherited the deny");
 
-    h.apply(strike_controls(20ms));
+    h.apply(pre_chain(strike_controls(20ms)));
     const FaultWait fw = wait_first_fault(h, 0);
     REQUIRE(fw.faulted);
     CHECK(fw.coverage_none);
@@ -26598,14 +30112,14 @@ TEST_CASE("Registry spark (real mechanism): a new refusal below a working shelte
     RegShelterRig rig("anc_newrefusal", 1);
     REQUIRE(rig.ok);
     REQUIRE(rig.create_mid()); // before arming: the clean shelter is Mid
-    RegVerifyHarness h({rig.target}, strike_controls(60s), nullptr, "HKCU",
+    RegVerifyHarness h({rig.target}, pre_chain(strike_controls(60s)), nullptr, "HKCU",
                        /*wait_healthy=*/false);
     REQUIRE(await_shelter(h, 0, rig.mid));
     DenyNotifyScope deny(rig.mid); // after the rig and the harness
     require_deny_applied(deny);
     require_deny_refuses_notify(rig.mid, "the deny ACE on the working shelter");
 
-    h.apply(strike_controls(20ms));
+    h.apply(pre_chain(strike_controls(20ms)));
     const FaultWait fw = wait_first_fault(h, 0);
     REQUIRE(fw.faulted);
     CHECK(fw.coverage_none);
@@ -26632,6 +30146,7 @@ TEST_CASE("Registry spark (real mechanism): a fresh result shallower than the he
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
     };
@@ -26672,11 +30187,11 @@ TEST_CASE("Registry spark (real mechanism): a link re-pointed under an Ancestor 
                               "(Win32 error " +
                               std::to_string(rig.err) + ")");
     const std::string target = rig.link + "\\Missing";
-    RegVerifyHarness h({target}, strike_controls(60s), nullptr, "HKCU", /*wait_healthy=*/false);
+    RegVerifyHarness h({target}, pre_chain(strike_controls(60s)), nullptr, "HKCU", /*wait_healthy=*/false);
     REQUIRE(await_shelter(h, 0, rig.t1)); // the watch holds the key behind the link
     REQUIRE(rig.repoint_to_t2());
 
-    h.apply(strike_controls(20ms));
+    h.apply(pre_chain(strike_controls(20ms)));
     const FaultWait fw = wait_first_fault(h, 0);
     REQUIRE(fw.faulted);
     CHECK(fw.coverage_none);
@@ -26734,6 +30249,7 @@ TEST_CASE("Registry spark (real mechanism): an Ancestor-mode watch that cannot d
         ScriptedProbeHook probes; // before the harness
         auto ctl = [&](std::chrono::milliseconds verify) {
             auto c = root_shelter_controls();
+        c.chain = false; // pre-chain oracle (A-6c audit)
             c.backend_retry_base = 2000ms;
             c.path_verify_interval = verify;
             c.probe_hook = probes.hook();
@@ -26779,6 +30295,7 @@ TEST_CASE("Registry spark (real mechanism): a deleted held shelter is re-committ
         ScriptedNameHook names;
         auto ctl = [&](std::chrono::milliseconds verify) {
             auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
             c.name_hook = names.hook();
             return c;
         };
@@ -26808,6 +30325,7 @@ TEST_CASE("Registry spark (real mechanism): a deleted held shelter is re-committ
         ScriptedNameHook names;
         auto ctl = [&](std::chrono::milliseconds verify) {
             auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
             c.name_hook = names.hook();
             return c;
         };
@@ -26836,6 +30354,7 @@ TEST_CASE("Registry spark (real mechanism): a deleted held shelter is re-committ
         ScriptedNameHook names;
         auto ctl = [&](std::chrono::milliseconds verify) {
             auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
             c.name_hook = names.hook();
             return c;
         };
@@ -26870,6 +30389,7 @@ TEST_CASE("Registry spark (real mechanism): a deleted held shelter beside an app
     ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.name_hook = names.hook();
         return c;
     };
@@ -26905,6 +30425,7 @@ TEST_CASE("Registry spark (real mechanism): the strike debt of an Ancestor watch
     ScriptedProbeHook probes; // before the harness
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.probe_hook = probes.hook();
         return c;
     };
@@ -27246,6 +30767,7 @@ TEST_CASE("Registry spark (real mechanism): a change made inside the Deferred wi
     REQUIRE(rig.ok);
     auto ctl = [&](std::chrono::milliseconds verify, bool fail_duplicate) {
         auto c = strike_controls(verify);
+        c.chain = false; // pre-chain oracle (A-6c audit)
         c.backend_retry_base = 1500ms; // the Deferred window: wide enough for the steps below
         c.verify_fail_duplicate = fail_duplicate;
         return c;
@@ -27418,7 +30940,8 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
     REQUIRE(eventually(
         [&] { return h.counters().verify_workers_active == 2 && f3->load() == 2; }, kDeafBound));
     CHECK(gate.parked.load() == parked0 + 2);
-    CHECK(h.counters().verify_launched >= 2);
+    // The launch counter is bumped just after the worker is counted active: wait for it.
+    CHECK(eventually([&] { return h.counters().verify_launched >= 2; }, kDeafBound));
     CHECK(h.counters().probe_workers_active == 0); // the parked workers are on the VERIFY lane
 
     SECTION("an Ancestor watch is unwatched and a new watch still arms, on the free probe lane") {
@@ -27623,6 +31146,7 @@ struct W37StopOnExit {
     ctl.health_grace = 60s;
     ctl.caller_wait_budget = 5000ms; // establishment commits inside its own watch() call
     ctl.path_verify_interval = 86400s;
+    ctl.chain = false; // A-6c: a day-long interval excludes verifications; the chain is one, so it is pinned off
     ctl.probe_hook = gate.hook_for(a.sub);
     ctl.emit_bookkeeping_hook = [&] {
         if (!hook_live.load(std::memory_order_acquire))
@@ -27801,6 +31325,7 @@ TEST_CASE("Registry mechanism (Windows): a pass that throws AFTER dispatch began
         REQUIRE(mech != nullptr);
         {
             RegistryMechanismTestControls ctl;
+    ctl.chain = false; // pre-chain oracle (A-6c audit)
             ctl.admission_backoff_seed = 50ms; // the resync retry schedule's seed
             ctl.health_grace = 60s;            // a deferred-past-grace fault edge must not intrude
             ctl.caller_wait_budget = 5000ms;   // establishment commits inside its own watch()
@@ -27900,6 +31425,7 @@ namespace {
 [[nodiscard]] RegistryMechanismTestControls w26_controls(std::chrono::milliseconds verify,
                                                          bool refuse_verifications) {
     RegistryMechanismTestControls c;
+    c.chain = false; // pre-chain oracle (A-6c audit)
     c.verify_lane_fail_launch = refuse_verifications;
     c.admission_backoff_seed = 500ms;
     c.health_grace = 60s;
@@ -27946,7 +31472,8 @@ TEST_CASE("Registry mechanism (Windows): verifications run on their own lane: 16
     for (const auto& sub : subs)
         park_hooks.push_back(gate.hook_for(sub));
     auto ctl = [&](std::chrono::milliseconds verify) {
-        RegistryMechanismTestControls c; // verify_lane_cap left 0: the production cap applies
+        RegistryMechanismTestControls c;
+    c.chain = false; // pre-chain oracle (A-6c audit) // verify_lane_cap left 0: the production cap applies
         c.admission_backoff_seed = 2000ms; // a refused watch stays Deferred long enough to observe
         c.health_grace = 60s;
         c.sweep_cadence = 20ms;
@@ -28386,6 +31913,7 @@ TEST_CASE("Registry mechanism (Windows): a verification worker parked at stop is
         c.sweep_cadence = 20ms;
         c.caller_wait_budget = 5000ms;
         c.path_verify_interval = 86400s; // no verification: the parked worker is the re-arm
+        c.chain = false; // A-6c: a day-long interval excludes verifications; the chain is one, so it is pinned off
         c.probe_hook = gate.hook_for(k.sub);
         RegVerifyHarness h({k.sub}, std::move(c), [&] { return make_registry_mechanism(f3); });
         // The establishment worker's count guard dies after its result is published: wait for it.
@@ -28656,6 +32184,7 @@ struct Ch4StopOnExit {
         ctl.health_grace = 60s;          // a deferred-past-grace fault edge must not intrude
         ctl.caller_wait_budget = 5000ms; // establishment commits inside its own watch() call
         ctl.path_verify_interval = 86400s;
+        ctl.chain = false; // A-6c: a day-long interval excludes verifications; the chain is one, so it is pinned off
         ctl.probe_hook = gate.hook_for(a.sub);
         ctl.emit_bookkeeping_hook = [&] {
             // Runs on the sweeper thread, off mu_, after the pass's launch loop. No Catch
@@ -28851,6 +32380,7 @@ TEST_CASE("Registry mechanism (Windows): a fault edge whose submission throws is
         ctl.health_grace = 100ms;      // short: the parked probe WILL cross grace -> Faulted
         ctl.sweep_cadence = 10ms;
         ctl.path_verify_interval = 86400s;
+        ctl.chain = false; // A-6c: a day-long interval excludes verifications; the chain is one, so it is pinned off
         REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
     }
     mech->start(
@@ -28970,6 +32500,7 @@ TEST_CASE("Registry mechanism (Windows): a recovery edge whose submission throws
         ctl.health_grace = 100ms;      // short: the parked probe WILL cross grace -> Faulted
         ctl.sweep_cadence = 10ms;
         ctl.path_verify_interval = 86400s; // the verify wake is a day away: not a wake source here
+        ctl.chain = false; // A-6c: a day-long interval excludes verifications; the chain is one, so it is pinned off
         REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
     }
     mech->start(
@@ -29040,6 +32571,4622 @@ TEST_CASE("Registry mechanism (Windows): a recovery edge whose submission throws
 
     mech->stop();
     CHECK(eventually([&] { return counters().probe_workers_active == 0; }, kDeafBound));
+}
+
+// ═══ #7877 R3 PR-A commit A-5 part 2: the Registry ancestor chain, ESTABLISHMENT cases ════════
+//
+// ONE delimited block (F2 shares this file: no F2 case and no existing case body is touched). It
+// proves what the chain does at establishment and at a re-arm, driven by the `chain` test control
+// (the production seed is FALSE) and an interval above 0. NOT here, because each needs the
+// consumer (debt, event verification, the decided-harvest install) that a later commit adds, and
+// is MOVED TO A-6: W2, W3, W4, W5, W6, W17, W18, W19, W21, W24, W26, W33, W36, W37, the recovery
+// halves of W10 (the next periodic verification installs a complete chain), W34 section 2 and the
+// install counts of W35.
+//
+// Rules the block keeps (the shared-runner and quiet-window rules above):
+//   - every key is salted per case (SaltedHkcuTree, RegShelterRig, RegRootShelterRig, RegLinkRig,
+//     ClassKeyRig); nothing renames or deletes HKCU\Software or HKCU\Software\Yuzu;
+//   - the chain registers HKCU\Software (node 1), which every other watch of the host shares: an
+//     exact count is asserted only where a shared node cannot feed it (the per-watch node count
+//     and cause, the hook invocation counts, the install counts); `chain_signals` and
+//     `chain_callbacks_entered` are lower bounds, or exact zero only for a watch with no node;
+//   - the per-site open counters are CUT (plan ruling 1): the tests count INVOCATIONS of
+//     `chain_hook` (open(level), notify(level)) and of `name_hook`. A hook count is an ATTEMPT
+//     count: a mutation that keeps the hook call and removes only the open is pin 1's job;
+//   - a watch's path is Software\<salted>\A\B\T (five components, four chain nodes). Software\Yuzu
+//     is not used (a node shared with every other Yuzu test), so the plan's "K = 6, nodes 5" reads
+//     here "K = 5, nodes 4"; the rule it states is the same.
+namespace {
+
+[[nodiscard]] constexpr std::size_t chain_slot(registry_chain::ChainCause c) {
+    return static_cast<std::size_t>(c);
+}
+[[nodiscard]] std::uint64_t chain_partial_of(const RegistryMechanismDebugCounters& c,
+                                             registry_chain::ChainCause cause) {
+    return c.chain_partial_total[chain_slot(cause)];
+}
+[[nodiscard]] std::uint64_t chain_partial_sum(const RegistryMechanismDebugCounters& c) {
+    std::uint64_t n = 0;
+    for (const auto v : c.chain_partial_total)
+        n += v;
+    return n;
+}
+
+/// The chain hook's state. Shared by value into the hook (the hook runs on detached probe workers
+/// and, for the install-side stages, under the mechanism's lock), so the state is a shared_ptr
+/// every holder keeps alive. The mutex is a leaf: nothing here calls back into the mechanism, and
+/// a case never holds it while it reads the mechanism's counters.
+struct ChainHookState {
+    struct Call {
+        RegistryChainStage stage;
+        std::size_t level;
+    };
+    mutable std::mutex mu;
+    std::vector<Call> calls;
+    std::map<std::pair<int, std::size_t>, long> inject; ///< (stage, level) -> the raw status to inject
+    std::set<int> throws;                                ///< stages whose call throws bad_alloc
+    std::chrono::milliseconds slow_open{0};              ///< a nap inside every open-stage call
+
+    void inject_code(RegistryChainStage s, std::size_t level, long code) {
+        std::lock_guard lk(mu);
+        inject[{static_cast<int>(s), level}] = code;
+    }
+    void throw_at(RegistryChainStage s) {
+        std::lock_guard lk(mu);
+        throws.insert(static_cast<int>(s));
+    }
+    void clear_injections() {
+        std::lock_guard lk(mu);
+        inject.clear();
+        throws.clear();
+    }
+    void set_slow_open(std::chrono::milliseconds nap) {
+        std::lock_guard lk(mu);
+        slow_open = nap;
+    }
+    void clear_calls() {
+        std::lock_guard lk(mu);
+        calls.clear();
+    }
+    [[nodiscard]] std::size_t count(RegistryChainStage s) const {
+        std::lock_guard lk(mu);
+        std::size_t n = 0;
+        for (const auto& c : calls)
+            n += c.stage == s ? 1 : 0;
+        return n;
+    }
+    [[nodiscard]] std::size_t count(RegistryChainStage s, std::size_t level) const {
+        std::lock_guard lk(mu);
+        std::size_t n = 0;
+        for (const auto& c : calls)
+            n += (c.stage == s && c.level == level) ? 1 : 0;
+        return n;
+    }
+    /// The worker-side stages (reserve, event, wait, open, notify): zero for a watch that never
+    /// armed a chain.
+    [[nodiscard]] std::size_t worker_stage_calls() const {
+        std::lock_guard lk(mu);
+        std::size_t n = 0;
+        for (const auto& c : calls)
+            n += (c.stage == RegistryChainStage::reserve || c.stage == RegistryChainStage::event ||
+                  c.stage == RegistryChainStage::wait || c.stage == RegistryChainStage::open ||
+                  c.stage == RegistryChainStage::notify)
+                     ? 1
+                     : 0;
+        return n;
+    }
+    /// The record-only stages the install performed, in order (repoint, disarm, retire).
+    [[nodiscard]] std::vector<RegistryChainStage> record_sequence() const {
+        std::lock_guard lk(mu);
+        std::vector<RegistryChainStage> out;
+        for (const auto& c : calls)
+            if (c.stage == RegistryChainStage::repoint || c.stage == RegistryChainStage::disarm ||
+                c.stage == RegistryChainStage::retire)
+                out.push_back(c.stage);
+        return out;
+    }
+
+    [[nodiscard]] static RegistryChainHook hook(const std::shared_ptr<ChainHookState>& st) {
+        return [st](RegistryChainStage s, std::size_t level) -> std::optional<long> {
+            std::optional<long> code;
+            bool do_throw = false;
+            std::chrono::milliseconds nap{0};
+            {
+                std::lock_guard lk(st->mu);
+                st->calls.push_back({s, level});
+                if (const auto it = st->inject.find({static_cast<int>(s), level});
+                    it != st->inject.end())
+                    code = it->second;
+                do_throw = st->throws.count(static_cast<int>(s)) != 0;
+                if (s == RegistryChainStage::open)
+                    nap = st->slow_open;
+            }
+            if (nap.count() > 0)
+                std::this_thread::sleep_for(nap);
+            if (do_throw)
+                throw std::bad_alloc();
+            return code;
+        };
+    }
+};
+
+/// rename_controls with the chain turned ON (the seed is FALSE), the hook installed, and the
+/// interval the caller names (it must be above 0: the one-switch rule keeps the chain off at 0).
+/// `strike` widens the backend retry like strike_controls, for the Ancestor-mode legs.
+[[nodiscard]] RegistryMechanismTestControls chain_controls(std::chrono::milliseconds verify,
+                                                           const std::shared_ptr<ChainHookState>& st,
+                                                           bool chain = true, bool strike = false) {
+    auto ctl = rename_controls(verify);
+    if (strike)
+        ctl.backend_retry_base = 2000ms;
+    ctl.chain = chain;
+    ctl.chain_hook = ChainHookState::hook(st);
+    return ctl;
+}
+
+/// HKCU\Software\<salted>\A\B\T: a watched target of five components, four chain nodes
+/// (Software, <salted>, A, B). Declare it BEFORE the harness.
+struct ChainRig : SaltedHkcuTree {
+    static constexpr std::size_t kNodes = 4;
+    std::string rel{"A\\B\\T"};
+    std::string path;
+    bool ok{false};
+    explicit ChainRig(const char* tag) : SaltedHkcuTree(tag), path(full("A\\B\\T")) {
+        ok = make(rel);
+    }
+    [[nodiscard]] bool write_target(DWORD v) const { return write(rel, v); }
+};
+
+/// A process handle count reading: `settled` is false when the count never read the same value for
+/// the quiet window within the bound, and `count` is then the last reading taken.
+struct HandleReading {
+    DWORD count{0};
+    bool settled{false};
+};
+
+/// The process handle count once it has read the same value for `quiet` (bounded by `bound`): a
+/// reading taken while an earlier mechanism's detached worker or a lazily opened handle is still
+/// settling is off by a few and makes a before/after difference wrong by exactly that much.
+[[nodiscard]] HandleReading settled_handle_reading(std::chrono::milliseconds quiet = 400ms,
+                                                   std::chrono::milliseconds bound = 5s) {
+    DWORD last = process_handle_count();
+    auto since = std::chrono::steady_clock::now();
+    const auto until = since + bound;
+    while (std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(20ms);
+        const DWORD cur = process_handle_count();
+        const auto now = std::chrono::steady_clock::now();
+        if (cur != last) {
+            last = cur;
+            since = now;
+        } else if (now - since >= quiet) {
+            return {last, true};
+        }
+    }
+    return {last, false};
+}
+
+/// settled_handle_reading for a caller that has no inconclusive path of its own: an unsettled count
+/// warns and the last reading is returned.
+[[nodiscard]] DWORD stable_handle_count(std::chrono::milliseconds quiet = 400ms,
+                                        std::chrono::milliseconds bound = 5s) {
+    const HandleReading r = settled_handle_reading(quiet, bound);
+    if (!r.settled)
+        WARN("stable_handle_count: the process handle count never settled within the bound ("
+             << bound.count() << " ms); the reading is the last one taken");
+    return r.count;
+}
+
+/// The handles the process gains while ONE watch is established under `ctl` and settled: a
+/// reference for what a given chain shape owns (keys, event, wait). A first call in a process
+/// creates lazily-built state, so a case calls this once to warm up and discards that result. Both
+/// readings are taken on a STABLE count (see stable_handle_count).
+[[nodiscard]] DWORD established_handle_delta(const std::string& path,
+                                             RegistryMechanismTestControls ctl) {
+    const DWORD before = stable_handle_count();
+    DWORD after = 0;
+    {
+        RegVerifyHarness h({path}, std::move(ctl));
+        REQUIRE(quiesced(h));
+        after = stable_handle_count();
+        h.engine.stop();
+    }
+    return after - before;
+}
+
+/// The checks every "establishment stands" case shares: the watch is healthy, Notification-
+/// covered, never faulted, and the sweeper and the backend never failed.
+void check_establishment_stands(RegVerifyHarness& h) {
+    const auto c = h.counters();
+    CHECK(h.all_notification());
+    CHECK(h.engine.stats().armed_faulted == 0);
+    CHECK(faulted_events(h) == 0);
+    CHECK(c.probe_backend_failed == 0);
+    CHECK(c.sweep_pass_failed == 0);
+}
+
+/// The number of chain cases that could not reach their assertion on this run (a shared-node signal
+/// in a quiet window, a premise the box did not meet, a slow box). A case that cannot assert says
+/// so by SKIP, which the runner reports as skipped, instead of returning green: a deaf-but-healthy
+/// negative that never ran its check must not read as a pass. The tally is process-wide and relaxed
+/// and is reported by the "tally" case below, which reports the count SO FAR: Catch2 3.16 runs the
+/// cases in a random order by default (the shards pass no `--order`, so each run prints a fresh
+/// "Randomness seeded to" line), so that case is not last. The complete figure is Catch2's own
+/// skipped total in the run summary.
+std::atomic<int> g_chain_inconclusive{0};
+
+/// True when YUZU_R3_REQUIRE_QUIET is set to a non-empty value other than "0". The rig scripts set
+/// it: on a box meant to be quiet, an inconclusive run is a FAILURE, so the rig never reports a
+/// deaf-but-healthy negative or an exact count green without having run it. CI leaves it unset (a
+/// shared box, noisy by nature): there an inconclusive run is a bare SKIP, counted in the tally.
+/// docs/ci-architecture.md names this exception class.
+[[nodiscard]] bool chain_require_quiet() {
+    const char* v = std::getenv("YUZU_R3_REQUIRE_QUIET");
+    return v != nullptr && v[0] != '\0' && std::string_view{v} != "0";
+}
+
+/// Counts the inconclusive run and skips the case (a failure when YUZU_R3_REQUIRE_QUIET is set).
+/// The caller has already stopped its mechanism.
+void chain_inconclusive_skip(const std::string& why) {
+    const int n = g_chain_inconclusive.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (chain_require_quiet())
+        FAIL("inconclusive run (" << n << " so far): " << why << " (YUZU_R3_REQUIRE_QUIET is set)");
+    SKIP("inconclusive (" << n << " so far): " << why);
+}
+
+/// Waits one quiet window of `window` and answers whether the chain saw no signal since `since`
+/// (the signal count read BEFORE the case's mutation: a signal that lands between the mutation and
+/// the window earns an event verification that detects it, so it ends the premise just as one
+/// inside the window does, and there is no retry). The window is a proof only on a box where
+/// nothing else writes under HKCU\Software (node 1 of every chain): a SERIAL run; a concurrent
+/// whole-suite run reports the inconclusive tally instead.
+template <typename Harness>
+[[nodiscard]] bool quiet_window(Harness& h, std::chrono::milliseconds window, std::uint64_t since) {
+    std::this_thread::sleep_for(window);
+    return h.counters().chain_signals == since;
+}
+
+/// g8g-flake-1: true when the chain saw NO signal since the mechanism was created. The counters
+/// belong to the mechanism instance, so "since creation" is "since the harness was built": a signal
+/// on a shared chain node (HKCU\Software, another job's write) that landed during the rig or
+/// harness set-up, or during a `quiesced()` sleep, counts. A baseline `c0` taken AFTER `quiesced()`
+/// cannot see such a signal, yet its event verification (served up to one chain floor, 5 s, later)
+/// can land inside the case's window and move the resync counters with `chain_signals` unchanged
+/// since `c0`: the exact checks then failed on a signal the case never saw. What this proves: no
+/// signal reached any chain node of this mechanism since it was built, so no event verification
+/// was owed and every verification in the window was a periodic one. What it cannot prove: that
+/// no signal was DROPPED (a callback that did not run) or that nothing wrote before the mechanism
+/// existed (that write earns no chain and no verification, so it cannot move a counter).
+[[nodiscard]] bool chain_quiet_since_creation(const RegistryMechanismDebugCounters& c) {
+    return c.chain_signals == 0;
+}
+
+/// Counts a run whose EXACT-count checks were skipped because of a shared-node signal while the
+/// other checks of the case still ran (so the case is not skipped, but the gap is on the record); a
+/// failure when YUZU_R3_REQUIRE_QUIET is set.
+void chain_exact_counts_skipped(const char* what) {
+    const int n = g_chain_inconclusive.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (chain_require_quiet())
+        FAIL_CHECK("inconclusive run (" << n << " so far): exact counts skipped: " << what
+                                        << " (YUZU_R3_REQUIRE_QUIET is set)");
+    WARN("INCONCLUSIVE (exact counts skipped, " << n << " so far): " << what);
+}
+
+} // namespace
+
+// W1: establishment arms a COMPLETE chain on every ancestor it can open and register (here every
+// one: nothing refuses). The hook counts are the attempt
+// counts (one open and one notify per level 1..4, nothing at level 0 or 5), the install repoints
+// then retires (a first install), and the CONFIRMING open stays: the fresh name is read twice
+// (the capture, then the confirming by-path read) with the chain on, exactly as with it off.
+// Mutation pinned: M14, the confirming open skipped when a chain is wanted -> the fresh-name
+// count drops to one.
+TEST_CASE("Registry chain (real mechanism): establishment arms a complete chain on every ancestor "
+          "it can open and register and leaves the confirming open in place (#7877 R3 A-5, W1)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_w1");
+    REQUIRE(rig.ok);
+    constexpr std::size_t kFreshReads = 2; // the capture, then the confirming read
+    SECTION("positive control: chain = false arms nothing and still confirms") {
+        auto kn = std::make_shared<KeyedNameCount>();
+        auto st = std::make_shared<ChainHookState>();
+        auto ctl = chain_controls(60s, st, /*chain=*/false);
+        ctl.name_hook = keyed_count_hook(kn);
+        RegVerifyHarness h({rig.path}, ctl);
+        const auto c = h.counters();
+        CHECK(st->worker_stage_calls() == 0);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_installed_total == 0);
+        CHECK(chain_partial_sum(c) == 0);
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(kn->fresh_for(rig.path) == static_cast<int>(kFreshReads));
+        check_establishment_stands(h);
+        h.engine.stop();
+    }
+    SECTION("chain = true") {
+        auto kn = std::make_shared<KeyedNameCount>();
+        auto st = std::make_shared<ChainHookState>();
+        auto ctl = chain_controls(60s, st);
+        ctl.name_hook = keyed_count_hook(kn);
+        RegVerifyHarness h({rig.path}, ctl);
+        const auto c = h.counters();
+        if (c.chain_signals != 0) { // a shared-node signal already moved the exact counts
+            h.engine.stop();
+            chain_inconclusive_skip("W1: a shared-node signal arrived before the read");
+        }
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        CHECK(c.chain_partial_now == 0);
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(c.chain_installed_total == 1);
+        CHECK(c.chain_installed_partial == 0);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        // One open and one notify registration per ancestor level, none anywhere else.
+        for (std::size_t level = 1; level <= ChainRig::kNodes; ++level) {
+            INFO("level " << level);
+            CHECK(st->count(RegistryChainStage::open, level) == 1);
+            CHECK(st->count(RegistryChainStage::notify, level) == 1);
+        }
+        CHECK(st->count(RegistryChainStage::open) == ChainRig::kNodes);
+        CHECK(st->count(RegistryChainStage::notify) == ChainRig::kNodes);
+        CHECK(st->count(RegistryChainStage::reserve) == 1);
+        CHECK(st->count(RegistryChainStage::event) == 1);
+        CHECK(st->count(RegistryChainStage::wait) == 1);
+        CHECK(st->count(RegistryChainStage::install) == 1);
+        CHECK(st->record_sequence() ==
+              std::vector<RegistryChainStage>{RegistryChainStage::repoint,
+                                              RegistryChainStage::retire});
+        // The confirming open is still made: the same two fresh-name reads as with the chain off.
+        CHECK(kn->fresh_for(rig.path) == static_cast<int>(kFreshReads));
+        check_establishment_stands(h);
+        h.engine.stop();
+    }
+}
+
+// W7: an HKCR watch holds no chain even with `chain = true` (the structural exclusion: a merged
+// hive has no ancestors of its own to arm). Nothing worker-side runs for it, no counter moves, no
+// callback is entered across a shadowing and its recovery, and a watch whose key is two
+// components deep (so a chain of one node WOULD be expected) is not marked stale: the KEEP
+// tripwire's `off` exemption.
+// Positive control: the same controls give an HKCU watch of the same depth a chain.
+// Mutation pinned: M47, the row-11 tripwire without the `off` exemption -> chain_kept_stale 1.
+TEST_CASE("Registry chain (real mechanism): an HKCR watch holds no chain even with the chain on "
+          "(#7877 R3 A-5, W7)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    skip_hkcr_case_under_local_system(); // a premise mismatch, not a missing privilege
+    if (!hklm_classes_writable())
+        skip_or_fail_registry("HKLM\\SOFTWARE\\Classes is not writable with this token: the HKCR "
+                              "cases need a machine class key");
+    {
+        // The positive control: an HKCU watch under the same controls arms its chain.
+        SaltedHkcuTree tree("chain_w7_ctl");
+        REQUIRE(tree.make("child"));
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({tree.full("child")}, chain_controls(60s, st));
+        CHECK(h.counters().chain_nodes_live == 2); // Software and <salted>
+        h.engine.stop();
+    }
+    ClassKeyRig rig("chain_w7");
+    REQUIRE(rig.create_machine());
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.rel_child}, chain_controls(20ms, st), nullptr, "HKCR");
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= 3; }, kDeafBound));
+    {
+        const auto c = h.counters();
+        CHECK(st->worker_stage_calls() == 0);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_partial_now == 0);
+        CHECK(c.chain_installed_total == 0);
+        CHECK(chain_partial_sum(c) == 0);
+        CHECK(c.chain_signals == 0);
+        CHECK(c.chain_kept_stale == 0);
+    }
+    // A change across the shadowing: the per-user key appears over the machine key, the watch
+    // faults as re-pointed and the retry recovers onto it. Through all of it the chain stays off.
+    h.apply(chain_controls(60s, st));
+    std::this_thread::sleep_for(100ms);
+    REQUIRE(rig.create_user());
+    h.apply(chain_controls(50ms, st));
+    CHECK(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    const auto fired0 = h.fired();
+    const auto rsyn0 = h.counters().synthetic_fires;
+    REQUIRE(eventually([&] { return h.settled(fired0, rsyn0); }, kDeafBound));
+    const auto c = h.counters();
+    CHECK(st->worker_stage_calls() == 0);
+    CHECK(c.chain_nodes_live == 0);
+    CHECK(c.chain_installed_total == 0);
+    CHECK(chain_partial_sum(c) == 0);
+    CHECK(c.chain_signals == 0);
+    CHECK(c.chain_kept_stale == 0);
+    CHECK(registry_chain_callbacks_entered_for_test(*h.raw).value_or(1) == 0);
+    h.engine.stop();
+}
+
+// W8: a path with a literal `WOW6432Node` component under the salted root is chained like any
+// other: four nodes, one of them that component, opened by its literal name. The native-view rule
+// is pin 8's (no KEY_WOW64_* token in R); this proves the literal treatment of the component,
+// not redirection behaviour.
+// Positive control: the same shape without the component arms the same count one level shallower.
+TEST_CASE("Registry chain (real mechanism): a literal WOW6432Node component is a chain node like "
+          "any other (#7877 R3 A-5, W8)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    SaltedHkcuTree tree("chain_w8");
+    REQUIRE(tree.make("WOW6432Node\\B\\T"));
+    REQUIRE(tree.make("B\\T"));
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({tree.full("WOW6432Node\\B\\T")}, chain_controls(60s, st));
+    auto c = h.counters();
+    CHECK(c.chain_nodes_live == 4); // Software, <salted>, WOW6432Node, B
+    if (c.chain_signals != 0) { // a shared-node signal arms again: the exact counts do not hold
+        chain_exact_counts_skipped("W8: a shared-node signal arrived at establishment");
+    } else {
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        for (std::size_t level = 1; level <= 4; ++level) {
+            INFO("level " << level);
+            CHECK(st->count(RegistryChainStage::open, level) == 1);
+            CHECK(st->count(RegistryChainStage::notify, level) == 1);
+        }
+        CHECK(st->count(RegistryChainStage::open) == 4);
+    }
+    check_establishment_stands(h);
+    h.engine.stop();
+
+    // The control: without the component the path is one level shallower, so three nodes.
+    auto st2 = std::make_shared<ChainHookState>();
+    RegVerifyHarness h2({tree.full("B\\T")}, chain_controls(60s, st2));
+    c = h2.counters();
+    CHECK(c.chain_nodes_live == 3);
+    CHECK(st2->count(RegistryChainStage::open) == 3);
+    h2.engine.stop();
+}
+
+// W13: an empty subkey (a watch on the hive root itself, driven directly: the engine refuses it)
+// holds no chain with `chain = true` either: no stage runs, no counter moves, the tripwire does
+// not trip (zero held, zero expected). The `notifications_consumed` bound the plan cites is not
+// asserted: the root-key watch listens on the shared HKCU root, so that count is a property of the
+// host (the plan's line reference no longer carries it).
+// Positive control (its own section): a Target watch driven the same way arms four nodes.
+TEST_CASE("Registry chain (real mechanism): an empty-subkey root-key watch holds no chain with the "
+          "chain on (#7877 R3 A-5, W13)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_w13");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    auto mech = make_registry_mechanism();
+    REQUIRE(mech != nullptr);
+    auto ctl = chain_controls(20ms, st);
+    ctl.caller_wait_budget = 5000ms; // the initial probe commits inside watch() itself
+    REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
+    mech->start([](const std::string&, SparkData) {},
+                [](const std::string&, bool, std::string_view) {});
+    const auto counters = [&] {
+        return registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
+    };
+    SECTION("the root-key watch") {
+        const auto spec = registry_spec("HKCU", "");
+        const std::string key = spark_key(spec);
+        const auto armed = mech->watch(key, spec.params);
+        if (!armed.has_value()) {
+            mech->stop();
+            skip_or_fail_registry("the Registry mechanism refuses a root-key watch (" +
+                                  armed.error() + "): the empty-subkey skip is review-only");
+        }
+        std::this_thread::sleep_for(300ms); // several sweeper cadences
+        const auto c = counters();
+        CHECK(st->worker_stage_calls() == 0);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_partial_now == 0);
+        CHECK(c.chain_installed_total == 0);
+        CHECK(chain_partial_sum(c) == 0);
+        CHECK(c.chain_signals == 0);
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(c.verify_launched == 0); // and it is never verified
+        mech->stop();
+    }
+    SECTION("positive control: a Target watch driven the same way arms its chain") {
+        const auto spec = registry_spec("HKCU", rig.path);
+        const auto armed = mech->watch(spark_key(spec), spec.params);
+        REQUIRE(armed.has_value());
+        const auto c = counters();
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        CHECK(st->count(RegistryChainStage::open) == ChainRig::kNodes);
+        mech->stop();
+    }
+}
+
+// W14: no partial chain leaks on any exit. A chain armed with its level-3 node refused (three of
+// four nodes, a chain event, a chain wait) is torn down by unwatch and by stop: the process
+// handle count after twelve cycles is the count before them. Positive control: every cycle checks
+// that the partial chain really existed (three nodes live) before it is torn down.
+// Mutation pinned: M17, drain_watch skipping the chain wait -> a wait object (a kernel handle)
+// leaks per cycle.
+TEST_CASE("Registry chain (real mechanism): a partial chain leaks nothing on unwatch or on stop "
+          "(#7877 R3 A-5, W14)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_w14");
+    REQUIRE(rig.ok);
+    const auto cycle = [&](bool explicit_unwatch) {
+        auto st = std::make_shared<ChainHookState>();
+        st->inject_code(RegistryChainStage::open, 3, ERROR_ACCESS_DENIED);
+        auto mech = make_registry_mechanism();
+        REQUIRE(mech != nullptr);
+        auto ctl = chain_controls(60s, st);
+        ctl.caller_wait_budget = 5000ms;
+        REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
+        mech->start([](const std::string&, SparkData) {},
+                    [](const std::string&, bool, std::string_view) {});
+        const auto spec = registry_spec("HKCU", rig.path);
+        const std::string key = spark_key(spec);
+        const auto armed = mech->watch(key, spec.params);
+        REQUIRE(armed.has_value());
+        const auto c = registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
+        CHECK(c.chain_nodes_live == ChainRig::kNodes - 1); // the partial chain really existed
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == 1);
+        if (explicit_unwatch)
+            mech->unwatch(key);
+        mech->stop();
+    };
+    const auto run = [&](bool explicit_unwatch) {
+        for (int i = 0; i < 2; ++i) // warm up: lazily created process-wide state is not a leak
+            cycle(explicit_unwatch);
+        const HandleReading before = settled_handle_reading();
+        for (int i = 0; i < 12; ++i)
+            cycle(explicit_unwatch);
+        const HandleReading after = settled_handle_reading();
+        // A count that never settles within its bound (a slow box, a sibling shard) proves nothing
+        // either way: the case is inconclusive, as W10's is, never red on a drifting reading. A
+        // real leak is not drift: the leak this case plants (the M17 mutation) is at least one
+        // handle per cycle, twelve over the loop, so an unsettled pair that already differs by
+        // twelve or more is red before the case is called inconclusive.
+        if (!before.settled || !after.settled) {
+            INFO("process handles before " << before.count << " (settled " << before.settled
+                                           << "), after " << after.count << " (settled "
+                                           << after.settled << ")");
+            CHECK(after.count < before.count + 12);
+            chain_inconclusive_skip("W14: the process handle count never settled within its bound");
+        }
+        INFO("process handles before " << before.count << ", after " << after.count);
+        CHECK(after.count <= before.count + 2); // a leaked chain of the twelve cycles would be 12 or more
+    };
+    SECTION("unwatch, then stop") { run(true); }
+    SECTION("stop with the partial watch still live") { run(false); }
+}
+
+namespace {
+
+/// One W10 stage: what is injected, and what establishment must then own. `handles_missing` is
+/// the number of kernel handles the chain's end state lacks against a complete chain (the keys
+/// never opened or closed again, the chain event, the chain wait), measured against a reference
+/// establishment of the same key in the same process.
+struct W10Stage {
+    const char* tag;
+    RegistryChainStage stage;
+    std::size_t level;
+    long code;
+    bool throws;
+    registry_chain::ChainCause cause;
+    std::uint64_t nodes;     ///< chain_nodes_live after establishment
+    std::uint64_t installed; ///< chain_installed_total (the install-throws stage installs nothing)
+    DWORD handles_missing;
+};
+
+void run_w10_stage(const W10Stage& s) {
+    ChainRig rig(s.tag);
+    REQUIRE(rig.ok);
+    {
+        auto warm = std::make_shared<ChainHookState>(); // lazily created process-wide state
+        (void)established_handle_delta(rig.path, chain_controls(60s, warm));
+    }
+    // The reference (a complete chain of the same key) and the stage's own establishment are taken
+    // ADJACENTLY, each on a stable count. The handle equality stays EXACT: a mismatch is retried
+    // from scratch (reference and stage again) at most twice, so a one-off drift of a process-wide
+    // count cannot fail the case, while a real leak (a handle short or over on EVERY attempt) still
+    // does, on the last attempt.
+    constexpr int kAttempts = 3;
+    for (int attempt = 1; attempt <= kAttempts; ++attempt) {
+        INFO("attempt " << attempt << " of " << kAttempts);
+        DWORD d_ref = 0;
+        {
+            auto ref = std::make_shared<ChainHookState>();
+            d_ref = established_handle_delta(rig.path, chain_controls(60s, ref));
+        }
+        auto st = std::make_shared<ChainHookState>();
+        if (s.throws)
+            st->throw_at(s.stage);
+        else
+            st->inject_code(s.stage, s.level, s.code);
+        const DWORD before = stable_handle_count();
+        RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+        REQUIRE(quiesced(h));
+        const DWORD after = stable_handle_count();
+        const bool handles_match = (after - before) + s.handles_missing == d_ref;
+        if (!handles_match && attempt < kAttempts) {
+            h.engine.stop();
+            continue; // re-quiesce and measure both again
+        }
+        const auto c = h.counters();
+        if (c.chain_signals != 0) { // a shared-node signal already moved the exact counts
+            h.engine.stop();
+            chain_inconclusive_skip("W10 stage: a shared-node signal arrived before the read");
+        }
+        // The establishment stands: healthy, covered, no fault, no backend or sweeper failure.
+        check_establishment_stands(h);
+        // The cause is exactly the injected one, counted once and nowhere else.
+        CHECK(chain_partial_of(c, s.cause) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        CHECK(c.chain_installed_total == s.installed);
+        CHECK(c.chain_nodes_live == s.nodes);
+        // The gauge counts a watch whose recorded cause is partial, installed chain or not: a
+        // failed install leaves `install_failed` on the watch (the next periodic verification
+        // repairs it).
+        CHECK(c.chain_partial_now == (registry_chain::is_partial(s.cause) ? 1u : 0u));
+        // The injection was reached (the positive control of every stage).
+        CHECK(st->count(s.stage, s.level) >= 1);
+        // The owned-resource set: against a complete chain, exactly the missing handles.
+        INFO("reference delta " << d_ref << ", this delta " << (after - before) << ", missing "
+                                << s.handles_missing);
+        CHECK(handles_match);
+        h.engine.stop();
+        break;
+    }
+}
+
+} // namespace
+
+// W10a to W10f, plus W10h, the ESTABLISHMENT half (the recovery half, a later periodic
+// verification that installs a complete chain, needs the consumer and is A-6's): W10a to W10f are
+// one case per injection stage, and W10h is a second answer of the open stage (W10d's), not a
+// further stage. W10g, the chain budget, is a separate case below. The
+// establishment stands every time, the cause is the injected one, and the owned set is exactly
+// what the stage leaves. Each case begins with a warm-up and a reference establishment (a complete
+// chain) so the handle arithmetic is relative to the same key in the same process.
+// Mutations pinned: M15, a chain failure fails the establishment (every stage: the backend fails
+// and the coverage drops); M31, arm_chain writing `ok = false` (the same assertions).
+TEST_CASE("Registry chain (real mechanism): a refused reservation degrades the chain and never "
+          "the establishment (#7877 R3 A-5, W10a)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    run_w10_stage({"chain_w10a", RegistryChainStage::reserve, 0, ERROR_NOT_ENOUGH_MEMORY, false,
+                   registry_chain::ChainCause::exhausted, 0, 1, 6});
+}
+TEST_CASE("Registry chain (real mechanism): a refused chain event degrades the chain and never "
+          "the establishment (#7877 R3 A-5, W10b)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    run_w10_stage({"chain_w10b", RegistryChainStage::event, 0, ERROR_NOT_ENOUGH_MEMORY, false,
+                   registry_chain::ChainCause::exhausted, 0, 1, 6});
+}
+// W10c: the chain wait is refused. Every node is still armed and the node count is the full
+// four, but the cause is `no_wait`, never `complete` (a chain with no wait sees nothing).
+// Mutation pinned: M51, the install's cause chosen count-first -> `complete` over the recorded
+// no_wait.
+TEST_CASE("Registry chain (real mechanism): a refused chain wait leaves every node armed and "
+          "names the cause no_wait, never complete (#7877 R3 A-5, W10c)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    run_w10_stage({"chain_w10c", RegistryChainStage::wait, 0, ERROR_NOT_ENOUGH_MEMORY, false,
+                   registry_chain::ChainCause::no_wait, ChainRig::kNodes, 1, 1});
+}
+TEST_CASE("Registry chain (real mechanism): a node whose open is refused is a partial chain, "
+          "never a failed establishment (#7877 R3 A-5, W10d)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    run_w10_stage({"chain_w10d", RegistryChainStage::open, 2, ERROR_ACCESS_DENIED, false,
+                   registry_chain::ChainCause::denied, ChainRig::kNodes - 1, 1, 1});
+}
+TEST_CASE("Registry chain (real mechanism): a node whose registration is refused is closed again "
+          "and the chain is partial (#7877 R3 A-5, W10e)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    run_w10_stage({"chain_w10e", RegistryChainStage::notify, 2, ERROR_INVALID_FUNCTION, false,
+                   registry_chain::ChainCause::notify_failed, ChainRig::kNodes - 1, 1, 1});
+}
+// W10h: a node whose open answers "not found" is the cause `vanished`, not `denied` (the same
+// shape as W10d with the other answer; the only executed case that reaches `vanished`).
+// Mutation pinned: the open's classification collapsing ERROR_FILE_NOT_FOUND into `denied`.
+TEST_CASE("Registry chain (real mechanism): a node whose open finds no key is a partial chain "
+          "with the cause vanished (#7877 R3 A-5, W10h)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    run_w10_stage({"chain_w10h", RegistryChainStage::open, 2, ERROR_FILE_NOT_FOUND, false,
+                   registry_chain::ChainCause::vanished, ChainRig::kNodes - 1, 1, 1});
+}
+// W10f: the install stage throws at its entry. The result's chain goes to the pass's off-lock
+// disposal (the handles return to what a chainless watch owns), nothing is installed, and the
+// cause is `install_failed`. Section 2 is the keep half: a watch that already HOLDS a chain keeps
+// it when a later re-arm's install throws (its node count unchanged), then a re-arm with the
+// throw lifted replaces it and the cause returns to complete.
+// Mutation pinned: M38, the install stage after the repoint -> the keep half loses its chain.
+TEST_CASE("Registry chain (real mechanism): an install that throws at its entry keeps the watch's "
+          "chain and never fails the commit (#7877 R3 A-5, W10f)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    SECTION("establishment: the result's chain is disposed, nothing is installed") {
+        run_w10_stage({"chain_w10f", RegistryChainStage::install, 0, 0, true,
+                       registry_chain::ChainCause::install_failed, 0, 0, 6});
+    }
+    SECTION("a re-arm whose install throws keeps the existing chain") {
+        ChainRig rig("chain_w10f_keep");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+        REQUIRE(quiesced(h));
+        // The exact install counts below hold only while no signal on a SHARED chain node (another
+        // job's write under HKCU\Software) re-arms the chain: a signal makes them inconclusive.
+        const auto sig0 = h.counters().chain_signals;
+        CHECK(h.counters().chain_nodes_live == ChainRig::kNodes);
+        const bool exact0 = sig0 == 0;
+        if (!exact0)
+            chain_exact_counts_skipped("W10f keep: a shared-node signal arrived at establishment");
+        else
+            CHECK(h.counters().chain_installed_total == 1);
+        st->throw_at(RegistryChainStage::install);
+        st->clear_calls();
+        REQUIRE(rig.write_target(1)); // the fire consumes the notification; the re-arm commits
+        REQUIRE(eventually([&] { return st->count(RegistryChainStage::install) >= 1; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
+        REQUIRE(quiesced(h));
+        auto c = h.counters();
+        check_establishment_stands(h);
+        CHECK(c.chain_nodes_live == ChainRig::kNodes); // the watch's chain is KEPT
+        const bool exact1 = exact0 && c.chain_signals == sig0;
+        if (exact0 && !exact1)
+            chain_exact_counts_skipped("W10f keep: a shared-node signal arrived before the lift");
+        if (exact1) {
+            CHECK(c.chain_installed_total == 1); // the failed install installed nothing
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::install_failed) == 1);
+        }
+        CHECK(c.chain_partial_now == 1); // the kept chain is marked install_failed (partial)
+        // The throw lifted: the next re-arm replaces the chain and the watch is complete again.
+        st->clear_injections();
+        REQUIRE(rig.write_target(2));
+        REQUIRE(eventually([&] { return h.counters().chain_installed_total >= 2; }, kDeafBound));
+        REQUIRE(quiesced(h));
+        c = h.counters();
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        if (exact1 && c.chain_signals == sig0) {
+            CHECK(c.chain_installed_total == 2);
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 2);
+        } else if (exact1) {
+            chain_exact_counts_skipped("W10f keep: a shared-node signal arrived before the replacement");
+        }
+        check_establishment_stands(h);
+        h.engine.stop();
+    }
+}
+
+// W10g (the rewritten M16, plan errata E2-5): the chain's budget is its OWN, never the shelter
+// walk's 50 ms. The hook naps 30 ms inside every node open, so four nodes take about 120 ms:
+// longer than the walk's budget, shorter than a generous chain budget. Section 1: a generous
+// chain budget lets the chain complete. Section 2 (the positive control): a 5 ms budget cuts it
+// after the first node and names the cause `budget`, with the probe itself untouched.
+// Mutation pinned: M16, the chain budget shared with the probe's -> section 1's chain is cut.
+TEST_CASE("Registry chain (real mechanism): the chain's traversal budget is independent of the "
+          "shelter walk's (#7877 R3 A-5, W10g)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_w10g");
+    REQUIRE(rig.ok);
+    SECTION("a generous chain budget completes a chain slower than the walk's own budget") {
+        auto st = std::make_shared<ChainHookState>();
+        st->set_slow_open(30ms);
+        auto ctl = chain_controls(60s, st);
+        ctl.chain_traversal_budget = 5000ms;
+        ctl.health_grace = 30000ms; // the slow chain arm lengthens the establishment: no grace fault
+        RegVerifyHarness h({rig.path}, ctl);
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        check_establishment_stands(h);
+        h.engine.stop();
+    }
+    SECTION("positive control: a 5 ms chain budget cuts the chain and names budget") {
+        auto st = std::make_shared<ChainHookState>();
+        st->set_slow_open(30ms);
+        auto ctl = chain_controls(60s, st);
+        ctl.chain_traversal_budget = 5ms;
+        ctl.health_grace = 30000ms;
+        RegVerifyHarness h({rig.path}, ctl);
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == 1); // the first node, then the budget
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::budget) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        check_establishment_stands(h); // the probe itself is untouched
+        h.engine.stop();
+    }
+}
+
+// The installed-partial rule: the INSTALLED-partial side versus the NOT-INSTALLED side. A reserve
+// that throws bad_alloc is an Attempted zero-node chain that IS installed (the install returns
+// true): the watch establishes and is healthy, the chain is installed with zero nodes, and the
+// cause `exhausted` is counted once. An install that throws is not installed at all (it returns
+// false): the establishment stands, the cause `install_failed` is counted once, and
+// `chain_installed_total` stays 0. (The debt half of the distinction, owed versus settled, needs
+// the consumer: A-6.)
+TEST_CASE("Registry chain (real mechanism): an exhausted chain is installed with zero nodes and a "
+          "throwing install is not installed (#7877 R3 A-5, E4-2)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_e42");
+    REQUIRE(rig.ok);
+    SECTION("chain_hook(reserve) throws bad_alloc: installed, zero nodes") {
+        auto st = std::make_shared<ChainHookState>();
+        st->throw_at(RegistryChainStage::reserve);
+        RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+        const auto c = h.counters();
+        check_establishment_stands(h);
+        CHECK(c.chain_installed_total == 1);
+        CHECK(c.chain_installed_partial == 1);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_partial_now == 1);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        h.engine.stop();
+    }
+    SECTION("a wait that could not be created, then a throw: the first cause stays") {
+        // The wait degrade records no_wait; the throw at the first open then reaches the catch of
+        // arm_chain. The catch keeps the first cause (it used to replace it with exhausted).
+        auto st = std::make_shared<ChainHookState>();
+        st->inject_code(RegistryChainStage::wait, 0, ERROR_NOT_ENOUGH_MEMORY);
+        st->throw_at(RegistryChainStage::open);
+        RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+        const auto c = h.counters();
+        check_establishment_stands(h);
+        CHECK(c.chain_installed_total == 1);
+        CHECK(c.chain_installed_partial == 1);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::no_wait) == 1);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) == 0);
+        CHECK(chain_partial_sum(c) == 1);
+        h.engine.stop();
+    }
+    SECTION("chain_hook(install) throws: not installed") {
+        auto st = std::make_shared<ChainHookState>();
+        st->throw_at(RegistryChainStage::install);
+        RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+        const auto c = h.counters();
+        check_establishment_stands(h);
+        CHECK(c.chain_installed_total == 0);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::install_failed) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        h.engine.stop();
+    }
+}
+
+// W16: the confirmation-retry case (not a handoff case). The first fresh read after a re-arm
+// parks; `A` is renamed away and `A\B\T` is re-created while it is parked. Released, the
+// confirming open resolves the re-created path, the names differ, the commit is retried (never
+// accepted as it stands), the retry commits onto the re-created path with no fault, and the chain
+// the retry installs is a complete one over the NEW path (the first attempt's chain, armed on the
+// renamed tree, is discarded with its result). Whether the moved key's own signal is observed is
+// NOT asserted (P1 (d)). Positive control: before the park, no retry has happened.
+TEST_CASE("Registry chain (real mechanism): a rename landing in a re-arm's confirmation window is "
+          "retried and the chain follows the re-created path (#7877 R3 A-5, W16)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    RegShelterRig rig("chain_w16", 0);
+    REQUIRE(rig.ok);
+    REQUIRE(rig.create_target());
+    NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
+    auto st = std::make_shared<ChainHookState>();
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = chain_controls(verify, st);
+        c.name_hook = gate.hook();
+        c.health_grace = 30000ms; // the refused-then-retried commit must not trip the grace fault
+        return c;
+    };
+    RegVerifyHarness h({rig.target}, ctl(60s));
+    const auto original = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
+    REQUIRE(original.has_value());
+    REQUIRE(name_names_key(*original, rig.target));
+    CHECK(h.counters().chain_nodes_live == 4);
+    CHECK(h.counters().chain_installed_total == 1);
+    const auto retry0 = h.counters().commit_capture_retry;
+    CHECK(retry0 == 0);
+
+    gate.park_next(false); // the next FRESH read parks: the re-arm's, after its open and arm
+    REQUIRE(rig.write_target(1)); // consumes the notification; the re-arm probe launches
+    REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    REQUIRE(rig.rename_a() == ERROR_SUCCESS);
+    REQUIRE(rig.create_target()); // the original path resolves again, to a DIFFERENT key
+    gate.release();
+
+    CHECK(eventually([&] { return h.counters().commit_capture_retry > retry0; }, kDeafBound));
+    bool poisoned = false;
+    const bool healthy = eventually(
+        [&] {
+            if (const auto n = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0])))
+                if (lower_name(*n).find(L"_renamed") != std::wstring::npos)
+                    poisoned = true;
+            return h.all_notification() && h.engine.stats().armed_faulted == 0;
+        },
+        kDeafBound * 2);
+    CHECK(healthy);
+    CHECK_FALSE(poisoned);
+    const auto recorded = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
+    REQUIRE(recorded.has_value());
+    CHECK(name_names_key(*recorded, rig.target));
+    CHECK(lower_name(*recorded).find(L"_renamed") == std::wstring::npos);
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_nodes_live == 4);                          // a complete chain over the new path
+    // The establishment and the retry, and (A-6b) possibly an event verification: the rename above
+    // the key signals the chain, so owed debt is verified and its decided harvest installs too.
+    CHECK(c.chain_installed_total >= 2);
+    CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == c.chain_installed_total);
+    CHECK(chain_partial_sum(c) == c.chain_installed_total);
+    CHECK(c.chain_kept_stale == 0);
+    CHECK(faulted_events(h) == 0);
+    CHECK(write_fires(h, rig, 2)); // the watch is on the NEW key, not deaf on the renamed tree
+    h.engine.stop();
+}
+
+// W34 section 1: full-to-empty replacement. A complete chain, then a RE-ARM (a value write on the
+// target) whose chain is injected to zero nodes: the watch's live nodes drop to zero, `exhausted`
+// is counted with zero nodes, there is no crash, and the install performs exactly [disarm, retire]
+// (the wait is disarmed BEFORE the superseded chain is retired). The positive control is the
+// establishment ([repoint, retire]) and the re-arm after the injection is lifted, which restores
+// four nodes and records [repoint, retire] again. Section 2 (the same through an event
+// verification) is A-6's.
+// Mutation pinned (beyond M35's pin 10): the retire recorded ahead of the disarm -> the recorded
+// order is wrong.
+TEST_CASE("Registry chain (real mechanism): a re-arm that arms no node disarms the chain wait and "
+          "then retires the old chain (#7877 R3 A-5, W34 section 1)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_w34");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    {
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        CHECK(c.chain_installed_total == 1);
+        CHECK(st->record_sequence() ==
+              std::vector<RegistryChainStage>{RegistryChainStage::repoint,
+                                              RegistryChainStage::retire});
+    }
+    st->clear_calls();
+    st->inject_code(RegistryChainStage::reserve, 0, ERROR_NOT_ENOUGH_MEMORY);
+    REQUIRE(rig.write_target(1));
+    REQUIRE(eventually([&] { return h.counters().chain_installed_total >= 2; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
+    REQUIRE(quiesced(h));
+    {
+        const auto c = h.counters();
+        CHECK(c.chain_installed_total == 2);
+        CHECK(c.chain_installed_partial == 1);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_partial_now == 1);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) == 1);
+        CHECK(c.chain_repair_pulls == 1); // a transient degrade of a complete chain pulls the repair in
+        CHECK(st->record_sequence() ==
+              std::vector<RegistryChainStage>{RegistryChainStage::disarm,
+                                              RegistryChainStage::retire});
+        check_establishment_stands(h);
+    }
+    // The positive control: the injection lifted, the next re-arm restores the chain.
+    st->clear_injections();
+    st->clear_calls();
+    REQUIRE(rig.write_target(2));
+    REQUIRE(eventually([&] { return h.counters().chain_installed_total >= 3; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_installed_total == 3);
+    CHECK(c.chain_nodes_live == ChainRig::kNodes);
+    CHECK(c.chain_partial_now == 0);
+    CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 2);
+    CHECK(st->record_sequence() ==
+          std::vector<RegistryChainStage>{RegistryChainStage::repoint, RegistryChainStage::retire});
+    h.engine.stop();
+}
+
+// W35 (the arm counts and the M44 leg; the install counts need the decided-harvest install and
+// are A-6's): `held_components` on the real mechanism, and the rule of which verifications arm.
+//   leg 1: a Target at five components arms four nodes at establishment, and a periodic
+//          verification of a Target watch with a complete chain arms NONE (the audit-cost rule:
+//          want_chain is false), so the open counts stay put across four intervals;
+//   leg 2: an Ancestor watch whose shelter is at four components arms three nodes, and every
+//          periodic verification arms three more (want_chain is true: the verdict can move the
+//          shelter); then the shelter is moved SILENTLY (a rename of an ancestor fires nothing on
+//          the held key), the periodic verification re-commits onto the shallower shelter, and the
+//          commit REPLACES the chain with one of one node: nothing is stale;
+//   leg 3: a root-sheltered Ancestor watch arms ZERO nodes with cause `root`: no worker stage
+//          runs at establishment or at a periodic verification.
+// Mutations pinned: M39, held_components off by one (legs 1 to 3: the node counts); M44,
+// periodic_wants_chain false for Ancestor mode (leg 2: no node is armed per interval, and the
+// re-commit runs the KEEP tripwire, chain_kept_stale 1); M54, arm_chain reserving held - 1 before
+// the zero guard (leg 3: the cause is `exhausted`, not `root`).
+TEST_CASE("Registry chain (real mechanism): held components decide how many nodes arm, and a "
+          "periodic verification arms only where the verdict can move the shelter "
+          "(#7877 R3 A-5, W35)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    SECTION("leg 1: a Target arms four nodes once and a periodic verification arms none") {
+        ChainRig rig("chain_w35t");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+        REQUIRE(quiesced(h));
+        CHECK(h.counters().chain_nodes_live == ChainRig::kNodes);
+        CHECK(st->count(RegistryChainStage::open) == ChainRig::kNodes);
+        h.apply(chain_controls(20ms, st));
+        REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
+        h.apply(chain_controls(60s, st));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.verify_launched >= 4);
+        // A signal on a SHARED chain node earns an event verification that arms again: the exact
+        // counts then do not hold.
+        if (c.chain_signals != 0) {
+            chain_exact_counts_skipped("W35 leg 1: a shared-node signal arrived");
+        } else {
+            for (std::size_t level = 1; level <= ChainRig::kNodes; ++level) {
+                INFO("level " << level);
+                CHECK(st->count(RegistryChainStage::open, level) == 1);
+            }
+            CHECK(st->count(RegistryChainStage::open) == ChainRig::kNodes);
+            CHECK(st->count(RegistryChainStage::reserve) == 1); // one arm in all: the establishment
+            CHECK(c.chain_installed_total == 1);
+        }
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        check_establishment_stands(h);
+        h.engine.stop();
+    }
+    SECTION("leg 2: an Ancestor arms three nodes per job and a moved shelter re-commits a chain") {
+        RegShelterRig rig("chain_w35a", 0);
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.target}, chain_controls(60s, st, true, /*strike=*/true), nullptr,
+                           "HKCU", /*wait_healthy=*/false);
+        REQUIRE(await_shelter(h, 0, rig.b));
+        REQUIRE(quiesced(h));
+        CHECK(h.counters().chain_nodes_live == 3); // Software, <salted>, A under the shelter B
+        CHECK(st->count(RegistryChainStage::open) == 3);
+        CHECK(chain_partial_of(h.counters(), registry_chain::ChainCause::complete) == 1);
+        h.apply(chain_controls(20ms, st, true, true));
+        REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
+        h.apply(chain_controls(60s, st, true, true));
+        REQUIRE(quiesced(h));
+        {
+            const auto c = h.counters();
+            const std::size_t jobs = 1 + static_cast<std::size_t>(c.verify_launched);
+            INFO("verify_launched " << c.verify_launched << ", chain opens "
+                                    << st->count(RegistryChainStage::open));
+            // Every verification of an Ancestor watch is built with want_chain: three opens each.
+            CHECK(st->count(RegistryChainStage::open) == 3 * jobs);
+            for (std::size_t level = 1; level <= 3; ++level)
+                CHECK(st->count(RegistryChainStage::open, level) == jobs);
+            CHECK(c.chain_nodes_live == 3);
+            CHECK(c.chain_kept_stale == 0);
+        }
+        // The shelter moves silently; the periodic verification re-commits onto `S` (two
+        // components, one node). The commit REPLACES the chain: no stale mark, one live node.
+        REQUIRE(rig.rename_a() == ERROR_SUCCESS);
+        h.apply(chain_controls(20ms, st, true, true));
+        REQUIRE(eventually([&] { return h.counters().verify_ancestor_recommitted >= 1; },
+                           kDeafBound));
+        REQUIRE(eventually([&] { return committed_names(h, 0, rig.s); }, kDeafBound));
+        REQUIRE(decided_result_after(h));
+        h.apply(chain_controls(60s, st, true, true));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == 1);
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >= 2);
+        CHECK(c.chain_partial_now == 0);
+        CHECK(faulted_events(h, 0) == 0);
+        h.engine.stop();
+    }
+    SECTION("leg 3: a root-sheltered Ancestor arms zero nodes with cause root") {
+        RegRootShelterRig rig("chain_w35r", 1);
+        auto st = std::make_shared<ChainHookState>();
+        auto ctl = [&](std::chrono::milliseconds verify) {
+            auto c = root_shelter_controls();
+            c.path_verify_interval = verify; // above 0: the one-switch rule keeps the chain on
+            c.chain = true;
+            c.chain_hook = ChainHookState::hook(st);
+            return c;
+        };
+        RegVerifyHarness h(rig.targets(), ctl(60s), nullptr, "HKCU", /*wait_healthy=*/false);
+        RootStopGuard stop_on_exit(h);
+        establish_root_sheltered(h, 1);
+        {
+            const auto c = h.counters();
+            CHECK(st->worker_stage_calls() == 0); // the zero guard precedes every reservation
+            CHECK(c.chain_nodes_live == 0);
+            CHECK(c.chain_partial_now == 0); // root is not partial
+            CHECK(c.chain_installed_total == 1);
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::root) == 1);
+            CHECK(chain_partial_sum(c) == 1);
+            CHECK(c.chain_kept_stale == 0);
+        }
+        h.apply(ctl(20ms));
+        REQUIRE(eventually([&] { return h.counters().verify_launched >= 3; }, kDeafBound));
+        h.apply(ctl(60s));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(st->worker_stage_calls() == 0); // a periodic job opens nothing either
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::root) == c.chain_installed_total);
+        CHECK(h.engine.stats().armed_faulted == 0);
+    }
+}
+
+// The "install every armed node" case (structural): a watch BELOW a registry
+// link. `<salted>\L` is a link to `<salted>\T1` and the watch is on `L\Child`, which exists under
+// T1. The held key's canonical name is `T1\Child` (the discontinuity with the configured
+// spelling `L\Child`, established first), the configured ancestors are Software, <salted> and L,
+// and node 3, opened through the link, holds T1. Every armed node is installed: three nodes live,
+// cause complete. A rule that retired the node whose canonical name is discontinuous would leave
+// two. Section 2: the own-key rename of that node. Only node 3 is registered (the registrations
+// of nodes 1 and 2 are refused by injection, so no parent can see the rename), T1 is renamed, and
+// the chain callback is entered: the node's own handle signalled. (P2 measured this 20 of 20; a
+// failure here refutes it.)
+TEST_CASE("Registry chain (real mechanism): every armed node under a registry link is installed "
+          "(#7877 R3 A-5, E4-3)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    RegLinkRig rig("chain_link");
+    if (!rig.ok)
+        skip_or_fail_registry("could not create a registry link under HKCU with this token "
+                              "(Win32 error " +
+                              std::to_string(rig.err) + ")");
+    REQUIRE(rig.make("T1\\Child"));
+    const std::string watched = rig.link + "\\Child";
+    auto st = std::make_shared<ChainHookState>();
+    SECTION("three nodes, the discontinuous one included") {
+        RegVerifyHarness h({watched}, chain_controls(60s, st));
+        REQUIRE(quiesced(h));
+        const auto held = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
+        REQUIRE(held.has_value());
+        CHECK(name_names_key(*held, rig.full("T1\\Child"))); // the canonical name: T1, not L
+        CHECK_FALSE(name_names_key(*held, watched));          // the discontinuity
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == 3);
+        CHECK(c.chain_partial_now == 0);
+        CHECK(c.chain_kept_stale == 0);
+        if (c.chain_signals != 0) { // a shared-node signal arms again: the exact counts do not hold
+            chain_exact_counts_skipped("three nodes, the discontinuous one: a shared-node signal arrived");
+        } else {
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
+            CHECK(chain_partial_sum(c) == 1);
+            for (std::size_t level = 1; level <= 3; ++level) {
+                INFO("level " << level);
+                CHECK(st->count(RegistryChainStage::open, level) == 1);
+                CHECK(st->count(RegistryChainStage::notify, level) == 1);
+            }
+            CHECK(st->count(RegistryChainStage::open) == 3);
+        }
+        check_establishment_stands(h);
+        h.engine.stop();
+    }
+    SECTION("the own-key rename of the node above the link signals the chain") {
+        const RegRenameKeyFn rename_key = resolve_reg_rename_key();
+        if (rename_key == nullptr)
+            skip_or_fail_registry("RegRenameKey is not exported on this host");
+        st->inject_code(RegistryChainStage::notify, 1, ERROR_INVALID_FUNCTION);
+        st->inject_code(RegistryChainStage::notify, 2, ERROR_INVALID_FUNCTION);
+        RegVerifyHarness h({watched}, chain_controls(60s, st));
+        REQUIRE(quiesced(h));
+        REQUIRE(h.counters().chain_nodes_live == 1); // only node 3, the link's target T1
+        const auto before = registry_chain_callbacks_entered_for_test(*h.raw);
+        REQUIRE(before.has_value());
+        const std::wstring from(rig.t1.begin(), rig.t1.end());
+        REQUIRE(rename_key(HKEY_CURRENT_USER, from.c_str(), L"T1_renamed") == ERROR_SUCCESS);
+        CHECK(eventually(
+            [&] { return registry_chain_callbacks_entered_for_test(*h.raw).value_or(0) > *before; },
+            kDeafBound));
+        CHECK(h.counters().chain_signals >= 1);
+        h.engine.stop();
+    }
+}
+
+// ═══ #7877 R3 PR-A commit A-6a part 2: the harvest install, row 10 and the failed-result seam ════
+//
+// What A-6a part 1 changed on the Windows side that a case can see with NO event verification (the
+// launcher is A-6b's): the periodic harvest now INSTALLS an attempted chain where it used to
+// dispose it (so a periodic verification repairs a partial chain and re-arms an Ancestor watch's),
+// the decided branch stages no resync for a periodic harvest, row 10's guarded void leaves a
+// fire-converted PERIODIC verification's debt alone, and the failed-result diagnostic is contained
+// (E4-1). MOVED TO A-6b because each needs an event verification (a snapshot): E4-2 sides 1 and 2
+// on the real harvest (install_failed versus exhausted settling or voiding the debt), the debt
+// settlement cases, W17, W36 and the M4, M5, M9, M43 (the fire-converted EVENT half), M50, M52 and
+// M55 mutations. (M9, the statement order of row 6 in finish_verify_locked, has no Windows case: it
+// is held by the lexical gate, chain pin 14 of tests/test_registry_root_guard_lexical.py, and its
+// self-test mutations.) The debt scalars (`snap`, `due_at`, the floor anchor) have no counter: the
+// only rig-visible debt observable is the `chain_debt_owed_now` gauge, so the row-10 case asserts
+// that and says so.
+namespace {
+
+/// The failed-result seam: counts every call, and throws bad_alloc while `throw_now` is set (a
+/// model of an allocation failure inside the diagnostic). Shared by value into the control.
+struct FailedResultSeam {
+    std::atomic<int> calls{0};
+    std::atomic<bool> throw_now{false};
+};
+
+[[nodiscard]] RegistryMechanismTestControls
+failed_result_controls(std::chrono::milliseconds verify,
+                       const std::shared_ptr<FailedResultSeam>& seam) {
+    auto c = rename_controls(verify);
+    c.failed_result_hook = [seam] {
+        seam->calls.fetch_add(1, std::memory_order_relaxed);
+        if (seam->throw_now.load(std::memory_order_relaxed))
+            throw std::bad_alloc();
+    };
+    return c;
+}
+
+} // namespace
+
+// E4-1 (a defect of R2 that part 1 fixes): a present failed result's diagnostic (the key token and
+// the log line) allocates, and a throw there used to escape the resolve, leaving the watch Pending
+// with no call and nothing to wake it. Now it is contained and `fail_backend_locked` always runs.
+// A deny ACE on the watched key makes the fire's re-arm open answer access denied (a present,
+// failed result); the seam throws bad_alloc from inside the diagnostic. The watch ends Deferred on
+// the backend ladder (the backend failure is counted, a fault edge is reported), the sweeper's pass
+// does not fail, and the lifted ACE lets the retry re-establish. The positive control is the same
+// flow with a seam that counts and does not throw.
+// Mutation pinned: the diagnostic back outside the try, or fail_backend_locked inside it -> the
+// watch strands (no backend failure is ever counted, the pass fails, it never recovers).
+TEST_CASE("Registry chain (real mechanism): a throw while logging a failed re-arm result leaves the "
+          "watch Deferred on the backend ladder, never stranded (#7877 R3 A-6a, E4-1)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool throws = GENERATE(false, true);
+    INFO((throws ? "the seam throws bad_alloc" : "positive control: the seam counts and does not throw"));
+    RegRenameRig rig(throws ? "chain_e41_throw" : "chain_e41_ctl");
+    REQUIRE(rig.ok);
+    auto seam = std::make_shared<FailedResultSeam>();
+    RegVerifyHarness h({rig.child}, pre_chain(failed_result_controls(60s, seam))); // A-6c: its oracle is the pre-chain failed-result flow
+    const auto failed0 = h.counters().probe_backend_failed;
+    const auto passes0 = h.counters().sweep_pass_failed;
+    seam->throw_now.store(throws);
+    // The parent is renamed (the held key moves with it, silently) and the original path is
+    // re-created as a NEW key that refuses KEY_NOTIFY. Declared after the rig and the harness: its
+    // destructor lifts the ACE before either goes.
+    REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
+    REQUIRE(rig.create_child());
+    std::optional<DenyNotifyScope> deny;
+    deny.emplace(rig.child);
+    if (!deny->applied)
+        skip_or_fail_registry(
+            "could not set a deny ACE on an HKCU key with this token (no user SID or no WRITE_DAC)");
+    require_notify_open_rc(rig.child, ERROR_ACCESS_DENIED, "the re-arm's target open");
+
+    // A value write on the HELD key (now under the renamed parent) fires the watch; the re-arm then
+    // opens the path, which names the new, refusing key: a present, failed result.
+    const auto fired0 = h.fired();
+    {
+        RegKeyOwner k;
+        REQUIRE(::RegOpenKeyExA(HKEY_CURRENT_USER, (rig.renamed_sub + "\\Child").c_str(), 0,
+                                KEY_SET_VALUE, &k.h) == ERROR_SUCCESS);
+        const DWORD v = 1;
+        REQUIRE(::RegSetValueExA(k.h, "V", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v),
+                                 sizeof(v)) == ERROR_SUCCESS);
+    }
+    REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+    REQUIRE(eventually([&] { return seam->calls.load() >= 1; }, kDeafBound)); // the diagnostic ran
+    REQUIRE(eventually([&] { return h.counters().probe_backend_failed > failed0; }, kDeafBound));
+    CHECK(h.counters().sweep_pass_failed == passes0); // the throw never reached the pass
+    REQUIRE(eventually([&] { return h.engine.stats().armed_faulted == 1; }, kDeafBound));
+    // On the backend ladder, not stranded: a retry runs (after the base backoff) and fails the same
+    // way, so the failure count keeps climbing while the ACE holds. A watch left Pending with no
+    // call would never be retried and the count would stand still.
+    REQUIRE(eventually([&] { return h.counters().probe_backend_failed >= failed0 + 2; }, kDeafBound));
+    CHECK(h.counters().sweep_pass_failed == passes0);
+    CHECK(seam->calls.load() >= 2); // and the diagnostic ran for the retry's failure too
+
+    // The retry re-establishes once the ACE is lifted: the watch was never stranded.
+    seam->throw_now.store(false);
+    deny->restore();
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound * 2));
+    CHECK(recovered_events(h) >= 1);
+    CHECK(write_fires(h, rig, 2));
+    h.engine.stop();
+}
+
+// Periodic harvest install, Ancestor mode. The watch shelters on `B` (three chain nodes). Every
+// periodic verification of an Ancestor-mode watch carries a chain (the verdict can move the
+// shelter), and its decided harvest now INSTALLS it: each harvest makes one install visit (the
+// `install` stage), one REPLACE (a repoint then a retire), one more `complete` count, and the
+// installed chain is the same size. No resync is staged (the periodic harvest owes nothing: no
+// synthetic fire, no resync count) and nothing is counted as an event verification.
+// Positive control: with `chain = false` the same intervals install nothing.
+// Mutations pinned: M13 (an Ancestor periodic harvest stages a resync) and the periodic harvest
+// that disposes its chain instead of installing it (the pre-A-6a behaviour).
+TEST_CASE("Registry chain (real mechanism): a decided periodic verification of an Ancestor-mode "
+          "watch replaces its chain and stages no resync (#7877 R3 A-6a, harvest install)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool chain_on = GENERATE(true, false);
+    INFO((chain_on ? "chain = true" : "positive control: chain = false"));
+    RegShelterRig rig(chain_on ? "chain_a6_anc" : "chain_a6_anc_off", 0);
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    const auto ctl = [&](std::chrono::milliseconds verify) {
+        return chain_controls(verify, st, chain_on, /*strike=*/true);
+    };
+    RegVerifyHarness h({rig.target}, ctl(60s), nullptr, "HKCU", /*wait_healthy=*/false);
+    REQUIRE(await_shelter(h, 0, rig.b));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    CHECK(c0.verify_launched == 0);
+    CHECK(c0.chain_installed_total >= (chain_on ? 1u : 0u)); // a shared-node signal may add one
+    st->clear_calls();
+
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
+    h.apply(ctl(60s));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    const std::uint64_t harvests = c.verify_launched;
+    INFO("periodic verifications " << harvests);
+    // A signal on a SHARED chain node (HKCU\Software, another job's change) earns an event
+    // verification whose install is not a periodic one: the exact counts below then do not hold,
+    // and the case records itself inconclusive (the plan's W9b rule); the lower bounds still do.
+    // The quiet check is against the mechanism's creation, not `c0` (chain_quiet_since_creation:
+    // a signal from the set-up whose event verification lands in the window counts), and a
+    // genuine periodic resync still fails the exact checks, since nothing signalled.
+    const bool quiet = chain_quiet_since_creation(c);
+    if (!quiet)
+        chain_exact_counts_skipped("harvest install: a shared-node signal arrived in the window");
+    // Never a resync (an Ancestor watch has none), whatever the chain does.
+    CHECK(c.synthetic_fires == c0.synthetic_fires);
+    CHECK(c.chain_same_resync == 0);
+    CHECK(c.verify_ancestor_recommitted == 0); // the same shelter is discarded, never re-committed
+    CHECK(faulted_events(h, 0) == 0);
+    if (quiet) {
+        CHECK(c.chain_verify_same == 0);
+        CHECK(c.chain_verify_unverifiable == 0);
+    }
+    if (chain_on) {
+        CHECK(c.chain_installed_total >= c0.chain_installed_total + harvests);
+        CHECK(st->count(RegistryChainStage::install) >= harvests);
+        CHECK(st->count(RegistryChainStage::repoint) >= harvests);
+        CHECK(st->count(RegistryChainStage::retire) >= harvests);
+        CHECK(c.chain_nodes_live == 3);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >=
+              chain_partial_of(c0, registry_chain::ChainCause::complete) + harvests);
+        if (quiet) {
+            CHECK(c.chain_installed_total == c0.chain_installed_total + harvests);
+            CHECK(st->count(RegistryChainStage::install) == harvests);
+            CHECK(chain_partial_sum(c) == chain_partial_sum(c0) + harvests);
+        }
+        CHECK(c.chain_kept_stale == 0);
+    } else {
+        CHECK(c.chain_installed_total == 0);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(st->worker_stage_calls() == 0);
+    }
+    h.engine.stop();
+}
+
+// Periodic harvest, Target mode with a complete chain. A periodic verification of a Target watch
+// whose chain is complete carries no chain (want_chain false), so its decided harvest KEEPS: one
+// install visit per harvest (the `install` stage at entry), no REPLACE, no install counter, no
+// arm. And, being periodic, it stages no resync: no synthetic fire, no resync count.
+// Mutation pinned: M12 (a periodic Same stages a resync) -> synthetic fires grow per harvest.
+TEST_CASE("Registry chain (real mechanism): a decided periodic verification of a Target watch keeps "
+          "its complete chain and stages no resync (#7877 R3 A-6a, harvest keep)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_a6_keep");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    CHECK(c0.chain_installed_total >= 1);
+    st->clear_calls();
+    h.apply(chain_controls(20ms, st));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
+    h.apply(chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    const std::uint64_t harvests = c.verify_launched;
+    INFO("periodic verifications " << harvests);
+    // A signal on a shared chain node (another job's change under HKCU\Software) earns an event
+    // verification that replaces the chain and stages a resync: the exact claims then do not hold
+    // and the case records itself inconclusive (the plan's W9b rule). The quiet check is against
+    // the mechanism's creation, not `c0` (chain_quiet_since_creation: a signal from the set-up
+    // whose event verification lands in the window counts); a genuine periodic resync still fails
+    // the exact checks, since nothing signalled.
+    const bool quiet = chain_quiet_since_creation(c);
+    if (!quiet)
+        chain_exact_counts_skipped("harvest keep: a shared-node signal arrived since set-up");
+    if (quiet) {
+        CHECK(c.synthetic_fires == c0.synthetic_fires);
+        CHECK(c.chain_same_resync == 0);
+        CHECK(c.chain_verify_same == 0);
+        CHECK(c.chain_installed_total == c0.chain_installed_total);   // nothing replaced
+        CHECK(st->count(RegistryChainStage::install) == harvests);    // one KEEP visit per harvest
+        CHECK(st->count(RegistryChainStage::reserve) == 0);           // and no arm
+        CHECK(st->count(RegistryChainStage::repoint) == 0);
+        CHECK(c.chain_kept_stale == 0);
+    }
+    CHECK(c.chain_nodes_live == ChainRig::kNodes);
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// A strike's harvest (row 7) installs only a chain the verification actually attempted. Two held-
+// name reads are blind, so two verifications strike (the streak is two, short of the fault).
+// Section 1, an Ancestor-mode watch (its periodic job carries a chain): every harvest, the two
+// strikes included, installs, so the install count is the establishment plus every verification.
+// Section 2, a Target watch with a complete chain (its periodic job carries none): the two strikes
+// make no install visit at all, the decided harvests keep.
+// Mutation pinned (beyond the plan's list): a strike that installs nothing -> section 1 comes up
+// two installs short.
+TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempted and only that "
+          "(#7877 R3 A-6a, strike harvest)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ScriptedNameHook names; // before the harness: the hook runs on detached workers
+    auto st = std::make_shared<ChainHookState>();
+    SECTION("an Ancestor-mode watch: strikes install") {
+        RegShelterRig rig("chain_a6_strike_a", 0);
+        REQUIRE(rig.ok);
+        const auto ctl = [&](std::chrono::milliseconds verify) {
+            auto c = chain_controls(verify, st, true, /*strike=*/true);
+            c.name_hook = names.hook();
+            return c;
+        };
+        RegVerifyHarness h({rig.target}, ctl(60s), nullptr, "HKCU", /*wait_healthy=*/false);
+        REQUIRE(await_shelter(h, 0, rig.b));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        st->clear_calls();
+        names.push(rig.target, /*held=*/true, nt_status(kNtUnsuccessful), 2);
+        h.apply(ctl(20ms));
+        REQUIRE(eventually([&] { return names.consumed(rig.target, true) >= 2; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 2; }, kDeafBound));
+        REQUIRE(decided_result_after(h));
+        h.apply(ctl(60s));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        const std::uint64_t harvests = c.verify_launched;
+        CHECK(c.verify_name_undecided == 2);
+        CHECK(c.verify_strike_faults == 0);
+        CHECK(faulted_events(h, 0) == 0);
+        // A shared-node signal (another job under HKCU\Software) earns event verifications whose
+        // installs and scripted-name reads change the exact counts: record the section
+        // inconclusive. The quiet check is against the mechanism's creation, not `c0`
+        // (chain_quiet_since_creation).
+        const bool quiet = chain_quiet_since_creation(c);
+        if (!quiet)
+            chain_exact_counts_skipped("strike harvest (Ancestor): a shared-node signal arrived");
+        CHECK(c.chain_installed_total >= c0.chain_installed_total + harvests); // the strikes installed too
+        CHECK(st->count(RegistryChainStage::install) >= harvests);
+        CHECK(c.chain_nodes_live == 3);
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(c.chain_same_resync == 0);
+        if (quiet) {
+            CHECK(c.chain_installed_total == c0.chain_installed_total + harvests);
+            CHECK(st->count(RegistryChainStage::install) == harvests);
+        }
+        names.clear();
+        h.engine.stop();
+    }
+    SECTION("a Target watch with a complete chain: strikes make no install visit") {
+        ChainRig rig("chain_a6_strike_t");
+        REQUIRE(rig.ok);
+        const auto ctl = [&](std::chrono::milliseconds verify) {
+            auto c = chain_controls(verify, st, true, /*strike=*/true);
+            c.name_hook = names.hook();
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl(60s));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        st->clear_calls();
+        names.push(rig.path, /*held=*/true, nt_status(kNtUnsuccessful), 2);
+        h.apply(ctl(20ms));
+        REQUIRE(eventually([&] { return names.consumed(rig.path, true) >= 2; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 2; }, kDeafBound));
+        REQUIRE(decided_result_after(h));
+        h.apply(ctl(60s));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        const std::uint64_t harvests = c.verify_launched;
+        CHECK(c.verify_name_undecided == 2);
+        CHECK(c.verify_strike_faults == 0);
+        // The quiet check is against the mechanism's creation, not `c0`
+        // (chain_quiet_since_creation).
+        const bool quiet = chain_quiet_since_creation(c);
+        if (!quiet)
+            chain_exact_counts_skipped("strike harvest (Target): a shared-node signal arrived");
+        if (quiet) {
+            CHECK(c.chain_installed_total == c0.chain_installed_total);
+            // Only the decided harvests keep: the two strikes (NotAttempted) never reach the
+            // install.
+            CHECK(st->count(RegistryChainStage::install) == harvests - 2);
+            CHECK(c.chain_kept_stale == 0);
+        }
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        names.clear();
+        h.engine.stop();
+    }
+}
+
+// A partial Target chain is repaired by its periodic verification (the partial rule: want_chain is
+// true for a partial cause). Establishment with the level-2 node refused leaves a three-node,
+// `denied` chain. Positive control: while the refusal persists, every periodic verification
+// re-installs a partial chain and the watch stays partial. With the refusal lifted, the next
+// periodic verification installs a complete chain: the partial gauge drops to zero, four nodes
+// live.
+// Mutation pinned: the periodic harvest that disposes its chain -> the chain is never repaired.
+TEST_CASE("Registry chain (real mechanism): a periodic verification repairs a partial Target chain "
+          "(#7877 R3 A-6a, repair)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_a6_repair");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED);
+    RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const auto c00 = h.counters();
+    {
+        const auto c = c00;
+        CHECK(c.chain_nodes_live == ChainRig::kNodes - 1);
+        CHECK(c.chain_partial_now == 1);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) >= 1);
+    }
+    // The refusal persists: the periodic verification attempts a chain each time (the partial rule)
+    // and installs another partial one.
+    h.apply(chain_controls(20ms, st));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= 3; }, kDeafBound));
+    h.apply(chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    {
+        const auto c = h.counters();
+        CHECK(c.chain_partial_now == 1);
+        CHECK(c.chain_nodes_live == ChainRig::kNodes - 1);
+        CHECK(c.chain_installed_total >= 3); // the establishment and at least two periodic repairs
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == c.chain_installed_total);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 0);
+    }
+    // The refusal lifted: the next periodic verification installs a complete chain.
+    st->clear_injections();
+    h.apply(chain_controls(20ms, st));
+    REQUIRE(eventually([&] { return h.counters().chain_partial_now == 0; }, kDeafBound));
+    h.apply(chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_partial_now == 0);
+    CHECK(c.chain_nodes_live == ChainRig::kNodes);
+    CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >= 1);
+    CHECK(c.chain_kept_stale == 0);
+    // A shared-node signal would earn a resync. Against the mechanism's creation, not `c00`
+    // (chain_quiet_since_creation): a signal from the set-up whose event verification lands in the
+    // repair window counts; a genuine periodic resync still fails, since nothing signalled.
+    if (chain_quiet_since_creation(c)) {
+        CHECK(c.synthetic_fires == 0);
+        CHECK(c.chain_same_resync == 0);
+    } else {
+        chain_exact_counts_skipped("repair: a shared-node signal arrived, the no-resync checks");
+    }
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// Row 10, the periodic half: a PERIODIC verification converted into the re-arm by a fire owed
+// nothing, so it must leave the watch's chain debt alone. A real chain signal (a child created
+// under a chain node) makes the debt owed first; a periodic verification is parked at its fresh
+// name read; a value write fires the watch, converting it; released, the conversion resolves and
+// the watch re-arms. The debt is still owed afterwards (never settled by the conversion), and no
+// event verification, resync or event refusal was counted. WHAT THIS CANNOT SEE: the debt scalars
+// themselves (the snapshot, the earliest-launch stamp, the floor anchor) have no counter, so a
+// stray restamp of them by an unguarded void is invisible at the rig; that half (the unit model,
+// L1 scenario 19, and A-6b's fire-converted EVENT verification) is where it is caught.
+// Positive control: the debt was owed before the park and the verification really was converted
+// (a commit followed it).
+// Mutation pinned (beyond the plan's list): row 10 that clears the whole debt.
+TEST_CASE("Registry chain (real mechanism): a fire-converted periodic verification leaves the chain "
+          "debt owed (#7877 R3 A-6a, row 10)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_a6_row10");
+    REQUIRE(rig.ok);
+    NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
+    auto st = std::make_shared<ChainHookState>();
+    // A-6b: owed debt is verified at the floor by an event verification. The floor is long (30 s)
+    // and anchored by one event verification first, so the debt made below stays owed (and is not
+    // launched) for the whole case, as the case's premise needs.
+    const auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = chain_controls(verify, st);
+        c.name_hook = gate.hook();
+        c.chain_floor = 30000ms;
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl(60s));
+    REQUIRE(quiesced(h));
+    REQUIRE(rig.make("A\\B\\Anchor")); // the first signal: due at once, anchors the floor
+    REQUIRE(eventually([&] { return h.counters().chain_verify_launched >= 1; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+    REQUIRE(quiesced(h));
+    // A real signal: a child created under node 4 (`B`) fires that node's registration. The wait is
+    // on the owed debt, not on a signal count: a shared-node signal of another job may have been
+    // consumed first (the chain wait is one-shot), and the debt is owed all the same.
+    REQUIRE(rig.make("A\\B\\Sibling"));
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 1; }, kDeafBound));
+    const auto c0 = h.counters();
+
+    gate.park_next(false); // the next FRESH read parks: the periodic verification's
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    h.apply(ctl(60s)); // no further verification while the case settles
+    const auto fired0 = h.fired();
+    REQUIRE(rig.write_target(1)); // the live notify fires: the verification becomes the re-arm
+    REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+    gate.release();
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_debt_owed_now == 1); // still owed: the conversion settled nothing
+    CHECK(c.chain_verify_same == c0.chain_verify_same); // nothing moved since the debt was made
+    CHECK(c.chain_verify_unverifiable == c0.chain_verify_unverifiable);
+    CHECK(c.chain_same_resync == c0.chain_same_resync);
+    CHECK(c.chain_verify_launched == c0.chain_verify_launched); // and none was launched: the floor holds
+    CHECK(c.chain_verify_refused == c0.chain_verify_refused);
+    CHECK(c.chain_installed_total >= c0.chain_installed_total); // the retried re-arm committed
+    CHECK(c.chain_nodes_live == ChainRig::kNodes);
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// ═══ #7877 R3 PR-A commit A-6b part 2: the chain's EVENT verifications ═══════════════════════════
+//
+// With `chain = true` and an interval above 0 the sweeper turns owed chain debt (a chain node
+// fired) into ONE event verification at the floor, counted apart from the periodic ones. These
+// cases drive that end to end through real registry changes. Rules (plan 8.1, E3-7):
+//   - the chain registers HKCU\Software (node 1), which every other job of the host shares: any
+//     count a shared signal can feed (`chain_signals`, `chain_verify_launched`,
+//     `chain_same_resync`, the synthetic fires) is asserted as a LOWER bound, or against another
+//     counter that moves with it; the counters nothing shared can feed (`notifications_consumed`,
+//     `verify_launched`, the admission counters of the ordinary lane) are exact;
+//   - the floor is shrunk with the `chain_floor` control (200 ms, or longer where a case needs a
+//     window it can observe); the interval is 86400 s where no periodic sample may run;
+//   - the verification worker is PARKED where a case must change the registry between a signal and
+//     the verification's read (a gate on the probe hook, before any OS call), never the sweeper;
+//   - a hook that parks does so for 10 s at most (the worker) or 2 s at most (the install stage, on
+//     the sweeper: the stall deadline of the sweeper pulse must not trip on a test), and the case
+//     releases it the moment its barrier is reached.
+namespace {
+
+/// A gate on the probe hook of ONE subkey. While closed it parks every call of that subkey before
+/// any OS call (a verification worker, or a re-arm); every call, parked or not, is stamped. A
+/// worker released by a closed-then-opened gate can be told to throw (a worker that failed).
+struct VerGate {
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool open{true};
+        std::atomic<int> parked{0};
+        std::atomic<bool> throw_on_release{false};
+        std::atomic<bool> timed_out{false};
+        std::vector<std::chrono::steady_clock::time_point> starts;
+    };
+    std::shared_ptr<State> st{std::make_shared<State>()};
+    VerGate() = default;
+    VerGate(const VerGate&) = delete;
+    VerGate& operator=(const VerGate&) = delete;
+    ~VerGate() { release(); }
+
+    [[nodiscard]] std::function<void(std::string_view)> hook(std::string match) const {
+        return [st = this->st, match = std::move(match)](std::string_view sub) {
+            if (sub != match)
+                return;
+            bool thr = false;
+            {
+                std::unique_lock lk(st->mu);
+                st->starts.push_back(std::chrono::steady_clock::now());
+                if (!st->open) {
+                    st->parked.fetch_add(1, std::memory_order_acq_rel);
+                    if (!st->cv.wait_for(lk, 10s, [&] { return st->open; }))
+                        st->timed_out.store(true, std::memory_order_release);
+                    thr = st->throw_on_release.load(std::memory_order_acquire);
+                }
+            }
+            if (thr) // never under the lock: the unwind must not hold it
+                throw std::runtime_error("verification worker failed (scripted test hook)");
+        };
+    }
+    void close() {
+        std::lock_guard lk(st->mu);
+        st->open = false;
+    }
+    void release() {
+        {
+            std::lock_guard lk(st->mu);
+            st->open = true;
+        }
+        st->cv.notify_all();
+    }
+    [[nodiscard]] int parked() const { return st->parked.load(std::memory_order_acquire); }
+    [[nodiscard]] std::vector<std::chrono::steady_clock::time_point> starts() const {
+        std::lock_guard lk(st->mu);
+        return st->starts;
+    }
+};
+
+/// chain_controls for the event cases: the floor, and a short backend retry unless `strike` asks
+/// for the wide one.
+[[nodiscard]] RegistryMechanismTestControls
+ev_controls(std::chrono::milliseconds verify, const std::shared_ptr<ChainHookState>& st,
+            std::chrono::milliseconds floor, bool chain = true, bool strike = false) {
+    auto c = chain_controls(verify, st, chain, strike);
+    c.chain_floor = floor;
+    return c;
+}
+
+/// ChainRig plus the registry changes the event cases make: a sibling under node A, and the
+/// rename of A or of T away and back (RegRenameKey).
+struct EvRig : ChainRig {
+    RegRenameKeyFn rename_key{resolve_reg_rename_key()};
+    explicit EvRig(const char* tag) : ChainRig(tag) { ok = ok && rename_key != nullptr; }
+    [[nodiscard]] bool add_sibling(const std::string& name) const { return make("A\\" + name); }
+    [[nodiscard]] bool remove_sibling(const std::string& name) const {
+        return remove_leaf("A\\" + name);
+    }
+    [[nodiscard]] LONG rename_rel(const std::string& from_rel, const std::wstring& to_leaf) const {
+        const std::string f = full(from_rel);
+        const std::wstring wf(f.begin(), f.end());
+        return rename_key(HKEY_CURRENT_USER, wf.c_str(), to_leaf.c_str());
+    }
+    [[nodiscard]] LONG rename_a_away() const { return rename_rel("A", L"A_away"); }
+    [[nodiscard]] LONG rename_a_back() const { return rename_rel("A_away", L"A"); }
+    [[nodiscard]] LONG rename_t_away() const { return rename_rel("A\\B\\T", L"T_away"); }
+    [[nodiscard]] LONG rename_t_back() const { return rename_rel("A\\B\\T_away", L"T"); }
+    [[nodiscard]] std::string path_n(int n) const { return full("A\\B\\T" + std::to_string(n)); }
+};
+
+/// A sibling change under node A must be SEEN by the chain (its signal count grows). The chain wait
+/// is one-shot: a signal of another job on a shared node (HKCU\Software) can have consumed it just
+/// before, and the install that re-arms it follows the debt that signal owed, so the change is
+/// repeated (at most five times, 1.5 s each) before the wait is declared dead. A wait that is truly
+/// never re-pointed (M3) fails every repetition.
+[[nodiscard]] bool sibling_change_signalled(RegVerifyHarness& h, const EvRig& rig, const std::string& tag) {
+    for (int i = 0; i < 5; ++i) {
+        const auto base = h.counters().chain_signals;
+        const bool made = (i % 2 == 0) ? rig.add_sibling(tag + std::to_string(i))
+                                       : rig.remove_sibling(tag + std::to_string(i - 1));
+        if (!made)
+            return false;
+        if (eventually([&] { return h.counters().chain_signals > base; }, 1500ms))
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
+// W2 (the inverted away-and-back residual): the parent chain above a key is renamed away and back
+// inside one window. No watched handle sees it, no sample can run (86400 s), yet the chain node
+// signals, the event verification finds the same path and the same name, and a Target watch owes a
+// resync: a synthetic fire reaches the sink, the watch never faults and stays Notification-covered.
+// A SECOND round trip after the first settles yields a second resync (the chain wait was re-pointed
+// by the first harvest's install). The verification worker is parked while the rename pair happens
+// so the verification cannot read the path in between.
+// Positive control: with interval 0 the chain is off (one switch) and nothing is detected.
+// Mutations pinned: M3 (the wait never re-pointed: the second round trip is lost), M2
+// (on_chain_fire emits or clears armed), M29 (the event verification counted as periodic).
+TEST_CASE("Registry chain (real mechanism): a rename away and back above the key is found by an "
+          "event verification and resynced, twice (#7877 R3 A-6b, W2)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    SECTION("positive control: interval 0 keeps the chain off") {
+        EvRig rig("chain_w2_off");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, ev_controls(0ms, st, 200ms));
+        REQUIRE(rig.rename_a_away() == ERROR_SUCCESS);
+        REQUIRE(rig.rename_a_back() == ERROR_SUCCESS);
+        std::this_thread::sleep_for(600ms);
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_signals == 0);
+        CHECK(c.chain_verify_launched == 0);
+        CHECK(c.chain_same_resync == 0);
+        CHECK(h.fired() == 0);
+        h.engine.stop();
+    }
+    SECTION("two round trips, each resynced") {
+        EvRig rig("chain_w2");
+        REQUIRE(rig.ok);
+        VerGate gate; // before the harness: the hook runs on detached workers
+        auto st = std::make_shared<ChainHookState>();
+        const auto ctl = [&] {
+            auto c = ev_controls(86400s, st, 200ms);
+            c.probe_hook = gate.hook(rig.path);
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl());
+        REQUIRE(quiesced(h));
+        for (int round = 1; round <= 2; ++round) {
+            INFO("round trip " << round);
+            const auto base = h.counters();
+            const auto fired0 = h.fired();
+            gate.close(); // the next verification worker parks before any OS call
+            REQUIRE(rig.rename_a_away() == ERROR_SUCCESS);
+            REQUIRE(eventually([&] { return gate.parked() >= round; }, kDeafBound));
+            REQUIRE(rig.rename_a_back() == ERROR_SUCCESS);
+            gate.release();
+            REQUIRE(eventually(
+                [&] { return h.counters().chain_same_resync > base.chain_same_resync; }, kDeafBound));
+            REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound)); // reached the sink
+            REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+            REQUIRE(quiesced(h));
+            CHECK(h.engine.stats().armed_faulted == 0);
+            CHECK(faulted_events(h) == 0);
+            CHECK(h.all_notification());
+        }
+        const auto c = h.counters();
+        CHECK(c.verify_launched == 0); // never counted as a periodic verification
+        CHECK(c.chain_verify_launched >= 2);
+        CHECK(c.chain_signals >= 2);
+        h.engine.stop();
+    }
+}
+
+// W3: `A` is renamed away and the path re-created while the verification worker is parked: the
+// event verification, not a periodic sample (86400 s), finds the held key moved, faults the watch
+// with the existing name verdict's reason, and the retry recovers onto the re-created path. The
+// event verification is counted apart: `chain_verify_launched` grows, `verify_launched` stays 0.
+// Positive control: with `chain = false` the same change is never noticed (nothing can detect it).
+// Mutation pinned: M29 (event verifications counted in verify_launched). The case is also the net
+// for the silent omission of the `event` field of a launch.
+TEST_CASE("Registry chain (real mechanism): a renamed ancestor with the path re-created is found by "
+          "event, not by a periodic sample (#7877 R3 A-6b, W3)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    SECTION("positive control: chain = false notices nothing") {
+        EvRig rig("chain_w3_off");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms, /*chain=*/false));
+        REQUIRE(rig.rename_a_away() == ERROR_SUCCESS);
+        REQUIRE(rig.make(rig.rel));
+        std::this_thread::sleep_for(800ms);
+        CHECK(faulted_events(h) == 0);
+        CHECK(h.counters().chain_verify_launched == 0);
+        CHECK(h.all_notification()); // deaf in truth, and nothing reports it
+        h.engine.stop();
+    }
+    SECTION("chain = true: detected by event, recovered onto the re-created path") {
+        EvRig rig("chain_w3");
+        REQUIRE(rig.ok);
+        VerGate gate;
+        auto st = std::make_shared<ChainHookState>();
+        const auto ctl = [&] {
+            auto c = ev_controls(86400s, st, 200ms);
+            c.probe_hook = gate.hook(rig.path);
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl());
+        REQUIRE(quiesced(h));
+        gate.close();
+        REQUIRE(rig.rename_a_away() == ERROR_SUCCESS);
+        REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+        REQUIRE(rig.make(rig.rel)); // the original path resolves again, to a DIFFERENT key
+        gate.release();
+        REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+        CHECK(first_fault_reason(h) == kRegReasonMoved);
+        CHECK(h.counters().chain_verify_launched >= 1);
+        CHECK(h.counters().verify_launched == 0);
+        REQUIRE(eventually(
+            [&] { return recovered_events(h) >= 1 && h.all_notification() &&
+                         h.engine.stats().armed_faulted == 0; },
+            kDeafBound * 2));
+        const auto recorded = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
+        REQUIRE(recorded.has_value());
+        CHECK(name_names_key(*recorded, rig.path));
+        h.engine.stop();
+    }
+}
+
+// W4, two windows. Sibling churn under node A. Window 1 (2 s of creates and deletes, floor 200 ms):
+// the target's own notification is never consumed (the decisive assertion: with the nodes on the
+// target event every sibling change would consume it), coverage never leaves Notification, a resync
+// is staged, every Fired the sink saw for T is such a resync (`fired() <= chain_same_resync` at
+// every sample, equal once drained), the event verifications repeat but stay under the floor (at
+// least three, at most one per floor and a little more), and every launch of the case is an event
+// verification (`probe_launched - chain_verify_launched` constant) with no ordinary launch refused.
+// Window 2, after the drain: a value write on T yields a Fired and consumes exactly one
+// notification.
+// Mutations pinned: M1 (nodes on the target event), M2 (on_chain_fire emits or clears armed), M10
+// (the floor read from the interval or zero), M45 (a verification refusal counted in an ordinary
+// admission counter, with W5).
+TEST_CASE("Registry chain (real mechanism): sibling churn under a chain node resyncs by event and "
+          "never consumes the target's notification (#7877 R3 A-6b, W4)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    EvRig rig("chain_w4");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    const auto fired_base = h.fired();
+
+    bool healthy = true;
+    bool fired_bounded = true;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; std::chrono::steady_clock::now() - t0 < 2s; ++i) {
+        if (i % 2 == 0)
+            REQUIRE(rig.add_sibling("Churn"));
+        else
+            REQUIRE(rig.remove_sibling("Churn"));
+        const auto f = h.fired() - fired_base; // read BEFORE the counters: a Fired follows its resync
+        const auto c = h.counters();
+        if (f > c.chain_same_resync - c0.chain_same_resync)
+            fired_bounded = false;
+        if (!h.all_notification())
+            healthy = false;
+        std::this_thread::sleep_for(25ms);
+    }
+    const auto churn_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+    REQUIRE(quiesced(h));
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    INFO("churn " << churn_ms << " ms, event verifications " << c.chain_verify_launched);
+    CHECK(c.notifications_consumed == c0.notifications_consumed); // exact: nothing shared feeds it
+    CHECK(healthy);
+    CHECK(fired_bounded);
+    CHECK(c.chain_same_resync >= 1);
+    CHECK((h.fired() - fired_base) == (c.chain_same_resync - c0.chain_same_resync));
+    CHECK(c.chain_verify_launched >= 3); // the floor lets them repeat
+    CHECK(c.chain_verify_launched <= static_cast<std::uint64_t>(churn_ms / 200) + 6);
+    CHECK(c.probe_launched - c.chain_verify_launched ==
+          c0.probe_launched - c0.chain_verify_launched); // every launch was an event verification
+    CHECK(c.probe_admission_rejected == c0.probe_admission_rejected);
+    CHECK(c.probe_launch_failed == c0.probe_launch_failed);
+    CHECK(c.verify_launched == 0);
+    CHECK(h.engine.stats().armed_faulted == 0);
+
+    // Window 2: the target's own notification is still live and counts exactly once.
+    const auto f2 = h.fired();
+    REQUIRE(rig.write_target(1));
+    REQUIRE(eventually([&] { return h.fired() > f2; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().notifications_consumed == c0.notifications_consumed + 1; },
+                       kDeafBound));
+    REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
+    h.engine.stop();
+}
+
+// W5: refusals and the herd. Section 1, a deterministic refusal (`verify_lane_fail_launch`): the
+// event verification is refused (counted as a chain refusal and as a verification admission
+// rejection, never as an ordinary admission or launch failure), the debt stays owed and nothing
+// is resynced while the refusals last; lifting the control lets the retry launch and the debt
+// settles. Section 2, the herd: twelve dependents on one salted ancestor, one sibling add, a verify
+// lane of two: the lane never exceeds two workers, every dependent is eventually resynced, no
+// dependent's ordinary admission count moves.
+// Positive control (both): before the change nothing was launched or refused.
+// Mutation pinned: M45 (a verification refusal counted in probe_admission_rejected or
+// probe_launch_failed).
+TEST_CASE("Registry chain (real mechanism): a refused event verification keeps the debt and is "
+          "never an ordinary admission failure (#7877 R3 A-6b, W5)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    SECTION("a refusal, then the retry after the refusal is lifted") {
+        EvRig rig("chain_w5r");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        const auto ctl = [&](bool fail) {
+            auto c = ev_controls(86400s, st, 200ms);
+            c.verify_lane_fail_launch = fail;
+            c.admission_backoff_seed = 20ms;
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl(true));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        // (no exact-zero baseline: a signal on the shared HKCU\Software node of another job may
+        // already have earned a refused verification, E3-7; every later check is relative or a
+        // lower bound)
+        CHECK(c0.chain_verify_launched == 0); // the lane refuses every launch, so none succeeds
+        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(eventually([&] { return h.counters().chain_verify_refused > c0.chain_verify_refused; },
+                           kDeafBound));
+        std::this_thread::sleep_for(300ms); // several refusals
+        const auto c = h.counters();
+        CHECK(c.verify_admission_rejected > c0.verify_admission_rejected);
+        CHECK(c.probe_admission_rejected == c0.probe_admission_rejected);
+        CHECK(c.probe_launch_failed == c0.probe_launch_failed);
+        CHECK(c.chain_verify_launched == 0);
+        CHECK(c.chain_same_resync == 0);
+        CHECK(c.chain_debt_owed_now == 1);
+        // The refusal lifted: the retry launches the same event verification and settles the debt.
+        h.apply(ctl(false));
+        REQUIRE(eventually([&] { return h.counters().chain_same_resync >= 1; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+        CHECK(h.counters().chain_verify_launched >= 1);
+        CHECK(h.engine.stats().armed_faulted == 0);
+        h.engine.stop();
+    }
+    SECTION("the herd: twelve dependents, a lane of two") {
+        EvRig rig("chain_w5h");
+        REQUIRE(rig.ok);
+        std::vector<std::string> keys{rig.path};
+        for (int n = 1; n < 12; ++n) {
+            REQUIRE(rig.make("A\\B\\T" + std::to_string(n)));
+            keys.push_back(rig.path_n(n));
+        }
+        auto st = std::make_shared<ChainHookState>();
+        auto ctl = ev_controls(86400s, st, 200ms);
+        ctl.verify_lane_cap = 2;
+        ctl.admission_backoff_seed = 20ms;
+        RegVerifyHarness h(keys, ctl);
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        REQUIRE(rig.add_sibling("Sib"));
+        bool lane_bounded = true;
+        REQUIRE(eventually(
+            [&] {
+                const auto c = h.counters();
+                if (c.verify_workers_active > 2)
+                    lane_bounded = false;
+                return c.chain_same_resync >= 12;
+            },
+            20s));
+        CHECK(lane_bounded);
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.probe_admission_rejected == c0.probe_admission_rejected);
+        CHECK(c.probe_launch_failed == c0.probe_launch_failed);
+        for (const auto& k : keys) {
+            const auto adm = registry_watch_admission_for_test(
+                *h.raw, spark_key(registry_spec("HKCU", k)));
+            REQUIRE(adm.has_value());
+            CHECK(adm->admission_attempts == 0);
+        }
+        CHECK(h.engine.stats().armed_faulted == 0);
+        h.engine.stop();
+    }
+}
+
+// W17: a fire-converted EVENT verification. An event verification is parked at its fresh name read;
+// a value write on T fires the target during the park, which converts the verification into the
+// re-arm. Released, the converted result is retried as an ordinary re-arm (the confirming read:
+// `commit_capture_retry` grows) and commits, and the debt is STILL owed (the conversion voided the
+// snapshot and settled nothing); the floor is long enough (1.5 s) for the case to see that. Then
+// the next event verification at the floor decides and settles it, and the resync is staged.
+// Mutation pinned: M4 (debt settled at the commit, the staging or a refusal).
+TEST_CASE("Registry chain (real mechanism): a fire-converted event verification leaves the debt "
+          "owed until a decided harvest settles it (#7877 R3 A-6b, W17)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    EvRig rig("chain_w17");
+    REQUIRE(rig.ok);
+    NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
+    auto st = std::make_shared<ChainHookState>();
+    const auto ctl = [&] {
+        auto c = ev_controls(86400s, st, 1500ms);
+        c.name_hook = gate.hook();
+        c.health_grace = 30000ms;
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl());
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    gate.park_next(false); // the next FRESH read parks: the event verification's
+    REQUIRE(rig.add_sibling("Sib"));
+    REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    const auto retry0 = h.counters().commit_capture_retry;
+    const auto launched_at_park = h.counters().chain_verify_launched; // the converted one
+    const auto fired0 = h.fired();
+    REQUIRE(rig.write_target(1)); // fires the target: the verification becomes the re-arm
+    REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+    gate.release();
+    REQUIRE(eventually([&] { return h.counters().commit_capture_retry > retry0; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound));
+    CHECK(h.counters().chain_debt_owed_now == 1); // still owed after the commit
+    CHECK(h.counters().chain_same_resync == c0.chain_same_resync); // nothing was resynced yet
+    {
+        // The floor holds across the conversion: the snapshot's void restamped the earliest launch
+        // from the converted verification's own launch, so no second event verification starts
+        // inside it (a void that kept the staging backoff would launch one within about 50 ms).
+        std::this_thread::sleep_for(600ms);
+        CHECK(h.counters().chain_verify_launched == launched_at_park);
+    }
+    // The next event verification, due at the floor, decides and settles it.
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+    CHECK(h.counters().chain_same_resync >= 1);
+    CHECK(h.counters().chain_verify_launched >= 2); // the converted one and the one that settled
+    h.engine.stop();
+}
+
+// W18: a strike result installs the chain and leaves the debt owed. One held-name read is blind, so
+// the event verification strikes: it is counted as unverifiable, its chain is installed (it
+// attempted one), and the debt stays owed with no resync staged (the floor is 1.5 s so the case can
+// see it). The next event verification decides and settles, and it launches no sooner than one
+// floor after the struck one (the worker stamps).
+// Mutation pinned: M5 (debt settled on a strike), and a strike that installs nothing.
+TEST_CASE("Registry chain (real mechanism): a struck event verification installs its chain and "
+          "leaves the debt owed, one attempt per floor (#7877 R3 A-6b, W18)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    EvRig rig("chain_w18");
+    REQUIRE(rig.ok);
+    ScriptedNameHook names; // before the harness: the hook runs on detached workers
+    VerGate stamps;         // open: it only stamps every launch
+    auto st = std::make_shared<ChainHookState>();
+    const auto ctl = [&] {
+        auto c = ev_controls(86400s, st, 1500ms);
+        c.name_hook = names.hook();
+        c.probe_hook = stamps.hook(rig.path);
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl());
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    names.push(rig.path, /*held=*/true, nt_status(kNtUnsuccessful), 1);
+    REQUIRE(rig.add_sibling("Sib"));
+    REQUIRE(eventually([&] { return h.counters().chain_verify_unverifiable >= 1; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 1; }, kDeafBound));
+    std::this_thread::sleep_for(200ms);
+    {
+        const auto c = h.counters();
+        CHECK(c.chain_debt_owed_now == 1);                       // a strike settles nothing
+        CHECK(c.chain_same_resync == c0.chain_same_resync);      // and stages no resync
+        CHECK(c.chain_installed_total > c0.chain_installed_total); // but it installed its chain
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        CHECK(faulted_events(h) == 0); // one strike is not a fault
+    }
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+    CHECK(h.counters().chain_same_resync >= c0.chain_same_resync + 1);
+    // One attempt per floor: the stamps are [establishment, struck, deciding].
+    const auto starts = stamps.starts();
+    REQUIRE(starts.size() >= 3);
+    CHECK(starts[2] - starts[1] >= 1400ms);
+    names.clear();
+    h.engine.stop();
+}
+
+// W19: an Ancestor watch, a signal above the shelter: the event verification finds the same shelter
+// (Discard), installs its chain and settles the debt, and stages NO resync (an Ancestor watch has
+// no key to have changed): no synthetic fire, coverage stays None. Positive control: a Target watch
+// given the same kind of signal stages exactly the resync it is owed.
+// Mutations pinned: M13 (an Ancestor Same stages a resync), M12/M43/M52 via the event harvests.
+TEST_CASE("Registry chain (real mechanism): an Ancestor watch's event verification settles with no "
+          "resync, a Target's stages one (#7877 R3 A-6b, W19)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    SECTION("an Ancestor-mode watch: Discard, settled, no resync") {
+        RegShelterRig rig("chain_w19a", 0);
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.target}, ev_controls(86400s, st, 200ms, true, /*strike=*/true), nullptr,
+                           "HKCU", /*wait_healthy=*/false);
+        REQUIRE(await_shelter(h, 0, rig.b));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        REQUIRE(rig.make("A\\Sib")); // above the shelter B: fires node A
+        REQUIRE(eventually([&] { return h.counters().chain_verify_same >= 1; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.chain_verify_launched >= 1);
+        CHECK(c.chain_same_resync == 0);                   // an Ancestor watch never stages one
+        CHECK(c.synthetic_fires == c0.synthetic_fires);
+        CHECK(c.chain_installed_total > c0.chain_installed_total);
+        CHECK(c.verify_ancestor_recommitted == 0);
+        CHECK(stays_sheltered(h, 0, 200ms));
+        CHECK(faulted_events(h, 0) == 0);
+        h.engine.stop();
+    }
+    SECTION("positive control: a Target watch stages exactly the resync it is owed") {
+        EvRig rig("chain_w19t");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(eventually([&] { return h.counters().chain_same_resync > c0.chain_same_resync; },
+                           kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.synthetic_fires - c0.synthetic_fires == c.chain_same_resync - c0.chain_same_resync);
+        h.engine.stop();
+    }
+}
+
+// W36: the fifth fire-converted resolution (10e). The event verification's worker is parked; the
+// target fires during the park (the watch is no longer armed); released, the worker THROWS (no
+// result). The watch ends on the backend ladder (one backend failure, the fault reason of a probe
+// that threw, coverage lost) and the debt is KEPT; after the retry commits and the chain is
+// re-installed, the next event verification settles it and stages the resync.
+// Mutation pinned: M43 (row 10's void removed): the snapshot stays set, no event verification can
+// ever be staged again and the debt never settles.
+TEST_CASE("Registry chain (real mechanism): an event verification whose worker throws after a fire "
+          "keeps the debt and a later one settles it (#7877 R3 A-6b, W36)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    EvRig rig("chain_w36");
+    REQUIRE(rig.ok);
+    VerGate gate;
+    auto st = std::make_shared<ChainHookState>();
+    const auto ctl = [&] {
+        auto c = ev_controls(86400s, st, 200ms);
+        c.probe_hook = gate.hook(rig.path);
+        c.backend_retry_base = 200ms;
+        c.health_grace = 30000ms;
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl());
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    gate.close();
+    REQUIRE(rig.add_sibling("Sib"));
+    REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    const auto fired0 = h.fired();
+    REQUIRE(rig.write_target(1)); // the target fires during the park
+    REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+    gate.st->throw_on_release.store(true);
+    gate.release(); // the worker throws: no result
+    REQUIRE(eventually([&] { return h.counters().probe_backend_failed > c0.probe_backend_failed; },
+                       kDeafBound));
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == "registry probe threw");
+    gate.st->throw_on_release.store(false);
+    // The retry (the gate is open again) commits and re-installs a chain; the debt was kept.
+    REQUIRE(eventually(
+        [&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; }, kDeafBound * 2));
+    CHECK(h.counters().chain_installed_total > c0.chain_installed_total);
+    CHECK(h.counters().chain_kept_stale == c0.chain_kept_stale); // 10e never commits the verification
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+    CHECK(h.counters().chain_same_resync >= 1);
+    CHECK(h.counters().chain_verify_launched >= 2);
+    h.engine.stop();
+}
+
+// E4-2, the two sides on the real harvest, and W34 section 2 (the event half of the full-to-empty
+// replacement). Side 1: an event verification whose chain arm throws bad_alloc at its reserve
+// attempted a chain with zero nodes; that chain IS installed (replacing the full one: the recorded
+// order is [disarm, retire]), so the decided harvest settles the debt and stages the resync. The
+// chain is now empty and deaf; a later PERIODIC verification (the partial rule) restores a complete
+// one ([repoint, retire]) and a sibling change signals again (the wait was re-pointed). Side 2: an
+// install that throws at its entry is NOT installed: the decided harvest keeps the debt owed (the
+// resync is still staged), the watch's own chain is kept, and the retries run one per floor; when
+// the throw is lifted the next event verification installs and settles.
+// Mutations pinned: M55 (a decided harvest settles when its install returned false), the installed
+// partial that voids instead of settling, and M3 (the wait never re-pointed).
+TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the debt, a failed "
+          "install keeps it owed (#7877 R3 A-6b, E4-2 and W34 section 2)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    SECTION("side 1: reserve throws at the event verification, then a periodic repair") {
+        EvRig rig("chain_e42s1");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        CHECK(c0.chain_nodes_live == ChainRig::kNodes);
+        st->throw_at(RegistryChainStage::reserve);
+        st->clear_calls();
+        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(eventually([&] { return h.counters().chain_same_resync > c0.chain_same_resync; },
+                           kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound)); // settled
+        REQUIRE(quiesced(h));
+        {
+            const auto c = h.counters();
+            CHECK(c.chain_nodes_live == 0);
+            CHECK(c.chain_partial_now == 1);
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) >= 1);
+            CHECK(c.chain_installed_total > c0.chain_installed_total); // installed, partial
+            const auto seq = st->record_sequence();
+            REQUIRE(seq.size() >= 2);
+            CHECK(seq[0] == RegistryChainStage::disarm); // the wait is disarmed BEFORE the retire
+            CHECK(seq[1] == RegistryChainStage::retire);
+        }
+        // The periodic verification repairs it: a complete chain, the wait re-pointed.
+        st->clear_injections();
+        st->clear_calls();
+        h.apply(ev_controls(20ms, st, 200ms));
+        REQUIRE(eventually([&] { return h.counters().chain_partial_now == 0; }, kDeafBound));
+        h.apply(ev_controls(86400s, st, 200ms));
+        REQUIRE(quiesced(h));
+        {
+            const auto seq = st->record_sequence();
+            REQUIRE(seq.size() >= 2);
+            CHECK(seq[0] == RegistryChainStage::repoint);
+            CHECK(seq[1] == RegistryChainStage::retire);
+        }
+        CHECK(h.counters().chain_nodes_live == ChainRig::kNodes);
+        REQUIRE(sibling_change_signalled(h, rig, "Again")); // a sibling change is signalled again
+        h.engine.stop();
+    }
+    SECTION("side 2: the install throws at its entry, one retry per floor, then it installs") {
+        EvRig rig("chain_e42s2");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        st->throw_at(RegistryChainStage::install);
+        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(eventually([&] { return h.counters().chain_same_resync > c0.chain_same_resync; },
+                           kDeafBound)); // the resync is staged whatever the install did
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto launched0 = h.counters().chain_verify_launched;
+        std::this_thread::sleep_for(1200ms);
+        {
+            const auto c = h.counters();
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+            CHECK(c.chain_debt_owed_now == 1);                       // not settled: the install failed
+            CHECK(c.chain_nodes_live == ChainRig::kNodes);           // the watch's own chain is kept
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::install_failed) >= 1);
+            CHECK(c.chain_installed_total == c0.chain_installed_total); // nothing was installed
+            // One attempt per floor: no more launches than floors elapsed (plus the one in flight).
+            CHECK(c.chain_verify_launched - launched0 <= static_cast<std::uint64_t>(ms / 200) + 2);
+            CHECK(c.chain_verify_launched - launched0 >= 2); // and the retries do keep coming
+        }
+        st->clear_injections();
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.chain_installed_total > c0.chain_installed_total);
+        CHECK(c.chain_partial_now == 0); // the cause returns to complete
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        h.engine.stop();
+    }
+}
+
+// W10c, the recovery half: a refused chain wait left every node armed under the cause `no_wait`;
+// the next PERIODIC verification (the partial rule) re-creates the wait, installs, and the cause is
+// complete again, with no notification consumed on the target. Positive control: before the repair
+// the cause is no_wait and the node count is the full four.
+// Mutation pinned: M51 (the cause chosen count-first) is the establishment half's; this half is red
+// when a periodic harvest does not install.
+TEST_CASE("Registry chain (real mechanism): a periodic verification re-creates a refused chain wait "
+          "and the cause returns to complete (#7877 R3 A-6b, W10c recovery)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    EvRig rig("chain_w10c_rec");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    st->inject_code(RegistryChainStage::wait, 0, ERROR_NOT_ENOUGH_MEMORY);
+    RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    CHECK(chain_partial_of(c0, registry_chain::ChainCause::no_wait) == 1);
+    CHECK(c0.chain_nodes_live == ChainRig::kNodes);
+    CHECK(c0.chain_partial_now == 1);
+    st->clear_injections();
+    h.apply(ev_controls(20ms, st, 200ms));
+    REQUIRE(eventually([&] { return h.counters().chain_partial_now == 0; }, kDeafBound));
+    h.apply(ev_controls(86400s, st, 200ms));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_nodes_live == ChainRig::kNodes);
+    CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >= 1);
+    CHECK(c.notifications_consumed == c0.notifications_consumed); // no target notification
+    CHECK(faulted_events(h) == 0);
+    // The re-created wait works: a sibling change is signalled.
+    REQUIRE(sibling_change_signalled(h, rig, "Again"));
+    h.engine.stop();
+}
+
+namespace {
+
+/// A park for the chain hook's `install` stage, which runs on the SWEEPER under the mechanism's
+/// lock: bounded at 2 s so a stall deadline of the sweeper pulse never trips on a test, and opened
+/// by the case the moment its barrier is reached. Armed only after the establishment committed (a
+/// park armed earlier would park the test thread inside its own watch() call).
+struct InstallPark {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool armed{false};
+    bool open{true};
+    std::atomic<int> parked{0};
+    std::atomic<bool> timed_out{false};
+    void arm() {
+        std::lock_guard lk(mu);
+        armed = true;
+        open = false;
+    }
+    void release() {
+        {
+            std::lock_guard lk(mu);
+            armed = false;
+            open = true;
+        }
+        cv.notify_all();
+    }
+    ~InstallPark() { release(); }
+};
+
+[[nodiscard]] RegistryChainHook parking_chain_hook(const std::shared_ptr<ChainHookState>& st,
+                                                   const std::shared_ptr<InstallPark>& park) {
+    auto inner = ChainHookState::hook(st);
+    return [inner, park](RegistryChainStage s, std::size_t level) -> std::optional<long> {
+        auto r = inner(s, level);
+        if (s == RegistryChainStage::install) {
+            std::unique_lock lk(park->mu);
+            if (park->armed && !park->open) {
+                park->parked.fetch_add(1, std::memory_order_acq_rel);
+                if (!park->cv.wait_for(lk, 2s, [&] { return park->open; }))
+                    park->timed_out.store(true, std::memory_order_release);
+            }
+        }
+        return r;
+    };
+}
+
+} // namespace
+
+// W33: a stale chain callback, with a CALLBACK BARRIER. The chain hook's install stage parks the
+// RE-ARM's install at its ENTRY on the sweeper (under the mechanism's lock, before the repoint);
+// the re-arm's job armed a NEW chain, but the chain wait still points at the OLD event. During the
+// park a sibling change under A fires the OLD chain's registration: the pool thread enters the
+// chain wait callback and blocks on the lock. The case waits for `chain_callbacks_entered` to grow,
+// read ONLY through the lock-free accessor (counters() would deadlock against the parked sweeper)
+// and calls nothing that takes the lock until it releases the park. Released, the install repoints
+// and retires, the blocked callback records a trailing signal, the debt it records is verified and
+// settled, and nothing crashes or fails a pass. Every signal assertion is a lower bound (the new
+// chain's registration on the same node can fire on the same change too).
+// Positive control: before the park armed, the accessor counts a callback after a plain change.
+// Mutation pinned: M46 (chain_callbacks_entered_ incremented after the lock is taken: the barrier
+// is never reached inside its bound).
+TEST_CASE("Registry chain (real mechanism): a chain callback blocked behind a parked install records "
+          "a trailing signal and nothing fails (#7877 R3 A-6b, W33)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    EvRig rig("chain_w33");
+    REQUIRE(rig.ok);
+    auto park = std::make_shared<InstallPark>();
+    auto st = std::make_shared<ChainHookState>();
+    const auto ctl = [&] {
+        auto c = ev_controls(86400s, st, 200ms);
+        c.chain_hook = parking_chain_hook(st, park);
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl());
+    REQUIRE(quiesced(h));
+    // The positive control: the lock-free accessor does count a callback (before any park).
+    const auto e0 = registry_chain_callbacks_entered_for_test(*h.raw);
+    REQUIRE(e0.has_value());
+    REQUIRE(rig.add_sibling("Warm"));
+    REQUIRE(eventually(
+        [&] { return registry_chain_callbacks_entered_for_test(*h.raw).value_or(0) > *e0; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+    REQUIRE(quiesced(h));
+
+    // The chain wait is one-shot: a signal from ANOTHER job on a shared node (HKCU\Software) that
+    // landed before the case's own change consumes it, and the barrier is then never reached. Such
+    // an attempt is inconclusive and is retried (at most three times); a mutation that breaks the
+    // barrier itself (the entry count taken after the lock, M46) fails every attempt.
+    // Released on every exit of the case, before the harness (declared first) goes.
+    struct Release {
+        InstallPark& p;
+        ~Release() { p.release(); }
+    } release_on_exit{*park};
+    bool reached = false;
+    RegistryMechanismDebugCounters c0;
+    for (int attempt = 1; attempt <= 3 && !reached; ++attempt) {
+        INFO("attempt " << attempt);
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+        REQUIRE(quiesced(h));
+        c0 = h.counters();
+        park->arm();
+        REQUIRE(rig.write_target(static_cast<DWORD>(attempt))); // the re-arm: its install parks at entry
+        REQUIRE(eventually([&] { return park->parked.load(std::memory_order_acquire) >= 1; }, kDeafBound));
+        const auto entered = registry_chain_callbacks_entered_for_test(*h.raw);
+        REQUIRE(entered.has_value());
+        REQUIRE(rig.add_sibling("Stale" + std::to_string(attempt))); // fires the OLD chain's registration
+        // The barrier: the callback was entered (and is blocked on the lock the parked sweeper
+        // holds).
+        reached = eventually(
+            [&] { return registry_chain_callbacks_entered_for_test(*h.raw).value_or(0) > *entered; },
+            1500ms);
+        park->release();
+        park->parked.store(0, std::memory_order_release);
+        if (!reached)
+            REQUIRE(quiesced(h)); // let the released install finish before the next attempt
+    }
+    REQUIRE(reached);
+    CHECK_FALSE(park->timed_out.load());
+    // Only now may the counters be read.
+    REQUIRE(eventually([&] { return h.counters().chain_signals > c0.chain_signals; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_verify_launched > c0.chain_verify_launched);
+    CHECK(c.sweep_pass_failed == c0.sweep_pass_failed);
+    CHECK(c.chain_nodes_live == ChainRig::kNodes);
+    CHECK_FALSE(h.raw->stats().inert);
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// W15: never-throw. The chain arm's reserve throws bad_alloc at every periodic verification of a
+// partial watch (interval 200 ms through the control, which bypasses the clamp: about a second of
+// case time): every one installs an exhausted, empty chain and degrades, and no sweeper pass fails,
+// the mechanism never reports inert. Positive control: a sweep hook that throws once DOES count a
+// pass failure, so the counter could have moved.
+// Mutation pinned: M30 (a chain partial writes degraded_: the mechanism would report inert).
+TEST_CASE("Registry chain (real mechanism): a chain that throws at every periodic verification never "
+          "fails a pass or degrades the mechanism (#7877 R3 A-6b, W15)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    SECTION("five consecutive reserve failures") {
+        EvRig rig("chain_w15");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        st->throw_at(RegistryChainStage::reserve);
+        RegVerifyHarness h({rig.path}, ev_controls(200ms, st, 200ms));
+        REQUIRE(eventually(
+            [&] { return chain_partial_of(h.counters(), registry_chain::ChainCause::exhausted) >= 6; },
+            kDeafBound));
+        const auto c = h.counters();
+        CHECK(c.sweep_pass_failed == 0);
+        const auto stats = h.raw->stats();
+        CHECK_FALSE(stats.inert);
+        CHECK_FALSE(stats.boot_inert);
+        CHECK(c.chain_partial_now == 1);
+        CHECK(faulted_events(h) == 0);
+        h.engine.stop();
+    }
+    SECTION("positive control: a sweep hook that throws once counts one pass failure") {
+        EvRig rig("chain_w15_ctl");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        auto thrown = std::make_shared<std::atomic<bool>>(false);
+        auto ctl = ev_controls(86400s, st, 200ms);
+        ctl.sweep_hook = [thrown] {
+            if (!thrown->exchange(true))
+                throw std::runtime_error("sweep hook failure (scripted test hook)");
+        };
+        RegVerifyHarness h({rig.path}, ctl);
+        REQUIRE(eventually([&] { return h.counters().sweep_pass_failed >= 1; }, kDeafBound));
+        CHECK(h.counters().sweep_pass_failed == 1);
+        h.engine.stop();
+    }
+}
+
+// W21: stop() while an event verification is parked. The orphan is counted as quarantined, stop()
+// returns, and the worker, released later, returns into the dead mechanism's captures only (nothing
+// crashes). Positive control: a stop with no verification in flight quarantines nothing. Second
+// half: unwatch() while an event verification is outstanding: the result is discarded (counted),
+// and installs no chain.
+// Mutations pinned: M18 and M19 (stop() / unwatch() not disarming the chain wait) are RECORDED as
+// equivalent at the rig: drain_watch disarms the chain wait first itself, so the earlier disarm
+// only narrows a window between two victims' drains that no case can hold open.
+TEST_CASE("Registry chain (real mechanism): stop and unwatch with an event verification outstanding "
+          "orphan or discard it and install nothing (#7877 R3 A-6b, W21)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    SECTION("positive control: a stop with nothing in flight quarantines nothing") {
+        EvRig rig("chain_w21_ctl");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+        REQUIRE(quiesced(h));
+        h.engine.stop();
+        CHECK(h.raw->stats().quarantined_total == 0);
+    }
+    SECTION("stop() with a parked event verification") {
+        EvRig rig("chain_w21_stop");
+        REQUIRE(rig.ok);
+        VerGate gate;
+        auto st = std::make_shared<ChainHookState>();
+        const auto ctl = [&] {
+            auto c = ev_controls(86400s, st, 200ms);
+            c.probe_hook = gate.hook(rig.path);
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl());
+        REQUIRE(quiesced(h));
+        gate.close();
+        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+        h.engine.stop(); // returns with the worker still parked
+        CHECK(h.raw->stats().quarantined_total >= 1);
+        gate.release();
+        std::this_thread::sleep_for(300ms); // the worker returns into its own captures
+    }
+    SECTION("unwatch() with an event verification outstanding: discarded, nothing installed") {
+        EvRig rig("chain_w21_unwatch");
+        REQUIRE(rig.ok);
+        VerGate gate;
+        auto st = std::make_shared<ChainHookState>();
+        auto mech = make_registry_mechanism();
+        REQUIRE(mech != nullptr);
+        auto ctl = ev_controls(86400s, st, 200ms);
+        ctl.caller_wait_budget = 5000ms;
+        ctl.probe_hook = gate.hook(rig.path);
+        REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
+        mech->start([](const std::string&, SparkData) {},
+                    [](const std::string&, bool, std::string_view) {});
+        const auto spec = registry_spec("HKCU", rig.path);
+        const std::string key = spark_key(spec);
+        REQUIRE(mech->watch(key, spec.params).has_value());
+        const auto counters = [&] {
+            return registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
+        };
+        gate.close();
+        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+        const auto c0 = counters();
+        mech->unwatch(key);
+        gate.release();
+        REQUIRE(eventually([&] { return counters().probe_discarded > c0.probe_discarded; }, kDeafBound));
+        const auto c = counters();
+        CHECK(c.chain_installed_total == c0.chain_installed_total); // no install after the unwatch
+        CHECK(c.chain_nodes_live == 0);
+        mech->stop();
+    }
+}
+
+// W35, the install counts (the arm counts are A-5's): a root-sheltered Ancestor watch arms no node,
+// but each of its periodic verifications installs a fresh zero-node chain (one chain event per
+// interval, cause root, no open), so the installs grow by exactly one per verification while no
+// worker stage ever runs. Positive control: after the establishment the install count is exactly
+// one.
+// Mutation pinned: a periodic harvest that disposes its chain (the install count stays at one).
+TEST_CASE("Registry chain (real mechanism): a root-sheltered watch installs a zero-node chain at every "
+          "periodic verification (#7877 R3 A-6b, W35 install counts)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    RegRootShelterRig rig("chain_w35c", 1);
+    auto st = std::make_shared<ChainHookState>();
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = root_shelter_controls();
+        c.path_verify_interval = verify;
+        c.chain = true;
+        c.chain_hook = ChainHookState::hook(st);
+        return c;
+    };
+    RegVerifyHarness h(rig.targets(), ctl(60s), nullptr, "HKCU", /*wait_healthy=*/false);
+    RootStopGuard stop_on_exit(h);
+    establish_root_sheltered(h, 1);
+    CHECK(h.counters().chain_installed_total == 1);
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
+    h.apply(ctl(60s));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_installed_total == 1 + c.verify_launched); // one install per verification
+    CHECK(chain_partial_of(c, registry_chain::ChainCause::root) == c.chain_installed_total);
+    CHECK(st->worker_stage_calls() == 0);
+    CHECK(c.chain_nodes_live == 0);
+    CHECK(c.chain_partial_now == 0);
+}
+
+// W6: the tree above the watched keys is deleted and re-created. Section (a), unforced, with two
+// dependents on one salted ancestor: whatever the transient state (a fault from the path verdict
+// when an event verification wins, or an Ancestor-mode re-arm with coverage lost when the target's
+// own notification wins; both are accepted), every dependent CONVERGES after the re-creation
+// (coverage Notification on the re-created path, a complete chain, no leak of handles), and the
+// row-11 tripwire (`chain_kept_stale`) fires at most once per dependent. Sections (b) and (c), the
+// FORCED variants with one dependent: a periodic verification is parked on its worker (a complete
+// chain: it carries no chain), the tree is deleted (b) or T alone is renamed away (c) during the
+// park, the case waits until the target's own notification was consumed, then releases. The keep
+// check then trips EXACTLY once (the fire-converted periodic job carries no chain, so its commit
+// keeps the old one at a different held depth), and the chain is made complete again; the positive
+// control (the same park with no change) leaves the count untouched.
+TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree above the watches "
+          "converges, and a forced change trips the keep check once (#7877 R3 A-6b, W6)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    SECTION("(a) the unforced delete, two dependents") {
+        EvRig rig("chain_w6a");
+        REQUIRE(rig.ok);
+        REQUIRE(rig.make("A\\B\\T1"));
+        const std::vector<std::string> keys{rig.path, rig.path_n(1)};
+        auto st = std::make_shared<ChainHookState>();
+        {
+            // One warm-up establishment and stop, so lazily created process-wide state is not
+            // mistaken for a leak by the tight pin below.
+            RegVerifyHarness warm(keys, ev_controls(50ms, st, 200ms));
+            REQUIRE(quiesced(warm));
+            warm.engine.stop();
+        }
+        const DWORD handles0 = stable_handle_count();
+        RegVerifyHarness h(keys, ev_controls(50ms, st, 200ms));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        REQUIRE(::RegDeleteTreeA(HKEY_CURRENT_USER, rig.full("A").c_str()) == ERROR_SUCCESS);
+        std::this_thread::sleep_for(300ms);
+        REQUIRE(rig.make(rig.rel));
+        REQUIRE(rig.make("A\\B\\T1"));
+        REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                           kDeafBound * 3));
+        REQUIRE(eventually([&] { return h.counters().chain_partial_now == 0; }, kDeafBound * 2));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.chain_kept_stale - c0.chain_kept_stale <= 2);
+        CHECK(c.chain_nodes_live == 2 * ChainRig::kNodes);
+        h.engine.stop();
+        const DWORD handles1 = stable_handle_count();
+        INFO("process handles before " << handles0 << ", after " << handles1);
+        CHECK(handles1 <= handles0 + 2); // measured against a baseline taken BEFORE the harness
+    }
+    SECTION("(b)/(c) forced: a parked periodic verification and a change") {
+        const bool forced_rename = GENERATE(false, true);
+        const bool change = GENERATE(true, false);
+        INFO((forced_rename ? "(c) T renamed away" : "(b) the tree deleted")
+             << (change ? "" : " [positive control: no change]"));
+        EvRig rig(forced_rename ? "chain_w6c" : "chain_w6b");
+        REQUIRE(rig.ok);
+        VerGate gate;
+        auto st = std::make_shared<ChainHookState>();
+        const auto ctl = [&](std::chrono::milliseconds verify) {
+            auto c = ev_controls(verify, st, 200ms);
+            c.probe_hook = gate.hook(rig.path);
+            c.health_grace = 30000ms;
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl(86400s));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        gate.close();
+        h.apply(ctl(50ms)); // a periodic verification launches and parks on its worker
+        REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+        h.apply(ctl(86400s)); // no further one while the case settles
+        if (change) {
+            if (forced_rename)
+                REQUIRE(rig.rename_t_away() == ERROR_SUCCESS);
+            else
+                REQUIRE(::RegDeleteTreeA(HKEY_CURRENT_USER, rig.full("A").c_str()) == ERROR_SUCCESS);
+            // The target's own notification must have been consumed before the worker is released.
+            REQUIRE(eventually(
+                [&] { return h.counters().notifications_consumed > c0.notifications_consumed; },
+                kDeafBound));
+        }
+        gate.release();
+        if (change) {
+            if (forced_rename)
+                REQUIRE(rig.rename_t_back() == ERROR_SUCCESS);
+            else
+                REQUIRE(rig.make(rig.rel));
+        }
+        REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                           kDeafBound * 3));
+        REQUIRE(eventually([&] { return h.counters().chain_partial_now == 0; }, kDeafBound * 2));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        INFO("chain_kept_stale " << c.chain_kept_stale - c0.chain_kept_stale);
+        if (change)
+            CHECK(c.chain_kept_stale - c0.chain_kept_stale == 1);
+        else
+            CHECK(c.chain_kept_stale == c0.chain_kept_stale); // the positive control: untouched
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        h.engine.stop();
+    }
+}
+
+// E2-1, the event variants of W26 (the two fire-conversion sites). The verify lane refuses every
+// launch (`verify_lane_fail_launch`, backoff seed 500 ms, so the stored retry deadlines are far
+// beyond the case's bounds). Section A, site 1 (the Deferred arm): an event verification staged by
+// a sibling change is refused and waits Deferred on its backoff; a value write on T fires the
+// target, which converts it into the re-arm AT ONCE: the re-arm launches promptly, long before the
+// stored deadline, the debt survives (still owed), and with the refusal lifted the next event
+// verification resumes, resyncs and settles it. Section B, site 2 (the staged-Pending window): the
+// sweeper is parked after it staged the launch (the emit bookkeeping hook runs on the pass that
+// staged a launch, after the launch loop, so the refusal has happened), the target fires during the
+// park, and on release the reconcile converts it the same way. The never-launched branch of site 2
+// has no seam between staging and reconcile and is review-pinned only.
+// Positive control: before the change the lane refused nothing.
+// Mutations pinned: M33a (site 1 removed) red on A, M33b (site 2 removed) red on B, M45.
+TEST_CASE("Registry chain (real mechanism): a refused event verification is converted by a fire at "
+          "both sites and the debt survives (#7877 R3 A-6b, W26 event variants)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    EvRig rig("chain_w26ev");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    ParkGate pass_park; // before the harness: the hook runs on the sweeper
+    auto park_next_pass = std::make_shared<std::atomic<bool>>(false);
+    const auto ctl = [&](bool fail) {
+        auto c = ev_controls(86400s, st, 200ms);
+        c.verify_lane_fail_launch = fail;
+        c.admission_backoff_seed = 500ms;
+        c.health_grace = 30000ms;
+        c.emit_bookkeeping_hook = [&pass_park, park_next_pass] {
+            if (park_next_pass->exchange(false))
+                pass_park.park();
+        };
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl(true));
+    OpenGateOnExit open_pass{pass_park}; // after h: a failed REQUIRE while parked unparks the sweeper
+                                         // before h's destructor joins it (not a 240 s shard hang)
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters(); // (no exact-zero check: shared-node signals, E3-7)
+
+    SECTION("site 1: the Deferred arm") {
+        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(eventually([&] { return h.counters().chain_verify_refused >= 2; }, kDeafBound));
+        {
+            const auto adm = registry_watch_admission_for_test(*h.raw, spark_key(h.specs[0]));
+            REQUIRE(adm.has_value());
+            CHECK(adm->probe == RegistryWatchAdmission::Probe::Deferred);
+            CHECK(adm->verify_probe);
+            CHECK(adm->verify_admission_attempts >= 2);
+        }
+        const auto launched0 = h.counters().probe_launched;
+        const auto fired0 = h.fired();
+        REQUIRE(rig.write_target(1)); // fires the target: the Deferred verification becomes the re-arm
+        REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+        // Promptly (the stored deadline is at least a second away): the re-arm launches.
+        CHECK(eventually([&] { return h.counters().probe_launched > launched0; }, 600ms));
+        REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                           kDeafBound));
+        CHECK(h.counters().chain_debt_owed_now == 1); // the debt survived the conversion
+        CHECK(h.counters().chain_same_resync == c0.chain_same_resync);
+        // The refusal lifted: the next event verification resumes, resyncs and settles.
+        h.apply(ctl(false));
+        REQUIRE(eventually([&] { return h.counters().chain_same_resync > c0.chain_same_resync; }, 20s));
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+        h.engine.stop();
+    }
+    SECTION("site 2: the staged-Pending window") {
+        park_next_pass->store(true);
+        REQUIRE(rig.add_sibling("Sib")); // the pass that stages the launch parks AFTER the launch loop
+        REQUIRE(pass_park.wait_entered(5000ms));
+        const auto launched0 = h.counters().probe_launched; // (the sweeper is parked off the lock)
+        const auto fired0 = h.fired();
+        REQUIRE(rig.write_target(1)); // fires the target during the park
+        REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+        pass_park.release();
+        CHECK(eventually([&] { return h.counters().probe_launched > launched0; }, 600ms));
+        REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                           kDeafBound));
+        CHECK(h.counters().chain_verify_refused >= 1); // the refusal was counted first
+        CHECK(h.counters().chain_debt_owed_now == 1);
+        h.apply(ctl(false));
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+        h.engine.stop();
+    }
+}
+
+// Starvation: owed debt that is due but finds no room on the verify lane for three floors is
+// counted once per episode, and a launch ends the episode, so a second starvation counts again.
+// Four dependents on one tree fill the lane (their event verifications are parked on the workers);
+// a fifth watch on its own tree owes debt that cannot launch. Released, it launches (the episode
+// ends); the lane is filled again and a second starvation is counted. The warn is level-triggered:
+// in episode 2 the hour hold-off refuses the line (counted once, not per sweep), and once the
+// hold-off is shrunk to elapsed, the SAME episode logs it. A starvation observation that is cleared
+// when the watch is not eligible (unarmed, an event verification outstanding, a probe in flight or
+// waiting out a retry) or is parked Deferred behind a refused launch has no deterministic seam in
+// THIS choreography: it needs a probe state reached with debt owed and the lane full. A refused
+// launch is reachable with the `verify_lane_cap` control (it lowers only the lane's own cap, which
+// the room test ignores, as the other lane-cap cases use it), but that visit clears the
+// episode today and no line is asserted for it (a recorded residual: a refused-launch loop is seen
+// in chain_verify_refused and verify_admission_rejected, not in this line). Where the episode ends
+// is pinned on source text instead (lexical pin 15, tests/test_registry_root_guard_lexical.py).
+// Recorded: the part 1 mutation "a launch does not end the starvation episode" is EQUIVALENT in
+// this choreography, because the debt SETTLING also ends the episode (chain_due_locked resets it
+// when nothing is owed); only a launch whose harvest leaves the debt owed (a strike, or a newer
+// signal) would see it, and that needs the lane full again at the exact floor, which no
+// deterministic seam holds. That mutation was checked in a throwaway Linux stand-in harness that is
+// not in the tree and that CI never runs: it is a review-time check only, not a regression net.
+TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verify lane is counted "
+          "once per episode (#7877 R3 A-6b, starvation)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    EvRig x("chain_starve_x");
+    EvRig y("chain_starve_y");
+    REQUIRE(x.ok);
+    REQUIRE(y.ok);
+    for (int n = 1; n < 4; ++n)
+        REQUIRE(x.make("A\\B\\T" + std::to_string(n)));
+    std::vector<std::string> keys{x.path, x.path_n(1), x.path_n(2), x.path_n(3), y.path};
+    // Parks the verification workers of the four X watches only.
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool open{true};
+        std::atomic<int> parked{0};
+    };
+    auto gate = std::make_shared<State>();
+    struct GateOpen {
+        std::shared_ptr<State> g;
+        ~GateOpen() {
+            {
+                std::lock_guard lk(g->mu);
+                g->open = true;
+            }
+            g->cv.notify_all();
+        }
+    } gate_open{gate};
+    auto st = std::make_shared<ChainHookState>();
+    auto ctl = ev_controls(86400s, st, 200ms);
+    // The log-failure seam (declared before the harness: it runs on the sweeper thread). Section
+    // (b) scripts one throwing DebtStarved log call; section (a) leaves it at zero.
+    std::atomic<int> log_calls{0};
+    std::atomic<int> log_throws_left{0};
+    ctl.log_hook = [&](StagedWarnKind k) {
+        if (k != StagedWarnKind::DebtStarved)
+            return;
+        log_calls.fetch_add(1, std::memory_order_acq_rel);
+        if (log_throws_left.load(std::memory_order_acquire) > 0 &&
+            log_throws_left.fetch_sub(1, std::memory_order_acq_rel) > 0)
+            throw std::runtime_error("injected log failure (scripted test hook)");
+    };
+    ctl.probe_hook = [gate, ypath = y.path](std::string_view sub) {
+        if (sub == ypath)
+            return;
+        std::unique_lock lk(gate->mu);
+        if (gate->open)
+            return;
+        gate->parked.fetch_add(1, std::memory_order_acq_rel);
+        gate->cv.wait_for(lk, 10s, [&] { return gate->open; });
+    };
+    RegVerifyHarness h(keys, ctl);
+    REQUIRE(quiesced(h));
+    // Fills the verify lane with X's four parked event verifications, then gives Y debt that is due
+    // and finds no room, and waits for the starvation to be observed. Returns the baselines.
+    struct Baseline {
+        std::uint64_t starved0;
+        std::uint64_t claimed0;
+        std::uint64_t suppressed0;
+    };
+    const auto starve = [&](int episode) {
+        const int parked0 = gate->parked.load();
+        Baseline base{0, h.counters().warns_claimed_chain_debt_starved,
+                      h.counters().warns_suppressed_holdoff};
+        {
+            std::lock_guard lk(gate->mu);
+            gate->open = false;
+        }
+        REQUIRE(x.add_sibling("Sib" + std::to_string(episode))); // four event verifications park
+        REQUIRE(eventually([&] { return gate->parked.load() >= parked0 + 4; }, kDeafBound));
+        base.starved0 = h.counters().chain_debt_starved;
+        REQUIRE(y.add_sibling("Sib" + std::to_string(episode))); // Y's debt: due, no room
+        REQUIRE(eventually([&] { return h.counters().chain_debt_starved > base.starved0; },
+                           kDeafBound));
+        return base;
+    };
+    // Opens the gate and waits for Y's debt to launch and settle (the episode ends).
+    const auto release_lane = [&] {
+        CHECK(h.counters().chain_debt_owed_now >= 1);
+        {
+            std::lock_guard lk(gate->mu);
+            gate->open = true;
+        }
+        gate->cv.notify_all();
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s)); // Y launched
+        REQUIRE(quiesced(h));
+    };
+    SECTION("(a) counted once per episode; the warn is held off in a later episode and logged "
+            "once the hold-off has elapsed") {
+        const auto fill_lane_and_starve = [&](int episode) {
+            INFO("episode " << episode);
+            const Baseline base = starve(episode);
+            // The DebtStarved warn goes through the per-watch claim and the hour hold-off (the
+            // default here): episode 1 logs it, episode 2 on the same watch is held off, so the
+            // claimed count does not move and the suppressed count rises. The positive outcome
+            // is waited for; the "nothing more happens" windows below are bounded waits.
+            if (episode == 1)
+                REQUIRE(eventually(
+                    [&] {
+                        return h.counters().warns_claimed_chain_debt_starved == base.claimed0 + 1;
+                    },
+                    kDeafBound));
+            else
+                REQUIRE(eventually(
+                    [&] { return h.counters().warns_suppressed_holdoff > base.suppressed0; },
+                    kDeafBound));
+            std::this_thread::sleep_for(500ms); // bounded window: no second count in the episode
+            CHECK(h.counters().chain_debt_starved == base.starved0 + 1); // once per episode
+            CHECK(h.counters().warns_claimed_chain_debt_starved ==
+                  base.claimed0 + (episode == 1 ? 1u : 0u));
+            if (episode == 2) {
+                CHECK(h.counters().warns_suppressed_holdoff > base.suppressed0);
+                // The refusal is counted once for the episode, not on every sweep inside the
+                // hold-off (the line is staged again only once the hold-off has elapsed).
+                const auto held = h.counters().warns_suppressed_holdoff;
+                std::this_thread::sleep_for(500ms); // bounded window: the count must not climb
+                CHECK(h.counters().warns_suppressed_holdoff == held);
+                CHECK(h.counters().warns_claimed_chain_debt_starved == base.claimed0);
+                // Level-triggered (g8e-up-1): the same episode, the hold-off now elapsed (the
+                // control is assigned on every call), logs the line that was held off. The episode
+                // is not counted again.
+                auto elapsed = ctl;
+                elapsed.warn_holdoff = 0ms;
+                h.apply(elapsed);
+                REQUIRE(eventually(
+                    [&] {
+                        return h.counters().warns_claimed_chain_debt_starved == base.claimed0 + 1;
+                    },
+                    kDeafBound));
+                CHECK(h.counters().chain_debt_starved == base.starved0 + 1);
+            }
+            release_lane();
+        };
+        fill_lane_and_starve(1);
+        const auto after_first = h.counters().chain_debt_starved;
+        fill_lane_and_starve(2);
+        CHECK(h.counters().chain_debt_starved ==
+              after_first + 1); // the second episode counts again
+    }
+    SECTION("(b) a throwing log call gives the DebtStarved claim back, and the next staging warns "
+            "in the same episode (W24 give-back, g8e-safe-4)") {
+        log_throws_left.store(1);
+        const Baseline base = starve(1);
+        REQUIRE(eventually([&] { return log_calls.load() >= 1; }, kDeafBound)); // the failing log
+        // The claim was given back whole (flag and stamp: the hold-off is the default hour, which a
+        // stamp left behind would hold for the rest of the run), so the same episode stages the
+        // line again and logs it, and the episode is not counted a second time.
+        REQUIRE(eventually(
+            [&] { return h.counters().warns_claimed_chain_debt_starved == base.claimed0 + 1; },
+            kDeafBound));
+        CHECK(log_calls.load() >= 2); // the throwing call, then the one that logged
+        CHECK(h.counters().chain_debt_starved == base.starved0 + 1);
+        release_lane();
+    }
+    h.engine.stop();
+}
+
+// ═══ #7877 R3 PR-A commit A-7: the refusal causes and the hive unload, under the chain ═══════════
+//
+// Windows cases for what the chain does where a node cannot be armed (a refused node, two refused
+// nodes, an unreadable top node, a registry link) and where the hive under the watches is unloaded.
+// Same rules as the block above: salted keys, lower bounds for any count the shared HKCU\Software
+// node can feed, bounded waits. Nothing here ever denies, renames or writes HKCU\Software or
+// HKLM\SOFTWARE or any real hive: the denies are on salted keys under HKCU, and the hive cases use
+// ONLY a scratch hive file loaded under a salted HKU name (see ScratchHive).
+//
+// "Recorded inconclusive" means a case that finds the premise it rests on (a peer measurement such
+// as the own-key rename signal, or no shared-node noise in a quiet window) absent says so with a
+// WARN and returns; it is not a failure and not a pass of the claim.
+// W9a: one refused node. A non-inheritable deny of KEY_NOTIFY on `A` (node 3 of the four) leaves
+// `B` and `T` openable: the chain is partial (`denied`), three nodes live. The rename of `A` (seen
+// by node 2, its parent) and the rename of `B` (seen by `B`'s own handle) are each detected BY
+// EVENT: a verification launches (counted apart from the periodic ones), the watch faults with the
+// moved reason and recovers onto the re-created path. The rename of B rests on the own-key rename
+// signal (its parent `A` is unarmed), the W-side of the P2 premise: if it is not met the case
+// records itself inconclusive. Positive control: no deny, the same renames (a complete chain).
+// Mutation pinned: M31 (arm_chain failing the probe) via the establishment half.
+TEST_CASE("Registry chain (real mechanism): a refused node leaves a partial chain whose renames are "
+          "still detected by event (#7877 R3 A-7, W9a)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool deny = GENERATE(true, false);
+    const bool victim_b = GENERATE(false, true);
+    INFO((deny ? "deny on A" : "positive control: no deny") << ", victim " << (victim_b ? "B" : "A"));
+    EvRig rig(deny ? (victim_b ? "chain_w9a_db" : "chain_w9a_da") : (victim_b ? "chain_w9a_nb" : "chain_w9a_na"));
+    REQUIRE(rig.ok);
+    // Declared after the rig and before the harness: the harness closes first, then the ACE is
+    // lifted.
+    std::optional<DenyNotifyScope> denyA;
+    if (deny) {
+        denyA.emplace(rig.full("A"));
+        if (!denyA->applied)
+            skip_or_fail_registry("could not set a deny ACE on an HKCU key with this token (no user "
+                                  "SID or no WRITE_DAC)");
+        require_notify_open_rc(rig.full("A"), ERROR_ACCESS_DENIED, "the deny on A");
+        require_notify_open_rc(rig.full("A\\B"), ERROR_SUCCESS, "B under the denied A");
+    }
+    VerGate gate;
+    auto st = std::make_shared<ChainHookState>();
+    const auto ctl = [&] {
+        auto c = ev_controls(86400s, st, 200ms);
+        c.probe_hook = gate.hook(rig.path);
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl());
+    REQUIRE(quiesced(h));
+    {
+        const auto c = h.counters();
+        check_establishment_stands(h);
+        CHECK(c.chain_nodes_live == (deny ? 3u : 4u));
+        // A signal on a SHARED chain node (another job's write under HKCU\Software) re-installs the
+        // chain, so the cumulative install counts below hold only without one.
+        if (c.chain_signals != 0)
+            chain_exact_counts_skipped("W9a establishment: a shared-node signal arrived");
+        else {
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == (deny ? 1u : 0u));
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == (deny ? 0u : 1u));
+        }
+        CHECK(c.chain_partial_now == (deny ? 1u : 0u));
+    }
+    gate.close();
+    if (victim_b)
+        REQUIRE(rig.rename_rel("A\\B", L"B_away") == ERROR_SUCCESS);
+    else
+        REQUIRE(rig.rename_a_away() == ERROR_SUCCESS);
+    const bool reached = eventually([&] { return gate.parked() >= 1; }, kDeafBound);
+    if (!reached && deny && victim_b) {
+        gate.release();
+        h.engine.stop();
+        chain_inconclusive_skip("W9a: the own-key rename of B did not signal its chain node (the P2 "
+                                "premise); nothing is asserted about the detection");
+    }
+    REQUIRE(reached); // an event verification launched: the rename signalled the chain
+    REQUIRE(rig.make(rig.rel)); // the original path resolves again, to a DIFFERENT key
+    gate.release();
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == kRegReasonMoved);
+    CHECK(h.counters().chain_verify_launched >= 1);
+    CHECK(h.counters().verify_launched == 0); // never a periodic sample
+    REQUIRE(eventually([&] { return recovered_events(h) >= 1 && h.all_notification() &&
+                                    h.engine.stats().armed_faulted == 0; },
+                       kDeafBound * 2));
+    h.engine.stop();
+}
+
+// W9b: two adjacent refused nodes (`A` and `B`): the chain is partial with two nodes live, there is
+// no fault at establishment, and a rename of `B` is seen by NO registration (its own handle and its
+// parent are both refused, `T`'s handle follows silently). Section 1 (interval 1 s through the
+// control): the sampled verification is the backstop and catches it within the interval plus slack.
+// Section 2 (quiet, interval 86400 s, floor 200 ms): nothing detects it in three floors, unless a
+// shared-node signal arrived (recorded inconclusive).
+// Positive control: section 1 (the backstop works) against section 2 (the chain alone does not).
+TEST_CASE("Registry chain (real mechanism): two refused adjacent nodes leave a rename to the sampled "
+          "verification (#7877 R3 A-7, W9b)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool quiet = GENERATE(false, true);
+    INFO((quiet ? "section 2: quiet" : "section 1: the sampled backstop"));
+    EvRig rig(quiet ? "chain_w9b_q" : "chain_w9b_s");
+    REQUIRE(rig.ok);
+    std::optional<DenyNotifyScope> denyA, denyB;
+    denyA.emplace(rig.full("A"));
+    denyB.emplace(rig.full("A\\B"));
+    if (!denyA->applied || !denyB->applied)
+        skip_or_fail_registry("could not set a deny ACE on an HKCU key with this token (no user SID "
+                              "or no WRITE_DAC)");
+    require_notify_open_rc(rig.full("A"), ERROR_ACCESS_DENIED, "the deny on A");
+    require_notify_open_rc(rig.full("A\\B"), ERROR_ACCESS_DENIED, "the deny on B");
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.path}, ev_controls(quiet ? 86400s : 1000ms, st, 200ms));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    check_establishment_stands(h);
+    CHECK(c0.chain_nodes_live == 2);
+    CHECK(c0.chain_partial_now == 1);
+    // A signal on a SHARED chain node (another job's write under HKCU\Software) re-installs the
+    // chain, so the cumulative install count holds only without one.
+    if (c0.chain_signals != 0)
+        chain_exact_counts_skipped("W9b establishment: a shared-node signal arrived");
+    else
+        CHECK(chain_partial_of(c0, registry_chain::ChainCause::denied_pair) == 1);
+    REQUIRE(rig.rename_rel("A\\B", L"B_away") == ERROR_SUCCESS);
+    if (!quiet) {
+        REQUIRE(eventually(
+            [&] { const auto c = h.counters(); return c.verify_lost + c.verify_name_lost >= 1; },
+            kDeafBound));
+    } else {
+        const bool window_quiet = quiet_window(h, 700ms, c0.chain_signals); // three and a half floors
+        const auto c = h.counters();
+        if (!window_quiet) {
+            h.engine.stop();
+            chain_inconclusive_skip("W9b section 2: a shared-node signal arrived in the quiet window");
+        } else {
+            CHECK(h.engine.stats().armed_faulted == 0);
+            CHECK(faulted_events(h) == 0);
+            CHECK(h.all_notification()); // nothing saw it
+        }
+    }
+    h.engine.stop();
+}
+
+// W31: a TRULY unobserved mutation, with no ACL at all: the chain hook refuses the registrations of
+// `A` and `B` (notify failed), so no armed registration covers a rename of `B`. Section 1 (interval
+// 1 s): the sampled verification catches it. Section 2 (quiet): nothing does, unless a shared-node
+// signal arrived.
+TEST_CASE("Registry chain (real mechanism): a rename no registration covers is caught only by the "
+          "sampled verification (#7877 R3 A-7, W31)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool quiet = GENERATE(false, true);
+    INFO((quiet ? "section 2: quiet" : "section 1: the sampled backstop"));
+    EvRig rig(quiet ? "chain_w31_q" : "chain_w31_s");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    st->inject_code(RegistryChainStage::notify, 3, ERROR_INVALID_FUNCTION);
+    st->inject_code(RegistryChainStage::notify, 4, ERROR_INVALID_FUNCTION);
+    RegVerifyHarness h({rig.path}, ev_controls(quiet ? 86400s : 1000ms, st, 200ms));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    check_establishment_stands(h);
+    CHECK(c0.chain_nodes_live == 2);
+    CHECK(c0.chain_partial_now == 1);
+    // As in W9b: the cumulative install count holds only without a shared-node signal.
+    if (c0.chain_signals != 0)
+        chain_exact_counts_skipped("W31 establishment: a shared-node signal arrived");
+    else
+        CHECK(chain_partial_sum(c0) == 1);
+    REQUIRE(rig.rename_rel("A\\B", L"B_away") == ERROR_SUCCESS);
+    if (!quiet) {
+        REQUIRE(eventually(
+            [&] { const auto c = h.counters(); return c.verify_lost + c.verify_name_lost >= 1; },
+            kDeafBound));
+    } else {
+        const bool window_quiet = quiet_window(h, 700ms, c0.chain_signals); // three and a half floors
+        const auto c = h.counters();
+        if (!window_quiet) {
+            h.engine.stop();
+            chain_inconclusive_skip("W31 section 2: a shared-node signal arrived in the quiet window");
+        } else {
+            CHECK(h.engine.stats().armed_faulted == 0);
+            CHECK(faulted_events(h) == 0);
+            CHECK(h.all_notification());
+        }
+    }
+    h.engine.stop();
+}
+
+// W11: a registry link re-pointed (the RegLinkRig family). The watch is on the link key, so the
+// chain's registrations (Software and the salted tree) cannot see a link's value change. Section 1
+// (interval 1 s): the sampled verification faults the watch as re-pointed within the interval plus
+// slack. Section 2 (quiet): nothing detects it in three floors, unless a shared-node signal
+// arrived.
+TEST_CASE("Registry chain (real mechanism): a re-pointed registry link is caught only by the sampled "
+          "verification (#7877 R3 A-7, W11)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool quiet = GENERATE(false, true);
+    INFO((quiet ? "section 2: quiet" : "section 1: the sampled backstop"));
+    RegLinkRig rig(quiet ? "chain_w11_q" : "chain_w11_s");
+    if (!rig.ok)
+        skip_or_fail_registry("could not create a registry link under HKCU with this token (Win32 "
+                              "error " + std::to_string(rig.err) + ")");
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.link}, ev_controls(quiet ? 86400s : 1000ms, st, 200ms));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    check_establishment_stands(h);
+    CHECK(c0.chain_nodes_live == 2); // Software and the salted tree; the link itself is the key
+    REQUIRE(rig.repoint_to_t2());
+    if (!quiet) {
+        REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+        CHECK(first_fault_reason(h) == kRegReasonRepointed);
+        REQUIRE(eventually([&] { return recovered_events(h) >= 1 && h.all_notification(); },
+                           kDeafBound * 2));
+    } else {
+        const bool window_quiet = quiet_window(h, 700ms, c0.chain_signals); // three and a half floors
+        const auto c = h.counters();
+        if (!window_quiet) {
+            h.engine.stop();
+            chain_inconclusive_skip("W11 section 2: a shared-node signal arrived in the quiet window");
+        } else {
+            CHECK(h.engine.stats().armed_faulted == 0);
+            CHECK(faulted_events(h) == 0);
+            CHECK(h.all_notification());
+        }
+    }
+    h.engine.stop();
+}
+
+// ── The scratch hive (W9c, W20a, W20b) ───────────────────────────────────────────────────────────
+//
+// SAFETY. Every hive operation below names a hive THIS FILE created: a small hive file saved from a
+// salted HKCU source key into a `yuzu_test_`-prefixed temp directory, loaded under the HKU name
+// `Yuzu_r3_<pid>_<salt>_<n>`, and nothing else. The only unload paths are RegUnLoadKeyW and
+// NtUnloadKey2(REG_FORCE_UNLOAD) on that exact name, and both refuse a name without the prefix. No
+// real hive, profile or user hive is loaded, unloaded, renamed or written. The plan's "profile
+// unload" is realised by this scratch hive standing in for a profile hive (a hive loaded under HKU
+// with handles held in it, force-unloaded the way a logoff drops a profile). The privileges are
+// enabled in a scope that restores the token's previous state. A scratch hive left by a crashed run
+// of a process that no longer exists is swept at the start of each case.
+namespace {
+
+constexpr const char* kScratchHivePrefix = "Yuzu_r3_";
+
+/// Enables one privilege on the process token for its lifetime and restores the previous state.
+class PrivScope {
+public:
+    explicit PrivScope(const wchar_t* name) {
+        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                                &token_.h))
+            return;
+        TOKEN_PRIVILEGES tp{};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (!::LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid))
+            return;
+        DWORD prev_len = 0;
+        if (!::AdjustTokenPrivileges(token_.h, FALSE, &tp, sizeof(prev_), &prev_, &prev_len))
+            return;
+        if (::GetLastError() == ERROR_NOT_ALL_ASSIGNED) {
+            not_held_ = true; // the privilege is not held by this token: an environment premise
+            return;
+        }
+        ok_ = true;
+        changed_ = prev_len != 0;
+    }
+    ~PrivScope() {
+        // token_ (a UniqueHandle) is closed after this body, so the restore runs on a live token.
+        if (changed_)
+            ::AdjustTokenPrivileges(token_.h, FALSE, &prev_, 0, nullptr, nullptr);
+    }
+    PrivScope(const PrivScope&) = delete;
+    PrivScope& operator=(const PrivScope&) = delete;
+    [[nodiscard]] bool ok() const { return ok_; }
+    /// True ONLY when the token does not hold the privilege (ERROR_NOT_ALL_ASSIGNED). Any other
+    /// failure (OpenProcessToken, LookupPrivilegeValueW, AdjustTokenPrivileges errors) leaves
+    /// ok() false and not_held() false: a defect, not an environment premise.
+    [[nodiscard]] bool not_held() const { return not_held_; }
+
+private:
+    UniqueHandle token_;
+    TOKEN_PRIVILEGES prev_{};
+    bool ok_{false};
+    bool changed_{false};
+    bool not_held_{false};
+};
+
+struct NtUs {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+};
+struct NtOa {
+    ULONG Length;
+    HANDLE RootDirectory;
+    NtUs* ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor;
+    PVOID SecurityQualityOfService;
+};
+
+[[nodiscard]] bool is_scratch_mount(const std::string& name) {
+    return name.rfind(kScratchHivePrefix, 0) == 0 && name.find('\\') == std::string::npos;
+}
+
+[[nodiscard]] std::wstring widen_ascii(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+/// Unloads one scratch mount: plain first (a few tries), then forced. Refuses any other name.
+[[nodiscard]] bool unload_scratch_mount(const std::string& mount, bool force_only = false) {
+    if (!is_scratch_mount(mount))
+        return false;
+    const std::wstring wm = widen_ascii(mount);
+    const PrivScope restore(L"SeRestorePrivilege");
+    const PrivScope backup(L"SeBackupPrivilege");
+    if (!restore.ok() || !backup.ok())
+        return false;
+    if (!force_only) {
+        for (int i = 0; i < 10; ++i) {
+            const LONG rc = ::RegUnLoadKeyW(HKEY_USERS, wm.c_str());
+            if (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND)
+                return true;
+            std::this_thread::sleep_for(100ms);
+        }
+    }
+    using NtUnloadKey2Fn = LONG(NTAPI*)(NtOa*, ULONG);
+    static const auto nt_unload = ntdll_export<NtUnloadKey2Fn>("NtUnloadKey2");
+    if (nt_unload == nullptr)
+        return false;
+    std::wstring path = L"\\Registry\\User\\" + wm;
+    NtUs us{static_cast<USHORT>(path.size() * sizeof(wchar_t)),
+            static_cast<USHORT>(path.size() * sizeof(wchar_t)), path.data()};
+    NtOa oa{sizeof(NtOa), nullptr, &us, 0x40 /*OBJ_CASE_INSENSITIVE*/, nullptr, nullptr};
+    const LONG st = nt_unload(&oa, 1 /*REG_FORCE_UNLOAD*/);
+    return st == 0 || st == static_cast<LONG>(0xC0000034u) /*STATUS_OBJECT_NAME_NOT_FOUND*/;
+}
+
+/// Unloads the scratch hives a crashed earlier run of a process that no longer exists left behind.
+/// Never touches a name whose owner pid is alive (the runner agents share one box).
+void sweep_stale_scratch_hives() {
+    HKEY users = HKEY_USERS;
+    std::vector<std::string> stale;
+    for (DWORD i = 0;; ++i) {
+        char name[256];
+        DWORD len = sizeof(name);
+        const LONG rc = ::RegEnumKeyExA(users, i, name, &len, nullptr, nullptr, nullptr, nullptr);
+        if (rc != ERROR_SUCCESS)
+            break;
+        const std::string n(name, len);
+        if (!is_scratch_mount(n))
+            continue;
+        const auto pid_text = n.substr(std::strlen(kScratchHivePrefix));
+        const DWORD pid = static_cast<DWORD>(std::strtoul(pid_text.c_str(), nullptr, 10));
+        const yuzu::agent::detail::EventHandle owner(
+            pid == 0 ? nullptr : ::OpenProcess(SYNCHRONIZE, FALSE, pid)); // RAII: closed on every path
+        if (owner)
+            continue; // its owner is alive: not ours to touch
+        if (pid != 0 && ::GetLastError() != ERROR_INVALID_PARAMETER)
+            continue; // could not tell: leave it
+        stale.push_back(n);
+    }
+    for (const auto& n : stale)
+        (void)unload_scratch_mount(n);
+}
+
+/// A small hive file, saved from a salted HKCU source key, loaded under a salted HKU name. The
+/// destructor unloads it (plain, then forced) and the temp directory removes the file. `why` is
+/// non-empty when the arrangement could not be made (a privilege not held): the case skips.
+struct ScratchHive {
+    yuzu::test::TempDir tmp{"yuzu_test_r3hive_"};
+    std::filesystem::path file;
+    std::string mount;
+    std::wstring wmount;
+    std::string why;
+    bool loaded{false};
+    /// True when `why` is set because the token cannot enable SeBackupPrivilege or
+    /// SeRestorePrivilege: a premise of the environment, not a defect (see skip_hive_case).
+    bool privilege_missing{false};
+
+    ScratchHive(const char* tag, const std::vector<std::string>& rel_keys) {
+        sweep_stale_scratch_hives();
+        static std::atomic<int> n{0};
+        mount = std::string(kScratchHivePrefix) + std::to_string(::GetCurrentProcessId()) + "_" +
+                std::to_string(yuzu::test::process_random_salt() % 1000000000) + "_" + tag + "_" +
+                std::to_string(n.fetch_add(1));
+        wmount = widen_ascii(mount);
+        std::filesystem::create_directories(tmp.path);
+        file = tmp.path / "scratch.hive";
+        const std::string src = "Software\\" + salted_key_name("r3hive_src");
+        {
+            HKEY root = nullptr;
+            if (::RegCreateKeyExA(HKEY_CURRENT_USER, src.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS,
+                                  nullptr, &root, nullptr) != ERROR_SUCCESS) {
+                why = "could not create the source key for the scratch hive";
+                return;
+            }
+            RegKeyOwner r;
+            r.h = root;
+            for (const auto& rel : rel_keys) {
+                RegKeyOwner k;
+                if (::RegCreateKeyExA(root, rel.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr,
+                                      &k.h, nullptr) != ERROR_SUCCESS)
+                    why = "could not populate the source key for the scratch hive";
+            }
+            if (why.empty()) {
+                const PrivScope backup(L"SeBackupPrivilege");
+                if (!backup.ok()) {
+                    privilege_missing = backup.not_held();
+                    why = "saving a hive needs SeBackupPrivilege: not held with this token";
+                } else {
+                    const LONG rc = ::RegSaveKeyExW(root, file.c_str(), nullptr, REG_LATEST_FORMAT);
+                    if (rc != ERROR_SUCCESS)
+                        why = "RegSaveKeyExW failed (Win32 error " + std::to_string(rc) + ")";
+                }
+            }
+        }
+        ::RegDeleteTreeA(HKEY_CURRENT_USER, src.c_str());
+    }
+    ~ScratchHive() {
+        if (loaded && !unload_scratch_mount(mount))
+            FAIL_CHECK("a scratch hive could not be unloaded: it is left loaded on this box");
+    }
+    ScratchHive(const ScratchHive&) = delete;
+    ScratchHive& operator=(const ScratchHive&) = delete;
+
+    /// Loads (or reloads) the hive under the salted name. False with `why` set when not permitted.
+    [[nodiscard]] bool load() {
+        const PrivScope restore(L"SeRestorePrivilege");
+        const PrivScope backup(L"SeBackupPrivilege");
+        if (!restore.ok() || !backup.ok()) {
+            // A bare skip only when EVERY failure is a privilege the token does not hold; any other
+            // PrivScope failure stays a hard failure through skip_or_fail_registry.
+            privilege_missing = (restore.ok() || restore.not_held()) && (backup.ok() || backup.not_held());
+            why = "loading a hive needs SeRestorePrivilege and SeBackupPrivilege: not held";
+            return false;
+        }
+        const LONG rc = ::RegLoadKeyW(HKEY_USERS, wmount.c_str(), file.c_str());
+        if (rc != ERROR_SUCCESS) {
+            why = "RegLoadKeyW failed (Win32 error " + std::to_string(rc) + ")";
+            return false;
+        }
+        loaded = true;
+        return true;
+    }
+    /// The way a profile hive is dropped at logoff with handles still open: signals every handle.
+    [[nodiscard]] bool force_unload() {
+        if (!unload_scratch_mount(mount, /*force_only=*/true))
+            return false;
+        loaded = false;
+        return true;
+    }
+    [[nodiscard]] std::string key(const std::string& rel) const { return mount + "\\" + rel; }
+    [[nodiscard]] bool make(const std::string& rel) const {
+        RegKeyOwner k;
+        return ::RegCreateKeyExA(HKEY_USERS, key(rel).c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr,
+                                 &k.h, nullptr) == ERROR_SUCCESS;
+    }
+    [[nodiscard]] LONG rename(const std::string& from_rel, const std::wstring& to_leaf) const {
+        const RegRenameKeyFn rename_key = resolve_reg_rename_key();
+        if (rename_key == nullptr)
+            return ERROR_CALL_NOT_IMPLEMENTED;
+        const std::wstring w = widen_ascii(key(from_rel));
+        return rename_key(HKEY_USERS, w.c_str(), to_leaf.c_str());
+    }
+};
+
+/// A scratch-hive case whose hive could not be made or loaded. When the cause is a token that
+/// cannot enable SeBackupPrivilege or SeRestorePrivilege the case is a BARE SKIP, even when
+/// YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set: the privilege is a property of the account the run
+/// uses, not of the leg, so requiring it would turn an account without it into a red job. The CI
+/// account holds both (W20b, W20a and W9c ran for real on PR #9660's CI run 47676308782, head
+/// 8a85db83ed), so these cases are proven on CI as well as on the rig (an elevated Administrator,
+/// and NT AUTHORITY\SYSTEM); the skip stays correct for an account that lacks them.
+/// docs/ci-architecture.md names this exception class. Any other cause (a failed save or load, a
+/// source key that could not be made) still goes through skip_or_fail_registry.
+void skip_hive_case(const ScratchHive& hive) {
+    if (hive.privilege_missing)
+        SKIP(hive.why << " (no SeBackupPrivilege/SeRestorePrivilege: these cases cannot run on this account)");
+    skip_or_fail_registry(hive.why);
+}
+
+/// A non-inheritable deny of KEY_NOTIFY for the test token on the scratch hive's mount key (node 1
+/// of a chain under it). Lifted in the destructor before the hive is unloaded.
+struct HkuDenyNotify {
+    std::wstring wmount;
+    std::wstring sid{current_user_sid()};
+    bool applied{false};
+    explicit HkuDenyNotify(std::wstring mount_name) : wmount(std::move(mount_name)) {
+        if (sid.empty())
+            return;
+        ScopedKey key(open_for_dac());
+        if (!key)
+            return;
+        applied = apply_sddl(key.h, L"D:(D;;0x0010;;;" + sid + L")(A;;KA;;;" + sid + L")");
+    }
+    void restore() {
+        if (!applied)
+            return;
+        if (ScopedKey key{open_for_dac()})
+            apply_sddl(key.h, L"D:(A;;KA;;;" + sid + L")");
+        applied = false;
+    }
+    ~HkuDenyNotify() { restore(); }
+    HkuDenyNotify(const HkuDenyNotify&) = delete;
+    HkuDenyNotify& operator=(const HkuDenyNotify&) = delete;
+
+private:
+    [[nodiscard]] HKEY open_for_dac() const {
+        HKEY raw = nullptr;
+        ::RegOpenKeyExW(HKEY_USERS, wmount.c_str(), 0, WRITE_DAC | READ_CONTROL, &raw);
+        return raw;
+    }
+};
+
+} // namespace
+
+// W9c: `top_unreadable`, ONLY on a loaded scratch hive. The watch is `<mount>\A\T` under HKU, so
+// node 1 is the hive's mount key. A deny of KEY_NOTIFY on the mount key for the test token (the
+// case verifies the precondition by opening it and skips when a loaded hive root does not honour
+// it) makes node 1 unarmed: the chain is partial (`top_unreadable`) with node `A` still armed. A
+// rename of `A` is still seen by `A`'s own handle: the chain signals and an event verification
+// launches. The rename of node 1 itself is not attempted (a mount point). Positive control: no
+// deny, a complete chain and the same rename.
+TEST_CASE("Registry chain (real mechanism): an unreadable top node on a scratch hive leaves a partial "
+          "chain that still sees the next node's rename (#7877 R3 A-7, W9c)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool deny = GENERATE(true, false);
+    INFO((deny ? "deny on the mount key" : "positive control: no deny"));
+    ScratchHive hive(deny ? "w9cd" : "w9cn", {"A\\T"});
+    if (!hive.why.empty())
+        skip_hive_case(hive);
+    if (!hive.load())
+        skip_hive_case(hive);
+    std::optional<HkuDenyNotify> denied;
+    if (deny) {
+        denied.emplace(hive.wmount);
+        if (!denied->applied)
+            skip_or_fail_registry("could not set a deny ACE on the scratch hive's mount key");
+        ScopedKey probe; // closed by its destructor on every path
+        const LONG rc = ::RegOpenKeyExW(HKEY_USERS, hive.wmount.c_str(), 0, KEY_NOTIFY, &probe.h);
+        if (rc != ERROR_ACCESS_DENIED)
+            skip_or_fail_registry("a loaded hive's mount key does not honour a KEY_NOTIFY deny for "
+                                  "the loading token (the open returned " + std::to_string(rc) + ")");
+    }
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({hive.key("A\\T")}, ev_controls(86400s, st, 200ms), nullptr, "HKU");
+    REQUIRE(quiesced(h));
+    {
+        const auto c = h.counters();
+        check_establishment_stands(h);
+        CHECK(c.chain_nodes_live == (deny ? 1u : 2u));
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::top_unreadable) == (deny ? 1u : 0u));
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == (deny ? 0u : 1u));
+    }
+    const auto signals0 = h.counters().chain_signals;
+    REQUIRE(hive.rename("A", L"A_away") == ERROR_SUCCESS);
+    REQUIRE(eventually([&] { return h.counters().chain_signals > signals0; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().chain_verify_launched >= 1; }, kDeafBound));
+    h.engine.stop();
+}
+
+// W20a and W20b: the hive under the watches is unloaded, in both orders. A scratch hive stands in
+// for a profile hive: three dependents with their chains armed under `<mount>`, then the hive is
+// FORCE-unloaded (the way a logoff drops a profile with handles open), which signals every held
+// handle at once, the targets and every chain node.
+//   W20a (the natural order): the targets' signals take on_fire, the re-arms find the path absent
+//   and commit ROOT-sheltered: no permanent fault, each watch installs a zero-node chain with cause
+//   `root` (the dead chain is retired), the event verification the unload's chain signals owe is
+//   Attempted with zero nodes and settles the debt; after the hive is reloaded coverage returns and
+//   the chains are complete again. Mutations pinned: M32 (a want_chain job reports NotAttempted on
+//   the root outcome: the dead chain is KEPT, its nodes stay live), M54 (the reserve before the
+//   zero guard: the cause is `exhausted`, not `root`).
+//   W20b: the same unload with every event verification PARKED at its held-name read: the unload's
+//   signal reaches on_fire and clears `armed` before the parked worker returns, so the harvest
+//   takes the fire-converted path, not the row-3 hive-unloaded verdict (which cannot be forced
+//   without a test-only hold inside on_fire). The case asserts no permanent fault and recovery BY
+//   THE SAMPLED VERIFICATION within a few intervals (1 s interval, like W20a), and RECORDS which
+//   path was taken. Both through skip_or_fail_registry.
+TEST_CASE("Registry chain (real mechanism): a hive unloaded under three armed dependents converges "
+          "with a root chain and no permanent fault (#7877 R3 A-7, W20a)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool chain_on = GENERATE(true, false);
+    INFO((chain_on ? "chain = true" : "positive control: chain = false"));
+    ScratchHive hive(chain_on ? "w20a" : "w20a0", {"A\\T1", "A\\T2", "A\\T3"});
+    if (!hive.why.empty())
+        skip_hive_case(hive);
+    if (!hive.load())
+        skip_hive_case(hive);
+    const std::vector<std::string> keys{hive.key("A\\T1"), hive.key("A\\T2"), hive.key("A\\T3")};
+    auto st = std::make_shared<ChainHookState>();
+    // The interval is 1 s: a RELOAD does not return a root-sheltered watch by itself (measured, and
+    // the same with the chain off: the load's notification is consumed but the re-arm finds the
+    // path not yet openable), so the sampled verification is what brings the watches back, as it
+    // does today.
+    RegVerifyHarness h(keys, ev_controls(1000ms, st, 200ms, chain_on), nullptr, "HKU");
+    REQUIRE(quiesced(h));
+    if (chain_on) {
+        const auto c = h.counters();
+        check_establishment_stands(h);
+        CHECK(c.chain_nodes_live == 6); // the mount key and `A`, for each of the three
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 3);
+    }
+    REQUIRE(hive.force_unload());
+    if (chain_on) {
+        // Root-sheltered: zero-node chains, cause root, the dead chains retired (not kept).
+        REQUIRE(eventually(
+            [&] { return chain_partial_of(h.counters(), registry_chain::ChainCause::root) >= 3; },
+            kDeafBound * 2));
+        REQUIRE(eventually([&] { return h.counters().chain_nodes_live == 0; }, kDeafBound));
+        CHECK(chain_partial_of(h.counters(), registry_chain::ChainCause::exhausted) == 0);
+        // The debt the unload's chain signals owed is verified (Attempted, zero nodes) and settled.
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+    } else {
+        std::this_thread::sleep_for(1500ms);
+        CHECK(h.counters().chain_nodes_live == 0);
+        CHECK(h.counters().chain_installed_total == 0);
+    }
+    CHECK(h.engine.stats().armed_faulted == 0); // no permanent fault while the hive is gone
+    // Reload: the sampled verification returns coverage, and the chains are complete again.
+    REQUIRE(hive.load());
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound * 3));
+    if (chain_on)
+        REQUIRE(eventually([&] { return h.counters().chain_nodes_live == 6; }, kDeafBound * 2));
+    CHECK(h.engine.stats().armed_faulted == 0);
+    h.engine.stop();
+}
+
+TEST_CASE("Registry chain (real mechanism): a hive unloaded while event verifications are parked at "
+          "their held read converges with no permanent fault (#7877 R3 A-7, W20b)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ScratchHive hive("w20b", {"A\\T1", "A\\T2", "A\\T3"});
+    if (!hive.why.empty())
+        skip_hive_case(hive);
+    if (!hive.load())
+        skip_hive_case(hive);
+    const std::vector<std::string> keys{hive.key("A\\T1"), hive.key("A\\T2"), hive.key("A\\T3")};
+    NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
+    auto st = std::make_shared<ChainHookState>();
+    // The interval is 1 s, as in W20a. The contract (spark_registry.cpp, the header block on the
+    // chain: "After a hive RELOAD alone no notification brings a root-sheltered watch back ...
+    // recovered by the SAMPLED verification") is that a watch that sheltered on the hive root while
+    // the hive was gone comes back through the sampled verification, within about an interval. An
+    // earlier version of this case set 86400 s (the sampled check off) and still asserted recovery:
+    // it then passed only when the load's notification or an owed event verification happened to
+    // reach each watch, and failed in 5 of 60 isolated runs (and 2 of 40 in an instrumented loop)
+    // with a watch left at coverage None, no fault and nothing owed (a pre-existing, documented
+    // residual, not something this case may assert away). With the check on, the recovery asserted
+    // below is the one the mechanism promises.
+    auto ctl = ev_controls(1000ms, st, 200ms);
+    ctl.name_hook = gate.hook();
+    ctl.health_grace = 30000ms;
+    RegVerifyHarness h(keys, ctl, nullptr, "HKU");
+    REQUIRE(quiesced(h));
+    CHECK(h.counters().chain_nodes_live == 6);
+    gate.park_next(true); // the next HELD-name reads park: the event verifications'
+    REQUIRE(hive.make("A\\Sib")); // fires node `A` of every dependent: three event verifications
+    REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    REQUIRE(hive.force_unload()); // every handle signals while the verifications are parked
+    std::this_thread::sleep_for(300ms); // the signals reach on_fire before the workers return
+    gate.release();
+    // RECORD the path: a fire-converted harvest leaves no fault edge; the row-3 verdict would
+    // fault.
+    REQUIRE(eventually([&] { return h.counters().chain_partial_total[chain_slot(registry_chain::ChainCause::root)] >= 1 ||
+                                    faulted_events(h) >= 1; },
+                       kDeafBound * 2));
+    if (faulted_events(h) >= 1)
+        WARN("W20b path taken: a fault edge was reported ('" << first_fault_reason(h)
+                                                              << "'): the dead-handle sample won the race");
+    else
+        WARN("W20b path taken: the fire-converted path (no fault edge)");
+    REQUIRE(hive.load());
+    // Recovery by the SAMPLED verification: a bounded window of a few intervals (8 s against the 1
+    // s interval, which also covers the sweep wake, the probe latency and a lane-refusal backoff),
+    // not by the load's own notification, which is not promised.
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound));
+    CHECK(h.engine.stats().armed_faulted == 0); // no permanent fault
+    h.engine.stop();
+}
+
+// ═══ #7877 R3 PR-A commit A-6c: the chain is seeded ON ═══════════════════════════════════════════
+//
+// The seed positive and its interval-0 control run with NO `chain` control, so they prove what the
+// factory seed does: a watch with a positive verification interval arms the chain, a watch with
+// interval 0 never does (the one switch, D2). The production factory default interval is still 0.
+TEST_CASE("Registry chain (real mechanism): with no chain control a watch with an interval arms the "
+          "chain and one without does not (#7877 R3 A-6c, seed)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_a6c_seed");
+    REQUIRE(rig.ok);
+    SECTION("seed positive: interval above 0, no control") {
+        RegVerifyHarness h({rig.path}, rename_controls(60s)); // chain unset: the seed decides
+        const auto c = h.counters();
+        if (c.chain_signals != 0) { // a shared-node signal already moved the exact counts
+            h.engine.stop();
+            chain_inconclusive_skip("seed positive: a shared-node signal arrived before the read");
+        }
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        CHECK(c.chain_partial_now == 0);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        check_establishment_stands(h);
+        h.engine.stop();
+    }
+    SECTION("control: interval 0, no control: the chain stays off") {
+        RegVerifyHarness h({rig.path}, rename_controls(0ms));
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_installed_total == 0);
+        CHECK(chain_partial_sum(c) == 0); // the cause `off` is never counted
+        CHECK(c.chain_signals == 0);
+        check_establishment_stands(h);
+        h.engine.stop();
+    }
+}
+
+// E2-12: a Failed Fault edge's resend wake, with chain debt outstanding, cannot bypass the floor.
+// An event verification anchors the floor (5 s here would slow the shard: 4 s); a re-arm is then
+// parked until the grace trips a Fault edge, a sibling change makes debt owed, and the re-arm is
+// released. The recovery edge's FIRST submission throws, so the sweeper is woken at every cadence
+// to resend it while the watch sits Idle with debt owed. Through that whole window no second event
+// verification may launch before the floor has passed; once the throw stops, the verification
+// launches and the debt settles. Positive control: the launch does happen after the floor (the same
+// case).
+// Mutation pinned: M10b (the floor read as zero): the verification launches inside the window.
+TEST_CASE("Registry chain (real mechanism): a resend of a failed recovery edge does not launch owed "
+          "chain debt before the floor (#7877 R3 A-6c, E2-12)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    EvRig rig("chain_a6c_e212");
+    REQUIRE(rig.ok);
+    const auto spec = registry_spec("HKCU", rig.path);
+    const std::string key = spark_key(spec);
+    ProbeGate gate; // parks the re-arm's probe; open until the case closes it
+    gate.open = true;
+    std::atomic<bool> throw_recovery{true};
+    std::atomic<int> recovery_calls{0};
+    auto st = std::make_shared<ChainHookState>();
+    auto mech = make_registry_mechanism();
+    REQUIRE(mech != nullptr);
+    yuzu::test::ScopeExit open_gate{[&gate] { gate.release(); }}; // after `mech`: unwinds first
+    constexpr auto kFloor = 4000ms;
+    {
+        auto ctl = ev_controls(86400s, st, kFloor);
+        ctl.probe_hook = gate.hook_for(rig.path);
+        ctl.caller_wait_budget = 5000ms;
+        ctl.health_grace = 150ms;
+        ctl.sweep_cadence = 10ms;
+        REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
+    }
+    mech->start([](const std::string&, SparkData) {},
+                [&](const std::string& k, bool faulted, std::string_view) {
+                    if (k != key || faulted)
+                        return;
+                    recovery_calls.fetch_add(1, std::memory_order_acq_rel);
+                    if (throw_recovery.load(std::memory_order_acquire))
+                        throw std::runtime_error("injected recovery-edge failure (scripted test sink)");
+                });
+    const auto counters = [&] {
+        return registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
+    };
+    REQUIRE(mech->watch(key, spec.params).has_value());
+    REQUIRE(eventually([&] { return counters().chain_nodes_live == ChainRig::kNodes; }, kDeafBound));
+    // Anchor the floor: one event verification launches (no earlier anchor), then settles.
+    REQUIRE(rig.add_sibling("Anchor"));
+    REQUIRE(eventually([&] { return counters().chain_verify_launched >= 1; }, kDeafBound));
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto launched0 = counters().chain_verify_launched;
+    REQUIRE(eventually([&] { return counters().chain_debt_owed_now == 0; }, kDeafBound));
+    // Park the re-arm, so the grace trips and a Fault edge is delivered (the sink accepts it).
+    {
+        std::lock_guard lk(gate.mu);
+        gate.open = false;
+    }
+    REQUIRE(rig.write_target(1));
+    REQUIRE(eventually([&] { return gate.parked.load() >= 1; }, kDeafBound));
+    std::this_thread::sleep_for(400ms); // past the grace: the Fault edge went out
+    REQUIRE(rig.add_sibling("Owed")); // debt owed while the watch is not Idle
+    gate.release();                   // the re-arm commits: the recovery edge is staged and throws
+    REQUIRE(eventually([&] { return recovery_calls.load(std::memory_order_acquire) >= 3; }, kDeafBound));
+    // The window: resends every cadence, the watch Idle with debt owed, the floor not yet passed.
+    bool launched_early = false;
+    int window_iterations = 0; // a slow box can reach here with the window already spent
+    while (std::chrono::steady_clock::now() - t0 < kFloor - 700ms) {
+        ++window_iterations;
+        if (counters().chain_verify_launched > launched0)
+            launched_early = true;
+        std::this_thread::sleep_for(20ms);
+    }
+    INFO("window iterations " << window_iterations);
+    if (window_iterations < 3) { // the window was already spent: CHECK_FALSE below would be vacuous
+        mech->stop();
+        chain_inconclusive_skip("floor window: the window was already spent when the loop started");
+    }
+    CHECK_FALSE(launched_early);
+    CHECK(recovery_calls.load() >= 3); // the resend wake really was running
+    // After the floor (and once the sink accepts the edge) the owed debt is verified and settled.
+    throw_recovery.store(false, std::memory_order_release);
+    REQUIRE(eventually([&] { return counters().chain_verify_launched > launched0; }, 20s));
+    REQUIRE(eventually([&] { return counters().chain_debt_owed_now == 0; }, 20s));
+    mech->stop();
+}
+
+// ═══ #7877 R3 PR-A commit A-8: the warn hold-off (#8848)
+// ═══════════════════════════════════════════
+//
+// A per-watch warning is logged once per EPISODE (its flag); the hold-off adds "and not again
+// inside an hour on the same watch", so a watch that flaps in and out of an episode cannot log
+// every cycle. The cases shrink the hour with the `warn_holdoff` control, observe through
+// `warns_claimed_*` (a line counted when its claim was taken and the log call returned) and
+// `warns_suppressed_holdoff` (a due line held off), and fail a log call with the `log_hook` seam.
+// All of them pin the chain off (their oracle is the sampled verification alone) and run in shard F
+// with the other new cases.
+namespace {
+
+/// The held-name hook of W24: every held read of an even ordinal answers an NTSTATUS failure (the
+/// verification strikes, an undecided episode), every odd one answers for real (the verification
+/// decides, the episode ends). Counts both; shared by value into the hook.
+struct EvenFailHook {
+    std::atomic<int> reads{0};
+    std::atomic<int> failed{0};
+    [[nodiscard]] NameHookFn hook() {
+        return [this](std::string_view, bool held) -> NameResult {
+            if (!held)
+                return std::nullopt;
+            const int k = reads.fetch_add(1, std::memory_order_acq_rel);
+            if (k % 2 == 0) {
+                failed.fetch_add(1, std::memory_order_acq_rel);
+                return nt_status(kNtUnsuccessful);
+            }
+            return std::nullopt;
+        };
+    }
+};
+
+constexpr auto kNeverElapses = std::chrono::hours{24 * 365 * 10}; // far past any box's uptime
+
+} // namespace
+
+// W24: the hold-off. Section (a): 20 periodic samples at 200 ms, every even held read failing,
+// hold-off 2 s: the claims are bounded by the elapsed time (derived from the measured elapsed E,
+// never a fixed count) and every due line that was not claimed is counted as held off. Positive
+// control: hold-off 0 gives one claim per episode. Section (b): the first warning on a fresh watch
+// is NOT suppressed, even with a hold-off no box's uptime could exceed (the never-emitted state is
+// explicit, not a zero stamp), and the second failing sample IS held off. Section (c): a log call
+// that throws gives the claim back (counter, flag AND stamp), so the next failing sample warns.
+// Limit: the throw comes from log_hook, before the logger call. A sink that fails after the logger
+// accepted the line (spdlog hands that to its error handler and returns, and the production logger
+// is asynchronous) is not seen here or by the production code, so that line is lost and its
+// hold-off stands; the docs say so.
+// Mutations pinned: M28 (the hold-off removed: section a), M36 (the never-emitted bit ignored:
+// section b), M37 (unclaim_warn not restoring the stamp: section c). Production wiring.
+TEST_CASE("Registry chain (real mechanism): a per-watch warning is held off inside the hold-off, "
+          "never on a fresh watch, and a failed log gives its claim back (#7877 R3 A-8, W24)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    RegRenameRig rig("chain_a8_w24");
+    REQUIRE(rig.ok);
+    EvenFailHook names; // before the harness: the hook runs on detached workers
+    std::atomic<int> log_calls{0};
+    std::atomic<int> log_throws_left{0};
+    const auto ctl = [&](std::chrono::milliseconds verify, std::optional<std::chrono::milliseconds> holdoff) {
+        auto c = pre_chain(rename_controls(verify));
+        c.name_hook = names.hook();
+        c.warn_holdoff = holdoff;
+        c.log_hook = [&](StagedWarnKind k) {
+            if (k != StagedWarnKind::Undecided)
+                return;
+            log_calls.fetch_add(1, std::memory_order_acq_rel);
+            if (log_throws_left.load(std::memory_order_acquire) > 0 &&
+                log_throws_left.fetch_sub(1, std::memory_order_acq_rel) > 0)
+                throw std::runtime_error("injected log failure (scripted test hook)");
+        };
+        return c;
+    };
+    const auto run_samples = [&](RegVerifyHarness& h, std::optional<std::chrono::milliseconds> holdoff,
+                                 int samples) {
+        const auto t0 = std::chrono::steady_clock::now();
+        h.apply(ctl(200ms, holdoff));
+        REQUIRE(eventually([&] { return names.reads.load() >= samples; }, 15s));
+        h.apply(ctl(60s, holdoff)); // no further sample while the case reads its counters
+        REQUIRE(quiesced(h));
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+
+    SECTION("(a) a flapping watch: claims bounded by the hold-off; control: hold-off 0") {
+        const bool control = GENERATE(false, true);
+        INFO((control ? "positive control: hold-off 0" : "hold-off 2 s"));
+        const auto holdoff = control ? 0ms : 2000ms;
+        RegVerifyHarness h({rig.child}, ctl(60s, holdoff));
+        const double elapsed = run_samples(h, holdoff, 20);
+        const auto c = h.counters();
+        const auto failing = static_cast<std::uint64_t>(names.failed.load());
+        INFO("elapsed " << elapsed << " s, failing samples " << failing << ", claimed "
+                        << c.warns_claimed_undecided << ", held off " << c.warns_suppressed_holdoff);
+        REQUIRE(failing >= 8);
+        CHECK(faulted_events(h) == 0);
+        if (control) {
+            CHECK(c.warns_claimed_undecided == failing); // one claim per episode
+            CHECK(c.warns_suppressed_holdoff == 0);
+        } else {
+            CHECK(c.warns_claimed_undecided >= 1);
+            CHECK(c.warns_claimed_undecided <= static_cast<std::uint64_t>(std::floor(elapsed / 2.0)) + 1);
+            CHECK(c.warns_suppressed_holdoff >= failing - c.warns_claimed_undecided);
+        }
+        h.engine.stop();
+    }
+    SECTION("(b) the first warning on a fresh watch is not held off; the second is") {
+        RegVerifyHarness h({rig.child}, ctl(60s, kNeverElapses));
+        run_samples(h, kNeverElapses, 4); // failing, decided, failing, decided
+        const auto c = h.counters();
+        CHECK(c.warns_claimed_undecided == 1);
+        CHECK(c.warns_suppressed_holdoff >= 1);
+        CHECK(faulted_events(h) == 0);
+        h.engine.stop();
+    }
+    SECTION("(c) a log call that throws gives the claim back, stamp included") {
+        log_throws_left.store(1);
+        RegVerifyHarness h({rig.child}, ctl(60s, kNeverElapses));
+        const auto t0 = std::chrono::steady_clock::now();
+        h.apply(ctl(200ms, kNeverElapses));
+        REQUIRE(eventually([&] { return log_calls.load() >= 1; }, 15s)); // the failing log
+        // Not counted as a claim, not counted as held off: the claim was given back whole.
+        REQUIRE(eventually([&] { return names.reads.load() >= 3; }, 15s));
+        {
+            const auto c = h.counters();
+            INFO("elapsed " << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            CHECK(log_calls.load() >= 1);
+        }
+        // The NEXT failing sample warns (a stamp not restored would hold it off for the whole
+        // hold-off, which no box outlives).
+        REQUIRE(eventually([&] { return h.counters().warns_claimed_undecided == 1; }, 15s));
+        h.apply(ctl(60s, kNeverElapses));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.warns_claimed_undecided == 1);
+        CHECK(log_calls.load() >= 2); // the throwing call, then the one that logged
+        h.engine.stop();
+    }
+}
+
+// ChainPartial and ShelterConstrained (and every other kind) hold DISTINCT stamps: the emission of
+// one kind never holds off another. A watch with a partial chain (the level-2 node refused) and a
+// failing held read every other sample emits both its ChainPartial and its Undecided line once,
+// with a hold-off no uptime could exceed.
+// Mutation pinned: the kind-to-index mapping collapsed to one slot -> the second kind is held off.
+TEST_CASE("Registry chain (real mechanism): two kinds of warning on one watch hold distinct stamps "
+          "(#7877 R3 A-8, distinct stamps)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_a8_stamps");
+    REQUIRE(rig.ok);
+    EvenFailHook names;
+    SECTION("two kinds hold distinct stamps") {
+        auto st = std::make_shared<ChainHookState>();
+        st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED);
+        const auto ctl = [&](std::chrono::milliseconds verify) {
+            auto c = chain_controls(verify, st);
+            c.name_hook = names.hook();
+            c.warn_holdoff = kNeverElapses;
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl(60s));
+        REQUIRE(quiesced(h));
+        h.apply(ctl(200ms));
+        REQUIRE(eventually([&] { return names.reads.load() >= 6; }, 15s));
+        REQUIRE(eventually([&] {
+            const auto c = h.counters();
+            return c.warns_claimed_chain_partial >= 1 && c.warns_claimed_undecided >= 1;
+        }, 15s));
+        h.apply(ctl(60s));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.warns_claimed_chain_partial == 1); // once, whatever the other kind did
+        CHECK(c.warns_claimed_undecided == 1);
+        CHECK(c.warns_suppressed_holdoff >= 1);    // and later samples were held off
+        h.engine.stop();
+    }
+    // g8f-qe-2: the ChainPartial text of an open that the registry refused as an invalid name
+    // (an empty or doubled-separator component, ERROR_INVALID_NAME = Win32 error 123): the staging
+    // site names what it is, never the shared access-refusal wording of `denied`. The capture is
+    // declared before this section's harness, so the sweeper is joined before the logger returns.
+    SECTION("a refused invalid component is named as such in the ChainPartial line") {
+        RegLogCapture cap;
+        auto st_invalid = std::make_shared<ChainHookState>();
+        st_invalid->inject_code(RegistryChainStage::open, 2, ERROR_INVALID_NAME);
+        RegVerifyHarness h({rig.path}, chain_controls(60s, st_invalid));
+        // g8g-safe-1: the establishment's own install runs inside watch() and stages its
+        // ChainPartial warn into a discarded SweepWork that is never logged, so a 60 s interval
+        // alone can never reach the line. Settle, then shorten the interval: the periodic
+        // verification of a partial-chain watch re-arms the chain on the sweeper
+        // (periodic_wants_chain), the open at level 2 answers the injected ERROR_INVALID_NAME again
+        // (denied, Win32 error 123), and the sweeper's install stages and logs the line.
+        REQUIRE(quiesced(h));
+        h.apply(chain_controls(200ms, st_invalid));
+        REQUIRE(
+            eventually([&] { return h.counters().warns_claimed_chain_partial >= 1; }, kDeafBound));
+        CHECK(chain_partial_of(h.counters(), registry_chain::ChainCause::denied) >= 1);
+        h.engine.stop();
+        if (cap.hits() == 0)
+            skip_or_fail_registry(
+                "the default-logger swap did not reach the mechanism's logging, so "
+                "the warn text cannot be asserted");
+        const std::string line = cap.find("the ancestor chain for");
+        REQUIRE_FALSE(line.empty());
+        CHECK(line.find("the key path has an empty or invalid component") != std::string::npos);
+        CHECK(line.find("Win32 error 123") != std::string::npos);
+    }
+}
+
+// The handle-cycle pin. Twenty fire / re-arm / retire cycles of one watch's chain (a value write on
+// the target re-arms the chain each time) leave the process handle count where it started, and the
+// hook tally agrees with the install count: every complete install repoints the wait and retires
+// the superseded chain exactly once, so repoint == retire == installs. A leaked retired chain (a
+// key per level) or a chain left unretired fails the handle bound by at least four per cycle (five
+// handles per leaked chain; a real leak of every retired chain leaks about 80 over the twenty
+// cycles).
+// Mutations pinned: the retire not recorded (the tally check), and a real leak: the retired chain's
+// keys never closed (the handle bound).
+TEST_CASE("Registry chain (real mechanism): twenty re-arm cycles retire every superseded chain and "
+          "leak no handle (#7877 R3 governance, handle cycles)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_safe3");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    const auto cycle_run = [&](int cycles) {
+        RegVerifyHarness h({rig.path}, chain_controls(86400s, st));
+        REQUIRE(quiesced(h));
+        for (int i = 0; i < cycles; ++i) {
+            const auto installs = h.counters().chain_installed_total;
+            REQUIRE(rig.write_target(static_cast<DWORD>(i + 1)));
+            REQUIRE(eventually([&] { return h.counters().chain_installed_total > installs; }, kDeafBound));
+        }
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        CHECK(st->count(RegistryChainStage::retire) == c.chain_installed_total);
+        CHECK(st->count(RegistryChainStage::repoint) == c.chain_installed_total);
+        h.engine.stop();
+    };
+    cycle_run(3); // warm up lazily created process-wide state
+    st->clear_calls();
+    const DWORD before = stable_handle_count();
+    cycle_run(20);
+    const DWORD after = stable_handle_count();
+    INFO("process handles before " << before << ", after " << after);
+    // A leaked retired chain is four key handles and an event (five) per leaked cycle, and the real
+    // leak mutation leaks about 80 over twenty cycles; the bound allows four handles of slack
+    // because a long process (the [7877] run) acquires lazily created handles (a pool thread)
+    // during the loop.
+    CHECK(after <= before + 4);
+}
+
+// ═══ #7877 R3 PR-A review fixes: prompt repair, the unnamed-watch strike, the depth-1 skip ═══
+
+// Prompt repair of a transient degrade (the pull-forward of the periodic repair): a TRANSIENT
+// degrade of a re-arm replaces a complete chain with a partial one; the periodic verification that
+// repairs a partial chain would then be a whole interval away (86400 s here, so no sample runs
+// unless it is pulled forward). The prompt-repair rule pulls that verification to about one floor
+// from the install, ONCE per partial episode, and only for a transient cause. Section 1: a resource
+// error at the notify of level 2 (variant 0) or an arm that runs past its time budget (variant 1),
+// on the re-arm only, then lifted: the chain is complete again within a few floors, not an
+// interval, and exactly one pull is counted. Section 2: the failure stays on: the pulled
+// verification degrades again, no second pull is made, no further periodic verification launches
+// (the fall-back to the normal interval). Section 3 (the control): a PERMANENT cause (a refused
+// open of level 2) is never pulled forward.
+// "Once per episode" rests on the clause `!is_partial(previous_cause)` in install_chain_locked (the
+// repair's own failed install replaces a PARTIAL chain, so it pulls nothing); there is no separate
+// flag.
+// Mutations pinned: the pull-forward removed (section 1 stays partial), the pull used on a
+// permanent cause (section 3), the `!is_partial(previous_cause)` clause dropped (section 2: a
+// second pull, chain_repair_pulls == 2).
+TEST_CASE("Registry chain (real mechanism): a transient degrade of a re-arm is repaired within a few "
+          "floors, once per episode, and a permanent one is not pulled (#7877 R3 governance, prompt repair)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const int variant = GENERATE(0, 1);
+    INFO((variant == 0 ? "resource error at the notify of level 2" : "arm past its time budget"));
+    EvRig rig("chain_ch1");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    const auto degrade = [&] {
+        if (variant == 0)
+            st->inject_code(RegistryChainStage::notify, 2, ERROR_NO_SYSTEM_RESOURCES);
+        else
+            st->set_slow_open(150ms); // two levels past the 100 ms arm budget
+    };
+    const auto lift = [&] {
+        st->clear_injections();
+        st->set_slow_open(0ms);
+    };
+    auto ctl = ev_controls(86400s, st, 200ms);
+    ctl.health_grace = 30000ms; // an arm past the budget also runs past a short grace: not under test
+    RegVerifyHarness h({rig.path}, ctl);
+    REQUIRE(quiesced(h));
+    REQUIRE(h.counters().chain_nodes_live == ChainRig::kNodes);
+    CHECK(h.counters().chain_repair_pulls == 0); // a first install pulls nothing
+
+    SECTION("a transient degrade is repaired within a few floors, not an interval") {
+        degrade();
+        REQUIRE(rig.write_target(1)); // the target fires: a re-arm that carries the chain
+        REQUIRE(eventually([&] { return h.counters().chain_repair_pulls >= 1; }, kDeafBound));
+        lift();
+        const auto t0 = std::chrono::steady_clock::now();
+        REQUIRE(eventually(
+            [&] {
+                const auto c = h.counters();
+                return c.chain_nodes_live == ChainRig::kNodes && c.chain_partial_now == 0;
+            },
+            6s));
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        INFO("repair took " << std::chrono::duration<double>(elapsed).count() << " s");
+        // The bound is 20 floors (20 * 200 ms = 4 s): about three floors of repair plus a sweep and
+        // a probe, and never the 86400 s interval. A repair that is slower than that on a busy box
+        // but still happens is inconclusive, not wrong (a pull that never applies fails the
+        // `eventually` above).
+        if (elapsed >= 20 * 200ms) {
+            h.engine.stop();
+            chain_inconclusive_skip("the repair was slower than 20 floors on this box");
+        }
+        CHECK(h.counters().chain_repair_pulls == 1);
+        CHECK(faulted_events(h) == 0);
+        h.engine.stop();
+    }
+    SECTION("the failure stays on: one pull, then the normal interval") {
+        degrade();
+        // Read BEFORE the target write: the pulled verification can run before the pull counter is
+        // observed, and a base read after it would then never see a further launch.
+        const auto verify0 = h.counters().verify_launched;
+        REQUIRE(rig.write_target(1));
+        REQUIRE(eventually([&] { return h.counters().chain_repair_pulls >= 1; }, kDeafBound));
+        // The pulled periodic verification runs once and degrades again; nothing pulls a second
+        // time.
+        REQUIRE(eventually([&] { return h.counters().verify_launched >= verify0 + 1; }, 6s));
+        const auto signals0 = h.counters().chain_signals;
+        std::this_thread::sleep_for(1500ms);
+        const auto c = h.counters();
+        if (c.chain_signals != signals0) { // a shared-node signal landed in the exact-count window
+            h.engine.stop();
+            chain_inconclusive_skip("prompt repair, second failure: a shared-node signal arrived in the window");
+        }
+        CHECK(c.chain_repair_pulls == 1);
+        CHECK(c.verify_launched == verify0 + 1); // no second periodic verification inside 86400 s
+        CHECK(c.chain_partial_now == 1);
+        h.engine.stop();
+    }
+    SECTION("control: a permanent cause is not pulled forward") {
+        st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED); // denied: the path causes it
+        const auto verify0 = h.counters().verify_launched;
+        REQUIRE(rig.write_target(1));
+        REQUIRE(eventually([&] { return h.counters().chain_partial_now >= 1; }, kDeafBound));
+        std::this_thread::sleep_for(1500ms);
+        const auto c = h.counters();
+        CHECK(c.chain_repair_pulls == 0);
+        CHECK(c.verify_launched == verify0); // no periodic verification was pulled in
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) >= 1);
+        h.engine.stop();
+    }
+}
+
+// The unnamed-watch strike: a watch whose commit recorded NO name. An ancestor is renamed away
+// persistently while an event verification's chain arm is parked at level 3 (the window between the
+// target open and the chain open). With no recorded name the primary compare is off, and the held
+// and fresh names agree on the renamed path, so the old answer was `Decided Same`: the debt
+// settled, a chain with a vanished level installed and the watch stayed deaf. An event verification
+// of an unnamed watch now cannot decide: it strikes (row 7), the debt stays owed, and the watch
+// faults within a few floors. Control: with a recorded name the held name differs from it (Lost)
+// and the watch faults at once, with no unnamed strike. The known cost (a watch that can never
+// record a name takes ONE strike ladder per unnamed episode after an ancestor signal, and then
+// settles normally) is bounded by the counter of unnamed strikes, tested by the unnamed-episode
+// case.
+// Mutations pinned: the unnamed event strike removed (the unnamed variant reads Same, no fault),
+// the strike applied to a periodic verification (the next case).
+TEST_CASE("Registry chain (real mechanism): an event verification of a watch with no recorded name "
+          "strikes instead of reading Same (#7877 R3 governance, unnamed-watch strike)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool unnamed = GENERATE(true, false);
+    INFO((unnamed ? "no name recorded at commit" : "control: a name recorded"));
+    RegLogCapture cap; // before the rig and the harness (see its doc)
+    EvRig rig("chain_ch5");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    ParkGate gate; // before the harness: it must outlive the engine's detached workers
+    std::atomic<bool> park_next{false};
+    std::atomic<bool> fail_fresh{unnamed};
+    const auto base = ChainHookState::hook(st);
+    auto ctl = ev_controls(86400s, st, 200ms);
+    ctl.chain_hook = [base, &gate, &park_next](RegistryChainStage s, std::size_t level) {
+        auto r = base(s, level);
+        if (s == RegistryChainStage::open && level == 3 && park_next.exchange(false))
+            gate.park();
+        return r;
+    };
+    ctl.name_hook = [&fail_fresh](std::string_view, bool held) -> NameResult {
+        if (!held && fail_fresh.load(std::memory_order_acquire))
+            return NameResult{std::in_place, kNtUnsuccessful, std::wstring{}};
+        return std::nullopt;
+    };
+    RegVerifyHarness h({rig.path}, ctl);
+    OpenGateOnExit open_gate{gate}; // after h: a failed REQUIRE unparks the worker first
+    REQUIRE(quiesced(h));
+    CHECK((h.counters().commit_name_missing >= 1) == unnamed);
+    fail_fresh.store(false, std::memory_order_release); // later fresh reads are real
+    park_next.store(true, std::memory_order_release);
+    REQUIRE(rig.add_sibling("s1")); // a signal under node A: an event verification is staged
+    REQUIRE(gate.wait_entered(kDeafBound)); // its chain arm is parked before the open of level 3
+    REQUIRE(rig.rename_a_away() == ERROR_SUCCESS); // persistent: the path no longer resolves
+    gate.release();
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, 6s));
+    const auto c = h.counters();
+    CHECK(c.chain_verify_same == 0); // neither variant may read the renamed path as Same
+    if (unnamed) {
+        CHECK(c.chain_unnamed_strikes >= 1);
+        CHECK(c.chain_verify_unverifiable >= 1);
+    } else {
+        CHECK(c.chain_unnamed_strikes == 0);
+        CHECK(c.verify_name_lost + c.chain_verify_lost >= 1);
+    }
+    h.engine.stop();
+    if (unnamed) {
+        // The strike's warn names its real cause, the missing name; the names DID compare and
+        // agree, so "could not be compared" would send an operator after the wrong thing
+        // (g6-sre-1).
+        if (cap.hits() == 0)
+            skip_or_fail_registry("the default-logger swap did not reach the mechanism's logging, so "
+                                  "the warn text cannot be asserted");
+        CHECK_FALSE(cap.find("the watch recorded no key name").empty());
+        CHECK(cap.find("the names could not be compared").empty());
+    }
+}
+
+// The periodic (snap == 0) verification of a watch with no recorded name is UNCHANGED by the
+// unnamed-watch strike: it still decides Same on a readable held name, with no strike and no fault.
+// Chain off (the pre-chain oracle). Mutation pinned: the strike applied without the event
+// condition.
+TEST_CASE("Registry chain (real mechanism): a periodic verification of a watch with no recorded "
+          "name still decides (#7877 R3 governance, unnamed-watch periodic control)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    RegRenameRig rig("chain_up4_periodic");
+    REQUIRE(rig.ok);
+    std::atomic<bool> fail_fresh{true};
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = pre_chain(rename_controls(verify));
+        c.name_hook = [&fail_fresh](std::string_view, bool held) -> NameResult {
+            if (!held && fail_fresh.load(std::memory_order_acquire))
+                return NameResult{std::in_place, kNtUnsuccessful, std::wstring{}};
+            return std::nullopt;
+        };
+        return c;
+    };
+    RegVerifyHarness h({rig.child}, ctl(60s));
+    REQUIRE(quiesced(h));
+    REQUIRE(h.counters().commit_name_missing >= 1);
+    fail_fresh.store(false, std::memory_order_release);
+    h.apply(ctl(100ms));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= 3; }, kDeafBound));
+    const auto c = h.counters();
+    CHECK(c.verify_undecided == 0);
+    CHECK(c.chain_unnamed_strikes == 0);
+    CHECK(c.verify_strike_faults == 0);
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// The control of the unnamed-watch strike: a watch whose commit RECORDED its name still decides
+// `Same` on an event verification (a sibling change under an ancestor, no rename), with no strike
+// and no fault. Mutation pinned: the strike applied without the `committed_name.empty()` clause (a
+// named watch's decided event verification becomes a strike).
+TEST_CASE("Registry chain (real mechanism): an event verification of a watch with a recorded name "
+          "still decides Same (#7877 R3 governance, unnamed-watch strike control)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    EvRig rig("chain_named_same");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+    REQUIRE(quiesced(h));
+    REQUIRE(h.counters().commit_name_missing == 0); // a name was recorded
+    REQUIRE(sibling_change_signalled(h, rig, "N"));
+    REQUIRE(eventually([&] { return h.counters().chain_verify_same >= 1; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+    const auto c = h.counters();
+    CHECK(c.chain_unnamed_strikes == 0);
+    CHECK(c.verify_strike_faults == 0);
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// The unnamed episode is bounded by a COUNTER of the unnamed-watch strikes, which a decided result
+// does not reset. A watch whose commit recorded no name takes the unnamed-watch strike after ONE
+// ancestor signal; at the strike limit (3) it faults, the backend retry follows, the retry's commit
+// is unnamed again (its fresh read fails again), and the debt is still owed. Without the bound the
+// next event verification would strike again and loop with no further signal; with it the ladder
+// has run (`unnamed_strike_spent`), the event verification of the still-unnamed watch decides
+// normally and the debt settles. The known residual gap: for such a watch a persistent ancestor
+// rename is not observed by an event verification until a name is recorded. Three variants, each
+// over a window of fifteen floors with NO further signal from the case:
+//   0  the plain ladder (no periodic verification in the way);
+//   1  a PERIODIC verification inside the floor decides between the event strikes (interval 60 ms,
+//      floor 400 ms) and zeroes the consecutive-strike streak: only the counter reaches the limit;
+//   2  the third verification's fresh read also fails (a genuine undecided strike, not a
+//      conversion): the ladder contained two conversions, so it still ends with the flag set;
+//   3  a ladder of purely GENUINE undecided results (the fresh read fails at every verification, so
+//      no conversion is counted) must NOT set the flag: once the fresh read works again, the next
+//      event verification of the still-unnamed watch converts to a strike. (A watch whose fresh
+//      read always fails repeats the ordinary strike, fault and retry ladder as it did before this
+//      rule; that is not bounded here.)
+// Asserted for 0 to 2: exactly one strike fault, at most three unnamed strikes, the debt settled.
+// Mutations pinned: the counter reset by a decided result (variant 1: the watch never faults), the
+// flag set only when the last strike was a conversion (variant 2: a second ladder), the flag set
+// regardless of the count (variant 3: the unnamed-watch strike is switched off after a genuine
+// ladder).
+TEST_CASE("Registry chain (real mechanism): an unnamed watch takes one strike ladder per episode and "
+          "then settles (#7877 R3 governance, unnamed-episode bound)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const int variant = GENERATE(0, 1, 2, 3);
+    INFO("variant " << variant);
+    EvRig rig("chain_unnamed_bound");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    std::atomic<bool> fail_fresh{true};
+    const auto controls = [&](std::chrono::milliseconds interval, std::chrono::milliseconds floor) {
+        auto c = ev_controls(interval, st, floor);
+        c.name_hook = [&fail_fresh](std::string_view, bool held) -> NameResult {
+            if (!held && fail_fresh.load(std::memory_order_acquire))
+                return NameResult{std::in_place, kNtUnsuccessful, std::wstring{}};
+            return std::nullopt;
+        };
+        return c;
+    };
+    const auto floor = variant == 1 ? 400ms : 200ms;
+    RegVerifyHarness h({rig.path}, controls(86400s, floor));
+    REQUIRE(quiesced(h));
+    REQUIRE(h.counters().commit_name_missing >= 1); // unnamed at establishment
+    // A signal on a SHARED chain node (another job's write under HKCU\Software) adds an event
+    // verification this case does not drive: a wait that then fails is inconclusive, not wrong.
+    // The case's own signal is the one `add_sibling` makes.
+    const auto sig_base = h.counters().chain_signals;
+    const auto require_or_inconclusive = [&](const auto& pred, std::chrono::milliseconds bound,
+                                             const char* what) {
+        if (eventually(pred, bound))
+            return;
+        if (h.counters().chain_signals > sig_base + 1) {
+            h.engine.stop();
+            chain_inconclusive_skip(std::string("unnamed-episode bound: a shared-node signal arrived (") +
+                                    what + ")");
+        }
+        FAIL(what);
+    };
+    if (variant == 3) {
+        // The fresh read keeps failing, so every strike is a genuine undecided result: after the
+        // ladder's fault and the unnamed retry commit the read works again, and the unnamed-watch
+        // strike must still be armed (nothing counted so far).
+        REQUIRE(rig.add_sibling("S1"));
+        require_or_inconclusive([&] { return h.counters().verify_strike_faults >= 1; }, kDeafBound, "the ladder never faulted");
+        const auto missing3 = h.counters().commit_name_missing;
+        if (!eventually([&] { return h.counters().commit_name_missing > missing3; }, kDeafBound)) {
+            h.engine.stop();
+            chain_inconclusive_skip("unnamed-episode bound: the retry commit never read a name unnamed");
+        }
+        if (h.counters().chain_signals > sig_base + 1) {
+            h.engine.stop();
+            chain_inconclusive_skip("unnamed-episode bound: a shared-node signal arrived before the count");
+        }
+        CHECK(h.counters().chain_unnamed_strikes == 0); // a genuine ladder counted no conversion
+        fail_fresh.store(false, std::memory_order_release); // the fresh read works again
+        CHECK(eventually([&] { return h.counters().chain_unnamed_strikes >= 1; }, 20s));
+        h.engine.stop();
+        return;
+    }
+    fail_fresh.store(false, std::memory_order_release); // the verifications' reads succeed
+    if (variant == 1)
+        h.apply(controls(60ms, floor)); // several periodic verifications land inside every floor
+    const auto signals0 = h.counters().chain_signals;
+    REQUIRE(rig.add_sibling("S1")); // ONE signal: the only one this case makes
+    if (variant == 2) {
+        // The third verification must fail its fresh read too: a genuine undecided strike.
+        require_or_inconclusive([&] { return h.counters().chain_unnamed_strikes >= 2; }, kDeafBound, "fewer than two conversions");
+        fail_fresh.store(true, std::memory_order_release);
+    } else {
+        // The ladder's last conversion is counted just before the fault; the retry commit follows
+        // the backend retry (500 ms) later, so flipping here is ahead of it.
+        require_or_inconclusive([&] { return h.counters().chain_unnamed_strikes >= 1; }, kDeafBound, "no conversion counted");
+        const auto periodic_at_first = h.counters().verify_launched;
+        require_or_inconclusive([&] { return h.counters().chain_unnamed_strikes >= 3; }, kDeafBound, "fewer than three conversions");
+        if (variant == 1) // premise: periodic verifications ran INSIDE the ladder, between the strikes
+            CHECK(h.counters().verify_launched >= periodic_at_first + 3);
+        // The third conversion IS the fault: it is counted in the same pass, before any genuine
+        // strike is possible (the fresh read still works here). A counter that decided results
+        // reset would let the ladder run on, and only the later genuine ladder would fault.
+        CHECK(eventually([&] { return h.counters().verify_strike_faults >= 1; }, 300ms));
+        fail_fresh.store(true, std::memory_order_release);
+    }
+    require_or_inconclusive([&] { return h.counters().verify_strike_faults >= 1; }, kDeafBound, "the ladder never faulted");
+    // The fault's retry commit must read no name either (the episode stays unnamed). A retry that
+    // committed a name before the flag was set ends the episode: that run is inconclusive.
+    const auto missing0 = h.counters().commit_name_missing;
+    const auto recorded0 = h.counters().commit_name_recorded;
+    const bool unnamed_again =
+        eventually([&] { return h.counters().commit_name_missing > missing0; }, kDeafBound);
+    fail_fresh.store(false, std::memory_order_release);
+    if (!unnamed_again || h.counters().commit_name_recorded != recorded0) {
+        h.engine.stop();
+        chain_inconclusive_skip("unnamed-episode bound: the retry commit recorded a name");
+    }
+    // The debt is settled by a normal decision, then a long quiet window: nothing strikes again.
+    require_or_inconclusive([&] { return h.counters().chain_debt_owed_now == 0; }, 20s, "the debt never settled");
+    const auto window = 15 * floor;
+    std::this_thread::sleep_for(window);
+    const auto c = h.counters();
+    if (c.chain_signals > signals0 + 1) {
+        // Only the case's own signal is expected; a shared-node signal could add a verification.
+        h.engine.stop();
+        chain_inconclusive_skip("unnamed-episode bound: a shared-node signal arrived in the window");
+    }
+    CHECK(c.verify_strike_faults == 1);  // the ladder ran once, then never again
+    CHECK(c.chain_unnamed_strikes <= 3); // never more than the strikes of that one ladder
+    if (variant == 0)
+        CHECK(c.chain_unnamed_strikes == 3);
+    if (variant == 2)
+        CHECK(c.chain_unnamed_strikes == 2); // two conversions, then one genuine undecided strike
+    CHECK(c.chain_verify_same >= 1);     // the settling verification decided Same
+    CHECK(c.chain_debt_owed_now == 0);
+    h.engine.stop();
+}
+
+// Depth-1 early return: a one-component key has no ancestor, so its complete chain of no node needs
+// no event and no wait: the arm creates neither (the hook sees no `event` or `wait` stage), and the
+// install still records a complete, empty chain. Control: a five-component key creates both.
+// Mutation pinned: the early return in arm_chain removed (the one-component key creates an event).
+TEST_CASE("Registry chain (real mechanism): a one-component key arms no event and no wait "
+          "(#7877 R3 governance, depth-1 early return)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig deep("chain_hp2");
+    REQUIRE(deep.ok);
+    SECTION("one component: HKCU\\Software") {
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({"Software"}, chain_controls(60s, st));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(st->count(RegistryChainStage::event) == 0);
+        CHECK(st->count(RegistryChainStage::wait) == 0);
+        CHECK(c.chain_installed_total >= 1);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_partial_now == 0);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >= 1);
+        h.engine.stop();
+    }
+    SECTION("control: five components create an event and a wait") {
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({deep.path}, chain_controls(60s, st));
+        REQUIRE(quiesced(h));
+        CHECK(st->count(RegistryChainStage::event) == 1);
+        CHECK(st->count(RegistryChainStage::wait) == 1);
+        h.engine.stop();
+    }
+}
+
+// Install throws at its entry: an event verification's install throws at its ENTRY while a second
+// signal lands during the park (the install runs under the mechanism's lock, so the second signal's
+// callback blocks and records its debt after the throw). The failed install degrades (the cause
+// `install_failed`, the watch's own chain kept), the harvest voids its snapshot and the debt stays
+// owed (asserted while every install still throws); with the throw gone, the next event
+// verification installs a chain and settles it. No sweeper pass fails and the watch never faults.
+// (The true allocation failure at the resync push has no seam and is not covered.)
+// Mutation pinned: the debt settled over a failed install (the debt reads 0 while the throw is in
+// effect).
+TEST_CASE("Registry chain (real mechanism): an install that throws at its entry during an event "
+          "verification keeps the debt, and the next verification settles it (#7877 R3 governance, install throw)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    EvRig rig("chain_ch2");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    ParkGate gate; // before the harness: it must outlive the engine's sweeper
+    std::atomic<bool> arm_park{false};
+    std::atomic<bool> keep_throwing{false}; // off while the establishment installs its chain
+    const auto base = ChainHookState::hook(st);
+    auto ctl = ev_controls(86400s, st, 200ms);
+    ctl.chain_hook = [base, &gate, &arm_park, &keep_throwing](RegistryChainStage s,
+                                                              std::size_t level) -> std::optional<long> {
+        auto r = base(s, level);
+        if (s == RegistryChainStage::install && keep_throwing.load(std::memory_order_acquire)) {
+            if (arm_park.exchange(false))
+                gate.park();
+            throw std::runtime_error("injected install failure (scripted test hook)");
+        }
+        return r;
+    };
+    RegVerifyHarness h({rig.path}, ctl);
+    OpenGateOnExit open_gate{gate}; // after h: a failed REQUIRE while parked unparks the sweeper first
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    keep_throwing.store(true, std::memory_order_release); // from here every install throws
+    arm_park.store(true, std::memory_order_release);
+    REQUIRE(rig.add_sibling("S1")); // a signal: an event verification is staged and harvested
+    REQUIRE(gate.wait_entered(kDeafBound)); // its install is parked at the entry, under the lock
+    REQUIRE(rig.add_sibling("S2")); // a second signal during the park
+    gate.release(); // the install throws
+    REQUIRE(eventually([&] { return chain_partial_of(h.counters(), registry_chain::ChainCause::install_failed) >= 1; },
+                       kDeafBound));
+    // While every install still throws, the debt stays owed: a failed install settles nothing, and
+    // every retry fails the same way. Held for several floors so a settle on a failed install
+    // shows.
+    std::this_thread::sleep_for(800ms);
+    CHECK(h.counters().chain_debt_owed_now > 0);
+    keep_throwing.store(false, std::memory_order_release); // the throw stops: the next verification installs
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+    const auto c = h.counters();
+    CHECK(c.chain_verify_launched >= c0.chain_verify_launched + 2); // the failed one, then the retry
+    CHECK(c.sweep_pass_failed == c0.sweep_pass_failed);
+    CHECK(c.chain_same_resync >= c0.chain_same_resync + 1);
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// stop() while a chain callback is blocked behind a parked install. The install parks under the
+// mechanism's lock; a sibling change fires the OLD chain's registration, whose callback blocks on
+// that lock (the lock-free entry counter shows it); stop() is then called from a second thread and
+// the park released. stop() returns within a bound, no pass fails, and nothing crashes (the
+// callback, finding the mechanism stopping, records nothing and the drain closes the wait). The
+// barrier needs a quiet shared node: when the callback never arrives the run is inconclusive and
+// skips.
+// Mutation: the `stopping_` test in on_chain_fire (a callback recording debt on a watch being
+// drained) is REVIEW-PINNED: removing it leaves this case green, because a debt recorded on a watch
+// that stop() then drains is unobservable through the existing seams (the counters are read after
+// the stop and the watch is gone). Here stop() hanging or a failed pass is the failure.
+TEST_CASE("Registry chain (real mechanism): stop() with a chain callback blocked behind a parked "
+          "install returns and fails nothing (#7877 R3 governance, stop with a blocked callback)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    EvRig rig("chain_ch8");
+    REQUIRE(rig.ok);
+    auto park = std::make_shared<InstallPark>();
+    auto st = std::make_shared<ChainHookState>();
+    auto ctl = ev_controls(86400s, st, 200ms);
+    ctl.chain_hook = parking_chain_hook(st, park);
+    RegVerifyHarness h({rig.path}, ctl);
+    std::atomic<bool> stopped{false}; // written by `stopper`: declared BEFORE the guard that joins it
+    std::thread stopper; // created below; joined by `join_stopper` on every path
+    ThreadJoinGuard join_stopper{nullptr}; // the file's guard (no ParkGate here: the park is below)
+    join_stopper.track(stopper);
+    struct Release {
+        InstallPark& p;
+        ~Release() { p.release(); }
+    } release_on_exit{*park}; // declared AFTER the join guard, so it unwinds FIRST: a failed REQUIRE
+                             // releases the park, then the guard joins a stop() that can now finish
+    REQUIRE(quiesced(h));
+    const auto passes0 = h.counters().sweep_pass_failed; // read BEFORE the park: counters() takes the lock
+    park->arm();
+    REQUIRE(rig.write_target(1)); // the re-arm: its install parks at entry
+    REQUIRE(eventually([&] { return park->parked.load(std::memory_order_acquire) >= 1; }, kDeafBound));
+    const auto entered = registry_chain_callbacks_entered_for_test(*h.raw);
+    REQUIRE(entered.has_value());
+    REQUIRE(rig.add_sibling("Stale")); // fires the OLD chain's registration
+    const bool reached = eventually(
+        [&] { return registry_chain_callbacks_entered_for_test(*h.raw).value_or(0) > *entered; }, 1500ms);
+    stopper = std::thread([&] {
+        h.engine.stop();
+        stopped.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(200ms);
+    park->release();
+    const bool returned = eventually([&] { return stopped.load(std::memory_order_acquire); }, 20s);
+    if (stopper.joinable())
+        stopper.join(); // the park is released: a stop() that never returns is the failure (shard timeout)
+    REQUIRE(returned);
+    CHECK_FALSE(park->timed_out.load());
+    // After the stop: no pass failed, nothing was reported faulted, no watch is left armed-faulted.
+    CHECK(h.counters().sweep_pass_failed == passes0);
+    CHECK(h.engine.stats().armed_faulted == 0);
+    CHECK(faulted_events(h) == 0);
+    if (!reached)
+        chain_inconclusive_skip("stop with a blocked callback: the stale callback never reached the lock (a shared-node signal took the wait)");
+}
+
+// Reports how many chain runs of this process were inconclusive SO FAR (a shared-node signal in a
+// quiet window, a premise the box did not meet, a slow box). It is not the last case: Catch2 3.16
+// orders the cases randomly by default and the shards pass no `--order`, so a run that executes it
+// early reports a smaller count. The complete figure is Catch2's own skipped total in the run
+// summary, since every inconclusive run is a SKIP. With YUZU_R3_REQUIRE_QUIET set those runs
+// already failed where they happened.
+TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this process (report)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const int n = g_chain_inconclusive.load(std::memory_order_relaxed);
+    INFO("inconclusive chain runs in this process: " << n);
+    if (n != 0)
+        WARN("chain runs that were inconclusive so far in this process: " << n
+             << " (the complete figure is the run's skipped total)");
+    SUCCEED("tally reported");
 }
 
 #endif // _WIN32

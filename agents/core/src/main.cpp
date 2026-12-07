@@ -526,6 +526,13 @@ int main(int argc, char* argv[]) {
                    "plugin refuses those and reports why.")
         ->envname("YUZU_AGENT_CONTAINER_RUNTIME_ENDPOINT");
 
+    app.add_flag("--allow-loopback-destinations", cfg.allow_loopback_destinations,
+                 "Let the caller-named network sinks (netprobe icmp/tcp, network_actions.ping, "
+                 "wol.check, content_dist.stage, discovery.scan_subnet) reach a loopback address. "
+                 "Default off. Never opens link-local, cloud-metadata, unspecified, multicast or "
+                 "reserved addresses.")
+        ->envname("YUZU_AGENT_ALLOW_LOOPBACK_DESTINATIONS");
+
     app.add_flag("--dex-disable", cfg.dex_disable,
                  "Disable the Guardian DEX crash recorder (collect no process-crash "
                  "telemetry). Deploy-time opt-out; not a server-side runtime toggle.")
@@ -573,7 +580,9 @@ int main(int argc, char* argv[]) {
 
     app.add_option("--spark-registry-path-verify-interval",
                    cfg.spark_registry_path_verify_interval_s,
-                   "Windows only (accepted and ignored elsewhere): how often, in seconds, the "
+                   "Windows only (accepted and ignored elsewhere; the Registry spark is not "
+                   "enabled in any shipped agent today: no Registry spark watch is armed, so "
+                   "this setting currently changes nothing): how often, in seconds, the "
                    "Registry spark checks each watched key for a parent that was renamed "
                    "away (otherwise the watch stays healthy and silent). 0 (default) = OFF. "
                    "Each check re-opens the key by path, duplicates the held handle and reads "
@@ -589,8 +598,19 @@ int main(int argc, char* argv[]) {
                    "establishment, re-arm and retry of a non-root Target watch whose first "
                    "name read succeeds also opens the key a second time to confirm its name "
                    "(derived, not measured: one more event, four with Handle Manipulation "
-                   "on); with it off there is no second open. Leave it at 0 where SACLs "
-                   "audit object access. 1..4 is raised to 5; maximum 86400. Boot-time "
+                   "on); with it off there is no second open. A positive value also arms "
+                   "the ancestor event chain (not for HKCR watches or root keys): a "
+                   "name-only change notification on each ancestor of the path that can "
+                   "be opened and registered, so a rename away and back CAN be noticed "
+                   "through those ancestors (a partial chain and a spent wait are not "
+                   "covered; see guaranteed-state.md); it adds up to K-1 opens (K path "
+                   "components) at every establishment, re-arm, retry, event verification "
+                   "and fire of the watched key, and at the periodic check of an "
+                   "Ancestor-mode or partial-chain watch, up to one event verification "
+                   "per watch per 5 seconds whatever the interval; its Security-log cost "
+                   "on audited keys is not measured; there is no switch for the chain "
+                   "alone (0 turns it off with the check). Leave it at 0 "
+                   "where SACLs audit object access. 1..4 is raised to 5; maximum 86400. Boot-time "
                    "only; rollback is to unset it or set 0 and restart (nothing persists). "
                    "Env: YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL.")
         ->default_val(0)
@@ -897,6 +917,10 @@ int main(int argc, char* argv[]) {
     // SLE (ADR-0024 D11): echo the effective user_ref mode ONCE at startup — the
     // per-agent HMAC key (k_agent) is NEVER logged (roadmap R16), only the mode.
     spdlog::info("software_licensing user_ref mode: {}", cfg.license_scan_user_ref);
+    spdlog::info("outbound destination guard: loopback destinations {}",
+                 cfg.allow_loopback_destinations
+                     ? "allowed (operator opt-in)"
+                     : "refused (start the agent with --allow-loopback-destinations to allow)");
 #ifdef __linux__
     // virtualization.runtime_posture: record the opt-in ONCE at startup, never the path and no I/O
     // (the plugin validates the value and reports a refusal on its own endpoint row).

@@ -7,7 +7,45 @@
 /// (leader only) and joins it before the stores. The rules are in
 /// file_search_job_rules.hpp and the state is in FileSearchJobStore.
 ///
-/// Authority, asked again on every tick. Both answers are three-state:
+/// A tick gives each active job ONE TURN, oldest first: its authority, the collection of its
+/// answers, its verdict, its window and its admission, in that order. An error in one job's turn
+/// (a throw) is caught, reported through `Deps::on_job_error` and ends that job's turn only, and
+/// the pass goes on to the next job. The job's window is applied outside that guarded work, and
+/// also to a turn the budget or the failure bound cuts, so a job that throws on every tick, or
+/// whose answers cannot be read or recorded, is still ended by its window and gives its slots
+/// back. A tick stops, to try again at the next, at the first claim the store could not answer,
+/// and after `kMaxStoreFailuresPerTick` other store calls that did not.
+///
+/// The tick is also bounded by time, COOPERATIVELY. `kTickBudgetMs` of monotonic time
+/// (`Deps::mono_ms`), counted from after the first page of active jobs is read, is looked at
+/// before each turn, before each stored-answer read, after a job's collection and before each
+/// claim, and the tick yields when it is spent. It never interrupts work in progress, so a tick
+/// ends within one page read (made before the budget starts), the budget, and the one stretch in
+/// progress when it ran out. The stretches are: a turn's authority reads and its in-flight list;
+/// one stored-answer read, up to ceil(kMaxAnswerChunks / kAnswerPageRows) = 21 page reads of the
+/// response store, with the record that follows it; one job's verdict and admission calls, at most
+/// six store calls (for a job on trial that passes: its trial rows, the window write, the
+/// advance, the completion probe, the in-flight count and the ready read); and one claim with its
+/// dispatch, its trial-window write and its revert. Each store call is a pool wait (2 s for a
+/// read, 3 s for a write) and then statements the pool's `statement_timeout` bounds (30 s by
+/// default, pg/pg_pool.hpp). A database that is slow and still answers can therefore hold the
+/// schedule thread well past the budget: only failures, not slowness, trip the failure bound.
+///
+/// The active jobs are read a page at a time (`FileSearchJobStore::kActivePageRows`), oldest
+/// first, from a resume point the runner keeps in memory. The point moves past a job when that
+/// job's turn ends whole. A turn the budget or the failure bound cuts leaves it where it is, so
+/// that job is first in the next tick with the whole budget; unless it was already first in this
+/// one, when the point moves past it, so one job that cannot finish inside a budget never holds
+/// the others. A short page walked to its end, or an empty one, sends the next tick back to the
+/// oldest job, and so does a process that starts afresh. A page that cannot be read keeps the
+/// point. Because admission is part of each turn, a tick that yields discards no admission.
+///
+/// An authority answer is reused only inside one tick. A job is ended by a revocation at its next
+/// turn, which with more active jobs than one tick covers is a later tick; between its turns a job
+/// reads nothing and dispatches nothing, and slices already sent keep running on their devices.
+///
+/// Authority, asked again on every tick (once per creator, however many of its jobs are active).
+/// Both answers are three-state:
 ///   - stored rows are read only while the job's creator holds global
 ///     Forensics:Read, and the job runs only while its creator is an
 ///     administrator.
@@ -18,6 +56,12 @@
 ///     chokepoint as any operator dispatch. A refusal there sends nothing and the
 ///     claim is reverted. It never ends the job, because the chokepoint fails
 ///     closed and cannot tell a refusal from a store it could not read.
+///
+/// The trial window (file_search_job_rules.hpp, kCanaryWindowMs) opens at the first trial
+/// dispatch the chokepoint did not refuse, sent or not, and not at creation, so a job that was
+/// held or refused has no window running (owner ruling 2026-12-06, #9235). It is set once. If the
+/// write that opens it is lost, every later trial dispatch tries again, and `settle` opens it
+/// itself once no trial device is left to dispatch: late, never early, never moved.
 ///
 /// `create` may run on any thread; `tick` has one caller at a time. No store
 /// lease is held across a dispatch or a response read.
@@ -104,6 +148,15 @@ public:
         /// The leader epoch each claim is fenced on, read at claim time. Unset
         /// fences every claim out.
         std::function<FileSearchJobStore::Fence()> fence;
+        /// One job's turn threw: its job id and the exception text. The turn ends there and the
+        /// pass goes on. Unset = ignored.
+        std::function<void(const std::string& job_id, const std::string& what)> on_job_error;
+        /// Monotonic milliseconds, for the one in-process duration, the tick budget. Unset = the
+        /// steady clock. Every durable time stays on `now_ms`.
+        std::function<std::int64_t()> mono_ms;
+        /// Active jobs read per page; 0 = `FileSearchJobStore::kActivePageRows`. A page size for
+        /// tests, as `read_slice_chunks` takes its bounds.
+        int active_page_rows{0};
     };
 
     explicit FileSearchJobRunner(Deps deps);
@@ -117,27 +170,42 @@ public:
     create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
            const std::string& creator);
 
-    /// One scheduler cycle over every active job.
+    /// One scheduler cycle: a page of the active jobs from the resume point, one turn each,
+    /// within the budget.
     void tick();
 
 private:
-    /// A job still active after its collection, with its devices as stored then.
-    struct Admissible {
-        FileSearchJobStore::JobRow job;
-        std::vector<FileSearchJobStore::DeviceRow> devices;
-    };
+    /// What one tick carries from job to job; defined in the .cpp.
+    struct Pass;
 
-    /// Reads and records the answers of the job's in-flight devices.
-    void collect(const FileSearchJobStore::JobRow& job, const authz::VisibleSet& visible,
-                 std::int64_t now);
-    /// The trial verdict, then completion. True when the job is to end.
-    [[nodiscard]] bool settle(FileSearchJobStore::JobRow& job,
-                              const std::vector<FileSearchJobStore::DeviceRow>& devices,
-                              std::int64_t now);
-    /// Claims and dispatches the next slices within the in-flight budget.
-    void admit(const std::vector<Admissible>& jobs);
+    /// True when the pass starts nothing more: a store failure ended it, or shutdown began.
+    [[nodiscard]] bool spent(const Pass& pass) const;
+    /// One store call that did not answer. The `kMaxStoreFailuresPerTick`-th ends the pass.
+    void store_failed(Pass& pass) const;
+    /// Runs `body`. A throw ends only this job's work, and goes to `Deps::on_job_error`.
+    void guarded(const std::string& job_id, const std::function<void()>& body);
+    /// One job's turn. False when the turn was cut (the pass is spent) and the job's window did
+    /// not end it, and the pass must stop.
+    [[nodiscard]] bool turn(FileSearchJobStore::JobRow& job, Pass& pass);
+    /// Reads and records the answers of the job's in-flight devices. False when the in-flight
+    /// list could not be read (counted) or the pass ran out part-way; `spent` tells which.
+    [[nodiscard]] bool collect(const FileSearchJobStore::JobRow& job,
+                               const authz::VisibleSet& visible, Pass& pass);
+    /// The trial verdict, then completion. True when the job is to end; nullopt when a read
+    /// failed (counted), and the job is held. `trial` holds the job's trial rows, read only while
+    /// it is on trial; completion is one existence probe, made only once it runs.
+    [[nodiscard]] std::optional<bool>
+    settle(FileSearchJobStore::JobRow& job,
+           const std::vector<FileSearchJobStore::DeviceRow>& trial, Pass& pass);
+    /// Claims and dispatches the job's next slices within the in-flight budget: a job still on
+    /// trial takes its ready rows from the trial rows it was handed, a running job reads at most
+    /// the free slots of its pending rows. False when it was cut.
+    [[nodiscard]] bool admit(FileSearchJobStore::JobRow& job,
+                             const std::vector<FileSearchJobStore::DeviceRow>& trial, Pass& pass);
 
     Deps d_;
+    /// The last job whose turn ended whole; the next page starts after it. Tick-only state.
+    std::optional<FileSearchJobStore::ActiveCursor> resume_after_;
 };
 
 } // namespace yuzu::server

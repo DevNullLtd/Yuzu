@@ -12,6 +12,15 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 BASH = shutil.which("bash")
+# One run_tier() call's limit, in seconds. A call takes about 0.8 s on an idle Windows host (the
+# costliest 1.07 s), but a loaded CI runner has run calls 14 to 18 times slower, and the old 10 s limit
+# failed a healthy call at 10.8 s. Meson's shard timeout (60 s, doubled on macOS) is the real backstop.
+# This limit stays under it but above any healthy call whose shard would still pass: at 25 s the
+# costliest case would have failed at about 23 times idle while its shard would have passed until about
+# 35. It can only fire first for a hung call early in its shard, and the log names the case only if the
+# rest of the shard finishes before meson kills it (unittest prints tracebacks at the end). On Windows a
+# child that keeps the pipes open can hold the call until meson's kill anyway.
+RUN_TIER_TIMEOUT = 50
 
 
 @unittest.skipUnless(BASH, "the shell runner requires bash")
@@ -81,7 +90,7 @@ exec bash "$fixture_root/scripts/run-tests.sh" "$2"
 '''
         result = subprocess.run(
             [BASH, "-c", command, "runner-fixture", str(self.root), tier],
-            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=RUN_TIER_TIMEOUT,
         )
         calls = self.root / "calls.log"
         return result, calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
@@ -155,18 +164,28 @@ exec bash "$fixture_root/scripts/run-tests.sh" "$2"
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(calls, ["integration <--agents> <2>"])
 
-    def test_common_test_requires_nonempty_complete_execution(self):
-        for output, code in (("All 0 tests passed.", "0"),
-                             ("no terminal summary", "0"),
-                             ("Failed 1 tests. Passed 2 tests.", "0"),
-                             ("All 2 tests passed.", "7"),
-                             ("All 2 tests passed.\nOne or more tests were cancelled.", "0")):
-            with self.subTest(output=output, code=code):
-                result, _ = self.run_tier("Darwin", "erlang-ct",
-                                          YUZU_TEST_CT_OUTPUT=output, YUZU_TEST_CT_EXIT=code)
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("Failed:  4", result.stdout)
-                self.assertIn("Passed:  0", result.stdout)
+    # Common Test must report a non-empty, complete run. One case per incomplete shape (not one
+    # looping case) so the shard assignment below can spread their cost.
+    def assert_common_test_rejected(self, output, code="0"):
+        result, _ = self.run_tier("Darwin", "erlang-ct", YUZU_TEST_CT_OUTPUT=output, YUZU_TEST_CT_EXIT=code)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Failed:  4", result.stdout)
+        self.assertIn("Passed:  0", result.stdout)
+
+    def test_common_test_rejects_zero_tests(self):
+        self.assert_common_test_rejected("All 0 tests passed.")
+
+    def test_common_test_rejects_missing_summary(self):
+        self.assert_common_test_rejected("no terminal summary")
+
+    def test_common_test_rejects_failed_summary(self):
+        self.assert_common_test_rejected("Failed 1 tests. Passed 2 tests.")
+
+    def test_common_test_rejects_nonzero_exit(self):
+        self.assert_common_test_rejected("All 2 tests passed.", "7")
+
+    def test_common_test_rejects_cancelled_tests(self):
+        self.assert_common_test_rejected("All 2 tests passed.\nOne or more tests were cancelled.")
 
     def test_common_test_runs_all_four_suites(self):
         result, calls = self.run_tier("Darwin", "erlang-ct", YUZU_TEST_CT_OUTPUT="All 2 tests passed.")
@@ -206,6 +225,61 @@ exec bash "$fixture_root/scripts/run-tests.sh" "$2"
         self.assertIn("Failed:  1", result.stdout)
 
 
+# What each case costs, in seconds: the median of three runs on an idle Windows host (BigSenga, Git
+# Bash, 2026-12-04, after the Common Test split; CI's MSYS2 runner is about three times slower when
+# idle, about 5 to 8 times slower when loaded, and at least 9 times on runs where three shards timed
+# out, which is why meson runs six shards).
+# The costliest cases are the store-stub one and those that run the Common Test summary step. Only
+# the ratios matter: they decide the shards below. A case missing from this table, or an entry with
+# no case, fails every shard, so the table cannot drift from the class. Each shard prints its
+# estimated load beside its case durations, so a CI log shows when the table needs re-measuring.
+SHARD_COST = {
+    "test_both_binaries_receive_selected_build_root_over_stale_environment": 0.29,
+    "test_common_test_rejects_cancelled_tests": 0.88,
+    "test_common_test_rejects_failed_summary": 0.83,
+    "test_common_test_rejects_missing_summary": 0.86,
+    "test_common_test_rejects_nonzero_exit": 0.86,
+    "test_common_test_rejects_zero_tests": 0.85,
+    "test_common_test_runs_all_four_suites": 0.91,
+    "test_darwin_agent_failure_stays_failure": 0.23,
+    "test_darwin_runs_agent_and_skips_unavailable_server": 0.25,
+    "test_linux_integration_runs_and_preserves_failure": 0.17,
+    "test_linux_missing_server_fails": 0.21,
+    "test_linux_runs_both_binaries": 0.30,
+    "test_linux_server_failure_stays_failure": 0.28,
+    "test_missing_agent_is_not_a_platform_skip": 0.19,
+    "test_no_working_python_fails_loudly": 0.77,
+    "test_non_linux_integration_is_explicitly_skipped": 0.14,
+    "test_performance_tier_rejects_empty_execution": 0.37,
+    "test_store_stub_python3_falls_back_to_python": 1.07,
+    "test_windows_runs_agent_without_server": 0.25,
+}
+
+
+def _case_name(case):
+    return case.id().rsplit(".", 1)[1]
+
+
+def assign_shards(cases, count):
+    """Split `cases` into `count` shards of about equal SHARD_COST: the costliest case first, each into
+    the cheapest shard so far (ties to the lower shard), so the split is the same on every host.
+
+    scripts/gateway_eunit_shards.py splits the gateway EUnit modules the same way, but gives an
+    unknown module a default weight; here an unknown case fails instead, because there are few
+    cases and an unmeasured one could land the costly cases in one shard again (#8371)."""
+    names = {_case_name(case) for case in cases}
+    if names != set(SHARD_COST):
+        sys.exit(f"SHARD_COST is out of date: no cost for {sorted(names - set(SHARD_COST))}, "
+                 f"no case for {sorted(set(SHARD_COST) - names)}. Add an entry for each new case (its "
+                 f"seconds on an idle run; only the ratios matter) and drop each removed one.")
+    shards, loads = [[] for _ in range(count)], [0.0] * count
+    for case in sorted(cases, key=lambda c: (-SHARD_COST[_case_name(c)], c.id())):
+        target = min(range(count), key=lambda k: (loads[k], k))
+        shards[target].append(case)
+        loads[target] += SHARD_COST[_case_name(case)]
+    return shards
+
+
 def _each_test(suite):
     for item in suite:
         if isinstance(item, unittest.TestSuite):
@@ -215,14 +289,21 @@ def _each_test(suite):
 
 
 if __name__ == "__main__":
-    # `<index>/<count>` runs every count-th case (ordered by id), so meson can run the cases as
-    # parallel shards: each case starts the real runner in its own shells, which is slow on Windows,
-    # and one process running all of them passed its 30 s limit on a loaded runner. The default
-    # `0/1` runs every case.
+    # `<index>/<count>` runs shard `index` of `count` (see assign_shards), so meson can run the cases
+    # as parallel shards: each case starts the real runner in its own shells, which is slow on
+    # Windows, and one process running all of them passed its 30 s limit on a loaded runner (#8207);
+    # assigning every third case by name put the costly ones in one shard (#8371). The default `0/1`
+    # runs every case.
     index, count = (int(part) for part in (sys.argv[1] if len(sys.argv) > 1 else "0/1").split("/"))
     if not 0 <= index < count:
         sys.exit(f"shard {index}/{count} is out of range")
-    cases = sorted(_each_test(unittest.defaultTestLoader.loadTestsFromTestCase(RunnerPlatform)),
-                   key=lambda case: case.id())
-    outcome = unittest.TextTestRunner(verbosity=1).run(unittest.TestSuite(cases[index::count]))
+    cases = list(_each_test(unittest.defaultTestLoader.loadTestsFromTestCase(RunnerPlatform)))
+    shards = assign_shards(cases, count)
+    shard = sorted(shards[index], key=lambda case: case.id())
+    estimate = sum(SHARD_COST[_case_name(case)] for case in shard)
+    print(f"shard {index}/{count}: {len(shard)} cases, estimated {estimate:.2f} of "
+          f"{sum(SHARD_COST.values()):.2f} s (SHARD_COST)", file=sys.stderr)
+    # Each case's duration, so SHARD_COST can be checked against a CI log.
+    timing = {"durations": 0} if sys.version_info >= (3, 12) else {}
+    outcome = unittest.TextTestRunner(verbosity=1, **timing).run(unittest.TestSuite(shard))
     sys.exit(0 if outcome.wasSuccessful() else 1)

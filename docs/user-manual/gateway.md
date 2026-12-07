@@ -124,7 +124,7 @@ The gateway source lives in `gateway/apps/yuzu_gw/src/`:
 | `yuzu_grpc`, `yuzu_grpc_stream`, `yuzu_grpc_route`, `yuzu_grpc_runner`, `yuzu_grpc_frame` | The rest of the gRPC layer: context accessors (`peer/1`, `origin/1`, `peer_cert/1`), the stream API handlers use (`send/2`), route table built from the proto modules, handler runner (unary, server-streaming, bidi), and gRPC message framing |
 | `yuzu_gw_telemetry` | Telemetry event definitions and handlers |
 | `yuzu_gw_gauge` | Periodic gauge emission for Prometheus |
-| `yuzu_gw_mem_reclaim` | Gives OS memory back after the agent count drops (see "Giving memory back after a drop") |
+| `yuzu_gw_mem_reclaim` | Gives OS memory back after the agent count drops or turns over in a reconnect storm or a fast start (see "Giving memory back after a drop") |
 | `yuzu_gw_mem_trim` | Optional loader of the `malloc_trim` NIF, built on glibc Linux only |
 | `yuzu_gw_proto` | Protobuf encode/decode wrappers |
 
@@ -1499,10 +1499,53 @@ still holds is garbage in the long-lived processes whose heaps grew during the s
 collected once they are quiet again. `yuzu_gw_mem_reclaim` reads the agent count
 every `interval_ms` and, when it has fallen by a quarter of its peak and by at least
 1,000 agents, garbage-collects every process holding more than `gc_min_bytes`, so the
-VM can hand that memory back to the OS. It repeats the pass `followup_ms` later,
-because the count falls before the closing connections' processes and buffers have
-gone. On glibc Linux it then also calls `malloc_trim(0)`, which returns the free pages
-of the C allocator (OpenSSL's, for one), after each pass and every `trim_interval_ms`.
+VM can hand that memory back to the OS. It runs a second pass (the follow-up) once
+the count has settled, because the count falls before the closing connections'
+processes and buffers have gone, and because after a reconnect storm the first pass
+runs in the trough, before the reconnecting agents' handshakes have made their
+garbage. The follow-up runs at the first count reading, at least `followup_ms` after
+the first pass ended, at which the last `settle_ticks` + 1 readings differ by at most
+`settle_fraction` of the highest, and at the latest `followup_max_ms` after the first
+pass (never sooner than `followup_ms`). A drain that stays down settles at once, so
+its follow-up comes at the first reading at least `followup_ms` after the first pass
+(with the defaults, 30 to 40 seconds after it; before this release it was exactly
+`followup_ms`); a storm's comes after the agents are back. A residual fleet of under
+about 50 agents that keeps moving by an agent a reading does not count as settled,
+and gets its follow-up at `followup_max_ms`. A new drop while a follow-up is pending
+runs its own pass and replaces that follow-up, so drops repeated more often than
+`followup_max_ms` get one pass each but no follow-up. Settling reads the count only:
+churn that keeps the count steady while agents reconnect counts as settled.
+
+A reconnect storm can be shorter than `interval_ms`: every agent drops and is back
+before the next reading, so the count never shows the fall (at 5,000 agents on
+2026-12-04 it was back in 5.5 s and no pass ran). Each reading therefore also counts
+the agents that registered since the previous one. When that turnover is at least
+`min_drop` and at least `drop_fraction` of the peak, `min_gap_ms` has passed since
+the last pass, and no follow-up is already pending, the follow-up is armed as above,
+without a first pass (the storm's garbage is still being made), timed from that
+reading; it logs `gateway memory reclaim: N agents registered since the last
+reading (M connected); follow-up pass armed`. When the gateway starts, a ramp that
+brings at least `min_drop` agents in one reading, and at least `drop_fraction` (a quarter) of the agents connected
+after that reading, arms one such pass too; if agents are still arriving when it arms,
+it runs once they stop, at the latest at `followup_max_ms`. `followup_ms` `0` turns this trigger off along
+with the follow-up. The count is one scan of the agent table per reading, so a very
+small `interval_ms` costs CPU on a large fleet.
+
+On glibc Linux each pass then also calls `malloc_trim(0)`, which returns the free
+pages of the C allocator (OpenSSL's, for one); it is also called on its own every
+`trim_interval_ms`. The release's VM flags also bear on how much memory comes
+back; see "Idle memory and CPU: the VM settings".
+
+*What a pass cannot return.* Measured on 2026-12-04 at 5,000 agents over TLS, the
+settled pass left memory 7.4% to 11.5% above its pre-storm level two minutes after the
+agents were back (9.5% to 16.2% without it; the range pools the shipped design with
+two variants, a second settled pass and collecting every process, that measured the
+same). Most of the remainder is VM allocator carriers the storm grew (binary, ETS and
+fixed-size allocations, which garbage collection does not move), so neither variant
+changed it measurably. Size gateway memory for that post-storm level, about a tenth
+above the level before the storm at 5,000 agents, not for the pre-storm level. The
+effect at 20,000 agents and above has not been measured: check
+`yuzu_gw_beam_memory_bytes` and the container working set after a reconnect drill.
 
 *Which builds trim.* The `malloc_trim` call is a small NIF compiled only when the
 gateway is built on glibc Linux: the chiselled image (`Dockerfile.gateway.chisel`) and
@@ -1512,9 +1555,10 @@ pass is garbage collection only. The first pass on such a build logs one notice,
 `gateway memory reclaim: malloc_trim unavailable (...); garbage collection only`.
 
 *What a pass logs and costs.* Each pass logs one notice line, `gateway memory reclaim:
-#{agents => ..., gc_processes => ..., trim => ..., rss_anon_kb_before => ...,
-rss_anon_kb_after => ..., ms => ...}` (the RSS figures come from `/proc/self/status`
-and are `undefined` off Linux). There is no metric for it. Measured on a transport and
+#{trigger => ..., agents => ..., gc_processes => ..., trim => ...,
+rss_anon_kb_before => ..., rss_anon_kb_after => ..., ms => ...}`, where `trigger` is
+`drop`, `followup` or `manual` (the RSS figures come from `/proc/self/status` and are
+`undefined` off Linux). There is no metric for it. Measured on a transport and
 HTTP/2 probe, not the full gateway (10,000 TLS connections and a 30,000-handshake
 storm, all closed; 2026-10-29): two minutes after the close, the memory held above the
 pre-test level fell from 343 MiB (musl) and 251 MiB (glibc) to about 150 MiB on both
@@ -1536,11 +1580,19 @@ gateway starting.
 | `interval_ms` | How often the agent count is read (a positive integer). | `10000` |
 | `drop_fraction` | The fall below the peak that triggers a pass, as a fraction of the peak (above 0, at most 1). | `0.25` |
 | `min_drop` | The fall must also be at least this many agents. | `1000` |
-| `min_gap_ms` | The shortest time between two passes the count triggers (the follow-up pass is not held back by it). | `60000` |
+| `min_gap_ms` | The shortest time from one pass to the next pass the count triggers, or to a turnover arm (the follow-up pass is not held back by it). | `60000` |
 | `gc_min_bytes` | Only processes holding more than this many bytes are collected. A hibernated agent connection holds a few KB and is skipped. | `32768` |
-| `followup_ms` | The second pass runs this long after the first; `0` runs no second pass. | `30000` |
+| `followup_ms` | The follow-up pass runs no sooner than this after the first; `0` runs no follow-up and turns the turnover trigger off. | `30000` |
+| `settle_ticks` | How many readings before the current one must agree with it before the follow-up runs (each `interval_ms` apart); `0` runs the follow-up at `followup_ms` whatever the count does. | `2` |
+| `settle_fraction` | The readings agree when the highest and lowest differ by at most this fraction of the highest (0 to 1). | `0.02` |
+| `followup_max_ms` | The follow-up runs by this long after the first pass (or the turnover reading) even if the count never settles; never sooner than `followup_ms`. | `90000` |
 | `trim` | `false` stops every `malloc_trim` call (after passes and periodic); the passes still collect. | `true` |
 | `trim_interval_ms` | `malloc_trim(0)` on its own this often, whatever the count does; `0` never. | `300000` |
+
+The time values (`interval_ms`, `followup_ms`, `followup_max_ms`, `trim_interval_ms`)
+must be at most 4294967295 (about 49 days); a larger one is ignored with the warning
+above. The count and turnover functions are test seams, not settable from a
+`sys.config` file.
 
 A leftover `{grpcbox, [{servers, ...}]}` block **refuses boot**: nothing reads it, so
 it would configure no listener while the file reads as if it did. The same goes for a
@@ -1987,6 +2039,153 @@ container picked a surprising address):
 4. Default `127.0.0.1` (matches the pre-`#4555` single-node behavior).
 
 See `deploy/docker/gateway-entrypoint.sh` for the exact logic.
+
+### Idle memory and CPU: the VM settings
+
+The release's `vm.args` (from `gateway/config/vm.args.src`, used by every image and
+package) sets six Erlang VM flags for a node whose agents are mostly idle. They tune
+the VM's own allocators and schedulers. The flags are accepted and applied the same
+way on the Alpine (musl) image and on glibc builds; what the C library does with
+memory the VM gives up is not the same (see "Glibc and musl" below).
+
+| Flag | What it does | Why |
+|---|---|---|
+| `+MHsbct 8` | A process heap larger than 8 KiB gets a carrier of its own, mapped from the OS, up to 256 per scheduler allocator instance. Past that the carrier comes from the C library's `malloc`. A freed carrier is cached briefly before it is unmapped. | A heap that grew for a moment (a registration, a large command) does not leave its pages held in a shared carrier. |
+| `+Muacful de` | Free blocks in poorly used pooled carriers are handed back to the OS (off by default; `de` uses the VM's chosen limit). | Returns memory the VM still holds but no longer uses. |
+| `+Mumadtn true` | Pages are handed back with `madvise(MADV_DONTNEED)` rather than the default `MADV_FREE`. | On Linux a `MADV_FREE` page stays counted in resident memory until the host is short of memory, so the cgroup and RSS would not show the return. |
+| `+sbwt none`, `+sbwtdcpu none`, `+sbwtdio none` | Normal, dirty CPU and dirty I/O schedulers go to sleep as soon as they run out of work instead of spinning first. | With tens of thousands of quiet connections the spinning is most of the gateway's idle CPU. |
+
+*What the figures cover.* They come from a development build with the kTLS transport
+and hibernating idle connections, not this release's configuration, on one Linux host
+with 16 schedulers (glibc, OTP 28.4.2) with idle TLS agents. The direction carries over; the
+absolute per-agent figures do not. They are single-host figures, not sizing figures,
+and they are idle steady state: size container memory limits for the storm peak, not
+for them. The Alpine image has not been measured.
+
+- *Memory (2026-11-04, two runs, the whole set above together).* About 42 KiB per
+  agent at 5,000 agents and about 35.5 KiB at 20,000, all-in (the process's own memory
+  plus the gateway's share of kernel memory). `+MHsbct 8` alone did most of it: 76.0
+  to 43.0 KiB at 5,000 (two runs, 2026-11-03). Adding `+Muacful de` and `+Mumadtn
+  true` showed no further measurable saving on top of it.
+- *CPU (2026-11-04, two runs each).* At 20,000 idle agents, turning busy-wait off took
+  gateway CPU from 1.45 to 0.65 cores. Memory and the time for all 20,000 agents to
+  reconnect after a mass drop (about 24 s) did not change. Command round-trip time
+  did not change either (p50 about 1.4 ms), measured one command at a time, about 4
+  per second, at 20,000 agents. A gateway with few agents and bursty fan-out was not
+  measured.
+- *After a drop.* Two minutes after all 20,000 agents dropped and reconnected, memory
+  (all-in) was still 15 to 26 percent above its level before the drop, with these
+  flags, and had not recovered at five minutes (measured before the settled
+  follow-up pass of "Giving memory back after a drop", which has been measured at
+  5,000 agents only). The busy-wait flags were compared:
+  two runs with busy-wait on and two with it off stayed above the pre-drop level by
+  the same amount, within run-to-run spread. No run without the allocator flags
+  exists, so it is not known whether they change this. See "Giving memory back after
+  a drop".
+- *Bursts.* With `+MHsbct 8`, garbage collection of process heaps larger than 8 KiB
+  costs more CPU during bursts: a synthetic burst over 20,000 processes whose heaps
+  grew past 8 KiB at once was about 8 times slower on glibc and up to 13 times on musl
+  (2026-11-05); a burst of small heaps was not slower. This has not been measured on
+  the gateway itself.
+- *Glibc and musl.* Carriers past the cap above come from the C library's `malloc`,
+  and how that memory returns depends on it. On glibc it returns through the
+  `malloc_trim` pass of `yuzu_gw_mem_reclaim`, which is built only for glibc (see
+  "Which builds trim"). On Linux `MADV_DONTNEED` takes pages out of resident memory
+  when it is called; other systems may treat it as a hint.
+
+*Running without a flag.* This replaces the whole file; you cannot subtract one flag.
+The release ships `vm.args.src`, and the start script renders it at every boot into
+`releases/<version>/vm.args`, filling in that boot's advertise address and cookie. A
+copy of `vm.args.src` as it is will not do for the container image (its `-name` still
+holds `${YUZU_GW_ADVERTISE_ADDR:-...}`), and a copy of a running node's rendered
+`vm.args` freezes that node's address and cookie. Write the full file, delete the flag,
+and set `VMARGS_PATH` to it. Where the start script renders the file (the systemd
+package, or a `.src` beside it, both below), the file name must have an extension, for
+example `vm.args`: a name without one, such as `gwargs`, is rendered to `gwargs.` and
+gets no `.orig`. What the start script then does depends on how the gateway is started
+(relx 4.10.0 `extended_bin`):
+
+- *Container image* (the default Alpine image, `Dockerfile.gateway`).
+  `RELX_REPLACE_OS_VARS` is not set, so a plain file is used as it is, with no
+  substitution. Use the `.src` route below instead: mount your file as
+  `<file>.src` with `-setcookie ${YUZU_GW_COOKIE:-}`, as the shipped file has, into a
+  directory the gateway's user can write (the render writes `<file>` beside it), and
+  set `VMARGS_PATH` to `<file>`. The entrypoint checks `YUZU_GW_COOKIE` before the VM
+  starts (32 to 255 characters from `[A-Za-z0-9._~+=-]`, not starting with `-` or
+  `+`, not containing the published default) and refuses to start without a good one
+  (the dev/CI override `YUZU_GW_ALLOW_DEFAULT_COOKIE=1` instead swaps an unset or
+  default value for a random per-boot one, and lets through a cookie that contains the
+  published default anywhere but at the start); the render then puts that same checked
+  value into the file. The chiselled image (`Dockerfile.gateway.chisel`) has no
+  entrypoint and so no check before the VM starts: there only the in-VM guard applies,
+  after distribution is listening (see "Distribution Cookie (Required in
+  Production)"). The render creates `<file>` under the container's umask, which
+  leaves it readable by every account (`0644`): create it first as an empty file owned
+  by the gateway's user with mode `0600` (the render keeps an existing file's mode), or
+  keep the directory itself at `0700`. The entrypoint's check reads only the
+  variable, never your file: a literal `-setcookie` in a plain file is not checked
+  before the VM starts, and only the gateway's in-VM check refuses a weak one, after
+  distribution is already listening. If you must keep a literal, make it meet the same
+  rule (for example `openssl rand -hex 32`) and set `YUZU_GW_COOKIE` to the same value,
+  or the entrypoint refuses to start.
+- *systemd package.* The unit sets `RELX_REPLACE_OS_VARS=true`, so the first boot
+  copies the file to `<file>.orig` and renders it from that copy at every boot, which
+  needs the directory to be writable. The unit allows writes only under
+  `/var/log/yuzu` and `/opt/yuzu_gw`, so put the file under `/opt/yuzu_gw`, not
+  `/etc/yuzu`. `${YUZU_GW_COOKIE}` and `${YUZU_GW_ADVERTISE_ADDR:-...}` are filled in
+  from the environment, as in the shipped file. Edit the `.orig` copy afterwards, and
+  only as `yuzu-gw`, for example
+  `sudoedit -u yuzu-gw /opt/yuzu_gw/custom/vm.args.orig`: a change to the file itself
+  is overwritten at the next boot. The unit's pre-start check applies the same rule
+  to `YUZU_GW_COOKIE` in the environment, with no dev/CI override, and never reads the
+  file: keep `-setcookie ${YUZU_GW_COOKIE:-}` in the `.orig` copy, and if you write a
+  literal there instead, it must meet the same rule and equal `YUZU_GW_COOKIE`.
+- *Either.* If `<file>.src` sits beside the file, the start script renders it into
+  `<file>` at every boot, whatever `RELX_REPLACE_OS_VARS` says, and the directory must
+  be writable. That keeps a literal cookie out of the file you keep.
+
+In every case the file the gateway reads holds the distribution cookie: where the
+start script renders it (the `.src` route, and the systemd package) the boot writes the
+real value of `${YUZU_GW_COOKIE}` into it, and in a plain container file you write it
+in yourself. Rendering rewrites the existing file in place, so the
+file keeps the owner and mode it already had; the unit's `UMask=0027` covers only files
+the gateway creates. Other local users could read the cookie from a file left readable.
+So the file and its `.orig` or `.src` copy must be owned by `yuzu-gw` with mode `0600`
+(or `0640`, group `yuzu-gw`). The render also needs `yuzu-gw` to own the file and its
+directory: a root-owned file makes the boot fail with a permission error. The packages
+give `yuzu-gw` the whole of `/opt/yuzu_gw`, so the service account controls that tree;
+write every file there as `yuzu-gw`. For the systemd package, for example (`vm.args` is
+the file you wrote and `/opt/yuzu_gw/custom` an example directory; adjust both):
+
+```bash
+sudo -u yuzu-gw sh -c 'umask 077 && mkdir -p /opt/yuzu_gw/custom && chmod 0700 /opt/yuzu_gw/custom && rm -f /opt/yuzu_gw/custom/vm.args && cat > /opt/yuzu_gw/custom/vm.args && chmod 0600 /opt/yuzu_gw/custom/vm.args' < vm.args
+# only if you keep a .src beside it:
+sudo -u yuzu-gw sh -c 'umask 077 && rm -f /opt/yuzu_gw/custom/vm.args.src && cat > /opt/yuzu_gw/custom/vm.args.src && chmod 0600 /opt/yuzu_gw/custom/vm.args.src' < vm.args.src
+```
+
+The `< vm.args` redirect is opened by your own shell, so the source file can stay where
+you wrote it; every file operation under `/opt/yuzu_gw` runs as `yuzu-gw`, and the new
+files are `yuzu-gw`-owned with mode `0600`. Never run a root command of any kind on any
+path under `/opt/yuzu_gw`, including an editor, `tee`, a shell redirect, `install`,
+`chown`, `chmod` or `cp`. A `.orig` the gateway creates on first boot is already owned
+by `yuzu-gw` with a mode limited by the unit's umask and needs no step; to tighten a
+mode later, run it as the owner, for example
+`sudo -u yuzu-gw chmod 0600 /opt/yuzu_gw/custom/vm.args.orig`.
+
+Then set `VMARGS_PATH=/opt/yuzu_gw/custom/vm.args`. Under systemd the unit
+(`deploy/systemd/yuzu-gateway.service`) reads `EnvironmentFile=-/etc/yuzu/gateway.env`,
+so add the line `VMARGS_PATH=/opt/yuzu_gw/custom/vm.args` there (or set
+`Environment=VMARGS_PATH=...` in a drop-in from `systemctl edit yuzu-gateway`), then
+run `sudo systemctl restart yuzu-gateway`. `VMARGS_PATH` is only a path, so a drop-in
+is fine for it, but never put `YUZU_GW_COOKIE` in a drop-in: drop-ins are
+world-readable. `YUZU_GW_COOKIE` belongs in `/etc/yuzu/gateway.env` (`root:yuzu-gw`,
+mode `0640`). In a container, mount the `.src` copy as a secret readable only by the
+gateway's user, into a directory that user can write (see the container bullet above).
+Keep the file out of version control.
+
+An upgrade never updates that file, so it also misses flags a later release adds. If
+you see more CPU during reconnect bursts, `+MHsbct 8` is the flag tied to it; the
+busy-wait flags showed nothing harmful in the measurements above.
 
 ### The upstream client
 
@@ -3553,13 +3752,13 @@ the listing is ignored and the registry stays empty until the agents
 re-register (the behaviour under "Without the reconcile" below). If the
 gateway's circuit breaker opened during the outage, the verdict is dropped while
 it is open; once the breaker has closed, the next verdict lists the agents again,
-and because the server does not know most of that batch the gateway replays every
-agent it holds (see "Several agents and a long outage" and "What starts a full
-replay" below).
-Restart the gateway to deploy this behaviour; the wire format is unchanged, so
-an old gateway with a new server, or a new gateway with an old server, still
-works (the old pairing simply keeps the behaviour described under "Without the
-reconcile" below).
+and the gateway replays the agents the verdict lists. If the server's route
+directory also lost those sessions and does not know most of that batch, the
+gateway replays every agent it holds (see "Several agents and a long outage" and
+"What starts a full replay" below).
+Restart the gateway to deploy this behaviour. It needs the server and the gateway
+of the same build: the server sets `directory_unknown_session_count` and the
+gateway reads it.
 
 **Upgrade day.** The server is upgraded first, so the server restart that ships
 this fix meets the old gateway, and agents behind it can read offline after that
@@ -3628,7 +3827,7 @@ do not.
 | gateway | WARN | `Registration replay aborted: circuit open (N agent(s) not yet re-proxied)` | The breaker opened while the drip was running. The queue is dropped; the agents come back on a later verdict once the breaker has closed (a breaker recovery replays nothing by itself since #5695). |
 | gateway | WARN | `Registration replay aborted: registry unavailable (N agent(s) not yet re-proxied)` | The gateway's registry process was down when the drip popped an entry, so nothing queued could be re-verified and the queue was dropped. This abort disconnects no agent. INFERRED from the code (not tested): a registry that died has lost its tables (see [Heartbeat admission](#heartbeat-admission)), so a later verdict finds no local session for these agents and counts them `not_local`; they are not listed again into the replay. They come back only through their own `NOT_FOUND` re-register path, which released v0.13.0 and v0.14.0-rc6 agents do not complete (see "Agent dependency" below). |
 | gateway | WARN | `Registration replay: <agent> failed: <reason>` | A replay `ProxyRegister` failed. It counts as a failure for the shared circuit breaker (see "Replay failures feed the shared circuit breaker" below). |
-| gateway | metric | `yuzu_gw_registration_replay_triggered_total{trigger="server_lost_state"}` rising | A heartbeat verdict showed that the server does not know most of the sessions of a batch, and the gateway replayed every agent this node holds (see "What starts a full replay" below). Expected once after a server restart. Rising again and again with the server up means the server keeps forgetting or refusing the replayed sessions: read the server's `ProxyRegister` lines. The `breaker` value of this label is no longer emitted (#5695): a breaker recovery replays nothing by itself. |
+| gateway | metric | `yuzu_gw_registration_replay_triggered_total{trigger="server_lost_state"}` rising | A heartbeat verdict reported (`directory_unknown_session_count`) that the server's route directory does not know most of the sessions of a batch, and the gateway replayed every agent this node holds (see "What starts a full replay" below). Expected once after the server's route directory lost its sessions (a database wipe, for example); a server restart with the database intact does not start one. Rising again and again with the server up means the server keeps forgetting or refusing the replayed sessions: read the server's `ProxyRegister` lines. The `breaker` value of this label is no longer emitted (#5695): a breaker recovery replays nothing by itself. |
 | gateway | metric | `yuzu_gw_heartbeat_coalesced_total` rising | Newer heartbeats of a session are replacing older buffered ones, one at a time. Expected during a server outage: heartbeats pile up between failed flushes and are merged, so the buffer stays at one entry per session. No action. The server's `yuzu_heartbeats_received_total{via="gateway"}` falls short of the number of heartbeats the agents sent for the same reason; that is not a loss of agents. |
 | gateway | metric | `yuzu_gw_upstream_notify_pending` non-zero | Stream-status notifications are held (#4632). Check the breaker first: while it is open the entries are held by design and this is the common case (the `Circuit breaker:` lines above, `yuzu_gw_upstream_circuit_transitions_total`, and `/readyz`). One entry is sent as the probe when it goes half open and the rest drain in first in first out order once the probe succeeds (OBSERVED on a rig: 10 held entries waited 55 to 59 s, the probe closed the breaker, and the pending gauge was back at 0 about 2 ms after the half open transition). If the breaker is closed and the gauge stays above 0 for longer than a connect burst, read `yuzu_gw_upstream_notify_inflight` (at most 10; a value stuck at 10 means the workers are slow or stuck) and `yuzu_gw_upstream_rpc_errors_total{rpc_name="notify_stream"}`, whose `code` label separates a timeout (the server is slow or frozen) from `encode` (a request that failed to encode in the gateway: local, no breaker effect), from `exception` (an exception out of the client or transport) and from a transport error. A short rise is normal during a cold `Subscribe` wave: the gauge counts held keys and falls as the 10 workers drain them first in first out (INFERRED from the code; OBSERVED on a rig: 100 ms samples peaked at 660 to 762 held keys for 1000 agents (the one event-level trace of a run measured a maximum of 989) and at 1850 and 1906 for 2000 agents, and the gauge was back at 0 within about 0.3 s of the last `Register`, so a one second scrape does not see such a burst and a faster sampler is needed). The 3 a.m. diagnostic with no other tooling is `sys:get_status(yuzu_gw_upstream)` from a remote shell on the node: the state is shown redacted, with `cb_state`, `notify_pending_len` (a count) and `notify_probe_held` (whether a probe is out), and no session ids or addresses (INFERRED from `format_status`, not run on a rig). An agent reconnect recovers one agent whose notification was lost; a held notification that can never be encoded does not hold the queue: as the half open probe it is evicted with a WARN, and with the breaker closed an ordinary worker loses it and logs `Failed to notify stream status` (see the `half_open -> open` row). Both gauges describe the current upstream client process only: after it restarts they start at 0, held entries are gone, and workers of the old process are not counted. |
 | gateway | metric | `yuzu_gw_upstream_notify_dropped_total{reason="at_capacity"}` rising | The pending store was at its cap and a notification for a new key was lost at admission (#4632): a new key is admitted only while the held keys plus the key of a half open probe in flight stay below `notify_pending_max`. Each lost notification can leave one agent acknowledged by the server but not dispatchable until it registers again. Find out why so many distinct keys are held (a connect storm with the breaker open, or a server that answers too slowly for the 10 workers), or raise `notify_pending_max` in the `yuzu_gw` section of `sys.config` (read at start; a gateway restart disconnects every agent it holds, see "Upgrade day" above). The series has no agent label, so the affected agents cannot be listed from the metric. The counter does not include a notification lost after admission (a failed or killed worker, or a gateway stop with entries held). A lost `DISCONNECTED` has a different effect from a lost `CONNECTED`: the agent is not undispatchable, it looks online. When the server was only paused, its registry kept listing the stopped agent as online (OBSERVED on the previous build: all 10 stopped agents were still online 20 minutes after the server resumed; a server restart rebuilds the registry and does not list them). Its route row stays routable until the 90 s lease expires (OBSERVED after a server kill and restart with the `DISCONNECTED` requests lost: 30 routable rows for 20 live agents 51 s after the restart, 20 routable and 10 without a lease at 141 s), and the server's route reaper tombstones it at about 5 minutes and deletes it at about 10 minutes (OBSERVED at 282 s and 582 s after the server resumed, on the previous build). A command sent to such an agent in the meantime goes to a stream that no longer exists (INFERRED). |
@@ -3763,21 +3962,30 @@ repeated `CONNECTED` notices for one reset connection at 5,500 agents). Now a
 recovery replays nothing, and the server's heartbeat verdict decides:
 
 - a verdict replays the sessions it names (`trigger="heartbeat"`);
-- a verdict that names at least half of the heartbeats of its batch, and at least
-  one session per 64 agents this node holds (at least 1, at most 16), or that the
-  server marked truncated (more than 4096 unknown), is evidence that the server
-  lost its state: the gateway then replays every agent it holds
-  (`trigger="server_lost_state"`, INFO line `Registration replay: the server does
-  not know N of the M session(s) of a heartbeat batch; replaying every agent`);
+- a verdict in which the server reports (`directory_unknown_session_count`) that its
+  route directory does not know at least half of the heartbeats of the batch, and at
+  least one session per 64 agents this node holds (at least 1, at most 16), or that
+  the server marked truncated while reporting at least one such session, is evidence
+  that the server lost its state: the gateway then replays every agent it holds
+  (`trigger="server_lost_state"`, INFO line `Registration replay: the route directory
+  does not know N of the M session(s) of a heartbeat batch; replaying every agent`).
+  A session the directory knows but that the answering replica has no local entry or
+  delivery path for is listed only so the gateway replays it. With several upstream
+  servers that is routine, so it is not counted and never starts a full replay;
 - no second full replay starts within 60 s of the end of the previous one (the
   named sessions are still replayed), so a server that keeps answering "unknown"
   costs at most one full replay a minute.
 
-After a server restart that lost its in-memory registry, every agent is unknown,
-so the first verdict that reaches the new server starts the full replay. At 5,000
-agents in the scale suite's `server_crash` case the replay of 4,500 sessions
-finished 13.2 s after the new server started (13.3 s before this change), with
-the breaker open during the outage.
+When the server's route directory has lost the sessions (a database wipe, for
+example), every agent is unknown, so the first verdict that reaches the server
+starts the full replay. A server restart with the database intact is different:
+its sessions are known to the directory but have no local entry, so they are only
+listed, and the gateway replays the listed ones (up to 4096 per verdict),
+never every agent at once. The figure below was measured in the scale suite's
+`server_crash` case before the full-replay trigger became the directory-unknown
+count (#9214) and has not been measured again: at 5,000 agents the replay of
+4,500 sessions finished 13.2 s after the new server started (13.3 s before that
+earlier change), with the breaker open during the outage.
 
 The gateway-side counters move as follows: `yuzu_gw_registration_replay_triggered_total{trigger="heartbeat"}`
 rises by one each time a verdict queued at least one agent,
@@ -5612,7 +5820,7 @@ that are actually emitted are listed.
 | `yuzu_gw_register_refused_total` | counter | `Register` calls the gateway edge refused before any upstream call because the agent id was empty or longer than 256 bytes (label `reason`, closed set `agent_id_length` and `unknown`; both created at 0 at start). No label is derived from agent data. |
 | `yuzu_gw_registration_replay_total` | counter | Total registration replay attempts by the drip, any outcome. The drip runs after the upstream circuit breaker recovers, and when a heartbeat verdict lists sessions the gateway still holds |
 | `yuzu_gw_registration_replay_queue_depth` | gauge | Agents still queued for registration replay, whether queued by a full replay or by a heartbeat verdict (0 = idle, label `node`). A non-zero value is normal while a replay runs: up to `upstream_replay_concurrency` (24) entries are replayed at once, each taking the `ProxyRegister` RPC time, so 5,000 agents at 50 ms per call take about 10 s, and a full replay counts every agent the node holds. A value that does not fall over longer than that points to a replay that is not draining (INFERRED). No alert rule ships for it. |
-| `yuzu_gw_registration_replay_triggered_total` | counter | Registration replays started, by `trigger` (`breaker` = the upstream recovered and every agent this node holds is queued for replay, unless a verdict-seeded drip is already queued, in which case the trigger is dropped, `heartbeat` = a heartbeat verdict listed sessions the server does not know and only those are replayed). Both series are created at 0 at start. |
+| `yuzu_gw_registration_replay_triggered_total` | counter | Registration replays started, by `trigger` (`breaker` = the upstream recovered and every agent this node holds is queued for replay, unless a verdict-seeded drip is already queued, in which case the trigger is dropped, `heartbeat` = a heartbeat verdict listed sessions to replay (ones the server does not know, or knows but this replica cannot deliver to) and only those are replayed). Both series are created at 0 at start. |
 | `yuzu_gw_heartbeat_unknown_truncated_total` | counter | `BatchHeartbeat` responses whose list of unknown sessions the server truncated at 4096. Sessions beyond the cap may be reported again by later heartbeats. Every occurrence is counted; the matching WARN is logged at most once per 60 s per heartbeat buffer process (the limit resets when that process restarts). |
 | `yuzu_gw_heartbeat_verdict_dropped_total` | counter | Session ids named by a heartbeat verdict that were not queued for replay (label `reason`, closed set: `malformed` = not a usable session id, `not_local` = this node does not hold the session, `circuit_open` = the upstream circuit breaker is open, `queue_full` = the replay queue is at its cap, or the upstream process already holds more than 100 unhandled messages so the ids were not handed to it; the cap bounds only verdict appends, not the walk of a full replay). Every reason is created at 0 at start. Ids already queued, or replayed within the session guard window, are not counted. |
 | `yuzu_gw_heartbeat_buffer_dropped_total` | counter | Heartbeat state the gateway's heartbeat buffer dropped instead of sending (label `reason`, closed set of six, all created at 0 at start: `buffer_full` = a heartbeat of a new session was dropped because the buffer held `max_heartbeat_buffer` sessions, or the oldest whole session was dropped because the buffer was still over `max_heartbeat_buffer_bytes` with no snapshot left to drop; `snapshot_oversize` = a single heartbeat larger than about 3 MiB was sent without its snapshot; `snapshot_evicted` = a retained snapshot was dropped, oldest first, because the buffer was over `max_heartbeat_buffer_bytes`; `heartbeat_oversize` = a heartbeat still larger than about 3 MiB after its snapshot was removed, or with more than 512 status tags, or with a status tag key or value over about 64 KiB or more than about 256 KiB of tag bytes in total (checked before the UTF-8 repair), was forwarded without its status tags; `heartbeat_invalid` = a heartbeat with a status tag that is not valid UTF-8 was forwarded with the invalid bytes replaced by replacement characters (the reason also counts tags removed because a tag was not a binary, and a heartbeat dropped for a bad or empty session id; see Heartbeat Batching); `chunk_rejected` = a single heartbeat the server rejected with a non-transient status was dropped). What is lost is older heartbeat state; for `heartbeat_oversize` the status tags of one heartbeat, for `heartbeat_invalid` only the invalid bytes, and for `chunk_rejected` one whole heartbeat. See [Heartbeat Batching](#heartbeat-batching). |

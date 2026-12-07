@@ -309,6 +309,7 @@ void clear_connection_fields(AgentSession& s) {
     s.stream = nullptr;
     s.server_context = nullptr;
     s.peer_cert_pem.clear(); // PR3 H-1: stream gone → nothing to sweep
+    s.stream_identity_bound = false; // ADR-3011: a gone stream proved nothing
     // PLAN item 5: a stream that's gone has nothing live to route a
     // dispatch-tagged command through, gateway or not — clear the
     // advertised-capability set alongside the other connection-lifetime
@@ -322,7 +323,7 @@ void clear_connection_fields(AgentSession& s) {
 std::shared_ptr<AgentSession>
 AgentRegistry::set_stream(const std::string& agent_id, AgentCommandStream* stream,
                           grpc::ServerContext* context, const std::string& peer_cert_pem,
-                          const std::string& session_id) {
+                          const std::string& session_id, bool identity_bound) {
     std::lock_guard lock(mu_);
     // The stream and the session id are published together, under this one mu_ hold. What can
     // throw runs before the stream pointer is stored, so a throw never leaves the session pointing
@@ -335,6 +336,7 @@ AgentRegistry::set_stream(const std::string& agent_id, AgentCommandStream* strea
         std::lock_guard slock(session->stream_mu);
         session->peer_cert_pem = peer_cert_pem; // PR3 H-1: for the revocation sweep
         session->stream = stream;
+        session->stream_identity_bound = identity_bound; // ADR-3011: with the stream, one hold
         session->server_context = context;
         session->last_activity_epoch_ms.store(
             std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -359,6 +361,7 @@ void AgentRegistry::detach_stream(const std::shared_ptr<AgentSession>& session,
             mine = true;
             own_context = session->server_context;
             session->stream = nullptr;
+            session->stream_identity_bound = false; // ADR-3011: unpublished with the stream
             session->gateway_wire_capabilities.clear();
         }
     }
@@ -390,6 +393,7 @@ void AgentRegistry::clear_stream(const std::string& agent_id) {
     {
         std::lock_guard slock(session->stream_mu);
         session->stream = nullptr;
+        session->stream_identity_bound = false; // ADR-3011
         session->server_context = nullptr;
         session->peer_cert_pem.clear(); // PR3 H-1: stream gone → nothing to sweep
     }
@@ -863,6 +867,26 @@ bool gateway_capability_missing(const AgentSession& session, yuzu::MetricsRegist
     return true;
 }
 
+/// ADR-3011 D4: a secret-bearing command is never queued for a gateway, never sent through the HA
+/// directory route and never written to a stream that did not prove the agent. Counted
+/// (`yuzu_server_secret_delivery_refused_total{reason}`) and logged naming the agent and the
+/// command id only, like `gateway_capability_missing` above, and tallied on the command
+/// (`ClassifiedCommand::secret_refusals`) so the dispatch site writes one aggregate audit row
+/// (docs/observability-conventions.md: a denied operation emits an audit event). A command with no
+/// secrets is never refused here. `reason` is `gateway_route` or `unbound_stream`.
+bool refuse_secret_route(const ClassifiedCommand& cmd, yuzu::MetricsRegistry& metrics,
+                         const std::string& agent_id, std::string_view reason) {
+    if (!carries_secrets(cmd.wire()))
+        return false;
+    metrics.counter("yuzu_server_secret_delivery_refused_total", {{"reason", std::string(reason)}})
+        .increment();
+    cmd.note_secret_refusal(); // the dispatch site audits ONE aggregate row from this tally
+    spdlog::warn("send: refusing to deliver secret-bearing command {} to agent {} ({})",
+                 ::yuzu::log_id_token(cmd.wire().command_id()), ::yuzu::log_id_token(agent_id),
+                 reason);
+    return true;
+}
+
 } // namespace
 
 namespace {
@@ -912,6 +936,7 @@ bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
                             const ClassifiedCommand& cmd, std::chrono::seconds deadline) {
     AgentCommandStream* stream = nullptr;
     grpc::ServerContext* context = nullptr;
+    bool identity_bound = false;
     {
         std::lock_guard slock(s.stream_mu);
         // #1004: prefer the gateway-pending path when `gateway_node` is set.
@@ -924,6 +949,10 @@ bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
         // black-hole where the command is Write()-en into the gateway's
         // Subscribe stream and never reaches the agent.
         if (!s.gateway_node.empty()) {
+            // ADR-3011 D4: the gateway terminates TLS and proxies the stream, so the server
+            // cannot see the agent's certificate; and the vendored proto would drop the field.
+            if (refuse_secret_route(cmd, metrics_, agent_id, "gateway_route"))
+                return false;
             // PLAN item 5: DENY, counted and logged, never silently downgraded —
             // checked under stream_mu, which already guards
             // gateway_wire_capabilities (set/cleared under the same lock).
@@ -943,9 +972,14 @@ bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
         }
         stream = s.stream;
         context = s.server_context;
+        // ADR-3011: read with the stream, in the same hold, so the flag judged is the flag of the
+        // connection written to.
+        identity_bound = s.stream_identity_bound;
     }
     if (!stream)
         return false;
+    if (!identity_bound && refuse_secret_route(cmd, metrics_, agent_id, "unbound_stream"))
+        return false; // before any Write: nothing reaches a stream that did not prove the agent
     // The write is bounded by cancelling the stream at the deadline, which ends a pending Write.
     // `context` is borrowed from the stream's handler, which cannot return while this thread holds
     // write_mu (detach_stream), and `guard` is destroyed before the caller releases it. A null
@@ -1016,6 +1050,9 @@ bool AgentRegistry::send_via_directory(const std::string& agent_id, const Classi
             session = it->second;
     }
     if (!session) {
+        // ADR-3011 D4: no local session means the directory route to another replica or a gateway.
+        if (refuse_secret_route(cmd, metrics_, agent_id, "gateway_route"))
+            return false;
         std::lock_guard glock(gw_pending_mu_);
         gw_pending_.push_back({agent_id, cmd.wire(), cluster_id});
         return true;
@@ -1041,6 +1078,10 @@ bool AgentRegistry::send_via_directory(const std::string& agent_id, const Classi
             slock.unlock(); // send_to takes write_mu, then stream_mu
         return send_to(agent_id, cmd);
     }
+    // ADR-3011 D4: a local session with no stream and no gateway has no path that proves the
+    // agent; the queue below would hand the command to a gateway.
+    if (refuse_secret_route(cmd, metrics_, agent_id, "gateway_route"))
+        return false;
     std::lock_guard glock(gw_pending_mu_);
     gw_pending_.push_back({agent_id, cmd.wire(), cluster_id});
     return true;
@@ -1114,6 +1155,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // example
         {"example.ping", "Returns a 'pong' response"},
         {"example.echo", "Echoes back the supplied message parameter"},
+        {"example.secret_check", "Reports whether the secret named by the secret_ref parameter was delivered to this call, and its length; never the value (reference consumer of per-command secret delivery)"},
         // update_source_trust
         {"update_source_trust.sources",
          "Package and update-source trust posture, facts only: Linux apt sources (one-line and "
@@ -1174,17 +1216,37 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "repeat with the cursor row until a slice answers without one, and read the coverage row "
          "(an empty result is never confusable with a partial or failed one); a busy answer has "
          "neither and does not end the search. Linux, macOS and "
-         "Windows (fixed volumes; the product filter is Windows only); read-only, on by default, "
-         "AdminOrApproval; stored results are "
+         "Windows (fixed volumes only; the product filter is Windows only; folders are walked, except that a whole-volume search by an elevated agent of an "
+         "NTFS volume, on a device with no seek penalty on a reported bus other than USB, FireWire, SD or MMC, reads "
+         "the volume's NTFS file records: matches then come in record order, not path order, names are listed "
+         "whatever the folders' access lists say only while SeBackupPrivilege is enabled on the agent's token, "
+         "what cannot be named is only counted, in gaps_dropped, and the pattern is matched against the one "
+         "name a file record carries, so a file is not found through another of its hard-link names and a "
+         "complete answer, empty or not, does not list a file whose only matching name is a hard link other "
+         "than its record's own name); "
+         "read-only, on by default, AdminOrApproval; stored results are "
          "readable only with Forensics:Read; busy, device_busy (the device is under load: retry "
          "after a pause with the same cursor, or with the new one when the answer carries one), "
          "timed_out, rejected, no_progress retryable "
-         "on the same cursor; bad_cursor, max_slices, mount_table_changed, bad_version, "
-         "bad_product, filter_kinds, product_unsupported terminal; each slice "
+         "on the same cursor; source_changed (Windows: the same mounts, but the search now uses the other of the "
+         "walk and the file records) is retryable too: repeat the previous cursor after a pause; bad_cursor, "
+         "max_slices, mount_table_changed, ntfs_read_failed, bad_version, bad_product, filter_kinds, product_unsupported terminal; each slice "
          "is its own dispatch, and a non-admin on the supervised MCP tier needs ONE approval "
          "for the whole search (the first slice spends it, later slices that carry the cursor "
          "ride it for 24 hours, or until the approval's 7-day lifetime ends, whichever comes "
          "first)"},
+        {"file_search.package_files",
+         "Where the files of one installed package are, from the dpkg and rpm databases of one "
+         "device: the package's instances, then the size, time and extents of each listed regular "
+         "file; files are opened and never read and no file content is read or hashed; links are "
+         "counted, never followed (the merged-usr alias, accepted by its link text, aside). One "
+         "package name per call; Linux only, macOS and Windows answer unsupported. A cut answer "
+         "names next_offset: repeat with offset and the answer's list digest (list_changed: restart "
+         "at offset 0). Read the coverage row; each answer's verdict is its own. Read-only, on by "
+         "default, "
+         "AdminOrApproval, one approval per call; stored results are readable only with "
+         "Forensics:Read; busy, device_busy, timed_out, rejected, internal_error, pkgdb:busy and any "
+         "<source>:timeout, <source>:locked or <source>:changed_during_read are retryable"},
         // status
         {"status.version", "Agent version, build number, and git commit hash"},
         {"status.info", "Platform OS, architecture, and hostname"},
@@ -1316,6 +1378,9 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"certificates.list", "List certificates in system stores"},
         {"certificates.details", "Get details for a certificate by thumbprint"},
         {"certificates.delete", "Delete a certificate by thumbprint from a given store"},
+        {"certificates.discover", "Discover every certificate in the OS stores of a device, with every decoded data point"},
+        {"certificates.protocols", "Report the protocols a device is configured to speak and the certificate each service is configured to present"},
+        {"certificates.scan", "Scan the likely locations of a device for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries keystore passwords none, empty and changeit only; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
         // event_logs
         {"event_logs.errors", "Recent error events from a specified log"},
         {"event_logs.query", "Search events by keyword"},

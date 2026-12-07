@@ -158,6 +158,8 @@ using MountKeep = std::function<bool(const shared::MountEntry&)>;
 /// failed hop), the enumeration of one directory (readdir and the stat of an untyped entry) and the
 /// open of a match's leaf. No visitor, matcher, clock or row code runs inside it, so what a caller
 /// holds around a lookup (the Linux plugin raises one thread capability there) covers lookups only.
+/// One exception in kind: a paged listing (list_page) asks its stop hook, which is the walker's clock and
+/// row-cap code, inside the enumeration. The search leg, the only leg with a wrapper, does not page.
 using AroundLookup = std::function<void(const std::function<void()>& lookup)>;
 
 /// Called with the descriptor of a match's leaf and its fstat, while the leaf is open and after
@@ -185,6 +187,8 @@ struct SearchLeg {
     /// What `path` is when reached from "/" with no link followed at any component.
     std::function<RootState(const std::string& path)> root_state;
 };
+
+inline constexpr std::size_t kStopPollNames = 1024; // names between two asks of a paged listing's stop hook
 
 namespace posix_detail {
 
@@ -374,8 +378,29 @@ struct PosixFsOptions {
     ReadDirFn read_dir;           // test seam; empty = readdir(3)
 };
 
+/// The creation time of an open descriptor in whole seconds, where the OS reports one: macOS always does;
+/// Linux does through statx when the filesystem records it (struct stat has no such field there). A zero is the
+/// OS saying it does not know, and nothing else is ever put in its place.
+[[nodiscard]] inline std::optional<std::int64_t> birth_seconds(int fd, const struct stat& st) noexcept {
+#if defined(__APPLE__)
+    (void)fd;
+    if (st.st_birthtimespec.tv_sec > 0)
+        return static_cast<std::int64_t>(st.st_birthtimespec.tv_sec);
+#elif defined(__linux__)
+    (void)st;
+    struct statx sx {};
+    if (::statx(fd, "", AT_EMPTY_PATH, STATX_BTIME, &sx) == 0 && (sx.stx_mask & STATX_BTIME) != 0 && sx.stx_btime.tv_sec > 0)
+        return static_cast<std::int64_t>(sx.stx_btime.tv_sec);
+#else
+    (void)fd;
+    (void)st;
+#endif
+    return std::nullopt;
+}
+
 /// The stamp of an open descriptor, for fs_read::stamped_chunk: device, inode, size, modification time and
-/// status-change time (ctime). What the stamp cannot see is in fs_read.hpp. nullopt when fstat fails.
+/// status-change time (ctime), and the creation time where the OS reports one (information only: it is out of
+/// the stamp's equality). What the stamp cannot see is in fs_read.hpp. nullopt when fstat fails.
 [[nodiscard]] inline std::optional<fs_read::FileStamp> content_stamp(int fd) {
     struct stat st {};
     if (::fstat(fd, &st) != 0)
@@ -385,7 +410,7 @@ struct PosixFsOptions {
     return fs_read::FileStamp{posix_detail::device_of(st), static_cast<std::uint64_t>(st.st_ino),
                               static_cast<std::uint64_t>(st.st_size), static_cast<std::int64_t>(mt.tv_sec),
                               static_cast<std::int64_t>(mt.tv_nsec), static_cast<std::int64_t>(ct.tv_sec),
-                              static_cast<std::int64_t>(ct.tv_nsec)};
+                              static_cast<std::int64_t>(ct.tv_nsec), birth_seconds(fd, st)};
 }
 
 class PosixFs {
@@ -421,12 +446,21 @@ public:
     /// whole directory through a PageSelector, so memory is bounded by `cap` and only the names that can still
     /// enter the page are typed (a name that cannot is never stat'ed). Acquisition, the directory's identity
     /// (device and inode of the OPENED directory, which is never 0) and the error rules are list()'s.
-    [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap) const {
+    ///
+    /// `stop` (may be empty) is asked on the first name and then every kStopPollNames names of the enumeration, wanted
+    /// or not (a name that is not wanted costs no stat, so the poll is what bounds a long run of them). A true answer
+    /// abandons the page: the result is `interrupted`, nothing else. A non-empty directory of fewer names is asked
+    /// once; an empty one is never asked.
+    [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
+                                       const std::function<bool()>& stop) const {
         PageSelector page(floor, cap);
         ListResult out;
+        bool interrupted = false;
         enumerate(dir, (std::numeric_limits<std::size_t>::max)(), out,
                   [&page](std::string_view name) { return page.wants(name); },
-                  [&page](DirEntry&& de) { page.add(std::move(de)); });
+                  [&page](DirEntry&& de) { page.add(std::move(de)); }, &stop, &interrupted);
+        if (interrupted)
+            return interrupted_page();
         if (out.error)
             return out;
         ListResult selected = page.finish();
@@ -556,8 +590,10 @@ private:
     // The listing both list() and list_page() are: acquire `dir` hop by hop, read the identity of the opened
     // directory (a listing without a device is not one), then type every entry `wanted` names and hand it to
     // `take`. A failure leaves `out.error` set (and `out.cause` for an open that failed) and no entries.
+    // `stop` and `interrupted` come together (list() passes neither): see list_page.
     template <class Wanted, class Take>
-    void enumerate(const std::string& dir, std::size_t cap, ListResult& out, Wanted&& wanted, Take&& take) const {
+    void enumerate(const std::string& dir, std::size_t cap, ListResult& out, Wanted&& wanted, Take&& take,
+                   const std::function<bool()>* stop = nullptr, bool* interrupted = nullptr) const {
         const Acquired a = acquire(dir);
         if (!a.opened()) {
             out.error = true;
@@ -577,9 +613,14 @@ private:
 
         const int fd = a.fd();
         bool untyped = false;
+        std::size_t names = 0;
         shared::DirWalkResult walked;
         guarded([&] {
             walked = shared::walk_dir_capped(a.get(), cap, [&](const struct dirent* e) {
+                if (stop != nullptr && *stop && names++ % kStopPollNames == 0 && (*stop)()) {
+                    *interrupted = true;
+                    return false;
+                }
                 if (!wanted(std::string_view{e->d_name}))
                     return true;
                 if (const auto type = classify_dirent(fd, dir, *e, mounts_, log_)) {
@@ -793,8 +834,9 @@ read_mount_entries_stream(const ReadChunk& read_chunk, const MountKeep& keep,
     const auto fs = std::make_shared<const PosixFs>(network_mounts, std::move(on_access));
     FsOps ops;
     ops.list = [fs](const std::string& dir, std::size_t cap) { return fs->list(dir, cap); };
-    ops.list_page = [fs](const std::string& dir, const ListFloor& floor, std::size_t cap) {
-        return fs->list_page(dir, floor, cap);
+    ops.list_page = [fs](const std::string& dir, const ListFloor& floor, std::size_t cap,
+                         const std::function<bool()>& stop) {
+        return fs->list_page(dir, floor, cap, stop);
     };
     ops.open_file = [fs](const std::string& path) { return fs->open_file(path); };
     ops.now = [] { return std::chrono::steady_clock::now(); };

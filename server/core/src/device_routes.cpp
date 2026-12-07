@@ -9,6 +9,7 @@
 
 #include "authz_model.hpp"            // authz::VisibleSet / authz::in_scope
 #include "live_model.hpp"             // the ONE live-read kind table + parsers (pure; #2146)
+#include "live_outcome.hpp"           // the closed label sets of the two live-card counters
 #include "http_route_sink.hpp"
 #include "rest_a4_envelope_http.hpp"  // detail::a4_denial
 #include "rest_audit.hpp"             // detail::emit_behavioral_audit (Sec-Audit-Failed, #1647)
@@ -18,6 +19,7 @@
 #include <cctype>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -45,6 +47,19 @@ bool matches(const DeviceRow& d, const std::string& q) {
 }
 
 using yuzu::server::live::LiveKind;
+
+// Count one bounded live-card signal. `value` is a member of a closed set the caller built from
+// live_outcome.hpp, never caller text. Observability must never fail a request, and a null
+// registry (no metrics wired) counts nothing.
+void count_live_signal(yuzu::MetricsRegistry* metrics, const char* metric, const char* label,
+                       std::string_view value) noexcept {
+    if (metrics == nullptr)
+        return;
+    try {
+        metrics->counter(metric, {{label, std::string(value)}}).increment();
+    } catch (...) { // NOLINT(bugprone-empty-catch)
+    }
+}
 
 // An htmx out-of-band swap that fills a card count-badge / KPI tile already in the DOM.
 // `cls` matches the placeholder element's class so styling survives the swap.
@@ -474,7 +489,8 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
     };
     // `kind` is already validated against the allowlist before this is called.
     // `command_id2` carries the optional secondary dispatch (process_tree's
-    // connections); empty when the kind has no join.
+    // connections); empty when the kind has no join. The 700 ms re-poll delay below is an
+    // input of the alert YuzuLiveResultRecordLookupDegraded's bound (see kMaxAttempts).
     auto live_pending = [url_enc](const std::string& command_id, const std::string& command_id2,
                                   const std::string& agent_id, const std::string& kind, int attempt) {
         std::string u = "/fragments/device/live/result?command_id=" + url_enc(command_id) +
@@ -514,14 +530,20 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
                                                               req, ceiling_probe);
         if (out.admitted()) return true;
         using Result = yuzu::server::live::LiveCeilingDecision::Result;
-        if (out.result == Result::kNoVerdict)
+        if (out.result == Result::kNoVerdict) {
+            // No audit row and no other metric records this refusal: it is server-global
+            // (an unwired ceiling function or a kind with no pair), keyed by nothing the caller
+            // chose, so the counter carries only the surface.
+            count_live_signal(metrics_, yuzu::server::live::kLiveCeilingNoVerdictMetric, "surface",
+                              "dashboard");
             note(res, "Live device query unavailable on this server.");
-        else if (out.refusal == ScopedGateOutcome::Denied)
+        } else if (out.refusal == ScopedGateOutcome::Denied) {
             note(res, "This service token may not read this: the <b>ITServiceOwner</b> role "
                       "does not grant it, so nothing was sent.");
-        else
+        } else {
             note(res, "The service token's authority could not be checked just now, so nothing "
                       "was sent. Try again shortly.");
+        }
         return false;
     };
 
@@ -630,11 +652,15 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // Only THIS kind's plugin commands are pollable here, only for the named
         // agent — narrows what a guessed/stolen command_id can read via this route.
         // The optional secondary id must match the kind's secondary plugin prefix.
-        if (id.empty() || command_id.size() > 64 || !command_id.starts_with(lk->plugin + "-")) {
+        // A command id is `<plugin>-<hex>`: only [A-Za-z0-9_-]. A NUL or invalid UTF-8 byte would
+        // make the record read fail inside PostgreSQL and count as a degraded store, so it is
+        // refused here (the existing 400) before any lookup.
+        if (id.empty() || command_id.size() > 64 || !command_id_chars_ok(command_id) ||
+            !command_id.starts_with(lk->plugin + "-")) {
             res.status = 400; res.set_content("bad request", "text/plain"); return;
         }
         if (!command_id2.empty() &&
-            (lk->plugin2.empty() || command_id2.size() > 64 ||
+            (lk->plugin2.empty() || command_id2.size() > 64 || !command_id_chars_ok(command_id2) ||
              !command_id2.starts_with(lk->plugin2 + "-"))) {
             res.status = 400; res.set_content("bad request", "text/plain"); return;
         }
@@ -653,13 +679,41 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // command id it supplies here is not read (the tree renders without it, as the run arm
         // serves it).
         const bool secondary_allowed = ceiling.secondary_omit.empty();
-        if (!responses_fn_) {
+        if (!responses_fn_ || !command_record_fn_) {
             note(res, "Live device query unavailable on this server.");
             return;
         }
+        // The server's own dispatch record of a command id must bind BOTH the plugin and the action
+        // of this kind before any stored row of that id is read. The id prefix above is a string
+        // the caller supplied, and a stored row carries only its plugin, so on their own they let
+        // a session whose ceiling holds one kind of a plugin read another command of the same
+        // plugin (echo/status holds, echo/sql output read) if it knew the id. Fail CLOSED: a miss,
+        // a degraded read, a record with no action (written before the action was recorded) and
+        // any mismatch all read no row, and the caller sees the same pending/timeout card as for a
+        // command with no rows yet, so the answer is no oracle for which ids exist.
+        // The verdict is the ONE shared `decide_poll_record_bind` (response_provenance.hpp); this
+        // surface passes `NoOwnerCheck{}` (it binds the plugin and the action only; the owner
+        // bind is a later PR).
+        const auto record_binds = [this](const std::string& cid, const std::string& plugin,
+                                         const std::string& action) -> bool {
+            const auto verdict = yuzu::server::decide_poll_record_bind(
+                command_record_fn_, cid, plugin, action, yuzu::server::NoOwnerCheck{});
+            // Only a degraded read is counted: a miss or a mismatch would signal which command
+            // ids exist. The reason is mapped onto the closed label set.
+            if (!verdict.degrade_reason.empty())
+                count_live_signal(metrics_, yuzu::server::live::kLiveRecordLookupDegradedMetric,
+                                  "reason",
+                                  yuzu::server::live::record_lookup_degrade_label(
+                                      verdict.degrade_reason));
+            return verdict.bound;
+        };
+        const bool primary_bound = record_binds(command_id, lk->plugin, lk->action);
         // Poll budget: hashing every running binary (processes/list_tree) can
         // take longer than a warehouse query, so allow more attempts before
-        // declaring a timeout (~28s at 700ms cadence).
+        // declaring a timeout (~28s at 700ms cadence). The bound of the alert
+        // YuzuLiveResultRecordLookupDegraded (docs/prometheus/yuzu-alerts.yml) is sized from
+        // this cap, the 700 ms delay in the poll note above and the eager card list in
+        // device_ui.cpp: revisit it if any of the three changes.
         constexpr int kMaxAttempts = 40;
         int attempt = 1;
         if (req.has_param("n")) {
@@ -669,7 +723,8 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // so iterating the temporary directly would dangle (use-after-free). #1634: the
         // read is scoped to `id` AT THE STORE SEAM (responses_fn_ passes
         // ResponseQuery{.agent_id}); the post-filter below is defense-in-depth.
-        const auto rows = responses_fn_(command_id, id);
+        const auto rows = primary_bound ? responses_fn_(command_id, id)
+                                        : std::vector<DexAgentResponse>{};
         const DexAgentResponse* with_output = nullptr;
         const DexAgentResponse* terminal = nullptr; // SUCCESS or any failure terminal
         for (const auto& r : rows) {
@@ -687,7 +742,10 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // without it (own local outlives the loop below, like `rows`).
         std::string output2;
         std::vector<DexAgentResponse> rows2;
-        if (!command_id2.empty() && secondary_allowed) {
+        // A secondary whose record does not bind the kind's second pair is not joined; the primary
+        // still renders without it.
+        if (!command_id2.empty() && secondary_allowed &&
+            record_binds(command_id2, lk->plugin2, lk->action2)) {
             rows2 = responses_fn_(command_id2, id);
             for (const auto& r : rows2)
                 if (r.agent_id == id && r.plugin == lk->plugin2 && !r.output.empty() &&

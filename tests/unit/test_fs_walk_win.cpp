@@ -5,12 +5,15 @@
  *   - Every OS: the pure decisions of fs_walk_win.hpp over plain values: the lossless name conversion, the path
  *     forms, the fixed-volume rule, the record-type rule, the directory-record parser and the listing built
  *     from it (cap, truncation, order, a malformed batch), the FILETIME conversion and the ranged-read
- *     loop. No Windows header, no filesystem, no clock.
+ *     loop, the bare-drive-root rule and the choice of open a listing takes. No Windows header, no filesystem,
+ *     no clock.
  *   - Windows only: the real leg over a real salted temporary tree (a junction, a symbolic link,
- *     non-ASCII and unpaired-surrogate names, a capped listing, ranged reads, change detection). The
- *     no-reparse guarantee is a property of the kernel's name resolution, so it can only be shown against
- *     a real junction; every race is staged in explicit steps (list, then replace, then the second call),
- *     never by timing.
+ *     non-ASCII and unpaired-surrogate names, a capped listing, ranged reads, change detection), and the root
+ *     of the temporary directory's own drive. The listing cases only list it (one listing per hop); the
+ *     root-handle and not-a-file cases also open it, and try file opens on it. Nothing is created at a
+ *     root. The no-reparse guarantee is a property of the kernel's name resolution, so it can only be
+ *     shown against a real junction; every race is staged in explicit steps (list, then replace, then the
+ *     second call), never by timing.
  *
  * PROVENANCE. SYNTHETIC: the fixtures in this file are built here, and no test loads a capture. Every
  * directory batch below is built in the test to the documented FILE_ID_BOTH_DIR_INFO layout (the offsets
@@ -35,10 +38,19 @@
  *  - opening a file by its joined path (a path-resolving open) fails the junction cases on Windows: the
  *    junction would be followed and the secret under its target opened.
  *  - dropping the size or last-write comparison from unchanged() fails the resize and rewrite cases.
+ *  - skipping the volume_is_fixed gate on the root branch of a listing fails the which-open truth table on
+ *    every OS and the root case on Windows (a not-fixed or unknown drive must refuse its root).
+ *  - refusing a bare root in a listing fails the root-listing and root-page cases; opening a root by the
+ *    below-root route (the relative open) fails the same cases, since that open refuses a root.
+ *  - treating a bare root as a file fails the root-is-not-a-file case: the three file opens must refuse it.
+ *  - deleting any one of the three checks on the bare root's own handle (the query succeeded, it is a
+ *    directory, it is not a reparse point) from root_attributes_accepted fails the case that names it: a
+ *    root that is a reparse point or a plain file would be listed, or a failed query would be trusted.
  */
 #include <catch2/catch_test_macros.hpp>
 
 #include <fs_walk_win.hpp>
+#include <win_no_reparse_open.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -263,14 +275,21 @@ TEST_CASE("component_legs_win: GetDriveTypeW's answer is fixed, not fixed, or un
     }
 }
 
+// `C:/` followed by a NUL byte: four bytes, built with an explicit length, outside any macro argument.
+constexpr char kRootWithNulBytes[] = {'C', ':', '/', '\0'};
+constexpr std::string_view kRootWithNul{kRootWithNulBytes, sizeof kRootWithNulBytes};
+
 TEST_CASE("component_legs_win: the drive of a walk path and the per-open fixed-volume gate",
           "[component_inventory][fs_win]") {
     CHECK(drive_of_walk_path("C:/Program Files") == 'C');
     CHECK(drive_of_walk_path("e:/Apps/lib.dll") == 'E'); // upper case: the shell asks about `E:\`
-    for (const char* none : {"", "C:/", "C:", "/opt/app", "app", "//srv/share/x", "C:\\Program Files"}) {
+    CHECK(drive_of_walk_path("C:/") == 'C');             // a bare root names its drive, so the gate judges it
+    CHECK(drive_of_walk_path("c:/") == 'C');
+    for (const char* none : {"", "C:", "/opt/app", "app", "//srv/share/x", "C:\\Program Files"}) {
         INFO("path: " << none);
         CHECK_FALSE(drive_of_walk_path(none).has_value());
     }
+    CHECK_FALSE(drive_of_walk_path(kRootWithNul).has_value());
 
     // The gate the shell runs before every directory open and every file open: only `fixed` passes, and
     // it asks about the path's own drive, every time it is called.
@@ -561,6 +580,70 @@ TEST_CASE("fs_walk_win: list_page_from_batches selects a sorted page above a flo
           std::vector<std::string>{wtf8_from_utf16(std::u16string{u'x', char16_t{0xD800}})});
 }
 
+TEST_CASE("fs_walk_win: a name a page cannot take is not built into an entry; a name it can take is",
+          "[fs_walk][fs_win][interrupted]") {
+    const std::string b = batch({Rec{u"a"}, dot(u"."), Rec{u"b"}, Rec{u"c"}, Rec{u"d"}, Rec{u"e"}});
+    const auto decode = [&b](const PageSelector& page, std::vector<std::string>& built) {
+        return decode_dir_batch(
+            bytes_of(b),
+            [&built](DirEntry&& e) {
+                built.push_back(e.name);
+                return true;
+            },
+            [&page](std::string_view name) { return page.wants(name); });
+    };
+
+    // Floor "c", exclusive: a, b and c are not decoded into entries; d and e are. The chain is followed to its end
+    // past the refused records.
+    std::vector<std::string> built;
+    CHECK(decode(PageSelector({"c", false}, 4), built) == BatchResult::more);
+    CHECK(built == std::vector<std::string>{"d", "e"});
+
+    // Positive control: with no floor every name is built, the dot entry still is not.
+    built.clear();
+    CHECK(decode(PageSelector({}, 9), built) == BatchResult::more);
+    CHECK(built == std::vector<std::string>{"a", "b", "c", "d", "e"});
+
+    // A full page (cap 2, three kept) refuses names above its largest kept one: d and e are refused, a to c are not.
+    // A malformed record after refused ones is still malformed.
+    PageSelector full({}, 2);
+    for (const char* n : {"a", "b", "c"})
+        full.add(DirEntry{n, Type::file});
+    built.clear();
+    CHECK(decode(full, built) == BatchResult::more);
+    CHECK(built == std::vector<std::string>{"a", "b", "c"});
+    std::string torn = b;
+    torn.resize(torn.size() - 8);
+    CHECK(decode_dir_batch(bytes_of(torn), [](DirEntry&&) { return true; },
+                           [](std::string_view) { return false; }) == BatchResult::malformed);
+}
+
+TEST_CASE("fs_walk_win: list_page_from_batches asks the stop hook before every batch and a true answer is an "
+          "interrupted page",
+          "[fs_walk][fs_win][interrupted]") {
+    const auto source = [] { return serve({batch({Rec{u"a"}}), batch({Rec{u"b"}}), batch({Rec{u"c"}})}); };
+    int asked = 0;
+    // Positive control: a hook that never fires leaves the page whole; it is asked before each of three batches and
+    // before the end-of-directory answer.
+    const ListResult whole = list_page_from_batches(source(), {}, 9, [&asked] {
+        ++asked;
+        return false;
+    });
+    CHECK_FALSE(whole.interrupted);
+    CHECK(names_of(whole) == std::vector<std::string>{"a", "b", "c"});
+    CHECK(asked == 4);
+
+    // Firing on the third ask abandons the page after two batches: no entries, no error, no truncation.
+    asked = 0;
+    const ListResult cut = list_page_from_batches(source(), {}, 9, [&asked] { return ++asked == 3; });
+    CHECK(cut.interrupted);
+    CHECK_FALSE(cut.error);
+    CHECK_FALSE(cut.truncated);
+    CHECK(cut.entries.empty());
+    CHECK(asked == 3);
+    CHECK(list_page_from_batches(source(), {}, 9, {}).entries.size() == 3); // an empty hook is never asked
+}
+
 TEST_CASE("fs_walk_win: a malformed batch or a failed source is a page error with no entries", "[fs_walk][fs_win]") {
     ListResult bad = list_page_from_batches(serve({batch({Rec{u"a"}}), std::string(10, 'x')}), {}, 8);
     CHECK(bad.error);
@@ -568,6 +651,112 @@ TEST_CASE("fs_walk_win: a malformed batch or a failed source is a page error wit
     bad = list_page_from_batches(serve({batch({Rec{u"a"}}), batch({Rec{u"b"}})}, 1), {}, 8);
     CHECK(bad.error);
     CHECK(bad.entries.empty());
+}
+
+TEST_CASE("fs_walk_win: the no-reparse opener's drive letter is an ASCII letter", "[fs_walk][fs_win]") {
+    for (const wchar_t c : {L'A', L'Z', L'a', L'z'}) {
+        INFO("letter " << static_cast<unsigned>(c));
+        CHECK(yuzu::win::is_drive_letter(c));
+    }
+    // The characters just outside each range, a digit, the separators, NUL and two letters that only look
+    // like ASCII ones (Cyrillic A, fullwidth A).
+    for (const wchar_t c : {L'@', L'[', L'`', L'{', L'1', L'/', L':', L'\0', wchar_t{0x0410}, wchar_t{0xFF21}}) {
+        INFO("non-letter " << static_cast<unsigned>(c));
+        CHECK_FALSE(yuzu::win::is_drive_letter(c));
+    }
+}
+
+TEST_CASE("fs_walk_win: a volume root's own handle is accepted only as a directory that is not a reparse point",
+          "[fs_walk][fs_win]") {
+    using yuzu::win::root_attributes_accepted;
+    constexpr std::uint32_t kDirectory = 0x10;    // FILE_ATTRIBUTE_DIRECTORY
+    constexpr std::uint32_t kReparsePoint = 0x400; // FILE_ATTRIBUTE_REPARSE_POINT
+    constexpr std::uint32_t kArchive = 0x20;      // FILE_ATTRIBUTE_ARCHIVE, a plain file
+    CHECK(root_attributes_accepted(true, kDirectory));
+    CHECK_FALSE(root_attributes_accepted(true, kDirectory | kReparsePoint)); // a junction or mount point
+    CHECK_FALSE(root_attributes_accepted(true, kArchive));                   // not a directory
+    CHECK_FALSE(root_attributes_accepted(true, 0));
+    CHECK_FALSE(root_attributes_accepted(false, kDirectory)); // the attribute query failed
+}
+
+TEST_CASE("fs_walk_win: a bare drive root is exactly X:/", "[fs_walk][fs_win]") {
+    static_assert(is_drive_root_walk_path("C:/"));
+    static_assert(!is_drive_root_walk_path("C:/x"));
+    for (const std::string_view root : {std::string_view{"C:/"}, std::string_view{"c:/"}, std::string_view{"Z:/"}}) {
+        INFO("root: " << root);
+        CHECK(is_drive_root_walk_path(root));
+    }
+    const std::string_view not_roots[] = {
+        "", "C:", "C:/x", "/", "C:\\", "1:/", "C://", ":/", "C:/Program Files", "//srv/share", kRootWithNul};
+    for (const std::string_view p : not_roots) {
+        INFO("path of " << p.size() << " bytes: " << p);
+        CHECK_FALSE(is_drive_root_walk_path(p));
+    }
+}
+
+TEST_CASE("fs_walk_win: the per-open gate asks about a bare root's own drive on every call", "[fs_walk][fs_win]") {
+    std::vector<char> asked;
+    DriveClass answer = DriveClass::fixed;
+    const DriveClassTest test = [&](char d) {
+        asked.push_back(d);
+        return answer;
+    };
+    CHECK(volume_is_fixed("c:/", test));
+    answer = DriveClass::not_fixed;
+    CHECK_FALSE(volume_is_fixed("c:/", test));
+    answer = DriveClass::unknown;
+    CHECK_FALSE(volume_is_fixed("c:/", test));
+    CHECK(asked == std::vector<char>{'C', 'C', 'C'});
+
+    asked.clear();
+    CHECK_FALSE(volume_is_fixed(kRootWithNul, test)); // not a root: refused without asking
+    CHECK(asked.empty());
+}
+
+TEST_CASE("fs_walk_win: the walker joins a name under a drive root with one separator", "[fs_walk][fs_win]") {
+    CHECK(walk_detail::join("C:/", "Users") == "C:/Users");
+    CHECK(walk_detail::join("C:/Users", "Public") == "C:/Users/Public");
+}
+
+TEST_CASE("fs_walk_win: which open a listing takes", "[fs_walk][fs_win]") {
+    std::vector<char> asked;
+    DriveClass answer = DriveClass::fixed;
+    const DriveClassTest test = [&](char d) {
+        asked.push_back(d);
+        return answer;
+    };
+
+    // A fixed drive: a bare root is opened as the root, anything below it relative to it; the drive asked
+    // about is the path's own, once per call.
+    CHECK(dir_open_of("C:/", test) == DirOpen::volume_root);
+    CHECK(dir_open_of("c:/", test) == DirOpen::volume_root);
+    CHECK(asked == std::vector<char>{'C', 'C'});
+    asked.clear();
+    CHECK(dir_open_of("C:/Program Files", test) == DirOpen::below_root);
+    CHECK(asked == std::vector<char>{'C'});
+
+    // A drive that is not fixed, or whose type cannot be told, refuses a root and a path below it alike,
+    // after asking once.
+    for (const DriveClass c : {DriveClass::not_fixed, DriveClass::unknown}) {
+        answer = c;
+        for (const char* path : {"C:/", "C:/Program Files"}) {
+            asked.clear();
+            INFO("path: " << path);
+            CHECK(dir_open_of(path, test) == DirOpen::refused);
+            CHECK(asked == std::vector<char>{'C'});
+        }
+    }
+
+    // A spelling that is neither a root nor a path below one is refused without asking.
+    answer = DriveClass::fixed;
+    asked.clear();
+    for (const std::string_view path : {std::string_view{""}, std::string_view{"C:"}, std::string_view{"/"},
+                                        std::string_view{"//srv/share/x"}, std::string_view{"C:\\x"},
+                                        std::string_view{"C:/x\xFF"}, kRootWithNul}) {
+        INFO("path of " << path.size() << " bytes");
+        CHECK(dir_open_of(path, test) == DirOpen::refused);
+    }
+    CHECK(asked.empty());
 }
 
 // ---- Windows only: the real leg over a real tree ----
@@ -997,7 +1186,7 @@ TEST_CASE("fs_walk_win: list_page reports the identity of the opened directory, 
     ListFloor floor;
     for (std::size_t pages = 0;; ++pages) {
         REQUIRE(pages < 10);
-        const ListResult page = ops.list_page(dir, floor, 8);
+        const ListResult page = ops.list_page(dir, floor, 8, {});
         REQUIRE_FALSE(page.error);
         CHECK(page.dev != 0);
         CHECK(page.file_id != 0);
@@ -1011,6 +1200,15 @@ TEST_CASE("fs_walk_win: list_page reports the identity of the opened directory, 
         floor = {page.entries.back().name, false};
     }
     CHECK(joined == names_of(whole)); // the pages together equal list()
+
+    // The stop hook through the real seam: a hook that is already true is asked before the first batch, so the page
+    // is interrupted with no entries, no error and no identity.
+    const ListResult cut = ops.list_page(dir, {}, 8, [] { return true; });
+    CHECK(cut.interrupted);
+    CHECK_FALSE(cut.error);
+    CHECK(cut.entries.empty());
+    CHECK(cut.dev == 0);
+    CHECK(cut.file_id == 0);
 }
 
 TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk is walked again from its start (P2)",
@@ -1084,6 +1282,186 @@ TEST_CASE("fs_walk_win: a 50,001-entry directory is walked completely across sli
     }
     CHECK(visits.size() == 50001);
     CHECK(std::set<std::string>(visits.begin(), visits.end()).size() == 50001); // every name once
+}
+
+TEST_CASE("fs_walk_win: the volume root opens as a checked directory handle and a non-letter is refused",
+          "[fs_walk][fs_win]") {
+    WinTree t;
+    const auto drive = drive_of_walk_path(walk_of(t.root));
+    if (!drive)
+        SKIP("the temporary directory is not on a lettered drive");
+    const auto upper = static_cast<wchar_t>(*drive);
+    const auto lower = static_cast<wchar_t>(upper - L'A' + L'a');
+
+    for (const wchar_t letter : {upper, lower}) {
+        INFO("letter " << static_cast<char>(letter));
+        const auto root = yuzu::win::open_drive_root_no_reparse(letter);
+        REQUIRE(root.status == yuzu::win::NoReparseOpen::ok);
+        REQUIRE(root.file.get() != INVALID_HANDLE_VALUE);
+        CHECK(root.nt_status == 0);
+        BY_HANDLE_FILE_INFORMATION info{};
+        REQUIRE(GetFileInformationByHandle(root.file.get(), &info));
+        CHECK((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        CHECK((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0);
+    }
+
+    // Not a letter: refused with no handle (and no OS call).
+    for (const wchar_t letter : {L'1', L'/', L'\0'}) {
+        INFO("non-letter " << static_cast<unsigned>(letter));
+        const auto root = yuzu::win::open_drive_root_no_reparse(letter);
+        CHECK(root.status == yuzu::win::NoReparseOpen::refused);
+        CHECK(root.file.get() == INVALID_HANDLE_VALUE);
+    }
+}
+
+TEST_CASE("fs_walk_win: a drive letter that names no mounted drive is refused with no handle",
+          "[fs_walk][fs_win]") {
+    const DWORD mounted = GetLogicalDrives();
+    wchar_t unmounted = L'\0';
+    for (wchar_t c = L'A'; c <= L'Z' && unmounted == L'\0'; ++c)
+        if ((mounted & (DWORD{1} << (c - L'A'))) == 0)
+            unmounted = c;
+    if (unmounted == L'\0')
+        SKIP("all 26 drive letters are mounted: there is no unmounted letter to refuse");
+    const auto root = yuzu::win::open_drive_root_no_reparse(unmounted);
+    CHECK(root.status == yuzu::win::NoReparseOpen::refused);
+    CHECK(root.file.get() == INVALID_HANDLE_VALUE);
+}
+
+namespace {
+
+/// `X:/` of the drive the temp directory is on, as the walk spells it; nullopt when it is not lettered.
+[[nodiscard]] std::optional<std::string> root_walk_of(const fs::path& p) {
+    const std::string walk = walk_of(p);
+    if (!drive_of_walk_path(walk))
+        return std::nullopt;
+    return walk.substr(0, 3);
+}
+
+[[nodiscard]] bool ascii_ieq(const std::string& a, const std::string& b) {
+    return std::ranges::equal(a, b, [](char x, char y) { return win_detail::ascii_upper(x) == win_detail::ascii_upper(y); });
+}
+
+/// The entry of `r` named `name`, ignoring ASCII case, or nullptr.
+[[nodiscard]] const DirEntry* find_ieq(const ListResult& r, const std::string& name) {
+    const auto it = std::ranges::find_if(r.entries, [&](const DirEntry& e) { return ascii_ieq(e.name, name); });
+    return it == r.entries.end() ? nullptr : &*it;
+}
+
+} // namespace
+
+TEST_CASE("fs_walk_win: the leg lists the root of a fixed drive, and each hop from it reaches a seeded file",
+          "[fs_walk][fs_win]") {
+    WinTree t;
+    write_file(t.root / "seed.txt", "seed");
+    const auto root = root_walk_of(t.root);
+    if (!root)
+        SKIP("the temporary directory is not on a lettered drive");
+    const FsOps ops = real_ops();
+
+    // One listing per hop, from the root down the temp path's own components: each listing holds the next
+    // component as a directory. No walk from the root, and nothing is created at a root.
+    std::string dir = *root;
+    std::size_t hops = 0;
+    for (const fs::path& part : t.root.relative_path()) {
+        const ListResult listing = ops.list(dir, 1'000'000);
+        REQUIRE_FALSE(listing.error);
+        REQUIRE_FALSE(listing.truncated);
+        const DirEntry* next = find_ieq(listing, wtf8_from_utf16(part.generic_u16string()));
+        REQUIRE(next != nullptr);
+        CHECK(next->type == Type::dir);
+        dir = walk_detail::join(dir, next->name);
+        ++hops;
+    }
+    CHECK(hops > 0);
+    const ListResult last = ops.list(dir, 1'000'000);
+    REQUIRE_FALSE(last.error);
+    const auto seeded = by_name(last);
+    REQUIRE(seeded.contains("seed.txt"));
+    CHECK(seeded.at("seed.txt") == Type::file);
+}
+
+TEST_CASE("fs_walk_win: list_page of a drive root reports the identity of the root", "[fs_walk][fs_win]") {
+    WinTree t;
+    const auto root = root_walk_of(t.root);
+    if (!root)
+        SKIP("the temporary directory is not on a lettered drive");
+    const FsOps ops = real_ops();
+
+    // The first component of the temp path, as the root lists it, is the floor of a one-entry page.
+    const ListResult whole = ops.list(*root, 1'000'000);
+    REQUIRE_FALSE(whole.error);
+    const DirEntry* first = find_ieq(whole, wtf8_from_utf16(t.root.relative_path().begin()->generic_u16string()));
+    REQUIRE(first != nullptr);
+    const ListFloor floor{first->name, true};
+    const ListResult page = ops.list_page(*root, floor, 1, {});
+    REQUIRE_FALSE(page.error);
+    REQUIRE(page.entries.size() == 1);
+    CHECK(page.entries.front().name == first->name);
+
+    // The identity the volume itself gives its root, read through a handle the test opened on its own.
+    const std::wstring native{static_cast<wchar_t>((*root)[0]), L':', L'\\'};
+    const yuzu::win::NoReparseHandle independent{
+        ::CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+    REQUIRE(independent.get() != INVALID_HANDLE_VALUE);
+    BY_HANDLE_FILE_INFORMATION info{};
+    REQUIRE(::GetFileInformationByHandle(independent.get(), &info));
+    const std::uint64_t serial = info.dwVolumeSerialNumber;
+    const std::uint64_t index = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    CHECK(page.dev != 0);
+    CHECK(page.file_id != 0);
+    CHECK(page.dev == serial);
+    CHECK(page.file_id == index);
+}
+
+TEST_CASE("fs_walk_win: a drive root is listed only on a fixed drive", "[fs_walk][fs_win]") {
+    WinTree t;
+    const auto root = root_walk_of(t.root);
+    if (!root)
+        SKIP("the temporary directory is not on a lettered drive");
+    const char drive = win_detail::ascii_upper((*root)[0]);
+
+    for (const DriveClass c : {DriveClass::not_fixed, DriveClass::unknown}) {
+        std::vector<char> asked;
+        const FsOps ops = make_fs_ops([&](char d) {
+            asked.push_back(d);
+            return c;
+        });
+        const ListResult listing = ops.list(*root, 100);
+        CHECK(listing.error);
+        CHECK(listing.entries.empty());
+        const ListResult page = ops.list_page(*root, {}, 100, {});
+        CHECK(page.error);
+        CHECK(page.entries.empty());
+        CHECK(asked == std::vector<char>{drive, drive});
+    }
+    // Control: the same root lists when the drive is fixed.
+    const ListResult listing = real_ops().list(*root, 1'000'000);
+    CHECK_FALSE(listing.error);
+    CHECK_FALSE(listing.entries.empty());
+}
+
+TEST_CASE("fs_walk_win: a drive root is not a file", "[fs_walk][fs_win]") {
+    WinTree t;
+    write_file(t.root / "seed.txt", "seed");
+    const auto root = root_walk_of(t.root);
+    if (!root)
+        SKIP("the temporary directory is not on a lettered drive");
+    const DriveClassTest fixed = [](char) { return DriveClass::fixed; };
+    const FsOps ops = real_ops();
+
+    CHECK_FALSE(ops.open_file(*root).has_value());
+    CHECK_FALSE(open_regular_file(*root, fixed).has_value());
+    const auto content = open_for_content(*root, fixed);
+    REQUIRE_FALSE(content.has_value());
+    CHECK(content.error() == fs_read::ReadStatus::refused);
+
+    // Control: the seeded file opens through all three.
+    const std::string seed = walk_of(t.root / "seed.txt");
+    CHECK(ops.open_file(seed).has_value());
+    CHECK(open_regular_file(seed, fixed).has_value());
+    CHECK(open_for_content(seed, fixed).has_value());
 }
 
 #endif // _WIN32

@@ -290,6 +290,17 @@ jobs:
       - name: Execution owner key tripwire (#5557)
         run: python3 -I tests/test_execution_owner_key_tripwire.py
 
+      # #9163: DispatchCaller::record_owner is stamped in derive_dispatch_caller and read only at
+      # the dispatch-record call in build_classified_command; the gate runs its own self-test.
+      - name: Record owner read-site gate (#9163)
+        run: python3 -I tests/test_record_owner_read_site_lexical.py
+
+      # #9163: every Echo and hardware result poll is bound to its dispatch record and owner (Echo also
+      # to the action), each Echo run arm refuses a service-scoped token before dispatching; the gate
+      # runs its own self-test.
+      - name: Poll owner binding wiring gate (#9163)
+        run: python3 -I tests/test_poll_owner_binding_wiring_lexical.py
+
       # WP13 (agent privilege and trust): installer file capabilities (none set, any found are
       # stripped, --check status), plugin-allowlist refusal wiring, no brew as root, no task port
       # (process_introspect), /proc refusal status.
@@ -582,6 +593,14 @@ jobs:
       # scratch copy. Stdlib only.
       - name: Vendored NOTICE hashes
         run: python3 -I tests/test_vendored_notice_hashes.py
+
+      # Every DispatchCaller construction site is a recorded stamped/unstamped decision for
+      # `service_scoped` (the service-token ceiling); a new hand-built caller fails here until
+      # someone adds a row with a reason. Its self-test mutates the real sources in memory
+      # (about 10 s; kept in this shard because the wiring-tripwires shard has little headroom
+      # under its 5 minute timeout).
+      - name: DispatchCaller stamping sites gate (#9193)
+        run: python3 -I tests/test_dispatch_caller_stamping_sites_lexical.py
 
   changelog-order:
     name: CHANGELOG order

@@ -4,5 +4,5 @@
   grows with the unused records it passes, and 5 s for the other two), with decoders for the kernel
   buffers that refuse a malformed one whole and a lexical gate that pins the control codes and rights
   the volume code may use. They return file-record metadata only (ids, attributes, names), never
-  volume sectors and never file contents. No plugin uses them yet, so no action, setting, privilege
-  or behaviour changes.
+  volume sectors and never file contents. The reads themselves add no action, setting or privilege;
+  `file_search` is the first plugin to call them.
