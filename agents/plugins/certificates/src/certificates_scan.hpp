@@ -349,7 +349,8 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
     return out;
 }
 
-/// The same, for one file with a fresh budget that asks `stop` before every derivation (tests: no password).
+/// The same, for one file with a fresh budget that asks `stop` before every derivation. `scan_parser` calls it with the
+/// delivered password; a test may leave both defaults.
 [[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes,
                                                     const std::function<bool()>& stop = {},
                                                     const char* operator_password = nullptr) {
