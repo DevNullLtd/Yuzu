@@ -1136,6 +1136,28 @@ TEST_CASE("fs_walk_posix: open_checked says permission_denied for a file the acc
     CHECK(opened.error() == fs_read::ReadStatus::permission_denied);
 }
 
+TEST_CASE("fs_walk_posix: content_stamp reports the owner and the link count of the open file", "[fs_walk][fs_posix]") {
+    // a real file: this is the only proof that the uid and the link count of the descriptor's own fstat reach the stamp
+    Tree t;
+    const fs::path file = t.root / "linked.bin";
+    write_file(file, "abc");
+    const auto first = PosixFs{}.open_checked(file.string());
+    REQUIRE(first.has_value());
+    const auto one = content_stamp(first->file.fd());
+    REQUIRE(one.has_value());
+    CHECK(one->owner == static_cast<std::uint64_t>(::geteuid()));
+    CHECK(one->links == 1);
+    const fs::path second_name = t.root / "linked-again.bin";
+    REQUIRE(::link(file.c_str(), second_name.c_str()) == 0);
+    const auto after = content_stamp(first->file.fd());
+    REQUIRE(after.has_value());
+    CHECK(after->links == 2);
+    CHECK(after->owner == one->owner);
+    const auto again = PosixFs{}.open_checked(second_name.string());
+    REQUIRE(again.has_value());
+    CHECK(content_stamp(again->file.fd())->links == 2); // either name reads the same count
+}
+
 TEST_CASE("fs_walk_posix: content_stamp under stamped_chunk shows a file that moved during the read (P1)",
           "[fs_walk][fs_posix]") {
     using fs_read::ReadStatus;
