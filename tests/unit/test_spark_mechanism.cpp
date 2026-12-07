@@ -33646,6 +33646,7 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
             if (c_est.chain_signals != 0) {
                 chain_exact_counts_skipped("W35 leg 2 establishment: a shared-node signal arrived");
                 CHECK(opens0 >= 3);
+                CHECK(opens0 <= 3 * (1 + c_est.chain_signals));
                 CHECK(chain_partial_of(c_est, registry_chain::ChainCause::complete) >= 1);
             } else {
                 CHECK(opens0 == 3);
@@ -33671,9 +33672,14 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
             std::array<std::size_t, 3> per_level{};
             for (std::size_t level = 1; level <= 3; ++level)
                 per_level[level - 1] = st->count(RegistryChainStage::open, level);
-            if (h.counters().chain_signals != 0) {
+            const auto signals_after = h.counters().chain_signals;
+            if (signals_after != 0) {
                 chain_exact_counts_skipped("W35 leg 2: a shared-node signal arrived");
+                // Every event verification needs an earlier counted signal, so the extra jobs are
+                // at most `chain_signals` and the opens stay bounded above as well as below: a
+                // re-arm storm still fails on a noisy box.
                 CHECK(opens >= 3 * jobs);
+                CHECK(opens <= 3 * (jobs + signals_after));
             } else {
                 CHECK(opens == 3 * jobs);
                 for (std::size_t level = 1; level <= 3; ++level)
@@ -37111,9 +37117,11 @@ TEST_CASE("Registry chain (real mechanism): a one-component key arms no event an
         // Counts first, then the signal count: a late signal can only skip, never fail.
         const std::size_t events = st->count(RegistryChainStage::event);
         CHECK(st->count(RegistryChainStage::wait) == 1);
-        if (h.counters().chain_signals != 0) {
+        const auto signals_after = h.counters().chain_signals;
+        if (signals_after != 0) {
             chain_exact_counts_skipped("depth-1 control: a shared-node signal arrived");
             CHECK(events >= 1);
+            CHECK(events <= 1 + signals_after); // each extra arm needs an earlier counted signal
         } else {
             CHECK(events == 1);
         }
