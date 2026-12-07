@@ -33075,8 +33075,17 @@ TEST_CASE("Registry chain (real mechanism): a literal WOW6432Node component is a
     auto st2 = std::make_shared<ChainHookState>();
     RegVerifyHarness h2({tree.full("B\\T")}, chain_controls(60s, st2));
     c = h2.counters();
+    const auto opens2 = st2->count(RegistryChainStage::open);
     CHECK(c.chain_nodes_live == 3);
-    CHECK(st2->count(RegistryChainStage::open) == 3);
+    // #9972: the open count is an ARM count; a signal on the shared node 1 earns a re-arm (three
+    // more opens).
+    chain_exact_if_quiet(
+        h2, "W8 control: a shared-node signal arrived at establishment",
+        [&] { CHECK(opens2 == 3); },
+        [&] {
+            CHECK(opens2 >= 3);
+            CHECK(opens2 <= 3 * (1 + h2.counters().chain_signals));
+        });
     h2.engine.stop();
 }
 
@@ -33128,8 +33137,19 @@ TEST_CASE("Registry chain (real mechanism): an empty-subkey root-key watch holds
         const auto armed = mech->watch(spark_key(spec), spec.params);
         REQUIRE(armed.has_value());
         const auto c = counters();
+        const auto opens = st->count(RegistryChainStage::open);
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
-        CHECK(st->count(RegistryChainStage::open) == ChainRig::kNodes);
+        // #9972: the open count is an ARM count; a signal on the shared node 1 earns a re-arm
+        // (kNodes more opens). The signal count is read AFTER the hook count, so a late signal
+        // only skips.
+        if (const auto sig = counters().chain_signals; sig != 0) {
+            chain_exact_counts_skipped(
+                "W13 control: a shared-node signal arrived at establishment");
+            CHECK(opens >= ChainRig::kNodes);
+            CHECK(opens <= ChainRig::kNodes * (1 + sig));
+        } else {
+            CHECK(opens == ChainRig::kNodes);
+        }
         mech->stop();
     }
 }
@@ -33161,7 +33181,15 @@ TEST_CASE("Registry chain (real mechanism): a partial chain leaks nothing on unw
         REQUIRE(armed.has_value());
         const auto c = registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
         CHECK(c.chain_nodes_live == ChainRig::kNodes - 1); // the partial chain really existed
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == 1);
+        // #9972: every install counts its cause, so a re-arm earned by a shared-node signal
+        // installs a second denied chain. The signal count is in the same snapshot as the cause.
+        if (c.chain_signals != 0) {
+            chain_exact_counts_skipped("W14: a shared-node signal arrived at establishment");
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) >= 1);
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) <= 1 + c.chain_signals);
+        } else {
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == 1);
+        }
         if (explicit_unwatch)
             mech->unwatch(key);
         mech->stop();
@@ -33408,8 +33436,17 @@ TEST_CASE("Registry chain (real mechanism): the chain's traversal budget is inde
         RegVerifyHarness h({rig.path}, ctl);
         const auto c = h.counters();
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
-        CHECK(chain_partial_sum(c) == 1);
+        // #9972: installs by cause are exact only while no shared-node signal earned a re-arm.
+        chain_exact_if_quiet(
+            h, "W10g generous budget: a shared-node signal arrived at establishment",
+            [&] {
+                CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
+                CHECK(chain_partial_sum(c) == 1);
+            },
+            [&] {
+                CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >= 1);
+                CHECK(chain_partial_sum(c) <= 1 + c.chain_signals);
+            });
         check_establishment_stands(h);
         h.engine.stop();
     }
@@ -33422,8 +33459,17 @@ TEST_CASE("Registry chain (real mechanism): the chain's traversal budget is inde
         RegVerifyHarness h({rig.path}, ctl);
         const auto c = h.counters();
         CHECK(c.chain_nodes_live == 1); // the first node, then the budget
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::budget) == 1);
-        CHECK(chain_partial_sum(c) == 1);
+        // #9972: installs by cause are exact only while no shared-node signal earned a re-arm.
+        chain_exact_if_quiet(
+            h, "W10g 5 ms budget: a shared-node signal arrived at establishment",
+            [&] {
+                CHECK(chain_partial_of(c, registry_chain::ChainCause::budget) == 1);
+                CHECK(chain_partial_sum(c) == 1);
+            },
+            [&] {
+                CHECK(chain_partial_of(c, registry_chain::ChainCause::budget) >= 1);
+                CHECK(chain_partial_sum(c) <= 1 + c.chain_signals);
+            });
         check_establishment_stands(h); // the probe itself is untouched
         h.engine.stop();
     }
@@ -33512,7 +33558,12 @@ TEST_CASE("Registry chain (real mechanism): a rename landing in a re-arm's confi
     REQUIRE(original.has_value());
     REQUIRE(name_names_key(*original, rig.target));
     CHECK(h.counters().chain_nodes_live == 4);
-    CHECK(h.counters().chain_installed_total == 1);
+    const auto installed0 = h.counters().chain_installed_total;
+    // #9972: a signal on the shared node 1 before this read earns an event verification and a
+    // second install.
+    chain_exact_if_quiet(
+        h, "W16: a shared-node signal arrived at establishment", [&] { CHECK(installed0 == 1); },
+        [&] { CHECK(installed0 >= 1); });
     const auto retry0 = h.counters().commit_capture_retry;
     CHECK(retry0 == 0);
 
@@ -33572,11 +33623,22 @@ TEST_CASE("Registry chain (real mechanism): a re-arm that arms no node disarms t
     REQUIRE(quiesced(h));
     {
         const auto c = h.counters();
+        const auto seq = st->record_sequence();
+        const std::vector<RegistryChainStage> establishment_seq{RegistryChainStage::repoint,
+                                                                RegistryChainStage::retire};
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
-        CHECK(c.chain_installed_total == 1);
-        CHECK(st->record_sequence() ==
-              std::vector<RegistryChainStage>{RegistryChainStage::repoint,
-                                              RegistryChainStage::retire});
+        // #9972: install counts and the record sequence are exact only while no shared-node signal
+        // earned a re-arm (each adds one install and a repoint, retire pair).
+        chain_exact_if_quiet(
+            h, "W34: a shared-node signal arrived at establishment",
+            [&] {
+                CHECK(c.chain_installed_total == 1);
+                CHECK(seq == establishment_seq);
+            },
+            [&] {
+                CHECK(c.chain_installed_total >= 1);
+                CHECK(seq.size() >= 2);
+            });
     }
     st->clear_calls();
     st->inject_code(RegistryChainStage::reserve, 0, ERROR_NOT_ENOUGH_MEMORY);
@@ -33586,15 +33648,30 @@ TEST_CASE("Registry chain (real mechanism): a re-arm that arms no node disarms t
     REQUIRE(quiesced(h));
     {
         const auto c = h.counters();
-        CHECK(c.chain_installed_total == 2);
-        CHECK(c.chain_installed_partial == 1);
+        const auto seq = st->record_sequence();
+        const std::vector<RegistryChainStage> degrade_seq{RegistryChainStage::disarm,
+                                                          RegistryChainStage::retire};
+        // The gauges hold for any number of degraded re-arms: the injection stays in place.
         CHECK(c.chain_nodes_live == 0);
         CHECK(c.chain_partial_now == 1);
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) == 1);
-        CHECK(c.chain_repair_pulls == 1); // a transient degrade of a complete chain pulls the repair in
-        CHECK(st->record_sequence() ==
-              std::vector<RegistryChainStage>{RegistryChainStage::disarm,
-                                              RegistryChainStage::retire});
+        // #9972: install counts, repair pulls and the record sequence are exact only while no
+        // shared-node signal earned an extra (equally degraded) re-arm.
+        chain_exact_if_quiet(
+            h, "W34 degrade: a shared-node signal arrived before the re-arm",
+            [&] {
+                CHECK(c.chain_installed_total == 2);
+                CHECK(c.chain_installed_partial == 1);
+                CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) == 1);
+                // a transient degrade of a complete chain pulls the repair in
+                CHECK(c.chain_repair_pulls == 1);
+                CHECK(seq == degrade_seq);
+            },
+            [&] {
+                CHECK(c.chain_installed_total >= 2);
+                CHECK(c.chain_installed_partial >= 1);
+                CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) >= 1);
+                CHECK(seq.size() >= 2);
+            });
         check_establishment_stands(h);
     }
     // The positive control: the injection lifted, the next re-arm restores the chain.
@@ -33605,12 +33682,25 @@ TEST_CASE("Registry chain (real mechanism): a re-arm that arms no node disarms t
     REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
     REQUIRE(quiesced(h));
     const auto c = h.counters();
-    CHECK(c.chain_installed_total == 3);
+    const auto seq = st->record_sequence();
+    const std::vector<RegistryChainStage> restore_seq{RegistryChainStage::repoint,
+                                                      RegistryChainStage::retire};
     CHECK(c.chain_nodes_live == ChainRig::kNodes);
     CHECK(c.chain_partial_now == 0);
-    CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 2);
-    CHECK(st->record_sequence() ==
-          std::vector<RegistryChainStage>{RegistryChainStage::repoint, RegistryChainStage::retire});
+    // #9972: install counts and the record sequence are exact only while no shared-node signal
+    // earned an extra re-arm (each adds an install and a repoint, retire pair).
+    chain_exact_if_quiet(
+        h, "W34 restore: a shared-node signal arrived before the restoring re-arm",
+        [&] {
+            CHECK(c.chain_installed_total == 3);
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 2);
+            CHECK(seq == restore_seq);
+        },
+        [&] {
+            CHECK(c.chain_installed_total >= 3);
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >= 2);
+            CHECK(seq.size() >= 2);
+        });
     h.engine.stop();
 }
 
@@ -33641,7 +33731,21 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
         RegVerifyHarness h({rig.path}, chain_controls(60s, st));
         REQUIRE(quiesced(h));
         CHECK(h.counters().chain_nodes_live == ChainRig::kNodes);
-        CHECK(st->count(RegistryChainStage::open) == ChainRig::kNodes);
+        {
+            // #9972: a signal on a SHARED chain node (HKCU\Software, node 1) that landed during
+            // set-up earns an event verification that arms again, so the establishment's open
+            // count is exact only on a mechanism that saw no signal. The hook count is taken
+            // BEFORE the helper reads the signal count: a late signal can only skip, never fail.
+            const std::size_t opens_est = st->count(RegistryChainStage::open);
+            chain_exact_if_quiet(
+                h, "W35 leg 1 establishment: a shared-node signal arrived",
+                [&] { CHECK(opens_est == ChainRig::kNodes); },
+                [&] {
+                    // Each extra arm needs an earlier counted signal.
+                    CHECK(opens_est >= ChainRig::kNodes);
+                    CHECK(opens_est <= ChainRig::kNodes * (1 + h.counters().chain_signals));
+                });
+        }
         h.apply(chain_controls(20ms, st));
         REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
         h.apply(chain_controls(60s, st));
@@ -34613,7 +34717,10 @@ TEST_CASE("Registry chain (real mechanism): sibling churn under a chain node res
     CHECK(c.chain_same_resync >= 1);
     CHECK((h.fired() - fired_base) == (c.chain_same_resync - c0.chain_same_resync));
     CHECK(c.chain_verify_launched >= 3); // the floor lets them repeat
-    CHECK(c.chain_verify_launched <= static_cast<std::uint64_t>(churn_ms / 200) + 6);
+    // #9972: a delta from c0, so a verification a shared signal earned during set-up (before c0)
+    // is not charged to the churn window; the floor spacing bounds the rest. Identical on a quiet box.
+    CHECK(c.chain_verify_launched - c0.chain_verify_launched <=
+          static_cast<std::uint64_t>(churn_ms / 200) + 6);
     CHECK(c.probe_launched - c.chain_verify_launched ==
           c0.probe_launched - c0.chain_verify_launched); // every launch was an event verification
     CHECK(c.probe_admission_rejected == c0.probe_admission_rejected);
@@ -35439,10 +35546,17 @@ TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree ab
         REQUIRE(quiesced(h));
         const auto c = h.counters();
         INFO("chain_kept_stale " << c.chain_kept_stale - c0.chain_kept_stale);
-        if (change)
-            CHECK(c.chain_kept_stale - c0.chain_kept_stale == 1);
-        else
+        if (change) {
+            // #9972: the exact count of 1 needs the parked job to be the PERIODIC verification (it
+            // carries no chain, so its commit keeps the old one). A shared-node signal (HKCU\Software,
+            // node 1) can make the parked job an EVENT verification (it re-arms the chain, so
+            // nothing is kept) and absorb the periodic one: skipped once a signal was counted.
+            const auto kept_stale = c.chain_kept_stale - c0.chain_kept_stale;
+            chain_exact_if_quiet(h, "W6 forced: a shared-node signal arrived, the keep check count",
+                                 [&] { CHECK(kept_stale == 1); });
+        } else {
             CHECK(c.chain_kept_stale == c0.chain_kept_stale); // the positive control: untouched
+        }
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
         h.engine.stop();
     }
@@ -35838,7 +35952,9 @@ TEST_CASE("Registry chain (real mechanism): two refused adjacent nodes leave a r
             [&] { const auto c = h.counters(); return c.verify_lost + c.verify_name_lost >= 1; },
             kDeafBound));
     } else {
-        const bool window_quiet = quiet_window(h, 700ms, c0.chain_signals); // three and a half floors
+        // #9972: since creation, not since c0: a signal counted before c0 earns an event verification
+        // up to one floor later, inside this window, which would detect the mutation.
+        const bool window_quiet = quiet_window(h, 700ms, 0); // three and a half floors
         const auto c = h.counters();
         if (!window_quiet) {
             h.engine.stop();
@@ -35883,7 +35999,9 @@ TEST_CASE("Registry chain (real mechanism): a rename no registration covers is c
             [&] { const auto c = h.counters(); return c.verify_lost + c.verify_name_lost >= 1; },
             kDeafBound));
     } else {
-        const bool window_quiet = quiet_window(h, 700ms, c0.chain_signals); // three and a half floors
+        // #9972: since creation, not since c0: a signal counted before c0 earns an event verification
+        // up to one floor later, inside this window, which would detect the mutation.
+        const bool window_quiet = quiet_window(h, 700ms, 0); // three and a half floors
         const auto c = h.counters();
         if (!window_quiet) {
             h.engine.stop();
@@ -35924,7 +36042,9 @@ TEST_CASE("Registry chain (real mechanism): a re-pointed registry link is caught
         REQUIRE(eventually([&] { return recovered_events(h) >= 1 && h.all_notification(); },
                            kDeafBound * 2));
     } else {
-        const bool window_quiet = quiet_window(h, 700ms, c0.chain_signals); // three and a half floors
+        // #9972: since creation, not since c0: a signal counted before c0 earns an event verification
+        // up to one floor later, inside this window, which would detect the mutation.
+        const bool window_quiet = quiet_window(h, 700ms, 0); // three and a half floors
         const auto c = h.counters();
         if (!window_quiet) {
             h.engine.stop();
@@ -36476,7 +36596,18 @@ TEST_CASE("Registry chain (real mechanism): a resend of a failed recovery edge d
     REQUIRE(eventually([&] { return counters().chain_verify_launched >= 1; }, kDeafBound));
     const auto t0 = std::chrono::steady_clock::now();
     const auto launched0 = counters().chain_verify_launched;
-    REQUIRE(eventually([&] { return counters().chain_debt_owed_now == 0; }, kDeafBound));
+    if (!eventually([&] { return counters().chain_debt_owed_now == 0; }, kDeafBound)) {
+        // The anchor made ONE signal of this case's own. A second one is another job's write on a
+        // shared chain node that re-owed the debt after the anchoring launch: the 4 s floor keeps it
+        // owed for most of this wait. With fewer than two signals the debt really did not settle: a
+        // failure (#9972).
+        const auto signals_seen = counters().chain_signals;
+        mech->stop();
+        if (signals_seen >= 2)
+            chain_inconclusive_skip("E2-12: a shared-node signal re-owed the debt after the anchor");
+        FAIL("E2-12: the anchoring event verification never settled the chain debt (chain_signals "
+             << signals_seen << ")");
+    }
     // Park the re-arm, so the grace trips and a Fault edge is delivered (the sink accepts it).
     {
         std::lock_guard lk(gate.mu);
@@ -36740,10 +36871,23 @@ TEST_CASE("Registry chain (real mechanism): twenty re-arm cycles retire every su
             REQUIRE(eventually([&] { return h.counters().chain_installed_total > installs; }, kDeafBound));
         }
         REQUIRE(quiesced(h));
+        // #9972: a shared-node signal earns an event verification whose install adds one retire,
+        // one repoint and one install; the two reads below are not atomic, so an install between
+        // them breaks the equality. Hook tallies first, then the counters, then the signal read.
+        const auto retired = st->count(RegistryChainStage::retire);
+        const auto repointed = st->count(RegistryChainStage::repoint);
         const auto c = h.counters();
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
-        CHECK(st->count(RegistryChainStage::retire) == c.chain_installed_total);
-        CHECK(st->count(RegistryChainStage::repoint) == c.chain_installed_total);
+        chain_exact_if_quiet(
+            h, "handle cycles: a shared-node signal could add an install between the reads",
+            [&] {
+                CHECK(retired == c.chain_installed_total);
+                CHECK(repointed == c.chain_installed_total);
+            },
+            [&] { // every record is made before its install is counted: never more than installs
+                CHECK(retired <= c.chain_installed_total);
+                CHECK(repointed <= c.chain_installed_total);
+            });
         h.engine.stop();
     };
     cycle_run(3); // warm up lazily created process-wide state
@@ -37069,7 +37213,10 @@ TEST_CASE("Registry chain (real mechanism): an unnamed watch takes one strike la
     // A signal on a SHARED chain node (another job's write under HKCU\Software) adds an event
     // verification this case does not drive: a wait that then fails is inconclusive, not wrong.
     // The case's own signal is the one `add_sibling` makes.
-    const auto sig_base = h.counters().chain_signals;
+    // #9972: counted SINCE CREATION, not since this read: a signal counted before a later baseline
+    // still earns an event verification inside the case (an extra strike, an extra resync). The
+    // case's own signal is the one `add_sibling` makes, so more than 1 in total is another job's.
+    constexpr std::uint64_t sig_base = 0;
     const auto require_or_inconclusive = [&](const auto& pred, std::chrono::milliseconds bound,
                                              const char* what) {
         if (eventually(pred, bound))
@@ -37105,7 +37252,7 @@ TEST_CASE("Registry chain (real mechanism): an unnamed watch takes one strike la
     fail_fresh.store(false, std::memory_order_release); // the verifications' reads succeed
     if (variant == 1)
         h.apply(controls(60ms, floor)); // several periodic verifications land inside every floor
-    const auto signals0 = h.counters().chain_signals;
+    constexpr std::uint64_t signals0 = 0; // since creation (#9972), see sig_base above
     REQUIRE(rig.add_sibling("S1")); // ONE signal: the only one this case makes
     if (variant == 2) {
         // The third verification must fail its fresh read too: a genuine undecided strike.
