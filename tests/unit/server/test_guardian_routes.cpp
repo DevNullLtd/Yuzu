@@ -2607,3 +2607,35 @@ TEST_CASE("dashboard guard create refuses a name over 256 bytes and stores nothi
     REQUIRE(rules.has_value());
     CHECK(rules->empty());
 }
+
+TEST_CASE("dashboard guard edit: an over-long stored name stays editable, a new over-long name is refused",
+          "[pg][guardian_routes][guard][update][sg5]") {
+    Harness h;
+    const std::string stored_name(300, 's'); // stored before the 256-byte bound existed
+    h.seed_guard("long-name", stored_name);
+
+    // The edit dialog posts the unchanged name with every save.
+    auto keep = h.sink.dispatch(
+        "POST", "/fragments/guardian/guard/long-name/update?name=" + stored_name + "&severity=low", "",
+        "application/x-www-form-urlencoded");
+    REQUIRE(keep != nullptr);
+    CHECK(keep->status == 200);
+    auto row = h.store->get_rule("long-name");
+    REQUIRE(row.has_value());
+    REQUIRE(row->has_value());
+    CHECK((*row)->severity == "low");
+
+    // A different over-long name is refused and nothing changes.
+    auto bad = h.sink.dispatch("POST",
+                               "/fragments/guardian/guard/long-name/update?name=" + std::string(300, 'x') +
+                                   "&severity=high",
+                               "", "application/x-www-form-urlencoded");
+    REQUIRE(bad != nullptr);
+    CHECK(bad->status == 400);
+    CHECK(bad->body.find("name must be at most 256 bytes") != std::string::npos);
+    auto after = h.store->get_rule("long-name");
+    REQUIRE(after.has_value());
+    REQUIRE(after->has_value());
+    CHECK((*after)->severity == "low");
+    CHECK((*after)->name == stored_name);
+}

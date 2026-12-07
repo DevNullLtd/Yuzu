@@ -1257,7 +1257,9 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
         updated.name = get("name");
         if (updated.name.empty())
             return fail(400, "Name is required.");
-        if (updated.name.size() > guardian::kRuleNameMaxBytes)
+        // The edit dialog always posts the name, so an unchanged name is never refused: a rule
+        // stored with a longer name before the bound existed stays editable (the other fields).
+        if (updated.name.size() > guardian::kRuleNameMaxBytes && updated.name != (**found).name)
             return fail(400, std::string(guardian::kRuleNameText) + ".");
     }
     if (req.has_param("enabled")) {
