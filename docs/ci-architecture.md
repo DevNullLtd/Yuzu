@@ -1750,7 +1750,10 @@ variable named for the tool, `--push` or `--push=true`, an `--output`/`-o`/`outp
 `type=registry` or `push=true`, a registry copy or retag with `imagetools create`, crane, skopeo,
 oras, regctl or `cosign copy`), following local composite actions, local reusable workflows and
 the repository scripts a job names, and counting a remote reusable workflow as a push; it fails
-unless the job is a gated release job or listed as not a release image. It reads text, so it
+unless the job is a gated release job or listed as not a release image. A job whose own text names
+a registry retag tool (crane, skopeo, oras, regctl, `imagetools` other than `inspect`, or
+`cosign copy`) fails in either case, and a gated job may push only once: release tags move only
+through `image-publish.sh tag`. It reads text, so it
 cannot see a push assembled at run time (an `eval`, a command read from a file) or inside a remote
 action. It also pins the gate-before-push order, `--release`, the evidence upload and its status
 function, `--error-on=any` and the refresh argument.

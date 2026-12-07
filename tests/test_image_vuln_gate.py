@@ -3384,8 +3384,8 @@ TAG_MOVER = re.compile(r"\bimage-publish\.sh[\"']?\s+tag\b")
 # gated or not. No job does today. A job that retags something other than a release image still
 # needs a reviewed change to this check. What this does NOT see, disclosed rather than matched (the
 # #9273 owner ruling, issue comment 7463947808): a tool reached through a variable (`$CRANE tag`) or
-# through a wrapper script or a local action (only the job's own text is read: image-publish.sh is
-# itself such a script); a release tag pushed by an ordinary push from a NOT_RELEASE_IMAGES job
+# through a wrapper script, a local action or a marketplace action (only the job's own text is read:
+# image-publish.sh is itself such a script); a release tag pushed by an ordinary push from a NOT_RELEASE_IMAGES job
 # (`docker tag` then `docker push`, or build-push-action with that tag): the push-marker test only
 # requires such a job to be listed, and its NOT_RELEASE_IMAGES rationale is the review point (the
 # routed row: the hand push paths bypass the gate, never add another); and a raw registry API write
@@ -3497,8 +3497,11 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
     variable, a wrapper or an action is not seen: see TAG_MOVER); that the release job needs every
     gated job that runs before it; that every gated job that runs after it has a job that waits
     for it, has the job-level `if:` that runs it when that job did not skip, names that job's
-    gate-report download and has a line that starts with `gh release upload` (after `- run:` or
-    environment assignments; a job that only echoes those strings is not told apart);
+    gate-report download, has a line that starts with `gh release upload` (after `- run:` or
+    environment assignments; a job that only echoes those strings is not told apart) and no
+    step-level `if:` or `continue-on-error` that could skip or excuse a step; that each gated
+    release.yml job has exactly one push (PUSH_MARKERS), so no second push, such as a release tag
+    pushed with `docker push`, can sit outside the order chain;
     that no two gated jobs (or matrix legs) gate the same image name; and that
     check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES name exactly the images the
     earlier jobs gate, and PUBLISHED (which drives pre-release.yml's post-release scan check)
@@ -3523,11 +3526,19 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
         found.append(f"{key[0]} job {key[1]} runs `image-publish.sh tag` but is listed in NOT_RELEASE_IMAGES; "
                      "a job that moves release tags belongs in GATED_PUSH_JOBS" + mention)
     for key in sorted(movers - gated_keys - not_release):
-        found.append(f"{key[0]} job {key[1]} runs `image-publish.sh tag` but is not in GATED_PUSH_JOBS" + mention)
+        found.append(f"{key[0]} job {key[1]} runs `image-publish.sh tag` but is not in GATED_PUSH_JOBS (a release.yml "
+                     "job also goes in tests/test_metadata_action_flavor.py's PUBLISH_JOBS or HAND_TAGGED_JOBS)"
+                     + mention)
     for key in sorted(gated_keys - movers):
         found.append(f"{key[0]} job {key[1]} is in GATED_PUSH_JOBS but does not run `image-publish.sh tag`")
 
     jobs = jobs_of(release_text)
+    for wf, job in sorted(gated_keys):
+        if wf == "release.yml" and job in jobs:
+            n = len(PUSH_MARKERS.findall(jobs[job]))
+            if n != 1:
+                found.append(f"{job} has {n} pushes (PUSH_MARKERS); a gated job pushes exactly once, its untagged "
+                             "digest, and release tags move only through `image-publish.sh tag`")
     if "release" not in jobs:
         return found + ["release.yml has no release job"]
     before, after = release_publish_jobs(release_text, gated_keys)
@@ -3547,7 +3558,9 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
         cond = attach_if.format(job=job)
 
         def attaches(body):
-            return (job_if(body) == cond and re.search(r"^\s*(?:-\s+)?(?:run:\s*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*gh release upload\b",
+            steps_excused = re.search(r"^\s+(?:-\s+)?continue-on-error:", body, re.M)
+            return (job_if(body) == cond and len(re.findall(r"^\s+(?:-\s+)?if:", body, re.M)) == 1
+                    and not steps_excused and re.search(r"^\s*(?:-\s+)?(?:run:\s*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*gh release upload\b",
                                                    body, re.M)
                     and bool(names)
                     and all(f"{n}-image-vuln-gate-attempt-" in body for n in names))
@@ -4099,6 +4112,18 @@ class WorkflowWiring(unittest.TestCase):
             "crane with a global flag and another subcommand": dict(
                 want="attach-bundle-gate-report names a registry retag tool itself (`crane`)",
                 rel=rel.replace(upload, upload + '; crane --insecure flatten "$REF"')),
+            # Gate 8 (unhappy-path R1, R3): a second push in a gated job, and a step of the
+            # attach job that can be skipped or excused.
+            "a docker push of a release tag inside a gated job": dict(
+                want="docker-publish has 2 pushes",
+                rel=rel.replace(signed, 'run: docker tag "$REF" ghcr.io/o/yuzu-server:1 && docker push ghcr.io/o/yuzu-server:1'
+                                        '\n      - ' + signed, 1)),
+            "a step-level if: in the attach job": dict(want="downloads its gate report", rel=rel.replace(
+                "      - name: Download every attempt's gate reports for the bundle\n",
+                "      - name: Download every attempt's gate reports for the bundle\n        if: false\n")),
+            "continue-on-error in the attach job": dict(want="downloads its gate report", rel=rel.replace(
+                "      - name: Download every attempt's gate reports for the bundle\n",
+                "      - name: Download every attempt's gate reports for the bundle\n        continue-on-error: true\n")),
             "the attach job's upload removed, its trailing comment kept": dict(
                 want="downloads its gate report", rel=rel.replace(upload, "true")),
             "a name that only mentions the tag call": dict(
