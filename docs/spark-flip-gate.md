@@ -2282,19 +2282,19 @@ flip, with a red-first test each:
       cause (`budget` on a slow hive) every periodic verification re-arms, which loads the 4-slot lane and can starve event
       verifications (row 3 restamps `due_at` to now + 50 ms, so the sweeper wakes at about 20 Hz). Trigger: a partial chain on an
       audited or slow path, with many such watches. Carried while dormant (author judgment: both layers keep it off, and the rate is bounded by
-      the interval and the lane's four slots); owner ruling pending. Tracker: #9651 covers only the lane half (outcomes 2 and 3: the
-      shared 4-slot lane and admission backoff, and the full-lane restamp wake); the periodic re-arm backoff itself is not in its body, it is
-      a drafted comment that has not been posted.
+      the interval and the lane's four slots); owner ruling pending. Tracker: #9651 (outcomes 2 and 3 cover the lane half: the
+      shared 4-slot lane and admission backoff, and the full-lane restamp wake; a comment of 2026-12-07 adds the periodic re-arm backoff as
+      a proposed fifth outcome).
       (2) The unnamed-watch strike counts any signal (g4-up-4). The strike of an event verification of a watch that recorded no key name
       does not look at what changed: three signals at least one floor apart fault the watch with no rename, once per unnamed episode. A standard
       user's own sibling churn under `HKU\<SID>` can do it, after about three floors (15 s), costing a Faulted edge, a 30 s deaf
       retry and a resync. Carried while dormant for the same two reasons (author judgment), and because the ladder is bounded to one per unnamed
-      episode; owner ruling pending. Tracker: to be filed (the text is drafted).
+      episode; owner ruling pending. Tracker: #9718.
       (3) A re-arm commit of an Ancestor-mode watch can report `complete` falsely (g4-up-5). The commit opens the shelter, then arms the
       chain by path, then reads names: a rename landing between the shelter open and the chain open leaves the shelter on the moved
       tree and the nodes on the new tree, with the cause `complete`. The next periodic verification catches it (an Ancestor-mode watch
       re-walks its path at every check since #7877 item 33), but the chain adds a false completeness claim for up to one interval. Carried while
-      dormant for the same two reasons (author judgment); owner ruling pending. Tracker: to be filed (the text is drafted).
+      dormant for the same two reasons (author judgment); owner ruling pending. Tracker: #9719.
       (4) `stop()` closes handles one at a time with no bound (g4-up-6). Each watch can now hold up to 63 more handles, and a close
       stalled by a long hive operation (an open stalled up to 1.3 s in an earlier measurement; the close was not measured) could push a
       service stop past the service-control timeout and the stop watchdog (#3737). Carried while dormant for the same two reasons (author judgment);
@@ -2317,8 +2317,8 @@ flip, with a red-first test each:
       option the line would fire only after a refusal loop ENDS, on the first Idle visit; a loop that never ends stays invisible.
       The cost of dropping the clear on Pending is that the false fire returns after a periodic verification that stays in flight
       for more than 15 s (the case the clear on Pending was added to fix). Carried while dormant on the same two grounds (author
-      judgment); owner ruling pending. Tracker: #9651 covers only the lane half (outcomes 2 and 3); the text for a tracker comment is
-      drafted in `final/issue-edits.md` (the #9651 comment, point 3) and has not been posted.
+      judgment); owner ruling pending. Tracker: #9651 (its comment of 2026-12-07, point 3, records this
+      residual and the option).
     - **One false fault, self-healing (INTRODUCED by R1).** A link created at the parent after the parent was renamed, and
       a case-only rename of an ancestor, each leave the path resolving to the same key but the exact name compare sees a
       different spelling: one fault, healed at the retry (the case-only class is pinned with an injected name; whether
