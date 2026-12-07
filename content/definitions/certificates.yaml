@@ -866,10 +866,11 @@ metadata:
     answer from the keystore's own metadata. The buffer a read returns and each decrypted safe are wiped
     when the parse ends; the file reader's own copies of the bytes, what it held when a read failed and
     OpenSSL's copy of a decoded PKCS#12 are freed, not wiped. A keystore password is read only by
-    reference: keystore_secret_ref names a secret configured for the certificates plugin, a reference and
-    never a value, and the passwords tried on each keystore file are that secret first when one is
-    delivered, then none, the empty password and the Java default, each against the integrity value or
-    MAC (a PKCS#12 with no MAC: its first encrypted safe). The row says which opened the file
+    reference: keystore_secret_ref names a secret configured for the certificates plugin, a reference
+    and never a value, and the passwords tried on a keystore file under a machine root are that secret
+    first when one is delivered, then none, the empty password and the Java default, each against the
+    integrity value or MAC (a PKCS#12 with no MAC: its first encrypted safe); a keystore under a
+    per-user profile directory is never tried with the secret. The row says which opened the file
     (ks.opened_with: operator_password, no_password, empty_password, default_password or not_verified),
     never the password; a keystore the delivered secret opens does not say whether another candidate
     would also have opened it. Read-only:
@@ -976,8 +977,11 @@ spec:
           /api/v1/plugin-config/certificates/<key>/secret): a reference and never a value, so the
           password itself is never a parameter, is never stored with the call and is not part of the
           cursor. The agent reads it once, on the execute thread, and tries it first on every keystore
-          file of the scan (then none, the empty password and the Java default); a keystore it opens
-          says operator_password and never the password. A call that names it is dispatched under
+          file under a machine root (then none, the empty password and the Java default); a keystore
+          under a per-user profile directory is never tried with it; a keystore it opens says
+          operator_password and never the password. The secret goes to every directly connected agent
+          the dispatch reaches: name the devices with agent_ids and use a high-entropy secret. A call
+          that names it is dispatched under
           PluginSecret:Read, and the secret is delivered only to a directly connected agent whose
           stream presented its own certificate. Name it again on every resumed slice: a cursor issued
           under another reference, or under none, is refused with bad_cursor. A call that names a

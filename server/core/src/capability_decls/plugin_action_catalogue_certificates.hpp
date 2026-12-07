@@ -98,7 +98,8 @@ inline constexpr std::array<CommandCapability, 6> kPluginActionCatalogueCertific
         // of the device that runs it, and reports the certificates in them with every decoded data point. It
         // writes nothing and never parses or returns a private key. ADR-3011: the one keystore password a scan
         // takes is a delivered secret, named by the parameter `keystore_secret_ref` (a reference, never a value) and
-        // tried first on every keystore file, then none, empty and Java's default. The row declares `secret_param`,
+        // tried first on every keystore file under a machine root (never under a per-user root), then none, empty
+        // and Java's default. The row declares `secret_param`,
         // the approval gate and the PluginSecret escalation on that same parameter (`secret_row_well_formed`): a
         // dispatch that names a secret is judged under PluginSecret:Read, one that does not stays Security:Read.
         // Gated AdminOrApproval because it opens files nobody named, unlike `discover`'s fixed OS stores. Like
