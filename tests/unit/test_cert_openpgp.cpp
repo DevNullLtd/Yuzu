@@ -377,11 +377,16 @@ TEST_CASE("cert_openpgp: a marker or ring trust packet before the first key is l
 }
 
 TEST_CASE("cert_openpgp: the de-armor buffer is reserved up front, so it never reallocates", "[cert_openpgp]") {
-    // mutation: dropping the reserve leaves the capacity at the growth of the appended lines, below the text size
-    const std::string text(fx::kAlice.armored);
+    // mutation: dropping the reserve leaves the capacity at the growth of the decoded bytes (about 1.7 KB here), far below
+    // the text size, because a long armor header line is text that decodes to nothing
+    std::string text(fx::kAlice.armored);
+    const std::string begin = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n";
+    REQUIRE(text.starts_with(begin));
+    text.insert(begin.size(), "Comment: " + std::string(100000, 'x') + "\n");
     std::string out;
     std::vector<cert::ArmorBlock> blocks;
     CHECK(cert::dearmor_public_blocks(text, out, blocks));
+    CHECK(out.size() < 4096);
     CHECK(out.capacity() >= text.size());
 }
 
