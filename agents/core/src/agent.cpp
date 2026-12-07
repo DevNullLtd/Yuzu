@@ -3130,6 +3130,7 @@ public:
                             kHbGuardianGeneration,
                             kHbGuardianTags,
                             kHbGuardianSparkHealth,
+                            kHbGuardianSparkFaults,
                             kHbGuardianBaseline,
                             kHbGuardianGroupCount
                         };
@@ -3358,7 +3359,7 @@ public:
                             // generation 0 — so an agent that has never received a
                             // push still converges once rules exist server-side.
                             if (guardian_) {
-                              // The Guardian emit block is six independently contained
+                              // The Guardian emit block is seven independently contained
                               // groups (#4472 hardening; the kHbGuardian* slot enum above
                               // is the authoritative list): a bad_alloc / system_error from
                               // a guardian accessor or a tag insert must never terminate the
@@ -3368,9 +3369,10 @@ public:
                               // (heartbeat_ingestion.cpp reads it to decide whether to run
                               // the M5 missed-push reconcile, so it must survive an A
                               // throw), C the older tags, then the newer monitor-only
-                              // gauges LAST, in order: D the Spark claim-health gauges, D2
-                              // the #4045 baseline-persist aggregate, so a fault in them
-                              // cannot drop the older signals (nor D2 a D). A throw skips
+                              // gauges LAST, in order: D the Spark claim-health gauges, D1
+                              // the #7658 Spark fault counters, D2 the #4045
+                              // baseline-persist aggregate, so a fault in them cannot drop
+                              // the older signals (nor D2 a D or D1). A throw skips
                               // only the rest of its own group for this tick; the next tick
                               // retries. Never logs tag text.
                               // None of this has a unit test (no fault-injection seam in the
@@ -3531,6 +3533,18 @@ public:
                                                       "Guardian heartbeat claim-health gauges "
                                                       "failed (the claim-health tags were "
                                                       "skipped this tick)");
+                              }
+                              // Group D1 (#7658, its own try): the three Spark runtime catch
+                              // counters. Present (zeros included) only on a prefer_spark agent
+                              // with a wired runtime; nothing otherwise.
+                              try {
+                                  yuzu::agent::emit_guardian_spark_fault_tags(
+                                      tags, guardian_->spark_fault_stats());
+                              } catch (...) {
+                                  hb_guardian_contain(kHbGuardianSparkFaults,
+                                                      "Guardian heartbeat Spark fault counters "
+                                                      "failed (the fault tags were skipped this "
+                                                      "tick)");
                               }
                               // Group D2 (after D, its own try so it can neither drop an older
                               // tag nor be dropped by one): #4045, the Spark baseline-persist
