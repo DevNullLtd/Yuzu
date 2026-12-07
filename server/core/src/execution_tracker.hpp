@@ -858,8 +858,9 @@ public:
     /// `owner_key` (#9163, migration 13) is the opaque `execution_owner_key` string of the
     /// operator session that dispatched the command; empty (the default) means "no owner" and is
     /// what every dispatch that does not go through `derive_dispatch_caller` or
-    /// `derive_live_dispatch_caller` records (a system or scheduler dispatch, a hand-built caller). An empty owner owns nothing: a
-    /// reader that binds a poll to an owner must refuse a record whose owner is empty. An incoming
+    /// `derive_live_dispatch_caller` records (a system or scheduler dispatch, a hand-built
+    /// caller). An empty owner owns nothing: a reader that binds a poll to an owner must refuse a
+    /// record whose owner is empty. An incoming
     /// empty owner never erases a stored one. OWNER CONFLICT: when the id is already recorded with
     /// a NON-EMPTY owner and `owner_key` is non-empty and DIFFERENT, the write changes NOTHING (not
     /// `created_at`, not `execution_id`) and the call returns false with `*owner_conflict` set (it

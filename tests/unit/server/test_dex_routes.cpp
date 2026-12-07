@@ -2430,6 +2430,7 @@ TEST_CASE("DEX owner bind: a degrade with no degrade counter wired renders pendi
     REQUIRE(r);
     CHECK(r->status == 200);
     CHECK(h.response_reads == 0);
+    CHECK(h.seams.lookups == std::vector<std::string>{kDexPollCmd}); // the lookup did run
     CHECK(h.seams.total_degrades() == 0);
 }
 

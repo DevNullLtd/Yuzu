@@ -56,7 +56,8 @@ public:
     /// #9163: True when the key's principal dispatched the command `r` records. The read side of
     /// the record owner: no string leaves the class. An empty key owns nothing, and a record whose
     /// owner is empty (a dispatch that did not go through `derive_dispatch_caller` or
-    /// `derive_live_dispatch_caller`, or a row written before migration 13) is owned by nobody, so two empty values never match.
+    /// `derive_live_dispatch_caller`, or a row written before migration 13) is owned by nobody,
+    /// so two empty values never match.
     [[nodiscard]] bool owns(const CommandRecord& r) const {
         return !key_.empty() && r.owner_key == key_;
     }
