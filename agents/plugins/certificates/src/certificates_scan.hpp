@@ -578,7 +578,10 @@ struct LocalUsers {
     fr.kind = std::string(cd::kScanSourceKinds[0]);
     fr.root = root.path;
     fr.store_id = root.path;
-    fr.parse = scan_parser(leg.stop, operator_password);
+    // A per-user root (a non-empty `user`) is scanned with the candidates every build tries (none, empty, changeit) and
+    // never with the delivered password (ADR-3010 D10c): a local account can place a keystore in its own profile
+    // directory, and the time a file takes to reject the password tells that account whether its guess was right.
+    fr.parse = scan_parser(leg.stop, root.user.empty() ? operator_password : nullptr);
     fr.depth = root.depth;
     fr.user = root.user;
     fr.admit = candidate;
