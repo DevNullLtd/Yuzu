@@ -3366,32 +3366,33 @@ NOT_RELEASE_IMAGES = {
 }
 
 # A call of the release tag mover, spelled literally: `image-publish.sh tag`, the script path
-# optionally quoted. Comment lines are already gone from a jobs_of() body; a mention in a step
-# name or an echo still counts as a call (fails closed). It does NOT see a call through a variable
+# optionally quoted. Comment lines are already gone from a jobs_of() body; a mention in a step name
+# or an echo still counts as a call (fails closed). It does NOT see a call through a variable
 # (`"$PUBLISH" tag`, the idiom attach-bundle-gate-report uses for `published`), a line continuation
 # or quoted subcommand between the script and `tag`, or a call made from a wrapper script, a local
-# composite action or a reusable workflow. The owner ruling on #9273 (issue comment 7463947808)
-# scoped these lexical checks to accidental edits, not disguised scripts, so that class is
-# disclosed here rather than matched. Two things narrow it: a job that pushes at all must be in
-# GATED_PUSH_JOBS or NOT_RELEASE_IMAGES (pushes() follows the script path, so an unlisted
-# `"$PUBLISH" tag` job is refused there), and image-publish.sh's own journal check refuses `tag`
-# unless that image's journal has reached signed-attested.
+# composite action or a reusable workflow. This applies the owner ruling on #9273 (issue comment
+# 7463947808), made for the flavor lint's checks: lexical checks like these target accidental
+# edits, not disguised scripts, so that class is disclosed here rather than matched. Two things
+# narrow it: a job that pushes at all must be in GATED_PUSH_JOBS or NOT_RELEASE_IMAGES (pushes()
+# follows the script path, so an unlisted `"$PUBLISH" tag` job is refused there), and
+# image-publish.sh's own journal check refuses `tag` unless that image's journal has reached
+# signed-attested.
 TAG_MOVER = re.compile(r"\bimage-publish\.sh[\"']?\s+tag\b")
 # A registry-side retag or copy tool named in a job's text: crane, skopeo, oras or regctl in any
 # form (any subcommand, any flags before it), `imagetools` for anything but `inspect` (a line break
 # before `create` included), and `cosign copy`. Release tags are moved by image-publish.sh tag,
 # which runs its retag internally, so no job in any workflow may name one of these tools itself,
 # gated or not. No job does today. A job that retags something other than a release image still
-# needs a reviewed change to this check. What this does NOT see, disclosed rather than matched (the
-# #9273 owner ruling, issue comment 7463947808): a tool reached through a variable (`$CRANE tag`) or
-# through a wrapper script, a local action or a marketplace action (only the job's own text is read:
-# image-publish.sh is itself such a script); a release tag pushed by an ordinary push from a NOT_RELEASE_IMAGES job
-# (`docker tag` then `docker push`, or build-push-action with that tag): the push-marker test only
-# requires such a job to be listed, and its NOT_RELEASE_IMAGES rationale is the review point (the
-# routed row: the hand push paths bypass the gate, never add another); and a raw registry API write
-# (curl or `gh api` to a /v2/.../manifests/ URL), which no push marker matches either. It matches
-# more than it must (a step name or URL naming one of the tools, `imagetools <flag> inspect`), which
-# fails closed.
+# needs a reviewed change to this check. What this does NOT see, disclosed rather than matched
+# (applying the #9273 owner ruling, issue comment 7463947808, made for the flavor lint): a tool
+# reached through a variable (`$CRANE tag`) or through a wrapper script, a local action or a
+# marketplace action (only the job's own text is read: image-publish.sh is itself such a script); a
+# release tag pushed by an ordinary push from a NOT_RELEASE_IMAGES job (`docker tag` then `docker
+# push`, or build-push-action with that tag): the push-marker test only requires such a job to be
+# listed, and its NOT_RELEASE_IMAGES rationale is the review point (the routed row: the hand push
+# paths bypass the gate, never add another); and a raw registry API write (curl or `gh api` to a
+# /v2/.../manifests/ URL), which no push marker matches either. It matches more than it must (a
+# step name or URL naming one of the tools, `imagetools <flag> inspect`), which fails closed.
 RETAG = re.compile(
     r"\b(?:crane|skopeo|oras|regctl)\b"
     r"|\bimagetools\b(?!\s+inspect\b)"
@@ -3501,8 +3502,8 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
     environment assignments; a job that only echoes those strings is not told apart) and no
     step-level `if:` or `continue-on-error` that could skip or excuse a step; that each gated
     release.yml job's own text has exactly one push (PUSH_MARKERS; a script or action it
-    runs is not counted), so no second push, such as a release tag pushed with `docker push`, can sit outside
-    the order chain;
+    runs is not counted), so no second push, such as a release tag pushed with `docker push`,
+    can sit outside the order chain;
     that no two gated jobs (or matrix legs) gate the same image name; and that
     check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES name exactly the images the
     earlier jobs gate, and PUBLISHED (which drives pre-release.yml's post-release scan check)

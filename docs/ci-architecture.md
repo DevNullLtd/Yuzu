@@ -1755,11 +1755,13 @@ a registry retag tool (crane, skopeo, oras, regctl, `imagetools` other than `ins
 `cosign copy`) fails even if it is a gated release job or is listed as not a release image, and a
 gated job's own text may push only once (a script or action it runs is not counted): release tags
 move only through `image-publish.sh tag`. It reads text, so it cannot see a push assembled at run
-time (an `eval`, a command read from a file) or inside a remote action. Nor does it see a tag call
-or retag tool reached through a variable, a wrapper script or an action (local or marketplace), an
-ordinary push of a release tag from a job listed as not a release image (that listing's rationale
-is the review point), a raw registry API write, or a `docker` push with global flags before `push`:
-the owner ruling on #9273 scoped these lexical checks to accidental edits, not disguised scripts.
+time (an `eval`, a command read from a file) or inside a remote action. Nor do the tag-call and
+retag checks see a call or tool reached through a variable, a wrapper script or an action (local
+or marketplace; an unlisted job that pushes through a local script or action is still caught by
+the push-marker check), an ordinary push of a release tag from a job listed as not a release image
+(that listing's rationale is the review point), a raw registry API write, or a `docker` push with
+global flags before `push`. This applies the owner ruling on #9273, made for the metadata-action
+flavor lint: lexical checks like these target accidental edits, not disguised scripts.
 It also pins the gate-before-push order, `--release`, the evidence upload and its status function,
 `--error-on=any` and the refresh argument.
 
