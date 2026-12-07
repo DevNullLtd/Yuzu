@@ -2163,6 +2163,35 @@ std::string render_dex_perf_panel(const std::vector<DexPerfPoint>& points) {
     return h;
 }
 
+namespace {
+
+// A service-scoped token (`token_scope_service` non-empty) owns nothing the result polls bind
+// (`execution_owner_key` is empty for it), so a perf or procperf query it dispatched could never be
+// read back. The two run arms refuse it BEFORE dispatching, with this operator-visible note (#9163,
+// Decision A), the same text as the Echo run arms.
+constexpr const char* kServiceScopedRunRefusal =
+    "Service-scoped API tokens cannot run this tool, because its results can only be read by the "
+    "operator who ran it and a service-scoped token has no such identity.";
+
+} // namespace
+
+bool DexRoutes::poll_binds_(const auth::Session& session, const std::string& command_id) const {
+    // The helper refuses an empty or malformed id, an unwired lookup and an unwired owner closure
+    // (an EMPTY RequireOwner::fn fails closed), all with no lookup and no count.
+    RecordOwnerAdmitsFn admits;
+    if (record_owner_admits_fn_)
+        admits = [this, &session](const CommandRecord& rec) {
+            return record_owner_admits_fn_(session, rec);
+        };
+    const auto verdict = decide_poll_record_bind(command_record_fn_, command_id, "echo", "sql",
+                                                 RequireOwner{std::move(admits)});
+    // Only a real lookup degrade is counted: a miss, a mismatch or an owner refusal would signal
+    // which command ids exist.
+    if (!verdict.degrade_reason.empty() && poll_record_degrade_fn_)
+        poll_record_degrade_fn_("dex_perf", verdict.degrade_reason);
+    return verdict.bound;
+}
+
 bool DexRoutes::deny_service_scoped_(const httplib::Request& req, httplib::Response& res,
                                      const std::string& action, const std::string& audit_detail,
                                      const std::string& target_type) const {
@@ -3178,6 +3207,14 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
         const auto session = auth_fn_(req, res);
         if (!session)
             return; // auth_fn_ already wrote the response
+        // #9163: a service-scoped token owns no result poll (see kServiceScopedRunRefusal), so it
+        // is refused BEFORE the dispatch rather than dispatching work nobody can read.
+        if (!session->token_scope_service.empty()) {
+            (void)detail::emit_behavioral_audit(audit_fn_, req, res, "dex.device.perf.query",
+                                                "failure", "Agent", id, "service_scoped_refused");
+            note(res, kServiceScopedRunRefusal);
+            return;
+        }
         const auto dispatch_outcome = dispatch_fn_(*session, "echo", "sql", {id}, "", params);
         const auto& command_id = dispatch_outcome.command_id;
         const auto sent = dispatch_outcome.sent;
@@ -3220,7 +3257,10 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
         }
         // Only echo dispatches are pollable here, only for the named agent —
         // narrows what a guessed/stolen command_id can read via this route.
-        if (id.empty() || command_id.size() > 64 || !command_id.starts_with("echo-")) {
+        // The id's characters are checked here, before any record lookup (#9163), so a malformed id
+        // can neither reach the record read nor manufacture a false degrade signal.
+        if (id.empty() || command_id.size() > 64 || !command_id.starts_with("echo-") ||
+            !command_id_chars_ok(command_id)) {
             res.status = 400;
             return;
         }
@@ -3230,10 +3270,22 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                 attempt = std::clamp(std::stoi(req.get_param_value("n")), 1, 30);
             } catch (...) {}
         }
+        // #9163: stored rows are read only for a command id whose server dispatch record names
+        // echo/sql and is owned by THIS session; any other outcome (a miss, a mismatch, another
+        // operator's id, a degrade) reads nothing and renders as pending below. The poll's own
+        // authentication runs on a throwaway response: the gates above already authenticated this
+        // request, so a session that expired in between must not write a 401 onto the real one (it
+        // simply binds nothing).
+        bool bound = false;
+        {
+            httplib::Response unused;
+            if (const auto poll_session = auth_fn_(req, unused))
+                bound = poll_binds_(*poll_session, command_id);
+        }
         const DexAgentResponse* with_output = nullptr;
         const DexAgentResponse* failed = nullptr;
         // #1634: scope at the store seam (q.agent_id), not only the post-filter below.
-        const auto rows = responses_fn_(command_id, id);
+        const auto rows = bound ? responses_fn_(command_id, id) : std::vector<DexAgentResponse>{};
         for (const auto& r : rows) {
             if (r.agent_id != id)
                 continue; // another agent's rows are never rendered here
@@ -3328,6 +3380,14 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                  const auto session = auth_fn_(req, res);
                  if (!session)
                      return; // auth_fn_ already wrote the response
+                 // #9163: see the perf run arm: refused before the dispatch.
+                 if (!session->token_scope_service.empty()) {
+                     (void)detail::emit_behavioral_audit(
+                         audit_fn_, req, res, "dex.device.procperf.query", "failure", "Agent", id,
+                         "service_scoped_refused");
+                     note(res, kServiceScopedRunRefusal);
+                     return;
+                 }
                  const auto dispatch_outcome =
                      dispatch_fn_(*session, "echo", "sql", {id}, "", params);
                  const auto& command_id = dispatch_outcome.command_id;
@@ -3371,7 +3431,9 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                      note(res, "Live device query unavailable on this server.");
                      return;
                  }
-                 if (id.empty() || command_id.size() > 64 || !command_id.starts_with("echo-")) {
+                 // Characters checked before any record lookup (#9163), as on the perf poll.
+                 if (id.empty() || command_id.size() > 64 || !command_id.starts_with("echo-") ||
+                     !command_id_chars_ok(command_id)) {
                      res.status = 400;
                      return;
                  }
@@ -3383,10 +3445,20 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                          attempt = std::clamp(std::stoi(req.get_param_value("n")), 1, 30);
                      } catch (...) {}
                  }
+                 // #9163: stored rows only for a command id whose dispatch record names echo/sql
+                 // and is owned by THIS session, authenticated on a throwaway response (see the
+                 // perf poll); else pending.
+                 bool bound = false;
+                 {
+                     httplib::Response unused;
+                     if (const auto poll_session = auth_fn_(req, unused))
+                         bound = poll_binds_(*poll_session, command_id);
+                 }
                  const DexAgentResponse* with_output = nullptr;
                  const DexAgentResponse* failed = nullptr;
                  // #1634: scope at the store seam (q.agent_id), not only the post-filter.
-                 const auto rows = responses_fn_(command_id, id);
+                 const auto rows =
+                     bound ? responses_fn_(command_id, id) : std::vector<DexAgentResponse>{};
                  for (const auto& r : rows) {
                      if (r.agent_id != id)
                          continue; // another agent's rows are never rendered here
