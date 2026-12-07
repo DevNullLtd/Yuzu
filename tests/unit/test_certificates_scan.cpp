@@ -1561,7 +1561,13 @@ TEST_CASE("scan roots: the per-user profiles row is one definition, in the close
 // and file-type tests ("a public key beside its private key file says present"); the `-cert.pub` sibling name; the
 // secring.gpg skip in `candidate` and in `keyring_dir_admit`; the SSH arm of the sniff; the secret-packet and secret-blob
 // returns of the parsers; the unknown-type and walk_budget gaps of the SSH parser; the by-name `unsupported` answer; and
-// each of the four name-only admit rules.
+// each of the four name-only admit rules; `fr.owner = root.owner` in scan_source ("scan_source gives a dedicated root the
+// owner it checks"); the skip of a key directory by a root with no admit rule (`FileRoot::skip_dir`, `in_user_key_dir`: "a
+// home under a general root is read once"); the key-file parser chosen by a root's admit rule ("a keybox with a header and
+// no key blob"); a keybox that frames whole with no key blob saying nothing; the hash id and the MPI count refusals at
+// file level ("an OpenPGP signature hash outside the table"); the kind filter's mapping ("a filtered scan returns only the
+// SSH certificate by principal"); and each arm of `key_source` ("no leg"). The wipe order of a refused file's buffers is
+// pinned on the source text by tests/test_certificates_no_key_material.py, which plants each defect.
 
 namespace {
 

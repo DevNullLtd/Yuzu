@@ -11,7 +11,8 @@
  *    cap): "K6"; K7 (before K2): "K2" and "K7"; K8 (the keyblock ends exactly at its stated length): "K8".
  *  - the whole-file test in split_keybox: "whole file", "K1", "truncation".
  *  - the secret flag and the secret packet of a keyblock: "secret".
- *  - a blob version other than 1 and an X.509 blob are counted and skipped: "types and versions", "an X.509 blob".
+ *  - a blob version other than 1 and an X.509 blob are counted in `unsupported` and skipped: "types and versions", "an
+ *    X.509 blob".
  *  - the keybox magic (type 1 and version 1): "a header-only keybox is whole".
  */
 

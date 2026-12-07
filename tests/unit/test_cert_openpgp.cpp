@@ -16,6 +16,24 @@
  *    "selection rules"; rule 5 (the later packet on equal creation times): "selection rules".
  *  - a zero key expiration is no expiry: "expiry".
  *  - a signature belongs to the nearest preceding subkey: "subkey association".
+ *  - rule 4 (a self-signature names the primary key as its issuer; no issuer or another key's gives no field,
+ *    `pgp_is_self`): "creation time wins and the later packet on a tie" and "selection rules".
+ *  - rule 6 (`expires` is the primary's creation time plus the key expiration, summed in 64 bits): "expiry".
+ *  - rule 7 (`revoked` needs a 0x20 self-signature before the first subkey): "revoked keys from gpg" and "a revocation
+ *    counts only before the first subkey".
+ *  - rule 8, second half (a 0x10 to 0x13, 0x1F or 0x20 signature placed after a subkey gives the key no field):
+ *    "subkey association" and "a revocation counts only before the first subkey".
+ *  - rule 9 (a subkey's expiry is counted from the SUBKEY's creation time, its usage and expiry come only from a 0x18
+ *    signature the primary key issued, and a 0x28 revokes it): "subkey association" and "a revocation counts only
+ *    before the first subkey".
+ *  - a hash id outside the table, public-key algorithm 16 in a signature, a signature that does not read to its exact
+ *    end: "signature algorithms". An MPI whose count is not the count its leading octet gives: "MPIs". A curve OID of
+ *    255 octets: "algorithms".
+ *  - a certificate starts with its primary key, holds one, and at most 4096 packets (`parse_openpgp_certificate`):
+ *    "one certificate starts with its primary key".
+ *  - an old-format indeterminate length (`next_packet`): "framing". Armor: data after a padded last line, a header
+ *    line with no colon and a missing END marker: "armor". The length of a body line being a multiple of 4 has no case of
+ *    its own: the base64 decode refuses such a line too.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -261,6 +279,16 @@ TEST_CASE("cert_openpgp: armor: a public block decodes to the binary export; a b
     CHECK(cert::dearmor_public_blocks(other, out, blocks));
     CHECK(blocks.empty());
     CHECK(out.empty());
+    // data after the padded last line of a body, and a header line with no colon, are refused; the same text without the
+    // defect is clean
+    const std::string begin = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n";
+    const std::string end = "-----END PGP PUBLIC KEY BLOCK-----\n";
+    CHECK_FALSE(run(begin + "\nQUI=\nQUJD\n" + end, n, refused));
+    CHECK(refused);
+    CHECK_FALSE(run(begin + "Version GnuPG\n\nQUJD\n" + end, n, refused));
+    CHECK(refused);
+    CHECK(run(begin + "Version: GnuPG\n\nQUJD\nQUI=\n" + end, n, refused));
+    CHECK_FALSE(refused);
     // two public blocks in one text are two streams
     out.clear();
     blocks.clear();
@@ -297,6 +325,7 @@ TEST_CASE("cert_openpgp: framing: old and new headers, and the refusals", "[cert
     CHECK_FALSE(frame_of(Bytes{0xCD, 0xE0, 1, 2, 3}).has_value()); // a partial body length
     CHECK_FALSE(frame_of(Bytes{0xCD, 0xFE, 1, 2, 3}).has_value());
     CHECK_FALSE(frame_of(Bytes{0x9B, 1, 2, 3}).has_value());       // old format, indeterminate length
+    CHECK_FALSE(frame_of(Bytes{0x9B, 0, 0, 0, 1, 'x'}).has_value()); // the same, never read as a four-octet length
     CHECK_FALSE(frame_of(Bytes{0x4D, 1, 2}).has_value());          // bit 7 clear
     CHECK_FALSE(frame_of(Bytes{0xCD, 9, 1, 2}).has_value());       // a length past the buffer
     CHECK_FALSE(frame_of(Bytes{0xCD}).has_value());
@@ -567,6 +596,10 @@ TEST_CASE("cert_openpgp: algorithms: each arm reads to the exact end; an extra o
     }
     CHECK(cert::parse_openpgp_certificate(sp(cat({bld::packet(6, key_with(99, Bytes(10, 0))), user_id("Zed")}))).status ==
           cert::PgpParse::unsupported);
+    // a curve OID length of 255 is never read, however many octets follow it
+    const Bytes long_oid = cat({Bytes{255}, Bytes(255, 1), mpi(521)});
+    CHECK(cert::parse_openpgp_certificate(sp(cat({bld::packet(6, key_with(19, long_oid)), user_id("Zed")}))).status ==
+          cert::PgpParse::malformed);
 }
 
 TEST_CASE("cert_openpgp: signature algorithms: a hash id outside the table and public-key algorithm 16 are unsupported",
@@ -597,6 +630,11 @@ TEST_CASE("cert_openpgp: signature algorithms: a hash id outside the table and p
         CHECK(split.unsupported == 1);
         CHECK(split.refused == 0);
     }
+
+    // a signature reads to its exact end: one octet after its MPI is a malformed packet
+    Bytes padded_sig = bld::sig_body(0x13, hashed, bld::sp_issuer_kid(k.key_id));
+    padded_sig.push_back(0);
+    CHECK(cert::parse_openpgp_certificate(sp(with_sig(padded_sig))).status == cert::PgpParse::malformed);
 
     // algorithm 16 (Elgamal) signs nothing in a version 4 signature: it is not read, whatever follows
     Bytes elgamal = bld::sig_body(0x13, hashed, bld::sp_issuer_kid(k.key_id));
@@ -809,6 +847,56 @@ TEST_CASE("cert_openpgp: subkey association: a signature belongs to the nearest 
     const auto rev = decode_cert(cat({p.packet, uid, s1.packet, bind(kT0 + 11, 0x04), s2.packet, revoke2}));
     CHECK(values(rev, "openpgp.subkey.revoked") == std::vector<std::string>{"false", "true"});
     CHECK(one(rev, "openpgp.revoked") == "false");
+}
+
+TEST_CASE("cert_openpgp: a revocation counts only before the first subkey, and a binding only from the primary key (CONSTRUCTED)",
+          "[cert_openpgp]") {
+    const KeyPkt p = make_key(6, kT0);
+    const KeyPkt other = make_key(6, kT0 + 5, 0x33);
+    const KeyPkt s1 = make_key(14, kT0 + 10, 0x11);
+    const Bytes uid = user_id("Zed");
+    const auto revocation = [&](unsigned type, const KeyPkt& issuer) {
+        return bld::packet(2, bld::sig_body(type, bld::sp_issuer_fpr(issuer.fingerprint), Bytes{}));
+    };
+    // rule 7: a 0x20 self-signature before the first subkey revokes the key; the same signature after a subkey (rule 8)
+    // revokes neither the key nor the subkey, and one by another key is no self-signature
+    CHECK(one(decode_cert(cat({p.packet, uid, revocation(0x20, p), s1.packet})), "openpgp.revoked") == "true");
+    const auto after = decode_cert(cat({p.packet, uid, s1.packet, revocation(0x20, p)}));
+    REQUIRE(after.decode == cert::DecodeStatus::ok);
+    CHECK(one(after, "openpgp.revoked") == "false");
+    CHECK(one(after, "openpgp.subkey.revoked") == "false");
+    CHECK(one(decode_cert(cat({p.packet, uid, revocation(0x20, other), s1.packet})), "openpgp.revoked") == "false");
+    // rule 9: a 0x18 binding gives the subkey its usage and expiry only when the primary key issued it
+    const auto binding_by = [&](const KeyPkt& issuer) {
+        return sig_by(issuer, 0x18, cat({bld::sp_created(kT0 + 11), bld::sp_key_flags(0x04), bld::sp_key_expiry(100)}));
+    };
+    const auto own = decode_cert(cat({p.packet, uid, s1.packet, binding_by(p)}));
+    CHECK(values(own, "openpgp.subkey.usage") == std::vector<std::string>{"encrypt"});
+    CHECK(has(own, "openpgp.subkey.expires"));
+    const auto foreign = decode_cert(cat({p.packet, uid, s1.packet, binding_by(other)}));
+    REQUIRE(foreign.decode == cert::DecodeStatus::ok);
+    CHECK_FALSE(has(foreign, "openpgp.subkey.usage"));
+    CHECK_FALSE(has(foreign, "openpgp.subkey.expires"));
+}
+
+TEST_CASE("cert_openpgp: one certificate starts with its primary key, holds one, and holds at most 4096 packets", "[cert_openpgp]") {
+    const KeyPkt k = make_key(6, kT0);
+    const KeyPkt second = make_key(6, kT0 + 1, 0x22);
+    const Bytes uid = user_id("Zed");
+    const auto status = [](const Bytes& b) { return cert::parse_openpgp_certificate(sp(b)).status; };
+    CHECK(status(cat({k.packet, uid})) == cert::PgpParse::ok);
+    CHECK(status(cat({k.packet, uid, second.packet})) == cert::PgpParse::malformed); // a second primary is another certificate
+    CHECK(status(cat({uid, k.packet})) == cert::PgpParse::malformed);                // a certificate starts with its key
+    CHECK(status(uid) == cert::PgpParse::malformed);
+    CHECK(status(cat({uid, sig_by(k, 0x13, bld::sp_created(kT0))})) == cert::PgpParse::malformed);
+    const auto with_user_ids = [&](std::size_t n) {
+        Bytes b = k.packet;
+        for (std::size_t i = 0; i < n; ++i)
+            b.insert(b.end(), uid.begin(), uid.end());
+        return b;
+    };
+    CHECK(status(with_user_ids(cert::kMaxCertPackets - 1)) == cert::PgpParse::ok);        // 4096 packets
+    CHECK(status(with_user_ids(cert::kMaxCertPackets)) == cert::PgpParse::malformed);     // 4097
 }
 
 TEST_CASE("cert_openpgp: revoked keys from gpg", "[cert_openpgp]") {

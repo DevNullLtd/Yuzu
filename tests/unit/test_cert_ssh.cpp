@@ -14,6 +14,14 @@
  *  - the hashed flag of a known_hosts host field: "known_hosts privacy".
  *  - every line in exactly one counter: "bare keys" and the two privacy cases.
  *  - a NUL cut, an oversized line and the object cap: "bounds".
+ *  - the certificate signature's algorithm being a plain or security-key name of the table (not a certificate type name,
+ *    not a webauthn-sk name, not an invented one; a security-key name carries its flags and counter):
+ *    "a certificate signature algorithm is one of the table's names".
+ *  - a validity past year 9999 being no date (`year9999_rfc3339`): "a validity past year 9999".
+ *  - the known_hosts prefix: an `@` marker other than the two, a host field of empty items and a line with no key after
+ *    the host: "known_hosts prefix" and "known_hosts privacy". A host field that starts at a blank has no case: the field
+ *    starts at the first non-blank octet, so no line reaches that check.
+ *  - the sniff's comparison of a token's text with the encoding of the type name's blob lead: "sniff".
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -253,6 +261,45 @@ TEST_CASE("cert_ssh: totality, content: a changed byte still decodes, with a dif
     CHECK(values(cert_original, "ssh.principal").front() == "alice");
 }
 
+TEST_CASE("cert_ssh: a validity past year 9999, the forever value ssh-keygen writes by default, is no date", "[cert_ssh]") {
+    const std::string base = blob_of_line(fx::kSshCerts[0].line);
+    // valid_after and valid_before are the two u64 after the principals string
+    const std::size_t principals_at = length_prefixes(base, 1)[4];
+    const auto principals_len = static_cast<std::size_t>(
+        (std::uint32_t(std::uint8_t(base[principals_at])) << 24) | (std::uint32_t(std::uint8_t(base[principals_at + 1])) << 16) |
+        (std::uint32_t(std::uint8_t(base[principals_at + 2])) << 8) | std::uint32_t(std::uint8_t(base[principals_at + 3])));
+    const std::size_t after_at = principals_at + 4 + principals_len;
+    const auto with_validity = [&](std::uint64_t after, std::uint64_t before) {
+        std::string blob = base;
+        for (int k = 0; k < 8; ++k) {
+            blob[after_at + k] = static_cast<char>((after >> (56 - 8 * k)) & 0xFF);
+            blob[after_at + 8 + k] = static_cast<char>((before >> (56 - 8 * k)) & 0xFF);
+        }
+        return cert::decode_ssh(as_span(blob));
+    };
+    constexpr std::uint64_t kLastSecond = 253402300799ULL; // 9999-12-31T23:59:59Z
+    const auto forever = with_validity(0, ~std::uint64_t{0});
+    REQUIRE(forever.decode == cert::DecodeStatus::ok);
+    CHECK(values(forever, "ssh.cert.valid_before").empty());
+    CHECK(forever.not_after.empty());
+    CHECK(values(forever, "ssh.cert.valid_after").size() == 1);
+    CHECK(forever.not_before == "1970-01-01T00:00:00Z");
+    // the last second of year 9999 is a date; the next second is not
+    const auto last = with_validity(1000, kLastSecond);
+    CHECK(one(last, "ssh.cert.valid_before") == "9999-12-31T23:59:59Z");
+    CHECK(last.not_after == "9999-12-31T23:59:59Z");
+    const auto past = with_validity(kLastSecond + 1, kLastSecond + 1);
+    REQUIRE(past.decode == cert::DecodeStatus::ok);
+    CHECK(values(past, "ssh.cert.valid_before").empty());
+    CHECK(values(past, "ssh.cert.valid_after").empty());
+    CHECK(past.not_before.empty());
+    CHECK(past.not_after.empty());
+    // the one helper both decoders use
+    CHECK(cert::year9999_rfc3339(kLastSecond).value_or("") == "9999-12-31T23:59:59Z");
+    CHECK_FALSE(cert::year9999_rfc3339(kLastSecond + 1).has_value());
+    CHECK_FALSE(cert::year9999_rfc3339(~std::uint64_t{0}).has_value());
+}
+
 TEST_CASE("cert_ssh: refusal: an unknown key type, an unknown certificate type and a webauthn-sk signature are never an object", "[cert_ssh]") {
     const std::string dss_blob = put_str("ssh-dss") + put_str("p") + put_str("q");
     const std::string dss_cert_blob = put_str("ssh-dss-cert-v01@openssh.com") + put_str("nonce");
@@ -401,6 +448,32 @@ TEST_CASE("cert_ssh: known_hosts privacy: a host count and a hashed flag, never 
             everything += p.key + '=' + p.value + ';';
         for (const char* secret : {"example.org", "c2FsdH", "aGFzaG", "salt", "plain"})
             CHECK(everything.find(secret) == std::string::npos);
+    }
+}
+
+TEST_CASE("cert_ssh: known_hosts prefix: another marker, no host, empty host items and no key are refused", "[cert_ssh]") {
+    const std::string key = "ssh-ed25519 AAAA";
+    // what is accepted: the marker, whether the host field is hashed, how many names it holds and where the key starts
+    const std::string line = "@cert-authority a,b,,c \t" + key;
+    const auto plain = sb::read_known_hosts_prefix(line);
+    REQUIRE(plain.has_value());
+    CHECK(plain->marker == sb::KnownHostsMarker::cert_authority);
+    CHECK_FALSE(plain->hashed);
+    CHECK(plain->host_count == 3);
+    CHECK(plain->key_at == line.find("ssh-ed25519"));
+    const auto hashed = sb::read_known_hosts_prefix("|1|salt|hash " + key);
+    REQUIRE(hashed.has_value());
+    CHECK(hashed->hashed);
+    CHECK(hashed->host_count == 1);
+    CHECK(sb::read_known_hosts_prefix("@revoked h " + key)->marker == sb::KnownHostsMarker::revoked);
+    CHECK(sb::read_known_hosts_prefix("h " + key)->marker == sb::KnownHostsMarker::none);
+    // what is refused
+    for (const std::string refused :
+         {std::string("@bogus h ") + key, std::string("@cert-authority"), std::string("@revoked"), std::string(),
+          std::string("   "), std::string("h.example.org"), std::string("h.example.org \t "), std::string(",, ") + key,
+          std::string("@revoked ,,, ") + key, std::string("@cert-authority  ")}) {
+        CAPTURE(refused);
+        CHECK_FALSE(sb::read_known_hosts_prefix(refused).has_value());
     }
 }
 
