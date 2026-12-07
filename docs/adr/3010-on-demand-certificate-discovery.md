@@ -91,22 +91,28 @@ certificate's own bytes, which the `bytes` rows return whole. **Never stored:** 
 option value, and a known_hosts host name, salt or hash (a known_hosts line gives a hashed-or-plain flag and a host
 count only, and an `authorized_keys` line gives option names only); GnuPG's ownertrust, validity, user id flags and
 keyring-use timestamps (a keybox is read for its keyblocks only, so its privacy is that of an OpenPGP keyring: the
-user ids come from the keyblock's user id packets). Per-user SSH and OpenPGP files are read only by `scan`, and only on
-Linux (D10a); `discover` reads the machine's SSH directory and the system keyrings (D5).
+user ids come from the keyblock's user id packets). Per-user SSH and OpenPGP files are read only by `scan`: the dedicated
+roots of a Linux user's home read them, and every root of every OS reads a `.ssh` or `.gnupg` directory it meets under the
+owner rule below (D10a); `discover` reads the machine's SSH directory and the system keyrings (D5).
 
 **ADR-0070 D8, item by item.** The items that decision owes are each stated here as met, recorded or not collected.
 - *Key comments and option values* (per-user material is not machine-scope): never emitted, as above.
-- *Which files are read:* only the `.pub` halves and public keyrings. A private key file is never opened in the
-  dedicated directories: they are read by file name only (D10a), and the names are public material; every other root
-  skips a directory named `.ssh` or `.gnupg` (D10a). The general `scan` rule sniffs the first 64 KiB of an extensionless
-  file and parses nothing (D10b).
+- *Which files are read:* only the `.pub` halves and public keyrings. A private key file is never opened in a directory
+  named `.ssh` or `.gnupg`: such a directory is read by file name only wherever a root meets it, by its dedicated root or
+  by any other root (D10a), and the names are public material, so a certificate file or an extensionless file in one is
+  not opened either. The general `scan` rule sniffs the first 64 KiB of an extensionless file outside those directories
+  and parses nothing (D10b).
 - *Link-safe opens, and the regular-file test:* the bounded reader's: no link is followed and an entry that is not a
   regular file is not read (ADR-3008).
-- *Owner and single link:* a file under a per-user key root is parsed only when the stamp of the read that delivered its
-  bytes says the account the home belongs to and one hard link; a file that fails is `partial` with
-  `owner_or_link_refused`. The check gates parsing, not the read: the bytes of that read are held in a buffer that is
-  wiped and never parsed, and nothing of the file reaches a row. An expected-owner argument on the agent-core reader
-  would stop that read as well; it is a separate change.
+- *Owner and single link:* a file in a directory named `.ssh` or `.gnupg` is parsed only when the stamp of the read that
+  delivered its bytes says root or the expected owner, and one hard link; a file that fails is `partial` with
+  `owner_or_link_refused`. The expected owner is the account the home belongs to in a dedicated per-user root, and the
+  owner of the file's containing directory in a key directory that any other root meets (D10a); a directory whose owner
+  is not known (a failed listing; the Windows leg reports none) refuses its files before any read. **Departure from
+  ADR-0070 D8 (owner ruling, 2026-12-07):** D8 names the home directory's account only; this decision also accepts a file
+  owned by root. The check gates parsing, not the read: the bytes of that read are held in a buffer that is wiped and
+  never parsed, and nothing of the file reaches a row. An expected-owner argument on the agent-core reader would stop
+  that read as well; it is a separate change.
 - *Fleet-wide versus single-target:* the catalogue row of `scan` (`plugin_action_catalogue_certificates.hpp`) is
   `ReadOnly` at `Security:Read`, gated `AdminOrApproval`, `StoredRowTier::ForensicsRead`, with no single-target
   restriction. It is recorded as found and not altered by this decision.
@@ -311,14 +317,19 @@ read from `/etc/passwd` by a size-capped no-follow read that has no deadline of 
 directories and the user's `~/.ssh` and `~/.gnupg` (one level each, read by file name only: `authorized_keys`,
 `authorized_keys2`, `known_hosts` and `*.pub` in `~/.ssh`, `pubring.gpg`, `trustedkeys.gpg`, `pubring.kbx` and
 `trustedkeys.kbx` in `~/.gnupg`; every other name, a private key file included, is skipped and never opened). A file of
-those two directories is parsed only when the account the home belongs to owns it and it has one hard link (ADR-0070
-D8; D4): any other is `partial` with `owner_or_link_refused`, the parser is never called and nothing of it reaches a row.
-Two accounts that share a home keep the first `/etc/passwd` line's account as the owner, so a file the second account
-owns in that home is refused. **No other root opens a file in a directory named `.ssh` or `.gnupg`:** every root that reads
-files by the general candidate rule (the fixed roots of every OS below, the browser and NSS directories of a user) skips
-a directory with either name, compared in ASCII lower case at any depth below the root, before a file's name is judged,
-so a per-user key file reaches a row only through the dedicated root of its directory, by file name and under the owner
-and one-link rule above. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
+those two directories is parsed only when root or the account the home belongs to owns it and it has one hard link
+(ADR-0070 D8, amended in D4): any other is `partial` with `owner_or_link_refused`, the parser is never called and nothing
+of it reaches a row. Two accounts that share a home keep the first `/etc/passwd` line's account as the owner, so a file
+the second account owns in that home is refused. **Every other root reads a key directory the same way:** every root
+that reads files by the general candidate rule (the fixed roots of every OS below, the browser and NSS directories of a
+user) reads a directory named `.ssh` or `.gnupg`, compared in ASCII lower case, at any depth below the root and every
+directory below one, by the file names above only, never by the candidate rule and never by the content sniff, so a
+private key file, a certificate file (`*.crt`, `*.pem`) and an extensionless file in it are not opened. Such a file is
+parsed only when root or the owner of its CONTAINING directory owns it and it has one hard link, otherwise it is
+`partial` with `owner_or_link_refused`; the directory's owner is the owner field of one listing of that directory, and a
+directory whose owner is unknown (a failed listing; the Windows leg reports none) refuses its files before any read. A
+key directory that a dedicated root of the same plan reads (a passwd home's `~/.ssh` or `~/.gnupg`) is left to that root,
+on a component boundary, so each file is read by one source. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
 Support` 3. Windows, from the known-folder API: `ProgramData` 4, the Java vendors, Apache, OpenVPN and PostgreSQL
 directories under both Program Files folders, and the nginx, Apache and XAMPP configuration directories of the
 system drive. **The per-user profile directories of Windows and macOS are not read.** Nothing
