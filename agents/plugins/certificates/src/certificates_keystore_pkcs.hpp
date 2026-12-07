@@ -12,11 +12,10 @@
 //
 // THE PASSWORDS. A scan takes at most one keystore password, by reference: the action reads the secret the dispatch
 // names once, on the execute thread, and hands the readers the one `const char*` it got (`operator_password`; null
-// when no reference was named). The candidates, in order, are that password, none, the empty string and Java's
+// when no reference was named, and for a per-user scan root). The candidates, in order, are that password, none, the empty string and Java's
 // default (kDefaultPassword; a Java store has no "none"), each tried against the integrity value or the MAC (a
 // PKCS#12 with no MAC: its first encrypted safe), and the one that verifies decrypts the safes. The delivered
 // password is tried first, so a keystore it opens does not say whether another candidate would also have opened it.
-// A per-user scan root is never given the delivered password (certificates_scan.hpp, scan_source; ADR-3010 D10c).
 // The text of a password never reaches a row, a cursor, a log line or an exception: a keystore says how it was
 // opened with `ks.opened_with` (OpenedWith), never with what, and no statement that names the password builds a
 // string, a property or a throw (tests/test_certificates_no_key_material.py).
@@ -37,10 +36,10 @@
 //
 // WIPE. Every buffer this plugin allocates for a password is owned by a guard built on the line after it is
 // acquired: the UTF-16BE form a JKS or JCEKS digest needs (PlainDeleter, built with the length OpenSSL returned),
-// each digest, MAC value and derived key (WipeOnExit). No std::string is ever built from the password. The decrypted safe is held in the
-// caller's `scratch` buffer, which is zero on every exit (a throw
-// included), and the OpenSSL copy of it is cleansed and freed at once. The octets OpenSSL keeps of every plaintext
-// safe are cleansed by the deleter of the safes stack, so a refusal, the certificate cap and a throw all cleanse them
+// each digest, MAC value and derived key (WipeOnExit). No std::string is ever built from the password. The
+// decrypted safe is held in the caller's `scratch` buffer, which is zero on every exit (a throw included), and the
+// OpenSSL copy of it is cleansed and freed at once. The octets OpenSSL keeps of every plaintext safe are cleansed
+// by the deleter of the safes stack, so a refusal, the certificate cap and a throw all cleanse them
 // too; every other internal copy (the decoded PKCS#12's own authenticated-safe octets, whose structure OpenSSL does
 // not expose) is freed, not wiped. The same holds for what OpenSSL allocates inside PKCS12_verify_mac and the
 // password-based decrypt calls (the password's BMPString form and the derived key and IV): the plugin cannot reach
@@ -321,7 +320,8 @@ struct PlainDeleter {
         OPENSSL_utf82uni(password_of(candidate, operator_password), -1, &raw, &len);
         const std::unique_ptr<unsigned char, detail::PlainDeleter> wide(
             raw, detail::PlainDeleter{len > 0 ? static_cast<std::size_t>(len) : 0});
-        // the conversion failed (a code point above U+10FFFF, or no memory): a candidate that does not match
+        // the conversion failed (a code point above U+10FFFF, or no memory; a byte string that is not valid UTF-8
+        // does not fail, it is read as Latin-1): a candidate that does not match
         if (!wide || len < 2) {
             ERR_clear_error();
             continue;
@@ -750,7 +750,7 @@ struct PbeInfo {
 } // namespace detail
 
 /// The certificates of a PKCS#12 file, or nullopt when `bytes` is not one. `scratch` holds each decrypted safe and is
-/// zero on every exit. `operator_password` is the one delivered password, null when none was named; it is tried first
+/// zero on every exit. `operator_password` is the one delivered password, null when none was named or for a per-user scan root; it is tried first
 /// and never copied. Every gap is a token of the closed coverage table:
 ///   keystore_locked          an encrypted safe no candidate password opened (its certificates are not read)
 ///   legacy_cipher_unavailable  a safe that needs the legacy provider, never decrypted

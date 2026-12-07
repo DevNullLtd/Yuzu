@@ -249,7 +249,7 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
 /// file that is none of these, is `unsupported|format_unsupported`, never a silent clean answer. One call reads one
 /// file: `budget` is that file's key-derivation budget. `scratch` holds a decrypted PKCS#12 safe and is zero on return.
 /// The caller wipes `bytes` (cd::parse_and_wipe). `operator_password` is the one keystore password the action
-/// delivered (null when none was named): a pointer for this call only, handed to the three keystore readers and kept
+/// delivered (null when none was named, and for a per-user root): a pointer for this call only, handed to the three keystore readers and kept
 /// by nothing.
 [[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes, KdfBudget& budget,
                                                     std::string& scratch, const char* operator_password) {
@@ -350,7 +350,7 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
 }
 
 /// The same, for one file with a fresh budget that asks `stop` before every derivation. `scan_parser` calls it with the
-/// delivered password; a test may leave both defaults.
+/// delivered password, or none for a per-user root; a test may leave both defaults.
 [[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes,
                                                     const std::function<bool()>& stop = {},
                                                     const char* operator_password = nullptr) {
