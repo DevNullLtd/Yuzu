@@ -277,7 +277,8 @@ TEST_CASE("multiline_edit_key: Tab, Shift+Tab, Esc and Enter are the form's", "[
     CHECK(multiline_edit_key(kKeyReturn, false, true, false) == EditKeyAction::none);
     CHECK(multiline_edit_key(kKeyTab, false, false, true) == EditKeyAction::none);
     CHECK(multiline_edit_key(kKeyEscape, false, false, true) == EditKeyAction::none);
-    CHECK(multiline_edit_key(kKeyEscape, false, true, false) == EditKeyAction::none);
+    CHECK(multiline_edit_key(kKeyEscape, false, true, false) == EditKeyAction::decline); // as in a dialog, Esc ignores Ctrl and Shift
+    CHECK(multiline_edit_key(kKeyEscape, true, false, false) == EditKeyAction::decline);
     CHECK(multiline_edit_key('A', false, false, false) == EditKeyAction::none);
     CHECK(multiline_edit_key(0xE5, false, false, false) == EditKeyAction::none); // VK_PROCESSKEY: an IME is typing
     // The system's virtual-key codes, written out (the constants are not compared with themselves).
