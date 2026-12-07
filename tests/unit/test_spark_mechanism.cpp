@@ -34227,11 +34227,12 @@ TEST_CASE("Registry chain (real mechanism): a fire-converted periodic verificati
         // shared chain node landing after the anchoring verification launched: the 30 s floor then
         // keeps that debt owed for the whole wait, so the premise of the case was never reached
         // (#9746). With fewer than two signals the debt really did not settle: a failure.
-        const bool shared_signal = h.counters().chain_signals >= 2;
+        const auto signals_seen = h.counters().chain_signals;
         h.engine.stop();
-        if (shared_signal)
+        if (signals_seen >= 2)
             chain_inconclusive_skip("row 10: a shared-node signal re-owed the debt after the anchor");
-        FAIL("row 10: the anchoring event verification never settled the chain debt");
+        FAIL("row 10: the anchoring event verification never settled the chain debt (chain_signals "
+             << signals_seen << ")");
     }
     REQUIRE(quiesced(h));
     // A real signal: a child created under node 4 (`B`) fires that node's registration. The wait is
@@ -36852,16 +36853,18 @@ TEST_CASE("Registry chain (real mechanism): an event verification of a watch wit
     // A signal on a SHARED chain node (HKCU\Software, another job's write) earns an event
     // verification of its own, which can decide Same legitimately BEFORE the rename: the path
     // still resolved then. Only a Same decided after this point reads the renamed path (#9746).
+    // The unnamed variant tolerates none: with no recorded name an event verification must strike
+    // and never decide Same at all, so a Same there is the regression itself.
     const auto same_before_rename = h.counters().chain_verify_same;
     REQUIRE(rig.rename_a_away() == ERROR_SUCCESS); // persistent: the path no longer resolves
     gate.release();
     REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, 6s));
     const auto c = h.counters();
-    if (same_before_rename != 0)
+    if (!unnamed && same_before_rename != 0)
         chain_exact_counts_skipped("unnamed-watch strike: a shared-node verification decided Same "
                                    "before the rename");
-    // neither variant may read the renamed path as Same
-    CHECK(c.chain_verify_same == same_before_rename);
+    // neither variant may decide Same after the rename (the unnamed one never, see above)
+    CHECK(c.chain_verify_same == (unnamed ? 0 : same_before_rename));
     if (unnamed) {
         CHECK(c.chain_unnamed_strikes >= 1);
         CHECK(c.chain_verify_unverifiable >= 1);
@@ -37103,17 +37106,16 @@ TEST_CASE("Registry chain (real mechanism): a one-component key arms no event an
         RegVerifyHarness h({deep.path}, chain_controls(60s, st));
         REQUIRE(quiesced(h));
         // A signal on the shared HKCU\Software node earns an event verification that arms the
-        // chain again (a second event and wait): the exact counts hold only with no signal
-        // (#9746). Counts first, then the signal count: a late signal can only skip, never fail.
+        // chain again and creates a second EVENT (the wait is created once per watch, so a
+        // second arm never adds one): only the event count is exact on a quiet run (#9746).
+        // Counts first, then the signal count: a late signal can only skip, never fail.
         const std::size_t events = st->count(RegistryChainStage::event);
-        const std::size_t waits = st->count(RegistryChainStage::wait);
+        CHECK(st->count(RegistryChainStage::wait) == 1);
         if (h.counters().chain_signals != 0) {
             chain_exact_counts_skipped("depth-1 control: a shared-node signal arrived");
             CHECK(events >= 1);
-            CHECK(waits >= 1);
         } else {
             CHECK(events == 1);
-            CHECK(waits == 1);
         }
         h.engine.stop();
     }
