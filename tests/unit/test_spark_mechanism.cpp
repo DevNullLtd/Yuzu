@@ -32918,6 +32918,22 @@ void chain_exact_if_quiet(Harness& h, const char* what, Exact&& exact) {
     chain_exact_if_quiet(h, what, std::forward<Exact>(exact), [] {});
 }
 
+/// #9972: the record sequence of N installs is N pairs `[first, retire]` (a first or restoring
+/// install `repoint, retire`; a degraded install `disarm, retire`). True when `seq` is a run of
+/// such pairs, allowing ONE trailing unpaired `first` (an install in flight records its repoint or
+/// disarm before its retire). It holds for any number of installs of one kind, so it is the order
+/// check a noisy W34 branch can keep when the exact sequence is skipped.
+[[nodiscard]] inline bool record_pairs_are(const std::vector<RegistryChainStage>& seq,
+                                           RegistryChainStage first) {
+    for (std::size_t i = 0; i < seq.size(); i += 2) {
+        if (seq[i] != first)
+            return false;
+        if (i + 1 < seq.size() && seq[i + 1] != RegistryChainStage::retire)
+            return false;
+    }
+    return true;
+}
+
 } // namespace
 
 // W1: establishment arms a COMPLETE chain on every ancestor it can open and register (here every
@@ -33645,6 +33661,7 @@ TEST_CASE("Registry chain (real mechanism): a re-arm that arms no node disarms t
             [&] {
                 CHECK(c.chain_installed_total >= 1);
                 CHECK(seq.size() >= 2);
+                CHECK(record_pairs_are(seq, RegistryChainStage::repoint));
             });
     }
     st->clear_calls();
@@ -33684,7 +33701,9 @@ TEST_CASE("Registry chain (real mechanism): a re-arm that arms no node disarms t
                 CHECK(c.chain_installed_total >= 2);
                 CHECK(c.chain_installed_partial >= 1);
                 CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) >= 1);
+                CHECK(c.chain_repair_pulls >= 1);
                 CHECK(seq.size() >= 2);
+                CHECK(record_pairs_are(seq, RegistryChainStage::disarm));
             });
         check_establishment_stands(h);
     }
@@ -33720,6 +33739,7 @@ TEST_CASE("Registry chain (real mechanism): a re-arm that arms no node disarms t
             CHECK(c.chain_installed_total >= 3);
             CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >= 2);
             CHECK(seq.size() >= 2);
+            CHECK(record_pairs_are(seq, RegistryChainStage::repoint));
         });
     h.engine.stop();
 }
@@ -36914,6 +36934,10 @@ TEST_CASE("Registry chain (real mechanism): twenty re-arm cycles retire every su
             [&] { // a record is made just BEFORE its install is counted: at most one install in flight
                 CHECK(retired <= c.chain_installed_total + 1);
                 CHECK(repointed <= c.chain_installed_total + 1);
+                // The case's own cycles each waited for an install, so each has its records: the
+                // "retire not recorded" mutation (retired stays 0) still fails on a noisy run.
+                CHECK(retired >= static_cast<std::size_t>(cycles));
+                CHECK(repointed >= static_cast<std::size_t>(cycles));
             });
         h.engine.stop();
     };
