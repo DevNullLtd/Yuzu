@@ -8,7 +8,8 @@
  *  - the certificate signature's framing, algorithm and payload and nothing after (`sr.left() == 0`; a webauthn-sk
  *    signature is refused): "refusal".
  *  - a recognisable key of a type the table does not know (`unknown_named`): "refusal", "bare keys" and "sniff".
- *  - the sniff of such a key (`ssh_key_line_start`'s second arm): "sniff".
+ *  - the sniff of such a key (`ssh_key_line_start`'s second arm, a comparison of the token's text with the encoding of
+ *    the name's blob lead): "sniff". That the sniff decodes nothing is pinned lexically (test_certificates_no_key_material.py).
  *  - the object's bytes being the decoded blob and never the line: "authorized_keys privacy", "known_hosts privacy".
  *  - the hashed flag of a known_hosts host field: "known_hosts privacy".
  *  - every line in exactly one counter: "bare keys" and the two privacy cases.
@@ -465,6 +466,23 @@ TEST_CASE("cert_ssh: sniff: a key line at column 0 hits, other shapes do not", "
     // a word followed by AAAA whose blob does not name it
     CHECK_FALSE(cert::ssh_key_line_start("hello AAAAB3NzaC1yc2E c\n"));
     CHECK_FALSE(cert::ssh_key_line_start("ssh-dss AAAAB3NzaC1yc2EAAAADAQAB c\n"));
+    // the sniff reads the text of the token against the name and decodes nothing: a token that starts as the name's blob
+    // does is a hit whatever follows it, and one that starts as another name's blob is not. Names of every length class
+    // (the blob's lead is 4 + n octets, so its last base64 group holds 0, 1 or 2 of them)
+    for (const std::string name : {"ssh-dsa", "ssh-ds", "ssh-d", "ssh-dss", "x-y-zz", "nonesuch@example.org"}) {
+        CAPTURE(name);
+        const std::string lead = b64(put_str(name));
+        CHECK(cert::ssh_key_line_start(name + " " + lead + " c\n"));
+        CHECK(cert::ssh_key_line_start(name + " " + lead + "!!!! c\n"));
+        CHECK(cert::ssh_key_line_start(name + " " + b64(put_str(name) + put_str("p") + put_str("q")) + "\n"));
+        // the octets after the lead share a base64 character with its last one, so they never decide the hit
+        CHECK(cert::ssh_key_line_start(name + " " + b64(put_str(name) + std::string(3, '\xFF')) + "\n"));
+        const std::string other = b64(put_str(name + "x"));
+        CHECK_FALSE(cert::ssh_key_line_start(name + " " + other + "\n"));
+        CHECK_FALSE(cert::ssh_key_line_start(name + " " + b64(put_str("zz-" + name.substr(3))) + "\n"));
+    }
+    // a name outside the grammar of a key type is never a hit
+    CHECK_FALSE(cert::ssh_key_line_start("ssh dss " + b64(put_str("ssh dss")) + "\n"));
     // a marker line and an over-long line
     CHECK_FALSE(cert::ssh_key_line_start("-----BEGIN OPENSSH-----\nAAAA\n"));
     CHECK_FALSE(cert::ssh_key_line_start("ssh-ed25519 AAAA" + std::string(sb::kMaxKeyLine, 'A') + "\n"));

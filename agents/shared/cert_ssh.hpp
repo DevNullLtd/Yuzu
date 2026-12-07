@@ -24,6 +24,7 @@
 #include <cert_object.hpp>
 #include <cert_ssh_blob.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -273,10 +274,25 @@ struct SshLine {
     return out;
 }
 
+namespace detail {
+
+/// True when the base64 text `token` begins with the encoding of the length-prefixed string `name`, which is how the
+/// blob of a key of type `name` begins. Decided from the text alone: nothing of the token is decoded.
+[[nodiscard]] inline bool token_leads_with_name(std::string_view token, std::string_view name) {
+    std::string lead;
+    yuzu::shared::ssh_blob::detail::put_string(lead, name);
+    const std::string encoded = yuzu::shared::base64_encode(lead, false);
+    // a last group of one or two octets also holds bits of the octet after it, which are not known here
+    const std::size_t known = lead.size() % 3 == 0 ? encoded.size() : encoded.size() - 1;
+    return token.starts_with(std::string_view(encoded).substr(0, known));
+}
+
+} // namespace detail
+
 /// The content sniff for a file with no SSH name: true when a line of the text starts at column 0 with a key
-/// type of this table, spaces or tabs, then `AAAA`, or reads through try_read_key as a recognisable key of a
-/// type the table does not know. Only a line within kMaxKeyLine whose first token passes is_key_type_name and
-/// whose second starts `AAAA` is tried, so the sniff decodes nothing else.
+/// type of this table, spaces or tabs, then `AAAA`, or with a type name the table does not know (it passes
+/// is_key_type_name) followed by a token whose text starts as the blob of that type name does. The sniff reads text
+/// and decodes nothing: a line that passes is read in full and decoded by the file's parser.
 [[nodiscard]] inline bool ssh_key_line_start(std::string_view text) {
     namespace sb = yuzu::shared::ssh_blob;
     std::size_t at = 0;
@@ -295,9 +311,10 @@ struct SshLine {
         std::size_t b = type_end;
         while (b < line.size() && detail::ssh_blank(line[b]))
             ++b;
-        if (!line.substr(b).starts_with("AAAA"))
+        const auto token = line.substr(b, std::min(line.find_first_of(" \t", b), line.size()) - b);
+        if (!token.starts_with("AAAA"))
             continue;
-        if (sb::type_info(type) || sb::try_read_key(line, 0).unknown_named)
+        if (sb::type_info(type) || detail::token_leads_with_name(token, type))
             return true;
     }
     return false;

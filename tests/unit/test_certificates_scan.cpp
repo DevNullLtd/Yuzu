@@ -1701,6 +1701,12 @@ TEST_CASE("scan parser: a refused line makes the root partial and the good lines
     const Walked d = scan_walk(dss);
     CHECK(d.items.empty());
     CHECK(has_gap(d, "partial", "format_unsupported"));
+    // the same line in a file reached by the sniff: the sniff hits on the text of the line and the parser then says why
+    FakeTree sniffed;
+    sniffed.files["/r/keys.txt"] = "# old keys\n" + dss_line() + "\n";
+    const Walked s = scan_walk(sniffed);
+    CHECK(s.items.empty());
+    CHECK(has_gap(s, "partial", "format_unsupported"));
 }
 
 TEST_CASE("scan parser: a .txt and an extensionless file of bare key lines reached by the sniff give ssh_key objects",

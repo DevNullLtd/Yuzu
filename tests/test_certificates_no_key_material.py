@@ -43,7 +43,10 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      certificates_scan.hpp ONLY (PER_FILE_LITERALS), and the private key labels and `.key` never are;
   5. every OS: no string literal naming a private key PEM label or a key or key-store file extension, no
      PKCS#11 call (C_Login, C_GetAttributeValue, C_Sign*, ...), no dlopen or dlsym (a PKCS#11 module is
-     never loaded).
+     never loaded);
+  6. the content sniff reads text and decodes nothing (ADR-3010 D10b: "parses nothing"): the bodies of
+     `ssh_key_line_start` (cert_ssh.hpp) and `sniff_magic` (certificates_scan.hpp) name no decoder, parser,
+     splitter or base64 decode.
 
 `python3 tests/test_certificates_no_key_material.py` scans the tree; `--selftest` plants each forbidden
 spelling in a snippet and requires it be named, and requires a comment or a string that merely mentions a
@@ -442,6 +445,30 @@ def table_findings(header_text: str) -> list[str]:
     return out
 
 
+# ---- 6. the sniff decodes nothing ----
+SNIFF_FUNCTIONS = {
+    "cert_ssh.hpp": (re.compile(r"\bssh_key_line_start\s*\([^)]*\)\s*\{"),
+                     re.compile(r"\b(?:try_read_key|decode_key_blob|decode_ssh|base64_decode|parse_ssh_text|"
+                                r"read_known_hosts_prefix|parse_key_options)\b")),
+    "certificates_scan.hpp": (re.compile(r"\bsniff_magic\s*\([^)]*\)\s*\{"),
+                              re.compile(r"\b(?:parse_\w+|decode_\w+|split_\w+|dearmor_\w+|frame_\w+|scan_pem|"
+                                         r"base64_decode|try_read_key)\b")),
+}
+
+
+def sniff_findings(name: str, src: str) -> list[str]:
+    """The sniff function of a file (if it holds one) names no decoder; a file that must hold one and does not is named."""
+    if name not in SNIFF_FUNCTIONS:
+        return []
+    header, banned = SNIFF_FUNCTIONS[name]
+    code = lexh.lex(src, keep_strings=False)
+    if not header.search(code):
+        return [f"{name}: the sniff function is gone (the gate would pass over nothing: update it)"]
+    body = _function_body(code, header)
+    return [f"{name}: the content sniff names {m.group(0)} (the sniff reads text and decodes nothing)"
+            for m in banned.finditer(body)]
+
+
 def scanned_files() -> list[pathlib.Path]:
     plugin = sorted(p for p in PLUGIN_DIR.rglob("*") if p.is_file())
     return plugin + [WIN_READ_CPP, WIN_READ_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
@@ -469,6 +496,7 @@ def scan() -> list[str]:
             out.append(f"{path.name}: not found")
             continue
         out.extend(findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(sniff_findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
     if FIXTURES.is_file():
@@ -765,6 +793,28 @@ def self_check() -> list[str]:
     for good in good_shapes:
         if findings("self", good):
             errs.append(f"self-check: flagged {good!r}: {findings('self', good)}")
+    # the sniff: a function that only reads text is clean; a decoder, a parser, a splitter or a base64 decode in it is named
+    ssh_sniff_good = ("bool ssh_key_line_start(std::string_view text) {\n  if (detail::token_leads_with_name(t, n)) return true;\n"
+                      "  return false;\n}\n")
+    scan_sniff_good = ("Magic sniff_magic(std::string_view b) {\n  if (shc::keybox_magic(b)) return Magic::keybox;\n"
+                       "  return shc::ssh_key_line_start(b) ? Magic::ssh : Magic::none;\n}\n")
+    for name, good in (("cert_ssh.hpp", ssh_sniff_good), ("certificates_scan.hpp", scan_sniff_good)):
+        if sniff_findings(name, good):
+            errs.append(f"self-check: flagged the good sniff of {name}: {sniff_findings(name, good)}")
+        if not sniff_findings(name, "int unrelated;\n"):
+            errs.append(f"self-check: did not flag a missing sniff function in {name}")
+        if sniff_findings(name, "// try_read_key in a comment\n" + good):
+            errs.append(f"self-check: flagged a comment in {name}")
+    for name, good, bad_call in (("cert_ssh.hpp", ssh_sniff_good, "sb::try_read_key(line, 0)"),
+                                 ("cert_ssh.hpp", ssh_sniff_good, "sb::decode_key_blob(x)"),
+                                 ("cert_ssh.hpp", ssh_sniff_good, "yuzu::shared::base64_decode(token)"),
+                                 ("certificates_scan.hpp", scan_sniff_good, "parse_scan_file(n, b)"),
+                                 ("certificates_scan.hpp", scan_sniff_good, "split_openpgp_keyring(s, 1)"),
+                                 ("certificates_scan.hpp", scan_sniff_good, "dearmor_public_blocks(t, o, bl)")):
+        planted = good.replace("  return false;\n}\n", f"  (void){bad_call};\n  return false;\n}}\n").replace(
+            "  return shc::ssh_key_line_start(b)", f"  (void){bad_call};\n  return shc::ssh_key_line_start(b)")
+        if not sniff_findings(name, planted):
+            errs.append(f"self-check: did not flag {bad_call} in the sniff of {name}")
     provenance = ("// debian:trixie-slim@sha256:" + "a" * 64 + " GnuPG 2.4.7 OpenSSH_10.5p1\n")
     if fixture_findings(provenance):
         errs.append(f"self-check: flagged good fixture text: {fixture_findings(provenance)}")
