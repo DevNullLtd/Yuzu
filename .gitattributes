@@ -20,3 +20,7 @@ tests/unit/fixtures/software-estate/pkgdb/**/status.d/* binary
 *.bat text eol=crlf
 *.ps1 text eol=crlf
 *.iss text eol=crlf
+
+# Captured plugin output is committed verbatim: a result line can end in a space (`[result_status] UNDECLARED / UNKNOWN / `),
+# and a recapture is how the samples change, never an edit. `git diff --check` skips them.
+agents/plugins/certificates/docs/samples/*.txt -whitespace
