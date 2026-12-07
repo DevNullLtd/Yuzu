@@ -179,6 +179,12 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
         found.append(("lookup-only", f"{WIN_ACCOUNT_SID_CPP} no longer spells LookupAccountName: this "
                       f"pin is stale{HINT}"))
 
+    # The task is stored with the descriptor the code gives it: without TASK_DONT_ADD_PRINCIPAL_ACE the
+    # scheduler adds a read entry for the task's principal (the Users group).
+    if not re.search(r"RegisterTaskDefinition\([^;]*TASK_DONT_ADD_PRINCIPAL_ACE", core.get(WIN_SESSION_TASK_CPP, "")):
+        found.append(("task-own-descriptor", f"{WIN_SESSION_TASK_CPP} registers the task without "
+                      f"TASK_DONT_ADD_PRINCIPAL_ACE: the scheduler would add a Users read entry{HINT}"))
+
     # R4: no pipe process-id check anywhere under agents/.
     for path, text in sorted(texts.items()):
         if _PIPE_PID.search(text):
@@ -249,6 +255,8 @@ def selftest() -> int:
            "runex-only: RunEx gone from its file (stale pin) was NOT detected")
     expect("runex-only" not in ids(mutated(base, core_other, lambda t: t + canonical("void r(){RunExtra(0);}"))),
            "runex-only: a longer identifier must not count")
+    expect("task-own-descriptor" in ids(mutated(base, WIN_SESSION_TASK_CPP, lambda t: t.replace("TASK_DONT_ADD_PRINCIPAL_ACE", "0"))),
+           "task-own-descriptor: registering the task without the flag was NOT detected")
     expect("lookup-only" in ids(mutated(base, f"{CORE_SRC}/session_bridge_win.cpp", lambda t: t + canonical("void l(){::LookupAccountNameW(0);}"))),
            "lookup-only: LookupAccountName in another file was NOT detected")
     expect("no-bounded-call" in ids(mutated(base, WIN_SESSION_TASK_CPP, lambda t: t + canonical("void b(){yuzu::shared::bounded_call(1,f);}"))),

@@ -305,7 +305,7 @@ template <typename Measure>
 
 // ── Keys in a text answer ────────────────────────────────────────────────────
 
-// The system's virtual-key codes for the three keys a dialog gives a meaning (the shell asserts it).
+// The system's virtual-key codes for the three keys a dialog gives a meaning (interaction_form_win.cpp pins them to the system's VK_ constants with a static_assert).
 inline constexpr unsigned kKeyTab = 0x09;
 inline constexpr unsigned kKeyReturn = 0x0D;
 inline constexpr unsigned kKeyEscape = 0x1B;

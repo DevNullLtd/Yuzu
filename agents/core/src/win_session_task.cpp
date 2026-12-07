@@ -217,7 +217,7 @@ SessionTaskResult register_raw(const std::string& helper_exe_utf8, const std::st
         return hresult_of(E_OUTOFMEMORY);
     ComPtr<IRegisteredTask> registered;
     // TASK_DONT_ADD_PRINCIPAL_ACE: without it the scheduler adds a read ACE for the task's principal
-    // (the Users group) to the descriptor given here, which is the one thing it must not hold.
+    // (the Users group) to the descriptor given here; with it the stored descriptor is the one given.
     hr = root->RegisterTaskDefinition(name.get(), definition.get(),
                                       TASK_CREATE_OR_UPDATE | TASK_DONT_ADD_PRINCIPAL_ACE, user.v,
                                       password.v, TASK_LOGON_GROUP, descriptor.v, registered.put());

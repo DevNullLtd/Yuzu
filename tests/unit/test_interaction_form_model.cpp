@@ -277,7 +277,13 @@ TEST_CASE("multiline_edit_key: Tab, Shift+Tab, Esc and Enter are the form's", "[
     CHECK(multiline_edit_key(kKeyReturn, false, true, false) == EditKeyAction::none);
     CHECK(multiline_edit_key(kKeyTab, false, false, true) == EditKeyAction::none);
     CHECK(multiline_edit_key(kKeyEscape, false, false, true) == EditKeyAction::none);
+    CHECK(multiline_edit_key(kKeyEscape, false, true, false) == EditKeyAction::none);
     CHECK(multiline_edit_key('A', false, false, false) == EditKeyAction::none);
+    CHECK(multiline_edit_key(0xE5, false, false, false) == EditKeyAction::none); // VK_PROCESSKEY: an IME is typing
+    // The system's virtual-key codes, written out (the constants are not compared with themselves).
+    CHECK(kKeyTab == 0x09);
+    CHECK(kKeyReturn == 0x0D);
+    CHECK(kKeyEscape == 0x1B);
 }
 
 TEST_CASE("tab_step wraps at both ends", "[interaction][form]") {
@@ -288,6 +294,8 @@ TEST_CASE("tab_step wraps at both ends", "[interaction][form]") {
     CHECK(tab_step(1, 0, false) == 0); // a lone stop is its own neighbour
     CHECK(tab_step(1, 0, true) == 0);
     CHECK(tab_step(0, 0, false) == 0);
+    CHECK(tab_step(3, 5, false) == 0); // a position past the end still lands on a stop
+    CHECK(tab_step(3, 5, true) == 1);
 }
 
 TEST_CASE("clean_answer makes a value that cannot start a row", "[interaction][form]") {
