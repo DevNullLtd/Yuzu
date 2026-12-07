@@ -1949,6 +1949,7 @@ jobs:
         env:
           NAME: yuzu-${{ matrix.image }}
           REF: ghcr.io/${{ steps.owner.outputs.value }}/yuzu-${{ matrix.image }}@${{ steps.build.outputs.digest }}
+          # Pinned to this job's metadata-action output by tests/test_metadata_action_flavor.py (#9147).
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           mapfile -t tags < <(printf '%s\n' "$TAGS" | sed '/^[[:space:]]*$/d')
@@ -2303,6 +2304,7 @@ jobs:
         env:
           NAME: yuzu-postgres
           REF: ghcr.io/${{ steps.owner.outputs.value }}/yuzu-postgres@${{ steps.build.outputs.digest }}
+          # Pinned to this job's metadata-action output by tests/test_metadata_action_flavor.py (#9147).
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           mapfile -t tags < <(printf '%s\n' "$TAGS" | sed '/^[[:space:]]*$/d')
@@ -2749,6 +2751,7 @@ jobs:
         env:
           NAME: yuzu-${{ matrix.image }}-chisel
           REF: ghcr.io/${{ steps.owner.outputs.value }}/yuzu-${{ matrix.image }}-chisel@${{ steps.build.outputs.digest }}
+          # Pinned to this job's metadata-action output by tests/test_metadata_action_flavor.py (#9147).
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           mapfile -t tags < <(printf '%s\n' "$TAGS" | sed '/^[[:space:]]*$/d')

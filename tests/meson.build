@@ -4006,42 +4006,44 @@ test('server feature option lint',
 # costliest first, each into the cheapest shard so far), not every third case by name, which put the
 # costly Common Test cases in one shard (#8371). Six, not three: three balanced shards still timed out
 # on a loaded Windows runner (at least 9 times the idle measurements); six took 7 to 13 s each there.
+# 60 s, not 30: with four CI jobs on the Windows runner at once, three of the six ran past 30 s
+# (2026-12-06, about 18 times the idle cost; owner waiver of #8371's keep-30 s acceptance).
 # A new case needs a SHARD_COST entry or every shard fails.
 test('local test runner platform selftest 1 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '0/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 2 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '1/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 3 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '2/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 4 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '3/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 5 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '4/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 6 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '5/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 
 # scripts/deploy_build_dlls.py (the Windows build's DLL deploy step) fails on
@@ -4858,6 +4860,17 @@ if _bash_test.found()
     test('ci lint bash-side exit statuses (#6470)',
       _bash_test,
       args: [files('shell/test_lint_exit_status.sh')],
+      suite: 'docs',
+      timeout: 60,
+    )
+    # #8231: the weekly test-database sweep against a fake psql that answers with
+    # CRLF rows, as Windows psql.exe does: every listed name is dropped, and a name
+    # the bash guard refuses turns the run red. The CRLF comes from the fake, so
+    # Linux covers the logic; it was also run once under MSYS2 bash on a Windows
+    # host. Needs python3 for a throwaway TCP listener (skips without it).
+    test('db sweep CRLF psql output (#8231)',
+      _bash_test,
+      args: [files('shell/test_sweep_test_databases_crlf.sh')],
       suite: 'docs',
       timeout: 60,
     )
@@ -6377,6 +6390,24 @@ test('policy dispatch wiring lexical selftest',
   args: [files('test_policy_dispatch_wiring_lexical_selftest.py')],
   suite: 'docs',
   timeout: 30,
+)
+
+# #9163: only the sanctioned sites read a dispatch record's owner; the gate scans the server tree and
+# runs its own in-memory mutation self-test.
+test('record owner read site lexical gate (#9163)',
+  _python3_test,
+  args: [files('test_record_owner_read_site_lexical.py')],
+  suite: 'docs',
+  # Reads every server/ and common/ source once, then about a dozen in-memory mutations.
+  timeout: 120,
+)
+# #9163: the result polls bind a stored result to its dispatch record (plugin, action) and owner; the
+# gate pins the wiring structure and runs its own in-memory mutation self-test.
+test('poll owner binding wiring lexical gate (#9163)',
+  _python3_test,
+  args: [files('test_poll_owner_binding_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 120,
 )
 
 # WP06 F4: the authorised-pair snapshot. No production create_fragment caller passes an empty

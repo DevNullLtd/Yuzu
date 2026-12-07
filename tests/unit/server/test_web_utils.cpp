@@ -1588,6 +1588,18 @@ TEST_CASE("unauthenticated_answer: the other machine paths stay 401 JSON",
         CHECK(unauthenticated_answer(p, false) == UnauthenticatedAnswer::Json401);
 }
 
+TEST_CASE("unauthenticated_answer: the bare machine prefixes are 401 JSON too (#8775)",
+          "[web_utils][metrics]") {
+    // `/api` and `/mcp` have no trailing slash, so a prefix test on `/api/` or `/mcp/` misses
+    // them. `/mcp/v1` starts with `/mcp/`, so the prefix test already covers it.
+    for (auto p : {"/api", "/mcp", "/mcp/", "/mcp/v1"}) {
+        INFO("path " << p);
+        CHECK(unauthenticated_answer(p, false) == UnauthenticatedAnswer::Json401);
+        // The 401 JSON branch is ahead of the htmx branch.
+        CHECK(unauthenticated_answer(p, true) == UnauthenticatedAnswer::Json401);
+    }
+}
+
 TEST_CASE("unauthenticated_answer: pages redirect, htmx panels get a 401 with HX-Redirect",
           "[web_utils][metrics]") {
     CHECK(unauthenticated_answer("/fleet", false) == UnauthenticatedAnswer::SignInRedirect);
@@ -1595,10 +1607,18 @@ TEST_CASE("unauthenticated_answer: pages redirect, htmx panels get a 401 with HX
 }
 
 TEST_CASE("unauthenticated_answer: lookalike paths are not machine paths", "[web_utils][metrics]") {
-    // Matching is exact for /metrics and /events, and prefix-with-slash for /api/ and /mcp/.
+    // Matching is exact for /metrics, /events, /api and /mcp, and prefix-with-slash for /api/ and
+    // /mcp/.
     CHECK(unauthenticated_answer("/metrics/x", false) == UnauthenticatedAnswer::SignInRedirect);
     CHECK(unauthenticated_answer("/metricsx", false) == UnauthenticatedAnswer::SignInRedirect);
     CHECK(unauthenticated_answer("/apix", false) == UnauthenticatedAnswer::SignInRedirect);
+    CHECK(unauthenticated_answer("/mcpx", false) == UnauthenticatedAnswer::SignInRedirect);
+    CHECK(unauthenticated_answer("/api2", false) == UnauthenticatedAnswer::SignInRedirect);
+    // Matching is case-sensitive and exact: no folding, no dot or slash tolerance.
+    for (auto p : {"/API", "/MCP", "//api", "/mcp."}) {
+        INFO("path " << p);
+        CHECK(unauthenticated_answer(p, false) == UnauthenticatedAnswer::SignInRedirect);
+    }
     CHECK(unauthenticated_answer("/events/x", false) == UnauthenticatedAnswer::SignInRedirect);
 }
 

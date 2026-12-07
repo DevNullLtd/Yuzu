@@ -4950,7 +4950,7 @@ credential failure when `psql` is available (path 4), and nothing found
 probe alone produces a `::warning` and still exports the conventional
 DSN (credential **unverified** — wrong credentials then surface as
 downstream `[pg]` test failures; install `psql` on the runner's PATH,
-e.g. `C:\Program Files\PostgreSQL\18\bin` on the `yuzu-weetam-windows` runners, to
+e.g. `C:\pgsql\bin` on the `yuzu-weetam-windows` runners, to
 get the authenticated gate instead). Locally the tests still skip when
 `YUZU_TEST_POSTGRES_DSN` is unset; when it is set but unreachable they
 fail rather than skip.
@@ -5069,8 +5069,16 @@ legs. The janitor self-discovers the per-agent topology from #2094/#2114 —
 every running `yuzu-ci-postgres(-<n>)` container on the docker boxes, and in
 DSN mode the machine DSN's base port plus the next three per-agent ports
 (dark higher ports are the normal pre-cutover state and skip silently); a
-degraded sweep (psql missing, cluster dark, a pass query failing) exits
-nonzero so the weekly run goes red rather than rotting silently.
+degraded sweep (psql missing, cluster dark, a pass query failing, a
+listed name the bash charset guard refuses, or a failed pass-A FORCE drop)
+exits nonzero so the weekly run
+goes red rather than rotting silently, as does a failed superuser check
+(it would otherwise skip pass B on a green run). In DSN and native mode
+psql is taken from PATH,
+then `C:\pgsql\bin` (Wee Tam's zip install), then the newest major under
+`C:\Program Files\PostgreSQL`, and its CRLF output is stripped before the
+names are read (#8231: until then the Windows sweep found no psql, and
+would have dropped only one name per pass).
 Epoch-named databases age by the same >6 h/server-clock rule; names
 the epoch sweeper can never parse (pre-epoch format `yuzu_test_<salt>_<n>`,
 implausible clock stamps) are dropped only when the datdir's `PG_VERSION`
