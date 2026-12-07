@@ -2698,6 +2698,28 @@ TEST_CASE("FileSearchJobRunner cancel still ends a job that advanced from canary
     CHECK(fx.count_state(job, "unknown") == 8);
 }
 
+TEST_CASE("FileSearchJobRunner cancel is not fenced by the leader epoch", "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+
+    // Every claim is fenced out from here on, so a tick claims nothing. A cancel is answered in
+    // the operator's request and is not a leader pass: it ends the job and never reads the fence.
+    fx.epoch += 1;
+    runner.tick();
+    REQUIRE(fx.sent.empty());
+    REQUIRE(fx.fence_reads > 0);
+    fx.fence_reads = 0;
+
+    const auto cancelled = runner.cancel(job, "alice");
+    REQUIRE(cancelled.has_value());
+    CHECK(cancelled->status == "cancelled");
+    CHECK(cancelled->changed);
+    CHECK(fx.job(job).status == "cancelled");
+    CHECK(fx.count_state(job, "unknown") == 3);
+    CHECK(fx.fence_reads == 0);
+}
+
 TEST_CASE("FileSearchJobRunner: after a cancel the tick claims nothing and a late answer is never "
           "recorded",
           "[pg][file_search_job]") {

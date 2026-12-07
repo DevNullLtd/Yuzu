@@ -876,6 +876,31 @@ TEST_CASE("FileSearchJobStore: count_active counts the canary and running jobs o
     CHECK(query_errors() == 1.0);
 }
 
+TEST_CASE("FileSearchJobStore: the unscoped job read and count_active report a lease timeout as a "
+          "fault, each counted once",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const auto timeouts = [&] {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                     {{"reason", "pool_acquire_timeout"}})
+            .value();
+    };
+    // Waits on the pool's own saturated-acquire deadline, a bounded wait and not a poll.
+    auto lease1 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+    auto lease2 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+    auto lease3 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+    auto lease4 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+    REQUIRE((lease1 && lease2 && lease3 && lease4));
+
+    CHECK_FALSE(fx.store().get_job("j1").has_value());
+    CHECK(timeouts() == 1.0);
+    CHECK_FALSE(fx.store().count_active().has_value());
+    CHECK(timeouts() == 2.0);
+}
+
 TEST_CASE("FileSearchJobStore: the ready read is served by the pending index with no sort",
           "[pg][store][file_search_job]") {
     JobPg fx;
