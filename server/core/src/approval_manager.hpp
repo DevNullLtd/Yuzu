@@ -88,6 +88,14 @@ enum class ApprovalOrigin {
     /// so the consume commits or rolls back with the deploy itself. Its definition
     /// ids live under the reserved `guardian.` prefix (reserved_definition_id.hpp).
     kGuardianDeploy,
+    /// A file search job's approval (definition id `file_search_job.create`). Always an UNBOUND
+    /// ticket (`requires_bound_request` is false): it is spent once, by the surface, in the
+    /// request that creates the job, and then covers every slice of that one job's dispatches for
+    /// `approval_continuation::kCoverSeconds`, or until the approval's own lifetime ends,
+    /// whichever comes first (`covers_continuation`, asked by the job runner). It binds one
+    /// subject (the search, the device count and a digest of the device ids), not one request.
+    /// Never redeemable as, or by, any other surface.
+    kFileSearchJob,
     /// A stored value this build does not know — a row written by a newer
     /// binary, or a corrupted column. DISTINCT from kUnspecified because they
     /// are different FACTS ("declared nothing" vs. "this build cannot

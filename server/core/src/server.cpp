@@ -1693,10 +1693,11 @@ public:
             }
         }
         // #6062: the store-level counter's label is the ticket origin - a CLOSED set of
-        // the four writable surfaces (kUnspecified/kUnrecognised are never written and
+        // the five writable surfaces (kUnspecified/kUnrecognised are never written and
         // can never reach a precondition), so every combination is pre-seeded here.
         for (const auto origin : {ApprovalOrigin::kInstruction, ApprovalOrigin::kSchedule,
-                                  ApprovalOrigin::kMcp, ApprovalOrigin::kGuardianDeploy})
+                                  ApprovalOrigin::kMcp, ApprovalOrigin::kGuardianDeploy,
+                                  ApprovalOrigin::kFileSearchJob})
             metrics_.counter("yuzu_approval_precondition_denied_total",
                              {{"origin", to_string(origin)}});
         // #2437 handler-side bound denials. The label set is closed on BOTH
