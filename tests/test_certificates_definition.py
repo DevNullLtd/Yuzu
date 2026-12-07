@@ -611,12 +611,14 @@ class CertificatesScanDefinition(unittest.TestCase):
             "a slice is not a snapshot", "coverage row", "join on id and occ_id", "on by default", "forensics:read",
             "personal data", "user_dir_unmeasured", "format_unsupported", "legacy_cipher_unavailable",
             "keystore_locked", "kdf_over_bound", "store_changed_during_read", "ks.opened_with", "never the password",
-            "never opened",
+            "never opened", "owner_or_link_refused", "owns it and it has one link",
+            "a key comment, an option value and a known_hosts host name are never reported",
+            "a file with a secret key packet in it yields nothing", "its x.509 blobs are format_unsupported",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
         for token in ("user_dir_unmeasured", "format_unsupported", "legacy_cipher_unavailable", "keystore_locked",
-                      "kdf_over_bound", "store_changed_during_read"):
+                      "kdf_over_bound", "store_changed_during_read", "owner_or_link_refused"):
             with self.subTest(reason=token):
                 self.assertIn(token, _coverage_reasons())
         # what the code does not do: it reads a key-bearing file into memory while it parses it, so it never "opens
@@ -674,10 +676,10 @@ class CertificatesScanDefinition(unittest.TestCase):
             self.assertIn(f"`{name}`", scan, name)
         for path, depth in _root_specs("kLinuxRoots") + _root_specs("kMacosRoots"):
             self.assertIn(f"`{path}` {depth}", scan, path)
-        for path, depth in _root_specs("kLinuxUserRoots"):
+        for path, depth in _root_specs("kLinuxUserRoots") + _root_specs("kLinuxUserKeyRoots"):
             self.assertIn(f"`~/{path}` {depth}", scan, path)
         for reason in ("keystore_locked", "format_unsupported", "kdf_over_bound", "user_dir_unmeasured",
-                       "legacy_cipher_unavailable", "store_changed_during_read"):
+                       "legacy_cipher_unavailable", "store_changed_during_read", "owner_or_link_refused"):
             self.assertIn(reason, scan)
             self.assertIn(reason, _coverage_reasons())
         for fmt in ("NSS `cert8.db`", "BCFKS", "IBM KDB", "BouncyCastle UBER", "`.sst`"):

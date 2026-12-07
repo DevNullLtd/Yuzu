@@ -225,4 +225,44 @@ namespace detail {
     return {};
 }
 
+// ---- the per-user key directories: names only ----
+//
+// `~/.ssh` and `~/.gnupg` are read by NAME and by nothing else: only the files below are opened, so a private key file
+// (`id_*` with no `.pub`, `private-keys-v1.d`, `secring.gpg`, `random_seed`, `trustdb.gpg`) is never opened and no
+// sniff of one is made. Every other name is skipped.
+
+[[nodiscard]] inline cd::Admit ssh_user_dir_admit(const std::string& name) {
+    const std::string lower = detail::ascii_lower(name);
+    return lower == "authorized_keys" || lower == "authorized_keys2" || lower == "known_hosts" ||
+                   (lower.size() > 4 && lower.ends_with(".pub"))
+               ? cd::Admit::read
+               : cd::Admit::skip;
+}
+
+[[nodiscard]] inline cd::Admit gnupg_dir_admit(const std::string& name) {
+    return name == "pubring.gpg" || name == "trustedkeys.gpg" || name == "pubring.kbx" || name == "trustedkeys.kbx"
+               ? cd::Admit::read
+               : cd::Admit::skip;
+}
+
+/// The parser of the key directories: the format of a file follows its name (an SSH name, a keybox, else an OpenPGP
+/// keyring), and a file opened by name that holds no key and is not blank is `unsupported`.
+[[nodiscard]] inline cd::FileParser key_dir_parser() {
+    return [](const std::string& name, std::string& bytes) {
+        const std::string lower = detail::ascii_lower(name);
+        const KeyFormat format = ssh_grammar_of(lower) ? KeyFormat::ssh : lower.ends_with(".kbx") ? KeyFormat::keybox : KeyFormat::openpgp;
+        return parse_key_file(name, bytes, format, true);
+    };
+}
+
+/// The private-key file a public key file sits beside: `X.pub` and `X-cert.pub` name `X`; any other name, none.
+[[nodiscard]] inline std::string ssh_key_sibling(const std::string& name) {
+    const std::string lower = detail::ascii_lower(name);
+    if (lower.ends_with("-cert.pub") && name.size() > 9)
+        return name.substr(0, name.size() - 9);
+    if (lower.ends_with(".pub") && name.size() > 4)
+        return name.substr(0, name.size() - 4);
+    return {};
+}
+
 } // namespace yuzu::certificates_ssh_openpgp

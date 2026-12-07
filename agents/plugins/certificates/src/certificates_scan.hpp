@@ -386,6 +386,13 @@ struct ScanRoot {
     std::string path;
     std::size_t depth = 0;
     std::string user{}; ///< the local account a per-user root belongs to (Linux); empty for a machine root
+    /// A directory read by name only (ssh.hpp's key directories): the rule that opens a file, empty for the general
+    /// candidate rule; `by_name` selects the key-file parser; `key_sibling` asks for the presence answer of a `.pub`
+    /// file; `owner` is the account whose files are accepted (ADR-0070 D8: owner and one link).
+    std::function<cd::Admit(const std::string&)> admit{};
+    bool by_name = false;
+    bool key_sibling = false;
+    std::optional<std::uint64_t> owner{};
 };
 
 struct RootSpec {
@@ -454,6 +461,13 @@ inline constexpr std::array<RootSpec, 3> kWindowsSystemDriveRoots = {{
     {"Apache24/conf", 3},
     {"xampp/apache/conf", 3},
 }};
+/// Below each local user's home (Linux only): the SSH and GnuPG directories, read by name only (never a private key
+/// file) and only for a file the home's own account owns with one link. A separate table so the browser and NSS table
+/// above keeps its two-member entries.
+inline constexpr std::array<RootSpec, 2> kLinuxUserKeyRoots = {{
+    {".ssh", 1},
+    {".gnupg", 1},
+}};
 /// The most local users whose homes are scanned; the rest are a `walk_budget` gap.
 inline constexpr std::size_t kMaxScanUsers = 64;
 
@@ -481,17 +495,23 @@ inline constexpr std::size_t kMaxScanUsers = 64;
 struct LocalUser {
     std::string name;
     std::string home;
+    std::uint64_t uid = 0; ///< the uid of the first /etc/passwd line that names this home
 };
 
-/// The Linux roots: the fixed table, then each given user's browser and NSS profile directories, which carry the
-/// user's name so a row says whose profile it came from.
+/// The Linux roots: the fixed table, then each given user's browser and NSS profile directories and the user's `.ssh`
+/// and `.gnupg`, which carry the user's name so a row says whose they are. The key directories carry the account's uid:
+/// a file there is parsed only when that account owns it and it has one link (ADR-0070 D8). The browser and NSS roots
+/// carry no owner.
 [[nodiscard]] inline std::vector<ScanRoot> linux_roots(const std::vector<LocalUser>& users) {
     std::vector<ScanRoot> out;
     for (const RootSpec& r : kLinuxRoots)
         out.push_back({std::string(r.path), r.depth});
-    for (const LocalUser& u : users)
+    for (const LocalUser& u : users) {
         for (const RootSpec& r : kLinuxUserRoots)
             out.push_back({u.home + "/" + std::string(r.path), r.depth, u.name});
+        out.push_back({u.home + "/.ssh", kLinuxUserKeyRoots[0].depth, u.name, ssh::ssh_user_dir_admit, true, true, u.uid});
+        out.push_back({u.home + "/.gnupg", kLinuxUserKeyRoots[1].depth, u.name, ssh::gnupg_dir_admit, true, false, u.uid});
+    }
     return out;
 }
 
@@ -542,7 +562,7 @@ struct LocalUsers {
             out.truncated = true;
             break;
         }
-        out.users.push_back({std::string(f[0]), std::string(home)});
+        out.users.push_back({std::string(f[0]), std::string(home), uid});
     }
     return out;
 }
@@ -584,10 +604,13 @@ struct LocalUsers {
     fr.kind = std::string(cd::kScanSourceKinds[0]);
     fr.root = root.path;
     fr.store_id = root.path;
-    fr.parse = scan_parser(leg.stop);
+    fr.parse = root.by_name ? ssh::key_dir_parser() : scan_parser(leg.stop);
     fr.depth = root.depth;
     fr.user = root.user;
-    fr.admit = candidate;
+    fr.admit = root.admit ? root.admit : std::function<cd::Admit(const std::string&)>(candidate);
+    fr.owner = root.owner;
+    if (root.key_sibling)
+        fr.key_sibling = ssh::ssh_key_sibling;
     fr.sniff_hit = sniff_hit;
     fr.verify_multi_chunk = true;
     cd::Source s;
