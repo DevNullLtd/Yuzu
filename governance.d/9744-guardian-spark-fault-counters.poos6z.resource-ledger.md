@@ -1,6 +1,6 @@
 # Resource Ledger - Guardian Spark fault counters export, PR 1 of #7658 (governance Gate 1)
 
-Range: base `2362800f9d` (`origin/dev`) through the uncommitted working tree of branch `feat/7658-guardian-spark-fault-counters`; the commit range is set at commit time, so this ledger describes the working-tree diff and not a commit range. Production C++ files: `agents/core/include/yuzu/agent/guardian_engine.hpp`, `agents/core/include/yuzu/agent/guardian_rebuild_tally.hpp`, `agents/core/src/guardian_engine.cpp`, `agents/core/src/guardian_health_heartbeat.hpp`, `agents/core/src/guardian_spark_runtime.{hpp,cpp}` (comments only), `agents/core/src/agent.cpp`, the server reader `server/core/src/guardian_health_fleet_tags.hpp`, `server/core/src/agent_registry.{hpp,cpp}` and `server/core/src/server.cpp`. Docs, the changelog fragment and tests add no production resource. This ledger and the changelog fragment use the issue prefix `7658-` in their filenames; both are renamed to the PR number at push. Every row below was re-read against the final working-tree code after the gate 4 fix round.
+Range: base `2362800f9d` (`origin/dev`) through the uncommitted working tree of branch `feat/7658-guardian-spark-fault-counters`; the commit range is set at commit time, so this ledger describes the working-tree diff and not a commit range. Production C++ files: `agents/core/include/yuzu/agent/guardian_engine.hpp`, `agents/core/include/yuzu/agent/guardian_rebuild_tally.hpp`, `agents/core/src/guardian_engine.cpp`, `agents/core/src/guardian_health_heartbeat.hpp`, `agents/core/src/guardian_spark_runtime.{hpp,cpp}` (comments only), `agents/core/src/agent.cpp`, the server reader `server/core/src/guardian_health_fleet_tags.hpp`, `server/core/src/agent_registry.{hpp,cpp}` and `server/core/src/server.cpp`. Docs, the changelog fragment and tests add no production resource. This ledger and the changelog fragment used the issue prefix `7658-` in their filenames; both were renamed to the PR number 9744 at push. Every row below was re-read against the final working-tree code after the gate 4 fix round.
 
 ## Summary
 
@@ -63,14 +63,14 @@ Follow-ups to file at push time: UP-4 residual (none remains after the contained
 
 Merge-order note for the PR body: #9598 adds `tests/test_status_tag_classes_complete.py` with `kStateKeys` (106 entries); this PR adds five agent-core `yuzu.*` literals (`yuzu.guardian_health_probe_failures`, `yuzu.guardian_sweep_snapshot_failures`, `yuzu.guardian_sweep_health_query_failures`, `yuzu.guardian_rules_skipped`, `yuzu.guardian_rules_rebuilt_unhealthy`). Whichever of the two merges second adds the five keys and bumps the array size. #9599 is the second sibling to watch for the same reason.
 
-The run ledger (`governance.d/7658-pr1-guardian-spark-fault-counters.<id>.jsonl`) is not written by this docs round: it needs every gate's findings with their derived severity fields, which Gate 8 records.
+The run ledger (`governance.d/9744-guardian-spark-fault-counters.poos6z.jsonl`) is not written by this docs round: it needs every gate's findings with their derived severity fields, which Gate 8 records.
 
 Rollout rule (wire compatibility): the server counts an agent only with ALL tags of the fault table present (the present==3 rule), so adding a fourth fault row is wire-breaking for deployed agents (a new server would read an agent still sending three as a partial set and count it in `_spark_fault_tag_rejected`); roll the agents first, or version the trio. The same rule is recorded in `docs/observability-conventions.md`.
 
 ## PR body notes
 
 - HELD: the `docs/spark-flip-gate.md` edit (D5). The scoped lift is accepted in principle and is NOT in this PR; it waits for Dave's separate go. Follow-up: lift lines 1745 to 1748, the flip-sweep row count (11 to 13) and the new "ships nothing" claims, due before the flip-gate decision (cite #9023).
-- The ledger and changelog fragment filenames carry the issue prefix `7658-` and are renamed to the PR number at push.
+- The ledger and changelog fragment filenames were renamed from the issue prefix `7658-` to the PR number 9744 at push.
 - Merge-order note above (#9598 / #9599) applies.
 
 ## Rig results (2026-12-07, scratch under ~/yuzu-scratch/rig-7658/, nothing added to the repo)
