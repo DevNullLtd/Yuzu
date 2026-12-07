@@ -44,6 +44,7 @@ namespace {
 
 // The model's ids are the system's, which is what IsDialogMessage keys on.
 static_assert(kIdOk == IDOK && kIdCancel == IDCANCEL && kIdYes == IDYES && kIdNo == IDNO);
+static_assert(kKeyTab == VK_TAB && kKeyReturn == VK_RETURN && kKeyEscape == VK_ESCAPE);
 
 constexpr UINT kMsgCancel = WM_APP + 1; ///< posted by the daemon's cancel callback
 constexpr wchar_t kClassName[] = L"YuzuInteractionForm";
@@ -602,6 +603,71 @@ struct WindowGuard {
     bool hooked{false};
 };
 
+/// The layout item a control of this form belongs to, or null.
+const FormItem* item_of(const FormState& st, HWND control) {
+    for (std::size_t i = 0; i < st.controls.size(); ++i)
+        if (st.controls[i] == control)
+            return &st.layout.items[i];
+    return nullptr;
+}
+
+/// The control the Tab key moves to from `from`, in layout order (the tab order), wrapping at both
+/// ends. A tab stop is a visible, enabled control with WS_TABSTOP, as in a dialog.
+HWND next_tab_stop(const FormState& st, HWND from, bool backwards) {
+    std::vector<HWND> stops;
+    std::size_t at = 0;
+    for (const HWND control : st.controls) {
+        const auto style = static_cast<DWORD>(::GetWindowLongPtrW(control, GWL_STYLE));
+        if ((style & WS_TABSTOP) == 0 || (style & WS_VISIBLE) == 0 || (style & WS_DISABLED) != 0)
+            continue;
+        if (control == from)
+            at = stops.size();
+        stops.push_back(control);
+    }
+    return stops.empty() ? nullptr : stops[tab_step(stops.size(), at, backwards)];
+}
+
+/// A key typed in a survey's multi-line text box, which IsDialogMessage left unanswered on a real
+/// host (Tab, Shift+Tab, Esc and Enter did nothing and the focus never left the box). The same
+/// effects it has elsewhere: Tab and Shift+Tab move the focus, Esc is IDCANCEL, Enter is the
+/// default button. True when the key was handled; the caller then neither translates nor
+/// dispatches it, so the box never sees a tab or a line break as a character.
+bool handle_text_answer_key(FormState& st, const MSG& msg) {
+    if (msg.message != WM_KEYDOWN || st.spec->kind != FormKind::survey)
+        return false;
+    const FormItem* item = item_of(st, msg.hwnd);
+    if (item == nullptr || item->kind != ItemKind::edit)
+        return false;
+    const auto down = [](int key) { return (::GetKeyState(key) & 0x8000) != 0; };
+    const auto move_focus = [&](bool backwards) {
+        const HWND next = next_tab_stop(st, msg.hwnd, backwards);
+        if (next == nullptr)
+            return;
+        ::SetFocus(next);
+        const FormItem* target = item_of(st, next);
+        if (target != nullptr && target->kind == ItemKind::edit)
+            ::SendMessageW(next, EM_SETSEL, 0, -1); // as a dialog: arriving selects the text
+    };
+    switch (multiline_edit_key(static_cast<unsigned>(msg.wParam), down(VK_SHIFT), down(VK_CONTROL),
+                               down(VK_MENU))) {
+    case EditKeyAction::next_tab:
+        move_focus(false);
+        return true;
+    case EditKeyAction::previous_tab:
+        move_focus(true);
+        return true;
+    case EditKeyAction::decline:
+        on_command(st, kIdCancel);
+        return true;
+    case EditKeyAction::default_button:
+        on_command(st, default_button_id(*st.spec));
+        return true;
+    case EditKeyAction::none:
+        break;
+    }
+    return false;
+}
+
 void pump(FormState& st) {
     const ULONGLONG end =
         ::GetTickCount64() + static_cast<ULONGLONG>((std::max)(st.wait.deadline.count(), 0LL));
@@ -611,6 +677,10 @@ void pump(FormState& st) {
             if (msg.message == WM_QUIT) {
                 finish(st, FormEnd::cancelled);
                 break;
+            }
+            if (handle_text_answer_key(st, msg)) {
+                reveal_focus(st);
+                continue;
             }
             if (!::IsDialogMessageW(st.hwnd, &msg)) {
                 ::TranslateMessage(&msg);

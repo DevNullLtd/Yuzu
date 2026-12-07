@@ -303,6 +303,44 @@ template <typename Measure>
     return result < 0 ? 0 : (result > max_offset ? max_offset : result);
 }
 
+// ── Keys in a text answer ────────────────────────────────────────────────────
+
+// The system's virtual-key codes for the three keys a dialog gives a meaning (the shell asserts it).
+inline constexpr unsigned kKeyTab = 0x09;
+inline constexpr unsigned kKeyReturn = 0x0D;
+inline constexpr unsigned kKeyEscape = 0x1B;
+
+/// What a key does with the focus in a survey's multi-line text box. The form acts on these keys
+/// itself: on a real host IsDialogMessage left Tab, Esc and Enter unanswered there, and the focus
+/// could never leave the box.
+enum class EditKeyAction { none, next_tab, previous_tab, decline, default_button };
+
+/// Tab to the next tab stop, Shift+Tab to the previous, Esc declines, Enter is the default button's
+/// (the box has no ES_WANTRETURN). Anything with Alt, and Ctrl+Tab or Ctrl+Enter, is left to the box.
+[[nodiscard]] constexpr EditKeyAction multiline_edit_key(unsigned vk, bool shift, bool ctrl,
+                                                         bool alt) {
+    if (alt)
+        return EditKeyAction::none;
+    switch (vk) {
+    case kKeyTab:
+        return ctrl ? EditKeyAction::none
+                    : (shift ? EditKeyAction::previous_tab : EditKeyAction::next_tab);
+    case kKeyReturn:
+        return ctrl ? EditKeyAction::none : EditKeyAction::default_button;
+    case kKeyEscape:
+        return EditKeyAction::decline;
+    default:
+        return EditKeyAction::none;
+    }
+}
+
+/// The tab stop after (or before) `from` among `count` stops, wrapping at both ends.
+[[nodiscard]] constexpr std::size_t tab_step(std::size_t count, std::size_t from, bool backwards) {
+    if (count == 0)
+        return 0;
+    return backwards ? (from + count - 1) % count : (from + 1) % count;
+}
+
 // ── Answers ──────────────────────────────────────────────────────────────────
 
 /// An answer as a row value: control bytes (a newline among them) become spaces, so it can never

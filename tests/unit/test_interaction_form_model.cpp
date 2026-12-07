@@ -266,6 +266,30 @@ TEST_CASE("scroll_to_reveal brings an item into view and never past the content"
     CHECK(scroll_to_reveal(50, 400, 100, 10, 20) == 0);      // content shorter than the view
 }
 
+TEST_CASE("multiline_edit_key: Tab, Shift+Tab, Esc and Enter are the form's", "[interaction][form]") {
+    CHECK(multiline_edit_key(kKeyTab, false, false, false) == EditKeyAction::next_tab);
+    CHECK(multiline_edit_key(kKeyTab, true, false, false) == EditKeyAction::previous_tab);
+    CHECK(multiline_edit_key(kKeyEscape, false, false, false) == EditKeyAction::decline);
+    CHECK(multiline_edit_key(kKeyReturn, false, false, false) == EditKeyAction::default_button);
+    CHECK(multiline_edit_key(kKeyReturn, true, false, false) == EditKeyAction::default_button);
+    // Ctrl+Tab, Ctrl+Enter, anything with Alt, and every other key stay the box's own.
+    CHECK(multiline_edit_key(kKeyTab, false, true, false) == EditKeyAction::none);
+    CHECK(multiline_edit_key(kKeyReturn, false, true, false) == EditKeyAction::none);
+    CHECK(multiline_edit_key(kKeyTab, false, false, true) == EditKeyAction::none);
+    CHECK(multiline_edit_key(kKeyEscape, false, false, true) == EditKeyAction::none);
+    CHECK(multiline_edit_key('A', false, false, false) == EditKeyAction::none);
+}
+
+TEST_CASE("tab_step wraps at both ends", "[interaction][form]") {
+    CHECK(tab_step(3, 0, false) == 1);
+    CHECK(tab_step(3, 2, false) == 0);
+    CHECK(tab_step(3, 0, true) == 2);
+    CHECK(tab_step(3, 2, true) == 1);
+    CHECK(tab_step(1, 0, false) == 0); // a lone stop is its own neighbour
+    CHECK(tab_step(1, 0, true) == 0);
+    CHECK(tab_step(0, 0, false) == 0);
+}
+
 TEST_CASE("clean_answer makes a value that cannot start a row", "[interaction][form]") {
     CHECK(clean_answer("plain", 100) == "plain");
     CHECK(clean_answer("a\nb\rc\x01" "d\x7f" "e", 100) == "a b c d e");
