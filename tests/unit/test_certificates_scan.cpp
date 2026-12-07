@@ -1762,6 +1762,40 @@ TEST_CASE("scan parser: a secret packet in any stream of an OpenPGP file gives n
     CHECK(has_gap(b, "partial", "format_unsupported"));
 }
 
+TEST_CASE("scan parser: an OpenPGP signature hash outside the table is format_unsupported and a padded MPI is unreadable_file",
+          "[certificates_scan][parser][openpgp]") {
+    // CONSTRUCTED over filler key material
+    namespace bld = sfx::builder;
+    constexpr std::uint32_t kCreated = 1700000000;
+    const bld::Bytes uid = bld::packet(13, bld::Bytes{'Z', 'e', 'd'});
+    const auto stream_of = [&](bld::Bytes key_body, unsigned hash) {
+        const bld::Bytes sig = bld::packet(2, bld::sig_body(0x13, bld::sp_created(kCreated), bld::Bytes{}, hash));
+        const bld::Bytes all = bld::cat({bld::packet(6, key_body), uid, sig});
+        return std::string(all.begin(), all.end());
+    };
+    const auto walk_one = [&](const std::string& bytes) {
+        FakeTree tree;
+        tree.files["/r/a.gpg"] = bytes;
+        return scan_walk(tree);
+    };
+
+    const Walked control = walk_one(stream_of(bld::rsa_key_body(kCreated), 8));
+    CHECK(control.items.size() == 1);
+    CHECK_FALSE(has_gap(control, "partial", "format_unsupported"));
+    CHECK_FALSE(has_gap(control, "partial", "unreadable_file"));
+
+    const Walked unknown_hash = walk_one(stream_of(bld::rsa_key_body(kCreated), 255));
+    CHECK(unknown_hash.items.empty());
+    CHECK(has_gap(unknown_hash, "partial", "format_unsupported"));
+    CHECK_FALSE(has_gap(unknown_hash, "partial", "unreadable_file"));
+
+    bld::Bytes padded = bld::rsa_key_body(kCreated);
+    padded[8] = 0x00; // the first octet of n: the count 1024 includes a zero octet
+    const Walked padded_n = walk_one(stream_of(padded, 8));
+    CHECK(padded_n.items.empty());
+    CHECK(has_gap(padded_n, "partial", "unreadable_file"));
+}
+
 TEST_CASE("scan parser: the de-armor buffer and the file buffer are zero after an OpenPGP parse", "[certificates_scan][wipe][openpgp]") {
     const auto all_zero = [](const std::string& s) { return std::ranges::all_of(s, [](char c) { return c == '\0'; }); };
     std::string bytes(sfx::kAlice.armored);

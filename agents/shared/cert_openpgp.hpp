@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -290,14 +291,20 @@ struct PgpCursor {
         at += 4;
         return v;
     }
-    /// An MPI: a two-octet bit count, then that many bits' octets. Returns the bit count.
+    /// An MPI: a two-octet bit count, then that many bits' octets. The count is of the bits from the leading one
+    /// (RFC 9580 3.2): the width of the first octet completes the count (so it is not zero); any other MPI is refused.
+    /// Returns the bit count.
     std::optional<std::size_t> mpi() noexcept {
         if (left() < 2)
             return std::nullopt;
         const std::size_t bits = (static_cast<std::size_t>(d[at]) << 8) | d[at + 1];
         at += 2;
-        if (!skip((bits + 7) / 8))
+        const std::size_t octets = (bits + 7) / 8;
+        if (octets > left())
             return std::nullopt;
+        if (bits != 0 && (octets - 1) * 8 + static_cast<std::size_t>(std::bit_width(d[at])) != bits)
+            return std::nullopt;
+        at += octets;
         return bits;
     }
 };
@@ -320,7 +327,8 @@ struct PgpCursor {
     }
 }
 
-[[nodiscard]] inline std::string pgp_hash_name(unsigned h) {
+/// The hash algorithms of this table; "" for any other id (a signature that names one is unsupported).
+[[nodiscard]] constexpr std::string_view pgp_hash_name(unsigned h) noexcept {
     switch (h) {
     case 1: return "md5";
     case 2: return "sha1";
@@ -331,7 +339,7 @@ struct PgpCursor {
     case 11: return "sha224";
     case 12: return "sha3-256";
     case 14: return "sha3-512";
-    default: return "hash" + std::to_string(h);
+    default: return "";
     }
 }
 
@@ -580,6 +588,8 @@ namespace detail {
     const auto hash = c.u8();
     if (!type || !pk || !hash || c.left() < 2)
         return PgpParse::malformed;
+    if (pgp_hash_name(*hash).empty())
+        return PgpParse::unsupported; // a hash algorithm this table does not know
     sig.type = *type;
     sig.pk_alg = *pk;
     sig.hash_alg = *hash;
@@ -599,7 +609,7 @@ namespace detail {
         if (!c.mpi())
             return PgpParse::malformed;
         break;
-    case 16: case 17: case 19: case 22:
+    case 17: case 19: case 22:
         if (!c.mpi() || !c.mpi())
             return PgpParse::malformed;
         break;
@@ -907,7 +917,7 @@ template <class Pred>
             add("openpgp.usage", FieldType::text, std::string(u));
     add("openpgp.revoked", FieldType::boolean, revoked ? "true" : "false");
     if (primary_sig != nullptr)
-        add("openpgp.self_sig.hash_alg", FieldType::text, detail::pgp_hash_name(primary_sig->hash_alg));
+        add("openpgp.self_sig.hash_alg", FieldType::text, std::string(detail::pgp_hash_name(primary_sig->hash_alg)));
 
     // rules 8 and 9: each subkey, in packet order
     for (std::size_t i = 0; i < c.subkeys.size(); ++i) {
@@ -948,7 +958,8 @@ template <class Pred>
     if (c.primary.bits != 0)
         rec.key_bits = c.primary.bits;
     if (primary_sig != nullptr)
-        rec.sig_alg = std::string(detail::pgp_alg_name(primary_sig->pk_alg)) + "-" + detail::pgp_hash_name(primary_sig->hash_alg);
+        rec.sig_alg = std::string(detail::pgp_alg_name(primary_sig->pk_alg)) + '-' +
+                      std::string(detail::pgp_hash_name(primary_sig->hash_alg));
     return rec;
 }
 

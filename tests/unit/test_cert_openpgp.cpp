@@ -569,6 +569,94 @@ TEST_CASE("cert_openpgp: algorithms: each arm reads to the exact end; an extra o
           cert::PgpParse::unsupported);
 }
 
+TEST_CASE("cert_openpgp: signature algorithms: a hash id outside the table and public-key algorithm 16 are unsupported",
+          "[cert_openpgp]") {
+    const KeyPkt k = make_key(6, kT0);
+    const Bytes uid = user_id("Zed");
+    const Bytes hashed = cat({bld::sp_issuer_fpr(k.fingerprint), bld::sp_created(kT0)});
+    const auto with_sig = [&](const Bytes& sig_body) { return cat({k.packet, uid, bld::packet(2, sig_body)}); };
+
+    // every hash id of the table decodes and is named; any other id is a signature this build does not read
+    for (const unsigned hash : {1u, 2u, 3u, 8u, 9u, 10u, 11u, 12u, 14u}) {
+        CAPTURE(hash);
+        const Bytes cert_bytes = with_sig(bld::sig_body(0x13, hashed, bld::sp_issuer_kid(k.key_id), hash));
+        REQUIRE(cert::parse_openpgp_certificate(sp(cert_bytes)).status == cert::PgpParse::ok);
+        const auto rec = decode_cert(cert_bytes);
+        REQUIRE(rec.decode == cert::DecodeStatus::ok);
+        CHECK(rec.sig_alg == "rsa-" + one(rec, "openpgp.self_sig.hash_alg"));
+    }
+    for (const unsigned hash : {0u, 4u, 5u, 6u, 7u, 13u, 15u, 255u}) {
+        CAPTURE(hash);
+        const Bytes cert_bytes = with_sig(bld::sig_body(0x13, hashed, bld::sp_issuer_kid(k.key_id), hash));
+        CHECK(cert::parse_openpgp_certificate(sp(cert_bytes)).status == cert::PgpParse::unsupported);
+        const auto rec = decode_cert(cert_bytes);
+        CHECK(rec.decode == cert::DecodeStatus::unsupported);
+        CHECK(rec.fields.empty());
+        const auto split = cert::split_openpgp_keyring(sp(cert_bytes), 8);
+        CHECK(split.certs.empty());
+        CHECK(split.unsupported == 1);
+        CHECK(split.refused == 0);
+    }
+
+    // algorithm 16 (Elgamal) signs nothing in a version 4 signature: it is not read, whatever follows
+    Bytes elgamal = bld::sig_body(0x13, hashed, bld::sp_issuer_kid(k.key_id));
+    elgamal[2] = 16;
+    CHECK(cert::parse_openpgp_certificate(sp(with_sig(elgamal))).status == cert::PgpParse::unsupported);
+    const Bytes two_mpis = [&] {
+        Bytes b = elgamal;
+        const Bytes m = bld::mpi(1024, 0xCD);
+        b.insert(b.end(), m.begin(), m.end());
+        return b;
+    }();
+    CHECK(cert::parse_openpgp_certificate(sp(with_sig(two_mpis))).status == cert::PgpParse::unsupported);
+}
+
+TEST_CASE("cert_openpgp: MPIs: a bit count is the count the leading octet gives, in a key and in a signature", "[cert_openpgp]") {
+    const Bytes uid = user_id("Zed");
+    const Bytes e{0x00, 0x11, 0x01, 0x00, 0x01};
+    // an RSA key whose n is `n`
+    const auto key_with_n = [&](const Bytes& n) {
+        Bytes body{4};
+        bld::put_be(body, kT0, 4);
+        body.push_back(1);
+        body.insert(body.end(), n.begin(), n.end());
+        body.insert(body.end(), e.begin(), e.end());
+        return cat({bld::packet(6, body), uid});
+    };
+    // `bits` as the count, then `octets` octets that start with `first` and are 0xFF after it
+    const auto mpi_of = [](std::size_t bits, std::size_t octets, unsigned char first) {
+        Bytes out;
+        bld::put_be(out, bits, 2);
+        out.push_back(first);
+        out.insert(out.end(), octets - 1, 0xFF);
+        return out;
+    };
+    const auto status = [&](const Bytes& n) { return cert::parse_openpgp_certificate(sp(key_with_n(n))).status; };
+
+    CHECK(status(mpi_of(1024, 128, 0xFF)) == cert::PgpParse::ok);
+    CHECK(status(mpi_of(1017, 128, 0x01)) == cert::PgpParse::ok);
+    CHECK(status(mpi_of(1020, 128, 0x0F)) == cert::PgpParse::ok);
+    // a padded MPI: a zero leading octet under a count that includes it
+    CHECK(status(mpi_of(1024, 128, 0x00)) == cert::PgpParse::malformed);
+    // a count above what the leading octet completes, and one below it
+    CHECK(status(mpi_of(1024, 128, 0x01)) == cert::PgpParse::malformed);
+    CHECK(status(mpi_of(1020, 128, 0xFF)) == cert::PgpParse::malformed);
+    // the octets of a count that runs past the packet
+    CHECK(status(mpi_of(2048, 128, 0xFF)) == cert::PgpParse::malformed);
+    // a padded RSA n never reports a key size the key does not have
+    CHECK(cert::split_openpgp_keyring(sp(key_with_n(mpi_of(1024, 128, 0x00))), 8).certs.empty());
+    CHECK(cert::split_openpgp_keyring(sp(key_with_n(mpi_of(1024, 128, 0x00))), 8).refused == 1);
+
+    // the same rule reads a signature's MPI
+    const KeyPkt k = make_key(6, kT0);
+    const Bytes hashed = cat({bld::sp_issuer_fpr(k.fingerprint), bld::sp_created(kT0)});
+    Bytes sig = bld::sig_body(0x13, hashed, bld::sp_issuer_kid(k.key_id));
+    REQUIRE(cert::parse_openpgp_certificate(sp(cat({k.packet, uid, bld::packet(2, sig)}))).status == cert::PgpParse::ok);
+    sig[sig.size() - 130] = 0x03; // the count 0x03FF = 1023, under a leading octet that completes 1024
+    sig[sig.size() - 129] = 0xFF;
+    CHECK(cert::parse_openpgp_certificate(sp(cat({k.packet, uid, bld::packet(2, sig)}))).status == cert::PgpParse::malformed);
+}
+
 TEST_CASE("cert_openpgp: subpackets: an overrunning area is refused and an unknown type is skipped by length", "[cert_openpgp]") {
     const KeyPkt k = make_key(6, kT0);
     const Bytes uid = user_id("Zed");
