@@ -964,6 +964,18 @@ TEST_CASE("cert_filter: SSH principals and OpenPGP-style repeated values are mat
     CHECK_FALSE(hit(pgp, "openpgp.user_id contains alice"));
     CHECK(hit(pgp, "kind eq openpgp"));
     CHECK(cert::parse_where("openpgp.userid contains x").error == "unknown_key");
+    // a key read from a keybox is told from the same key read from a keyring by its container format
+    cert::Occurrence from_keybox;
+    from_keybox.props.push_back({"container.format", cert::FieldType::text, "gnupg_keybox", 12, false});
+    cert::Occurrence from_keyring;
+    from_keyring.props.push_back({"container.format", cert::FieldType::text, "openpgp", 7, false});
+    const auto hit_in = [](const cert::ObjectRecord& rec, const cert::Occurrence& occ, const std::string& where) {
+        const auto parsed = cert::parse_where(where);
+        REQUIRE(parsed.error.empty());
+        return cert::matches_all(parsed.predicates, rec, {}, occ);
+    };
+    CHECK(hit_in(pgp, from_keybox, "container.format eq gnupg_keybox"));
+    CHECK_FALSE(hit_in(pgp, from_keyring, "container.format eq gnupg_keybox"));
     // an X.509-only predicate never matches an SSH object that decoded
     cert::ObjectRecord key = record({});
     key.kind = cert::Kind::ssh_key;

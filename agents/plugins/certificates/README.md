@@ -269,7 +269,7 @@ The field, property and column keys a `field`, `prop` or `occ` row carries and a
 | `file.birth` | time | `prop` row | file birth time |
 | `file.modified` | time | `prop` row | file modification time |
 | `file.changed` | time | `prop` row | file change time |
-| `container.format` | text | `prop` row | format of the file a scanned certificate came from: pem, der, pkcs7, pkcs12, jks, jceks, bks or cert9 |
+| `container.format` | text | `prop` row | format of the file a scanned certificate came from: pem, der, pkcs7, pkcs12, jks, jceks, bks, cert9 or gnupg_keybox |
 | `ks.opened_with` | text | `prop` row | how a keystore was opened or verified: no_password, empty_password, default_password or not_verified (never the password) |
 | `java.entry_type` | text | `prop` row | Java keystore entry: trusted_certificate or key_entry_chain (the key itself is never parsed) |
 | `p12.friendly_name` | text | `prop` row | PKCS#12 friendly name of the certificate's bag |
