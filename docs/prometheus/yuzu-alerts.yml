@@ -9814,8 +9814,9 @@ groups:
     # so rotation stops and bearer-only automation lapses at its expiry.
     #
     # The counter is the server's cumulative count, published about every 15 seconds. The rule
-    # reads the increase over 5 minutes and holds it for 10: one refusal, or a burst that ends,
-    # clears inside the window and never pages; refusals still arriving 10 minutes on do.
+    # reads the increase over 5 minutes and holds it for 10: the increase must stay above zero
+    # for 10 minutes, so refusals must keep arriving. One refusal, or a burst shorter than about
+    # 8 minutes, clears first and never pages; a longer run of refusals does.
     #
     # Known blind spots: a degraded gate while nobody creates or rotates a token raises nothing
     # (that is not an outage anyone feels); the series is published from the first maintenance

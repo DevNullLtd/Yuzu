@@ -411,6 +411,34 @@ TEST_CASE("REST POST /api/v1/tokens: a permanent database rejection of the INSER
     CHECK(h.token_store()->list_tokens("alice")->empty());
 }
 
+TEST_CASE("REST POST /api/v1/tokens: a transient database fault on the INSERT is a retryable "
+          "503 with a retry hint and the fixed unavailable audit detail",
+          "[pg][rest][token][issuance][audit]") {
+    RestTokensHarness h;
+    h.session_user = "alice";
+
+    {
+        // SQLSTATE 40001 (serialization_failure): not in the permanent set, so a retry could
+        // clear it. The same request must therefore stay a 503, never become the 500 above.
+        yuzu::test::IssuanceTransientInsertFault fault{h.token_store_pg->dsn()};
+        auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After") == "2");
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK(body["error"]["retry_after_ms"] == 2000);
+        CHECK(body["error"]["message"] == kIssuanceStoreFailedMsg);
+        CHECK(res->body.find("yuzu_test") == std::string::npos); // no database text
+    }
+    const AuditRecord* row = create_audit_row(h);
+    REQUIRE(row != nullptr);
+    CHECK(row->result == "failure");
+    CHECK(row->detail == "store_unavailable"); // never the permanent token
+    CHECK(h.token_store()->issuance_store_unavailable() == 1);
+    CHECK(h.token_store()->list_tokens("alice")->empty());
+}
+
 TEST_CASE("REST DELETE /api/v1/tokens: owner can revoke own token", "[pg][rest][token][owner]") {
     RestTokensHarness h;
     auto token_id = h.create_token_for("alice", "alice-key");

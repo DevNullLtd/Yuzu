@@ -266,7 +266,8 @@ def check(read=_read_disk, files=None) -> list[str]:
             fails.append("CHECK 7: lock_principal_read_committed must call pin_read_committed( "
                          "BEFORE it executes kPrincipalLockSql")
         if not re.search(r"kPrincipalLockSql\s*=\s*\"SELECT pg_advisory_xact_lock\("
-                         r"hashtextextended\('api_token_store:principal:' \|\| \$1, 0\)\)\"", store):
+                         r"hashtextextended\('api_token_store:principal:' \|\| \$1, 0\)\)\"",
+                         store):
             fails.append("CHECK 7: kPrincipalLockSql must be the 64-bit pg_advisory_xact_lock("
                          "hashtextextended('api_token_store:principal:' || $1, 0)) (the 32-bit "
                          "hashtext key lets unrelated principals share a lock)")
@@ -278,7 +279,8 @@ def check(read=_read_disk, files=None) -> list[str]:
         outside = len(re.findall(r"exec(?:_params)?\s*\([^;]*\bkPrincipalLockSql\b", rest))
         if outside:
             fails.append(f"CHECK 7: kPrincipalLockSql is executed {outside} time(s) outside "
-                         "lock_principal_read_committed; take the principal lock through the helper")
+                         "lock_principal_read_committed; take the principal lock through "
+                         "the helper")
         bare = len(re.findall(r"pg_(?:try_)?advisory_xact_lock\s*\(\s*hashtext\s*\(", rest))
         if bare:
             fails.append(f"CHECK 7: {bare} bare pg_[try_]advisory_xact_lock(hashtext( outside "

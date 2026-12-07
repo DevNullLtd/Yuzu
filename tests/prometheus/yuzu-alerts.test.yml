@@ -13433,9 +13433,14 @@ tests:
   # Which case is meant to catch which change to YuzuTokenIssuanceGateUnavailable:
   #   * the metric name changed                              -> TI case A (nothing fires)
   #   * `> 0` weakened to `>= 0`                             -> TI case C (a flat series fires)
-  #   * `for: 10m` shortened to 5m or below                  -> TI case B (a 6 minute run fires)
-  #   * `[5m]` lengthened to 10m or more                     -> TI case B (the lone refusal
-  #                                                             then holds for 10 minutes)
+  #   * `for: 10m` shortened to 9m                           -> TI case A at 10m (still quiet)
+  #   * `for: 10m` shortened to 8m or below                  -> TI case B at 9m (s2's run fires)
+  #   * `for: 10m` lengthened to 11m or more                 -> TI case A at 11m (must be firing)
+  #   * `[5m]` lengthened to 10m or more                     -> TI case B at 12m, series s2 only
+  #                                                             (s1's lone refusal alone stays
+  #                                                             quiet even under [10m]; s2's run
+  #                                                             keeps the increase above zero long
+  #                                                             enough to fire)
   #   * `sum by (instance)` replaced by a fleet sum          -> TI case D (the sample loses its
   #                                                             instance label)
 
@@ -13450,14 +13455,26 @@ tests:
       - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
         eval_time: 9m
         exp_samples: []
+      # The increase is first above zero at 1m, so the 10 minute hold is met at 11m exactly: still
+      # quiet at 10m (catches a hold of 9m or less), firing at 11m (catches a hold of 11m or more).
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
       - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
         eval_time: 15m
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing", instance="s1", severity="warning"}'
             value: 1
 
-  # TI CASE B -- a lone refusal at 3m, and a 6 minute run of refusals that then stops, never
-  # fire: each clears inside the 10 minute hold.
+  # TI CASE B -- s1: a lone refusal at 3m; s2: a 6 minute run of refusals that then stops. Neither
+  # fires: s1's increase is above zero for 4 minutes and s2's for 9, both short of the 10 minute
+  # hold. The 9m check sees s2 inside its run (a shorter hold would fire there); the 12m check sees
+  # it after the run, where only a longer window still holds the increase above zero.
   - interval: 1m
     name: token issuance gate - a lone refusal and a short run stay quiet
     input_series:
@@ -13466,6 +13483,9 @@ tests:
       - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s2"}'
         values: "0 1 2 3 4 5 6 6x40"
     promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
       - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
         eval_time: 12m
         exp_samples: []

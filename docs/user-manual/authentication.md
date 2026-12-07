@@ -1078,9 +1078,12 @@ at the moment of issuing:
   the state of the two links, because the string does not name one identity.
 - A refusal is `403 token issuance refused; if this persists, ask your
   administrator to confirm your account and the calling token are active`, the
-  same message for every cause. A check that cannot complete is a retryable
-  `503` with `Retry-After: 2` and `retry_after_ms: 2000` in the body; retry.
-  That is the REST and MCP behaviour. The dashboard create form answers HTTP
+  same message for every cause. A check or store write that cannot complete is a
+  retryable `503` with `Retry-After: 2` and `retry_after_ms: 2000` in the body;
+  retry. A permanent database rejection of the insert (SQLSTATE class 22, 23 or
+  42) is not retryable: it is a `500` with a fixed message, no `Retry-After` and
+  no `retry_after_ms`, audited `failure` with `detail=store_rejected`. That is
+  the REST and MCP behaviour (MCP answers an internal error, not an HTTP status). The dashboard create form answers HTTP
   `200` in both cases, because the dashboard drops an error status for that
   section: the refusal or `Token store unavailable, please retry.` is shown as a
   message in the page (a store fault also sets `Retry-After: 2`). The same holds

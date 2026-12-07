@@ -5313,6 +5313,35 @@ TEST_CASE("MCP rotate_api_token: an issuance refusal is permission denied and a 
         CHECK(store.issuance_gate_unavailable() == 1);
         CHECK(store.get_token(token_id).value()->rotation_group.empty());
     }
+    SECTION("the successor INSERT is rejected with a permanent SQLSTATE: a fixed message, no "
+            "retry hint, failure/store_rejected") {
+        nlohmann::json body;
+        {
+            yuzu::test::IssuanceNameRejectFault fault{db.dsn(), "bearer"};
+            body = rotate();
+        }
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"] == yuzu::server::kIssuanceStoreRejectedMsg);
+        CHECK_FALSE(body["error"]["data"].value("retry_after_ms", nlohmann::json{}).is_number());
+        CHECK(body.dump().find("yuzu_test_reject_name_mcp") == std::string::npos);
+        CHECK(detail_of("api_token.rotate|failure") == "store_rejected");
+        CHECK(detail_of("api_token.rotate|denied") == "<none>");
+        CHECK(store.get_token(token_id).value()->rotation_group.empty());
+    }
+    SECTION("the successor INSERT fails with a transient SQLSTATE: retry_after_ms, "
+            "failure/store_unavailable") {
+        nlohmann::json body;
+        {
+            yuzu::test::IssuanceTransientInsertFault fault{db.dsn()};
+            body = rotate();
+        }
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(detail_of("api_token.rotate|failure") == "store_unavailable");
+        CHECK(store.get_token(token_id).value()->rotation_group.empty());
+    }
 }
 
 TEST_CASE("MCP rotate_api_token: non-owner denied — self-service only, no admin bypass, no "
@@ -5638,6 +5667,22 @@ TEST_CASE("MCP create_api_token: an issuance refusal is permission denied and a 
         CHECK_FALSE(body["error"]["data"].value("retry_after_ms", nlohmann::json{}).is_number());
         CHECK(body.dump().find("lifetime_origin_at") == std::string::npos);
         CHECK(detail_of("api_token.create|failure") == "store_rejected");
+        CHECK(store.issuance_store_unavailable() == 1);
+        CHECK(store.list_tokens("test-user")->empty());
+    }
+    SECTION("the store's INSERT fails with a transient SQLSTATE: internal error carrying "
+            "retry_after_ms, failure/store_unavailable, never store_rejected") {
+        nlohmann::json body;
+        {
+            yuzu::test::IssuanceTransientInsertFault fault{db.dsn()};
+            body = create("transient-key");
+        }
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"] == yuzu::server::kIssuanceStoreFailedMsg);
+        CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(body.dump().find("yuzu_test") == std::string::npos); // no database text
+        CHECK(detail_of("api_token.create|failure") == "store_unavailable");
         CHECK(store.issuance_store_unavailable() == 1);
         CHECK(store.list_tokens("test-user")->empty());
     }

@@ -8,8 +8,8 @@
 // before the revoke, so the LATE refusal (the guard saying no after credentials were already
 // revoked) needs state to change in the window between them. `revoke_for_principal` takes
 // `pg_advisory_xact_lock(hashtextextended('api_token_store:principal:' || id, 0))`, so a test
-// that holds the same session-level advisory lock parks the request exactly there, mutates the world, and releases. No production
-// seam, hook or test-only member is involved.
+// that holds the same session-level advisory lock parks the request exactly there, mutates the
+// world, and releases. No production seam, hook or test-only member is involved.
 //
 // Usage:
 //   PrincipalLockGate gate(pool, "alice");          // takes the lock

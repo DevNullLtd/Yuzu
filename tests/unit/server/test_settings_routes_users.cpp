@@ -1453,6 +1453,27 @@ TEST_CASE("SettingsRoutes POST api-tokens: an issuance refusal or a store fault 
         CHECK(h.token_store->issuance_store_unavailable() == 1);
         CHECK(minted() == 0); // the column is restored above, so the read-back works
     }
+    SECTION("the store's INSERT fails with a transient SQLSTATE: 200, the retry text, "
+            "Retry-After: 2, failure/store_unavailable, never store_rejected") {
+        std::string body;
+        {
+            yuzu::test::IssuanceTransientInsertFault fault{h.auth_db.dsn()};
+            auto res = post();
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            CHECK(res->get_header_value("Retry-After") == "2");
+            CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+            body = res->body;
+        }
+        CHECK(body.find("feedback-error") != std::string::npos);
+        CHECK(body.find("Token store unavailable, please retry.") != std::string::npos);
+        CHECK(body.find("yuzu_test") == std::string::npos);
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "failure");
+        CHECK(rows[0].detail == "store_unavailable");
+        CHECK(minted() == 0);
+    }
     SECTION("a CSPRNG failure: 200, the entropy text, Retry-After: 5, a csprng_unavailable audit row") {
         yuzu::server::test_hooks::force_next_failure_for_this_thread();
         auto res = post();
