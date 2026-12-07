@@ -575,7 +575,7 @@ int main(int argc, char* argv[]) {
     app.add_option("--mfa-step-up-window-secs", cfg.mfa_step_up_window_secs,
                    "Seconds after a TOTP proof that high-risk endpoints accept the session as "
                    "stepped-up (default: 300). A value <= 0 disables the stale-proof "
-                   "requirement on the 40 ordinary step-up routes only: a stale or absent proof "
+                   "requirement on the 41 ordinary step-up routes only: a stale or absent proof "
                    "is neither refused nor recorded, SAML sessions pass, and the auth store is "
                    "not read; engine denials and unwired-store refusals still apply and are "
                    "recorded. Two route classes are NOT switched off by <= 0: approval "
@@ -809,6 +809,12 @@ int main(int argc, char* argv[]) {
                  "Disable fleet visualization endpoints (/api/v1/viz/fleet/topology, "
                  "/fragments/viz/fleet/topology); both return 503")
         ->envname("YUZU_VIZ_DISABLE");
+
+    // File search job retention: on by default, this turns the prune off.
+    app.add_flag("--file-search-job-retention-disable", cfg.file_search_job_retention_disable,
+                 "Do not prune file search job rows (a settled device's results are deleted 90 "
+                 "days after it settled); the rows are then kept indefinitely")
+        ->envname("YUZU_FILE_SEARCH_JOB_RETENTION_DISABLE");
 
     // Product pack signature enforcement (#802 / W7.4)
     app.add_flag("--allow-unsigned-packs", cfg.allow_unsigned_packs,
@@ -1349,9 +1355,9 @@ int main(int argc, char* argv[]) {
     // disabled state at all (see approver_step_up_window in mfa_factor_state.hpp).
     if (cfg.mfa_step_up_window_secs <= 0) {
         spdlog::warn(
-            "--mfa-step-up-window-secs={} disables the stale-proof requirement on the 40 ordinary "
+            "--mfa-step-up-window-secs={} disables the stale-proof requirement on the 41 ordinary "
             "step-up routes only (REST, dashboard and Settings routes; the three JIT-elevation "
-            "routes keep their own 300 s window). On those 40 a stale or absent proof is neither "
+            "routes keep their own 300 s window). On those 41 a stale or absent proof is neither "
             "refused nor recorded (no SOC 2 CC6.6 `mfa.step_up.required` evidence row), they will "
             "NOT re-prompt for MFA proof, SAML sessions pass, and the auth "
             "store is not read. Engine-principal denials and unwired-auth-store refusals still "

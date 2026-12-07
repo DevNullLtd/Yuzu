@@ -467,7 +467,7 @@ Step 3 is the one people skip. It is the only cheap check that distinguishes
 "restored correctly" from "restored, and every MFA user will be locked out the
 moment they try to log in".
 
-**Enrolled accounts at generation 0 (#6079).** An enrolled account whose factor generation is not positive (`SELECT username FROM auth.users WHERE mfa_enrolled_at IS NOT NULL AND mfa_factor_gen <= 0;`) is refused `503` (audit `reason=mfa_proof_unavailable`) on the 42 step-up routes and on the 3 JIT-elevation routes (they probe the same factor state) until `yuzu-server --mfa-reset <user>` clears its factor (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in). The 42 are the 40 ordinary rows, approve and reject among them, and the 2 factor-credential routes (Settings recovery-code regeneration, `POST /api/settings/mfa/recovery-codes`, and MFA disable, `POST /api/settings/mfa/disable`). The 40 ordinary routes refuse only while `--mfa-step-up-window-secs` is above 0 (at 0 they pass without reading the store); approve and reject, the 2 factor-credential routes and the elevation routes refuse regardless. The command needs a host shell, the Postgres DSN and the keys directory, so an affected user cannot recover on their own. An administrator API token is no substitute for the reset: such a token is refused `403` on the two factor-credential routes, cannot approve or reject, and a generation-0 administrator cannot mint one while the window is above 0 (creating a token is itself an ordinary step-up row).
+**Enrolled accounts at generation 0 (#6079).** An enrolled account whose factor generation is not positive (`SELECT username FROM auth.users WHERE mfa_enrolled_at IS NOT NULL AND mfa_factor_gen <= 0;`) is refused `503` (audit `reason=mfa_proof_unavailable`) on the 43 step-up routes and on the 3 JIT-elevation routes (they probe the same factor state) until `yuzu-server --mfa-reset <user>` clears its factor (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in). The 43 are the 41 ordinary rows, approve and reject among them, and the 2 factor-credential routes (Settings recovery-code regeneration, `POST /api/settings/mfa/recovery-codes`, and MFA disable, `POST /api/settings/mfa/disable`). The 41 ordinary routes refuse only while `--mfa-step-up-window-secs` is above 0 (at 0 they pass without reading the store); approve and reject, the 2 factor-credential routes and the elevation routes refuse regardless. The command needs a host shell, the Postgres DSN and the keys directory, so an affected user cannot recover on their own. An administrator API token is no substitute for the reset: such a token is refused `403` on the two factor-credential routes, cannot approve or reject, and a generation-0 administrator cannot mint one while the window is above 0 (creating a token is itself an ordinary step-up row).
 
 ## Sessions are durable
 
@@ -1829,7 +1829,7 @@ one of the two paths above.
 
 ## Step-up returns 503 while the authentication store is unavailable
 
-The 42 routes that need a fresh MFA step-up (token, session, engine-principal,
+The 43 routes that need a fresh MFA step-up (token, session, engine-principal,
 RBAC and Guardian writes, password reset and the others listed in the
 [REST API reference](../user-manual/rest-api.md#step-up-envelope-on-high-risk-endpoints))
 check the caller's MFA state before the route runs. Other mutating routes and all
@@ -2068,8 +2068,8 @@ keeps the [direct SQL fallback](#fallback-direct-sql) for a corrupt blob header.
 ### Last resort: disable the proof requirement fleet-wide
 
 `--mfa-step-up-window-secs 0` (or less) makes the check pass without reading the
-enrollment, so one of the 40 ordinary gated routes runs again for a local session. It is a deliberate
-security reduction for those 40 routes and every account (see
+enrollment, so one of the 41 ordinary gated routes runs again for a local session. It is a deliberate
+security reduction for those 41 routes and every account (see
 [Locked out by MFA enforcement misconfiguration](#locked-out-by-mfa-enforcement-misconfiguration)
 for the other recovery lever), so use it only when you cannot restore the
 authentication store or reset the affected account. Know its limits:
@@ -2089,13 +2089,13 @@ authentication store or reset the affected account. Know its limits:
   read. The two factor-credential routes (`POST /api/settings/mfa/recovery-codes` and
   `/disable`) ignore it too, with a window of at most 300 s.
 - **It also switches the binding check off, and does not fix a binding fault.** At a window of `0` or
-  less the 40 ordinary routes do not read the stored proof, so the factor-generation binding is not
+  less the 41 ordinary routes do not read the stored proof, so the factor-generation binding is not
   applied to them either; that stops them answering `503` for a failing binding only by turning the
   control off for them. Approvals, the two factor-credential routes and JIT elevation still answer
   `503` in that state, so the lever is not a remedy for
   [MFA binding enforcement failed](#mfa-binding-enforcement-failed): repair the trigger instead.
 - **SAML sessions pass too.** The window check precedes the SAML denial, so while
-  the window is `0` or less a SAML session reaches the 40 ordinary central routes instead of
+  the window is `0` or less a SAML session reaches the 41 ordinary central routes instead of
   getting its `403` (the two factor-credential routes, recovery-code regeneration and MFA disable,
   ignore the lever and refuse every non-local session), except approve and reject (`POST /api/approvals/{id}/approve` and
   `/reject`), which keep their own gate whatever this value is (next bullet).
@@ -2351,6 +2351,59 @@ ALTER TABLE session_store.sessions ENABLE ALWAYS TRIGGER sessions_mfa_rebind_gua
 COMMIT;
 SQL
 ```
+
+## The last-Administrator guard counts a departed SSO administrator
+
+**Symptom.** An `Administrator` grant held by a signed-in-through-OIDC principal (`oidc:...`) is counted by the
+last-Administrator guard, and removing the last other administrator's grant is allowed, or
+`PUT /api/v1/rbac/enforcement` reports a `post_transition_administrators` that includes a person who has left
+the identity provider. Either way the guard is counting an account nobody can sign in to as an administrator.
+
+**Cause.** The guard counts every `Administrator` grant whose `principal_id` names an active `auth.users` row. An
+OpenID Connect sign-in provisions that row, and no product path deactivates it: SCIM deprovisioning revokes the
+API tokens and sessions of the linked identity and denies its login, but leaves the row active. A SAML principal has no row and is
+never counted. Nothing removes the grant either: a grant is deleted only by an explicit unassign.
+
+**Find the principal.** List every account row that holds the `Administrator` grant (SSO rows have a `username` starting `oidc:`), and compare them with the identity provider:
+
+```bash
+psql "$YUZU_POSTGRES_DSN" -c \
+  "SELECT u.username, u.is_active, u.last_seen_at
+     FROM rbac_store.principal_roles pr
+     JOIN auth.users u ON u.username = pr.principal_id
+    WHERE pr.role_name = 'Administrator' AND pr.principal_type = 'user'
+    ORDER BY u.username;"
+```
+
+**Remedies, in the order to prefer them.**
+
+1. **In-band, while a counted administrator you trust remains.** Unassign the departed person's grant with the query
+   form (`DELETE /api/v1/rbac/roles/Administrator/assignments?principal_id=<percent-encoded id>`, or the
+   `unassign_rbac_role` MCP tool) and check that `removed` is `true`, then revoke the person's API tokens. This
+   removes the grant; it does not deactivate the row, but a row with no grant counts for nothing.
+2. **No trusted administrator is left (or enforcement is on and only SSO administrators remain).** Arm the
+   break-glass account (see [Break-glass arm](#break-glass-arm-idp-outage-under---auth-modesso-only)) and sign in as
+   it. With enforcement on, the assignment routes also need the caller's own `Administrator` grant on an active
+   account, and a local `role=admin` account without that grant is refused with `403`. Insert the grant directly (see
+   "If the guard refuses an action you intend" in [RBAC](../user-manual/rbac.md)), then grant `Administrator` to a
+   local user and do remedy 1.
+3. **Direct SQL, when neither is possible.** First check that another counted administrator, or a local `role=admin`
+   account, will remain: deactivating the departed row can leave none. Then deactivate the departed principal's row so
+   the guard stops counting it:
+
+   ```bash
+   psql "$YUZU_POSTGRES_DSN" -c \
+     "UPDATE auth.users SET is_active = FALSE, updated_at = now()
+       WHERE username = '<the oidc: principal id>';"
+   ```
+
+   Like the other direct SQL here this writes no audit row: record who ran it, when, why and who approved it. It does
+   not end live sessions or API tokens (see [Sessions of deactivated accounts](#sessions-of-deactivated-accounts));
+   revoke the tokens too. It does not remove the grant, so unassign it as well: a grant on a deactivated row counts for
+   nothing but stays on record, and goes live again if the row is ever reactivated.
+
+A grant is also never cleaned up when an identity provider reuses a subject, or a SAML NameID is reused: the new
+holder inherits the old grant. Unassign it when the person leaves.
 
 ## What you cannot recover from
 

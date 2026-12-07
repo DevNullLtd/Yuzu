@@ -1647,10 +1647,11 @@ Per-user locations are not read. Python and Node components on Windows are a lat
 *Correction, 2026-11-26.* The Windows leg skips no root silently: a root it names but cannot list, or
 one that is a reparse point, answers `constrained` with `dir_unreadable`.
 
-**No reparse point is followed (Decision 4).** Every directory and file is opened relative to its
-volume root in one kernel name resolution that refuses a reparse point at any path component
+**No reparse point is followed (Decision 4).** Every directory and file below a volume root is opened
+relative to it in one kernel name resolution that refuses a reparse point at any path component
 (`NtCreateFile` with `OBJ_DONT_REPARSE`, in `agents/shared/win_no_reparse_open.hpp`, shared with the
-`runtimes` plugin). An entry that is itself a reparse point (a junction, a symbolic link, a mount
+`runtimes` plugin); the shared leg's one other open is a bare root's own checked handle (a directory,
+not a reparse point), which this plugin never requests. An entry that is itself a reparse point (a junction, a symbolic link, a mount
 point, a cloud placeholder) is counted in `link_skipped` and never opened; a file is read through the
 handle that was opened and checked, never by path again.
 
