@@ -2943,7 +2943,8 @@ This family differs from the rest of the Guardian health family in four ways:
   longer carries a valid, complete tag set.
 
 The labelled families are cleared immediately before they are republished, within the same sweep,
-so a scrape that lands between the two can see them briefly absent. A sweep that throws is
+so a scrape that lands between the two can see a family briefly absent, or some of its
+`{os}` series present and others not yet republished. A sweep that throws is
 contained: it is counted in `yuzu_server_health_sweep_failures_total`, logged on the first failure
 and then at most once per 5 minutes, and the next sweep runs and republishes. The gauge
 `yuzu_fleet_health_sweep_last_success_timestamp_seconds` records when the last sweep completed (see
