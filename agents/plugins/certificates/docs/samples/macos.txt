@@ -1,4 +1,4 @@
-captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-04 · euid 501 (user name redacted) · leg-hash 2763721c41d8
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-07 · euid 501 (user name redacted) · leg-hash 8627fc8f505c
 == action=list
 subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
 CN=com.apple.systemdefault, O=System Identity|CN=com.apple.systemdefault, O=System Identity|0C24DA5DE02640D8924F5C7BCB7D5F734815228D|2026-07-18|2046-07-13|076C11D1|System.keychain|Digital Signature, Key Encipherment, Data Encipherment
@@ -227,6 +227,7 @@ coverage|mac:other-users-login-keychains|user|not_attempted|needs_user_session|o
 coverage|mac:trust:system|trust|complete|-|objects=1
 coverage|mac:trust:admin|trust|complete|-|objects=0
 coverage|mac:trust:user|trust|not_attempted|needs_user_session|objects=0
+coverage|mac:ssh:/private/etc/ssh|machine|complete|-|objects=0
 discover|ok|-|seq=1|q=dddc1b02|as_of=-|coverage=partial
 [result_status] UNDECLARED / UNKNOWN / 
 
