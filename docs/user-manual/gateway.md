@@ -1550,8 +1550,10 @@ effect at 20,000 agents and above has not been measured: check
 
 *Update 2026-12-07: the binary and ETS allocators are on the VM's default strategy.*
 The figures above were measured with `+MBas aobf` and `+MEas aobf` in `vm.args`. Those
-two flags also switch off the VM's carrier abandoning, which is why the binary and ETS
-carriers the storm grew were kept. They are removed from this release's `vm.args`
+two flags also switch off the VM's carrier abandoning (and with it `+Muacful` for those
+two allocators), which is the likely reason the binary and ETS carriers the storm grew
+were kept: the comparison below changed the strategy and carrier abandoning together, so
+their effects were not measured apart. They are removed from this release's `vm.args`
 (`+MBlmbcs 512` stays). Compared at 5,000 TLS agents, three runs each on one Linux host
 with a development build using the kTLS transport (2026-12-06), memory two minutes
 after the agents were back was about 10% above its pre-storm level with the two flags
@@ -1560,8 +1562,9 @@ about 117 MiB to about 20 MiB. Idle memory and reconnect time did not change mea
 and idle CPU stayed within run-to-run spread. At 20,000 agents the post-storm figure
 could not be judged, because the pre-storm level was still rising in every run; ETS
 carriers kept after the storm were again much lower without the flags (about 38 MiB
-against about 524 MiB). These are single-host figures, not sizing figures: keep sizing
-for the post-storm level and check it with a reconnect drill.
+against about 524 MiB). Not measured: the release's own TLS transport (not kTLS), the
+Alpine (musl) image, and command fan-out bursts. These are single-host figures, not
+sizing figures: keep sizing for the post-storm level and check it with a reconnect drill.
 
 *Which builds trim.* The `malloc_trim` call is a small NIF compiled only when the
 gateway is built on glibc Linux: the chiselled image (`Dockerfile.gateway.chisel`) and
@@ -2067,7 +2070,7 @@ memory the VM gives up is not the same (see "Glibc and musl" below).
 | Flag | What it does | Why |
 |---|---|---|
 | `+MHsbct 8` | A process heap larger than 8 KiB gets a carrier of its own, mapped from the OS, up to 256 per scheduler allocator instance. Past that the carrier comes from the C library's `malloc`. A freed carrier is cached briefly before it is unmapped. | A heap that grew for a moment (a registration, a large command) does not leave its pages held in a shared carrier. |
-| `+Muacful de` | Free blocks in poorly used pooled carriers are handed back to the OS (off by default; `de` uses the VM's chosen limit). | Returns memory the VM still holds but no longer uses. |
+| `+Muacful de` | Free blocks in poorly used pooled carriers are handed back to the OS (off by default; `de` uses the VM's chosen limit). Since 2026-12-07 this also covers the binary and ETS allocators. | Returns memory the VM still holds but no longer uses. |
 | `+Mumadtn true` | Pages are handed back with `madvise(MADV_DONTNEED)` rather than the default `MADV_FREE`. | On Linux a `MADV_FREE` page stays counted in resident memory until the host is short of memory, so the cgroup and RSS would not show the return. |
 | `+sbwt none`, `+sbwtdcpu none`, `+sbwtdio none` | Normal, dirty CPU and dirty I/O schedulers go to sleep as soon as they run out of work instead of spinning first. | With tens of thousands of quiet connections the spinning is most of the gateway's idle CPU. |
 
