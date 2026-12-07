@@ -21090,9 +21090,10 @@ private:
         metrics_.histogram("yuzu_file_search_job_tick_duration_seconds",
                            yuzu::Histogram::seconds_buckets_60s());
         metrics_.describe("yuzu_file_search_job_audit_failed_total",
-                          "File search job audit rows that did not persist (a create's requested "
-                          "row, which refuses the create, and the rows written beside a refusal, a "
-                          "job end or a stored-row read, which are not retried)",
+                          "File search job audit rows that did not persist (the requested row of "
+                          "a create or a cancel, which refuses the request, and the other rows "
+                          "written beside a refusal, a job end or a stored-row read, which are "
+                          "not retried)",
                           "counter");
         metrics_.counter("yuzu_file_search_job_audit_failed_total");
         metrics_.describe("yuzu_file_search_job_approval_unavailable_total",
