@@ -301,9 +301,9 @@ struct PgpCursor {
         const std::size_t bits = (static_cast<std::size_t>(d[at]) << 8) | d[at + 1];
         at += 2;
         const std::size_t octets = (bits + 7) / 8;
-        if (octets > left())
+        if (bits == 0 || octets > left())
             return std::nullopt;
-        if (bits != 0 && (octets - 1) * 8 + static_cast<std::size_t>(std::bit_width(d[at])) != bits)
+        if ((octets - 1) * 8 + static_cast<std::size_t>(std::bit_width(d[at])) != bits)
             return std::nullopt;
         at += octets;
         return bits;

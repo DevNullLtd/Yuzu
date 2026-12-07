@@ -27,7 +27,7 @@
  *    signature the primary key issued, and a 0x28 revokes it): "subkey association" and "a revocation counts only
  *    before the first subkey".
  *  - a hash id outside the table, public-key algorithm 16 in a signature, a signature that does not read to its exact
- *    end: "signature algorithms". An MPI whose count is not the count its leading octet gives: "MPIs". A curve OID of
+ *    end: "signature algorithms". An MPI whose count is not the count its leading octet gives, or is zero: "MPIs". A curve OID of
  *    255 octets: "algorithms".
  *  - a certificate starts with its primary key, holds one, and at most 4096 packets (`parse_openpgp_certificate`):
  *    "one certificate starts with its primary key".
@@ -681,6 +681,9 @@ TEST_CASE("cert_openpgp: MPIs: a bit count is the count the leading octet gives,
     CHECK(status(mpi_of(1020, 128, 0xFF)) == cert::PgpParse::malformed);
     // the octets of a count that runs past the packet
     CHECK(status(mpi_of(2048, 128, 0xFF)) == cert::PgpParse::malformed);
+    // a zero-bit MPI (the two octets 00 00, no value): refused, never a key of zero bits
+    CHECK(status(Bytes{0x00, 0x00}) == cert::PgpParse::malformed);
+    CHECK(cert::split_openpgp_keyring(sp(key_with_n(Bytes{0x00, 0x00})), 8).certs.empty());
     // a padded RSA n never reports a key size the key does not have
     CHECK(cert::split_openpgp_keyring(sp(key_with_n(mpi_of(1024, 128, 0x00))), 8).certs.empty());
     CHECK(cert::split_openpgp_keyring(sp(key_with_n(mpi_of(1024, 128, 0x00))), 8).refused == 1);
