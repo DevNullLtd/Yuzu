@@ -46,7 +46,12 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      never loaded);
   6. the content sniff reads text and decodes nothing (ADR-3010 D10b: "parses nothing"): the bodies of
      `ssh_key_line_start` (cert_ssh.hpp) and `sniff_magic` (certificates_scan.hpp) name no decoder, parser,
-     splitter or base64 decode.
+     splitter or base64 decode;
+  7. the bytes of a file the owner and link rule refuses are wiped (ADR-3010 D4: "held in a buffer that is wiped and
+     never parsed"): in file_reader's `process` (certificates_discover.hpp) the guard `WipeOnExit wipe_sniff{sniff.bytes}`
+     is declared after the sniff read and before the first `stamp_refused(sniff.stamp)` refusal, and `WipeOnExit
+     wipe_read{read.bytes}` after the whole read and before `stamp_refused(f.stamp)`. The buffers are locals of
+     `process`, so no behavioural test can read them after the return: the order is pinned on the text.
 
 `python3 tests/test_certificates_no_key_material.py` scans the tree; `--selftest` plants each forbidden
 spelling in a snippet and requires it be named, and requires a comment or a string that merely mentions a
@@ -469,6 +474,36 @@ def sniff_findings(name: str, src: str) -> list[str]:
             for m in banned.finditer(body)]
 
 
+# ---- 7. the bytes of a refused file are wiped ----
+DISCOVER_FILE = "certificates_discover.hpp"
+PROCESS_START = re.compile(r"const auto process = \[&\]\(")
+PROCESS_END = re.compile(r"const auto visit = \[&\]\(")
+WIPE_ORDER = (  # (the read, its guard, the refusal that returns before the parser)
+    ("rd::ReadResult sniff =", "const WipeOnExit wipe_sniff{sniff.bytes};", "stamp_refused(sniff.stamp)"),
+    ("rd::ReadResult read = read_whole();", "const WipeOnExit wipe_read{read.bytes};", "stamp_refused(f.stamp)"),
+)
+
+
+def wipe_findings(name: str, src: str) -> list[str]:
+    """In process(): each read is followed by its wipe guard, and the guard by the refusal that returns early."""
+    if name != DISCOVER_FILE:
+        return []
+    code = re.sub(r"\s+", " ", lexh.lex(src, keep_strings=False))
+    start, end = PROCESS_START.search(code), PROCESS_END.search(code)
+    if not start or not end or end.start() < start.end():
+        return [f"{name}: file_reader's process is gone (the gate would pass over nothing: update it)"]
+    body = code[start.end():end.start()]
+    out = []
+    for read, guard, refusal in WIPE_ORDER:
+        r, g, f = body.find(read), body.find(guard), body.find(refusal)
+        if r < 0 or g < 0 or f < 0:
+            out.append(f"{name}: process no longer holds `{read}`, `{guard}` and `{refusal}` (update this gate)")
+        elif body.count(guard) != 1 or not r < g < f:
+            out.append(f"{name}: `{guard}` must be declared after `{read}` and before the refusal `{refusal}`, "
+                       "so a refused file's bytes are wiped on that return")
+    return out
+
+
 def scanned_files() -> list[pathlib.Path]:
     plugin = sorted(p for p in PLUGIN_DIR.rglob("*") if p.is_file())
     return plugin + [WIN_READ_CPP, WIN_READ_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
@@ -497,6 +532,7 @@ def scan() -> list[str]:
             continue
         out.extend(findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(sniff_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(wipe_findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
     if FIXTURES.is_file():
@@ -815,6 +851,35 @@ def self_check() -> list[str]:
             "  return shc::ssh_key_line_start(b)", f"  (void){bad_call};\n  return shc::ssh_key_line_start(b)")
         if not sniff_findings(name, planted):
             errs.append(f"self-check: did not flag {bad_call} in the sniff of {name}")
+    # the wipe order: the real shape is clean; a guard removed, declared after its refusal or declared twice is named
+    wipe_good = ("const auto process = [&](const std::string& name) -> bool {\n"
+                 "  rd::ReadResult sniff = rd::read_bounded(a, 0, b);\n"
+                 "  const WipeOnExit wipe_sniff{sniff.bytes};\n"
+                 "  if (stamp_refused(sniff.stamp)) return emit_gap(p, g);\n"
+                 "  rd::ReadResult read = read_whole();\n"
+                 "  const WipeOnExit wipe_read{read.bytes};\n"
+                 "  if (stamp_refused(f.stamp)) return emit_gap(p, g);\n"
+                 "};\nconst auto visit = [&](const std::string& dir) {};\n")
+    if wipe_findings(DISCOVER_FILE, wipe_good):
+        errs.append(f"self-check: flagged the good wipe order: {wipe_findings(DISCOVER_FILE, wipe_good)}")
+    if wipe_findings("elsewhere.hpp", "int x;"):
+        errs.append("self-check: wipe pin applied to a file it is not about")
+    if not wipe_findings(DISCOVER_FILE, "int unrelated;\n"):
+        errs.append("self-check: did not flag a missing process()")
+    wipe_bad = (
+        wipe_good.replace("  const WipeOnExit wipe_sniff{sniff.bytes};\n", ""),
+        wipe_good.replace("  const WipeOnExit wipe_read{read.bytes};\n", ""),
+        wipe_good.replace("  const WipeOnExit wipe_sniff{sniff.bytes};\n  if (stamp_refused(sniff.stamp)) return emit_gap(p, g);\n",
+                          "  if (stamp_refused(sniff.stamp)) return emit_gap(p, g);\n  const WipeOnExit wipe_sniff{sniff.bytes};\n"),
+        wipe_good.replace("  const WipeOnExit wipe_read{read.bytes};\n  if (stamp_refused(f.stamp)) return emit_gap(p, g);\n",
+                          "  if (stamp_refused(f.stamp)) return emit_gap(p, g);\n  const WipeOnExit wipe_read{read.bytes};\n"),
+        wipe_good.replace("  const WipeOnExit wipe_read{read.bytes};\n", "  const WipeOnExit wipe_read{read.bytes};\n  const WipeOnExit wipe_read{read.bytes};\n"),
+        wipe_good.replace("  const WipeOnExit wipe_sniff{sniff.bytes};", "  // const WipeOnExit wipe_sniff{sniff.bytes};"),
+        wipe_good.replace("rd::ReadResult sniff = ", "rd::ReadResult sniff2 = "),
+    )
+    for bad in wipe_bad:
+        if not wipe_findings(DISCOVER_FILE, bad):
+            errs.append(f"self-check: did not flag a mutated wipe order: {bad!r}")
     provenance = ("// debian:trixie-slim@sha256:" + "a" * 64 + " GnuPG 2.4.7 OpenSSH_10.5p1\n")
     if fixture_findings(provenance):
         errs.append(f"self-check: flagged good fixture text: {fixture_findings(provenance)}")
