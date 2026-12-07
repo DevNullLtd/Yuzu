@@ -980,7 +980,8 @@ spec:
           file under a machine root (then none, the empty password and the Java default); a keystore
           under a per-user profile directory is never tried with it; a keystore it opens says
           operator_password and never the password. The secret goes to every directly connected agent
-          the dispatch reaches: name the devices with agent_ids and use a high-entropy secret. A call
+          the dispatch reaches, and root on any of them can read it: name the devices with agent_ids and
+          use a high-entropy secret that no other system uses. A call
           that names it is dispatched under
           PluginSecret:Read, and the secret is delivered only to a directly connected agent whose
           stream presented its own certificate. Name it again on every resumed slice: a cursor issued
