@@ -601,7 +601,7 @@ TEST_CASE("FileSearchJobRunner create stores nothing for a request whose shape i
     const auto refused = runner.create({"/srv", std::string(129, 'a'), "files"}, agents(3), false, "alice");
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error() == "invalid_pattern");
-    const auto unsafe = runner.create(spec(), {"agent-1", "agent-\x7f"}, false, "alice");
+    const auto unsafe = runner.create(spec(), {"agent-1", "agent-\x01"}, false, "alice");
     REQUIRE_FALSE(unsafe.has_value());
     CHECK(unsafe.error() == "invalid_targets");
     CHECK(fx.store->list_active().value().empty());
