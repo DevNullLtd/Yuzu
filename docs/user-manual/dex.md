@@ -531,7 +531,18 @@ its own, so leaving it, and the Scoring **Reload** button, still return to 7d.
   therefore needs the device online, the Echo perf sampler enabled, and (beyond
   `GuaranteedState:Read`) the **`Execution:Execute`** permission — without it
   the panel shows a note instead. Each query is audit-logged
-  (`dex.device.perf.query`).
+  (`dex.device.perf.query`). The result is shown only to the operator who
+  clicked **Load performance**: the server records that operator with the
+  command and the panel's result poll reads rows only for a command recorded
+  for the operator asking, so another operator who opens the same result URL
+  sees the waiting note and then the timeout note, with no audit row. A
+  service-scoped API token cannot run the panel: it gets the note "Service-scoped
+  API tokens cannot run this tool, because its results can only be read by the
+  operator who ran it and a service-scoped token has no such identity." and
+  nothing is dispatched (one `failure` audit row, `detail`
+  `service_scoped_refused`; see the Audit log reference). This binds the poll
+  only, and is not an authorization control: the stored rows stay readable by
+  command id through the generic response readers.
 
   Below the panel, **vs fleet & cohort strips** place the device's *current*
   heartbeat values against the current fleet p50–p90 band (the marker turns
@@ -551,7 +562,10 @@ its own, so leaving it, and the Scoring **Reload** button, still return to 7d.
   rollup has completed yet — the device's
   read-only query surface deliberately hides plugin config, so the server
   does not guess which. App rows cross-link to the per-application
-  reliability drill.
+  reliability drill. The Top applications result is bound to the operator who
+  clicked **Load applications** in the same way as the performance panel above
+  (the same note and `service_scoped_refused` audit row, under
+  `dex.device.procperf.query`).
 
   A third **Application performance over time** panel (behind its own "Load
   history" click) is the *retained* companion to the live Top-applications query:

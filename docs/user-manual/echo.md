@@ -643,7 +643,7 @@ The third frame on the `/echo` page shows a **per-host process tree for one hour
 **Known limitations of the result binding.**
 
 - The generic response readers above are not bound to the dispatching operator.
-- The DEX perf and process-perf polls bind nothing; the device "Get live info" cards bind the plugin and the action only, not the operator; the Hardware Actions `__sync__-` poll reads a fixed system command and is unbound.
+- The DEX perf and process-perf polls and the device "Get live info" cards bind the operator in the same way (see [dex.md](dex.md) and [device-management.md](device-management.md)); the Hardware Actions `__sync__-` poll reads a fixed system command and is unbound.
 - The capture-sources configure push (`/capture-sources/push`) only dispatches and reads no result, so the binding does not apply to it. A service-scoped token is refused there with a note and a toast, after the permission checks and before any count or dispatch, and the refusal writes one `echo.sources.configure` `failure` audit row (`detail` `service_scoped_refused`) ("Service-scoped API tokens cannot change capture sources. Use an operator session.").
 - Two people who share one login are the same operator to the binding, which then does nothing between them.
 - An operator whose account name cannot be stored as an owner (not valid UTF-8, contains a NUL byte, or longer than 255 bytes) has their dispatches recorded with an EMPTY owner. The commands run and are recorded, but their result cards never render (the waiting note, then the timeout note), because an empty owner owns nothing. No local, OIDC, SCIM or API-token account name produces this today; a SAML NameID is the one source that could.
