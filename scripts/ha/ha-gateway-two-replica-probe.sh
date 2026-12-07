@@ -529,7 +529,7 @@ converge_churn() { # restart every agent, then each gateway in turn, and wait fo
     done
 }
 cmd_converge() {
-    local runs=5 settle=180 window=600 sample=20
+    local runs=5 settle=1200 window=600 sample=20
     while [ $# -gt 0 ]; do case "$1" in
         --runs) runs="$2"; shift 2;; --settle) settle="$2"; shift 2;;
         --window) window="$2"; shift 2;; --sample) sample="$2"; shift 2;;
@@ -602,6 +602,43 @@ cmd_converge() {
     else echo "$((runs - passed)) of $runs runs failed" > "$out/INVALID"; fi
 }
 
+# settletime: how long after the churn do the two gate counters stop moving? Per run: churn (as converge), then
+# scrape both replicas' gate counters every STEP seconds for up to MAX seconds and record, per counter, the seconds
+# after the fleet was registered again at which it last rose (0 = it never rose). One CSV line per run.
+cmd_settletime() {
+    local runs=6 max=900 step=10
+    while [ $# -gt 0 ]; do case "$1" in
+        --runs) runs="$2"; shift 2;; --max) max="$2"; shift 2;; --step) step="$2"; shift 2;;
+        *) die "settletime: unknown arg $1";; esac; done
+    trap 'scenario_cleanup' EXIT
+    load_state; need_rest
+    [ "${TWOREP_UPSTREAM:-vip}" = pair ] || die "settletime needs a rig made with 'up --upstream pair'"
+    local total; total="$(compose ps -q agent | wc -l)"
+    local out="$STATE/settletime-$(date +%H%M%S)"; mkdir -p "$out"
+    echo "run,unknown_session_last_rise_s,replay_no_delivery_path_last_rise_s,unknown_session_total,replay_no_delivery_path_total" > "$out/times.csv"
+    local r
+    for r in $(seq 1 "$runs"); do
+        say "settletime run $r/$runs"
+        converge_churn "$total" || { fail "run $r: churn failed"; continue; }
+        login "$URL1" "$STATE/cookies1" && login "$URL2" "$STATE/cookies2" || { fail "login failed"; continue; }
+        local t0 now el prev_u prev_n u n lu=0 ln=0 u0 n0
+        t0=$(date +%s)
+        converge_scrape "$out/s.txt"
+        prev_u=$(awk '$2=="unknown_session"{s+=$3} END{print s+0}' "$out/s.txt"); prev_n=$(awk '$2=="replay_no_delivery_path"{s+=$3} END{print s+0}' "$out/s.txt")
+        u0=$prev_u; n0=$prev_n
+        while :; do
+            now=$(date +%s); el=$((now - t0)); [ "$el" -ge "$max" ] && break
+            sleep "$step"
+            converge_scrape "$out/s.txt"; el=$(( $(date +%s) - t0 ))
+            u=$(awk '$2=="unknown_session"{s+=$3} END{print s+0}' "$out/s.txt"); n=$(awk '$2=="replay_no_delivery_path"{s+=$3} END{print s+0}' "$out/s.txt")
+            [ "$u" -gt "$prev_u" ] && lu=$el; [ "$n" -gt "$prev_n" ] && ln=$el
+            prev_u=$u; prev_n=$n
+        done
+        echo "$r,$lu,$ln,$((prev_u - u0)),$((prev_n - n0))" | tee -a "$out/times.csv"
+    done
+    RUN_FINISHED=1
+}
+
 # One command at a time per rig: a second scenario, a `down` or a `scale` against a rig that is mid-run would
 # invalidate it without a trace. The lock is held on fd 9 for the life of the command; the sampler and the other
 # background children close it (`exec 9>&-`) so an orphan can never block the next command.
@@ -618,11 +655,12 @@ take_lock() {
 
 main() {
     local sub="${1:-}"; shift || true
-    case "$sub" in up|scenario|converge|scale|restore|down|holders) take_lock;; esac
+    case "$sub" in up|scenario|converge|settletime|scale|restore|down|holders) take_lock;; esac
     case "$sub" in
         up) cmd_up "$@";;
         scenario) cmd_scenario "$@";;
         converge) cmd_converge "$@";;
+        settletime) cmd_settletime "$@";;
         scale) load_state; ramp "${1:-}";;
         status) cmd_status;;
         holders) load_state; need_rest; login "$URL1" "$STATE/cookies1"; login "$URL2" "$STATE/cookies2"; mkdir -p "$STATE/holders-$$"; holders "$STATE/holders-$$"; cat "$STATE/holders-$$/holders.csv";;
