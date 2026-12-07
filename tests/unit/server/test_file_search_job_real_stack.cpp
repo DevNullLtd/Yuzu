@@ -18,6 +18,7 @@
 #include "capability_fragments.hpp"
 #include "command_capability.hpp"
 #include "dispatch_caller.hpp"
+#include "dispatch_denial.hpp"
 #include "dispatch_scope_ladder.hpp"
 #include "dispatch_target_shape.hpp"
 #include "event_bus.hpp"
@@ -79,6 +80,7 @@ using yuzu::server::StoredUserRead;
 using yuzu::server::pg::PgPool;
 using yuzu::server::detail::AgentRegistry;
 using yuzu::server::detail::AgentServiceImpl;
+using yuzu::server::detail::DispatchDenialReason;
 using yuzu::server::detail::EventBus;
 
 namespace {
@@ -147,6 +149,7 @@ public:
     /// Securables the permission binder refuses (the chokepoint's permission refusal).
     std::set<std::string> refused_securables;
     std::vector<DispatchCaller> callers_seen; ///< every caller the chokepoint judged
+    std::vector<DispatchDenialReason> denials; ///< the reason of every dispatch it refused
     std::int64_t now{1'000'000};
     std::int64_t epoch{0};
 
@@ -238,14 +241,18 @@ public:
             [this](std::string_view, std::string_view securable, authz::Operation) {
                 return !refused_securables.contains(std::string(securable));
             });
-        if (!decision)
+        if (!decision) {
+            denials.push_back(decision.error().reason);
             return ConfinedDispatchOutcome{.command_id = command_id, .denied = decision.error()};
+        }
         const auto arm = yuzu::server::classify_dispatch_arm(!agent_ids.empty(), "");
         auto classified = yuzu::server::detail::finalize_classified_command(
             *decision, yuzu::server::detail::KillSwitchFn{}, plugin, action, command_id, params, {},
             0, 0, std::string(yuzu::server::dispatch_arm_label(arm)), execution_id);
-        if (!classified)
+        if (!classified) {
+            denials.push_back(classified.error().reason);
             return ConfinedDispatchOutcome{.command_id = command_id, .denied = classified.error()};
+        }
         // The record is written BEFORE any frame is sent, as the production chokepoint does.
         svc.record_command_dispatch(command_id, classified->wire().plugin(),
                                     classified->wire().action(), execution_id);
@@ -467,7 +474,9 @@ TEST_CASE("a creator demoted between the turn's administrator check and the call
     REQUIRE(fx.callers_seen.size() == 1);
     CHECK_FALSE(fx.callers_seen.front().principal_is_admin);
     CHECK(fx.callers_seen.front().approval_provenance == ApprovalProvenance::None);
-    CHECK(fx.sent().empty()); // the chokepoint refused ApprovalRequired: nothing reached the agent
+    REQUIRE(fx.denials.size() == 1);
+    CHECK(fx.denials.front() == DispatchDenialReason::ApprovalRequired);
+    CHECK(fx.sent().empty()); // nothing reached the agent
     const auto row = fx.device(*made);
     CHECK(row.state == "pending"); // the claim was reverted
     CHECK(row.slices == 1);        // and its execution id is never reused
@@ -489,6 +498,8 @@ TEST_CASE("a chokepoint permission refusal reverts the claim and ends nothing", 
     fx.refused_securables.insert("FileRetrieval");
 
     runner.tick();
+    REQUIRE(fx.denials.size() == 1);
+    CHECK(fx.denials.front() == DispatchDenialReason::Forbidden);
     CHECK(fx.sent().empty());
     CHECK(fx.device(*made).state == "pending");
     CHECK(fx.job(*made).status == "running");
