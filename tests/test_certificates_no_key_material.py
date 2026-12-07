@@ -141,7 +141,6 @@ OPERATOR_FILES = {"certificates_plugin.cpp", "certificates_scan.hpp", "certifica
 PASSWORD_FORBIDDEN = re.compile(
     r"\b(?:spdlog|fmt|format|format_to|snprintf|sprintf|printf|write_output|text_prop|throw|trailer_row|"
     r"coverage_row|cursor_row|static|thread_local|std::to_string|std::ostringstream|std::stringstream)\b")
-PASSWORD_STRING = re.compile(r"std::string(?:_view)?\s*[({]|std::string(?:_view)?\s+\w+\s*[({=]")
 UTF82UNI = re.compile(r"\bOPENSSL_utf82uni\s*\(")
 
 # ---- 2. Windows ----
