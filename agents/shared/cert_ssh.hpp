@@ -84,15 +84,17 @@ namespace yuzu::shared::cert {
         add("ssh.cert.valid_before", FieldType::time, *valid_before);
     add_ranges("ssh.cert.critical_option", c.critical_options);
     add_ranges("ssh.cert.extension", c.extensions);
-    add("ssh.cert.ca_key_type", FieldType::text, c.ca_type_name);
+    add("ssh.cert.ca_key_type", FieldType::text, std::string(bv.substr(c.ca_type_name.off, c.ca_type_name.len)),
+        Span{c.ca_type_name.off, c.ca_type_name.len});
     add("ssh.cert.ca_fingerprint", FieldType::text, ca_fingerprint);
-    add("ssh.cert.sig_alg", FieldType::text, c.sig_alg);
+    std::string sig_alg(bv.substr(c.sig_alg.off, c.sig_alg.len));
+    add("ssh.cert.sig_alg", FieldType::text, sig_alg, Span{c.sig_alg.off, c.sig_alg.len});
 
     rec.subject = std::string(bv.substr(c.key_id.off, c.key_id.len));
     rec.issuer = ca_fingerprint;
     rec.not_before = valid_after.value_or("");
     rec.not_after = valid_before.value_or("");
-    rec.sig_alg = c.sig_alg;
+    rec.sig_alg = std::move(sig_alg);
     return rec;
 }
 

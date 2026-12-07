@@ -285,8 +285,58 @@ TEST_CASE("cert_ssh: refusal: an unknown key type, an unknown certificate type a
     const auto line = "ssh-ed25519-cert-v01@openssh.com " + b64(webauthn_blob) + "\n";
     const auto parsed = cert::parse_ssh_text(line, cert::SshGrammar::bare_keys, 8);
     CHECK(parsed.objects.empty());
-    CHECK(parsed.refused == 1);
-    CHECK(parsed.unknown_type == 0);
+    CHECK(parsed.unknown_type == 1);
+    CHECK(parsed.refused == 0);
+}
+
+TEST_CASE("cert_ssh: refusal: a certificate signature algorithm is one of the table's names, else the line is format_unsupported", "[cert_ssh]") {
+    const std::string base = blob_of_line(fx::kSshCerts[0].line);
+    const std::size_t sig_at = length_prefixes(base, 1).back();
+    const auto with_signature = [&](const std::string& signature) { return base.substr(0, sig_at) + put_str(signature); };
+    const auto line_of = [](const std::string& blob) { return "ssh-ed25519-cert-v01@openssh.com " + b64(blob) + "\n"; };
+
+    // the bare two-string form of a webauthn-sk name, an invented name and a certificate type name carry no more than
+    // an algorithm and a payload; none is an algorithm this decoder reads
+    for (const std::string alg : {"webauthn-sk-ecdsa-sha2-nistp256@openssh.com", "invented-sig@example.org",
+                                  "ssh-ed25519-cert-v01@openssh.com"}) {
+        CAPTURE(alg);
+        const std::string blob = with_signature(put_str(alg) + put_str("payload"));
+        bool unsupported = false;
+        CHECK_FALSE(sb::decode_key_blob(blob, &unsupported).has_value());
+        CHECK(unsupported);
+        CHECK(cert::decode_ssh(as_span(blob)).decode == cert::DecodeStatus::failed);
+        for (const auto grammar : {cert::SshGrammar::authorized_keys, cert::SshGrammar::bare_keys}) {
+            const auto parsed = cert::parse_ssh_text(line_of(blob), grammar, 8);
+            CHECK(parsed.objects.empty());
+            CHECK(parsed.unknown_type == 1);
+            CHECK(parsed.refused == 0);
+        }
+        // remote_access_audit counts such a line malformed
+        CHECK_FALSE(sb::try_read_key(line_of(blob), 0).unknown_refused);
+    }
+
+    // a known name with a defect in its own framing is malformed, never unsupported
+    const std::string no_payload = with_signature(put_str("ssh-ed25519"));
+    bool unsupported = true;
+    CHECK_FALSE(sb::decode_key_blob(no_payload, &unsupported).has_value());
+    CHECK_FALSE(unsupported);
+    CHECK(cert::parse_ssh_text(line_of(no_payload), cert::SshGrammar::bare_keys, 8).refused == 1);
+
+    // the table's plain and security-key names decode; a security-key name carries its flags and counter
+    const std::string flags_and_counter = std::string(1, '\x01') + std::string(4, '\0');
+    for (const std::string alg : {"ssh-ed25519", "ssh-rsa", "rsa-sha2-256", "rsa-sha2-512", "ecdsa-sha2-nistp384"}) {
+        CAPTURE(alg);
+        const auto rec = cert::decode_ssh(as_span(with_signature(put_str(alg) + put_str("payload"))));
+        REQUIRE(rec.decode == cert::DecodeStatus::ok);
+        CHECK(rec.sig_alg == alg);
+    }
+    for (const std::string alg : {"sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com"}) {
+        CAPTURE(alg);
+        const auto ok = cert::decode_ssh(as_span(with_signature(put_str(alg) + put_str("payload") + flags_and_counter)));
+        REQUIRE(ok.decode == cert::DecodeStatus::ok);
+        CHECK(ok.sig_alg == alg);
+        CHECK(cert::decode_ssh(as_span(with_signature(put_str(alg) + put_str("payload")))).decode == cert::DecodeStatus::failed);
+    }
 }
 
 TEST_CASE("cert_ssh: authorized_keys privacy: options are names only and no value, comment or line text is reported", "[cert_ssh]") {
@@ -435,6 +485,13 @@ TEST_CASE("cert_ssh: every field with a span points at bytes of the blob equal t
             CHECK(blob.substr(f.span->off, f.span->len) == f.value);
         }
         CHECK(with_span >= 3);
+        // the CA key type and the signature algorithm are copied from the blob, so each carries its span
+        for (const char* key : {"ssh.cert.ca_key_type", "ssh.cert.sig_alg"}) {
+            CAPTURE(key);
+            const auto f = std::ranges::find_if(rec.fields, [&](const cert::Field& x) { return x.key == key; });
+            REQUIRE(f != rec.fields.end());
+            REQUIRE(f->span.has_value());
+        }
     }
 }
 

@@ -216,9 +216,9 @@ struct CertFacts {
     std::uint64_t valid_before = 0;
     std::vector<Range> critical_options;
     std::vector<Range> extensions;
-    std::string ca_type_name;  ///< the signing key's leading name
+    Range ca_type_name;        ///< the signing key's leading name
     std::string ca_plain_blob; ///< the signing key's plain public blob
-    std::string sig_alg;       ///< the signature algorithm name
+    Range sig_alg;             ///< the signature algorithm name
 };
 
 struct KeyFacts {
@@ -232,15 +232,16 @@ struct KeyFacts {
 namespace detail {
 
 /// cert_parse (sshkey.c:1854): every certificate field is read and bounds-checked; the facts the
-/// certificates plugin reports are kept in `out`. Returns false for any structural defect.
-inline bool read_certificate_body(Reader& r, CertFacts& out);
+/// certificates plugin reports are kept in `out`. Returns false for any structural defect, and sets
+/// `unsupported` when the only defect is a signature algorithm this table does not read.
+inline bool read_certificate_body(Reader& r, CertFacts& out, bool& unsupported);
 
 /// The offset of `v` in the blob the reader `r` walks (every sub-reader views the same buffer).
 inline Range range_in(const Reader& r, std::string_view v) {
     return Range{static_cast<std::size_t>(v.data() - r.d.data()), v.size()};
 }
 
-inline std::optional<KeyFacts> decode_blob(std::string_view blob, bool allow_cert) {
+inline std::optional<KeyFacts> decode_blob(std::string_view blob, bool allow_cert, bool& unsupported) {
     Reader r{blob};
     const auto name = r.str();
     if (!name)
@@ -306,7 +307,7 @@ inline std::optional<KeyFacts> decode_blob(std::string_view blob, bool allow_cer
     }
     if (ti->cert) {
         out.cert.emplace();
-        if (!read_certificate_body(r, *out.cert))
+        if (!read_certificate_body(r, *out.cert, unsupported))
             return std::nullopt;
     }
     if (r.left() != 0) // sshkey.c:2063 -- trailing bytes
@@ -317,7 +318,7 @@ inline std::optional<KeyFacts> decode_blob(std::string_view blob, bool allow_cer
     return out;
 }
 
-inline bool read_certificate_body(Reader& r, CertFacts& out) {
+inline bool read_certificate_body(Reader& r, CertFacts& out, bool& unsupported) {
     constexpr std::uint32_t kMaxPrincipals = 256; // SSHKEY_CERT_MAX_PRINCIPALS
     const auto serial = r.u64();
     if (!serial)
@@ -370,26 +371,35 @@ inline bool read_certificate_body(Reader& r, CertFacts& out) {
     const auto ca = r.str();
     if (!ca)
         return false;
-    const auto ca_facts = decode_blob(*ca, /*allow_cert=*/false);
+    const auto ca_facts = decode_blob(*ca, /*allow_cert=*/false, unsupported);
     if (!ca_facts)
         return false;
-    out.ca_type_name = ca_facts->type_name;
+    out.ca_type_name = Range{range_in(r, *ca).off + 4, ca_facts->type_name.size()}; // after the length word
     out.ca_plain_blob = ca_facts->plain_blob;
     const auto sig = r.str();
     if (!sig)
         return false;
     // The signature field is itself a blob: the algorithm string, then the signature payload
     // string, and nothing after (ssh-keygen -lf: "incomplete message" / "unexpected bytes remain
-    // after decoding"). A security-key (sk-*) algorithm carries its flags byte and counter
+    // after decoding"). The algorithm is one of the table's plain or security-key names (never a
+    // certificate type name); a security-key (sk-*) algorithm carries its flags byte and counter
     // after the payload, as ssh-ed25519-sk.c / ssh-ecdsa-sk.c verify them. A WebAuthn
-    // (webauthn-sk-*) signature carries more fields and is refused here until #6263.
+    // (webauthn-sk-*) signature carries more fields and is refused by its name until #6263, and
+    // any other name is an algorithm this decoder does not read.
     Reader sr{*sig};
     const auto alg = sr.cstr(); // a C string, as OpenSSH reads it; stricter: any NUL is refused
-    if (!alg || !sr.str())
+    if (!alg)
         return false;
-    if (alg->starts_with("sk-") && (!sr.u8() || !sr.u32()))
+    const auto ti = type_info(*alg);
+    if (!ti || ti->cert || alg->starts_with("webauthn-sk-")) {
+        unsupported = true;
         return false;
-    out.sig_alg = std::string(*alg);
+    }
+    if (!sr.str())
+        return false;
+    if ((ti->family == Family::ed25519_sk || ti->family == Family::ecdsa_sk) && (!sr.u8() || !sr.u32()))
+        return false;
+    out.sig_alg = range_in(r, *alg);
     return sr.left() == 0;
 }
 
@@ -398,8 +408,14 @@ inline bool read_certificate_body(Reader& r, CertFacts& out) {
 /// Decodes `blob` completely (every field of the key and, for a certificate, of the
 /// certificate), nullopt on any defect. The result's plain_blob is what `ssh-keygen -l`
 /// fingerprints: the public key alone, certificate nonce and fields excluded.
-inline std::optional<KeyFacts> decode_key_blob(std::string_view blob) {
-    return detail::decode_blob(blob, /*allow_cert=*/true);
+/// `unsupported`, when given, is set when the blob is refused only because it is a certificate whose signature
+/// algorithm this table does not read.
+inline std::optional<KeyFacts> decode_key_blob(std::string_view blob, bool* unsupported = nullptr) {
+    bool refused_by_name = false;
+    auto out = detail::decode_blob(blob, /*allow_cert=*/true, refused_by_name);
+    if (unsupported != nullptr)
+        *unsupported = refused_by_name;
+    return out;
 }
 
 [[nodiscard]] inline std::string fingerprint_sha256(std::string_view plain_blob) {
@@ -576,7 +592,8 @@ struct ReadKeyResult {
     std::optional<ReadKey> key;
     bool unknown_refused = false;
     /// The blob leads with the line's own type token and the token passes is_key_type_name, certificate
-    /// type names included: a recognisable key of a type this table does not know (never silence).
+    /// type names included: a recognisable key of a type this table does not know (never silence). Also set
+    /// for a certificate of a known type whose signature algorithm this table does not read.
     bool unknown_named = false;
 };
 
@@ -602,9 +619,13 @@ inline ReadKeyResult try_read_key(std::string_view s, std::size_t at) {
         return {};
 
     if (const auto ti = type_info(type_token)) {
-        auto facts = decode_key_blob(*blob);
-        if (!facts)
-            return {};
+        bool unsupported = false;
+        auto facts = decode_key_blob(*blob, &unsupported);
+        if (!facts) {
+            ReadKeyResult refused;
+            refused.unknown_named = unsupported;
+            return refused;
+        }
         const bool same = facts->info.family == ti->family && facts->info.cert == ti->cert &&
                           (ti->family != Family::ecdsa || facts->info.curve_bits == ti->curve_bits);
         if (!same)
