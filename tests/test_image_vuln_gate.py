@@ -3377,13 +3377,21 @@ NOT_RELEASE_IMAGES = {
 # `"$PUBLISH" tag` job is refused there), and image-publish.sh's own journal check refuses `tag`
 # unless that image's journal has reached signed-attested.
 TAG_MOVER = re.compile(r"\bimage-publish\.sh[\"']?\s+tag\b")
-# A registry-side retag or copy run directly by a job. Release tags move only through
-# image-publish.sh tag (which runs its retag internally), so no job in any workflow may run one of
-# these itself, gated or not. No job does today; one that never touches a release image needs a
-# reviewed change to this check.
+# A registry-side retag or copy tool named in a job's text: crane, skopeo, oras or regctl in any
+# form (any subcommand, any flags before it), `imagetools` for anything but `inspect` (a line break
+# before `create` included), and `cosign copy`. Release tags are moved by image-publish.sh tag,
+# which runs its retag internally, so no job in any workflow may name one of these tools itself,
+# gated or not. No job does today. A job that retags something other than a release image still
+# needs a reviewed change to this check. What this does NOT see, disclosed rather than matched (the
+# #9273 owner ruling, issue comment 7463947808): a tool reached through a variable (`$CRANE tag`) or
+# through a wrapper script or a local action (only the job's own text is read: image-publish.sh is
+# itself such a script); and a release tag pushed by an ordinary push from a NOT_RELEASE_IMAGES job
+# (`docker tag` then `docker push`, or build-push-action with that tag): the push-marker test only
+# requires such a job to be listed, and its NOT_RELEASE_IMAGES rationale is the review point (the
+# routed row: the hand push paths bypass the gate, never add another).
 RETAG = re.compile(
-    r"\bimagetools\s+create\b"
-    r"|\b(?:crane|skopeo|oras|regctl)\s+(?:push|copy|cp|tag|mutate|image\s+copy|image\s+tag)\b"
+    r"\b(?:crane|skopeo|oras|regctl)\b"
+    r"|\bimagetools\b(?!\s+inspect\b)"
     r"|\bcosign\s+copy\b"
 )
 CHECK_RELEASE_ARTIFACTS = ROOT / "scripts" / "check-release-artifacts.sh"
@@ -3479,13 +3487,15 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
                             published=None):
     """Why the hand-kept lists of release publish jobs and images disagree (empty: they agree).
 
-    workflows: {workflow file name: text}. Checks that no job in any workflow runs a registry
-    retag itself (RETAG), so release tags move only through `image-publish.sh tag`; that
+    workflows: {workflow file name: text}. Checks that no job in any workflow names a registry
+    retag tool itself (RETAG, whose comment lists what it does not see); that
     GATED_PUSH_JOBS is exactly the jobs whose text spells `image-publish.sh tag` literally, so such
     a job cannot sit in NOT_RELEASE_IMAGES and drop out of the order chain (a call through a
     variable, a wrapper or an action is not seen: see TAG_MOVER); that the release job needs every
     gated job that runs before it; that every gated job that runs after it has a job that waits
-    for it, runs when it did not skip, downloads its gate report and runs `gh release upload`;
+    for it, has the job-level `if:` that runs it when that job did not skip, names that job's
+    gate-report download and runs `gh release upload` as a command (a job that only echoes those
+    strings is not told apart);
     that no two gated jobs (or matrix legs) gate the same image name; and that
     check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES name exactly the images the
     earlier jobs gate, and PUBLISHED (which drives pre-release.yml's post-release scan check)
@@ -3499,8 +3509,8 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
         for job, body in jobs_of(text).items():
             m = RETAG.search(body)
             if m:
-                found.append(f"{wf} job {job} runs a registry retag itself (`{m.group(0)}`); release tags move "
-                             "only through `image-publish.sh tag`, in a GATED_PUSH_JOBS job")
+                found.append(f"{wf} job {job} names a registry retag tool itself (`{m.group(0)}`); release tags "
+                             "move only through `image-publish.sh tag`, in a GATED_PUSH_JOBS job")
     movers = {(wf, job) for wf, text in workflows.items()
               for job, body in jobs_of(text).items() if TAG_MOVER.search(body)}
     mention = (" (a mention in a step name or an echo counts as a call: reword it if the job moves no "
@@ -3533,7 +3543,8 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
         cond = attach_if.format(job=job)
 
         def attaches(body):
-            return (job_if(body) == cond and "gh release upload" in body and bool(names)
+            return (job_if(body) == cond and re.search(r"^\s*(?:run:\s*)?gh release upload\b", body, re.M)
+                    and bool(names)
                     and all(f"{n}-image-vuln-gate-attempt-" in body for n in names))
         attach = [j for j, b in jobs.items()
                   if j not in after and {"release", job} <= job_needs(b) and attaches(b)]
@@ -4047,26 +4058,41 @@ class WorkflowWiring(unittest.TestCase):
                 attach_pattern, "pattern: yuzu-other-chisel-image-vuln-gate-attempt-*")),
             # A registry retag run by any job but image-publish.sh (UP-1, UP-2; chaos CH-1..CH-3c).
             "a retag in a job already listed as not a release image": dict(
-                want="ci-runner-image.yml job build-ci-linux runs a registry retag itself",
+                want="ci-runner-image.yml job build-ci-linux names a registry retag tool itself",
                 wfs={**wfs, "ci-runner-image.yml": cri.replace(
                     owner, owner + " && docker buildx imagetools create -t ghcr.io/o/yuzu-server:1.2.3 x@sha256:0", 1)}),
             "a retag in the attach job": dict(
-                want="release.yml job attach-bundle-gate-report runs a registry retag itself",
+                want="release.yml job attach-bundle-gate-report names a registry retag tool itself",
                 rel=rel.replace(upload, upload + '; crane tag "$REF" 1.2.3')),
             "a new retag job listed as not a release image": dict(
-                want="new.yml job retag-x runs a registry retag itself",
+                want="new.yml job retag-x names a registry retag tool itself",
                 wfs={**wfs, "new.yml": new_wf.format(
                     job="retag-x", step="run: docker buildx imagetools create -t ghcr.io/o/yuzu-server:1 x@sha256:0")},
                 not_release={**NOT_RELEASE_IMAGES, ("new.yml", "retag-x"): "why"}),
             "crane tag inside a gated job": dict(
-                want="release.yml job docker-publish runs a registry retag itself (`crane tag`)",
+                want="release.yml job docker-publish names a registry retag tool itself (`crane`)",
                 rel=rel.replace(signed, 'run: crane tag "$REF" 1.2.3\n        ' + signed, 1)),
             "imagetools create with two spaces inside a gated job": dict(
-                want="(`imagetools  create`)",
+                want="(`imagetools`)",
                 rel=rel.replace(signed, 'run: docker buildx imagetools  create -t a:1 "$REF"\n        ' + signed, 1)),
             "regctl image copy inside a gated job": dict(
-                want="(`regctl image copy`)",
+                want="(`regctl`)",
                 rel=rel.replace(signed, 'run: regctl image copy "$REF" a:1\n        ' + signed, 1)),
+            # Gate 8 (sg8-1): flags before the subcommand, a line break before `create`, skopeo as
+            # it is usually run, a subcommand outside the old list.
+            "skopeo with a flag before copy": dict(
+                want="build-ci-linux names a registry retag tool itself (`skopeo`)",
+                wfs={**wfs, "ci-runner-image.yml": cri.replace(
+                    owner, owner + " && skopeo --insecure-policy copy docker://a docker://ghcr.io/o/yuzu-server:1", 1)}),
+            "imagetools with a line break before create": dict(
+                want="docker-publish names a registry retag tool itself (`imagetools`)",
+                rel=rel.replace(signed, 'run: |\n          docker buildx imagetools \\\n            create -t a:1 "$REF"\n'
+                                        '      - ' + signed, 1)),
+            "crane with a global flag and another subcommand": dict(
+                want="attach-bundle-gate-report names a registry retag tool itself (`crane`)",
+                rel=rel.replace(upload, upload + '; crane --insecure flatten "$REF"')),
+            "the attach job's upload only in a trailing comment": dict(
+                want="downloads its gate report", rel=rel.replace(upload, "true")),
             "a name that only mentions the tag call": dict(
                 want="a mention in a step name or an echo counts",
                 wfs={**wfs, "new.yml": new_wf.format(job="doc", step="name: explain image-publish.sh tag\n"

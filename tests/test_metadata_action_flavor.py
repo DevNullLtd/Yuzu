@@ -643,8 +643,9 @@ NEW_IMAGE_LISTS = (
     "list, and the image in pre-release.yml's security-scan loops. If its job runs before the release job, "
     "also: the job in the release job's `needs:`, entries in scripts/check-release-artifacts.sh's "
     "GATE_REPORT_IMAGES and SBOM_BASES, and an entry in tests/test_image_publish.py's SBOM_EDIT_ORDER. If "
-    "its job lists the release job in its own `needs:`, as docker-publish-agent-bundle does, it has none "
-    "of that second group and cannot be in the release job's `needs:`; a job like "
+    "its job lists the release job in its own `needs:`, as docker-publish-agent-bundle does, it needs "
+    "none of the \"If its job runs before the release job\" entries and cannot be in the release job's "
+    "`needs:`; a job like "
     "attach-bundle-gate-report, with the same job-level `if:`, downloads and attaches its gate report "
     "instead")
 
@@ -979,8 +980,9 @@ class SelfTest(unittest.TestCase):
             "list, and the image in pre-release.yml's security-scan loops. If its job runs before the release "
             "job, also: the job in the release job's `needs:`, entries in scripts/check-release-artifacts.sh's "
             "GATE_REPORT_IMAGES and SBOM_BASES, and an entry in tests/test_image_publish.py's SBOM_EDIT_ORDER. "
-            "If its job lists the release job in its own `needs:`, as docker-publish-agent-bundle does, it has "
-            "none of that second group and cannot be in the release job's `needs:`; a job like "
+            "If its job lists the release job in its own `needs:`, as docker-publish-agent-bundle does, it needs "
+            "none of the \"If its job runs before the release job\" entries and cannot be in the release job's "
+            "`needs:`; a job like "
             "attach-bundle-gate-report, with the same job-level `if:`, downloads and attaches its gate report "
             "instead"))
         # Hard-coded, so dropping an entry from ODD_CHARS fails here instead of
