@@ -535,16 +535,16 @@ TEST_CASE("cert_openpgp: versions: a version 3, 5 or 6 key and a version 3 or 6 
     const KeyPkt k = make_key(6, kT0);
     const Bytes uid = user_id("Zed");
     const Bytes sig = self_cert(k, kT0 + 1, 0x03);
-    for (const unsigned char version : {3, 5, 6}) {
+    for (const int version : {3, 5, 6}) {
         Bytes body = bld::rsa_key_body(kT0);
-        body[0] = version;
+        body[0] = static_cast<unsigned char>(version);
         const auto parsed = cert::parse_openpgp_certificate(sp(cat({bld::packet(6, body), uid, sig})));
         CHECK(parsed.status == cert::PgpParse::unsupported);
         CHECK(cert::split_openpgp_keyring(sp(cat({bld::packet(6, body), uid, sig})), 8).unsupported == 1);
     }
-    for (const unsigned char version : {3, 6}) {
+    for (const int version : {3, 6}) {
         Bytes body = bld::sig_body(0x13, cat({bld::sp_issuer_fpr(k.fingerprint), bld::sp_created(kT0)}), bld::sp_issuer_kid(k.key_id));
-        body[0] = version;
+        body[0] = static_cast<unsigned char>(version);
         const auto parsed = cert::parse_openpgp_certificate(sp(cat({k.packet, uid, bld::packet(2, body)})));
         CHECK(parsed.status == cert::PgpParse::unsupported);
     }

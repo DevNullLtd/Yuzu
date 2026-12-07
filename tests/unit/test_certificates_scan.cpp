@@ -156,8 +156,8 @@ struct FakeTree {
             c.stamp.mtime_s = 1;
             if (const auto o = owners.find(path); o != owners.end())
                 c.stamp.owner = o->second;
-            if (const auto n = link_counts.find(path); n != link_counts.end())
-                c.stamp.links = n->second;
+            if (const auto lk = link_counts.find(path); lk != link_counts.end())
+                c.stamp.links = lk->second;
             return c;
         };
         l.now = [] { return std::chrono::steady_clock::now(); };
@@ -738,9 +738,9 @@ TEST_CASE("scan sniff: only a certificate or PKCS#7 block at the start of a line
     // a key block first and a certificate later is a hit (the certificate is there to read)
     CHECK(scan::sniff_hit("-----BEGIN PRIVATE KEY-----\nbody\n-----END PRIVATE KEY-----\n-----BEGIN CERTIFICATE-----\nMIIB\n"));
     // a DER hit needs a SEQUENCE with a length byte a DER object can have: indefinite or one to four length bytes
-    for (const unsigned char len : {0x80, 0x81, 0x82, 0x83, 0x84})
+    for (const int len : {0x80, 0x81, 0x82, 0x83, 0x84})
         CHECK(scan::sniff_hit(std::string("\x30") + static_cast<char>(len) + "\x01\x02"));
-    for (const unsigned char len : {0x00, 0x05, 0x7f, 0x85, 0x86, 0xff})
+    for (const int len : {0x00, 0x05, 0x7f, 0x85, 0x86, 0xff})
         CHECK_FALSE(scan::sniff_hit(std::string("\x30") + static_cast<char>(len) + "\x01\x02"));
 }
 
