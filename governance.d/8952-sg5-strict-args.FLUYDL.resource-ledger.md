@@ -23,6 +23,11 @@ Every new C++ owner is a value type.
 | `build_agent_push` unarmable counter | `metrics->counter(...).increment()` | `metrics` is a borrowed, nullable `MetricsRegistry*` owned by the server; the counter reference does not outlive the statement |
 | MCP central arguments/params checks (`mcp_server.cpp`) | branches in the existing dispatch | no new resource |
 | `server.cpp` metric pre-seeding | calls on the server-owned `metrics_` | no new resource |
+| `guardian::serialize_push_bounded` | free function | borrows the caller's `const GuaranteedStatePush&` and a nullable `MetricsRegistry*` for the call; returns an owned `std::optional<std::string>` (value); the histogram and counter references do not outlive the statement |
+| `GuardianReconcileFlow::oversize_reported_` + `oversize_mu_` | member `std::unordered_map<std::string, uint64_t>` guarded by a `std::mutex` | owned by the flow; every access under `std::lock_guard`; bounded: cleared when it reaches 10000 agents; destroyed with the flow, no thread or callback holds it past a call |
+| `push_budget_refusal` (`guaranteed_state_store.cpp`) | local function over the `PGconn*` of the lease the caller already holds | borrows the connection for one SELECT; the `PgResult` is an RAII value; no connection is acquired or kept |
+| Decommission carry-forward `PQcmdTuples` read (`rbac_store.cpp`) | borrowed `const char*` into the `PgResult` | read before the result is destroyed, within the same scope, never stored |
+| `update_group` / `update_rule` `expected` parameter | `const T*`, nullable | borrowed for the call; every production caller passes a copy of the row it read, pinned by a lexical test |
 
 ## Test code
 
