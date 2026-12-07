@@ -2578,10 +2578,15 @@ TEST_CASE("discover key directories: the machine tables are valid roots and the 
         CHECK(k::ssh_machine_dir_admit(name) == A::skip);
 
     for (const char* name : {"debian-archive.gpg", "ubuntu.pgp", "docker.asc", "RPM-GPG-KEY-fedora-40-primary", "RPM-GPG-KEY-redhat-release",
-                             "pubring.kbx", "trusted.GPG"})
+                             "pubring.kbx", "trusted.GPG", "rpm-gpg-key-x"})
         CHECK(k::keyring_dir_admit(name) == A::read);
-    for (const char* name : {"secring.gpg", "SECRING.GPG", "sources.list", "docker.list", "random_seed", "trustdb.gpg~", "rpm-gpg-key-x", "notes.txt"})
+    for (const char* name : {"secring.gpg", "SECRING.GPG", "sources.list", "docker.list", "random_seed", "trustdb.gpg~", "notes.txt"})
         CHECK(k::keyring_dir_admit(name) == A::skip);
+    // the per-user key directory compares names case-insensitively too, like its siblings; a private ring stays skipped
+    for (const char* name : {"pubring.gpg", "PUBRING.GPG", "Trustedkeys.kbx", "trustedkeys.gpg", "pubring.kbx"})
+        CHECK(k::gnupg_dir_admit(name) == A::read);
+    for (const char* name : {"secring.gpg", "private-keys-v1.d", "random_seed", "trustdb.gpg", "pubring.gpg~"})
+        CHECK(k::gnupg_dir_admit(name) == A::skip);
 
     // through the real source: a host private key, authorized_keys and sshd_config never reach the reader
     FakeTree tree;

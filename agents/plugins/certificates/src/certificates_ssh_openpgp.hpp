@@ -243,7 +243,8 @@ namespace detail {
 }
 
 [[nodiscard]] inline cd::Admit gnupg_dir_admit(const std::string& name) {
-    return name == "pubring.gpg" || name == "trustedkeys.gpg" || name == "pubring.kbx" || name == "trustedkeys.kbx"
+    const std::string lower = detail::ascii_lower(name);
+    return lower == "pubring.gpg" || lower == "trustedkeys.gpg" || lower == "pubring.kbx" || lower == "trustedkeys.kbx"
                ? cd::Admit::read
                : cd::Admit::skip;
 }
@@ -295,7 +296,7 @@ inline constexpr std::size_t kKeyDirDepth = 1;
     if (lower == "secring.gpg")
         return cd::Admit::skip;
     if (lower.ends_with(".gpg") || lower.ends_with(".pgp") || lower.ends_with(".asc") || lower.ends_with(".kbx") ||
-        name.starts_with("RPM-GPG-KEY"))
+        lower.starts_with("rpm-gpg-key"))
         return cd::Admit::read;
     return cd::Admit::skip;
 }
