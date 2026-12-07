@@ -35,18 +35,6 @@
 
 namespace yuzu::shared::cert {
 
-namespace detail {
-
-/// RFC 3339 text of a certificate time, nullopt for a value past year 9999 (the forever value 2^64-1 included).
-[[nodiscard]] inline std::optional<std::string> ssh_time(std::uint64_t secs) {
-    constexpr std::uint64_t kLastSecondOfYear9999 = 253402300799ULL;
-    if (secs > kLastSecondOfYear9999)
-        return std::nullopt;
-    return der::rfc3339_from_epoch(static_cast<std::int64_t>(secs));
-}
-
-} // namespace detail
-
 /// Decodes one SSH key or certificate blob. A blob the decoder refuses is a failed decode that is not a
 /// certificate (a driver delivers nothing of it); an accepted one has kind `ssh_cert` or `ssh_key`, id the
 /// SHA-256 of the exact bytes and decode `ok`.
@@ -88,8 +76,8 @@ namespace detail {
     add("ssh.cert.key_id", FieldType::text, std::string(bv.substr(c.key_id.off, c.key_id.len)),
         Span{c.key_id.off, c.key_id.len});
     add_ranges("ssh.principal", c.principals);
-    const auto valid_after = detail::ssh_time(c.valid_after);
-    const auto valid_before = detail::ssh_time(c.valid_before);
+    const auto valid_after = year9999_rfc3339(c.valid_after);
+    const auto valid_before = year9999_rfc3339(c.valid_before);
     if (valid_after)
         add("ssh.cert.valid_after", FieldType::time, *valid_after);
     if (valid_before)

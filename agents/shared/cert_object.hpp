@@ -55,6 +55,15 @@ inline constexpr std::array<std::string_view, 4> kKindNames = {"x509", "ssh_cert
     return std::nullopt;
 }
 
+/// RFC 3339 text of a time of an SSH certificate or an OpenPGP key, nullopt for a value past year 9999
+/// (the "forever" value 2^64-1 an SSH certificate carries included).
+[[nodiscard]] inline std::optional<std::string> year9999_rfc3339(std::uint64_t secs) {
+    constexpr std::uint64_t kLastSecondOfYear9999 = 253402300799ULL;
+    if (secs > kLastSecondOfYear9999)
+        return std::nullopt;
+    return der::rfc3339_from_epoch(static_cast<std::int64_t>(secs));
+}
+
 /// One decoded object: its identity, how far it decoded, the common columns and every record.
 struct ObjectRecord {
     Kind kind{Kind::x509};

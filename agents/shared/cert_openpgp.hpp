@@ -302,25 +302,6 @@ struct PgpCursor {
     }
 };
 
-[[nodiscard]] inline std::string pgp_hex(std::span<const unsigned char> b) {
-    static constexpr char kDigits[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(b.size() * 2);
-    for (const unsigned char c : b) {
-        out += kDigits[c >> 4];
-        out += kDigits[c & 0xFu];
-    }
-    return out;
-}
-
-/// RFC 3339 text of a time, nullopt past year 9999.
-[[nodiscard]] inline std::optional<std::string> pgp_time(std::uint64_t secs) {
-    constexpr std::uint64_t kLastSecondOfYear9999 = 253402300799ULL;
-    if (secs > kLastSecondOfYear9999)
-        return std::nullopt;
-    return der::rfc3339_from_epoch(static_cast<std::int64_t>(secs));
-}
-
 [[nodiscard]] constexpr std::string_view pgp_alg_name(unsigned alg) noexcept {
     switch (alg) {
     case 1: return "rsa";
@@ -437,7 +418,7 @@ namespace detail {
         const auto n = c.u8();
         if (!n || *n == 0 || *n == 255 || c.left() < *n)
             return false;
-        const std::string hex = pgp_hex(body.subspan(c.at, *n));
+        const std::string hex = der::hex(body.subspan(c.at, *n));
         c.at += *n;
         key.curve = hex; // replaced by the curve's name when this table knows it
         for (const auto& cv : kPgpCurves)
@@ -890,7 +871,7 @@ template <class Pred>
         rec.fields.push_back(Field{std::move(key), type, std::move(value), span});
     };
     const auto add_time = [&](const char* key, std::uint64_t secs) {
-        if (const auto t = detail::pgp_time(secs))
+        if (const auto t = year9999_rfc3339(secs))
             add(key, FieldType::time, *t);
     };
 
@@ -960,9 +941,9 @@ template <class Pred>
 
     if (!c.user_ids.empty())
         rec.subject = std::string(reinterpret_cast<const char*>(bytes.data()) + c.user_ids.front().off, c.user_ids.front().len);
-    rec.not_before = detail::pgp_time(c.primary.created).value_or("");
+    rec.not_before = year9999_rfc3339(c.primary.created).value_or("");
     if (expires)
-        rec.not_after = detail::pgp_time(*expires).value_or("");
+        rec.not_after = year9999_rfc3339(*expires).value_or("");
     rec.key_alg = alg;
     if (c.primary.bits != 0)
         rec.key_bits = c.primary.bits;
