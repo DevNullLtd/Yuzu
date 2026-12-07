@@ -302,6 +302,15 @@ public:
     /// re-reads to tell the two apart. A caller that must not remove a live mapping uses this one.
     std::optional<bool> delete_inactive_by_scim_id(const std::string& scim_id);
 
+    /// Delete the resource mapping ONLY while its `etag_version` still equals `expected_etag` (the
+    /// check and the delete are one statement). Every mutation bumps the version, so a caller that
+    /// read the row and then failed to write it uses the version as a witness that nothing touched
+    /// the row since: a write whose acknowledgement was lost, or a concurrent reactivation, makes
+    /// the delete match nothing instead of removing a live mapping. Same tri-state as
+    /// `delete_inactive_by_scim_id`: `false` means no row was deleted (gone, or its version moved).
+    std::optional<bool> delete_by_scim_id_if_version(const std::string& scim_id,
+                                                     int64_t expected_etag);
+
     // ── SCIM groups (slice 2, #2021) ─────────────────────────────────────
     //
     // Storage + membership only — no HTTP route, no JSON codec, no role-

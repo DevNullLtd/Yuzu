@@ -3476,12 +3476,13 @@ this request, and the retry converges through the already-inactive branch. When 
 of an active user cannot write the mirror (`set_active(false)` fails), it re-reads the mapping first. A
 mirror that reads inactive (the write committed and only its acknowledgement was lost) keeps the mapping and
 goes on to the second sweep. A mapping already gone is the idempotent tail. Otherwise it removes the mapping
-itself (an orphaned link also refuses the issuance gate), logs at error level, runs the second sweep and
-answers `204` when that persists, the success row carrying the detail prefix
-`mirror_write_failed=true mapping_removed_instead=true`. The lost-acknowledgement path's `204` carries no
-marker, only a warn log line. Residual: when that acknowledgement was lost AND a concurrent `PUT`/`PATCH`
-`active:true` lands before the re-read, the re-read sees an active mirror and takes the removal arm, which
-leaves a live account with its mapping removed (three coincident events; an administrator checks the account).
+itself (an orphaned link also refuses the issuance gate) with ONE statement conditional on the row's
+`etag_version` still being the one the request read (`ScimStore::delete_by_scim_id_if_version`; every write
+bumps it), logs at error level, runs the second sweep and answers `204` when that persists, the success row
+carrying the detail prefix `mirror_write_failed=true mapping_removed_instead=true`. A row whose version moved
+(the write landed with its acknowledgement lost, then a concurrent `PUT`/`PATCH` `active:true`) is not
+removed: the arm logs a warning and the tail answers `409` while the mirror reads active. The
+lost-acknowledgement path's `204` carries no marker, only a warn log line.
 
 Six shapes do not converge on retry. (1) A `POST /Users` with `active:false` retry meets `409` (the
 user exists and is mapped). A failure after the account is removed that stops the call before the second

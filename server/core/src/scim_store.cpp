@@ -647,6 +647,31 @@ std::optional<bool> ScimStore::delete_inactive_by_scim_id(const std::string& sci
     return PQntuples(res.get()) > 0;
 }
 
+std::optional<bool> ScimStore::delete_by_scim_id_if_version(const std::string& scim_id,
+                                                             int64_t expected_etag) {
+    if (!open_ || scim_id.empty())
+        return std::nullopt;
+
+    auto lease = pool_.try_acquire_for(kWriteTimeout);
+    if (!lease)
+        return std::nullopt;
+
+    // The version predicate is evaluated by the DELETE itself: a write that landed, or a
+    // reactivation that committed, bumped `etag_version`, so the row is left alone with no
+    // re-read window in which a live mapping could be removed.
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "DELETE FROM scim_store.scim_resources WHERE scim_id = $1 AND etag_version = $2::bigint "
+        "RETURNING scim_id",
+        std::vector<std::string>{scim_id, std::to_string(expected_etag)});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("ScimStore::delete_by_scim_id_if_version: query failed: {}",
+                      PQerrorMessage(lease.get()));
+        return std::nullopt;
+    }
+    return PQntuples(res.get()) > 0;
+}
+
 // ── SCIM groups ──────────────────────────────────────────────────────────
 
 std::optional<ScimGroup> ScimStore::create_group(const std::string& display_name,

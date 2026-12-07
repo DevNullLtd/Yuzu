@@ -2904,25 +2904,15 @@ public:
 };
 
 /// A BEFORE UPDATE trigger that runs the update itself in a nested statement and then skips the
-/// outer one: the write COMMITS but the statement's RETURNING yields no row, so `set_active`
-/// reports failure exactly as a lost commit acknowledgement does.
+/// outer one: the write COMMITS (and bumps `etag_version`) but the statement's RETURNING yields no
+/// row, so `set_active` reports failure exactly as a lost commit acknowledgement does. With
+/// `reactivated` the nested write also leaves the row active with one further version bump: a
+/// concurrent reactivation that landed before the DELETE's re-read.
 class ScimResourceUpdateLostAckFault : public yuzu::test::SqlFault {
 public:
-    explicit ScimResourceUpdateLostAckFault(yuzu::server::pg::PgPool& pool)
-        : SqlFault(pool,
-                   "DO $do$ BEGIN "
-                   "CREATE SEQUENCE public.yuzu_test_lostack_seq; "
-                   "EXECUTE $f$CREATE FUNCTION public.yuzu_test_scim_update_lostack() RETURNS "
-                   "trigger LANGUAGE plpgsql AS $b$ BEGIN "
-                   "IF pg_trigger_depth() = 1 THEN "
-                   "PERFORM nextval('public.yuzu_test_lostack_seq'); "
-                   "UPDATE scim_store.scim_resources SET active = NEW.active "
-                   "WHERE scim_id = OLD.scim_id; RETURN NULL; END IF; "
-                   "RETURN NEW; END $b$$f$; "
-                   "EXECUTE $f$CREATE TRIGGER yuzu_test_scim_update_lostack BEFORE UPDATE ON "
-                   "scim_store.scim_resources FOR EACH ROW EXECUTE FUNCTION "
-                   "public.yuzu_test_scim_update_lostack()$f$; "
-                   "END $do$",
+    explicit ScimResourceUpdateLostAckFault(yuzu::server::pg::PgPool& pool,
+                                            bool reactivated = false)
+        : SqlFault(pool, arm_sql(reactivated),
                    "DO $do$ BEGIN "
                    "DROP TRIGGER IF EXISTS yuzu_test_scim_update_lostack ON "
                    "scim_store.scim_resources; "
@@ -2945,6 +2935,25 @@ public:
     }
 
 private:
+    static std::string arm_sql(bool reactivated) {
+        const std::string set = reactivated
+                                    ? "active = TRUE, etag_version = OLD.etag_version + 2 "
+                                    : "active = NEW.active, etag_version = OLD.etag_version + 1 ";
+        return "DO $do$ BEGIN "
+               "CREATE SEQUENCE public.yuzu_test_lostack_seq; "
+               "EXECUTE $f$CREATE FUNCTION public.yuzu_test_scim_update_lostack() RETURNS "
+               "trigger LANGUAGE plpgsql AS $b$ BEGIN "
+               "IF pg_trigger_depth() = 1 THEN "
+               "PERFORM nextval('public.yuzu_test_lostack_seq'); "
+               "UPDATE scim_store.scim_resources SET " + set +
+               "WHERE scim_id = OLD.scim_id; RETURN NULL; END IF; "
+               "RETURN NEW; END $b$$f$; "
+               "EXECUTE $f$CREATE TRIGGER yuzu_test_scim_update_lostack BEFORE UPDATE ON "
+               "scim_store.scim_resources FOR EACH ROW EXECUTE FUNCTION "
+               "public.yuzu_test_scim_update_lostack()$f$; "
+               "END $do$";
+    }
+
     yuzu::server::pg::PgPool& pool_;
 };
 
@@ -3315,6 +3324,37 @@ TEST_CASE("ScimRoutes: a DELETE whose mirror write committed but was reported fa
         CHECK_FALSE(f.token_store->validate_token(*late).has_value());
         CHECK_FALSE(f.scim_store->get_by_scim_id(id).has_value());
     }
+}
+
+TEST_CASE("ScimRoutes: a DELETE whose mirror write committed with a lost acknowledgement and "
+          "was reactivated before the re-read answers 409 and keeps the live mapping",
+          "[pg][scim][routes][delete][deprovision][failclosed][retry]") {
+    Fixture f;
+    EnginePrincipalStore engines{f.auth_db.pool()};
+    REQUIRE(engines.is_open());
+    HookedScim h{f, /*throws=*/false, nullptr, &engines};
+    own_an_engine_principal(engines, "linnea");
+    const auto id = json::parse(f.post("/scim/v2/Users", {{"userName", "linnea"}})->body)["id"]
+                        .get<std::string>();
+    ScimResourceUpdateLostAckFault fault{f.auth_db.pool(), /*reactivated=*/true};
+    fault.arm();
+    auto res = h.send(f, "DELETE", "/scim/v2/Users/" + id);
+    const bool fired = fault.fired();
+    fault.repair();
+    CHECK(fired); // the seam ran: an inert trigger would leave this test proving nothing
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(res->body.find("resource was reactivated during the delete") != std::string::npos);
+    const auto mirror = f.scim_store->get_by_scim_id(id);
+    REQUIRE(mirror.has_value()); // the live mapping was not removed
+    CHECK(mirror->active);
+    const auto rows = audit_rows(f, "scim.user.deleted", id);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].result == "failure");
+    CHECK(rows[0].detail.rfind("reactivated_during_delete=true", 0) == 0);
+    CHECK(rows[0].detail.find("mapping_removed_instead") == std::string::npos);
+    CHECK(h.calls.empty());
+    CHECK(owner_flag_rows(f, "linnea") == 0);
 }
 
 TEST_CASE("ScimRoutes: a DELETE whose mirror write failed, whose mapping was removed instead and "

@@ -3408,6 +3408,9 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                        record_request(auth_mgr, "delete", 404);
                        return;
                    }
+                   // The version this request read. Nothing between here and the mirror write
+                   // writes the mapping row, so a different version later means another writer.
+                   const auto etag_before = resource->etag_version;
                    std::string revoke_detail;
                    std::vector<std::string> erased_principals; // the erasure hook's set
                    // Set when the failed-mirror-write arm removed the mapping row (or found it
@@ -3528,13 +3531,19 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                             "reads inactive; keeping the mapping row",
                                             id);
                            } else {
-                               // An orphaned link (no resource row) also refuses the gate, so
-                               // closing the gate means removing the mapping now. An unreadable
-                               // row is a store fault and is not retried here. Residual: a lost
-                               // acknowledgement plus a reactivation landing before the re-read
-                               // reaches this arm and leaves a live account without its mapping.
-                               const auto closed = reread ? scim_store->delete_by_scim_id(id)
-                                                          : std::optional<bool>{};
+                               // Present and active, or unreadable. An orphaned link (no
+                               // resource row) also refuses the gate, so closing the gate means
+                               // removing the mapping now, but only while the row's version is
+                               // still the one this request read: a write that landed with a lost
+                               // acknowledgement, then a reactivation, bumped it, and that live
+                               // mapping stays. A changed row is left to the tail below, which
+                               // answers 409 while it reads active. An unreadable row is a store
+                               // fault and is not retried here.
+                               const auto closed =
+                                   !reread ? std::optional<bool>{}
+                                   : (*reread)->etag_version == etag_before
+                                       ? scim_store->delete_by_scim_id_if_version(id, etag_before)
+                                       : std::optional<bool>{false};
                                if (!closed.has_value()) {
                                    spdlog::error("ScimRoutes: ScimStore::set_active(false) failed "
                                                  "and the mapping re-read or removal failed for "
@@ -3553,13 +3562,18 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                    record_request(auth_mgr, "delete", 500);
                                    return;
                                }
-                               mapping_removed = true;
                                if (*closed) {
+                                   mapping_removed = true;
                                    mapping_removed_instead = true;
                                    spdlog::error("ScimRoutes: ScimStore::set_active(false) failed "
                                                  "for scim_id={} on DELETE; the mapping row was "
                                                  "removed instead, which closes the issuance gate",
                                                  id);
+                               } else {
+                                   spdlog::warn("ScimRoutes: DELETE scim_id={} - the mapping row "
+                                                "changed or went since the mirror write failed; "
+                                                "not removed here, the tail decides",
+                                                id);
                                }
                            }
                        }
