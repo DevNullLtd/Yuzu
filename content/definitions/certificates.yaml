@@ -392,7 +392,8 @@ metadata:
     its bytes are not returned, a Linux file is read in a window of at most 16 MiB, and a file
     that is neither PEM with a certificate block nor exactly one DER certificate is skipped as not
     a certificate, without a gap, except that a file of the machine's SSH directory or of a system
-    keyring directory, opened by its name, that holds no key is reported unsupported with format_unsupported; the
+    keyring directory, opened by its name, that holds no key is reported unsupported with format_unsupported (a
+    GnuPG keybox that frames whole with no key blob, the file gpg writes on its first use, says nothing); the
     coverage rows and the answer's coverage field say when a source was not read completely, so a
     complete answer is evidence only of what each coverage row states. Stores read: Windows, the system stores of every location (machine, group policy,
     enterprise, services, users, current user); no store of a user profile whose registry hive is
@@ -902,7 +903,8 @@ metadata:
     format_unsupported). A key comment, an option value and a known_hosts host name are never
     reported, and a secret key packet in a public key block or a binary keyring means no object from that
     file. A file of a key directory, opened by its name, that holds no key is reported unsupported with
-    format_unsupported. Reported unsupported with the
+    format_unsupported, except a GnuPG keybox that frames whole with no key blob (the file gpg writes on its
+    first use), which says nothing. Reported unsupported with the
     reason format_unsupported and never parsed: NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and the
     Windows serialized store (sst). A PKCS#12 safe that needs a legacy cipher is reported partial with
     legacy_cipher_unavailable on every OS, and a keystore no candidate password opens is partial with
