@@ -34899,7 +34899,8 @@ TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the
         CHECK(c0.chain_nodes_live == ChainRig::kNodes);
         st->throw_at(RegistryChainStage::reserve);
         st->clear_calls();
-        REQUIRE(rig.add_sibling("Sib"));
+        const auto sig_before = h.counters().chain_signals;
+        REQUIRE(rig.add_sibling("Sib")); // ONE chain signal of this case's own (node A)
         REQUIRE(eventually([&] { return h.counters().chain_same_resync > c0.chain_same_resync; },
                            kDeafBound));
         REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound)); // settled
@@ -34910,10 +34911,20 @@ TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the
             CHECK(c.chain_partial_now == 1);
             CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) >= 1);
             CHECK(c.chain_installed_total > c0.chain_installed_total); // installed, partial
+            // The recorded order holds for exactly ONE install. A signal on a SHARED chain node
+            // (another job's write under HKCU\Software) earns a second event verification, or an
+            // arm already in flight when the injection was set installs a complete chain first
+            // (repoint, retire): the sequence then starts differently (#9746). Hook record first,
+            // then the signal count: a late signal can only skip, never fail.
             const auto seq = st->record_sequence();
-            REQUIRE(seq.size() >= 2);
-            CHECK(seq[0] == RegistryChainStage::disarm); // the wait is disarmed BEFORE the retire
-            CHECK(seq[1] == RegistryChainStage::retire);
+            if (h.counters().chain_signals > sig_before + 1) {
+                chain_exact_counts_skipped("E4-2 side 1: a shared-node signal arrived, the install "
+                                           "order is not exact");
+            } else {
+                REQUIRE(seq.size() >= 2);
+                CHECK(seq[0] == RegistryChainStage::disarm); // the wait is disarmed BEFORE the retire
+                CHECK(seq[1] == RegistryChainStage::retire);
+            }
         }
         // The periodic verification repairs it: a complete chain, the wait re-pointed.
         st->clear_injections();
@@ -36780,11 +36791,23 @@ TEST_CASE("Registry chain (real mechanism): a transient degrade of a re-arm is r
         // Read BEFORE the target write: the pulled verification can run before the pull counter is
         // observed, and a base read after it would then never see a further launch.
         const auto verify0 = h.counters().verify_launched;
+        const auto sig_before = h.counters().chain_signals; // the target write makes no chain signal
         REQUIRE(rig.write_target(1));
         REQUIRE(eventually([&] { return h.counters().chain_repair_pulls >= 1; }, kDeafBound));
         // The pulled periodic verification runs once and degrades again; nothing pulls a second
-        // time.
-        REQUIRE(eventually([&] { return h.counters().verify_launched >= verify0 + 1; }, 6s));
+        // time. A signal on a SHARED chain node (another job's write under HKCU\Software) earns an
+        // event verification that can hold the verification lane or the floor past the wait: the
+        // premise was then not reached (#9746). With no chain signal since the write, the pulled
+        // verification really did not launch: a failure.
+        if (!eventually([&] { return h.counters().verify_launched >= verify0 + 1; }, 6s)) {
+            const auto signals_seen = h.counters().chain_signals;
+            h.engine.stop();
+            if (signals_seen > sig_before)
+                chain_inconclusive_skip("prompt repair, second failure: a shared-node signal arrived "
+                                        "before the pulled verification launched");
+            FAIL("the pulled periodic verification never launched (chain_signals "
+                 << signals_seen << ", before the write " << sig_before << ")");
+        }
         const auto signals0 = h.counters().chain_signals;
         std::this_thread::sleep_for(1500ms);
         const auto c = h.counters();
