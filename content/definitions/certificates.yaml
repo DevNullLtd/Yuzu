@@ -18,8 +18,9 @@
 ## `security.certificates.discover` (plugin action `discover`) is the on-demand, filterable discovery
 ## of every certificate in the stores of one device, with every data point the certificate holds, the
 ## places it was found and the exact bytes (ADR-3010): Windows system stores of every location, Linux
-## trust directories and p11-kit source files, macOS keychains and trust settings. It is read-only,
-## opens no private key and returns no key material; one call is one slice, continued by the cursor row.
+## trust directories and p11-kit source files, macOS keychains and trust settings, and SSH and OpenPGP
+## public keys. It is read-only, parses and returns no private key; one call is one slice, continued by
+## the cursor row.
 ## Every row any certificates action stores is readable only with a global Forensics:Read (the plugin's
 ## catalogue rows all carry StoredRowTier::ForensicsRead), so no definition or set under content/ may
 ## seed a result set from this plugin (tests/test_certificates_definition.py pins that).
