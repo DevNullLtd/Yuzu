@@ -1542,8 +1542,9 @@ agents were back (9.5% to 16.2% without it; the range pools the shipped design w
 two variants, a second settled pass and collecting every process, that measured the
 same). Most of the remainder is VM allocator carriers the storm grew (binary, ETS and
 fixed-size allocations, which garbage collection does not move), so neither variant
-changed it measurably. Size gateway memory for that post-storm level, about a tenth
-above the level before the storm at 5,000 agents, not for the pre-storm level. The
+changed it measurably. Those figures were measured with the `aobf` allocator strategy
+this release no longer sets; see the update below. Size gateway memory for the
+post-storm level, not for the pre-storm level. The
 effect at 20,000 agents and above has not been measured: check
 `yuzu_gw_beam_memory_bytes` and the container working set after a reconnect drill.
 
@@ -2070,6 +2071,10 @@ memory the VM gives up is not the same (see "Glibc and musl" below).
 | `+Mumadtn true` | Pages are handed back with `madvise(MADV_DONTNEED)` rather than the default `MADV_FREE`. | On Linux a `MADV_FREE` page stays counted in resident memory until the host is short of memory, so the cgroup and RSS would not show the return. |
 | `+sbwt none`, `+sbwtdcpu none`, `+sbwtdio none` | Normal, dirty CPU and dirty I/O schedulers go to sleep as soon as they run out of work instead of spinning first. | With tens of thousands of quiet connections the spinning is most of the gateway's idle CPU. |
 
+The file also sets `+MBlmbcs 512` and, since 2026-12-07, leaves the binary and ETS
+allocator strategy at the VM default (it no longer sets `+MBas aobf` and `+MEas aobf`);
+the reason and the measurement are under "What a pass cannot return".
+
 *What the figures cover.* They come from a development build with the kTLS transport
 and hibernating idle connections, not this release's configuration, on one Linux host
 with 16 schedulers (glibc, OTP 28.4.2) with idle TLS agents. The direction carries over; the
@@ -2095,7 +2100,10 @@ for them. The Alpine image has not been measured.
   5,000 agents only). The busy-wait flags were compared:
   two runs with busy-wait on and two with it off stayed above the pre-drop level by
   the same amount, within run-to-run spread. No run without the allocator flags
-  exists, so it is not known whether they change this. See "Giving memory back after
+  exists, so it is not known whether they change this. These figures were also
+  measured with `+MBas aobf` and `+MEas aobf`, which this release no longer sets
+  (see "What a pass cannot return"); at 20,000 agents the drop has not been
+  re-measured without them. See "Giving memory back after
   a drop".
 - *Bursts.* With `+MHsbct 8`, garbage collection of process heaps larger than 8 KiB
   costs more CPU during bursts: a synthetic burst over 20,000 processes whose heaps

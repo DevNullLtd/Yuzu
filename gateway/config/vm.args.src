@@ -39,9 +39,8 @@
 ## does not size an async thread pool; +A above does that.)
 +SDcpu 0:0
 
-## Largest multiblock carrier size for the binary allocator (KiB).
-## 2026-12-07: the binary (+MBas) and ETS (+MEas) allocators are back on the
-## VM's default strategy. Until this date both were set to `aobf`, which also
+## Binary and ETS allocator strategy (+MBas, +MEas): deliberately left at the
+## VM default since 2026-12-07. Until then both were set to `aobf`, which also
 ## turns off carrier abandoning (acul 0), so partly used carriers that a
 ## reconnect storm grew stayed with their allocator instance instead of being
 ## pooled and given back. In a three-run-per-setting comparison at 5,000 idle
@@ -55,6 +54,8 @@
 ## agents the drop-level comparison could not be judged (the pre-storm level
 ## was still rising), though ETS carriers kept after the storm were again far
 ## lower without `aobf` (+38 MiB against +524 MiB).
+
+## Largest multiblock carrier size for the binary allocator (KiB).
 +MBlmbcs 512
 
 ## Idle-memory allocator settings. Most of a gateway's agents are idle, each
