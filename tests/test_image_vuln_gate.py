@@ -3500,8 +3500,9 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
     gate-report download, has a line that starts with `gh release upload` (after `- run:` or
     environment assignments; a job that only echoes those strings is not told apart) and no
     step-level `if:` or `continue-on-error` that could skip or excuse a step; that each gated
-    release.yml job has exactly one push (PUSH_MARKERS), so no second push, such as a release tag
-    pushed with `docker push`, can sit outside the order chain;
+    release.yml job's own text has exactly one push (PUSH_MARKERS; a script it runs is not
+    counted), so no second push, such as a release tag pushed with `docker push`, can sit outside
+    the order chain;
     that no two gated jobs (or matrix legs) gate the same image name; and that
     check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES name exactly the images the
     earlier jobs gate, and PUBLISHED (which drives pre-release.yml's post-release scan check)
@@ -3537,8 +3538,9 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
         if wf == "release.yml" and job in jobs:
             n = len(PUSH_MARKERS.findall(jobs[job]))
             if n != 1:
-                found.append(f"{job} has {n} pushes (PUSH_MARKERS); a gated job pushes exactly once, its untagged "
-                             "digest, and release tags move only through `image-publish.sh tag`")
+                found.append(f"{job} has {n} pushes (PUSH_MARKERS) in its own text; a gated job pushes exactly once (a "
+                             "digest, or the bundle's candidate tag), and release tags move only through "
+                             "`image-publish.sh tag`")
     if "release" not in jobs:
         return found + ["release.yml has no release job"]
     before, after = release_publish_jobs(release_text, gated_keys)
