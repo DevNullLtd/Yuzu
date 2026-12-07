@@ -1872,6 +1872,7 @@ TEST_CASE("scan acceptance: a filtered scan returns only the SSH certificate by 
     tree.files["/r/alice.gpg"] = text_of(sfx::kAlice.binary);                                 // alice@example.org
     tree.files["/r/bob.gpg"] = text_of(sfx::kBob.binary);                                     // bob@example.org
     tree.files["/r/ca.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));                           // an X.509 certificate beside them
+    tree.files["/r/plain.pub"] = key_line_of("ed25519") + "\n";                              // one plain SSH key, no certificate
     const auto count_cert_rows = [&](const Slice& s) {
         return std::ranges::count_if(s.rows, [](const std::string& r) { return r.starts_with("cert|"); });
     };
@@ -1899,8 +1900,20 @@ TEST_CASE("scan acceptance: a filtered scan returns only the SSH certificate by 
                 CHECK(r.find("|ssh_cert|") != std::string::npos);
     }
     {
+        // the plain key is the only ssh_key object: the kind filter keeps it and nothing of another kind
         const Slice s = run_slice_rows(one_root(tree), request_with({{"kind", "ssh_key"}}, cd::kScanSourceKinds));
-        CHECK(count_cert_rows(s) == 0); // the two .pub files hold certificates, not plain keys
+        CHECK(count_cert_rows(s) == 1);
+        for (const auto& r : s.rows)
+            if (r.starts_with("cert|"))
+                CHECK(r.find("|ssh_key|") != std::string::npos);
+    }
+    {
+        const Slice s = run_slice_rows(one_root(tree), request_with({{"kind", "openpgp"}}, cd::kScanSourceKinds));
+        CHECK(count_cert_rows(s) == 2);
+    }
+    {
+        const Slice s = run_slice_rows(one_root(tree), request_with({{"kind", "x509"}}, cd::kScanSourceKinds));
+        CHECK(count_cert_rows(s) == 1);
     }
 }
 

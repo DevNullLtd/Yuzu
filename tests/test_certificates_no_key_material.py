@@ -851,6 +851,17 @@ def self_check() -> list[str]:
             "  return shc::ssh_key_line_start(b)", f"  (void){bad_call};\n  return shc::ssh_key_line_start(b)")
         if not sniff_findings(name, planted):
             errs.append(f"self-check: did not flag {bad_call} in the sniff of {name}")
+    # the four SSH and OpenPGP decoder headers are read by this gate, and a signature check or a key call planted in any
+    # of them is named: the decoders read signatures and never verify one, and no key is ever built (ADR-3010 D9)
+    for header in ("cert_ssh_blob.hpp", "cert_ssh.hpp", "cert_openpgp.hpp", "cert_keybox.hpp"):
+        if header not in SHARED_NAMES:
+            errs.append(f"self-check: {header} is not among the files this gate reads")
+        for bad in ("EVP_DigestVerifyFinal(ctx, sig, n);", "EVP_VerifyFinal(ctx, sig, n, key);", "EVP_PKEY_new();",
+                    "RSA_verify(t, d, n, s, sn, r);", "ECDSA_do_verify(d, n, sig, key);", "EVP_DigestVerify(ctx, s, n, d, m);"):
+            if not findings(header, f"void f() {{ {bad} }}\n"):
+                errs.append(f"self-check: did not flag {bad!r} planted in {header}")
+        if findings(header, "// EVP_DigestVerifyFinal is never called here\nvoid f() {}\n"):
+            errs.append(f"self-check: flagged a comment in {header}")
     # the wipe order: the real shape is clean; a guard removed, declared after its refusal or declared twice is named
     wipe_good = ("const auto process = [&](const std::string& name) -> bool {\n"
                  "  rd::ReadResult sniff = rd::read_bounded(a, 0, b);\n"
