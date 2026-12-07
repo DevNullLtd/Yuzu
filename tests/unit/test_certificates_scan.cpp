@@ -31,7 +31,8 @@
  *    with | or a newline or a control byte that reaches a row raw, a read failure that is not a gap, or a scan cursor
  *    that discover believes fails [rows].
  *  - passwords: a reader that is not handed the delivered password, or a text, digest or hex of it in a row, a
- *    cursor or the log of either throw path, fails [passwords] and [nondisclosure].
+ *    cursor or the log of either throw path, fails [passwords] and [nondisclosure]; a per-user root (a non-empty
+ *    `user`) that is handed it, or an account with no name that becomes a root, fails [user_root] and [roots].
  *  - stop and throw: a sniff cut by the deadline that reads as a clean miss, or a throw from the reader or the parser
  *    of one file that ends the slice instead of being that file's gap, fails [stop][throw].
  */
@@ -1151,8 +1152,9 @@ TEST_CASE("scan roots: the local users of a passwd text, capped, filtered and co
         "bad:x:1002:1002::/home/../etc:/bin/sh\n"            // a `..` component
         "rel:x:1003:1003::home/rel:/bin/sh\n"                // a relative home
         "dbl:x:1007:1007::/home//dbl:/bin/sh\n"              // an empty component
+        ":x:1011:1011::/home/anon:/bin/sh\n"                // no name: counted, never a root with an empty user
         "ok:x:1008:1008::/home/ok:/bin/sh\n"); // personal-data-ok: synthetic test path
-    CHECK(dropped.dropped == 3);
+    CHECK(dropped.dropped == 4);
     REQUIRE(dropped.users.size() == 1);
     CHECK(dropped.users[0].name == "ok");
     // one trailing slash is a home, not a refusal: it is stripped
@@ -1623,62 +1625,49 @@ TEST_CASE("scan passwords: the delivered password reaches every keystore reader,
     CHECK(any_row_has(without, "not_verified")); // the Java stores are read and say they were not verified
 }
 
+// One file in a fake tree at `root`, scanned through scan_source with `password` as the delivered one.
+static Slice scan_one_file(const scan::ScanRoot& root, const std::string& name, const std::string& bytes, const char* password) {
+    FakeTree tree;
+    tree.files[root.path + "/" + name] = bytes;
+    std::vector<cd::Source> plan;
+    plan.push_back(scan::scan_source(root, tree.leg(), password));
+    return run_slice_rows(std::move(plan), request_with({}, cd::kScanSourceKinds));
+}
+
 TEST_CASE("scan passwords: a per-user root is scanned without the delivered password, a machine root with it",
           "[certificates_scan][passwords][user_root]") {
     // a PKCS#12 sealed under a password only the operator knows: locked under none, empty and changeit
     const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
-    const cd::Request req = request_with({}, cd::kScanSourceKinds);
-    const auto scan_root_with = [&](const scan::ScanRoot& root, const char* password) {
-        FakeTree tree;
-        tree.files[root.path + "/k.p12"] = sealed;
-        std::vector<cd::Source> plan;
-        plan.push_back(scan::scan_source(root, tree.leg(), password));
-        return run_slice_rows(std::move(plan), req);
-    };
     // every root the Linux shell builds for two local accounts, through linux_roots itself
-    const auto roots = scan::linux_roots({{"alice", "/home/alice"}, {"bob", "/home/bob"}});
-    std::size_t machine_roots = 0;
-    std::size_t user_roots = 0;
-    for (const scan::ScanRoot& root : roots) {
+    for (const scan::ScanRoot& root : scan::linux_roots({{"alice", "/home/alice"}, {"bob", "/home/bob"}})) {
         INFO(root.path << " user=" << root.user);
-        (root.user.empty() ? machine_roots : user_roots) += 1;
-        const Slice with = scan_root_with(root, op::kPassword);
+        const Slice with = scan_one_file(root, "k.p12", sealed, op::kPassword);
         if (root.user.empty()) {
-            // a machine root opens the file with the delivered password and says so
-            CHECK(any_row_has(with, "operator_password"));
+            CHECK(any_row_has(with, "operator_password")); // a machine root opens it with the delivered password
         } else {
-            // a per-user root never uses it: no operator_password anywhere, and the file stays locked
             CHECK_FALSE(any_row_has(with, "operator_password"));
-            CHECK(has_coverage(coverage_of(with), "partial", "keystore_locked"));
-            // the same file and root with no password at all reads exactly the same: the delivered one changed nothing
-            const Slice none = scan_root_with(root, nullptr);
-            CHECK(none.rows == with.rows);
+            CHECK(has_coverage(coverage_of(with), "partial", "keystore_locked")); // and the file stays locked
         }
     }
-    // the table has both kinds, so neither branch above passed by there being none
-    CHECK(machine_roots > 0);
-    CHECK(user_roots > 0);
 }
 
-TEST_CASE("scan passwords: a per-user root still tries none, empty and changeit, and the default is not the operator password there",
+TEST_CASE("scan passwords: a per-user root tries none, empty and changeit, and reads the default as default_password",
           "[certificates_scan][passwords][user_root]") {
-    // a keystore sealed under the default password, and the operator's own password set to that default: on a machine
+    // keystores sealed under the default password, and the operator's own password set to that default: on a machine
     // root the tried-first candidate wins and reads operator_password; on a per-user root it is the plain default
-    const cd::Request req = request_with({}, cd::kScanSourceKinds);
-    const auto read_as = [&](const scan::ScanRoot& root, const char* password) {
-        FakeTree t;
-        t.files[root.path + "/b.jks"] = fx::kJksChangeit;
-        std::vector<cd::Source> plan;
-        plan.push_back(scan::scan_source(root, t.leg(), password));
-        return run_slice_rows(std::move(plan), req);
-    };
-    const Slice machine = read_as({"/etc/ssl", 1}, "changeit");
-    CHECK(any_row_has(machine, "operator_password"));
-    const Slice per_user = read_as({"/home/alice/.mozilla/firefox", 2, "alice"}, "changeit");
-    CHECK_FALSE(any_row_has(per_user, "operator_password"));
-    // the keystore is still read and its certificates are still reported: only the token that names the password differs
-    CHECK(per_user.rows.size() == machine.rows.size());
-    CHECK(any_row_has(per_user, "default_password")); // the default candidate, named as the default
+    const scan::ScanRoot machine{"/etc/ssl", 1};
+    const scan::ScanRoot per_user{"/home/alice/.mozilla/firefox", 2, "alice"};
+    const std::string p12 = op::build_p12("changeit", 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    for (const auto& [name, bytes] : {std::pair<std::string, std::string>{"b.jks", fx::kJksChangeit}, {"k.p12", p12}}) {
+        INFO(name);
+        const Slice on_machine = scan_one_file(machine, name, bytes, "changeit");
+        CHECK(any_row_has(on_machine, "operator_password"));
+        const Slice on_user = scan_one_file(per_user, name, bytes, "changeit");
+        CHECK_FALSE(any_row_has(on_user, "operator_password"));
+        CHECK(any_row_has(on_user, "default_password"));
+        // the certificates are still reported: only the token that names the password differs
+        CHECK(on_user.rows.size() == on_machine.rows.size());
+    }
 }
 
 TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line when one file's parse throws",

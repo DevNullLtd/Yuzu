@@ -526,6 +526,10 @@ struct LocalUsers {
             home.remove_suffix(1);
         if (home.empty() || home == "/" || home == "/nonexistent")
             continue; // an account with no home
+        if (f[0].empty()) {
+            ++out.dropped; // no name: its roots could not say they are a user's, so the delivered password would reach them
+            continue;
+        }
         if (!valid_root(home)) {
             ++out.dropped;
             continue;
@@ -578,9 +582,8 @@ struct LocalUsers {
     fr.kind = std::string(cd::kScanSourceKinds[0]);
     fr.root = root.path;
     fr.store_id = root.path;
-    // A per-user root (a non-empty `user`) is scanned with the candidates every build tries (none, empty, changeit) and
-    // never with the delivered password (ADR-3010 D10c): a local account can place a keystore in its own profile
-    // directory, and the time a file takes to reject the password tells that account whether its guess was right.
+    // A per-user root (a non-empty `user`; local_user_homes admits no account without a name) never gets the delivered
+    // password (ADR-3010 D10c): its owner can plant a keystore there and time the rejection.
     fr.parse = scan_parser(leg.stop, root.user.empty() ? operator_password : nullptr);
     fr.depth = root.depth;
     fr.user = root.user;
