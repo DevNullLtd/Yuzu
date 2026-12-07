@@ -196,7 +196,7 @@ static_assert(CollectionSettingsOrphanOwner::kTriggers.size() ==
               static_cast<std::size_t>(CollectionSettingsOrphanOwner::Trigger::kDeleteRetry) + 1);
 
 // The verdict's boundaries, one line each. The formula is orphans > max(50, total * 0.5) with
-// total = orphans + aged live groups, so with these constants it is orphans > 50 AND orphans > aged.
+// total = orphans + aged live groups, so with these constants it is orphans > 50 AND > aged.
 using Owner = CollectionSettingsOrphanOwner;
 static_assert(!Owner::would_wipe(50, 50));  // at the floor: reaps
 static_assert(Owner::would_wipe(51, 51));   // over the floor, no aged live group: declines
@@ -460,10 +460,11 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                          error_text.empty() ? std::string()
                                             : ": " + ::yuzu::log_key_token(error_text));
         } else if (out.outcome == Outcome::kWouldWipe && trigger == Trigger::kBoot) {
-            spdlog::warn("CollectionSettingsOrphanOwner: {} pass DECLINED (would wipe): {}; orphans "
-                         "are groups holding collection settings or history that are absent from "
-                         "the groups table (threshold: more than {} orphans and more than {}% of "
-                         "the orphans plus those live groups); nothing was reaped{}. If you did "
+            spdlog::warn("CollectionSettingsOrphanOwner: {} pass DECLINED (would wipe): {}; "
+                         "orphans are groups holding collection settings or history that are "
+                         "absent from the groups table (threshold: more than {} orphans and more "
+                         "than {}% of the orphans plus those live groups); nothing was reaped{}. "
+                         "If you did "
                          "not delete this many groups, restore the whole database from one dump "
                          "with the server stopped; do not delete groups or restart repeatedly "
                          "until the groups are verified. If they were deleted on purpose, the "
@@ -474,12 +475,13 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                          ids_text(declined_ids, out.wipe_orphans));
         } else if (out.outcome == Outcome::kWouldWipe) {
             // A request-path pass (a group delete): the text must not tell the operator to restart.
-            spdlog::warn("CollectionSettingsOrphanOwner: {} pass DECLINED (would wipe): {}; orphans "
-                         "are groups holding collection settings that are absent from the groups "
-                         "table (threshold: more than {} orphans and more than {}% of the orphans "
-                         "plus those live groups); nothing was deleted{}. If the groups table was "
-                         "lost or restored, restore the whole database from one dump with the "
-                         "server stopped, and do not delete groups until the groups are verified. "
+            spdlog::warn("CollectionSettingsOrphanOwner: {} pass DECLINED (would wipe): {}; "
+                         "orphans are groups holding collection settings that are absent from the "
+                         "groups table (threshold: more than {} orphans and more than {}% of the "
+                         "orphans plus those live groups); nothing was deleted{}. If the groups "
+                         "table was lost or restored, restore the whole database from one dump "
+                         "with the server stopped, and do not delete groups until the groups are "
+                         "verified. "
                          "If a very large subtree was deleted on purpose, its settings and "
                          "history are retained while this rule holds, every later group delete "
                          "is declined too, no flag overrides this, and no bulk pass reaps them: "

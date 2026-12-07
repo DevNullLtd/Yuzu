@@ -637,8 +637,8 @@ retained for as long as the rule holds and is not queued), and it is called from
 boot, after another store's commit. It writes no audit row; the group ids of a pass are in the log (the first 50) and the
 `collection_settings.update` audit rows keep each write's text.
 
-A restart reaps what a crash left only once a non-root group exists: the boot pass uses the strong guard,
-which declines when the root is the only group. A delete retried after a lost reply is covered by the
+A restart reaps what a crash left only once a non-root group exists and the would-wipe rule does not decline
+it: the boot pass uses the strong guard, which declines when the root is the only group. A delete retried after a lost reply is covered by the
 single-group reap on the 404 and `outcome_unknown` arms. That reap covers only the named group, not its
 descendants, and not an operator who never retries, so those cases stay a residual (a later group delete's
 pass, or a restart once a non-root group exists, removes them, unless the would-wipe rule declines it); the

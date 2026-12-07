@@ -39,8 +39,10 @@
 /// `failed`, and a restart sweeps what is left once a non-root group exists (the strong guard).
 /// That interleaving was not provoked.
 ///
-/// GUARD (the root-presence check; the sweep has NO wall-clock cutoff, so the retention clock
-/// guard does not apply, see docs/clock-guarded-retention.md "Recorded dispositions"). Every pass
+/// GUARD (the root-presence check; the DELETE has NO wall-clock cutoff, so the retention clock
+/// guard does not apply, see docs/clock-guarded-retention.md "Recorded dispositions"; the
+/// would-wipe DENOMINATOR below does read the database clock, with the reasoning recorded there
+/// and under "WOULD-WIPE GUARD"). Every pass
 /// first requires the root group to exist: the root can never be deleted, so a groups table with
 /// no root is a degraded or lost read, never "every group is gone", and the pass reaps nothing
 /// (`guard_declined`). Two variants (`Guard`), named in this file the root-only guard and the
@@ -92,6 +94,13 @@
 /// With the constants as they are this equals `orphans > 50 AND orphans > aged_live`. The numbers
 /// are passed to the statement as parameters from the constants below, so there is ONE
 /// definition. The targeted statement (`reap_group`) names ONE group and has no would-wipe check.
+/// CLOCK: the age is the database clock's `now()` (one reading per transaction, so the boot count
+/// and the statement share one cutoff; never the replica clock), and `updated_at` is authored from
+/// the same database clock on every write. A database clock stepped FORWARD ages rows early, so it
+/// can weaken the guard (more live groups count, and a declined set can become reapable); stepped
+/// BACKWARD it can only make fewer rows count, so it can only decline (the safe direction). A
+/// settings table restored from a backup brings its old `updated_at` values, so its rows count at
+/// once. Nothing here deletes by age: only the denominator reads the clock.
 /// A decline is a standing state, not a delay: while it holds, no later boot or group-delete pass
 /// reaps the set, and every later unrelated group delete is declined too (its own settings and
 /// history join the retained set). It clears only when the orphans fall to the threshold (per-id
@@ -135,8 +144,8 @@
 /// (warm cache, both figures include ~0.05 s of client start-up), too much for a request thread.
 /// The statement now reads the settings and history union ONCE (the `u` CTE feeds both the verdict
 /// and the candidate list); the figure above is NOT re-measured. The targeted statement removes
-/// the history row a late put leaves for the put that made it; a history-only row whose targeted cleanup failed
-/// waits for the next restart's boot pass once a non-root group exists.
+/// the history row a late put leaves for the put that made it; a history-only row whose targeted
+/// cleanup failed waits for the next restart's boot pass once a non-root group exists.
 ///
 /// TRIGGERS (four callers; no background thread, no `background_jobs.hpp` row):
 ///  1. `sweep_after_group_delete()`: one pass, root-only guard, history arm off, would-wipe guard

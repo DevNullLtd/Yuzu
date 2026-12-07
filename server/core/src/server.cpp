@@ -9650,8 +9650,9 @@ public:
         // open on this one pool. The boot sweep runs once, synchronously, here (up to
         // `kBootMaxPasses` passes while the cap is hit): the root group is already ensured
         // (above), and a failure logs and counts but never refuses the boot. A restart reaps what
-        // a crash left once a non-root group exists and the would-wipe rule does not decline it. The two delete handlers and the settings PUT are
-        // wired to it below; a null owner means no reap on that surface.
+        // a crash left once a non-root group exists and the would-wipe rule does not decline it.
+        // The two delete handlers and the settings PUT are wired to it below; a null owner means
+        // no reap on that surface.
         if (pg_pool_ && software_collection_settings_store_ &&
             software_collection_settings_store_->is_open() && mgmt_group_store_ &&
             mgmt_group_store_->is_open() && !startup_failed_) {

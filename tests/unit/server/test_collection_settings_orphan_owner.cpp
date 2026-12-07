@@ -1085,7 +1085,8 @@ TEST_CASE("orphan owner: live groups dilute the would-wipe total only once their
         const auto decline = r.owner.sweep_after_group_delete();
         CHECK(decline.outcome == Outcome::kWouldWipe);
         CHECK(decline.wipe_total == 101);
-        // The same row made a minute older than a day counts: 51 orphans of 102, not more than half.
+        // The same row made a minute older than a day counts: 51 orphans of 102 total, which is not
+        // more than half.
         r.exec("UPDATE software_collection_settings_store.settings SET updated_at = "
                "EXTRACT(EPOCH FROM now())::bigint - $1::bigint WHERE group_id LIKE 'm%'",
                {std::to_string(kDay + 60)});
