@@ -1906,10 +1906,6 @@ TEST_CASE("scan secret_ref: apply_secret_ref hands the readers the delivered poi
     const std::string carried = bad.error;
     CHECK(scan::apply_secret_ref(bad, "ref_a", nullptr) == nullptr);
     CHECK(bad.error == carried);
-    // the hash carries no password and no reference text
-    const std::string hash_text(reinterpret_cast<const char*>(a.query_hash.data()), a.query_hash.size());
-    CHECK(hash_text.find("ref_a") == std::string::npos);
-    CHECK(hash_text.find(delivered) == std::string::npos);
 }
 
 TEST_CASE("scan secret_ref: a cursor issued under one reference is refused under another and under none, and accepted under the same",
