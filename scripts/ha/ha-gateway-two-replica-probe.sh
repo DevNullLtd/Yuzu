@@ -505,12 +505,6 @@ cmd_scenario() {
 # and that a read-only probe command is delivered to every sampled agent through BOTH replicas. It needs a rig
 # made with `up --upstream pair`: on the one-VIP rig each gateway has one holder replica, which is the case #5649
 # is NOT about. A pass is evidence for this rig and this run count only; the gate stays unlifted.
-# The run count (5) and the settle (1200 s) are SET HERE, as ADR-2002 §7g leaves them to the scenario. The settle
-# was measured on ONE 20-agent pair rig: over 9 runs the last rise of replay_no_delivery_path came 228-859 s after
-# the fleet re-registered (6 runs watched for 900 s, 3 for 1800 s; nothing rose after 538 s in those three), and
-# 5 of 5 runs passed at settle 1200 / window 600. That is not a proven bound; re-check it on a larger fleet. Both
-# replicas stay up throughout: a replica restart or rejoin is NOT exercised (a replica restart INSIDE a window
-# invalidates the run, see started_changed below).
 metric_val() { # metric_val URL COOKIES OP OUTCOME -> the summed counter, "absent" (scraped, no such series) or "unreadable" (scrape failed)
     local body
     body="$(curl -ksf --max-time 10 -b "$2" "$1/metrics")" || { echo unreadable; return 0; }
@@ -543,6 +537,14 @@ converge_churn() { # restart every agent, then each gateway in turn, and wait fo
         done
     done
 }
+
+# The run count (5) and the settle (1200 s) are SET HERE, as ADR-2002 §7g leaves them to the scenario. The settle
+# was measured on ONE 20-agent pair rig: over 9 runs the last rise of replay_no_delivery_path came 228-859 s after
+# the fleet re-registered (6 runs watched for 900 s, 3 for 1800 s; nothing rose after 538 s in those three; 859 s
+# came from a run capped at 900 s, so it is a lower bound), and
+# 5 of 5 runs passed at settle 1200 / window 600. That is not a proven bound; re-check it on a larger fleet. Both
+# replicas stay up throughout: a replica restart or rejoin is NOT exercised (a replica restart INSIDE a window
+# invalidates the run: the container start stamp is compared).
 relogin() { login "$URL1" "$STATE/cookies1" && login "$URL2" "$STATE/cookies2"; }
 cmd_converge() {
     local runs=5 settle=1200 window=600 sample=20
@@ -635,6 +637,9 @@ cmd_converge() {
 # settletime: how long after the churn do the two gate counters stop moving? Per run: churn (as converge), then
 # scrape both replicas' gate counters every STEP seconds for up to MAX seconds and record, per counter, the seconds
 # after the fleet was registered again at which it last rose (0 = it never rose). One CSV line per run.
+# still_rising=1 means the last rise came within two steps of the end of the observation: the cap, not the counter,
+# ended it, so that figure is only a LOWER bound. COMPLETE seals times.csv as the run finished cleanly; it does not
+# say every row is a bound, so read the still_rising column.
 cmd_settletime() {
     local runs=6 max=1800 step=10
     while [ $# -gt 0 ]; do case "$1" in
@@ -664,13 +669,19 @@ cmd_settletime() {
         converge_scrape "$out/s.txt"
         # every gate counter must be a number on both replicas: an unreadable or absent one must never be summed as 0
         if grep -E ' (unknown_session|replay_no_delivery_path) ' "$out/s.txt" | awk '$3 !~ /^[0-9]+$/ {bad=1} END{exit !bad}'; then
-            fail "run $r: a gate counter could not be read at the start ($(grep -cE ' (absent|unreadable)$' "$out/s.txt") bad value(s))"; ok_run=0
+            fail "run $r: a gate counter could not be read at the start"; ok_run=0
         fi
+        if grep -q ' started unreadable$' "$out/s.txt"; then fail "run $r: a replica's start time could not be read, so a restart could not be detected"; ok_run=0; fi
         prev_u=$(awk '$2=="unknown_session"{s+=$3} END{print s+0}' "$out/s.txt"); prev_n=$(awk '$2=="replay_no_delivery_path"{s+=$3} END{print s+0}' "$out/s.txt")
         u0=$prev_u; n0=$prev_n; cp "$out/s.txt" "$out/s0.txt"
+        local lastlogin=$t0
         while [ "$ok_run" = 1 ]; do
             el=$(( $(date +%s) - t0 )); [ "$el" -ge "$max" ] && break
             sleep "$step"
+            if [ $(( $(date +%s) - lastlogin )) -ge 300 ]; then   # a 1800 s observation must not depend on one cookie's lifetime
+                relogin || { fail "run $r: login failed during the observation"; ok_run=0; break; }
+                lastlogin=$(date +%s)
+            fi
             converge_scrape "$out/s.txt"; el=$(( $(date +%s) - t0 ))
             if grep -E ' (unknown_session|replay_no_delivery_path) ' "$out/s.txt" | awk '$3 !~ /^[0-9]+$/ {bad=1} END{exit !bad}'; then
                 fail "run $r: a gate counter could not be read at +${el}s; the sample is discarded and the run is invalid"; ok_run=0; break
