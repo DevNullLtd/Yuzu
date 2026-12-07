@@ -3174,7 +3174,11 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
             return;
         }
         std::unordered_map<std::string, std::string> params{{"sql", kDexPerfSql}};
-        const auto dispatch_outcome = dispatch_fn_("echo", "sql", {id}, "", params);
+        // #9703: the dispatch carries the operator so the record can name its owner.
+        const auto session = auth_fn_(req, res);
+        if (!session)
+            return; // auth_fn_ already wrote the response
+        const auto dispatch_outcome = dispatch_fn_(*session, "echo", "sql", {id}, "", params);
         const auto& command_id = dispatch_outcome.command_id;
         const auto sent = dispatch_outcome.sent;
         // Surface a dropped evidence row on this usage-class dispatch via
@@ -3320,7 +3324,12 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                  const std::string w = window_token(window_to_days(
                      req.has_param("window") ? req.get_param_value("window") : "7d"));
                  std::unordered_map<std::string, std::string> params{{"sql", dex_procperf_sql()}};
-                 const auto dispatch_outcome = dispatch_fn_("echo", "sql", {id}, "", params);
+                 // #9703: the dispatch carries the operator so the record can name its owner.
+                 const auto session = auth_fn_(req, res);
+                 if (!session)
+                     return; // auth_fn_ already wrote the response
+                 const auto dispatch_outcome =
+                     dispatch_fn_(*session, "echo", "sql", {id}, "", params);
                  const auto& command_id = dispatch_outcome.command_id;
                  const auto sent = dispatch_outcome.sent;
                  // The procperf probe is usage-class (works-council-relevant); surface a

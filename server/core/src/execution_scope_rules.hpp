@@ -1,6 +1,7 @@
 #pragma once
 
 #include "authz_model.hpp"
+#include "dispatch_caller.hpp" // stamp_record_owner writes DispatchCaller::record_owner
 #include "execution_tracker.hpp"
 
 #include <yuzu/server/auth.hpp>
@@ -168,7 +169,7 @@ private:
 /// #9163: the string `DispatchCaller::record_owner` carries, i.e. what is written to
 /// `command_execution.owner_key` for a dispatch made by the key's principal. A narrow record-stamping
 /// adapter, NOT a general string extractor: its only legitimate caller is the stamping in
-/// `ServerImpl::derive_dispatch_caller`, and the string it returns is compared on the read side only
+/// `stamp_record_owner` below, and the string it returns is compared on the read side only
 /// through `ExecutionOwnerKey::owns(const CommandRecord&)`. Empty for an empty key, so a
 /// service-scoped session and an empty username record `''` (owns nothing). Also empty when the key
 /// is not `record_owner_storable` (an account name that is not valid UTF-8, holds a NUL or is longer
@@ -176,6 +177,17 @@ private:
 /// result polls fail closed instead of the record INSERT failing.
 [[nodiscard]] inline std::string record_owner_of(const ExecutionOwnerKey& owner) {
     return record_owner_storable(owner.key_) ? owner.key_ : std::string{};
+}
+
+/// #9163/#9703: the ONE place a `DispatchCaller::record_owner` is written, so `record_owner_of` is
+/// called from exactly one site (finding ARCH-3) however many derivations stamp an owner. Sets
+/// `caller.record_owner` from `execution_owner_key(sess)` and touches no other field: it can neither
+/// authorize nor widen anything. It may be called only from the two sanctioned derivations in
+/// server.cpp, `ServerImpl::derive_dispatch_caller` and `ServerImpl::derive_live_dispatch_caller`
+/// (pinned by `tests/test_record_owner_read_site_lexical.py`); a third stamping site is a security
+/// decision and a diff against that gate and the `DispatchCaller::record_owner` comment.
+inline void stamp_record_owner(DispatchCaller& caller, const auth::Session& sess) {
+    caller.record_owner = record_owner_of(execution_owner_key(sess));
 }
 
 /// Is `exec` visible to a caller whose fleet-read scope is `scope`? Mirrors

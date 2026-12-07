@@ -185,7 +185,7 @@ def device_problems(src: str) -> list[str]:
                 "both the dashboard run and result routes in device_routes.cpp"]
     out: list[str] = []
     use = re.compile(r"\blive_ceiling\(\s*req,\s*res,\s*kind,\s*ceiling\s*\)")
-    dispatch = re.search(r"dispatch_fn_\(\s*lk->plugin", t[run:result])
+    dispatch = re.search(r"dispatch_fn_\(\s*\*session,\s*lk->plugin", t[run:result])
     first = use.search(t, run, result)
     if not dispatch or not first or not (first.start() < run + dispatch.start()):
         out.append("dashboard: the run route must decide the ceiling (live_ceiling) before it dispatches")
@@ -356,7 +356,7 @@ def self_test(server: str, rest: str, mcp: str, device: str, prov: str) -> list[
     expect_fail("a dashboard result route without the decision", device_problems,
                 replace_nth(device, call, "(void)0;", 1))
     expect_fail("a dashboard dispatch ahead of the run decision", device_problems,
-                replace_nth(device, call, "dispatch_fn_(lk->plugin, lk->action, {}, \"\", {}); " + call, 0))
+                replace_nth(device, call, "dispatch_fn_(*session, lk->plugin, lk->action, {}, \"\", {}); " + call, 0))
     expect_fail("a dashboard stored read ahead of the result decision", device_problems,
                 replace_nth(device, call, "responses_fn_(command_id, id); " + call, 1))
     # #9219: the dispatch-record check on the result route.

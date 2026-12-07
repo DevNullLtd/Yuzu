@@ -1865,7 +1865,7 @@ struct DashRig {
             [](const httplib::Request&, httplib::Response&, const std::string&, const std::string&,
                const std::string&) { return true; },
             nullptr, /*visible_set_fn=*/{}, /*dex_score_fn=*/{},
-            [this](const std::string& plugin, const std::string& action,
+            [this](const auth::Session&, const std::string& plugin, const std::string& action,
                    const std::vector<std::string>&, const std::string&,
                    const std::unordered_map<std::string, std::string>&) -> ConfinedDispatchOutcome {
                 dispatches.push_back(plugin + "/" + action);

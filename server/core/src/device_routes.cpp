@@ -591,8 +591,12 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
             note(res, "Live device query unavailable on this server.");
             return;
         }
+        // #9703: the dispatches carry the operator so each record can name its owner.
+        const auto session = auth_fn_(req, res);
+        if (!session)
+            return; // auth_fn_ already wrote the response (live_ceiling above authenticated it)
         const auto dispatch_outcome =
-            dispatch_fn_(lk->plugin, lk->action, {id}, "", {});
+            dispatch_fn_(*session, lk->plugin, lk->action, {id}, "", {});
         const auto& command_id = dispatch_outcome.command_id;
         const auto sent = dispatch_outcome.sent;
         // Optional SECONDARY dispatch joined at render (process_tree -> connections).
@@ -600,7 +604,7 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // session whose ceiling lacks the second pair gets the tree alone, as REST and MCP serve it.
         std::string command_id2;
         if (!lk->plugin2.empty() && sent > 0 && ceiling.secondary_omit.empty()) {
-            const auto outcome2 = dispatch_fn_(lk->plugin2, lk->action2, {id}, "", {});
+            const auto outcome2 = dispatch_fn_(*session, lk->plugin2, lk->action2, {id}, "", {});
             if (outcome2.sent > 0)
                 command_id2 = outcome2.command_id;
         }

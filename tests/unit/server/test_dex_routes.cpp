@@ -2162,8 +2162,9 @@ TEST_CASE("DEX perf routes: dispatch, poll, degrade, and authz posture",
     int dispatched = 0;
     std::string seen_sql;
     int fake_sent = 1;
-    auto dispatch = [&](const std::string& plugin, const std::string& action,
-                        const std::vector<std::string>& ids, const std::string&,
+    auto dispatch = [&](const yuzu::server::auth::Session&, const std::string& plugin,
+                        const std::string& action, const std::vector<std::string>& ids,
+                        const std::string&,
                         const std::unordered_map<std::string, std::string>& params)
         -> yuzu::server::ConfinedDispatchOutcome {
         ++dispatched;
@@ -3347,8 +3348,9 @@ TEST_CASE("DEX routes: a per-device fragment refuses an unsafe device id before 
         return true;
     };
     int dispatched = 0;
-    auto dispatch = [&dispatched](const std::string& plugin, const std::string&,
-                                  const std::vector<std::string>&, const std::string&,
+    auto dispatch = [&dispatched](const yuzu::server::auth::Session&, const std::string& plugin,
+                                  const std::string&, const std::vector<std::string>&,
+                                  const std::string&,
                                   const std::unordered_map<std::string, std::string>&)
         -> yuzu::server::ConfinedDispatchOutcome {
         ++dispatched;

@@ -303,13 +303,17 @@ INERT_OWNER_KEY_HANDLERS = {
     (_SRC + "hardware_routes.cpp", "/api/v1/hardware/sync/([A-Za-z0-9_-]{1,128})"): 1,
     (_SRC + "workflow_routes.cpp", "/fragments/executions/([A-Za-z0-9_-]{1,128})/detail"): 1,
     (_SRC + "workflow_routes.cpp", "/sse/executions/([A-Za-z0-9_-]{1,128})"): 1,
-    # #9163: `derive_dispatch_caller`'s record-owner stamp, `record_owner_of(execution_owner_key(sess))`.
-    # The handler id is `<anonymous>` (the function has no string literal in its header).
-    # Also (#9163) the ONE owner-admits closure `record_owner_admits_fn`, `execution_owner_key(sess).owns(rec)`,
+    # #9163: the ONE owner-admits closure `record_owner_admits_fn`, `execution_owner_key(sess).owns(rec)`,
     # built once beside `command_dispatch_caller_fn` and injected into every poll surface that binds an
     # owner (the Echo tree and hardware CI): a second inline copy is a second derivation of the
-    # polling side's key, so the count is frozen at two (the stamp + the closure).
-    (_SRC + "server.cpp", "<anonymous>"): 2,
+    # polling side's key, so the count is frozen at one. The handler id is `<anonymous>` (the lambda
+    # has no string literal in its header).
+    (_SRC + "server.cpp", "<anonymous>"): 1,
+    # #9163/#9703: the record-owner stamp, `record_owner_of(execution_owner_key(sess))`, now lives in
+    # `stamp_record_owner` (execution_scope_rules.hpp), the ONE call both sanctioned derivations in
+    # server.cpp (`derive_dispatch_caller`, `derive_live_dispatch_caller`) go through. Frozen at one;
+    # tests/test_record_owner_read_site_lexical.py pins that it is called from nowhere else.
+    (_SRC + "execution_scope_rules.hpp", "<anonymous>"): 1,
 }
 KEY_FRIENDS = frozenset({"execution_owner_key", "confined_list_scope", "owner_only_filter",
                          "record_owner_of"})

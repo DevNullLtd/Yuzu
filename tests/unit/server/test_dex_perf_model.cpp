@@ -1099,8 +1099,9 @@ TEST_CASE("procperf routes: own audit verb, Execute gate, result narrowing",
     };
     std::string dispatched_sql;
     DexRoutes::DispatchFn dispatch =
-        [&](const std::string&, const std::string&, const std::vector<std::string>&,
-            const std::string&, const std::unordered_map<std::string, std::string>& params)
+        [&](const yuzu::server::auth::Session&, const std::string&, const std::string&,
+            const std::vector<std::string>&, const std::string&,
+            const std::unordered_map<std::string, std::string>& params)
         -> yuzu::server::ConfinedDispatchOutcome {
         auto it = params.find("sql");
         dispatched_sql = it != params.end() ? it->second : "";

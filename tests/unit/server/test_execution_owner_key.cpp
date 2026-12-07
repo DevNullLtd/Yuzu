@@ -170,6 +170,59 @@ TEST_CASE("record_owner_of: the stamp is the principal's username, empty for a k
     CHECK_FALSE(execution_owner_key(make_session("carol")).owns(record_owned_by(stamped)));
 }
 
+TEST_CASE("stamp_record_owner: writes the owner and nothing else, on the system caller too",
+          "[execution][owner_key][9163][9703]") {
+    // The shape `ServerImpl::derive_live_dispatch_caller` builds (the DEX perf panels and the device
+    // live cards): system-authorized, no principal. The stamp must add the owner and change no field
+    // that authorizes anything, so an operator session never becomes a principal on the caller.
+    DispatchCaller caller{.system = true};
+    stamp_record_owner(caller, make_session("mina"));
+    CHECK(caller.record_owner == "mina");
+    CHECK(caller.system);
+    CHECK(caller.principal.empty());
+    CHECK(caller.principal_role.empty());
+    CHECK_FALSE(caller.exec_visible.has_value());
+    CHECK_FALSE(caller.principal_is_admin);
+    CHECK_FALSE(caller.service_scoped);
+
+    // An elevated admin session still contributes only its username.
+    auto admin = make_session("root");
+    admin.role = auth::Role::admin;
+    DispatchCaller admin_caller{.system = true};
+    stamp_record_owner(admin_caller, admin);
+    CHECK(admin_caller.record_owner == "root");
+    CHECK(admin_caller.principal.empty());
+    CHECK_FALSE(admin_caller.principal_is_admin);
+
+    // A service-scoped session, an empty username and an unstorable name own nothing: ''.
+    auto svc = make_session("mina");
+    svc.token_scope_service = "A";
+    DispatchCaller svc_caller{.system = true};
+    stamp_record_owner(svc_caller, svc);
+    CHECK(svc_caller.record_owner.empty());
+    CHECK(svc_caller.system);
+    DispatchCaller anon_caller{.system = true};
+    stamp_record_owner(anon_caller, make_session(""));
+    CHECK(anon_caller.record_owner.empty());
+    DispatchCaller long_caller{.system = true};
+    stamp_record_owner(long_caller, make_session(std::string(256, 'a')));
+    CHECK(long_caller.record_owner.empty());
+
+    // It overwrites: a later stamp from an owner-less session clears a prior owner, so a reused
+    // caller object cannot carry the previous operator's key.
+    DispatchCaller reused{.system = true};
+    stamp_record_owner(reused, make_session("mina"));
+    stamp_record_owner(reused, make_session(""));
+    CHECK(reused.record_owner.empty());
+
+    // The stamp equals the adapter's own answer and round-trips through the read side.
+    DispatchCaller c2{};
+    stamp_record_owner(c2, make_session("mina"));
+    CHECK(c2.record_owner == record_owner_of(execution_owner_key(make_session("mina"))));
+    CHECK(execution_owner_key(make_session("mina")).owns(record_owned_by(c2.record_owner)));
+    CHECK_FALSE(execution_owner_key(make_session("carol")).owns(record_owned_by(c2.record_owner)));
+}
+
 TEST_CASE("record_owner_storable: strict UTF-8, no NUL, 1..255 bytes",
           "[execution][owner_key][9163]") {
     using namespace std::string_literals;

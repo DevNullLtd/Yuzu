@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dispatch_confined_arms.hpp" // #3424/#3511: ConfinedDispatchOutcome -- DispatchFn's return type
+#include <yuzu/server/auth.hpp> // auth::Session: DexDispatchFn's owner-stamping parameter (#9703)
 #include "dex_window.hpp" // ADR-0031 WS-A4: dex_iso_since (+ the window/os resolvers) -- pure, re-exported here
 
 /// @file dex_view_types.hpp
@@ -9,7 +10,7 @@
 /// to drag in the whole DEX surface — `dex_routes.hpp` itself transitively pulls
 /// store headers (`app_perf_daily_store.hpp`/`app_perf_fleet_store.hpp` via
 /// `dex_app_perf_ui.hpp` -> `dex_app_perf_model.hpp`). This header's own include
-/// closure MUST stay store-free (std + `dispatch_confined_arms.hpp` only) —
+/// closure MUST stay store-free (std + `dispatch_confined_arms.hpp` + `auth.hpp` only);
 /// verify manually on every change (no automated check covers this header yet;
 /// `scripts/ci/check-seam-closure.py` only enforces the `network`/`verify`/
 /// `compliance` families today).
@@ -46,8 +47,12 @@ struct DexAgentResponse {
 /// A4: dispatch a plugin command to specific agents (same 5-param shape as
 /// DashboardRoutes' DispatchFn). Used ONLY for the canned `echo.sql` device
 /// perf query. May be empty → the perf panel renders "unavailable".
+///
+/// #9163/#9703: the leading `Session` is the operator the panel was rendered for. It is passed ONLY so
+/// the server can record that operator as the dispatch's owner (the result poll binds to it); the
+/// dispatch itself stays system-authorized. A caller passes the session its handler authenticated.
 using DexDispatchFn = std::function<yuzu::server::ConfinedDispatchOutcome(
-    const std::string& plugin, const std::string& action,
+    const yuzu::server::auth::Session& session, const std::string& plugin, const std::string& action,
     const std::vector<std::string>& agent_ids, const std::string& scope_expr,
     const std::unordered_map<std::string, std::string>& parameters)>;
 

@@ -154,8 +154,9 @@ struct LiveHarness {
         // device_os empty by default: exercises the content-sniff fallback.
         auto api = std::make_shared<FakeDeviceApi>();
         api->device_os_ptr = &device_os;
-        auto dispatch = [this](const std::string& plugin, const std::string& action,
-                               const std::vector<std::string>& ids, const std::string&,
+        auto dispatch = [this](const yuzu::server::auth::Session&, const std::string& plugin,
+                               const std::string& action, const std::vector<std::string>& ids,
+                               const std::string&,
                                const std::unordered_map<std::string, std::string>&)
             -> yuzu::server::ConfinedDispatchOutcome {
             ++dispatched;
@@ -1350,8 +1351,9 @@ TEST_CASE("device routes: out-of-scope device is not listed/openable/live-querya
     api->details["ancestor-child"] =
         DeviceDetail{.row = {.agent_id = "ancestor-child", .hostname = "ancestor-child-host"}};
     int dispatched = 0;
-    auto dispatch = [&dispatched](const std::string& plugin, const std::string&,
-                                  const std::vector<std::string>&, const std::string&,
+    auto dispatch = [&dispatched](const yuzu::server::auth::Session&, const std::string& plugin,
+                                  const std::string&, const std::vector<std::string>&,
+                                  const std::string&,
                                   const std::unordered_map<std::string, std::string>&)
         -> yuzu::server::ConfinedDispatchOutcome {
         ++dispatched;
@@ -1598,8 +1600,9 @@ TEST_CASE("device routes: a per-device fragment refuses an unsafe device id befo
         return true;
     };
     int dispatched = 0;
-    auto dispatch = [&dispatched](const std::string& plugin, const std::string&,
-                                  const std::vector<std::string>&, const std::string&,
+    auto dispatch = [&dispatched](const yuzu::server::auth::Session&, const std::string& plugin,
+                                  const std::string&, const std::vector<std::string>&,
+                                  const std::string&,
                                   const std::unordered_map<std::string, std::string>&)
         -> yuzu::server::ConfinedDispatchOutcome {
         ++dispatched;
