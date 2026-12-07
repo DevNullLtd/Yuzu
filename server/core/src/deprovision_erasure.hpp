@@ -16,15 +16,16 @@
 /// after the post-removal sweep's Refused arms and after a failed `set_active(false)` mirror
 /// write of a deactivate, a create-inactive and a DELETE of an active user, where the account is
 /// already down; it does NOT run after a failed durable session wipe, a DELETE refused because
-/// the resource was reactivated, nor on a replay's Refused arm. It also does not run on two
-/// DELETE failures that leave the work to someone else: a mapping-delete failure behind a
-/// persisted mirror write (the retry converges and runs it then), and an unreadable mirror
-/// re-read after a conditional delete that matched no row (`mirror_reread_failed=true`; the
-/// retry answers 404 when the row is gone, and the request that removed the row owns the
-/// erasure). It returns nothing, it never throws (an exception is caught and logged here), and
-/// whatever the callback does on failure it does by logging at warn and counting - never by
-/// failing the request. A seam with no hook wired (tests, a server without the consuming
-/// store) skips it.
+/// the resource was reactivated, nor on a replay's Refused arm. It also does not run on three
+/// DELETE outcomes that leave the work to someone else: a mapping-delete failure behind a
+/// persisted mirror write (the retry converges and runs it then), a conditional delete that
+/// matched no row while the mirror reads inactive again (`mapping_delete_raced=true`; the
+/// retry converges and runs it then), and an unreadable mirror re-read after a conditional
+/// delete that matched no row (`mirror_reread_failed=true`; the retry answers 404 when the row
+/// is gone, and the request that removed the row owns the erasure). It returns nothing, it
+/// never throws (an exception is caught and logged here), and whatever the callback does on
+/// failure it does by logging at warn and counting - never by failing the request. A seam with
+/// no hook wired (tests, a server without the consuming store) skips it.
 ///
 /// The callback must never log a principal at info or above (a principal is a username or an
 /// IdP identifier - personal data).

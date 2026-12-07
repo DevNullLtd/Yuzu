@@ -3416,10 +3416,12 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                    bool mapping_removed_instead = false;
                    // The post-commit follow-ups of an account that is down: the owner flag and
                    // the erasure hook. Run on every arm after the account is down that returns
-                   // before the success audit, except where the user is live again (409) or the
-                   // retry owns them (a mapping-delete failure, an unreadable re-read). The
-                   // lost-acknowledgement arm's refused sweep also runs them, and its retry
-                   // converges (the mirror reads inactive and the mapping stays).
+                   // before the success audit, except where the user is live again (409), where
+                   // the retry owns them (a mapping-delete failure, a delete that matched no row
+                   // while the mirror reads inactive again) or where the request that removed
+                   // the row owns them (an unreadable re-read). The lost-acknowledgement arm's
+                   // refused sweep also runs them, and its retry converges (the mirror reads
+                   // inactive and the mapping stays).
                    const auto account_down_followups = [&] {
                        if (erased_principals.empty())
                            erased_principals.push_back(resource->username);
