@@ -253,6 +253,14 @@ REQUIRED: list[tuple[str, str, str]] = [
      "the audit sink of the file search job runner's rows (create, end, and the tick's "
      "response.forensics.read) must persist through the audit store, and report whether it did "
      "(an unwired sink or a literal true would leave a compliance row unwritten and unseen)"),
+    ("file-search-job-approval-covers",
+     r"FileSearchJobRunner::Deps\{.{0,8000}?\.approval_covers=\[this\]\(const std::string&approval_id,"
+     r"const std::string&creator,const std::string&subject\)\{"
+     r"(?P<k>auto covered=yuzu::server::file_search_job_approval_covers\(approval_manager_\.get\(\),"
+     r"approval_id,creator,subject\);)",
+     "the file search job's approval cover must ask the production adapter with the server's own "
+     "approval manager, the ticket id, the creator and the subject (an unwired manager reads as "
+     "unavailable and holds the job; a literal true would run a job whose approval has ended)"),
     ("file-search-job-read",
      r"FileSearchJobRunner::Deps\{.{0,2000}?\.read_chunks=\[this\].{0,300}?"
      r"(?P<k>return yuzu::server::read_slice_chunks\(\*response_store_," + _FP +

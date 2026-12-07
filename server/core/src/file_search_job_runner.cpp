@@ -1,10 +1,13 @@
 #include "file_search_job_runner.hpp"
 
+#include "approval_continuation.hpp"
+#include "approval_manager.hpp"
 #include "audit_store.hpp"
 #include "capability_decls/plugin_action_catalogue_file_search.hpp"
 #include "forensics_read_audit.hpp"
 #include "response_store.hpp"
 #include "secure_random.hpp"
+#include "sha256_hex.hpp"
 
 #include <yuzu/log_token.hpp>
 #include <yuzu/server/auth.hpp>
@@ -26,6 +29,10 @@ namespace {
 constexpr const CommandCapability& kSliceCapability =
     capdecls::detail::kPluginActionCatalogueFileSearch[0];
 static_assert(kSliceCapability.action == "search", "a slice runs the search action");
+// A job's approval covers it for as long as one first use covers a continuation, and the job window is
+// what the approval subject names: the two windows are one number.
+static_assert(fsj::kJobWindowMs == approval_continuation::kCoverSeconds * 1000,
+              "the approval cover window and the job window must be the same");
 
 constexpr std::string_view kCreateVerb = "file_search_job.create";
 constexpr std::string_view kCancelVerb = "file_search_job.cancel";
@@ -59,7 +66,7 @@ AuditEvent job_event(std::int64_t now_ms, const std::string& principal,
 /// The detail of a create row: the refusal token (absent on `requested`), then the request by its
 /// counts and its bounded texts. The target ids are counted, never written.
 std::string create_detail(const FileSearchJobRunner::JobSpec& spec, std::size_t targets, bool confirm,
-                          std::string_view reason) {
+                          std::string_view reason, std::string_view approval_id) {
     std::string out;
     if (!reason.empty()) {
         out += "reason=";
@@ -69,6 +76,9 @@ std::string create_detail(const FileSearchJobRunner::JobSpec& spec, std::size_t 
     out += "targets=" + std::to_string(targets) + " confirmed=" + (confirm ? "true" : "false") +
            " kinds=" + bounded_token(spec.kinds) + " root=" + bounded_token(spec.root) +
            " pattern=" + bounded_token(spec.pattern);
+    // Only the head of an approval id is evidence: enough to find the ticket, never the whole.
+    if (!approval_id.empty())
+        out += " approval=" + ::yuzu::log_token(approval_id.substr(0, 8));
     return out;
 }
 
@@ -84,8 +94,10 @@ fsj::DeviceView view_of(const FileSearchJobStore::DeviceRow& d) {
 /// A creator's authority as a tick came to know it: definite answers only. An answer that could
 /// not be determined is never stored here; `Pass::authority_unavailable` holds the pass instead.
 struct Authority {
-    bool granted{false};       ///< global Forensics:Read
-    bool administrator{false}; ///< asked only after a grant
+    bool granted{false}; ///< global Forensics:Read
+    /// The creator's administrator role, asked at the first job of this creator that runs on it
+    /// (a job under an approval never asks), and only after a grant.
+    std::optional<bool> administrator;
     authz::VisibleSet visible; ///< what the stored-answer read goes through: nullopt for a grant
 };
 
@@ -142,6 +154,19 @@ read_slice_chunks(const ResponseStore& store, const ForensicsPluginSet* plugins,
     }
 }
 
+std::expected<bool, std::string>
+file_search_job_approval_covers(const ApprovalManager* approvals, const std::string& approval_id,
+                                const std::string& creator, const std::string& subject) {
+    if (approvals == nullptr)
+        return std::unexpected(std::string("approval store not wired"));
+    const auto covered =
+        approvals->covers_continuation(approval_id, creator, ApprovalOrigin::kFileSearchJob,
+                                       std::string(fsj::kApprovalDefinitionId), subject);
+    if (!covered)
+        return std::unexpected(covered.error().message);
+    return *covered;
+}
+
 FileSearchJobRunner::FileSearchJobRunner(Deps deps) : d_(std::move(deps)) {
     if (!d_.now_ms) {
         d_.now_ms = [] {
@@ -173,7 +198,8 @@ FileSearchJobRunner::FileSearchJobRunner(Deps deps) : d_(std::move(deps)) {
 
 std::expected<std::string, std::string>
 FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
-                            const std::string& creator, const Origin& origin) {
+                            const std::string& creator, const std::string& approval_id,
+                            const Origin& origin) {
     const auto refuse = [](std::string_view token) { return std::unexpected(std::string(token)); };
     // No audit sink, no evidence, so no job: a fault of the server, which writes no row.
     if (!d_.audit)
@@ -182,7 +208,7 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
     const auto row = [&](std::string_view result, std::string_view job_id,
                          std::string_view reason) {
         return job_event(d_.now_ms(), creator, origin, kCreateVerb, result, job_id,
-                         create_detail(spec, named, confirm, reason));
+                         create_detail(spec, named, confirm, reason, approval_id));
     };
     // A refusal for a reason that is the caller's is evidenced by one row, best effort: a row
     // that does not persist changes nothing, and the caller gets the same token.
@@ -213,16 +239,38 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
         return deny("forensics_read_required");
     if (decision == fsj::CreateDecision::confirmation_required)
         return deny(fsj::to_token(decision));
-    // The creator must be an administrator now, as the tick requires it at every turn: a job a
-    // creator could not keep running is never stored. The same binding and the same three-state
-    // answer as the tick: an answer that could not be determined is retryable, never a denial.
-    if (!d_.admin_for)
+    // The digest of the target ids is stored with every job and bound into an approved job's
+    // subject. The provider failing is a fault of the server.
+    const std::optional<std::string> digest = sha256_hex(fsj::targets_digest_input(ids));
+    if (!digest)
         return refuse("unavailable");
-    const auto administrator = d_.admin_for(creator);
-    if (!administrator)
-        return refuse("unavailable");
-    if (!*administrator)
-        return deny("creator_not_administrator");
+    if (approval_id.empty()) {
+        // The creator must be an administrator now, as the tick requires it at every turn: a job a
+        // creator could not keep running is never stored. The same binding and the same
+        // three-state answer as the tick: an answer that could not be determined is retryable,
+        // never a denial.
+        if (!d_.admin_for)
+            return refuse("unavailable");
+        const auto administrator = d_.admin_for(creator);
+        if (!administrator)
+            return refuse("unavailable");
+        if (!*administrator)
+            return deny("creator_not_administrator");
+    } else {
+        // An approval replaces the role: the ticket must already be spent by this creator for
+        // exactly this job. Nothing is trusted from the caller; the approval store says.
+        if (!fsj::is_valid_approval_id(approval_id))
+            return deny("approval_refused");
+        if (!d_.approval_covers)
+            return refuse("unavailable");
+        const auto covered = d_.approval_covers(
+            approval_id, creator,
+            fsj::approval_subject(spec.root, spec.pattern, spec.kinds, ids.size(), *digest));
+        if (!covered)
+            return refuse("unavailable");
+        if (!*covered)
+            return deny("approval_refused");
+    }
 
     if (!d_.store || !d_.store->is_open())
         return refuse("unavailable");
@@ -239,6 +287,8 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
     job.status = fsj::to_token(fsj::initial_job_status(ids.size()));
     job.created_at_ms = d_.now_ms();
     job.deadline_at_ms = job.created_at_ms + fsj::kJobWindowMs;
+    job.approval_id = approval_id;
+    job.targets_sha256 = *digest;
     // Evidence first: no row, no write. A fault of the server, so no denied row.
     if (!d_.audit(row("requested", job.job_id, "")))
         return refuse("audit_unavailable");
@@ -432,27 +482,55 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
                 pass.authority_unavailable = true;
                 return;
             }
-            Authority fresh{.granted = !visible->has_value(), .visible = *visible};
-            if (fresh.granted) { // the administrator check follows a Forensics grant
-                const auto admin = d_.admin_for(job.created_by);
-                if (!admin) {
-                    pass.authority_unavailable = true;
-                    return;
-                }
-                fresh.administrator = *admin;
-            }
-            known = pass.authority.emplace(job.created_by, std::move(fresh)).first;
+            known = pass.authority
+                        .emplace(job.created_by,
+                                 Authority{.granted = !visible->has_value(), .visible = *visible})
+                        .first;
         }
-        const Authority& authority = known->second;
+        Authority& authority = known->second;
         if (!authority.granted) {
             finish(job, "failed", "forensics_read_denied", pass.now);
             ended = true;
             return;
         }
-        if (!authority.administrator) {
-            finish(job, "failed", "creator_not_administrator", pass.now);
-            ended = true;
-            return;
+        if (job.approval_id.empty()) {
+            // A job that runs on its creator's role: the administrator check follows a Forensics
+            // grant, and is asked once per creator per tick.
+            if (!authority.administrator) {
+                const auto admin = d_.admin_for(job.created_by);
+                if (!admin) {
+                    pass.authority_unavailable = true;
+                    return;
+                }
+                authority.administrator = *admin;
+            }
+            if (!*authority.administrator) {
+                finish(job, "failed", "creator_not_administrator", pass.now);
+                ended = true;
+                return;
+            }
+        } else {
+            // A job under an approval runs only while the approval still covers it: asked again
+            // at every turn, for the subject recomputed from the stored row. An answer that could
+            // not be determined holds this job and every later one, as the role check does; the
+            // job's own window still ends it.
+            const auto covered =
+                d_.approval_covers
+                    ? d_.approval_covers(job.approval_id, job.created_by,
+                                         fsj::approval_subject(job.root, job.pattern, job.kinds,
+                                                               static_cast<std::size_t>(job.total),
+                                                               job.targets_sha256))
+                    : std::expected<bool, std::string>(
+                          std::unexpected(std::string("approval cover not wired")));
+            if (!covered) {
+                pass.authority_unavailable = true;
+                return;
+            }
+            if (!*covered) {
+                finish(job, "failed", "approval_cover_ended", pass.now);
+                ended = true;
+                return;
+            }
         }
         std::size_t rows_read = 0;
         const bool collected = collect(job, authority.visible, pass, rows_read);
@@ -666,9 +744,15 @@ bool FileSearchJobRunner::admit(FileSearchJobStore::JobRow& job,
         // One slice, one named device, as the creator.
         ConfinedDispatchOutcome outcome;
         try {
+            DispatchCaller caller = d_.caller_for(job.created_by);
+            // The one stamping site of the tick (dispatch_caller.hpp): a job that holds an approval
+            // was covered at this turn (`turn` does not reach `admit` otherwise), so its slice is
+            // dispatched as covered by that ticket.
+            if (!job.approval_id.empty())
+                caller.approval_provenance = ApprovalProvenance::Ticket;
             outcome = d_.dispatch(std::string(kSliceCapability.plugin),
                                   std::string(kSliceCapability.action), {claimed->agent_id},
-                                  parameters, claimed->execution_id, d_.caller_for(job.created_by));
+                                  parameters, claimed->execution_id, caller);
         } catch (...) {
             // Free the claim before the error leaves, so the device is tried again next tick
             // and does not wait out its answer timeout. If the slice was in fact sent, its

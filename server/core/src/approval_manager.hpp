@@ -864,8 +864,9 @@ public:
     /// is refused learns nothing about WHICH condition failed. An empty argument or an origin that
     /// names no concrete surface is `false` too. A store failure is an error, never `false`, so the
     /// caller can answer it as it answers any other store fault on the lookup (fail closed, retry).
-    /// One production caller, the MCP C8 cover arm; a second caller is a security decision (the
-    /// #1398 routed row).
+    /// Two production callers: the MCP C8 cover arm, and the file search job runner's cover
+    /// (`file_search_job_approval_covers`, for a job's tick: owner ruling 2026-12-07); a third
+    /// caller is a security decision (the #1398 routed row).
     [[nodiscard]] std::expected<bool, StoreReadError>
     covers_continuation(const std::string& id, const std::string& principal,
                         ApprovalOrigin expected_origin, const std::string& definition_id,

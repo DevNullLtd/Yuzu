@@ -21094,6 +21094,12 @@ private:
                           "job end or a stored-row read, which are not retried)",
                           "counter");
         metrics_.counter("yuzu_file_search_job_audit_failed_total");
+        metrics_.describe("yuzu_file_search_job_approval_unavailable_total",
+                          "File search job approval cover checks (a tick, or a create) that the "
+                          "approval store could not answer; a tick holds the job, a create is "
+                          "refused as unavailable",
+                          "counter");
+        metrics_.counter("yuzu_file_search_job_approval_unavailable_total");
         // The creator's CURRENT legacy admin role, read fresh and never cached (the read
         // schedule_arming makes). One copy for the two bindings below.
         const auto creator_is_admin =
@@ -21213,6 +21219,24 @@ private:
                                          ::yuzu::log_token(ev.target_id));
                         }
                         return persisted;
+                    },
+                // A job under an approval runs while the approval store says its ticket still
+                // covers it. A store that cannot answer is counted and logged here; the runner holds
+                // the job (a tick) or refuses the create as unavailable.
+                .approval_covers =
+                    [this](const std::string& approval_id, const std::string& creator,
+                           const std::string& subject) {
+                        auto covered = yuzu::server::file_search_job_approval_covers(
+                            approval_manager_.get(), approval_id, creator, subject);
+                        if (!covered) {
+                            metrics_.counter("yuzu_file_search_job_approval_unavailable_total")
+                                .increment();
+                            spdlog::warn("file_search_job_runner: the approval cover for a job of "
+                                         "'{}' could not be checked ({}); a tick holds the job "
+                                         "and a create is refused as unavailable",
+                                         ::yuzu::log_token(creator), covered.error());
+                        }
+                        return covered;
                     },
             });
         schedule_tick_thread_ = std::thread([this]() {

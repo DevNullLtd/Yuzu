@@ -44,16 +44,22 @@
 /// turn, which with more active jobs than one tick covers is a later tick; between its turns a job
 /// reads nothing and dispatches nothing, and slices already sent keep running on their devices.
 ///
-/// Authority, asked again on every tick (once per creator, however many of its jobs are active).
-/// Both answers are three-state:
+/// Authority, asked again on every tick (once per creator, however many of its jobs are active,
+/// except the approval cover, which is asked of each job that holds one). Every answer is
+/// three-state:
 ///   - stored rows are read only while the job's creator holds global
 ///     Forensics:Read, and the job runs only while its creator is an
-///     administrator.
-///   - a definite "no" to either ends the job. An answer that could not be
-///     determined holds it (nothing is read, recorded or dispatched), and only
-///     the job window still applies.
+///     administrator or, for a job created under an approval, while that approval still covers it
+///     (`Deps::approval_covers`, asked at every turn for the subject recomputed from the stored
+///     row; it ends 24 hours after the ticket's first use, or with the approval's own lifetime,
+///     whichever comes first). Such a creator need not be an administrator.
+///   - a definite "no" to any of them ends the job (`approval_cover_ended` for the cover). An
+///     answer that could not be determined holds it (nothing is read, recorded or dispatched),
+///     and only the job window still applies.
 ///   - a slice is dispatched as the creator, through the same confined dispatch
-///     chokepoint as any operator dispatch. A refusal there sends nothing and the
+///     chokepoint as any operator dispatch, and for a job under an approval as covered by that
+///     ticket (`ApprovalProvenance::Ticket`, the fourth stamping site of dispatch_caller.hpp). A
+///     refusal there sends nothing and the
 ///     claim is reverted. It never ends the job, because the chokepoint fails
 ///     closed and cannot tell a refusal from a store it could not read.
 ///
@@ -85,6 +91,7 @@
 
 namespace yuzu::server {
 
+class ApprovalManager; // approval_manager.hpp
 class ResponseStore;
 struct AuditEvent; // audit_store.hpp
 
@@ -103,6 +110,16 @@ struct ChunkRead {
     /// A read bound was reached: the chunks are not the whole answer.
     bool saturated{false};
 };
+
+/// The production `Deps::approval_covers`: the already-spent ticket `approval_id` of kind
+/// `ApprovalOrigin::kFileSearchJob` and definition `file_search_job::kApprovalDefinitionId` still
+/// covers `creator` for `subject` (the approval store's own predicate: same principal, same
+/// subject, 24 hours from first use, never past the approval's lifetime, an unbound ticket, a
+/// reviewer who is not the submitter, on the database clock). A null manager or a store that could
+/// not answer is unexpected, never false.
+[[nodiscard]] std::expected<bool, std::string>
+file_search_job_approval_covers(const ApprovalManager* approvals, const std::string& approval_id,
+                                const std::string& creator, const std::string& subject);
 
 /// The production read of one slice's stored answer, newest page first, through
 /// the Forensics tier: `visible` is what the visibility resolver answered for the
@@ -214,6 +231,14 @@ public:
         /// closed (no row, no effect); a background row is set-and-proceed, and a sink that cannot
         /// persist one counts it.
         std::function<bool(const AuditEvent&)> audit;
+        /// Does the approval ticket `approval_id` still cover `creator` running the job whose
+        /// `approval_subject` is `subject`? true = covered; false = not (an answer the approval
+        /// store gave); unexpected = the approval store could not answer. Asked by `create` for the
+        /// ticket the request names, and by every turn of a job that holds one. Unset = unanswerable.
+        /// The production binding is `file_search_job_approval_covers`.
+        std::function<std::expected<bool, std::string>(
+            const std::string& approval_id, const std::string& creator, const std::string& subject)>
+            approval_covers;
     };
 
     explicit FileSearchJobRunner(Deps deps);
@@ -240,9 +265,20 @@ public:
     /// after it writes a `failure` row, best effort. Each row names the request by the number of
     /// target ids it carried, never the ids, and every caller-supplied text is cut to 256 bytes
     /// and neutralised, so a row is small whatever the request held.
+    ///
+    /// Approval. A non-empty `approval_id` replaces the administrator check: the ticket must be
+    /// well formed (`is_valid_approval_id`, else `approval_refused`), `Deps::approval_covers` must
+    /// say that this creator already SPENT it for exactly this job's subject (a ticket that is
+    /// unspent, another principal's, or for another subject is `approval_refused`; an approval
+    /// store that cannot answer is `unavailable`), and no other job may hold it
+    /// (`approval_refused`, by the store's unique index). `create` neither mints nor spends a
+    /// ticket: the surface spends it in the same request, before it calls here, so `create` proves
+    /// the spend from the approval store and never trusts its caller. The job stores the id and the
+    /// digest of its target ids, and its tick asks the same question at every turn.
     [[nodiscard]] std::expected<std::string, std::string>
     create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
-           const std::string& creator, const Origin& origin = {});
+           const std::string& creator, const std::string& approval_id = {},
+           const Origin& origin = {});
 
     /// Ends a job `cancelled`, or answers the status it already has. `actor` may cancel a job it
     /// created, and an administrator (the stored role, `Deps::admin_for`) any job. A token on

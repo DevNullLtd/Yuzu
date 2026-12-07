@@ -229,6 +229,64 @@ enum class SpecDecision { ok, invalid_root, invalid_pattern, invalid_kinds };
     return SpecDecision::ok;
 }
 
+// ---- the job's approval ----
+
+/// The definition id every file search job approval carries (a ticket's `definition_id`).
+inline constexpr std::string_view kApprovalDefinitionId = "file_search_job.create";
+/// The longest approval id `create` accepts.
+inline constexpr std::size_t kMaxApprovalIdBytes = 128;
+
+/// An approval id is a token: non-empty, at most kMaxApprovalIdBytes, every byte in 0x21..0x7E. An
+/// empty id is no approval (the job runs on its creator's administrator role) and is never legal here.
+[[nodiscard]] constexpr bool is_valid_approval_id(std::string_view id) noexcept {
+    return !id.empty() && id.size() <= kMaxApprovalIdBytes &&
+           std::ranges::all_of(id, [](char c) {
+               const auto b = static_cast<unsigned char>(c);
+               return b >= 0x21 && b <= 0x7E;
+           });
+}
+
+/// The text whose SHA-256 is a job's `targets_sha256`: each of the sorted, de-duplicated ids
+/// (`normalize_targets`) followed by a newline. One function, so the runner that stores the digest
+/// and the surface that mints the ticket cannot spell it two ways.
+[[nodiscard]] inline std::string targets_digest_input(std::span<const std::string> sorted_ids) {
+    std::string out;
+    for (const std::string& id : sorted_ids) {
+        out += id;
+        out += '\n';
+    }
+    return out;
+}
+
+/// What an approval of a job binds, as the ticket's scope text: a marker line naming the cover
+/// window (the job window, which is also how long a first use covers), then the search by its root,
+/// pattern and kinds (each length-prefixed, so `a` + `bc` is not `ab` + `c`), the device count and
+/// the SHA-256 of the sorted device ids. The ids themselves are not part of it: a list of a fleet's
+/// size can be neither stored nor compared at each tick. The surface that mints the ticket and the
+/// runner that checks it both call this one function, from the same stored values, so a job whose
+/// stored row differs from what was approved asks for a different subject and is not covered.
+[[nodiscard]] inline std::string approval_subject(std::string_view root, std::string_view pattern,
+                                                  std::string_view kinds, std::size_t total,
+                                                  std::string_view targets_sha256) {
+    const auto prefixed = [](std::string_view key, std::string_view value) {
+        std::string line(key);
+        line += '=';
+        line += std::to_string(value.size());
+        line += ':';
+        line += value;
+        line += '\n';
+        return line;
+    };
+    std::string out = "file_search_job window_s=" + std::to_string(kJobWindowMs / 1000) + "\n";
+    out += prefixed("root", root);
+    out += prefixed("pattern", pattern);
+    out += prefixed("kinds", kinds);
+    out += "devices=" + std::to_string(total) + "\n";
+    out += "targets_sha256=";
+    out += targets_sha256;
+    return out;
+}
+
 /// The trial cohort: the first kCanaryDevices of the normalized (sorted) ids.
 [[nodiscard]] inline std::vector<std::string>
 canary_cohort(std::span<const std::string> sorted_ids) {

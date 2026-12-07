@@ -611,3 +611,53 @@ TEST_CASE("validate_spec names the first defect in the order root, pattern, kind
     CHECK(to_token(SpecDecision::invalid_pattern) == "invalid_pattern");
     CHECK(to_token(SpecDecision::invalid_kinds) == "invalid_kinds");
 }
+
+TEST_CASE("approval_subject is equal for equal inputs and differs when any input differs",
+          "[file_search_job]") {
+    const std::string digest(64, 'a');
+    const std::string base = approval_subject("/srv", "*.log", "files", 3, digest);
+    CHECK(base == approval_subject("/srv", "*.log", "files", 3, digest));
+    CHECK(base != approval_subject("/srv2", "*.log", "files", 3, digest));
+    CHECK(base != approval_subject("/srv", "*.txt", "files", 3, digest));
+    CHECK(base != approval_subject("/srv", "*.log", "both", 3, digest));
+    CHECK(base != approval_subject("/srv", "*.log", "files", 4, digest));
+    CHECK(base != approval_subject("/srv", "*.log", "files", 3, std::string(64, 'b')));
+}
+
+TEST_CASE("approval_subject length prefixes keep one text split two ways distinct",
+          "[file_search_job]") {
+    const std::string digest(64, 'c');
+    CHECK(approval_subject("a", "bc", "files", 1, digest) !=
+          approval_subject("ab", "c", "files", 1, digest));
+    CHECK(approval_subject("/s", "p", "", 1, digest) != approval_subject("/s", "", "p", 1, digest));
+    // A value that holds the format's own separators cannot pass for the next field.
+    CHECK(approval_subject("/s\npattern=1:p", "x", "files", 1, digest) !=
+          approval_subject("/s", "p", "files", 1, digest));
+}
+
+TEST_CASE("the approval subject's window marker is the job window", "[file_search_job]") {
+    const std::string subject = approval_subject("/srv", "*.log", "files", 3, std::string(64, 'a'));
+    CHECK(subject.starts_with("file_search_job window_s=" + std::to_string(kJobWindowMs / 1000) + "\n"));
+    CHECK(kJobWindowMs / 1000 == 86'400);
+}
+
+TEST_CASE("an approval id is a bounded token and its definition id is fixed", "[file_search_job]") {
+    CHECK(kApprovalDefinitionId == "file_search_job.create");
+    CHECK(kMaxApprovalIdBytes == 128);
+    CHECK(is_valid_approval_id("a"));
+    CHECK(is_valid_approval_id(std::string(128, 'x')));
+    CHECK(is_valid_approval_id("~!ticket-1_ABC"));
+    CHECK_FALSE(is_valid_approval_id(""));
+    CHECK_FALSE(is_valid_approval_id(std::string(129, 'x')));
+    CHECK_FALSE(is_valid_approval_id("with space"));
+    CHECK_FALSE(is_valid_approval_id("tab\tid"));
+    CHECK_FALSE(is_valid_approval_id(std::string("nul\0id", 6)));
+    CHECK_FALSE(is_valid_approval_id("del\x7f"));
+    CHECK_FALSE(is_valid_approval_id("caf\xc3\xa9"));
+}
+
+TEST_CASE("targets_digest_input ends every id with a newline", "[file_search_job]") {
+    CHECK(targets_digest_input(std::vector<std::string>{}) == "");
+    CHECK(targets_digest_input(std::vector<std::string>{"a"}) == "a\n");
+    CHECK(targets_digest_input(std::vector<std::string>{"a", "bc"}) == "a\nbc\n");
+}

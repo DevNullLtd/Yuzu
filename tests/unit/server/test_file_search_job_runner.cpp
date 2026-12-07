@@ -15,6 +15,7 @@
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "response_store.hpp"
+#include "sha256_hex.hpp"
 
 #include "../test_helpers.hpp"
 #include "test_forensics_tier_fixture.hpp"
@@ -168,6 +169,21 @@ std::string detail_value(const std::string& detail, std::string_view key) {
     return detail.substr(at, detail.find(' ', at) - at);
 }
 
+/// One question the runner put to `Deps::approval_covers`.
+struct CoverAsk {
+    std::string approval_id;
+    std::string creator;
+    std::string subject;
+};
+
+/// The digest a job of these (sorted) ids stores, and the subject its approval binds.
+std::string digest_of(const std::vector<std::string>& sorted_ids) {
+    return *yuzu::server::sha256_hex(fsj::targets_digest_input(sorted_ids));
+}
+std::string subject_of(const std::vector<std::string>& sorted_ids) {
+    return fsj::approval_subject("/srv", "*.log", "files", sorted_ids.size(), digest_of(sorted_ids));
+}
+
 struct Sent {
     std::string plugin;
     std::string action;
@@ -258,6 +274,9 @@ public:
     std::vector<FileSearchJobRunner::TickReport> ticks;      ///< on_tick, in order
     AuditLog audit_log;                                       ///< every row the runner writes
     bool wire_audit{true};                                    ///< false: a runner with no sink
+    std::vector<CoverAsk> cover_asked;                        ///< approval_covers, in order
+    std::function<AdminAnswer(const CoverAsk&)> on_cover;     ///< unset = covered
+    bool wire_cover{true};                                    ///< false: a runner with no cover dep
     std::function<void(const std::string&)> on_read; ///< called by the fake read; may throw
     std::int64_t mono{0};      ///< the monotonic clock: each reading advances it by `mono_step`
     std::int64_t mono_step{0}; ///< zero: the tick budget is never spent
@@ -334,6 +353,17 @@ public:
             .on_job_end = [this](const FileSearchJobRunner::JobEnd& end) { ends.push_back(end); },
             .on_tick = [this](const FileSearchJobRunner::TickReport& tick) { ticks.push_back(tick); },
             .audit = wire_audit ? audit_log.sink() : std::function<bool(const AuditEvent&)>{},
+            .approval_covers =
+                wire_cover
+                    ? std::function<AdminAnswer(const std::string&, const std::string&,
+                                                const std::string&)>(
+                          [this](const std::string& approval_id, const std::string& creator,
+                                 const std::string& subject) -> AdminAnswer {
+                              cover_asked.push_back({approval_id, creator, subject});
+                              return on_cover ? on_cover(cover_asked.back()) : AdminAnswer{true};
+                          })
+                    : std::function<AdminAnswer(const std::string&, const std::string&,
+                                                const std::string&)>{},
         }};
     }
 
@@ -2193,7 +2223,7 @@ TEST_CASE("FileSearchJobRunner create writes one denied row for every refusal th
     const FileSearchJobRunner::Origin origin{"Operator", "10.0.0.7", "curl/8", "sess-1", "human"};
     const auto attempt = [&](const FileSearchJobRunner::JobSpec& shape, std::vector<std::string> ids,
                              bool confirm) {
-        const auto made = runner.create(shape, std::move(ids), confirm, "alice", origin);
+        const auto made = runner.create(shape, std::move(ids), confirm, "alice", {}, origin);
         return made ? std::string("(created)") : made.error();
     };
     const auto denied_by = [&](const std::string& token, std::size_t targets) {
@@ -2731,4 +2761,273 @@ TEST_CASE("FileSearchJobRunner cancel between a claim and its send: that one sli
     CHECK(fx.sent.size() == 1);
     for (const auto& d : fx.devices(job))
         CHECK(d.matches == 0);
+}
+
+// ── approval cover ──────────────────────────────────────────────────────────
+
+TEST_CASE("FileSearchJobRunner create under an approval stores its id and digest and asks the cover, "
+          "not the role",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    fx.admin.insert_or_assign("carol", not_admin()); // not an administrator: the ticket is the authority
+    const auto ids = agents(3);
+    const auto made = runner.create(spec(), ids, false, "carol", "ticket-1");
+    REQUIRE(made.has_value());
+
+    const auto row = fx.job(*made, "carol");
+    CHECK(row.approval_id == "ticket-1");
+    CHECK(row.targets_sha256 == digest_of(ids));
+    CHECK(row.targets_sha256.size() == 64);
+    REQUIRE(fx.cover_asked.size() == 1);
+    CHECK(fx.cover_asked.front().approval_id == "ticket-1");
+    CHECK(fx.cover_asked.front().creator == "carol");
+    CHECK(fx.cover_asked.front().subject == subject_of(ids)); // recomputed from the request
+    CHECK(fx.admin_asked.empty());                            // the role is not asked
+    CHECK(fx.sent.empty());
+
+    // The `requested` row names the head of the id and no more.
+    REQUIRE(fx.audit_log.rows.size() == 1);
+    CHECK(fx.audit_log.rows.front().detail ==
+          "targets=3 confirmed=false kinds=files root=/srv pattern=*.log approval=ticket-1");
+
+    // A job with no approval stores an empty id and still its digest.
+    const auto plain = fx.create(runner, agents(2, "b-"), "alice");
+    CHECK(fx.job(plain).approval_id.empty());
+    CHECK(fx.job(plain).targets_sha256 == digest_of(agents(2, "b-")));
+}
+
+TEST_CASE("FileSearchJobRunner create refuses a malformed approval id before the cover is asked",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const std::string long_id(129, 'x');
+    for (const std::string& bad : {std::string("with space"), long_id, std::string("tab\tid"),
+                                   std::string("nul\0id", 6), std::string("caf\xc3\xa9")}) {
+        INFO("approval id of " << bad.size() << " bytes");
+        fx.audit_log.rows.clear();
+        const auto refused = runner.create(spec(), agents(3), false, "carol", bad);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error() == "approval_refused");
+        REQUIRE(fx.audit_log.rows.size() == 1);
+        const AuditEvent& row = fx.audit_log.rows.front();
+        CHECK(row.result == "denied");
+        CHECK(row.detail.starts_with("reason=approval_refused "));
+        // At most eight sanitised characters of the id, never a control byte or a separator.
+        const std::string head = detail_value(row.detail, "approval");
+        CHECK(head.size() <= 8);
+        for (const char c : head) {
+            CHECK(static_cast<unsigned char>(c) >= 0x20);
+            CHECK(c != ' ');
+        }
+    }
+    CHECK(fx.cover_asked.empty());
+    CHECK(fx.admin_asked.empty());
+    CHECK(fx.store->list_active().value().empty());
+}
+
+TEST_CASE("FileSearchJobRunner create: a ticket that does not cover is refused, one that cannot be "
+          "checked is unavailable, and nothing is stored",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+
+    SECTION("the approval store says no") {
+        fx.on_cover = [](const CoverAsk&) { return AdminAnswer{false}; };
+        const auto refused = runner.create(spec(), agents(3), false, "carol", "ticket-1");
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error() == "approval_refused");
+        REQUIRE(fx.audit_log.rows.size() == 1);
+        CHECK(fx.audit_log.rows.front().result == "denied");
+        CHECK(fx.audit_log.rows.front().detail.starts_with("reason=approval_refused "));
+        CHECK(detail_value(fx.audit_log.rows.front().detail, "approval") == "ticket-1");
+    }
+    SECTION("the approval store cannot answer") {
+        fx.on_cover = [](const CoverAsk&) { return admin_unavailable(); };
+        const auto held = runner.create(spec(), agents(3), false, "carol", "ticket-1");
+        REQUIRE_FALSE(held.has_value());
+        CHECK(held.error() == "unavailable");
+        CHECK(fx.audit_log.rows.empty()); // a fault of the server writes no refusal row
+    }
+    SECTION("no cover dependency is wired") {
+        fx.wire_cover = false;
+        auto unwired = fx.make_runner();
+        const auto held = unwired.create(spec(), agents(3), false, "carol", "ticket-1");
+        REQUIRE_FALSE(held.has_value());
+        CHECK(held.error() == "unavailable");
+        CHECK(fx.audit_log.rows.empty());
+    }
+    CHECK(fx.store->list_active().value().empty());
+    CHECK(fx.sent.empty());
+}
+
+TEST_CASE("FileSearchJobRunner create: one approval makes one job", "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto first = runner.create(spec(), agents(3), false, "carol", "ticket-1");
+    REQUIRE(first.has_value());
+
+    // The same ticket for a second job: the cover still answers true (the ticket is spent and
+    // live), and the store's unique index refuses the job.
+    fx.audit_log.rows.clear();
+    const auto second = runner.create(spec(), agents(3, "b-"), false, "carol", "ticket-1");
+    REQUIRE_FALSE(second.has_value());
+    CHECK(second.error() == "approval_refused");
+    CHECK(fx.store->list_active().value().size() == 1);
+    // The refusal is evidenced: the requested row that preceded the write, and a denied row.
+    REQUIRE(fx.audit_log.rows.size() == 2);
+    CHECK(fx.audit_log.rows[0].result == "requested");
+    CHECK(fx.audit_log.rows[1].result == "denied");
+    CHECK(fx.audit_log.rows[1].detail.starts_with("reason=approval_refused "));
+}
+
+TEST_CASE("FileSearchJobRunner: a covered job dispatches under the ticket, an administrator's job "
+          "does not",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    fx.admin.insert_or_assign("carol", not_admin());
+    const auto covered = runner.create(spec(), agents(2, "a-"), false, "carol", "ticket-1");
+    REQUIRE(covered.has_value());
+    fx.now += 1;
+    const auto own = fx.create(runner, agents(2, "b-"), "alice");
+    fx.cover_asked.clear();
+    fx.admin_asked.clear();
+    fx.resolver_asked.clear();
+
+    runner.tick();
+    REQUIRE(fx.sent.size() == 4);
+    int under_ticket = 0;
+    int on_role = 0;
+    for (const Sent& slice : fx.sent) {
+        const bool is_carols = slice.agent_ids.front().starts_with("a-");
+        if (is_carols) {
+            CHECK(slice.caller.approval_provenance == ApprovalProvenance::Ticket);
+            CHECK(slice.caller.principal == "carol");
+            ++under_ticket;
+        } else {
+            CHECK(slice.caller.approval_provenance == ApprovalProvenance::None);
+            ++on_role;
+        }
+        // Everything else the resolver derived is left as it was.
+        CHECK(slice.caller.principal_role == "admin");
+        CHECK(slice.caller.principal_is_admin);
+        CHECK(slice.caller.exec_visible == as_resolved(slice.caller.principal).exec_visible);
+    }
+    CHECK(under_ticket == 2);
+    CHECK(on_role == 2);
+    // The covered job asked the cover for its stored subject; only the other job asked the role.
+    REQUIRE(fx.cover_asked.size() == 1);
+    CHECK(fx.cover_asked.front().creator == "carol");
+    CHECK(fx.cover_asked.front().subject == subject_of(agents(2, "a-")));
+    CHECK(fx.admin_asked == std::vector<std::string>{"alice"});
+    CHECK(fx.job(own).status == "running");
+}
+
+TEST_CASE("FileSearchJobRunner: a job whose cover has ended fails approval_cover_ended and reads and "
+          "sends nothing",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = *runner.create(spec(), agents(3), false, "carol", "ticket-1");
+    runner.tick();
+    REQUIRE(fx.sent.size() == 3);
+
+    fx.on_cover = [](const CoverAsk&) { return AdminAnswer{false}; };
+    fx.reads = 0;
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.reads == 0);
+    CHECK(fx.sent.size() == 3);
+    CHECK(fx.job(job, "carol").status == "failed");
+    CHECK(fx.job(job, "carol").reason == "approval_cover_ended");
+    CHECK(fx.count_state(job, "unknown") == 3);
+    CHECK(fx.in_flight() == 0);
+    REQUIRE(fx.ends.size() == 1);
+    CHECK(fx.ends.front().reason == "approval_cover_ended");
+    CHECK(fx.ends.front().applied);
+    const auto ends = fx.audit_log.of("file_search_job.end");
+    REQUIRE(ends.size() == 1);
+    CHECK(ends.front().detail == "status=failed reason=approval_cover_ended created_by=carol");
+}
+
+TEST_CASE("FileSearchJobRunner: a cover that cannot be checked holds this job and every later one, "
+          "asked once, and the job window still ends it",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto held = *runner.create(spec(), agents(2, "a-"), false, "carol", "ticket-1");
+    fx.now += 1;
+    const auto later = fx.create(runner, agents(2, "b-"), "alice");
+    fx.cover_asked.clear();
+    fx.admin_asked.clear();
+    fx.resolver_asked.clear();
+
+    fx.on_cover = [](const CoverAsk&) { return admin_unavailable(); };
+    runner.tick();
+    CHECK(fx.cover_asked.size() == 1);   // asked once
+    CHECK(fx.admin_asked.empty());       // the later job is held without being asked
+    CHECK(fx.sent.empty());              // nothing was dispatched for either
+    CHECK(fx.reads == 0);
+    CHECK(fx.job(held, "carol").status == "running");
+    CHECK(fx.job(later).status == "running");
+    CHECK(fx.count_state(held, "pending") == 2);
+
+    // The window is applied outside the held authority.
+    fx.now = fx.job(held, "carol").deadline_at_ms;
+    runner.tick();
+    CHECK(fx.job(held, "carol").status == "failed");
+    CHECK(fx.job(held, "carol").reason == "job_window");
+}
+
+TEST_CASE("FileSearchJobRunner: a job row changed in the database asks a different subject and ends",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(3);
+    const auto job = *runner.create(spec(), ids, false, "carol", "ticket-1");
+    const std::string approved = subject_of(ids);
+    // The approval store answers as its predicate would: covered for the approved subject only.
+    fx.on_cover = [&](const CoverAsk& ask) { return AdminAnswer{ask.subject == approved}; };
+
+    runner.tick();
+    CHECK(fx.sent.size() == 3);
+    CHECK(fx.job(job, "carol").status == "running");
+
+    fx.exec("UPDATE file_search_job_store.jobs SET root = '/etc' WHERE job_id = '" + job + "'");
+    fx.cover_asked.clear();
+    fx.now += 1000;
+    runner.tick();
+    REQUIRE(fx.cover_asked.size() == 1);
+    CHECK(fx.cover_asked.front().subject != approved);
+    CHECK(fx.job(job, "carol").status == "failed");
+    CHECK(fx.job(job, "carol").reason == "approval_cover_ended");
+    CHECK(fx.sent.size() == 3); // nothing new was sent for the changed spec
+}
+
+TEST_CASE("FileSearchJobRunner: Forensics denied ends a covered job before the cover is asked",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = *runner.create(spec(), agents(2), false, "carol", "ticket-1");
+    fx.cover_asked.clear(); // create() asked the cover; only the tick is under test
+    fx.visibility.insert_or_assign("carol", denied());
+    runner.tick();
+    CHECK(fx.cover_asked.empty());
+    CHECK(fx.job(job, "carol").status == "failed");
+    CHECK(fx.job(job, "carol").reason == "forensics_read_denied");
+    CHECK(fx.sent.empty());
+}
+
+TEST_CASE("FileSearchJobRunner: a job under an approval with no cover dependency is held",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = *runner.create(spec(), agents(2), false, "carol", "ticket-1");
+    fx.wire_cover = false;
+    auto unwired = fx.make_runner();
+    unwired.tick();
+    CHECK(fx.sent.empty());
+    CHECK(fx.job(job, "carol").status == "running");
+    CHECK(fx.count_state(job, "pending") == 2);
 }

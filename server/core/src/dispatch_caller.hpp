@@ -87,7 +87,7 @@ struct DispatchCaller {
     /// Decision 5) — deliberately a DISTINCT value from `Ticket` so neither
     /// an audit reader nor a future maintainer can mistake one for the
     /// other. Trust-by-construction, exactly like `system` above: set ONLY
-    /// at these three production sites, closed list —
+    /// at these four production sites, closed list —
     ///   1. `CommandOutboxDelivery::deliver` (`command_outbox_delivery.cpp`,
     ///      WS-3 3.3) — `Ticket` when the outbox occurrence carries a non-empty
     ///      `approval_id`, `None` otherwise. This SUPERSEDES the former
@@ -140,8 +140,19 @@ struct DispatchCaller {
     ///      builds for its content_dist dispatches) — `GovernedPipeline`. It is the
     ///      only file that stamps it; `deployment_routes.cpp` reaches the engine and
     ///      stamps nothing itself.
+    ///   4. `FileSearchJobRunner::admit` (`file_search_job_runner.cpp`, the file search job tick)
+    ///      — `Ticket`, for a job whose row holds an approval id and whose approval still covered
+    ///      it at this turn (`file_search_job_approval_covers`, the second production caller of
+    ///      `ApprovalManager::covers_continuation`; owner ruling 2026-12-07). The ticket was
+    ///      spent by the surface in the request that created the job, and covers every slice of
+    ///      that one job for the creator who spent it, for the cover window, and never past the
+    ///      approval's lifetime; it binds the search, the device count and a digest of the device
+    ///      ids (`file_search_job::approval_subject`, recomputed from the stored row at each
+    ///      turn). The stamp is set after the claim and before the dispatch, and nothing is
+    ///      consumed on this path. A job with no approval id is never stamped: the chokepoint
+    ///      judges its creator's administrator role.
     /// `BundleOrchestrator::dispatch()` (`bundle_orchestrator.cpp`) is NOT a
-    /// fourth stamping site — it is a pass-through conduit. MCP `execute_bundle`
+    /// fifth stamping site — it is a pass-through conduit. MCP `execute_bundle`
     /// derives provenance at site 2 above (via `approval_ticket_just_consumed`)
     /// and threads it in as a parameter, same as `principal`/`exec_visible`.
     /// REST `execute_bundle` (`rest_api_v1.cpp`) stamps NOTHING: it threads only
@@ -159,7 +170,7 @@ struct DispatchCaller {
     /// the steps' pairs are resolved from stored instructions, so for the policy reason given
     /// for the other store-resolved tools above an approval of them is not taken to lift a
     /// step's own approval mode or ExecuteGate.
-    /// A fifth stamping site (or a new pass-through conduit) is a diff
+    /// A sixth stamping site (or a new pass-through conduit) is a diff
     /// against this stated list, not a silent addition — if you are adding
     /// one, update this comment too.
     ApprovalProvenance approval_provenance = ApprovalProvenance::None;
