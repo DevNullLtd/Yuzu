@@ -280,7 +280,7 @@ is injected, so `agents/shared` gains no second OpenSSL exception.
 
 An object's bytes are the base64-decoded SSH blob exactly as the line holds it (a certificate's blob whole), or one
 certificate's OpenPGP packets with tag 6, 13, 2 and 14 exactly as encoded; ring trust packets, marker packets, and a
-user attribute with every signature that follows it up to the next user id, subkey or primary key packet are left out. A marker or ring trust packet before the first key is left out of an armored block and of a binary keyring that begins with a key; a binary file whose first packet is one of them is not recognised as a keyring by its content (it is read as a keyring only by name) and a stream of nothing else is `format_unsupported`.
+user attribute with every signature that follows it up to the next user id, subkey or primary key packet are left out. A marker or ring trust packet before the first key is left out of an armored block and of a binary keyring that begins with a key; a binary file whose first packet is one of them is not recognised as a keyring by its content and reads `format_unsupported` by name, and a stream of nothing else is `format_unsupported`.
 The text of an SSH line (a comment, an option value, a host field, a salt, a hash) never reaches a `bytes`, `field` or
 `prop` row.
 
@@ -321,7 +321,7 @@ the gate answers. It is on by default; the plugin-config kill switch turns it of
 read from `/etc/passwd` by a size-capped no-follow read that has no deadline of its own, ADR-3008 D7) the NSS, Firefox, snap Firefox and Thunderbird profile
 directories and the user's `~/.ssh` and `~/.gnupg` (one level each, read by file name only: `authorized_keys`,
 `authorized_keys2`, `known_hosts` and `*.pub` in `~/.ssh`, `pubring.gpg`, `trustedkeys.gpg`, `pubring.kbx` and
-`trustedkeys.kbx` in `~/.gnupg`; every other name, a private key file included, is skipped and never opened). A file of
+`trustedkeys.kbx` in `~/.gnupg`; every other name, a private key file included, is skipped and not opened by name; names compare in ASCII lower case). A file of
 those two directories is parsed only when root or the account the home belongs to owns it and it has one hard link
 (ADR-0070 D8, amended in D4): any other is `partial` with `owner_or_link_refused`, the parser is never called and nothing
 of it reaches a row. Two accounts that share a home keep the first `/etc/passwd` line's account as the owner, so a file
@@ -368,8 +368,7 @@ by their length without being parsed, and `tests/test_certificates_no_key_materi
 reader may call. The buffer a read returns (the sniff, the read and the second read), each decrypted safe and
 each derived key are wiped on every exit after the read returns, a throw included. **Freed and not wiped:** the
 chunk copies the shared file reader (`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled
-when a read failed or a chunk call threw, and OpenSSL's own copy of a decoded PKCS#12 (its structure does not
-expose it). The shared reader has other callers, so wiping it is a change of its own and not part of this one. A
+when a read failed or a chunk call threw, OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it) and the base64 decode temporary of one de-armored OpenPGP line. The shared reader has other callers, so wiping it is a change of its own and not part of this one. A
 tier 2 file is read whole only on a hit that D10b lists. A tier 1 `.pem` or a PKCS#12 does put key-bearing bytes in memory: the claim is that none is
 parsed or returned, not that none is read and not that every copy is wiped.
 
@@ -384,7 +383,7 @@ header first, whole, versioned and alone; an OpenPGP or X.509 blob under 16 octe
 cap that keeps the walk going to the end; GnuPG's own 5 MiB blob limit, tested before the length check; a keyblock that
 frames as an OpenPGP stream and ends exactly at its stated length); a blob flagged secret, or a keyblock holding a tag
 5 or 7 packet, means no object from that keybox. Of a keybox only the keyblocks are read, never GnuPG's index, ownertrust,
-validity, timestamps or checksum. The de-armored bytes of a public key block are held in a buffer, reserved up front so that it never reallocates, that the wipe guard of the file path zeroes when the parse ends; the per-line base64 decode temporary is freed, not wiped (a block labelled public can still hold a secret packet, which makes the whole file yield no object, and the decode temporary of one line is at most 57 bytes).
+validity, timestamps or checksum. The de-armored bytes of a public key block are held in a buffer, reserved up front so that it never reallocates, that the wipe guard of the file path zeroes when the parse ends; the per-line base64 decode temporary is freed, not wiped (a block labelled public can still hold a secret packet, which makes the whole file yield no object, and a line is not capped, so the decode temporary of one line is bounded only by the 16 MiB file window).
 
 **Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
 runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,
