@@ -724,6 +724,85 @@ TEST_CASE("FileSearchJobStore: a device read that cannot run is nullopt and coun
     CHECK(query_errors() == 4.0);
 }
 
+TEST_CASE("FileSearchJobStore migration 6 keeps a job's approval id and target digest, and one "
+          "approval makes one job",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const std::string digest(64, 'a');
+    const auto approved = [&](const std::string& id, const std::string& approval) {
+        auto job = make_job(id);
+        job.status = "running";
+        job.approval_id = approval;
+        job.targets_sha256 = digest;
+        return job;
+    };
+    const auto degrades = [&] {
+        double n = 0;
+        for (const char* reason : {"store_not_open", "pool_acquire_timeout", "query_error"}) {
+            n += metrics
+                     .counter("yuzu_server_file_search_job_store_write_degrade_total",
+                              {{"reason", reason}})
+                     .value();
+            n += metrics
+                     .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                              {{"reason", reason}})
+                     .value();
+        }
+        return n;
+    };
+
+    // Both columns round-trip through create_job and every job read.
+    REQUIRE(fx.store().create_job(approved("j1", "ticket-1"), {"a", "b"}, {}) == CreateResult::created);
+    const auto scoped = fx.store().get_job_checked("j1", "alice");
+    REQUIRE(scoped.has_value());
+    REQUIRE(scoped->has_value());
+    CHECK((*scoped)->approval_id == "ticket-1");
+    CHECK((*scoped)->targets_sha256 == digest);
+    const auto any = fx.store().get_job("j1");
+    REQUIRE(any.has_value());
+    CHECK((*any)->approval_id == "ticket-1");
+    const auto active = fx.store().list_active();
+    REQUIRE(active.has_value());
+    REQUIRE(active->size() == 1);
+    CHECK(active->front().approval_id == "ticket-1");
+    CHECK(active->front().targets_sha256 == digest);
+
+    // The unique index exists, is unique and partial on a non-empty id.
+    const std::string index = fx.scalar(
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = 'file_search_job_store' "
+        "AND indexname = 'jobs_approval_idx'");
+    CHECK(index.find("UNIQUE") != std::string::npos);
+    CHECK(index.find("(approval_id)") != std::string::npos);
+    CHECK(index.find("approval_id <> ''") != std::string::npos);
+
+    // A second job with the same approval id is refused by that index: nothing is written, and a
+    // guarded refusal is not a degrade.
+    const double before = degrades();
+    CHECK(fx.store().create_job(approved("j2", "ticket-1"), {"c"}, {}) == CreateResult::approval_used);
+    CHECK(job_rows(fx, "j2") == "0");
+    CHECK(device_rows(fx, "j2") == "0");
+    CHECK(count_of(fx, "jobs") == "1");
+    CHECK(degrades() == before);
+    // Another approval id stores; so does the same id nobody holds.
+    CHECK(fx.store().create_job(approved("j3", "ticket-3"), {"c"}, {}) == CreateResult::created);
+
+    // A repeated job id is still an error, never an approval refusal.
+    CHECK(fx.store().create_job(approved("j1", "ticket-9"), {"d"}, {}) == CreateResult::error);
+
+    // An empty approval id is no approval: any number of jobs hold it.
+    auto plain1 = make_job("p1");
+    auto plain2 = make_job("p2");
+    plain1.status = plain2.status = "running";
+    CHECK(fx.store().create_job(plain1, {"e"}, {}) == CreateResult::created);
+    CHECK(fx.store().create_job(plain2, {"f"}, {}) == CreateResult::created);
+    const auto read_plain = fx.store().get_job("p1");
+    REQUIRE(read_plain.has_value());
+    CHECK((*read_plain)->approval_id.empty());
+    CHECK((*read_plain)->targets_sha256.empty());
+}
+
 TEST_CASE("FileSearchJobStore: the unscoped job read sees any creator's job, an absent job is an "
           "empty answer and a fault is unexpected",
           "[pg][store][file_search_job]") {

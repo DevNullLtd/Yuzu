@@ -247,6 +247,8 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
         return job.job_id;
     case FileSearchJobStore::CreateJobResult::confirmation_required:
         return deny(fsj::to_token(fsj::CreateDecision::confirmation_required));
+    case FileSearchJobStore::CreateJobResult::approval_used:
+        return deny("approval_refused");
     case FileSearchJobStore::CreateJobResult::error:
         break;
     }

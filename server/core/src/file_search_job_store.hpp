@@ -99,6 +99,14 @@ public:
         std::optional<std::int64_t> canary_deadline_ms;
         std::int64_t deadline_at_ms{0};
         std::int64_t completed_at_ms{0}; ///< ignored at creation; set by `finish_job`
+        /// The approval ticket the job runs under, or empty for a job its administrator creator
+        /// runs on that role. An empty id means no approval: it is not a legal id. At most one job
+        /// holds a given non-empty id (`jobs_approval_idx`).
+        std::string approval_id;
+        /// SHA-256 (64 lowercase hex) of the job's sorted target ids joined by newlines, kept so a
+        /// fleet-sized id list need not be stored twice or compared per tick. Empty only for a row
+        /// written without one.
+        std::string targets_sha256;
     };
 
     struct DeviceRow {
@@ -148,7 +156,9 @@ public:
         std::int64_t epoch{0};
     };
 
-    enum class CreateJobResult { created, confirmation_required, error };
+    /// `approval_used`: another job already holds `job.approval_id`. A guarded refusal, never a
+    /// degrade: nothing was written.
+    enum class CreateJobResult { created, confirmation_required, approval_used, error };
 
     /// Why an authoritative read, or a claim, could not answer. It is a distinct type from "no
     /// rows" so a caller that skips on an empty result cannot skip on a failure (ADR-0036,
@@ -170,7 +180,8 @@ public:
 
     /// Job + one `pending` device per id, in ONE transaction. `agent_ids` are
     /// non-empty and distinct, `canary_ids` a subset. More than
-    /// `file_search_job::kConfirmAbove` ids without `job.confirmed` writes nothing.
+    /// `file_search_job::kConfirmAbove` ids without `job.confirmed` writes nothing, and neither
+    /// does a non-empty `job.approval_id` that another job already holds (`approval_used`).
     [[nodiscard]] CreateJobResult create_job(const JobRow& job,
                                              const std::vector<std::string>& agent_ids,
                                              const std::vector<std::string>& canary_ids);
