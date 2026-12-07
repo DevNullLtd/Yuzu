@@ -247,6 +247,12 @@ REQUIRED: list[tuple[str, str, str]] = [
      r"\[&creator_is_admin,&username\]\{return creator_is_admin\(username\);\}\);\})",
      "the file search job tick must ask the stored-principal resolver for the job's creator, with "
      "the RBAC store, the metrics registry and the creator's CURRENT legacy admin role"),
+    ("file-search-job-audit",
+     r"FileSearchJobRunner::Deps\{.{0,6000}?\.audit=\[this\]\(const AuditEvent&ev\)\{"
+     r"(?P<k>const bool persisted=audit_store_&&audit_store_->log\(ev\);)",
+     "the audit sink of the file search job runner's rows (create, end, and the tick's "
+     "response.forensics.read) must persist through the audit store, and report whether it did "
+     "(an unwired sink or a literal true would leave a compliance row unwritten and unseen)"),
     ("file-search-job-read",
      r"FileSearchJobRunner::Deps\{.{0,2000}?\.read_chunks=\[this\].{0,300}?"
      r"(?P<k>return yuzu::server::read_slice_chunks\(\*response_store_," + _FP +

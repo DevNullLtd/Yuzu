@@ -86,6 +86,7 @@
 namespace yuzu::server {
 
 class ResponseStore;
+struct AuditEvent; // audit_store.hpp
 
 /// One stored response row of a slice: the only three columns that are copied.
 struct SliceChunk {
@@ -132,6 +133,16 @@ public:
         /// The guarded transition took effect. False: another writer ended the job first, or the
         /// store did not answer; the next tick asks again.
         bool applied{false};
+    };
+
+    /// Who asked and from where, as the surface that called `create` or `cancel` knows it. The
+    /// audit rows of that request copy it; a background row carries none of it.
+    struct Origin {
+        std::string principal_role;
+        std::string source_ip;
+        std::string user_agent;
+        std::string session_id;
+        std::string principal_class;
     };
 
     /// What one tick reports about itself, once, when it ends.
@@ -187,6 +198,14 @@ public:
         /// nothing: it decided nothing. A tick that worked reports the count of active jobs it then
         /// read and how long the pass took. Unset = ignored.
         std::function<void(const TickReport&)> on_tick;
+        /// The audit sink: true = the row persisted. Unset = no evidence can be kept, so `create`
+        /// refuses `unavailable` as its first statement and a tick does nothing. The rows are the
+        /// runner's, so every surface that reaches it inherits them: `file_search_job.create`
+        /// (requested, denied, failure), `file_search_job.end` (principal system), and the tick's
+        /// `response.forensics.read` with surface `job`. A row written before an effect fails
+        /// closed (no row, no effect); a background row is set-and-proceed, and a sink that cannot
+        /// persist one counts it.
+        std::function<bool(const AuditEvent&)> audit;
     };
 
     explicit FileSearchJobRunner(Deps deps);
@@ -202,9 +221,20 @@ public:
     /// `confirm` is the caller's explicit choice and is never inferred. `create` asks the same
     /// `admin_for` as `tick`: a creator who is not an administrator is refused, and `tick` ends the
     /// job of a creator who stops being one.
+    ///
+    /// Audit. Every refusal that `create` decides for a reason that is the caller's (the shape,
+    /// the targets, no Forensics grant, no confirmation, not an administrator) writes ONE
+    /// `file_search_job.create` row with result `denied`, `reason=<token>` and no job id, best
+    /// effort: a row that does not persist changes nothing and the caller gets the same token.
+    /// `unavailable` and `audit_unavailable` are faults of the server and write no row. A request
+    /// that passes every check writes its `requested` row BEFORE the job is stored and is refused
+    /// `audit_unavailable`, with nothing stored, when that row did not persist; a store failure
+    /// after it writes a `failure` row, best effort. Each row names the request by the number of
+    /// target ids it carried, never the ids, and every caller-supplied text is cut to 256 bytes
+    /// and neutralised, so a row is small whatever the request held.
     [[nodiscard]] std::expected<std::string, std::string>
     create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
-           const std::string& creator);
+           const std::string& creator, const Origin& origin = {});
 
     /// One scheduler cycle: a page of the active jobs from the resume point, one turn each,
     /// within the budget.
@@ -225,8 +255,13 @@ private:
     [[nodiscard]] bool turn(FileSearchJobStore::JobRow& job, Pass& pass);
     /// Reads and records the answers of the job's in-flight devices. False when the in-flight
     /// list could not be read (counted) or the pass ran out part-way; `spent` tells which.
+    /// `rows_read` is added the stored response rows the reads returned.
     [[nodiscard]] bool collect(const FileSearchJobStore::JobRow& job,
-                               const authz::VisibleSet& visible, Pass& pass);
+                               const authz::VisibleSet& visible, Pass& pass,
+                               std::size_t& rows_read);
+    /// The tick's `response.forensics.read` row for the stored rows one job turn read.
+    void audit_forensics_read(const FileSearchJobStore::JobRow& job, std::size_t rows,
+                              std::int64_t now);
     /// The trial verdict, then completion. True when the job is to end; nullopt when a read
     /// failed (counted), and the job is held. `trial` holds the job's trial rows, read only while
     /// it is on trial; completion is one existence probe, made only once it runs.

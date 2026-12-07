@@ -21087,6 +21087,12 @@ private:
                           "histogram");
         metrics_.histogram("yuzu_file_search_job_tick_duration_seconds",
                            yuzu::Histogram::seconds_buckets_60s());
+        metrics_.describe("yuzu_file_search_job_audit_failed_total",
+                          "File search job audit rows that did not persist (a create's requested "
+                          "row, which refuses the create, and the rows written beside a refusal, a "
+                          "job end or a stored-row read, which are not retried)",
+                          "counter");
+        metrics_.counter("yuzu_file_search_job_audit_failed_total");
         // The creator's CURRENT legacy admin role, read fresh and never cached (the read
         // schedule_arming makes). One copy for the two bindings below.
         const auto creator_is_admin =
@@ -21192,6 +21198,20 @@ private:
                         if (tick.duration_ms)
                             metrics_.histogram("yuzu_file_search_job_tick_duration_seconds")
                                 .observe(static_cast<double>(*tick.duration_ms) / 1000.0);
+                    },
+                // The audit sink of every row the runner writes. A row that did not persist is
+                // counted and logged here; the runner decides what that means for the row.
+                .audit =
+                    [this](const AuditEvent& ev) {
+                        const bool persisted = audit_store_ && audit_store_->log(ev);
+                        if (!persisted) {
+                            metrics_.counter("yuzu_file_search_job_audit_failed_total").increment();
+                            spdlog::warn("file_search_job_runner: the audit row {} for job {} did "
+                                         "not persist",
+                                         ::yuzu::log_token(ev.action),
+                                         ::yuzu::log_token(ev.target_id));
+                        }
+                        return persisted;
                     },
             });
         schedule_tick_thread_ = std::thread([this]() {
