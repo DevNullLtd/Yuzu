@@ -2469,7 +2469,7 @@ no TLS library state and no `ssl` processes per agent connection. The kernel
 encrypts and decrypts the records (about 4 KB of kernel memory per idle connection). The
 default is `false`: OTP `ssl`, as before. Nothing in the shipped configurations
 turns it on. It stays off by default until the release packages carry the NIF;
-only then is kTLS planned to become the default.
+the plan is then to make it the default.
 
 **Support status: experimental, opt-in, container images only.** The NIF is built
 into the gateway images; the release tarball and the `.deb`/`.rpm` packages are built
