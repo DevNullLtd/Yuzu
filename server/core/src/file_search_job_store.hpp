@@ -180,6 +180,12 @@ public:
     [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
     get_job_checked(const std::string& job_id, const std::string& created_by);
 
+    /// Not scoped to an owner: for a caller that has already decided who may see any job (an
+    /// administrator). `std::unexpected` is a store failure; an engaged empty optional is no such
+    /// job.
+    [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
+    get_job(const std::string& job_id);
+
     /// Where a walk of the active jobs resumes: the last job it finished.
     struct ActiveCursor {
         std::int64_t created_at_ms{0};
@@ -295,6 +301,10 @@ private:
     /// the store could not answer, and the degrade is counted.
     [[nodiscard]] std::optional<std::vector<DeviceRow>>
     read_devices(const char* op, const std::string& sql, const std::vector<std::string>& params);
+
+    /// The body of both single-job reads: one lease, one statement, the row mapping.
+    [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
+    read_one_job(const char* op, const std::string& job_id, const std::string* created_by);
 
     pg::PgPool& pool_;
     yuzu::MetricsRegistry* metrics_{nullptr};

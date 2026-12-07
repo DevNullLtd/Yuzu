@@ -2481,3 +2481,254 @@ TEST_CASE("FileSearchJobRunner: a runner with no audit sink does nothing at the 
     CHECK(fx.job(job).status == "running");
     CHECK(fx.count_state(job, "pending") == 2);
 }
+
+// ── cancel ──────────────────────────────────────────────────────────────────
+
+TEST_CASE("FileSearchJobRunner cancel ends the job cancelled and sweeps its devices",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+    runner.tick(); // three slices in flight
+    REQUIRE(fx.in_flight() == 3);
+    fx.audit_log.rows.clear();
+    fx.ends.clear();
+
+    SECTION("by its creator") {
+        const auto cancelled = runner.cancel(job, "alice");
+        REQUIRE(cancelled.has_value());
+        CHECK(cancelled->status == "cancelled");
+        CHECK(cancelled->reason == "cancelled");
+        CHECK(cancelled->changed);
+    }
+    SECTION("by another administrator") {
+        const auto cancelled = runner.cancel(job, "bob");
+        REQUIRE(cancelled.has_value());
+        CHECK(cancelled->status == "cancelled");
+        CHECK(cancelled->changed);
+        CHECK(fx.admin_asked.back() == "bob");
+    }
+    const auto row = fx.job(job);
+    CHECK(row.status == "cancelled");
+    CHECK(row.reason == "cancelled");
+    CHECK(fx.count_state(job, "in_flight") == 0);
+    CHECK(fx.count_state(job, "pending") == 0);
+    CHECK(fx.count_state(job, "unknown") == 3);
+    for (const auto& d : fx.devices(job))
+        CHECK(d.reason == "job_cancelled");
+    CHECK(fx.in_flight() == 0);
+
+    // One cancel row, written before the change, and the end the guarded transition reports.
+    const auto cancels = fx.audit_log.of("file_search_job.cancel");
+    REQUIRE(cancels.size() == 1);
+    CHECK(cancels.front().result == "requested");
+    CHECK(cancels.front().target_type == "FileSearchJob");
+    CHECK(cancels.front().target_id == job);
+    REQUIRE(fx.audit_log.of("file_search_job.end").size() == 1);
+    CHECK(fx.audit_log.of("file_search_job.end").front().detail ==
+          "status=cancelled reason=cancelled created_by=alice");
+    REQUIRE(fx.ends.size() == 1);
+    CHECK(fx.ends.front().status == "cancelled");
+    CHECK(fx.ends.front().applied);
+}
+
+TEST_CASE("FileSearchJobRunner cancel of a job that has not been dispatched", "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+    const auto cancelled = runner.cancel(job, "alice");
+    REQUIRE(cancelled.has_value());
+    CHECK(cancelled->changed);
+    CHECK(fx.count_state(job, "unknown") == 3);
+    runner.tick();
+    CHECK(fx.sent.empty()); // a cancelled job is not active: nothing is claimed or sent
+}
+
+TEST_CASE("FileSearchJobRunner cancel answers not_found alike for an unknown id and for another "
+          "creator's job seen by an actor who is not an administrator",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+    fx.audit_log.rows.clear();
+
+    // A non-administrator who is not the owner: refused, evidenced once, and the job is untouched.
+    fx.admin.insert_or_assign("mallory", not_admin());
+    const auto foreign = runner.cancel(job, "mallory");
+    REQUIRE_FALSE(foreign.has_value());
+    CHECK(foreign.error() == "not_found");
+    const auto unknown_to_mallory = runner.cancel("no-such-job", "mallory");
+    REQUIRE_FALSE(unknown_to_mallory.has_value());
+    CHECK(unknown_to_mallory.error() == "not_found"); // the same answer
+    const auto denied_rows = fx.audit_log.of("file_search_job.cancel");
+    REQUIRE(denied_rows.size() == 2);
+    for (const auto& r : denied_rows) {
+        CHECK(r.result == "denied");
+        CHECK(r.principal == "mallory");
+        CHECK(r.detail == "reason=not_administrator");
+    }
+    CHECK(fx.job(job).status == "running");
+
+    // An administrator who asks for an id that does not exist: nothing was refused, no row.
+    fx.audit_log.rows.clear();
+    const auto unknown_to_admin = runner.cancel("no-such-job", "bob");
+    REQUIRE_FALSE(unknown_to_admin.has_value());
+    CHECK(unknown_to_admin.error() == "not_found");
+    CHECK(fx.audit_log.rows.empty());
+}
+
+TEST_CASE("FileSearchJobRunner cancel of an ended job answers its status, changes nothing and writes "
+          "no row",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+    const auto first = runner.cancel(job, "alice");
+    REQUIRE(first.has_value());
+    CHECK(first->changed);
+    fx.audit_log.rows.clear();
+    fx.ends.clear();
+
+    const auto second = runner.cancel(job, "alice");
+    REQUIRE(second.has_value());
+    CHECK(second->status == "cancelled");
+    CHECK(second->reason == "cancelled");
+    CHECK_FALSE(second->changed);
+    const auto third = runner.cancel(job, "bob"); // an administrator reads the same
+    REQUIRE(third.has_value());
+    CHECK_FALSE(third->changed);
+    CHECK(fx.audit_log.rows.empty()); // no second `requested` row, no second end
+    CHECK(fx.ends.empty());
+
+    // A job that failed answers `failed` and its reason.
+    const auto other = fx.create(runner, agents(2, "b-"));
+    REQUIRE(fx.store->finish_job(other, "running", "failed", "job_window", fx.now));
+    const auto ended = runner.cancel(other, "alice");
+    REQUIRE(ended.has_value());
+    CHECK(ended->status == "failed");
+    CHECK(ended->reason == "job_window");
+    CHECK_FALSE(ended->changed);
+}
+
+TEST_CASE("FileSearchJobRunner cancel changes nothing while the store or the audit sink is down",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+    fx.audit_log.rows.clear();
+
+    SECTION("the audit sink cannot persist the requested row") {
+        fx.audit_log.ok = false;
+        const auto cancelled = runner.cancel(job, "alice");
+        REQUIRE_FALSE(cancelled.has_value());
+        CHECK(cancelled.error() == "audit_unavailable");
+        CHECK(fx.audit_log.rows.size() == 1); // the row that was tried
+        CHECK(fx.job(job).status == "running");
+        CHECK(fx.count_state(job, "pending") == 3);
+        CHECK(fx.ends.empty());
+    }
+    SECTION("the store cannot be read") {
+        fx.exec("ALTER TABLE file_search_job_store.jobs RENAME TO jobs_moved");
+        const auto cancelled = runner.cancel(job, "alice");
+        fx.exec("ALTER TABLE file_search_job_store.jobs_moved RENAME TO jobs");
+        REQUIRE_FALSE(cancelled.has_value());
+        CHECK(cancelled.error() == "unavailable");
+        CHECK(fx.audit_log.rows.empty());
+        CHECK(fx.job(job).status == "running");
+    }
+    SECTION("the administrator check cannot answer for a non-owner") {
+        fx.admin.insert_or_assign("bob", admin_unavailable());
+        const auto cancelled = runner.cancel(job, "bob");
+        REQUIRE_FALSE(cancelled.has_value());
+        CHECK(cancelled.error() == "unavailable");
+        CHECK(fx.audit_log.rows.empty());
+        CHECK(fx.job(job).status == "running");
+    }
+}
+
+TEST_CASE("FileSearchJobRunner cancel still ends a job that advanced from canary to running between "
+          "its read and its write",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(8)); // eight devices: a trial first
+    REQUIRE(fx.job(job).status == "canary");
+
+    // The tick advances the job after cancel read it as `canary` and before it wrote.
+    fx.audit_log.on_row = [&](const AuditEvent& row) {
+        if (row.action == "file_search_job.cancel" && row.result == "requested")
+            fx.exec("UPDATE file_search_job_store.jobs SET status = 'running' WHERE job_id = '" +
+                    job + "'");
+    };
+    const auto cancelled = runner.cancel(job, "alice");
+    REQUIRE(cancelled.has_value());
+    CHECK(cancelled->status == "cancelled");
+    CHECK(cancelled->changed);
+    CHECK(fx.job(job).status == "cancelled");
+    CHECK(fx.count_state(job, "unknown") == 8);
+}
+
+TEST_CASE("FileSearchJobRunner: after a cancel the tick claims nothing and a late answer is never "
+          "recorded",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+    runner.tick();
+    REQUIRE(fx.sent.size() == 3);
+    const std::vector<Sent> before = fx.sent;
+
+    REQUIRE(runner.cancel(job, "alice").has_value());
+    // A device answers after the cancel, under the execution id it was sent.
+    fx.answer(before.front().execution_id, ok_answer(match_rows(0, 2)));
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.sent.size() == 3);  // nothing more was claimed or sent
+    CHECK(fx.reads == 0);        // a cancelled job is not active, so nothing is read for it
+    CHECK(fx.in_flight() == 0);
+    for (const auto& d : fx.devices(job)) {
+        CHECK(d.state == "unknown");
+        CHECK(d.reason == "job_cancelled");
+        CHECK(d.matches == 0); // the answer was never recorded
+    }
+}
+
+TEST_CASE("FileSearchJobRunner cancel between a claim and its send: that one slice is sent, nothing "
+          "else is claimed, and its answer is never recorded",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+
+    // The dispatch fake runs after the claim has committed: the operator's cancel lands here.
+    std::optional<std::expected<FileSearchJobRunner::CancelResult, std::string>> cancelled;
+    fx.on_dispatch = [&](const Sent&) {
+        if (!cancelled)
+            cancelled = runner.cancel(job, "alice");
+        return delivered();
+    };
+    runner.tick();
+    REQUIRE(cancelled.has_value());
+    REQUIRE(cancelled->has_value());
+    CHECK((*cancelled)->status == "cancelled");
+    CHECK((*cancelled)->changed);
+
+    // That one slice was sent: its claim had committed. No other device of the job was claimed.
+    REQUIRE(fx.sent.size() == 1);
+    CHECK(fx.job(job).status == "cancelled");
+    CHECK(fx.count_state(job, "unknown") == 3);
+    CHECK(fx.count_state(job, "in_flight") == 0);
+    CHECK(fx.count_state(job, "pending") == 0);
+    CHECK(fx.in_flight() == 0);
+
+    // The next tick reads nothing for the job, and an answer stored under that execution id is
+    // never recorded.
+    fx.answer(fx.sent.front().execution_id, ok_answer(match_rows(0, 1)));
+    fx.reads = 0;
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.reads == 0);
+    CHECK(fx.sent.size() == 1);
+    for (const auto& d : fx.devices(job))
+        CHECK(d.matches == 0);
+}

@@ -145,6 +145,14 @@ public:
         std::string principal_class;
     };
 
+    /// What `cancel` answers: the job's status and reason after the call, and whether this call
+    /// changed it.
+    struct CancelResult {
+        std::string status;
+        std::string reason;
+        bool changed{false};
+    };
+
     /// What one tick reports about itself, once, when it ends.
     struct TickReport {
         /// Active jobs after the pass. nullopt = the store could not count them.
@@ -235,6 +243,31 @@ public:
     [[nodiscard]] std::expected<std::string, std::string>
     create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
            const std::string& creator, const Origin& origin = {});
+
+    /// Ends a job `cancelled`, or answers the status it already has. `actor` may cancel a job it
+    /// created, and an administrator (the stored role, `Deps::admin_for`) any job. A token on
+    /// refusal: `not_found` (no such job, or a job of another creator and an actor who is not an
+    /// administrator: the same answer for both), `audit_unavailable` (the `requested` row did not
+    /// persist, nothing changed) or `unavailable` (a store, the administrator check or the audit
+    /// sink could not answer). A job that has ended answers its stored status with `changed`
+    /// false and writes no row; an unknown id writes no row; a request by an actor who may not
+    /// cancel the job writes one `denied` row. An active job gets a `file_search_job.cancel` row
+    /// with result `requested` BEFORE it changes, and the end itself goes through `finish` (the
+    /// one guarded transition), so its devices that are still `pending` or `in_flight` become
+    /// `unknown` with reason `job_cancelled` and a `file_search_job.end` row follows.
+    ///
+    /// What cancel promises: it stops new CLAIMS. Once it has answered, no device of the job is
+    /// claimed again, because the claim statement of `claim_for_dispatch` requires an active job in
+    /// the same statement. A slice whose claim committed before the cancel may still be sent:
+    /// `admit` claims and sends one device at a time, so that is at most one slice per ticking
+    /// replica, and its device runs that one bounded read-only search. The answer of that slice,
+    /// and of every slice sent earlier, is never recorded: `finish_job` sweeps the device out of
+    /// `in_flight`, `record_answer` requires `in_flight`, and an ended job is not listed active.
+    /// There is no lock across a claim and its send, so nothing here says that nothing is sent
+    /// after `cancel` returns. Cancel is never fenced on the leader epoch: it is synchronous to
+    /// its caller and writes only through the guarded transition.
+    [[nodiscard]] std::expected<CancelResult, std::string>
+    cancel(const std::string& job_id, const std::string& actor, const Origin& origin = {});
 
     /// One scheduler cycle: a page of the active jobs from the resume point, one turn each,
     /// within the budget.

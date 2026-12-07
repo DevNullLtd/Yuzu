@@ -28,6 +28,7 @@ constexpr const CommandCapability& kSliceCapability =
 static_assert(kSliceCapability.action == "search", "a slice runs the search action");
 
 constexpr std::string_view kCreateVerb = "file_search_job.create";
+constexpr std::string_view kCancelVerb = "file_search_job.cancel";
 constexpr std::string_view kEndVerb = "file_search_job.end";
 /// The most bytes of any one caller-supplied text a row carries, before it is neutralised.
 constexpr std::size_t kAuditValueCap = 256;
@@ -281,6 +282,67 @@ void FileSearchJobRunner::audit_forensics_read(const FileSearchJobStore::JobRow&
     served.plugins.emplace(kSliceCapability.plugin);
     static_cast<void>(d_.audit(job_event(now, job.created_by, {}, kForensicsReadVerb, "success",
                                          job.job_id, served.detail(ForensicsSurface::kJob))));
+}
+
+std::expected<FileSearchJobRunner::CancelResult, std::string>
+FileSearchJobRunner::cancel(const std::string& job_id, const std::string& actor,
+                            const Origin& origin) {
+    const auto refuse = [](std::string_view token) { return std::unexpected(std::string(token)); };
+    if (!d_.audit || !d_.store || !d_.admin_for)
+        return refuse("unavailable");
+    const auto row = [&](std::string_view result, std::string_view reason) {
+        return job_event(d_.now_ms(), actor, origin, kCancelVerb, result, bounded_token(job_id),
+                         reason.empty() ? std::string() : "reason=" + ::yuzu::log_token(reason));
+    };
+    const auto is_active = [](const FileSearchJobStore::JobRow& job) {
+        return job.status == fsj::to_token(fsj::JobStatus::canary) ||
+               job.status == fsj::to_token(fsj::JobStatus::running);
+    };
+
+    // The owner's own job first. A job that is not the actor's reads as absent here, whether it is
+    // another creator's or does not exist; only an administrator may look further.
+    auto owned = d_.store->get_job_checked(job_id, actor);
+    if (!owned)
+        return refuse("unavailable");
+    std::optional<FileSearchJobStore::JobRow> job = std::move(*owned);
+    if (!job) {
+        const auto administrator = d_.admin_for(actor);
+        if (!administrator)
+            return refuse("unavailable");
+        if (!*administrator) {
+            // The same answer as an unknown id, with the refusal evidenced.
+            static_cast<void>(d_.audit(row("denied", "not_administrator")));
+            return refuse("not_found");
+        }
+        auto any = d_.store->get_job(job_id);
+        if (!any)
+            return refuse("unavailable");
+        job = std::move(*any);
+        if (!job)
+            return refuse("not_found"); // nothing was refused and nothing changes: no row
+    }
+    if (!is_active(*job))
+        return CancelResult{job->status, job->reason, false};
+
+    // Evidence first: no row, no change.
+    if (!d_.audit(row("requested", "")))
+        return refuse("audit_unavailable");
+    const std::int64_t now = d_.now_ms();
+    if (finish(*job, "cancelled", "cancelled", now))
+        return CancelResult{"cancelled", "cancelled", true};
+    // The guarded transition missed: another writer moved the job between the read and the write.
+    // Read it once more. An ended job answers as it stands; a job that advanced from `canary` to
+    // `running` in that moment is ended from its new status, once.
+    const auto again = d_.store->get_job(job_id);
+    if (again && *again) {
+        const FileSearchJobStore::JobRow& current = **again;
+        if (!is_active(current))
+            return CancelResult{current.status, current.reason, false};
+        if (finish(current, "cancelled", "cancelled", now))
+            return CancelResult{"cancelled", "cancelled", true};
+    }
+    static_cast<void>(d_.audit(row("failure", "unavailable")));
+    return refuse("unavailable");
 }
 
 bool FileSearchJobRunner::spent(const Pass& pass) const {

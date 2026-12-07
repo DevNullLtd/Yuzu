@@ -339,7 +339,8 @@ FileSearchJobStore::create_job(const JobRow& job, const std::vector<std::string>
 }
 
 std::expected<std::optional<FileSearchJobStore::JobRow>, std::string>
-FileSearchJobStore::get_job_checked(const std::string& job_id, const std::string& created_by) {
+FileSearchJobStore::read_one_job(const char* op, const std::string& job_id,
+                                 const std::string* created_by) {
     if (!open_) {
         note_degrade(Dir::read, kReasonNotOpen);
         return std::unexpected("file search job store not open");
@@ -349,16 +350,29 @@ FileSearchJobStore::get_job_checked(const std::string& job_id, const std::string
         note_degrade(Dir::read, kReasonPoolTimeout);
         return std::unexpected("pool acquire timeout");
     }
-    const std::string sql =
-        std::string("SELECT ") + kJobCols +
-        " FROM file_search_job_store.jobs WHERE job_id = $1 AND created_by = $2";
-    pg::PgResult res =
-        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{job_id, created_by});
-    if (!checked(Dir::read, "get_job_checked", res))
+    std::string sql = std::string("SELECT ") + kJobCols +
+                      " FROM file_search_job_store.jobs WHERE job_id = $1";
+    std::vector<std::string> params{job_id};
+    if (created_by != nullptr) {
+        sql += " AND created_by = $2";
+        params.push_back(*created_by);
+    }
+    pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), params);
+    if (!checked(Dir::read, op, res))
         return std::unexpected("query failed");
     if (PQntuples(res.get()) == 0)
         return std::optional<JobRow>{std::nullopt};
     return std::optional<JobRow>{read_job(res.get(), 0)};
+}
+
+std::expected<std::optional<FileSearchJobStore::JobRow>, std::string>
+FileSearchJobStore::get_job_checked(const std::string& job_id, const std::string& created_by) {
+    return read_one_job("get_job_checked", job_id, &created_by);
+}
+
+std::expected<std::optional<FileSearchJobStore::JobRow>, std::string>
+FileSearchJobStore::get_job(const std::string& job_id) {
+    return read_one_job("get_job", job_id, nullptr);
 }
 
 std::expected<std::vector<FileSearchJobStore::JobRow>, FileSearchJobStore::StoreReadError>

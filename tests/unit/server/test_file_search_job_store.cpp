@@ -227,6 +227,7 @@ TEST_CASE("FileSearchJobStore is not open on an unreachable database",
     CHECK_FALSE(store.is_open());
     CHECK(store.create_job(make_job("j"), {"a"}, {}) == CreateResult::error);
     CHECK_FALSE(store.get_job_checked("j", "alice").has_value()); // a fault, not a miss
+    CHECK_FALSE(store.get_job("j").has_value());
     const auto active = store.list_active();
     REQUIRE_FALSE(active.has_value()); // a fault, never "no jobs"
     CHECK(active.error() == FileSearchJobStore::StoreReadError::store_not_open);
@@ -270,7 +271,8 @@ TEST_CASE("FileSearchJobStore counts a closed store's reads and writes by reason
     (void)store.count_in_flight();
     (void)store.count_active();
     (void)store.get_job_checked("j", "alice");
-    CHECK(reads("store_not_open") == 8.0);
+    (void)store.get_job("j");
+    CHECK(reads("store_not_open") == 9.0);
 
     (void)store.create_job(make_job("j"), {"a"}, {});
     (void)store.claim_for_dispatch("j", "a", 0, "e", 1, {});
@@ -720,6 +722,45 @@ TEST_CASE("FileSearchJobStore: a device read that cannot run is nullopt and coun
     CHECK(all->size() == 2);
     CHECK(fx.store().count_in_flight() == 0);
     CHECK(query_errors() == 4.0);
+}
+
+TEST_CASE("FileSearchJobStore: the unscoped job read sees any creator's job, an absent job is an "
+          "empty answer and a fault is unexpected",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    REQUIRE(fx.store().create_job(make_job("j1", "alice"), {"a"}, {}) == CreateResult::created);
+
+    // The owner-scoped read hides another creator's job; the unscoped read does not.
+    const auto scoped = fx.store().get_job_checked("j1", "bob");
+    REQUIRE(scoped.has_value());
+    CHECK_FALSE(scoped->has_value());
+    const auto any = fx.store().get_job("j1");
+    REQUIRE(any.has_value());
+    REQUIRE(any->has_value());
+    CHECK((*any)->created_by == "alice");
+    CHECK((*any)->job_id == "j1");
+    CHECK((*any)->status == "canary");
+
+    // No such job is an engaged empty answer, never a fault.
+    const auto absent = fx.store().get_job("nope");
+    REQUIRE(absent.has_value());
+    CHECK_FALSE(absent->has_value());
+
+    // A store that cannot answer is `unexpected` and counted, never "no such job".
+    const auto query_errors = [&] {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                     {{"reason", "query_error"}})
+            .value();
+    };
+    fx.exec("ALTER TABLE file_search_job_store.jobs RENAME TO jobs_moved");
+    CHECK_FALSE(fx.store().get_job("j1").has_value());
+    CHECK(query_errors() == 1.0);
+    fx.exec("ALTER TABLE file_search_job_store.jobs_moved RENAME TO jobs");
+    CHECK(fx.store().get_job("j1").has_value());
+    CHECK(query_errors() == 1.0);
 }
 
 TEST_CASE("FileSearchJobStore: count_active counts the canary and running jobs only, and a fault is "
