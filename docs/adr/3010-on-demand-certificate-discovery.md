@@ -234,7 +234,7 @@ system drive. **The per-user profile directories of Windows and macOS are not re
 measured them under antivirus, cloud placeholders or consent prompts, so each is one coverage row,
 `not_attempted` with `user_dir_unmeasured`; Linux local-user NSS profiles are read (no placeholder or prompt
 exists there, and a network or autofs home is refused by the mount check). The tables are a starting point: the
-file counts and times per root on the lab hosts go in the pull request and any change is recorded in the pull request.
+file counts and times per root go in the pull request and any change is recorded in the pull request.
 
 **Candidates (D10b).** A name decides whether a file is opened (tier 1 read in full; tier 2, a file with no
 extension or a configuration or text extension, read in full only when its first 64 KiB hold a certificate or PKCS#7 PEM
@@ -426,7 +426,9 @@ every listing and read at a half duty cycle and ends the slice when the device s
 **Deadline sizing (#9610).** A POSIX page is one full pass of its directory. The walker's list deadline (20 seconds) plus a file's
 read deadline (30) fit the 60 second action budget (`static_assert`): a floor, not a proof, because a sniffed file read in more than
 one chunk makes three reads, each under its own deadline. What bounds a file is the three-tries rule of D10f. The list deadline is
-at least four times the worst healthy enumeration measured on the lab hosts.
+at least four times the worst healthy enumeration measured so far: a seeded directory of 1,000,000 entries listed with a warm cache took
+0.85 s at most (a local Mac host; 0.32 s on a local Linux lane, 0.41 s on a local Windows host; the README's Privileges table has each
+figure and its scope). The largest real directory on each host, a cold cache and the Windows 11 lab VMs are not yet measured.
 
 **Residuals.** Directory listings run on the agent's command thread under a cooperative deadline (ADR-3008 D7, #9401), and so does
 the read of the mount table, which has no deadline of its own: `/proc/self/mountinfo` through a size-capped no-follow read (up to
@@ -435,7 +437,9 @@ reads `inaccessible` with `read_failed` and no disk is walked, the bound the fil
 plan makes the same kind of call on the command thread, with no deadline and no pacing: `GetLogicalDrives` and `GetDriveTypeW` once
 per letter, the ProfileList registry enumeration (up to 512 subkeys) and one root-state open per profile record. The Windows plan prunes a profile directory only under the drive letter its path names and does not de-duplicate volumes, so a profile at `D:\Profiles\x` is excluded under D and read under E when E names the same volume; this is the profile half of the volume walked twice (D10), and #9681 tracks the root fix, which prunes and de-duplicates by directory or volume identity. A read
 the bounded content reader does not answer (it is busy with another call) is `partial` with `unreadable_file`, never a clean miss, and the next file is read; a file reached by two stages is
-reported by each; a slice is not a snapshot (D8). Antivirus and disk load are measured on the lab hosts.
+reported by each; a slice is not a snapshot (D8). Antivirus cost was measured once, on one local Windows host with real-time protection on (0.07 of one core over a walk of 452 seconds; the
+host excludes most Yuzu and build paths from Defender, so the figure understates a host with no exclusions). Disk load, the Windows 11 lab VMs,
+macOS as the root daemon and the RHEL family are not yet measured.
 
 ## Consequences
 
