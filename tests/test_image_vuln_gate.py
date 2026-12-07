@@ -3513,7 +3513,8 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
             m = RETAG.search(body)
             if m:
                 found.append(f"{wf} job {job} names a registry retag tool itself (`{m.group(0)}`); release tags "
-                             "move only through `image-publish.sh tag`, in a GATED_PUSH_JOBS job")
+                             "move only through `image-publish.sh tag`, in a GATED_PUSH_JOBS job (a job that retags something "
+                             "other than a release image needs a reviewed change to RETAG)")
     movers = {(wf, job) for wf, text in workflows.items()
               for job, body in jobs_of(text).items() if TAG_MOVER.search(body)}
     mention = (" (a mention in a step name or an echo counts as a call: reword it if the job moves no "
@@ -4479,11 +4480,22 @@ class WorkflowWiring(unittest.TestCase):
             for u in updates:
                 self.assertIn("--error-on=any", u, f"{name}: {u}")
 
+    @staticmethod
+    def unscanned_images(body, published):
+        """The published images that the security-scan job does not name, as a whole word, in at
+        least two of its `for img in` loops (the pull loop and the scan loop). A substring count
+        is not enough: yuzu-agent is inside yuzu-agent-chisel (rd8-1, #9726 governance)."""
+        loops = [set(loop.replace("\\", " ").split())
+                 for loop in re.findall(r"for img in ((?:[^;]|\\\n)*?); do", body)]
+        return sorted(n for n in published if sum(n in loop for loop in loops) < 2)
+
     def test_pre_release_scans_every_published_image(self):
         body = job_block(PRE_RELEASE.read_text(encoding="utf-8"), "security-scan")
         self.assertIn("scripts/ci/image-vuln-gate.sh", body)
-        for name in PUBLISHED:
-            self.assertGreaterEqual(body.count(name), 2, f"{name}: not pulled and scanned")
+        self.assertEqual(self.unscanned_images(body, PUBLISHED), [], "not pulled and scanned")
+        # A name that is only a prefix of scanned names is not scanned.
+        self.assertIn("yuzu-agent-chisel", body)
+        self.assertEqual(self.unscanned_images(body, PUBLISHED + ["yuzu-agent"]), ["yuzu-agent"])
 
     def test_gate_budget_fits_inside_every_job_that_runs_it(self):
         # G8P4-unhappy-path-1: the gate stops itself (with reports) before the
