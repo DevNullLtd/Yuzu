@@ -105,9 +105,10 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
             plan.push_back(ko::key_dir_source(std::move(id), std::move(kind), std::string(root), ko::kKeyDirDepth, admit, ssh, leg));
         }
     };
-    add_keys("linux:ssh:" + std::string(ko::kLinuxSshRoot), "machine", ko::kLinuxSshRoot, ko::ssh_machine_dir_admit, true);
+    // source ids: linux:ssh:<root> (kind machine) and linux:openpgp:<root> (kind trust), built like the p11-kit ids above
+    add_keys(std::string("linux:") + "ssh:" + std::string(ko::kLinuxSshRoot), "machine", ko::kLinuxSshRoot, ko::ssh_machine_dir_admit, true);
     for (const auto root : ko::kLinuxKeyringRoots)
-        add_keys("linux:openpgp:" + std::string(root), "trust", root, ko::keyring_dir_admit, false);
+        add_keys(std::string("linux:") + "openpgp:" + std::string(root), "trust", root, ko::keyring_dir_admit, false);
     return plan;
 }
 
