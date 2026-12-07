@@ -44,7 +44,7 @@ until `YUZU_PLUGIN_ABI_VERSION_MIN` itself moves past them.
 | 2 | KV-storage host API (persistent per-plugin SQLite) | 1 | No |
 | 3 | `sdk_version` diagnostic descriptor field | 1 | No |
 | 4 | Per-OS `YuzuActionDescriptor` capability-matrix fields (append-only; #2204) | 1 | No — a plugin built against ABI 1-3 still loads unchanged; only plugins that need the new fields must target ABI 4 |
-| 5 | Session bridge: session-action and session-collector tables and a storage-key list (append-only), the `yuzu_stream_*` and `yuzu_ctx_time_left_ms` host calls | 1 | No — a plugin built against ABI 1-4 still loads unchanged; only plugins that declare session work must target ABI 5 |
+| 5 | Session bridge: session-action and session-collector tables and a storage-key list (append-only), the `yuzu_stream_*` and `yuzu_ctx_time_left_ms` host calls | 1 | No — the agent loads a plugin built against ABI 1-4 as it is; only plugins that declare session work must target ABI 5 |
 
 `sdk/include/yuzu/plugin.h` is the source of truth for the current
 `YUZU_PLUGIN_ABI_VERSION` / `YUZU_PLUGIN_ABI_VERSION_MIN` values — this

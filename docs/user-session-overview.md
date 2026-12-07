@@ -273,7 +273,7 @@ permissions decide who can open it:
   survey answers go with that copy. The agent never reads it again, and the 30-day deletion covers
   only the live store. As read from the code, a copy is not removed because of its age, and the
   agent never removes one: each move adds a copy, and it stays until an administrator deletes it.
-  Delete copies that are no longer needed. This limit is accepted.
+  Delete copies once they are not needed. This limit is accepted.
 
 The exact rules and their other limits are in the engineering guide, [section 9](user-session-bridge.md#9-storage-capacity-and-retention),
 and the [agent privilege model](agent-privilege-model.md#filesystem-hierarchy).
@@ -337,23 +337,23 @@ Who may do what through Yuzu:
 |---|---|---|---|
 | The bridge itself (routing, helper, store) | Built | Planned, its own change | Planned, its own change |
 | Helper program and scheduled task | Built; the installer sets them up | Not built | Not built |
-| `notify` | Through the helper (balloon) | The older way; cannot reach a screen from a root service | The older way; needs a display the service often lacks |
-| `message_box`, `input`, `survey` (ask now) | Through the helper, native form | The older way, as above | The older way, as above |
+| `notify` | Through the helper (balloon) | The plugin's own leg (osascript); cannot reach a screen from a root service | The plugin's own leg (notify-send); needs a display the service often lacks |
+| `message_box`, `input`, `survey` (ask now) | Through the helper, native form | The plugin's own leg (osascript), as above | The plugin's own leg (zenity), as above |
 | Answer-later survey, `survey_result`, `survey_cancel` | Built | Planned | Planned |
 | `set_dnd` | Works | Works | Works |
 
-- **Built on Windows now:** the bridge and its helper, the native forms, answer-later surveys, result
+- **Built on Windows:** the bridge and its helper, the native forms, answer-later surveys, result
   and cancel, the installer step and `yuzu-agent --register-session-task` and
   `--unregister-session-task` for a manual install.
-- **The same on macOS and Linux:** their dialogs work exactly as before. Their bridge backends are
-  planned, each in its own change.
-- **Plugins using the bridge now:** `interaction`. Other plugins are not built. ADR-3003 names the
+- **macOS and Linux:** their dialogs run the plugin's own legs (osascript; zenity and
+  notify-send). Their bridge backends are planned, each in its own change.
+- **Plugins using the bridge:** `interaction`. Other plugins are not built. ADR-3003 names the
   macOS Wi-Fi scan and macOS location as possible users. The foreground-application usage plugin
   needs a helper that stays running, which this on-demand design does not give, and needs its own
   decision (#2744).
-- **Windows needs two things the installer puts there:** the task and `yuzu-session-helper.exe`. An
-  agent updated only by self-update is a mixed build and not a supported configuration: each
-  release's installer and archive carry that release's runtime and plugins (#8934).
+- **Windows needs two things the installer puts there:** the task and `yuzu-session-helper.exe`. Agent
+  self-update replaces only `yuzu-agent.exe` and places neither, so an agent must run the runtime and
+  plugins of its own release's installer or archive (#8934).
 
 ## 10. If it does not work
 
@@ -405,7 +405,7 @@ Known gaps, each tracked:
 
 | Issue | Gap |
 |---|---|
-| #8934 | Windows agents updated only by self-update are a mixed build, which is not a supported configuration. |
+| #8934 | Agent self-update places neither the task nor the helper; a Windows agent whose files come only from self-update answers `status\|not_reachable`. |
 | #8935 | A standing collector (one that watches continuously) needs an operator enable and disable and kept agent state. Not built. |
 | #8936 | `interaction` results sit entirely behind the global `Forensics:Read`; there is no per-action or per-group read. |
 | #8937 | Forms ignore presentation mode, screen sharing and quiet hours. Only Do Not Disturb holds one back. |

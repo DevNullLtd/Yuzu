@@ -10,9 +10,9 @@ and the review checklist; every bridge change updates both pages, or says in its
 not.
 
 Status: the bridge core, the wire, the helper loop and the Windows backend are built. Linux and macOS
-have no backend yet, so no plugin declares session work there and those legs are unchanged. Decision
-record: `docs/adr/3003-user-session-helper.md`, the Update of 2026-11-28 (it names the clauses this
-design supersedes). Bounded OS calls: `docs/adr/3008-bounded-os-calls-in-agent-core.md`.
+have no backend yet, so no plugin declares session work there and those legs do not use the bridge.
+Decision record: `docs/adr/3003-user-session-helper.md`, the Update of 2026-11-28 (it names the
+clauses this design supersedes). Bounded OS calls: `docs/adr/3008-bounded-os-calls-in-agent-core.md`.
 
 ## 1. What it is, and what it is not
 
@@ -61,7 +61,7 @@ What it is not:
 
 | Piece | Where | Role |
 |---|---|---|
-| ABI 5 descriptor tables | `sdk/include/yuzu/plugin.h` | A plugin's session actions, collectors and storage keys. Appended after the existing fields, so a plugin built against ABI 1-4 loads unchanged. |
+| ABI 5 descriptor tables | `sdk/include/yuzu/plugin.h` | A plugin's session actions, collectors and storage keys. Appended after the ABI 4 fields, so the agent loads a plugin built against ABI 1-4 as it is. |
 | Loader gate | `plugin_loader.cpp`, `session_bridge_route.hpp` | Reads the tables only when `abi_version >= 5`; rejects an invalid declaration (`invalid session declaration`); `load_listed` loads only named files, by hash. |
 | Routing | `agent.cpp` `route_execute`, `session_bridge_route.hpp` `decide_route` | The one caller of a plugin's `execute`. Sends a flagged action to the bridge, never to the plugin. The mode (`daemon` or `helper`) is an argument, never process state. |
 | Bridge | `session_bridge.{hpp,cpp}` | Fan-out call, survey creation, the stream owner thread, the store index, `survey_result` and `survey_cancel`, handle replay, the purge, shutdown. |
@@ -515,7 +515,7 @@ other OS has a bridge backend):
   aside file keeps the owner and ACL it had; a moved sidecar that passes the owner and link checks is
   given the protected DACL where the agent can set it. The agent never reads aside files, so the
   survey purge does not reach them. The agent never removes an aside set, so each move adds one: delete
-  a set (as an administrator) once it is no longer needed. The new store starts empty, without the
+  a set (as an administrator) once it is not needed. The new store starts empty, without the
   surveys the old one held.
 
 **A moved-aside copy keeps its survey answers (accepted limit).** The agent moves a store aside when
@@ -884,10 +884,10 @@ sized by ADR-3008 D6 from the worst healthy time over ten runs each.
   sign-in, a reboot with a survey open, and DPI scales other than the test host's (the layout
   function itself is checked at two scales).
 - **Not built:** a Linux or macOS backend; a scoped (per management group) `Forensics:Read` for
-  interaction results; any provision for an agent updated only by self-update (a mixed build, which is
-  not a supported configuration: a release's installer and archive carry that release's runtime and
-  plugins); an enable or disable trigger for standing collectors; quiet-hours and presentation-mode
-  awareness for forms.
+  interaction results; any provision for a Windows agent whose files come only from self-update (which
+  replaces only `yuzu-agent.exe` and places neither the task nor the helper, #8934; a supported agent
+  runs the runtime and plugins of its own release's installer or archive); an enable or disable
+  trigger for standing collectors; quiet-hours and presentation-mode awareness for forms.
 
 ## 16. Where the code is
 
