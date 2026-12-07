@@ -21068,8 +21068,9 @@ private:
                           "counter");
         metrics_.counter("yuzu_file_search_job_tick_errors_total");
         metrics_.describe("yuzu_file_search_job_creator_unavailable_total",
-                          "File search job ticks in which a creator's administrator role could "
-                          "not be read from the auth store; the job is held, not ended",
+                          "File search job creator administrator checks (a tick, or a create) in "
+                          "which the role could not be read from the auth store; a tick holds the "
+                          "job, a create is refused as unavailable",
                           "counter");
         metrics_.counter("yuzu_file_search_job_creator_unavailable_total");
         // The creator's CURRENT legacy admin role, read fresh and never cached (the read
@@ -21116,8 +21117,9 @@ private:
                             metrics_.counter("yuzu_file_search_job_creator_unavailable_total")
                                 .increment();
                             spdlog::warn("file_search_job_runner: creator '{}' could not be "
-                                         "verified ({}); its job is held this tick",
-                                         username, admin.error());
+                                         "verified ({}); a tick holds its job and a create is "
+                                         "refused as unavailable",
+                                         ::yuzu::log_token(username), admin.error());
                         }
                         return admin;
                     },

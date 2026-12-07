@@ -146,9 +146,21 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
         return refuse("forensics_read_required");
     if (decision == fsj::CreateDecision::confirmation_required)
         return refuse(fsj::to_token(decision));
+    // The creator must be an administrator now, as the tick requires it at every turn: a job a
+    // creator could not keep running is never stored. The same binding and the same three-state
+    // answer as the tick: an answer that could not be determined is retryable, never a denial.
+    if (!d_.admin_for)
+        return refuse("unavailable");
+    const auto administrator = d_.admin_for(creator);
+    if (!administrator)
+        return refuse("unavailable");
+    if (!*administrator)
+        return refuse("creator_not_administrator");
 
+    if (!d_.store || !d_.store->is_open())
+        return refuse("unavailable");
     const auto job_id = random_hex(8);
-    if (!d_.store || !job_id)
+    if (!job_id)
         return refuse("unavailable");
     FileSearchJobStore::JobRow job;
     job.job_id = *job_id;

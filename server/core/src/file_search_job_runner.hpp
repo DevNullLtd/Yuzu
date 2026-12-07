@@ -133,8 +133,9 @@ public:
             const std::string& execution_id, const DispatchCaller& caller)>
             dispatch;
         std::function<ForensicsVisibility(const std::string& username)> forensics_for;
-        /// The creator's CURRENT administrator role. true = an administrator; false = definitely
-        /// not (no such account, or another role); unexpected = the auth store could not answer.
+        /// The creator's CURRENT administrator role, asked by `create` and by every tick. true = an
+        /// administrator; false = definitely not (no such account, or another role); unexpected =
+        /// the auth store could not answer (`create` answers `unavailable`, a tick holds the job).
         std::function<std::expected<bool, std::string>(const std::string& username)> admin_for;
         /// nullopt = the response store could not be read.
         std::function<std::optional<ChunkRead>(const std::string& execution_id,
@@ -163,11 +164,15 @@ public:
 
     /// The job id, or a refusal token: `invalid_root`, `invalid_pattern`, `invalid_kinds`,
     /// `invalid_targets` (an id that cannot be written to an audit row), `empty_targets`,
-    /// `forensics_read_required`, `confirmation_required`, or `unavailable` (the
-    /// only retryable one). A refusal stores nothing and dispatches nothing. The shape of the
-    /// request is judged first and asks no authority.
-    /// `confirm` is the caller's explicit choice and is never inferred. `create` does not check
-    /// that the creator is an administrator: `tick` ends the job of a creator who is not one.
+    /// `forensics_read_required`, `confirmation_required`, `creator_not_administrator`, or
+    /// `unavailable` (the only retryable one: Forensics or administrator authority that could not be
+    /// determined, a store that is not open, no random id). A refusal stores nothing and dispatches
+    /// nothing. The shape of the request is judged first and asks no authority. The checks run in
+    /// this order: shape, targets, entitlement (Forensics), confirmation, administrator, store;
+    /// each refusal asks nothing after it.
+    /// `confirm` is the caller's explicit choice and is never inferred. `create` asks the same
+    /// `admin_for` as `tick`: a creator who is not an administrator is refused, and `tick` ends the
+    /// job of a creator who stops being one.
     [[nodiscard]] std::expected<std::string, std::string>
     create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
            const std::string& creator);

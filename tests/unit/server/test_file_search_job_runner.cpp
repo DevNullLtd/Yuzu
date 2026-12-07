@@ -443,9 +443,62 @@ TEST_CASE("FileSearchJobRunner create judges the request's shape first and asks 
     CHECK(refusal(spec(), {"agent-1", "agent-2\n"}) == "invalid_targets");
     CHECK(refusal(spec(), {"agent-1", std::string(yuzu::server::auth::kMaxAgentIdLength + 1, 'a')}) ==
           "invalid_targets");
-    // An empty id is dropped, as before; what is left is judged.
+    // An empty id is dropped; what is left is judged.
     CHECK(refusal(spec(), {"", ""}) == "empty_targets");
     CHECK(resolver_calls == 0);
+}
+
+TEST_CASE("FileSearchJobRunner create asks the administrator after the entitlement and the "
+          "confirmation, and only then the store",
+          "[file_search_job]") {
+    int admin_calls = 0;
+    AdminAnswer answer = true;
+    ForensicsVisibility visibility = granted();
+    // A store that cannot open: a request that passes every check can only end `unavailable`.
+    PgPool bad_pool{
+        {.conninfo = "host=/nonexistent/yuzu_test_no_such_dir port=1 connect_timeout=1", .size = 1}};
+    FileSearchJobStore closed{bad_pool};
+    REQUIRE_FALSE(closed.is_open());
+    FileSearchJobRunner::Deps deps{
+        .store = &closed,
+        .forensics_for = [&](const std::string&) { return visibility; },
+        .admin_for =
+            [&](const std::string&) {
+                ++admin_calls;
+                return answer;
+            },
+    };
+    FileSearchJobRunner runner{deps};
+    deps.admin_for = nullptr; // the same runner, with the administrator check unwired
+    FileSearchJobRunner unwired{deps};
+    const auto refusal = [&](FileSearchJobRunner& r, std::vector<std::string> ids, bool confirm) {
+        const auto made = r.create(spec(), std::move(ids), confirm, "alice");
+        return made ? std::string("(created)") : made.error();
+    };
+
+    // Every earlier refusal asks nothing after it.
+    CHECK(refusal(runner, {}, true) == "empty_targets");
+    visibility = denied();
+    CHECK(refusal(runner, agents(3), true) == "forensics_read_required");
+    visibility = unknown();
+    CHECK(refusal(runner, agents(3), true) == "unavailable");
+    visibility = granted();
+    CHECK(refusal(runner, agents(101), false) == "confirmation_required");
+    CHECK(admin_calls == 0);
+
+    // The administrator answer is three-state; a definite no is the tick's own token.
+    answer = false;
+    CHECK(refusal(runner, agents(3), false) == "creator_not_administrator");
+    CHECK(admin_calls == 1);
+    answer = admin_unavailable();
+    CHECK(refusal(runner, agents(3), false) == "unavailable");
+    CHECK(refusal(unwired, agents(3), false) == "unavailable");
+    CHECK(admin_calls == 2);
+
+    // An administrator with a store that is not open is refused as unavailable, never created.
+    answer = true;
+    CHECK(refusal(runner, agents(3), false) == "unavailable");
+    CHECK(admin_calls == 3);
 }
 
 TEST_CASE("read_slice_chunks reports an unreadable response store as nullopt",
@@ -476,6 +529,38 @@ TEST_CASE("FileSearchJobRunner create stores nothing for a request whose shape i
     CHECK(fx.store->list_active().value().empty());
     CHECK(fx.resolver_asked.empty());
     CHECK(fx.admin_asked.empty());
+    CHECK(fx.sent.empty());
+}
+
+TEST_CASE("FileSearchJobRunner create stores a job only for an administrator", "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+
+    fx.admin.insert_or_assign("alice", not_admin());
+    const auto refused = runner.create(spec(), agents(3), false, "alice");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == "creator_not_administrator");
+    CHECK(fx.admin_asked == std::vector<std::string>{"alice"});
+    CHECK(fx.store->list_active().value().empty());
+
+    fx.admin.insert_or_assign("alice", admin_unavailable());
+    const auto held = runner.create(spec(), agents(3), false, "alice");
+    REQUIRE_FALSE(held.has_value());
+    CHECK(held.error() == "unavailable");
+    CHECK(fx.store->list_active().value().empty());
+
+    // The administrator is asked after the Forensics grant and after the confirmation.
+    fx.admin_asked.clear();
+    fx.visibility.insert_or_assign("alice", denied());
+    CHECK(runner.create(spec(), agents(3), false, "alice").error() == "forensics_read_required");
+    fx.visibility.erase("alice");
+    CHECK(runner.create(spec(), agents(101), false, "alice").error() == "confirmation_required");
+    CHECK(fx.admin_asked.empty());
+
+    fx.admin.erase("alice");
+    const auto job = fx.create(runner, agents(3));
+    CHECK(fx.job(job).created_by == "alice");
+    CHECK(fx.admin_asked == std::vector<std::string>{"alice"});
     CHECK(fx.sent.empty());
 }
 
