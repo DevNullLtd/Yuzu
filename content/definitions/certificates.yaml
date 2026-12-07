@@ -869,8 +869,9 @@ metadata:
     reference: keystore_secret_ref names a secret configured for the certificates plugin, a reference
     and never a value, and the passwords tried on a keystore file under a machine root are that secret
     first when one is delivered, then none, the empty password and the Java default, each against the
-    integrity value or MAC (a PKCS#12 with no MAC: its first encrypted safe); a keystore under a
-    per-user profile directory is never tried with the secret. The row says which opened the file
+    integrity value or MAC (a PKCS#12 with no MAC: its first encrypted safe); a per-user profile root is
+    never given the secret (a home that sits below a machine root is also walked as that machine root).
+    The row says which opened the file
     (ks.opened_with: operator_password, no_password, empty_password, default_password or not_verified),
     never the password; a keystore the delivered secret opens does not say whether another candidate
     would also have opened it. Read-only:
@@ -978,7 +979,8 @@ spec:
           password itself is never a parameter, is never stored with the call and is not part of the
           cursor. The agent reads it once, on the execute thread, and tries it first on every keystore
           file under a machine root (then none, the empty password and the Java default); a keystore
-          under a per-user profile directory is never tried with it; a keystore it opens says
+          a per-user profile root is never given it (a home below a machine root is also walked as that
+          root); a keystore it opens says
           operator_password and never the password. The secret goes to every directly connected agent
           the dispatch reaches, and root on any of them can read it: name the devices with agent_ids and
           use a high-entropy secret that no other system uses. A call
