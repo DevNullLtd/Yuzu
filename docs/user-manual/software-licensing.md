@@ -204,8 +204,8 @@ enabling the SLE sources — deny-override wins).
   **audit-before-erase, fail-closed**: it records a durable
   `sle.agent.decommission|attempt` and refuses to erase if that evidence row cannot persist,
   then reports the per-store outcome. Because each store's delete now returns its committed
-  status, a store whose delete rolled back is reported `failed` (HTTP 500 — re-issue the
-  idempotent DELETE), never a false "decommissioned".
+  status, a store whose delete is not confirmed committed is reported `failed` (HTTP 500 — re-issue the
+  idempotent DELETE; "not confirmed committed" includes a COMMIT the database did not acknowledge, which may have landed), never a false "decommissioned".
 - **Stated gap:** there is **no row-level erasure API** — you cannot delete a single
   `user_ref` row while keeping the device's other rows. The knob-flip full-replace and the
   device-level decommission above are the erasure mechanisms shipped today; a targeted

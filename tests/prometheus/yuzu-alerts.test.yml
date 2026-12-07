@@ -13006,6 +13006,189 @@ tests:
           - labels: 'ALERTS{alertname="YuzuPgServerEncodingNotUtf8", alertstate="firing", job="yuzu", severity="warning"}'
             value: 1
 
+  # -- YuzuCollectionSettingsBootSweepFailed / YuzuCollectionSettingsSweepFailing (#7274) --------
+  #
+  # The boot rule reads the RAW counter on purpose: the boot pass runs before the listener opens,
+  # so the first scrape already reads the series at 1 and an increase() never sees a step. The
+  # runtime rule is increase() >= 3 over 1d per (instance, trigger). Mutation-checked with
+  # promtool 3.2.1 and 3.13.1: four mutants each turned at least one case red: the boot rule
+  # as increase(...[1h]) in place of the raw value, `> 0` in place of `>= 3` in the runtime rule,
+  # and a `[1d]` window of [1441m] and of [1439m] in the runtime rule. Those four were run against
+  # the runtime rule as it was BEFORE the group_delete would_wipe branch was added and were NOT
+  # re-run against the rewritten `... or ...` expression. Two mutants of the new branch were run
+  # with promtool 3.13.1 only (not 3.2.1) against cases 1 to 7: dropping the branch reddened case 7,
+  # and widening it from group_delete to all three request-path triggers reddened cases 6 and 7
+  # (their put_recheck would_wipe series fired the alert). One more mutant, `sum by` replaced with
+  # `max by` over the combined expression, was run with promtool 3.13.1 only against the eight
+  # collection settings cases (1 to 8, cut out of this file): it reddened case 8 alone.
+  # There is NO rule for yuzu_server_mgmt_group_member_write_fault_total: its reasons flip
+  # within one incident and the substrate alerts cover Postgres (docs/observability-conventions.md).
+
+  # SWEEP CASE 1 -- the boot series is already 1 at its FIRST sample (the pass ran before the first
+  # scrape): fires at once and keeps firing.
+  - interval: 1m
+    name: collection settings boot sweep failed with first sample 1 fires
+    input_series:
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="boot",result="failed"}'
+        values: "1x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsBootSweepFailed", alertstate="firing"}'
+        eval_time: 1m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuCollectionSettingsBootSweepFailed", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsBootSweepFailed", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuCollectionSettingsBootSweepFailed", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+
+  # SWEEP CASE 2 -- negative control: every boot result at 0 (a pre-seeded, never-failed series,
+  # including would_wipe) stays quiet for an hour.
+  - interval: 1m
+    name: collection settings boot sweep flat zero stays quiet
+    input_series:
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="boot",result="failed"}'
+        values: "0x60"
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="boot",result="would_wipe"}'
+        values: "0x60"
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="boot",result="ok"}'
+        values: "1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsBootSweepFailed", alertstate=~"firing|pending"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsBootSweepFailed", alertstate=~"firing|pending"}'
+        eval_time: 60m
+        exp_samples: []
+
+  # SWEEP CASE 3 -- would_wipe at boot (the pass REFUSED to reap): fires, and a boot `ok` on a
+  # different instance does not.
+  - interval: 1m
+    name: collection settings boot sweep would_wipe fires
+    input_series:
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="boot",result="would_wipe"}'
+        values: "0x5 1x30"
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s2",trigger="boot",result="ok"}'
+        values: "1x35"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsBootSweepFailed", alertstate=~"firing|pending"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsBootSweepFailed", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuCollectionSettingsBootSweepFailed", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+
+  # SWEEP CASE 4 -- runtime failures on group_delete step 0 -> 1 (61m), 2 (122m), 3 (183m). Two
+  # failures stay quiet, the third fires, and the alert ends at 1500m when the last 0 sample
+  # (60m) leaves the 1d window (1499m still sees it).
+  - interval: 1m
+    name: collection settings sweep failing needs three failures in a day
+    input_series:
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="group_delete",result="failed"}'
+        values: "0x60 1x60 2x60 3x1400"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate=~"firing|pending"}'
+        eval_time: 182m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate="firing"}'
+        eval_time: 183m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate="firing", instance="s1", trigger="group_delete", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate="firing"}'
+        eval_time: 1499m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate="firing", instance="s1", trigger="group_delete", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate=~"firing|pending"}'
+        eval_time: 1500m
+        exp_samples: []
+
+  # SWEEP CASE 5 -- the rule is per (instance, trigger): two failures on each of two triggers (four
+  # in all) stay quiet.
+  - interval: 1m
+    name: collection settings sweep failing is per trigger
+    input_series:
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="group_delete",result="failed"}'
+        values: "0x30 1x30 2x60"
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="put_recheck",result="failed"}'
+        values: "0x30 1x30 2x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate=~"firing|pending"}'
+        eval_time: 90m
+        exp_samples: []
+
+  # SWEEP CASE 6 -- the runtime rule never matches ok, capped, guard_declined, a put_recheck
+  # would_wipe (a targeted statement cannot report one, so the group_delete trigger alone is
+  # matched) or a boot failure however high they climb (a boot failure fires the BOOT rule only).
+  - interval: 1m
+    name: collection settings sweep failing ignores other results and the boot trigger
+    input_series:
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="group_delete",result="ok"}'
+        values: "0+1x120"
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="group_delete",result="capped"}'
+        values: "0+1x120"
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="put_recheck",result="guard_declined"}'
+        values: "0+1x120"
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="put_recheck",result="would_wipe"}'
+        values: "0+1x120"
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="boot",result="failed"}'
+        values: "0+1x120"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate=~"firing|pending"}'
+        eval_time: 120m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsBootSweepFailed", alertstate="firing"}'
+        eval_time: 120m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuCollectionSettingsBootSweepFailed", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+
+  # SWEEP CASE 7 -- a would_wipe at the group_delete trigger (the pass after a group delete
+  # REFUSED to reap) counts: two stay quiet, the third fires, per instance and trigger. A
+  # put_recheck would_wipe series climbing alongside on the same instance never fires it.
+  - interval: 1m
+    name: collection settings sweep failing counts group_delete would_wipe
+    input_series:
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="group_delete",result="would_wipe"}'
+        values: "0x60 1x60 2x60 3x60"
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="put_recheck",result="would_wipe"}'
+        values: "0+1x240"
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s2",trigger="put_recheck",result="would_wipe"}'
+        values: "0+1x240"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate=~"firing|pending"}'
+        eval_time: 122m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate="firing"}'
+        eval_time: 183m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate="firing", instance="s1", trigger="group_delete", severity="warning"}'
+            value: 1
+
+  # SWEEP CASE 8 -- failed and would_wipe at the SAME (instance, trigger) SUM: two failed passes
+  # (quiet at 90m) plus one declined pass at 120m make three, and the alert fires at 122m; neither
+  # result alone reaches three. A `max by` in place of `sum by` would stay quiet.
+  - interval: 1m
+    name: collection settings sweep failing sums failed and would_wipe on one trigger
+    input_series:
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="group_delete",result="failed"}'
+        values: "0x30 1x30 2x120"
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="group_delete",result="would_wipe"}'
+        values: "0x120 1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate=~"firing|pending"}'
+        eval_time: 90m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate="firing"}'
+        eval_time: 122m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate="firing", instance="s1", trigger="group_delete", severity="warning"}'
+            value: 1
+
   # -- HA WS-13 slice 13.7 (#7062): commands that never reached the gateway
   #    management plane. Behind a dead `--gateway-command-addr` node the
   #    only server-side signal was this counter rising (spike finding 5). ------

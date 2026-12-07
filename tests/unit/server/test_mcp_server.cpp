@@ -64378,7 +64378,7 @@ struct Sam35Settings {
                       .mgmt_store = &mgmt,
                       .plugin_config_store = &plugins,
                   });
-        ts.collection_settings_stores_for_test = {&store, &mgmt, &plugins};
+        ts.collection_settings_stores_for_test = yuzu::server::software_collection_settings_api::Stores{&store, &mgmt, &plugins, nullptr};
         ts.collection_settings_probe_for_test = probe;
         ts.scoped_perm_fn_for_test = scoped; // the effective read refuses without a scope gate
         ts.software_sync_runner_for_test = sync.runner();

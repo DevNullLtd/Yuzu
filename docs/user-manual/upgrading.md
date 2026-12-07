@@ -9162,6 +9162,29 @@ Before upgrading any component:
     from the same checkout depth, and identify a release build by its release notes and commit hash.
   - See [Guaranteed State](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only) and
     [Metrics](metrics.md#guardian-m1-health-stream-fleet-gauges).
+- [ ] **New Guardian Spark fault-counter fleet gauges (auto-on; seven new fleet gauge families on the server (five `{os}` families plus two sums), two server-health series (a counter and a gauge) and five new agent heartbeat tags, #7658):** on server upgrade, the server
+  publishes `yuzu_fleet_agents_guardian_health_probe_failures{os}`, `yuzu_fleet_agents_guardian_sweep_snapshot_failures{os}`,
+  `yuzu_fleet_agents_guardian_sweep_health_query_failures{os}`, `yuzu_fleet_agents_guardian_spark_fault_reporting{os}` and
+  `yuzu_fleet_agents_guardian_spark_fault_tag_rejected{os}`, plus the two fleet sums `yuzu_fleet_guardian_rules_skipped` and
+  `yuzu_fleet_guardian_rules_rebuilt_unhealthy`. It also publishes two server-health series for the sweep that feeds them: the counter
+  `yuzu_server_health_sweep_failures_total` and the gauge `yuzu_fleet_health_sweep_last_success_timestamp_seconds`.
+  - **What you will see on every fleet, including an all-legacy one.** The two `spark_fault` meta gauges publish **`0` for each `os` the
+    server has seen**: that `0` means no agent reports the fault tags, which is neither a sign that anything is wrong nor a measurement of
+    anything. The three `_failures` counts and the two volume sums stay **absent**: absent means not measured, never clean. A `0` count is
+    only reassuring when `yuzu_fleet_agents_guardian_spark_fault_reporting` is non-zero and close to the number of Spark-path agents you
+    expect. Read the Spark-path population from `yuzu_fleet_guardian_backend{backend="spark"}`. Read fleet-size coverage from
+    `yuzu_fleet_agents_by_os`, which has no `os="unknown"` series, so the `unknown` bucket of the new gauges has no match there. The
+    family is a diagnostic, not evidence that Guardian is enforcing.
+  - **No agent-upgrade effect today.** An agent ships the new `yuzu.guardian_*` tags only when `prefer_spark` is on and the Spark runtime is
+    wired, which no released agent does, so upgrading agents changes nothing on the wire and nothing about Guard detection or enforcement. The
+    tags carry no user, process or path identity. No alert rule ships with them.
+  - **Mixed versions.** An older server ignores the unknown tags and an older agent ships none, so either way the fleet reads as not measured.
+    Upgrading the **server first** is advisable, so the gauges exist when the first Spark-path agent reports, but it is not required.
+  - **Reading the rebuild line.** The counters also count delta pushes and the start-up re-arm, which do not log the rebuild line, so the
+    `Guardian: full_sync rebuilt` line (see [Reading the rebuild line](guaranteed-state.md#reading-the-rebuild-line-5719)) can be
+    absent for a counted event.
+  - See [Metrics](metrics.md#guardian-spark-fault-counter-fleet-gauges-7658) and
+    [Guaranteed State](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only).
 - [ ] **Changed agent signal handling (Linux/macOS):** graceful shutdown now runs
   on a dedicated watcher thread (fixes an abort/hang class on `SIGTERM`), and a
   **second** `SIGTERM`/`SIGINT` immediately hard-exits the agent (exit 1) —

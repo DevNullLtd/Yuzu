@@ -816,6 +816,7 @@ yuzu_server_core_lib = static_library(
     'src/api_token_store.cpp',
     'src/engine_principal_store.cpp',
     'src/access_review_grant_owner.cpp',
+    'src/collection_settings_orphan_owner.cpp', # #7274: ADR-0012 s3 owner reaping a deleted group's collection settings + history
     'src/access_review_model.cpp',
     'src/access_review_store.cpp',
     'src/session_store.cpp',
