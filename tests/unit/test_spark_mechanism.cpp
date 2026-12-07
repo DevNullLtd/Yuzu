@@ -34281,7 +34281,9 @@ TEST_CASE("Registry chain (real mechanism): a fire-converted periodic verificati
 //     count a shared signal can feed (`chain_signals`, `chain_verify_launched`,
 //     `chain_same_resync`, the synthetic fires) is asserted as a LOWER bound, or against another
 //     counter that moves with it; the counters nothing shared can feed (`notifications_consumed`,
-//     `verify_launched`, the admission counters of the ordinary lane) are exact;
+//     the admission counters of the ordinary lane) are exact, and `verify_launched` is exact as a
+//     COUNT but a shared signal can absorb a pulled periodic verification into an event one (counted
+//     in `chain_verify_launched`), so a wait on it needs the shared-signal guard (#9746);
 //   - the floor is shrunk with the `chain_floor` control (200 ms, or longer where a case needs a
 //     window it can observe); the interval is 86400 s where no periodic sample may run;
 //   - the verification worker is PARKED where a case must change the registry between a signal and
@@ -34913,7 +34915,7 @@ TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the
             // The recorded order holds for exactly ONE install. A signal on a SHARED chain node
             // (another job's write under HKCU\Software), counted at ANY time since the mechanism
             // was created (set-up or the `quiesced()` sleep included: its event verification is
-            // staged one floor later), can leave an arm in flight when the injection was set: it
+            // staged up to one floor later), can leave an arm in flight when the injection was set: it
             // installs a complete chain first (repoint, retire) and the sequence starts
             // differently (#9746). This case's own signal is the one sibling write, so the total is
             // 1 on a quiet box. Hook record first, then the signal count: a late signal can only
@@ -36805,12 +36807,17 @@ TEST_CASE("Registry chain (real mechanism): a transient degrade of a re-arm is r
         // (#9746). With no chain signal at all the pulled verification really did not launch: a
         // failure.
         if (!eventually([&] { return h.counters().verify_launched >= verify0 + 1; }, 6s)) {
-            const auto signals_seen = h.counters().chain_signals;
+            const auto seen = h.counters();
+            const auto signals_seen = seen.chain_signals;
             h.engine.stop();
             if (signals_seen != 0)
                 chain_inconclusive_skip("prompt repair, second failure: a shared-node signal arrived "
                                         "and absorbed the pulled verification");
-            FAIL("the pulled periodic verification never launched (chain_signals 0)");
+            FAIL("the pulled periodic verification never launched and no chain signal was counted "
+                 "(verify_launched "
+                 << seen.verify_launched << " vs base " << verify0 << ", chain_verify_launched "
+                 << seen.chain_verify_launched << ", chain_repair_pulls " << seen.chain_repair_pulls
+                 << ")");
         }
         const auto signals0 = h.counters().chain_signals;
         std::this_thread::sleep_for(1500ms);
