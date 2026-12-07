@@ -3365,6 +3365,147 @@ NOT_RELEASE_IMAGES = {
         "because its `tag` subcommand moves tags",
 }
 
+# A call of the release tag mover. Comment lines are already gone from a jobs_of()
+# body; a mention in an echo still counts as a call.
+TAG_MOVER = re.compile(r"\bimage-publish\.sh[\"']?\s+tag\b")
+CHECK_RELEASE_ARTIFACTS = ROOT / "scripts" / "check-release-artifacts.sh"
+
+
+def job_needs(body):
+    """The job names in a job body's `needs:`, in flow (`[a, b]`), scalar or block-list form."""
+    lines = [ln for ln in body.splitlines() if ln.strip()]
+    if not lines:
+        return set()
+    ind = min(len(ln) - len(ln.lstrip(" ")) for ln in lines)
+    for i, ln in enumerate(lines):
+        m = re.match(rf"^ {{{ind}}}needs:\s*(.*?)\s*(?:#.*)?$", ln)
+        if not m:
+            continue
+        value = m.group(1)
+        if value.startswith("["):
+            return {n.strip().strip("'\"") for n in value.strip("[]").split(",") if n.strip()}
+        if value:
+            return {value.strip("'\"")}
+        found = set()
+        for nxt in lines[i + 1:]:
+            item = re.match(rf"^ {{{ind},}}-\s*(\S+)", nxt)
+            if not item:
+                break
+            found.add(item.group(1).strip("'\""))
+        return found
+    return set()
+
+
+def matrix_images(body):
+    """The `image` values of a job's strategy matrix, in list or include form."""
+    m = re.search(r"^([ ]*)strategy:[ ]*$\n((?:\1[ ]+\S.*\n?)*)", body, re.M)
+    if not m:
+        return []
+    found = []
+    for value in re.findall(r"^\s*(?:-\s+)?image:\s*(\S.*?)\s*$", m.group(2), re.M):
+        if value.startswith("["):
+            found += [v.strip().strip("'\"") for v in value.strip("[]").split(",") if v.strip()]
+        else:
+            found.append(value.strip("'\""))
+    return found
+
+
+def bash_array(text, name):
+    """The quoted entries of a top-level bash array in a script."""
+    m = re.search(rf"^{name}=\((.*?)^\)", text, re.S | re.M)
+    if not m:
+        raise AssertionError(f"{name} not found")
+    return re.findall(r'^\s*"([^"]+)"', m.group(1), re.M)
+
+
+def release_publish_jobs(text, gated_push_jobs=None):
+    """(before, after): GATED_PUSH_JOBS's release.yml jobs, split by whether the job lists the
+    release job in its own `needs:` (after) or not (before)."""
+    jobs = jobs_of(text)
+    keys = GATED_PUSH_JOBS if gated_push_jobs is None else gated_push_jobs
+    gated = sorted(j for wf, j in keys if wf == "release.yml" and j in jobs)
+    after = [j for j in gated if "release" in job_needs(jobs[j])]
+    return [j for j in gated if j not in after], after
+
+
+def gated_image_names(body):
+    """The image names a publish job's gate step scans (its NAME:), one per matrix leg."""
+    gate = body.find("scripts/ci/image-vuln-gate.sh")
+    if gate == -1:
+        return []
+    step = body[body.rfind("- name:", 0, gate):body.find("- name:", gate)]
+    m = re.search(r"^[ ]*NAME:[ ]*(\S.*?)[ ]*$", step, re.M)
+    if not m:
+        return []
+    name = m.group(1)
+    if "${{ matrix.image }}" not in name:
+        return [name]
+    return [name.replace("${{ matrix.image }}", img) for img in matrix_images(body)]
+
+
+def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs=None, not_release_images=None):
+    """Why the hand-kept lists of release publish jobs and images disagree (empty: they agree).
+
+    workflows: {workflow file name: text}. Checks that GATED_PUSH_JOBS is exactly the jobs that
+    run `image-publish.sh tag` (so no tag-moving job can sit in NOT_RELEASE_IMAGES and escape the
+    order chain), that the release job needs every gated job that runs before it, that every gated
+    job that runs after it has a job attaching its gate report, and that check-release-artifacts.sh's
+    GATE_REPORT_IMAGES and SBOM_BASES name exactly the images the earlier jobs gate.
+    """
+    gated_keys = GATED_PUSH_JOBS if gated_push_jobs is None else gated_push_jobs
+    not_release = set(NOT_RELEASE_IMAGES if not_release_images is None else not_release_images)
+    found = []
+    movers = {(wf, job) for wf, text in workflows.items()
+              for job, body in jobs_of(text).items() if TAG_MOVER.search(body)}
+    for key in sorted(movers & not_release):
+        found.append(f"{key[0]} job {key[1]} runs `image-publish.sh tag` but is listed in NOT_RELEASE_IMAGES; "
+                     "a job that moves release tags belongs in GATED_PUSH_JOBS")
+    for key in sorted(movers - gated_keys - not_release):
+        found.append(f"{key[0]} job {key[1]} runs `image-publish.sh tag` but is not in GATED_PUSH_JOBS")
+    for key in sorted(gated_keys - movers):
+        found.append(f"{key[0]} job {key[1]} is in GATED_PUSH_JOBS but does not run `image-publish.sh tag`")
+
+    jobs = jobs_of(release_text)
+    if "release" not in jobs:
+        return found + ["release.yml has no release job"]
+    before, after = release_publish_jobs(release_text, gated_keys)
+    if not before:
+        found.append("no gated publish job runs before the release job")
+    rel_needs = job_needs(jobs["release"])
+    for job in before:
+        if job not in rel_needs:
+            found.append(f"the release job's needs: does not name {job}, a gated publish job that runs before it "
+                         f"(needs: {sorted(rel_needs)})")
+    if "docker-publish-agent-bundle" not in after:
+        found.append("docker-publish-agent-bundle must list the release job in its needs: (it is built from the "
+                     "published release)")
+    for job in after:
+        attach = [j for j, b in jobs.items()
+                  if j not in after and {"release", job} <= job_needs(b) and "gh release upload" in b]
+        if not attach:
+            found.append(f"{job} runs after the release job, but no job needs both release and {job} and "
+                         "attaches its gate report (gh release upload), as attach-bundle-gate-report does")
+
+    gated = []
+    for job in before:
+        names = gated_image_names(jobs[job])
+        if not names:
+            found.append(f"{job}: cannot read the image names its gate step scans (NAME:, matrix image)")
+        gated += names
+    try:
+        listed = bash_array(check_text, "GATE_REPORT_IMAGES")
+        sbom = bash_array(check_text, "SBOM_BASES")
+    except AssertionError as e:
+        return found + [f"check-release-artifacts.sh: {e}"]
+    if sorted(listed) != sorted(set(gated)) or len(listed) != len(set(listed)):
+        found.append(f"check-release-artifacts.sh's GATE_REPORT_IMAGES {sorted(listed)} is not the set of images "
+                     f"the publish jobs before the release gate {sorted(set(gated))}")
+    sbom_images = sorted(b[:-len("-image")] for b in sbom if b.endswith("-image"))
+    if sbom_images != sorted(set(gated)):
+        found.append(f"check-release-artifacts.sh's SBOM_BASES image entries {sbom_images} are not the images the "
+                     f"publish jobs before the release gate {sorted(set(gated))}")
+    return found
+
 
 GH_STUB = textwrap.dedent(
     """\
@@ -3775,6 +3916,78 @@ class WorkflowWiring(unittest.TestCase):
         stale = (GATED_PUSH_JOBS | set(NOT_RELEASE_IMAGES)) - found
         self.assertFalse(stale, f"listed as pushing, but no push marker found: {sorted(stale)}")
 
+    @staticmethod
+    def workflow_texts():
+        return {wf.name: wf.read_text(encoding="utf-8")
+                for wf in sorted((ROOT / ".github" / "workflows").glob("*.y*ml"))}
+
+    def test_the_publish_job_and_image_lists_agree(self):
+        # #9726: GATED_PUSH_JOBS, the release job's needs:, the attach job and
+        # check-release-artifacts.sh's image lists are kept by hand in four places.
+        self.assertEqual(publish_job_list_errors(self.workflow_texts(), RELEASE.read_text(encoding="utf-8"),
+                                                 CHECK_RELEASE_ARTIFACTS.read_text(encoding="utf-8")), [])
+        before, after = release_publish_jobs(RELEASE.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(before + after), sorted(j for _, j in GATED_PUSH_JOBS))
+
+    def test_a_disagreement_between_the_publish_lists_is_refused(self):
+        wfs = self.workflow_texts()
+        rel = wfs["release.yml"]
+        check = CHECK_RELEASE_ARTIFACTS.read_text(encoding="utf-8")
+        rel_needs = ("needs: [release-guard, build-linux, build-gateway, build-windows, build-macos, docker-publish, "
+                     "docker-publish-postgres, docker-publish-chisel]")
+        chisel_leg = ("          - image: agent\n            dockerfile: deploy/docker/Dockerfile.agent.chisel\n")
+        anchors = {rel_needs: rel, "needs: [release-guard, release]": rel,
+                   "needs: [release, docker-publish-agent-bundle]": rel, chisel_leg: rel,
+                   '  "yuzu-postgres"\n': check, '  "yuzu-agent-chisel-image"\n': check}
+        for anchor, text in anchors.items():
+            self.assertEqual(text.count(anchor), 1, anchor)
+        moved = ("release.yml", "docker-publish-postgres")
+        mutants = {
+            "release job stops needing a publish job": dict(
+                want="does not name docker-publish-chisel",
+                rel=rel.replace(rel_needs, rel_needs.replace(", docker-publish-chisel]", "]"))),
+            "release job needs: in block form, missing a job": dict(
+                want="does not name docker-publish-chisel",
+                rel=rel.replace(rel_needs, "needs:\n" + "".join(
+                    f"      - {n}\n" for n in ("release-guard", "build-linux", "build-gateway", "build-windows",
+                                             "build-macos", "docker-publish", "docker-publish-postgres")
+                ).rstrip("\n"))),
+            "the bundle stops needing the release job": dict(want="must list the release job", rel=rel.replace(
+                "needs: [release-guard, release]", "needs: [release-guard]")),
+            "no job attaches the bundle's gate report": dict(want="attaches its gate report", rel=rel.replace(
+                "needs: [release, docker-publish-agent-bundle]", "needs: [release]")),
+            "a new matrix leg with no gate-report entry": dict(want="GATE_REPORT_IMAGES", rel=rel.replace(
+                chisel_leg, chisel_leg + "          - image: extra\n            dockerfile: x\n")),
+            "GATE_REPORT_IMAGES drops an image": dict(
+                want="GATE_REPORT_IMAGES", check=check.replace('  "yuzu-postgres"\n', "", 1)),
+            "SBOM_BASES drops an image": dict(
+                want="SBOM_BASES image entries", check=check.replace('  "yuzu-agent-chisel-image"\n', "")),
+            "a tag mover listed as not a release image": dict(want="is listed in NOT_RELEASE_IMAGES", 
+                gated=GATED_PUSH_JOBS - {moved}, not_release={**NOT_RELEASE_IMAGES, moved: "why"}),
+            "a tag mover in no list": dict(want="but is not in GATED_PUSH_JOBS", gated=GATED_PUSH_JOBS - {moved}),
+            "a gated job that moves no tag": dict(
+                want="does not run `image-publish.sh tag`", gated=GATED_PUSH_JOBS | {("release.yml", "build-linux")}),
+            "a tag mover in another workflow": dict(want="new.yml job pub runs", wfs={**wfs, "new.yml": (
+                "on: push\njobs:\n  pub:\n    runs-on: x\n    steps:\n"
+                "      - run: exec scripts/ci/image-publish.sh tag \"$D\" \"$NAME\" 1\n")}),
+        }
+        for label, m in mutants.items():
+            with self.subTest(mutant=label):
+                r = m.get("rel", rel)
+                w = {**m.get("wfs", wfs), "release.yml": r}
+                if "rel" in m:
+                    self.assertNotEqual(r, rel)
+                if "check" in m:
+                    self.assertNotEqual(m["check"], check)
+                errs = publish_job_list_errors(w, r, m.get("check", check), m.get("gated"), m.get("not_release"))
+                self.assertTrue(any(m["want"] in e for e in errs), f"{label} survived: {errs}")
+
+    def test_job_needs_reads_each_yaml_form(self):
+        self.assertEqual(job_needs("    runs-on: x\n    needs: [a, 'b']\n"), {"a", "b"})
+        self.assertEqual(job_needs("    needs: release  # why\n    runs-on: x\n"), {"release"})
+        self.assertEqual(job_needs("    needs:\n      - a\n      - \"b\"\n    runs-on: x\n"), {"a", "b"})
+        self.assertEqual(job_needs("    runs-on: x\n    steps:\n      - needs: [z]\n"), set())
+
     def test_push_markers_find_the_shapes_that_push(self):
         for shape in ("          push: true", "          push: ${{ inputs.publish }}",
                       "          docker push \"$IMAGE\"", "            --push \\",
@@ -3877,7 +4090,7 @@ class WorkflowWiring(unittest.TestCase):
             self.assertNotRegex(body, r"\n\s+push: true\b", job)
             self.assertNotRegex(body, r"\n\s+tags: \$\{\{ steps\.meta\.outputs\.tags \}\}", job)
             self.assertNotRegex(body, r"docker push \"\$IMAGE\"", job)
-        for job in ("docker-publish", "docker-publish-postgres", "docker-publish-chisel"):
+        for job in release_publish_jobs(text)[0]:  # the gated jobs before the release job (#9726)
             body = job_block(text, job)
             self.assertRegex(body, r"\n\s+outputs: type=image,name=ghcr\.io/[^\n]*,push-by-digest=true,"
                                    r"name-canonical=true,push=true\n", job)
@@ -3907,6 +4120,8 @@ class WorkflowWiring(unittest.TestCase):
                  "docker-publish-postgres": "yuzu-postgres",
                  "docker-publish-chisel": "yuzu-${{ matrix.image }}-chisel",
                  "docker-publish-agent-bundle": "yuzu-agent-bundle-chisel"}
+        self.assertEqual(set(names), {j for _, j in GATED_PUSH_JOBS},
+                         "every gated push job needs its gate-report image name here (#9726)")
         for job, name in names.items():
             body = job_block(text, job)
             gate = body.find("scripts/ci/image-vuln-gate.sh")
@@ -4037,7 +4252,7 @@ class WorkflowWiring(unittest.TestCase):
     def test_big_tam_publish_jobs_hold_the_cache_lock_before_any_build(self):
         # G8-chaos-1: cache-prune skips a cache dir whose lock is held.
         text = RELEASE.read_text(encoding="utf-8")
-        for job in ("docker-publish", "docker-publish-postgres", "docker-publish-chisel"):
+        for job in release_publish_jobs(text)[0]:  # the gated jobs before the release job (#9726)
             body = job_block(text, job)
             lock = body.find("scripts/ci/buildcache-lock.sh hold")
             build = body.find("docker/build-push-action@")
@@ -4053,7 +4268,7 @@ class WorkflowWiring(unittest.TestCase):
         # served from an earlier release's cache and the image goes stale.
         text = RELEASE.read_text(encoding="utf-8")
         arg = "YUZU_PACKAGE_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}"
-        for job in ("docker-publish", "docker-publish-postgres", "docker-publish-chisel"):
+        for job in release_publish_jobs(text)[0]:  # the gated jobs before the release job (#9726)
             body = job_block(text, job)
             builds = body.count("docker/build-push-action@")
             self.assertGreaterEqual(builds, 2, job)

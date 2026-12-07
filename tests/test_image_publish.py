@@ -947,7 +947,10 @@ class Mutants(unittest.TestCase):
         append_check = "    stop_if_signalled\n    printf 'publish: %s\\n'"
         for needle in (traps, background, append_check):
             self.assertEqual(src.count(needle), 1, needle)
-        self.assertEqual(text.count("exec scripts/ci/image-publish.sh tag "), 4)
+        # One exec'd tag call per job that moves release tags (#9726: counted, not typed).
+        tag_jobs = release_tag_jobs(text)
+        self.assertTrue(tag_jobs)
+        self.assertEqual(text.count("exec scripts/ci/image-publish.sh tag "), len(tag_jobs))
         mutants = {
             "the script ignores the signal": (None, {"image-publish.sh": src.replace(traps, "")}),
             "registry calls in the foreground": (None, {"image-publish.sh": src.replace(background, foreground)}),
@@ -1022,6 +1025,20 @@ SBOM_EDIT_ORDER = {
     # No yuzu-server in the postgres image: no augment step.
     "docker-publish-postgres": ["signed-attested", "mark-image", "upload", "recheck", "tag"],
 }
+# The jobs whose SBOM gets the yuzu-server component added (#9726: derived, not typed again).
+AUGMENTED_JOBS = [job for job, order in SBOM_EDIT_ORDER.items() if "augment" in order]
+TAG_MOVER = re.compile(r"\bimage-publish\.sh[\"']?\s+tag\b")
+
+
+def release_tag_jobs(text):
+    """{job: its needs} for each release.yml job with a step that runs `image-publish.sh tag`."""
+    found = {}
+    for job, spec in yaml.safe_load(text)["jobs"].items():
+        steps = spec.get("steps") if isinstance(spec, dict) else None
+        if any(isinstance(st, dict) and TAG_MOVER.search(str(st.get("run", ""))) for st in steps or []):
+            needs = spec.get("needs", [])
+            found[job] = {needs} if isinstance(needs, str) else set(needs)
+    return found
 
 
 def sbom_edit_order_errors(text, job):
@@ -1066,10 +1083,19 @@ class SbomEditOrder(unittest.TestCase):
             with self.subTest(job=job):
                 self.assertEqual(sbom_edit_order_errors(text, job), [])
 
+    def test_every_publish_job_before_the_release_is_listed(self):
+        # #9726: a job that moves release tags and runs before the release job
+        # publishes an SBOM the release attaches, so it must keep the order too.
+        before = {job for job, needs in release_tag_jobs(RELEASE.read_text(encoding="utf-8")).items()
+                  if "release" not in needs}
+        self.assertTrue(before)
+        self.assertEqual(set(SBOM_EDIT_ORDER), before)
+        self.assertTrue(AUGMENTED_JOBS)
+
     def test_reorders_are_refused(self):
         text = RELEASE.read_text(encoding="utf-8")
         mutants = []
-        for job in ("docker-publish", "docker-publish-chisel"):
+        for job in AUGMENTED_JOBS:
             mutants += [
                 (job, "augment before signed-attested", move_step(text, job, "augment", "signed-attested", False)),
                 (job, "augment after the SBOM upload", move_step(text, job, "augment", "upload", True)),
@@ -1108,7 +1134,7 @@ class SbomEditOrder(unittest.TestCase):
 
     def test_a_dropped_or_added_augment_is_refused(self):
         text = RELEASE.read_text(encoding="utf-8")
-        for job in ("docker-publish", "docker-publish-chisel"):
+        for job in AUGMENTED_JOBS:
             lines, blocks, roles = _job_blocks(text, job)
             s, e = blocks[roles.index("augment", roles.index("gate"))]
             with self.subTest(job=job, mutant="dropped"):

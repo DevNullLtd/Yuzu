@@ -631,19 +631,19 @@ def tag_mover_problems(name, doc):
     return found
 
 
-# Where else a new published image must be listed. Nothing checks that the release job's `needs:`
-# names every publish job that runs before it (the #5242 class of gap), so the refusal names the
-# lists rather than relying on a later failure. A job that runs after the release job (as
-# docker-publish-agent-bundle does) needs other entries, so the refusal says which case is which.
+# Where else a new published image must be listed. tests/test_image_vuln_gate.py
+# (publish_job_list_errors) and tests/test_image_publish.py check these lists against release.yml
+# (#9726), but the refusal names them so the author need not wait for those failures. A job that runs
+# after the release job (as docker-publish-agent-bundle does) needs other entries, so the refusal
+# says which case is which.
 NEW_IMAGE_LISTS = (
-    "A new published image also needs these changes: raise tests/test_image_publish.py's count of "
-    "`image-publish.sh tag` calls, and check the hard-coded job lists in tests/test_image_publish.py, "
-    "tests/test_image_vuln_gate.py and tests/test_release_agent_only.py. If its job runs before the release "
-    "job, add the job to the release job's `needs:` (no test checks that it names every publish job), and "
-    "add entries to scripts/check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES and to "
-    "tests/test_image_publish.py's SBOM_EDIT_ORDER. If its job lists the release job in its own `needs:`, "
-    "as docker-publish-agent-bundle does, it has none of those entries and cannot be in the release job's "
-    "`needs:`; a job like attach-bundle-gate-report attaches its gate report instead")
+    "A new published image also needs entries in other lists, and tests/test_image_vuln_gate.py and "
+    "tests/test_image_publish.py fail until they agree: its gate step's image name in "
+    "tests/test_image_vuln_gate.py's gate-report evidence test and, if its job runs before the release job, "
+    "the release job's `needs:`, scripts/check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES, "
+    "and tests/test_image_publish.py's SBOM_EDIT_ORDER. If its job lists the release job in its own "
+    "`needs:`, as docker-publish-agent-bundle does, it has none of those last entries and cannot be in the "
+    "release job's `needs:`; a job like attach-bundle-gate-report attaches its gate report instead")
 
 
 def problems(texts):
@@ -970,16 +970,13 @@ class SelfTest(unittest.TestCase):
         # Hard-coded in full, so any edit to NEW_IMAGE_LISTS must be repeated here: the case above
         # pins only that the refusal carries the constant, whatever it says.
         self.assertEqual(NEW_IMAGE_LISTS, (
-            "A new published image also needs these changes: raise tests/test_image_publish.py's count of "
-            "`image-publish.sh tag` calls, and check the hard-coded job lists in "
-            "tests/test_image_publish.py, tests/test_image_vuln_gate.py and "
-            "tests/test_release_agent_only.py. If its job runs before the release job, add the job to the "
-            "release job's `needs:` (no test checks that it names every publish job), and add entries to "
-            "scripts/check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES and to "
-            "tests/test_image_publish.py's SBOM_EDIT_ORDER. If its job lists the release job in its own "
-            "`needs:`, as docker-publish-agent-bundle does, it has none of those entries and cannot be in "
-            "the release job's `needs:`; a job like attach-bundle-gate-report attaches its gate report "
-            "instead"))
+            "A new published image also needs entries in other lists, and tests/test_image_vuln_gate.py and "
+            "tests/test_image_publish.py fail until they agree: its gate step's image name in "
+            "tests/test_image_vuln_gate.py's gate-report evidence test and, if its job runs before the release job, "
+            "the release job's `needs:`, scripts/check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES, "
+            "and tests/test_image_publish.py's SBOM_EDIT_ORDER. If its job lists the release job in its own "
+            "`needs:`, as docker-publish-agent-bundle does, it has none of those last entries and cannot be in the "
+            "release job's `needs:`; a job like attach-bundle-gate-report attaches its gate report instead"))
         # Hard-coded, so dropping an entry from ODD_CHARS fails here instead of
         # silently dropping its case too.
         self.assertEqual(sorted(ODD_CHARS.values()), ["U+0085", "U+2028", "U+2029", "U+FEFF"])

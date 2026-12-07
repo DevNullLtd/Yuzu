@@ -281,12 +281,19 @@ def problems(release: str, check: str, bundle: str) -> list:
 
     # 4b. docker-publish waits for the agent builds, so a failed Windows/macOS
     # packaging step cannot leave pushed images with no GitHub Release (UP-12).
-    for pub in ("docker-publish", "docker-publish-chisel", "docker-publish-postgres"):
-        try:
-            dp = job_block(release, pub)
-        except AssertionError as e:
-            found.append(str(e))
-            continue
+    # The publish jobs are every job that moves release tags and does not itself
+    # wait for the release job (#9726: found in release.yml, not typed here).
+    pubs = []
+    for name in re.findall(r"^  ([a-z0-9-]+):\n", release, re.M):
+        body = job_block(release, name)
+        m = re.search(r"^    needs:\s*\[([^\]]*)\]", body, re.M)
+        needs = {n.strip() for n in m.group(1).split(",")} if m else set()
+        if re.search(r"\bimage-publish\.sh[\"']?\s+tag\b", code_lines(body)) and "release" not in needs:
+            pubs.append(name)
+    if not pubs:
+        found.append("release.yml: no job before the release job runs `image-publish.sh tag`")
+    for pub in pubs:
+        dp = job_block(release, pub)
         m = re.search(r"^    needs:\s*\[([^\]]*)\]", dp, re.M)
         dp_needs = {n.strip() for n in m.group(1).split(",")} if m else set()
         for dep in ("build-linux", "build-gateway", "build-windows", "build-macos"):
@@ -335,6 +342,8 @@ class ReleaseAgentOnly(unittest.TestCase):
             "chisel stops waiting for windows": ("release", "needs: [release-guard, build-linux, build-gateway, build-windows, build-macos]\n    runs-on: [self-hosted, Linux, X64, yuzu-bigtam-linux]\n    # Job-level", "needs: [release-guard, build-linux, build-gateway, build-macos]\n    runs-on: [self-hosted, Linux, X64, yuzu-bigtam-linux]\n    # Job-level"),
             "postgres stops waiting for windows": ("release", 'name: "Publish postgres image"\n    needs: [release-guard, build-linux, build-gateway, build-windows, build-macos]', 'name: "Publish postgres image"\n    needs: [release-guard, build-linux, build-gateway, build-macos]'),
             "postgres stops waiting for linux": ("release", 'name: "Publish postgres image"\n    needs: [release-guard, build-linux, build-gateway, build-windows, build-macos]', 'name: "Publish postgres image"\n    needs: [release-guard, build-gateway, build-windows, build-macos]'),
+            # #9726: a new publish job is found by its tag call, not by a typed list.
+            "a new publish job that does not wait for the builds": ("release", "\n  release:\n", "\n  docker-publish-new:\n    needs: [release-guard]\n    runs-on: ubuntu-24.04\n    steps:\n      - run: exec scripts/ci/image-publish.sh tag \"$D\" \"$NAME\" 1\n\n  release:\n"),
             "postgres stops waiting for gateway": ("release", 'name: "Publish postgres image"\n    needs: [release-guard, build-linux, build-gateway, build-windows, build-macos]', 'name: "Publish postgres image"\n    needs: [release-guard, build-linux, build-windows, build-macos]'),
             "windows server flag dropped": ("release", "-Dbuild_tests=false `\n            -Dserver=disabled", "-Dbuild_tests=false"),
             "macos server flag dropped": ("release", "            -Dserver=disabled \\\n            -Db_lto=true", "            -Db_lto=true"),
