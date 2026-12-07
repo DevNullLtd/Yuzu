@@ -583,7 +583,9 @@ int main(int argc, char* argv[]) {
 
     app.add_option("--spark-registry-path-verify-interval",
                    cfg.spark_registry_path_verify_interval_s,
-                   "Windows only (accepted and ignored elsewhere): how often, in seconds, the "
+                   "Windows only (accepted and ignored elsewhere; the Registry spark is not "
+                   "enabled in any shipped agent today: no Registry spark watch is armed, so "
+                   "this setting currently changes nothing): how often, in seconds, the "
                    "Registry spark checks each watched key for a parent that was renamed "
                    "away (otherwise the watch stays healthy and silent). 0 (default) = OFF. "
                    "Each check re-opens the key by path, duplicates the held handle and reads "
@@ -599,8 +601,19 @@ int main(int argc, char* argv[]) {
                    "establishment, re-arm and retry of a non-root Target watch whose first "
                    "name read succeeds also opens the key a second time to confirm its name "
                    "(derived, not measured: one more event, four with Handle Manipulation "
-                   "on); with it off there is no second open. Leave it at 0 where SACLs "
-                   "audit object access. 1..4 is raised to 5; maximum 86400. Boot-time "
+                   "on); with it off there is no second open. A positive value also arms "
+                   "the ancestor event chain (not for HKCR watches or root keys): a "
+                   "name-only change notification on each ancestor of the path that can "
+                   "be opened and registered, so a rename away and back CAN be noticed "
+                   "through those ancestors (a partial chain and a spent wait are not "
+                   "covered; see guaranteed-state.md); it adds up to K-1 opens (K path "
+                   "components) at every establishment, re-arm, retry, event verification "
+                   "and fire of the watched key, and at the periodic check of an "
+                   "Ancestor-mode or partial-chain watch, up to one event verification "
+                   "per watch per 5 seconds whatever the interval; its Security-log cost "
+                   "on audited keys is not measured; there is no switch for the chain "
+                   "alone (0 turns it off with the check). Leave it at 0 "
+                   "where SACLs audit object access. 1..4 is raised to 5; maximum 86400. Boot-time "
                    "only; rollback is to unset it or set 0 and restart (nothing persists). "
                    "Env: YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL.")
         ->default_val(0)
