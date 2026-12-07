@@ -279,43 +279,6 @@ std::string platform_display_name(std::string_view agent_os) {
     return agent_os.empty() ? std::string{"unknown"} : std::string{agent_os};
 }
 
-// One push is one gRPC message, and the agent receives under the 4 MiB default (it sets no larger
-// limit). Each rule is bounded (64 KiB of structured spec), but nothing bounded their SUM, so about
-// sixty maximal rules in one scope made a push the agent could not take, and every agent in that
-// scope then received nothing from this push (SG-5 governance, G8-ch-1). The rules that do not fit
-// in the budget are left out, in order, from the END of the list, counted and logged, rather than
-// sending a push that is refused whole. The agent's own reaction to an over-limit message was
-// not measured.
-namespace {
-void enforce_push_byte_budget(::yuzu::guardian::v1::GuaranteedStatePush& push,
-                              ::yuzu::MetricsRegistry* metrics) {
-    if (push.ByteSizeLong() <= kGuardianPushByteBudget)
-        return;
-    std::vector<::yuzu::guardian::v1::GuaranteedStateRule> rules(push.rules().begin(),
-                                                                 push.rules().end());
-    push.clear_rules();
-    std::size_t used = push.ByteSizeLong();
-    std::size_t kept = 0;
-    for (const auto& r : rules) {
-        // A repeated message field costs its length plus a one-byte tag and a length varint of at
-        // most five bytes.
-        const std::size_t cost = r.ByteSizeLong() + 6;
-        if (used + cost > kGuardianPushByteBudget)
-            break;
-        used += cost;
-        *push.add_rules() = r;
-        ++kept;
-    }
-    const std::size_t dropped = rules.size() - kept;
-    if (metrics)
-        metrics->counter("yuzu_guardian_push_rule_excluded_total", {{"reason", "push_too_large"}})
-            .increment(static_cast<double>(dropped));
-    spdlog::error("Guardian push: {} of {} rules left out of this push because it would exceed the "
-                  "{}-byte budget; delete or shorten rules in this scope to restore delivery",
-                  dropped, rules.size(), kGuardianPushByteBudget);
-}
-} // namespace
-
 ::yuzu::guardian::v1::GuaranteedStatePush
 build_agent_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_view agent_os,
                  const std::function<bool(const std::string& scope_expr)>& in_scope,
@@ -447,7 +410,6 @@ build_agent_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_v
         if (spec.contains("remediation"))
             fill_block(r->mutable_remediation(), spec["remediation"]);
     }
-    enforce_push_byte_budget(push, metrics);
     return push;
 }
 

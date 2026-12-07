@@ -1257,6 +1257,8 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
         updated.name = get("name");
         if (updated.name.empty())
             return fail(400, "Name is required.");
+        if (updated.name.size() > guardian::kRuleNameMaxBytes)
+            return fail(400, std::string(guardian::kRuleNameText) + ".");
     }
     if (req.has_param("enabled")) {
         // Closed 0/1: any other value must not silently disable an enforcing Guard.
@@ -1377,6 +1379,8 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     const std::string name = get("name");
     if (name.empty())
         return fail("Name is required.");
+    if (name.size() > guardian::kRuleNameMaxBytes)
+        return fail(std::string(guardian::kRuleNameText) + ".");
     // One "Mode" control (Watch | Enforce) replaces the old enforcement-mode +
     // remediation-action pair. Watch = observe & alert (no write-back); Enforce =
     // auto-remediate. The dashboard speaks "Watch"; the stored enforcement_mode

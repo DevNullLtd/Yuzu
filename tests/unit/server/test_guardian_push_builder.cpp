@@ -1466,40 +1466,6 @@ TEST_CASE("push_scope_is_fleet_wide: only an empty scope is fleet-wide; an expre
     CHECK_FALSE(guardian::push_scope_is_fleet_wide("   "));
 }
 
-TEST_CASE("build_agent_push: rules past the push byte budget are left out, counted, in order",
-          "[guardian_push_builder][sg5]") {
-    yuzu::MetricsRegistry metrics;
-    // Each rule carries ~60 KiB of one param, the most one rule may hold; 70 of them are far over
-    // the 3.5 MiB budget (about 4.1 MiB).
-    std::vector<GuaranteedStateRuleRow> rules;
-    for (int i = 0; i < 70; ++i) {
-        auto r = row("big-" + std::to_string(1000 + i), "windows", "");
-        r.spec_json = std::string(R"({"spark":{"type":"registry-change","params":{"note":")") +
-                      std::string(60000, 'a') +
-                      R"("}},"assertion":{"type":"registry-value-equals","params":{}},)"
-                      R"("remediation":{"type":"alert-only"}})";
-        rules.push_back(std::move(r));
-    }
-    auto push = guardian::build_agent_push(rules, "windows", always_in_scope, true, 1, &metrics);
-    CHECK(push.ByteSizeLong() <= guardian::kGuardianPushByteBudget);
-    REQUIRE(push.rules_size() > 0);
-    REQUIRE(push.rules_size() < 70);
-    // The kept rules are the leading ones, in order.
-    for (int i = 0; i < push.rules_size(); ++i)
-        CHECK(push.rules(i).rule_id() == "big-" + std::to_string(1000 + i));
-    CHECK(metrics
-              .counter("yuzu_guardian_push_rule_excluded_total", {{"reason", "push_too_large"}})
-              .value() == static_cast<double>(70 - push.rules_size()));
-
-    // A push under the budget is untouched and counts nothing.
-    yuzu::MetricsRegistry quiet;
-    auto small = guardian::build_agent_push({row("a", "windows", ""), row("b", "windows", "")},
-                                            "windows", always_in_scope, true, 1, &quiet);
-    CHECK(small.rules_size() == 2);
-    CHECK(quiet.counter("yuzu_guardian_push_rule_excluded_total", {{"reason", "push_too_large"}})
-              .value() == 0.0);
-}
-
 TEST_CASE("build_agent_push: an enabled rule no agent can arm is delivered and counted",
           "[guardian_push_builder][sg5]") {
     yuzu::MetricsRegistry metrics;

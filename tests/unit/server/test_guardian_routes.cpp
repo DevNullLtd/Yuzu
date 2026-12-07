@@ -2594,3 +2594,16 @@ TEST_CASE("a decommissioned device leaves the Guardian overview, the guard views
         CHECK(left->empty());
     }
 }
+
+TEST_CASE("dashboard guard create refuses a name over 256 bytes and stores nothing",
+          "[pg][guardian_routes][guard][create][sg5]") {
+    Harness h;
+    const std::string huge(257, 'n');
+    auto res = h.sink.dispatch("POST", "/fragments/guardian/guards?name=" + huge, /*body=*/"",
+                               "application/x-www-form-urlencoded");
+    REQUIRE(res != nullptr);
+    CHECK(res->body.find("name must be at most 256 bytes") != std::string::npos);
+    auto rules = h.store->list_rules();
+    REQUIRE(rules.has_value());
+    CHECK(rules->empty());
+}
