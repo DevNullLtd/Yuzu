@@ -1831,6 +1831,26 @@ TEST_CASE("scan parser: the de-armor buffer and the file buffer are zero after a
     CHECK(all_zero(bytes));
 }
 
+TEST_CASE("scan parser: an armored block that opens with a marker packet is read, and a private key under an admitted name emits nothing",
+          "[certificates_scan][openpgp][ssh]") {
+    // CONSTRUCTED: the binary export of Alice's key behind a tag 10 marker packet, armored without a CRC line
+    const std::string alice(reinterpret_cast<const char*>(sfx::kAlice.binary.data()), sfx::kAlice.binary.size());
+    const std::string marker{'\xCA', '\x03', 'P', 'G', 'P'};
+    const std::string b64 = yuzu::shared::base64_encode(marker + alice);
+    std::string armored = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n";
+    for (std::size_t at = 0; at < b64.size(); at += 64)
+        armored += b64.substr(at, 64) + "\n";
+    armored += "-----END PGP PUBLIC KEY BLOCK-----\n";
+    std::string scratch;
+    const auto parsed = yuzu::certificates_ssh_openpgp::parse_openpgp_file(armored, false, scratch);
+    CHECK(parsed.objects.size() == 1);
+    CHECK(parsed.gaps.empty());
+    // a private key saved as `x.pub` is read whole and run through the line grammar: no object, no row text
+    std::string private_key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n-----END OPENSSH PRIVATE KEY-----\n";
+    const auto by_name = yuzu::certificates_ssh_openpgp::parse_key_file("x.pub", private_key, yuzu::certificates_ssh_openpgp::KeyFormat::ssh, true);
+    CHECK(by_name.objects.empty());
+}
+
 TEST_CASE("scan whole file: an object that needs the whole file is not delivered from a read cut at the window",
           "[certificates_scan][whole_file]") {
     FakeTree tree;

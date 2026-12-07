@@ -369,6 +369,20 @@ TEST_CASE("cert_openpgp: a marker or ring trust packet before the first key is l
     const auto other = cert::split_openpgp_keyring(sp(cat({Bytes{0xC2, 2, 0, 0}, alice})), 8);
     CHECK(other.certs.empty());
     CHECK(other.unsupported == 1);
+    // a stream of nothing but those packets holds no key: unsupported, never a silent empty answer
+    const auto only = cert::split_openpgp_keyring(sp(cat({marker, ring_trust})), 8);
+    CHECK(only.certs.empty());
+    CHECK(only.unsupported == 1);
+    CHECK(only.refused == 0);
+}
+
+TEST_CASE("cert_openpgp: the de-armor buffer is reserved up front, so it never reallocates", "[cert_openpgp]") {
+    // mutation: dropping the reserve leaves the capacity at the growth of the appended lines, below the text size
+    const std::string text(fx::kAlice.armored);
+    std::string out;
+    std::vector<cert::ArmorBlock> blocks;
+    CHECK(cert::dearmor_public_blocks(text, out, blocks));
+    CHECK(out.capacity() >= text.size());
 }
 
 TEST_CASE("cert_openpgp: object bytes are the tag 6, 13, 2 and 14 packets; trust, markers and attribute runs are left out",

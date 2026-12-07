@@ -231,7 +231,7 @@ namespace detail {
 // ---- the per-user key directories: names only ----
 //
 // `~/.ssh` and `~/.gnupg` are read by NAME and by nothing else: only the files below are opened, so a private key file
-// (`id_*` with no `.pub`, `private-keys-v1.d`, `secring.gpg`, `random_seed`, `trustdb.gpg`) is never opened and no
+// (`id_*` with no `.pub`, `private-keys-v1.d`, `secring.gpg`, `random_seed`, `trustdb.gpg`) is never opened by name and no
 // sniff of one is made. Every other name is skipped.
 
 [[nodiscard]] inline cd::Admit ssh_user_dir_admit(const std::string& name) {

@@ -787,6 +787,10 @@ struct OpenPgpSplit {
         }
         at += packet_len;
     }
+    if (!in_cert) { // nothing but marker and ring trust packets: no key, so an unsupported stream like any other lead
+        ++out.unsupported;
+        return out;
+    }
     (void)finish();
     return out;
 }
