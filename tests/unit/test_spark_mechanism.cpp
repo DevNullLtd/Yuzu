@@ -32942,7 +32942,10 @@ void chain_exact_if_quiet(Harness& h, const char* what, Exact&& exact) {
 /// NO new signal: a prompt-repair pull (`chain_repair_pulls`), and a debt that stays owed after a
 /// verification that was lost, undecided or unverifiable, or whose install failed (the snapshot is
 /// voided, so the next floor stages another arm). An upper bound on arms/installs/opens built from
-/// this stays sound while a re-arm storm (a real regression) still exceeds it.
+/// this stays sound while a re-arm storm (a real regression) still exceeds it. Known limits: a
+/// real fault that voids a verification without moving these counters (an ancestor recommit, a
+/// refused launch, a backend-failure retry) can still exceed the bound, and a void-and-restage
+/// loop moves them one for one, so only the floor and strike cases catch that class.
 [[nodiscard]] inline std::uint64_t
 chain_extra_arms_allowed(const RegistryMechanismDebugCounters& c) {
     return c.chain_signals + c.chain_repair_pulls + c.chain_verify_lost +
