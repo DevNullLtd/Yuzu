@@ -1572,6 +1572,23 @@ if host_machine.system() == 'windows'
   )
 endif
 
+# The Registry sweeper scale cases (#10013). They arm 257 and 256 real registry watches and watch the
+# sweeper's pass counter, which costs seconds per case, and agent shards B and D have almost no
+# headroom (see the shard budget notes above), so the cases are hidden from every shard by their [.]
+# tag and run here alone, the same pattern as the component_inventory entry above. Windows only: the
+# cases do not exist elsewhere (the Registry mechanism is Windows-only). No --allow-running-no-tests,
+# so a renamed tag fails loudly.
+if host_machine.system() == 'windows'
+  test(
+    'agent spark registry sweeper scale (#10013)',
+    agent_test_exe,
+    args: ['[10013]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 120,
+    depends: agent_shard_deps,
+  )
+endif
+
 # Structural partition-invariant check for the agent shards (#5073): proves, against
 # the real compiled binary via --list-tests, that every case matched by
 # `~[.]~[tsan-heavy]~[flaky-4086]` lands in EXACTLY ONE 'agent-shard'-suite entry. The

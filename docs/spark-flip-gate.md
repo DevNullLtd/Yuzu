@@ -4733,6 +4733,41 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
 - Milestone: not assigned.
 - Revisit trigger: before any `prefer_spark` flip.
 
+**#10013** (Registry sweeper never sleeps above 256 watches; found by the #9603 Registry-half measurement)
+- Detection signal: none dedicated. With 257 or more armed Registry watches the sweeper thread ran about 56,000
+  passes a second, about 99.6 percent of one core, on an otherwise idle agent (author-reported, one Windows box,
+  build `b6c1622572`, N=500 idle at both the 5 s and 60 s verification intervals; the bisect put the edge between
+  256 watches, normal, and 257, spinning). The sweeper's CPU is not exported on the heartbeat (#7658), so the only
+  signal was the process CPU of the agent.
+- Operator action: none specific to Yuzu; not reachable while `prefer_spark_` is false. Restarting the agent or
+  `--spark-disable` ends it.
+- Compensating control: `prefer_spark_` is false in production, so no rule is armed through Spark and no Registry
+  watch exists for the sweeper to serve; only a rig-flipped agent with more than 256 Registry watches could meet it.
+- **CONFIRMED and FIXED in this change (option B, ruled by Dave).** Cause: `sweep_locked()` stopped a pass
+  after `kSweepMaxItems` (256) watches and set `nudged_` unconditionally, so the sweeper's next wait returned at once
+  whether or not any watch was due. Fix: one wake earns one rotation. A truncated pass that made progress re-nudges
+  only while the watches processed since the wake's first pass are fewer than the watches present; any other wake
+  starts a new rotation, and a pass that processed no watch (its 5 ms budget was spent before the first visit) does
+  not re-nudge. Above 256 watches the sweeper therefore behaves as at 256 or fewer, in `ceil(N/256)` back-to-back
+  passes per wake, then sleeps on `next_wake_locked()`. The harvest and re-arm pacing of a watch on the far side of
+  the cap is unchanged from the 256-watch case, so the D12 row in `docs/spark-legacy-delta-registry.md` and the
+  re-arm rate sentence in section 3a stay true. Alternative considered and not taken: deleting the nudge, which
+  measured 0.58 percent (5 s) and 0.06 percent (60 s) of a core at N=500 idle, 1.21 percent at N=500, 5 s, 10 changes
+  a second, and 0.26 percent at N=257, but lets a finished probe or an owed fault edge on an unvisited watch wait up
+  to `ceil(N/256)` sweep cadences.
+- Measurement status: **option B is NOT measured on a rig.** The #9603 acceptance (under 1 percent of one core at 500
+  idle watches at both intervals, `mu_` held under 5 ms per pass at p99) is not claimed met by this fix. It is
+  checked by re-running the #9603 Registry-half matrix on the fixed build; until then the bar stays open. The new
+  cases (`[10013]`, `agent spark registry sweeper scale (#10013)`) were not run on Windows when written.
+- Residuals, not fixed here: a pass whose budget is spent before its first visit while a watch is due still retries
+  at once (a spin with starvation while the cause lasts, N-independent); a Pending watch with no call past its
+  health grace keeps the wake in the past (whether a durable instance is reachable is not established); the
+  verification start-up ramp (#8847); the Deferred wake rate and the churn cell over 1 percent (#9651). The first two
+  are not yet filed as issues.
+- Owner: Dave (repository owner), who ruled option B; no independent adjudicator reviewed the ruling.
+- Milestone: #10013; the measurement belongs to #9603.
+- Revisit trigger: the #9603 Registry-half re-run on the fixed build, and before any `prefer_spark` flip.
+
 ## 6. `--spark-disable` rollback drill procedure
 
 `--spark-disable` is the sole rollback lever (a standing ruling, not re-litigated here). It

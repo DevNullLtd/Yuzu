@@ -37580,4 +37580,206 @@ TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this p
     SUCCEED("tally reported");
 }
 
+// ── #10013: the Registry sweeper sleeps above 256 watches ────────────────────
+//
+// Before the fix a pass that stopped at kSweepMaxItems (256) watches re-nudged itself whether or
+// not any watch was due, so with 257 or more watches the sweeper never slept (about 56,000 passes
+// a second on an idle agent). The fix: one wake earns one rotation (every watch present is
+// processed once), then the sweeper sleeps on next_wake_locked(); a pass that made no progress
+// does not continue.
+//
+// These cases are hidden (`[.]`) and run only through the dedicated Windows-only entry
+// 'agent spark registry sweeper scale (#10013)' in tests/meson.build, selected by [10013]: arming
+// 257 real keys costs seconds, and the agent shards B and D have almost no headroom.
+//
+// NOT COMPILED OR RUN where this change was authored: spark_registry.cpp and these cases are
+// Windows-only and the author's host was Linux. Every Win32 and test-seam call below copies a
+// shape already used in this file (ScratchRegKey, RF-9's passes counter and stable_for).
+//
+// Why each fails on the unfixed code (reasoned, not run): the unfixed sweeper re-nudges on every
+// pass that reaches the 256-item cap, so at N=257 the pass counter never stops moving and the
+// stable_for() below cannot settle (and the arming loop contends with a sweeper that holds mu_
+// for most of every pass); in the zero-progress case the unfixed truncation site nudges
+// unconditionally, so a pass that spent its 5 ms budget before its first visit repeats at once.
+// The N=256 case is a CONTROL: it passes on the unfixed code, because the cap is never reached.
+namespace {
+
+/// A scratch parent key with zero-padded children `k000`, `k001`, ... under HKCU. The name salt is
+/// ScratchRegKey's (pid plus a process salt). Declare it BEFORE the engine so a fatal REQUIRE
+/// destroys the engine (joining its threads) before the keys go away. The destructor deletes the
+/// whole subtree: ScratchRegKey's own destructor deletes the parent by name and fails on a key that
+/// still has children.
+struct ScratchRegTree {
+    ScratchRegKey base;
+    std::vector<std::string> children; ///< full subkey paths under HKCU, in map (lexical) order
+    ScratchRegTree(const char* tag, std::size_t n) : base(tag) {
+        for (std::size_t i = 0; i < n; ++i) {
+            std::string idx = std::to_string(i);
+            idx.insert(0, idx.size() < 4 ? 4 - idx.size() : 0, '0');
+            std::string sub = base.sub + "\\k" + idx;
+            HKEY h = nullptr;
+            if (::RegCreateKeyExA(HKEY_CURRENT_USER, sub.c_str(), 0, nullptr, 0, KEY_SET_VALUE,
+                                  nullptr, &h, nullptr) != ERROR_SUCCESS)
+                break; // children.size() != n: the case REQUIREs the count
+            ::RegCloseKey(h);
+            children.push_back(std::move(sub));
+        }
+    }
+    ~ScratchRegTree() {
+        base.close();
+        ::RegDeleteTreeA(HKEY_CURRENT_USER, base.sub.c_str());
+    }
+    ScratchRegTree(const ScratchRegTree&) = delete;
+    ScratchRegTree& operator=(const ScratchRegTree&) = delete;
+};
+
+/// Arms `n` registry watches through one consumer, waits until every one reports Notification,
+/// then requires the sweeper to go quiet: the pass counter settles, and a further one second
+/// window adds at most two passes (nothing is due: verification is off, nothing fired).
+void require_idle_sweeper_sleeps(const char* tag, std::size_t n) {
+    ScratchRegTree tree(tag, n);
+    REQUIRE(tree.children.size() == n);
+    // Declared BEFORE `engine` (locals unwind in reverse): a fatal REQUIRE then destroys the
+    // engine, joining its threads, before this state their callbacks capture.
+    Collector got;
+    std::atomic<std::size_t> passes{0}; // sweeper passes so far (sweep_hook below)
+    SparkEngine engine;
+    auto mech = make_registry_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::Registry, std::move(mech)).has_value());
+    {
+        RegistryMechanismTestControls ctl;
+        ctl.sweep_hook = [&passes] { passes.fetch_add(1, std::memory_order_relaxed); };
+        REQUIRE(set_registry_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    engine.start();
+
+    std::vector<SparkEngine::SubscriptionId> subs;
+    subs.reserve(n);
+    for (const auto& sub : tree.children) {
+        auto id = engine.arm(*c, registry_spec("HKCU", sub));
+        REQUIRE(id.has_value());
+        subs.push_back(*id);
+    }
+    REQUIRE(eventually(
+        [&] {
+            for (const auto& id : subs) {
+                auto est = engine.subscription_establishment(id);
+                if (!est.has_value() || est->coverage != SparkCoverage::Notification)
+                    return false;
+            }
+            return true;
+        },
+        30000ms));
+
+    // The pass counter settles: a sweeper that never sleeps fails HERE (unfixed, N > 256).
+    REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 500ms, 10000ms));
+    // And stays quiet: nothing is due, so the expected delta over the window is 0; two passes of
+    // slack cover a stray nudge from a late bookkeeping edge.
+    const auto before = passes.load(std::memory_order_relaxed);
+    std::this_thread::sleep_for(1000ms);
+    const auto after = passes.load(std::memory_order_relaxed);
+    INFO("watches: " << n << ", passes in the 1 s idle window: " << (after - before));
+    CHECK(after - before <= 2);
+
+    for (const auto& id : subs)
+        engine.disarm(id);
+    engine.stop();
+}
+
+} // namespace
+
+TEST_CASE("Registry sweeper (real mechanism): 257 idle watches let the sweeper sleep, it does "
+          "not spin on the item cap (#10013)",
+          "[spark][mechanism][windows][.][10013]") {
+    require_idle_sweeper_sleeps("s10013_257", 257);
+}
+
+TEST_CASE("Registry sweeper (real mechanism): CONTROL, 256 idle watches stay quiet as before "
+          "(#10013; passes on the unfixed code too)",
+          "[spark][mechanism][windows][.][10013]") {
+    require_idle_sweeper_sleeps("s10013_256", 256);
+}
+
+TEST_CASE("Registry sweeper (real mechanism): a pass that spends its 5 ms budget before its first "
+          "visit does not re-nudge itself (#10013)",
+          "[spark][mechanism][windows][.][10013]") {
+    // N <= 256 on purpose: this spin does not depend on the watch count. Nothing is due: every
+    // watch is Idle and Notification, verification is off, no probe is parked and an established
+    // watch has already counted its grace. (With work due the retry is immediate under every
+    // option, so the case would then say nothing.)
+    ScratchRegTree tree("s10013_zero", 3);
+    REQUIRE(tree.children.size() == 3);
+    // Declared BEFORE `engine` (locals unwind in reverse): a fatal REQUIRE then destroys the
+    // engine, joining its threads, before this state their callbacks capture.
+    Collector got;
+    std::atomic<std::size_t> passes{0};
+    std::atomic<bool> slow{false}; // the hook below sleeps only once this is set
+    SparkEngine engine;
+    auto mech = make_registry_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::Registry, std::move(mech)).has_value());
+    // set_registry_test_controls_for_test REPLACES every hook on each call, so the one hook that
+    // counts also sleeps on demand and is installed once, before start().
+    {
+        RegistryMechanismTestControls ctl;
+        ctl.sweep_hook = [&passes, &slow] {
+            passes.fetch_add(1, std::memory_order_relaxed);
+            if (slow.load(std::memory_order_relaxed))
+                std::this_thread::sleep_for(12ms); // over kSweepTimeBudget (5 ms)
+        };
+        REQUIRE(set_registry_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    engine.start();
+
+    std::vector<SparkEngine::SubscriptionId> subs;
+    for (const auto& sub : tree.children) {
+        auto id = engine.arm(*c, registry_spec("HKCU", sub));
+        REQUIRE(id.has_value());
+        subs.push_back(*id);
+    }
+    REQUIRE(eventually(
+        [&] {
+            for (const auto& id : subs) {
+                auto est = engine.subscription_establishment(id);
+                if (!est.has_value() || est->coverage != SparkCoverage::Notification)
+                    return false;
+            }
+            return true;
+        },
+        10000ms));
+    REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 300ms, 5000ms));
+
+    // From here every pass spends more than the budget before its first visit. One more pass may
+    // still run for a nudge already in flight; then the sweeper must sleep (fixed) rather than
+    // repeat about 80 times a second (unfixed: zero progress still set nudged_).
+    slow.store(true, std::memory_order_relaxed);
+    {
+        // Wake the sweeper once so a slow pass actually runs; the control call nudges it. The
+        // re-applied hook is the same one (a control call replaces every hook).
+        RegistryMechanismTestControls ctl;
+        ctl.sweep_hook = [&passes, &slow] {
+            passes.fetch_add(1, std::memory_order_relaxed);
+            if (slow.load(std::memory_order_relaxed))
+                std::this_thread::sleep_for(12ms);
+        };
+        REQUIRE(set_registry_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 300ms, 5000ms));
+    const auto before = passes.load(std::memory_order_relaxed);
+    std::this_thread::sleep_for(1000ms);
+    const auto after = passes.load(std::memory_order_relaxed);
+    INFO("passes in the 1 s window with a 12 ms sweep_hook: " << (after - before));
+    CHECK(after - before <= 2);
+
+    slow.store(false, std::memory_order_relaxed);
+    for (const auto& id : subs)
+        engine.disarm(id);
+    engine.stop();
+}
+
 #endif // _WIN32
