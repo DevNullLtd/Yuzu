@@ -74,3 +74,16 @@ temp path, subprocess, thread, detached work, raw cast or manual cleanup.
 | `DeferredRefusal` and `deferred_refusals` in the MCP `update_management_group` handler | local struct (a literal `string_view`, an owned `std::string`, a `bool`) in a local `std::vector` | lives for the one handler call; the `string_view` members point at string literals |
 | REST group PUT: `existing` comparisons in three bound checks | comparisons of `std::string` values already in scope | no new object |
 | new test cases (`test_guardian_rule_body_shape.cpp`, `test_guaranteed_state_store.cpp`, `test_guardian_push_builder.cpp`, `test_rest_guaranteed_state.cpp`, `test_rest_mgmt_group_audit_first.cpp`) and the promtool cases | Catch2 cases over a per-case template-clone database and `PgPool`, local strings; promtool input series | the fixture database is dropped at case end; no temp path of their own |
+
+## Gate 8 round 4 fix batch (commit 4b4f75a274)
+
+No fd, HANDLE, SOCKET, `FILE*`, SQLite object, OpenSSL object, BCrypt handle, allocated C string, mapped library,
+temp path, subprocess, thread, detached work, raw cast or manual cleanup.
+
+| Item | Kind | Ownership and lifetime |
+|---|---|---|
+| `audit_rule_id` in the MCP `get_guardian_rule`, `update_guardian_rule` and `delete_guardian_rule` branches (`mcp_server.cpp`) | local `const std::string` | owned copy of `audit_token(capped_audit_target(rule_id))`, built once per call, used by value in the audit and denial calls of that branch |
+| MCP `update_management_group` handler | reverted to the text of `c2a9484903` | the `DeferredRefusal` local struct and `deferred_refusals` vector from `3f3826d8f7` no longer exist |
+| `RuleBodyRefusal::remediation()` condition | comparison of a `string_view` against a message constant | no new object |
+| `nul_name` in `test_guardian_rule_body_shape.cpp` | local `const std::string` | named so the `StoredRuleStrings` view built from it does not dangle |
+| binary search in the edge test (`test_guaranteed_state_store.cpp`) | integer locals | no resource |
