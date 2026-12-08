@@ -942,7 +942,8 @@ struct DirWatch {
     /// cleared only at a decided Same or at a commit: an episode that ends Unverifiable does not
     /// re-arm the warn or the count until the next Same or commit. The warn is per WATCH (a
     /// pinned lane or a post-resume queue can emit one per queued watch in a single pass) and
-    /// the count is a debug counter, not exported (stated residual, no standing gauge).
+    /// the count is a debug counter, also surfaced on SparkMechanismStats::file_verify as
+    /// verify_starved_total (#7658); no standing gauge.
     bool verify_starved{false};
     /// Path-loss damping (#5719 item 5). A loss is a FLAP when this watch was just
     /// re-established from a path-loss fault and no verify has decided Same since that commit.
@@ -1742,6 +1743,22 @@ public:
         const bool degraded = degraded_.load(std::memory_order_acquire);
         const bool stalled = pulse_.stalled(
             std::chrono::nanoseconds{stall_deadline_ns_.load(std::memory_order_relaxed)});
+        // #7658: engaged once a watch registration has committed (file_engaged_); nullopt means
+        // "not measured", never zero. Seven more relaxed loads, not one coherent snapshot.
+        // Lock-free like every other line here: no mu_, no allocation, no OS call, no
+        // debug_counters() (which takes mu_). SparkEngine::stats_by_type() holds the engine's
+        // mu_ across this call, so a lock here would close an ABBA cycle.
+        std::optional<SparkFileVerifyStats> fv;
+        if (file_engaged_.load(std::memory_order_relaxed)) {
+            fv = SparkFileVerifyStats{
+                .verify_launched_total = verify_launched_.load(std::memory_order_relaxed),
+                .verify_unverifiable_total = verify_unverifiable_.load(std::memory_order_relaxed),
+                .verify_refused_total = verify_refused_.load(std::memory_order_relaxed),
+                .verify_launch_failed_total = verify_launch_failed_.load(std::memory_order_relaxed),
+                .path_lost_stuck_total = path_lost_stuck_.load(std::memory_order_relaxed),
+                .verify_starved_total = verify_starved_.load(std::memory_order_relaxed),
+            };
+        }
         return {
             .retiring = retiring_gauge_.load(std::memory_order_relaxed),
             .retiring_cap = kRetiringCap,
@@ -1751,6 +1768,7 @@ public:
             .inert = boot || degraded || stalled,
             .boot_inert = boot,
             .stalled = stalled,
+            .file_verify = fv,
         };
     }
 
@@ -2336,7 +2354,8 @@ private:
     // least-recently-verified (verified_at) first. A watch that stays due and
     // unlaunched for kVerifyStarvedIntervals is counted (verify_starved) and
     // warned once per episode (the flag clears at a decided Same or a commit; the warn is
-    // per watch, the count a debug counter, not exported); verify_refused stays 0 in
+    // per watch, the count a debug counter, also surfaced on SparkMechanismStats::file_verify as
+    // verify_starved_total, #7658); verify_refused stays 0 in
     // steady state (it is a tripwire).
     // LRU turns starvation into lag, it does not remove it. A verify that stays in flight is
     // flagged once per episode, after fsn::kSentinelDebtStarvedFloors floors (the parent
@@ -5997,6 +6016,8 @@ private:
     std::atomic<std::uint64_t> fault_failed_{0};
     std::atomic<std::uint64_t> resync_retries_{0};
     std::atomic<std::uint64_t> established_failed_{0}; ///< established() threw when invoked
+    // #7658: verify_launched_, verify_unverifiable_, verify_refused_, verify_launch_failed_,
+    // path_lost_stuck_ and verify_starved_ are also surfaced on stats().file_verify.
     std::atomic<std::uint64_t> verify_same_{0};         ///< #5719 item 5 verification outcomes
     std::atomic<std::uint64_t> verify_lost_{0};
     std::atomic<std::uint64_t> verify_unverifiable_{0};
@@ -6009,6 +6030,9 @@ private:
     std::atomic<std::uint64_t> verify_starved_{0};       ///< due verifications unlaunched past the threshold
     std::atomic<std::uint64_t> sweep_passes_{0};         ///< sweep_probes_locked passes (debug: spin check)
     std::atomic<std::uint64_t> stash_dropped_{0};        ///< handed-back stash entries dropped, not replayed
+    /// A watch registration has been committed (#7658). Set once under mu_ in watch_incarnation;
+    /// never reset, so it outlives the last unwatch and stop(). Gates stats().file_verify only.
+    std::atomic<bool> file_engaged_{false};
 
     // Parent-directory watch, the "sentinel" (#7877 F2): counters (test surface only) and the
     // test-control state. See FileMechanismDebugCounters for what each counter means.

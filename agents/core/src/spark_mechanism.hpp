@@ -155,12 +155,30 @@ using SparkEstablishedFn = std::function<void(const std::string& key, SparkIncar
                                               std::chrono::steady_clock::time_point at,
                                               SparkCoverage coverage)>;
 
+/// The File mechanism's directory-identity verification values (#7658). A CLOSED SET: never add,
+/// remove, reorder or re-mean a field; consumers treat the six as one set. A later value ships
+/// as its own struct and its own optional member of SparkMechanismStats.
+/// Independently sampled atomics, point-in-time skew, like every SparkMechanismStats field:
+/// never derive an invariant across two fields, and never treat "engaged" plus these six as one
+/// coherent snapshot (seven separate relaxed loads). Cumulative over the mechanism object's
+/// lifetime (the agent process).
+struct SparkFileVerifyStats {
+    /// The witness: periodic checks that started a worker.
+    std::uint64_t verify_launched_total{0};
+    std::uint64_t verify_unverifiable_total{0};
+    std::uint64_t verify_refused_total{0};
+    std::uint64_t verify_launch_failed_total{0};
+    std::uint64_t path_lost_stuck_total{0};
+    std::uint64_t verify_starved_total{0};
+};
+
 /// Point-in-time mechanism-internal counters (#1979), folded into
 /// SparkEngineStats' mech_* fields by SparkEngine::stats() and surfaced the
 /// same way (agent heartbeat status_tags — no /metrics endpoint). Every field
 /// defaults to 0, so a mechanism with nothing to report (the cross-platform
 /// test fake, spark_registry, spark_service today) needs no code — only
-/// spark_file.cpp's teardown-quarantine machinery has anything to say yet.
+/// spark_file.cpp's teardown-quarantine machinery and its `file_verify` values
+/// (#7658) have anything to say yet.
 ///
 /// CONSISTENCY CONTRACT: the fields are backed by independent atomics read
 /// without a shared lock, so a returned SparkMechanismStats is a point-in-time
@@ -307,6 +325,12 @@ struct SparkMechanismStats {
     /// `inert`, never into `boot_inert`.
     /// Always false for every other mechanism: Windows has no bus concept.
     bool backend_down{false};
+    /// Engaged only by the File mechanism and only once it has COMMITTED a watch registration
+    /// (#7658); nullopt everywhere else: every other mechanism, every non-Windows build, and a
+    /// File mechanism that has never committed one. nullopt means "not measured", never zero.
+    /// Engaged does not mean established, watching now, or checked. Declared after
+    /// `backend_down`: designated-initializer order must match declaration order.
+    std::optional<SparkFileVerifyStats> file_verify{};
 };
 
 /// One watch mechanism for one event-driven SparkType. Lifecycle mirrors the
@@ -916,7 +940,8 @@ struct FileMechanismTestControls {
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry.
 /// Point-in-time skew like SparkMechanismStats - never derive an invariant
-/// across two fields. Test-visible surface only (mirrors
+/// across two fields. Test-visible surface, except the six fields that
+/// `SparkFileVerifyStats` mirrors on `SparkMechanismStats::file_verify` (#7658; mirrors
 /// RegistryMechanismDebugCounters).
 struct FileMechanismDebugCounters {
     std::uint64_t probe_launched{0};
@@ -942,6 +967,9 @@ struct FileMechanismDebugCounters {
     /// different directory or nothing (the watch is faulted). `unverifiable`: the
     /// check could not decide (open refused, identity unavailable, worker threw);
     /// a fault only when kVerifyUnverifiableFaultStreak of them come in a row.
+    /// `verify_launched`, `verify_unverifiable`, `verify_refused`, `verify_launch_failed`,
+    /// `path_lost_stuck` and `verify_starved` are also surfaced on
+    /// `SparkMechanismStats::file_verify` (#7658).
     std::uint64_t verify_same{0};
     std::uint64_t verify_lost{0};
     std::uint64_t verify_unverifiable{0};
