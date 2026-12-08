@@ -16084,6 +16084,9 @@ TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by 
 
     // The test thread may call only stats() while mu_ is held elsewhere.
     CHECK(eventually([&] { return reads_stalled_8985f(*mech); }));
+    // #7658: watch A committed its registration earlier, so the File verification set is engaged
+    // in this window too (a read that needed mu_ would block here).
+    CHECK(mech->stats().file_verify.has_value());
 
     reg_gate.release();
     REQUIRE(eventually([&] { return second_result.load(std::memory_order_acquire) != -1; },
@@ -18294,10 +18297,16 @@ TEST_CASE("File mechanism (direct): a throw during a brand-new watch()'s registr
     const auto spec = file_spec(a.file.string());
     const std::string key = spark_key(spec);
 
+    // #7658: nothing has committed a registration yet, so the File verification set is "not
+    // measured" (nullopt), never a measured zero.
+    CHECK_FALSE(mech->stats().file_verify.has_value());
+
     // Direct mechanism call (no SparkEngine/watch_guarded in front of it
     // here) - the injected throw propagates straight to the caller.
     CHECK_THROWS_AS(mech->watch(key, spec.params), std::runtime_error);
     CHECK(hook_hits.load(std::memory_order_acquire) == 1);
+    // #7658: a registration that threw and rolled back did not engage the set.
+    CHECK_FALSE(mech->stats().file_verify.has_value());
     {
         // Falsifier part 1: before the fix, dirs_[dirkey] was already
         // committed (fully or partially) by the time the throw could land,
@@ -18318,6 +18327,33 @@ TEST_CASE("File mechanism (direct): a throw during a brand-new watch()'s registr
             return d.has_value() && d->probe_launched >= 1;
         },
         3000ms));
+    {
+        // #7658: the later, committed registration engages the set (and it stays engaged).
+        // Verification has not been asked for here, so the launch witness is still 0 and the
+        // set is measured, not absent. The launch-failed count has no driver in any test, so
+        // it reads 0 wherever it is read.
+        const auto fv = mech->stats().file_verify;
+        REQUIRE(fv.has_value());
+        CHECK(fv->verify_launch_failed_total == 0);
+    }
+    // #7658: a mechanism that was never started refuses the watch and does not engage; neither
+    // does a started one handed parameters of another type.
+    {
+        auto idle = make_file_mechanism();
+        REQUIRE(idle != nullptr);
+        CHECK_FALSE(idle->watch(key, spec.params).has_value());
+        CHECK_FALSE(idle->stats().file_verify.has_value());
+    }
+    {
+        auto wrong = make_file_mechanism();
+        REQUIRE(wrong != nullptr);
+        wrong->start([](const std::string&, SparkData) {},
+                     [](const std::string&, bool, std::string_view) {});
+        const auto reg = registry_spec("HKLM", "SOFTWARE\\Yuzu\\yuzu_test_7658");
+        CHECK_FALSE(wrong->watch(spark_key(reg), reg.params).has_value());
+        CHECK_FALSE(wrong->stats().file_verify.has_value());
+        wrong->stop();
+    }
     mech->stop();
 }
 
@@ -19268,6 +19304,14 @@ std::uint64_t verify_counter(ISparkMechanism& mech, std::uint64_t FileMechanismD
     const auto d = file_debug_counters_for_test(mech);
     REQUIRE(d.has_value());
     return (*d).*field;
+}
+/// #7658: the surfaced File verification set, read ONCE from stats(). Requires it engaged. Every
+/// counter only grows, so a value read from here AFTER a debug-counter read is at least that
+/// debug-counter value; never assert equality between the two while a counter can still move.
+SparkFileVerifyStats file_verify_stats(ISparkMechanism& mech) {
+    const auto fv = mech.stats().file_verify;
+    REQUIRE(fv.has_value());
+    return *fv;
 }
 
 /// After the watched path is repaired: wait for the watch to be healthy with Notification
@@ -20450,6 +20494,7 @@ TEST_CASE("File spark (real mechanism): a replacement directory the agent may no
     CHECK(first_detail(got, key, SparkEventKind::Faulted) == kReasonUndecidable);
     CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_unverifiable) >=
           kUnverifiableStreak);
+    CHECK(file_verify_stats(*raw).verify_unverifiable_total >= kUnverifiableStreak); // #7658
     CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_lost) == 0);
     // The re-attach cannot open the path either (identity_controls' 1.5 s retry base): wait
     // for that refusal to be counted as a second backend deferral, bounded, no fixed sleep,
@@ -20511,6 +20556,7 @@ TEST_CASE("File spark (real mechanism): a lost path whose cancelled read never d
         kDeafBound));
     std::this_thread::sleep_for(900ms); // three more deadlines: the observation is made ONCE
     CHECK(verify_counter(*raw, &FileMechanismDebugCounters::path_lost_stuck) == 1);
+    CHECK(file_verify_stats(*raw).path_lost_stuck_total == 1); // #7658: the surfaced twin
     CHECK(count_kind(got, key, SparkEventKind::Recovered) == 0);
     CHECK(deaf_coverage(engine, *sub) == SparkCoverage::None);
 
@@ -21618,6 +21664,13 @@ TEST_CASE("File spark (real mechanism): a saturated verification lane serves wat
     CHECK(passes <= 100);
     CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_starved) == kDirs - kLane);
     CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_refused) == 0);
+    {
+        // #7658: the surfaced twins. Starved is a settled count here (the same value the line
+        // above pins), refused is still 0.
+        const auto fv = file_verify_stats(*raw);
+        CHECK(fv.verify_starved_total == kDirs - kLane);
+        CHECK(fv.verify_refused_total == 0);
+    }
     // max_inside only pins the lane cap constant (the lane's own CAS caps its workers at four, so
     // it cannot exceed kLane whatever the admission order does). The real admission oracles are
     // verify_refused == 0, the arrival order checked below and inside == kLane above.
@@ -22389,6 +22442,9 @@ TEST_CASE("File spark (real mechanism): the confirming check after an arm stages
         CHECK(d.sentinel_verify_same == 1);
         CHECK(d.verify_launched == 0); // the periodic counters keep meaning "periodic"
         CHECK(d.verify_same == 0);
+        // #7658: the surfaced witness counts PERIODIC launches only. The set is engaged (a watch
+        // committed) and the confirming check above did not move the witness.
+        CHECK(file_verify_stats(*rig.raw).verify_launched_total == 0);
         // Mutation M14: the Establish debt treated as resync-worthy -> every establishment
         // fires. (Not synthetic_fires: an establishment that outran the caller budget owes one.)
         CHECK(d.sentinel_same_resync == 0);
@@ -22399,6 +22455,8 @@ TEST_CASE("File spark (real mechanism): the confirming check after an arm stages
     ctl.path_verify_interval = 20ms;
     REQUIRE(set_file_test_controls_for_test(*rig.raw, std::move(ctl)));
     REQUIRE(eventually([&] { return rig.d().verify_same >= 5; }, kDeafBound));
+    // #7658: five periodic Same results were decided, so at least five periodic checks launched.
+    CHECK(file_verify_stats(*rig.raw).verify_launched_total >= 5);
     const auto d = rig.d();
     CHECK(d.sentinel_same_resync == 0);
     CHECK(rig.fired() == fired0); // no change from the settled baseline
@@ -22434,6 +22492,8 @@ TEST_CASE("File spark (real mechanism): with the periodic check off an armed par
     CHECK(d.verify_launched == 0);
     CHECK(d.path_verify_ms == 0);
     CHECK(d.pass_failed == 0);
+    // #7658: periodic check off -> the witness stays 0 although the set is engaged.
+    CHECK(file_verify_stats(*rig.raw).verify_launched_total == 0);
 }
 
 TEST_CASE("File spark (real mechanism): with the periodic check off a finished confirming check "
@@ -22694,6 +22754,7 @@ TEST_CASE("File spark (real mechanism): debt survives a refused launch and a thr
         REQUIRE(other_sub.has_value());
         REQUIRE(eventually(
             [&] { return rig.d().verify_refused >= d0.verify_refused + 1; }, kDeafBound));
+        CHECK(file_verify_stats(*rig.raw).verify_refused_total >= 1); // #7658
         // Mutation M6: debt cleared on a refused launch -> after the release nothing is owed
         // for the second watch, so its check never runs.
         const auto same_before = rig.d().sentinel_verify_same;
