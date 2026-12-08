@@ -885,9 +885,9 @@ aggregator's name is required, so a shard can be renamed, added or re-cut withou
 as long as `needs:` and the aggregator's expected-shard set change together.
 
 Every shard has `timeout-minutes: 10` as a backstop. The real margin is the load: each shard is
-kept to about half its limit on a normal run. Before #8380 the shards had 5 minutes (the
-wiring-tripwires shard 8 from 6ca9b445f9) and the wiring-tripwires shard ran 3 to 5+ minutes, so at
-5 minutes it was cancelled at its limit on about one run in six in early December 2026. #8380 moved
+kept to about half its limit on a normal run. Before #8380 the shards had 5 minutes, and the
+wiring-tripwires shard, which ran 3 to 5+ minutes, was cancelled at that limit on about one run in six
+in early December 2026; 6ca9b445f9 then raised that shard alone to 8 minutes. #8380 moved
 six of its heaviest gates, with their self-tests (which mutate the real sources in memory), into
 `docs-lint-wiring-selftests`, which checks out shallow because none of its steps reads git history.
 Measured on the green runs of 2026-12-06 to 12-08, the medians are about 147 s (changelog-docs),
