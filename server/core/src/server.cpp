@@ -23762,7 +23762,7 @@ private:
                                        " hx-swap-oob=\"outerHTML\">RUNNING</span>");
                     event_bus_.publish(
                         "output", "<tbody id=\"results-tbody\" hx-swap-oob=\"innerHTML\">"
-                                  "<tr id=\"empty-row\"><td colspan=\"99\" class=\"empty-state\">"
+                                  "<tr id=\"empty-row\" data-live-table-reset=\"true\"><td colspan=\"99\" class=\"empty-state\">"
                                   "Waiting for results...</td></tr></tbody>");
                     event_bus_.publish("output",
                                        "<strong id=\"row-count\" hx-swap-oob=\"true\">0</strong>");

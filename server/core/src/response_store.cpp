@@ -547,7 +547,9 @@ bool valid_frame_provenance(const std::string& attempt, uint64_t position,
 }
 } // namespace
 
-StoreOutcome ResponseStore::store(const StoredResponse& resp) {
+StoreOutcome ResponseStore::store(const StoredResponse& resp, bool* output_repaired) {
+    if (output_repaired)
+        *output_repaired = false;
     if (!open_) {
         note_ingest_dropped(metrics_, kReasonStoreNotOpen);
         return StoreOutcome::Failed;
@@ -913,6 +915,8 @@ StoreOutcome ResponseStore::store(const StoredResponse& resp) {
     note_facets_dropped(metrics_, kFacetDropValueTooLong, facets_too_long);
     note_facets_dropped(metrics_, kFacetDropCap, facets_capped);
     note_facets_dropped(metrics_, kFacetDropBatchFailed, facets_batch_failed);
+    if (output_repaired)
+        *output_repaired = repaired;
     return StoreOutcome::Stored;
 }
 

@@ -383,6 +383,7 @@ constexpr char kDashBodyConsole[] = R"HTM(  </section>
         hx-post="/api/dashboard/execute" hx-swap="none">
     <div class="panel-hd hd">
       <h2>Console</h2>
+      <span id="echo-live-coverage" role="status"></span>
       <span id="echo-coverage" role="status"></span>
       <span id="status-badge" class="badge-idle">IDLE</span>
     </div>
@@ -752,6 +753,7 @@ constexpr char kDashJs3[] = R"HTM(
     }
 
     function clearResults() {
+      document.getElementById('echo-live-coverage').textContent = '';
       document.getElementById('results-tbody').innerHTML = '';
       document.getElementById('results-thead').innerHTML = '<tr></tr>';
       rowCount = 0;

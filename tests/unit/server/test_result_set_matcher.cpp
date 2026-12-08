@@ -96,7 +96,7 @@ TEST_CASE("matcher: echo_row_count trailer + fallback", "[result_set][matcher]")
     CHECK(legacy.evaluate(kOk, "__schema__|name\n__schema__|other\ntarget\n__total__|2") ==
           yuzu::server::rs_matcher::RowMatch::MalformedValue);
     CHECK(legacy.evaluate(kOk, "__schema__|name\n__total__|99\ntarget") ==
-          yuzu::server::rs_matcher::RowMatch::MalformedValue);
+          yuzu::server::rs_matcher::RowMatch::True);
     CHECK(legacy.evaluate(kOk, "__schema__|name\ntarget\n__schema__|other\nx") ==
           yuzu::server::rs_matcher::RowMatch::True);
     CHECK(legacy.evaluate(kOk, "__schema__|name\ntarget\n__total__|99\nx") ==
@@ -105,6 +105,8 @@ TEST_CASE("matcher: echo_row_count trailer + fallback", "[result_set][matcher]")
     CHECK(two.evaluate(kOk, "__schema__|name\na\nb\n__total__|99\nx") ==
           yuzu::server::rs_matcher::RowMatch::True);
     CHECK(two.evaluate(kOk, "__schema__|name\na\n__total__|99\nx") ==
+          yuzu::server::rs_matcher::RowMatch::True);
+    CHECK(two.evaluate(kOk, "__schema__|name\na\nb\n__schema__|other\n__total__|0") ==
           yuzu::server::rs_matcher::RowMatch::MalformedValue);
     const auto display = yuzu::server::split_output_lines("__schema__|real\n__sche\rma__|data");
     REQUIRE(display.size() == 2);

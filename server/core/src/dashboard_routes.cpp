@@ -38,6 +38,7 @@
 #include "response_templates_engine.hpp"
 #include "visualization_engine.hpp"
 #include "result_parsing.hpp"
+#include "result_set_matcher.hpp"
 #include "tag_store.hpp"
 #include "web_utils.hpp"
 
@@ -2105,11 +2106,8 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                  html += "<thead id=\"results-thead\" hx-swap-oob=\"innerHTML\">"
                          "<tr><th class=\"col-agent\">Agent</th>"
                          "<th>Waiting for schema...</th></tr></thead>";
-                 html += "<tbody id=\"results-tbody\" hx-swap-oob=\"innerHTML\">"
-                         "<tr id=\"empty-row\"><td colspan=\"99\" class=\"empty-state\">"
-                         "Waiting for results...</td></tr></tbody>";
-                 html += "<span id=\"status-badge\" class=\"badge-running\""
-                         " hx-swap-oob=\"outerHTML\">RUNNING</span>";
+                 // Dispatch already reset the live table via SSE. A late POST reply must
+                 // preserve output and coverage that arrived while this request was pending.
                  html += "<span id=\"result-context\" hx-swap-oob=\"true\""
                          " class=\"result-context\">Echo SQL &rarr; " +
                          std::to_string(sent) + " agent" +
@@ -3547,6 +3545,13 @@ std::string DashboardRoutes::render_results(
 
     // OOB: summary with group-creation affordance
     html += "<div id=\"result-summary\" hx-swap-oob=\"true\">";
+    // Inspect only returned rows inside the operator's scope, including terminal-only rows.
+    if (std::ranges::any_of(responses, [](const StoredResponse& r) {
+            return r.plugin == "echo" && (r.response_frame_repaired ||
+                r.plugin_result_status == rs_matcher::kPluginResultConstrained ||
+                r.response_completeness == 2);
+        }))
+        html += "<span class=\"result-degrade-banner\">The stored Echo results include partial data.</span>";
     if (store_degraded) {
         html += "<span class=\"result-degrade-banner\">store degraded — count unavailable</span>";
     } else if (total_lines > 0) {

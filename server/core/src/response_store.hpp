@@ -397,7 +397,8 @@ public:
     /// Exact semantics: response_cap_rules.hpp.
     /// Returns the outcome (see `StoreOutcome`; `store_outcome_durable` is the one-bit view the
     /// ingest sites record as a lost answer). Callers that do not need it may ignore it.
-    StoreOutcome store(const StoredResponse& resp);
+    /// When supplied, output_repaired reports that the stored output needed a byte or size repair.
+    StoreOutcome store(const StoredResponse& resp, bool* output_repaired = nullptr);
 
     /// Tri-state outcome of `finalize_terminal_status` so callers can
     /// distinguish "we updated rows in place" from "no matching RUNNING
@@ -490,8 +491,7 @@ public:
     ///      back to fetch the full columns (the first row is always kept, so a single row
     ///      larger than the cap still makes progress).
     /// Export order is `timestamp DESC, id DESC` (the id tiebreak makes the cut deterministic),
-    /// or `id DESC` alone when `q.order_by_id` is set. `query()` orders by timestamp alone, so
-    /// rows with equal timestamps can come back in a different order from the list routes.
+    /// or `id DESC` alone when `q.order_by_id` is set. `query()` uses the same ordering.
     /// With `q.with_decision_facts` (and a non-empty `q.agent_id`) the same statement also computes
     /// `BoundedResponses::facts` over all rows the WHERE admits, before the cut.
     /// `q.offset` is ignored. A

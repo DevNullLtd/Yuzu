@@ -5589,7 +5589,7 @@ TEST_CASE("ingest: every response-store site records a lost frame beside the age
     // upsert as the status; both terminal sites also mark a failed finalize as dropped and report
     // an earlier unverified streaming frame of the same agent.
     const auto src = normalised_source("agent_service_impl.cpp");
-    CHECK(count_in(src, "response_dropped = !store_outcome_durable(response_store_->store(sr));") ==
+    CHECK(count_in(src, "response_dropped = !store_outcome_durable(response_store_->store(sr, &output_repaired));") ==
           4);
     CHECK(count_in(src, "} else if (finalize_result == FR::Error) { response_dropped = true; }") ==
           2);

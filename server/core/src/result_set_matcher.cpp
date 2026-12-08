@@ -460,7 +460,7 @@ RowMatch ParsedMatcher::evaluate(int status, std::string_view output, int plugin
                 ambiguous = std::min(ambiguous, trailer);
         }
         if (ambiguous != output.npos)
-            return legacy_matches(status, output.substr(0, ambiguous)) ? RowMatch::True
+            return legacy_matches(status, output) ? RowMatch::True
                                                                        : RowMatch::MalformedValue;
     }
     return legacy_matches(status, output) ? RowMatch::True : RowMatch::False;

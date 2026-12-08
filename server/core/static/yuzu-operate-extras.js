@@ -862,10 +862,11 @@
     // Keep coverage for the command this tab submitted. Buffer early replies only while
     // a dispatch is pending, since a fast endpoint may finish before the POST returns.
     var coverage = $('echo-coverage');
+    var liveCoverage = $('echo-live-coverage');
     var coverageSink = document.querySelector('[sse-swap="echo-partial"]');
     if (coverage && coverageSink) {
       var activeCoverage = '', pendingCoverage = new Map(), nextRun = 0, displayedRun = 0;
-      function showPartial() { coverage.textContent = 'Partial coverage: Echo omitted data.'; }
+      function showPartial() { coverage.textContent = 'Your submitted run has partial Echo coverage.'; }
       body.addEventListener('htmx:beforeRequest', function (evt) {
         var d = evt.detail;
         var path = d && d.requestConfig && d.requestConfig.path;
@@ -875,11 +876,18 @@
       coverageSink.addEventListener('htmx:sseMessage', function (evt) {
         var key = evt.detail && evt.detail.data;
         if (!key || !/^[0-9a-f]{64}$/.test(key)) return;
+        if (liveCoverage) liveCoverage.textContent = 'The live table includes partial Echo results.';
         if (key === activeCoverage) showPartial();
         pendingCoverage.forEach(function (p) {
           if (p.keys.size < 64) p.keys.add(key);
           else if (!p.keys.has(key)) p.overflow = true;
         });
+      });
+      // This marker travels in the same SSE payload that actually replaces the rows.
+      var outputSink = document.querySelector('[sse-swap="output"]');
+      if (outputSink && liveCoverage) outputSink.addEventListener('htmx:sseMessage', function (evt) {
+        if (evt.detail && evt.detail.data && evt.detail.data.includes('data-live-table-reset="true"'))
+          liveCoverage.textContent = '';
       });
       body.addEventListener('htmx:afterRequest', function (evt) {
         var xhr = evt.detail && evt.detail.xhr;
