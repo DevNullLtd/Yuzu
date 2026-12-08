@@ -507,9 +507,23 @@ std::string dex_clean_device_text(std::string_view s, std::size_t max_bytes) {
                     (at(i + 2) >= 0xAA && at(i + 2) <= 0xAE))) {
             len = 3;
             drop = true; // U+200E, U+200F, U+202A..U+202E
-        } else if (c == 0xE2 && at(i + 1) == 0x81 && at(i + 2) >= 0xA6 && at(i + 2) <= 0xA9) {
+        } else if (c == 0xE2 && at(i + 1) == 0x80 && at(i + 2) >= 0x8B && at(i + 2) <= 0x8D) {
             len = 3;
-            drop = true; // U+2066..U+2069
+            drop = true; // U+200B..U+200D, zero-width space, non-joiner, joiner
+        } else if (c == 0xE2 && at(i + 1) == 0x80 && (at(i + 2) == 0xA8 || at(i + 2) == 0xA9)) {
+            len = 3;
+            drop = true; // U+2028, U+2029, line and paragraph separators
+        } else if (c == 0xE2 && at(i + 1) == 0x81 &&
+                   ((at(i + 2) >= 0xA0 && at(i + 2) <= 0xA4) ||
+                    (at(i + 2) >= 0xA6 && at(i + 2) <= 0xA9))) {
+            len = 3;
+            drop = true; // U+2060..U+2064 (word joiner, invisible operators), U+2066..U+2069
+        } else if (c == 0xEF && at(i + 1) == 0xBB && at(i + 2) == 0xBF) {
+            len = 3;
+            drop = true; // U+FEFF, zero-width no-break space / byte order mark
+        } else if (c == 0xF3 && at(i + 1) == 0xA0 && (at(i + 2) == 0x80 || at(i + 2) == 0x81)) {
+            len = 4;
+            drop = true; // U+E0000..U+E007F, the Tag block (invisible ASCII look-alikes)
         } else if (c >= 0xC0) {
             // any other multi-byte character is kept whole
             len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;

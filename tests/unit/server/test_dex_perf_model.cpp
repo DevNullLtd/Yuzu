@@ -2094,7 +2094,21 @@ TEST_CASE("dex_clean_device_text drops controls, DEL, C1 and direction-steering 
     CHECK(dex_clean_device_text("a\xe2\x80\x8e\xe2\x80\x8f\xe2\x80\xaa\xe2\x80\xabz", 256) == "az");
     CHECK(dex_clean_device_text("a\xe2\x81\xa6\xe2\x81\xa9z", 256) == "az"); // U+2066, U+2069
     CHECK(dex_clean_device_text("a\xd8\x9cz", 256) == "az");              // U+061C
-    CHECK(dex_clean_device_text("a\xe2\x80\x8bz", 256) == "a\xe2\x80\x8bz"); // U+200B is not on the list
+    // Invisible format characters are dropped: zero-width space, non-joiner, joiner.
+    CHECK(dex_clean_device_text("a\xe2\x80\x8bz", 256) == "az");                     // U+200B
+    CHECK(dex_clean_device_text("a\xe2\x80\x8c\xe2\x80\x8dz", 256) == "az");         // U+200C, U+200D
+    CHECK(dex_clean_device_text("a\xe2\x80\xa8\xe2\x80\xa9z", 256) == "az");         // U+2028, U+2029
+    CHECK(dex_clean_device_text("a\xe2\x81\xa0\xe2\x81\xa4z", 256) == "az");         // U+2060, U+2064
+    CHECK(dex_clean_device_text("a\xef\xbb\xbfz", 256) == "az");                     // U+FEFF
+    CHECK(dex_clean_device_text("a\xf3\xa0\x80\x80z", 256) == "az");                 // U+E0000
+    CHECK(dex_clean_device_text("a\xf3\xa0\x80\xa1\xf3\xa0\x81\xbfz", 256) == "az"); // U+E0021, U+E007F
+    // Neighbours of each dropped range are kept.
+    CHECK(dex_clean_device_text("a\xe2\x80\x8az", 256) == "a\xe2\x80\x8az");         // U+200A
+    CHECK(dex_clean_device_text("a\xe2\x80\xa7z", 256) == "a\xe2\x80\xa7z");         // U+2027
+    CHECK(dex_clean_device_text("a\xe2\x81\xa5z", 256) == "a\xe2\x81\xa5z");         // U+2065
+    CHECK(dex_clean_device_text("a\xef\xbb\xbez", 256) == "a\xef\xbb\xbez");         // U+FEFE
+    CHECK(dex_clean_device_text("a\xf3\xa0\x82\x80z", 256) == "a\xf3\xa0\x82\x80z"); // U+E0080
+    CHECK(dex_clean_device_text("a\xf3\x9f\xbf\xbfz", 256) == "a\xf3\x9f\xbf\xbfz"); // U+DFFFF
     CHECK(dex_clean_device_text("caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80", 256) ==
           "caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80");
     CHECK(dex_clean_device_text("bad\xff\xfe", 256) == "bad\xef\xbf\xbd\xef\xbf\xbd"); // invalid UTF-8
@@ -2121,6 +2135,57 @@ TEST_CASE("procperf JSON: app names are cleaned, and a row cleaned to nothing is
     CHECK(none.at("count") == 0);
     CHECK(none.at("skipped_rows") == 1);
     CHECK(none.at("status") == "no_history");
+}
+
+TEST_CASE("procperf JSON: a name made only of invisible format characters is dropped and counted",
+          "[dex][procperf][json][sanitise]") {
+    const std::string out = kProcHdr +
+                            "\xe2\x80\x8b\xef\xbb\xbf\xf3\xa0\x80\x80|10|1|5|5|100|100|1\n"
+                            "\xe2\x80\xa8\xe2\x81\xa0|10|1|5|5|100|100|1\n";
+    const auto j = dex_device_procperf_json(parse_dex_procperf_output_ex(out), {});
+    CHECK(j.at("count") == 0);
+    CHECK(j.at("skipped_rows") == 2);
+    CHECK(j.at("status") == "no_history");
+}
+
+TEST_CASE("line guard: a row over 4096 bytes is skipped and counted, a schema line over 4096 bytes opens nothing",
+          "[dex][perf][procperf][parse]") {
+    const std::string pad(5000, '|'); // trailing empty cells, each valid-looking to a naive splitter
+    SECTION("perf: a valid row padded past 4096 bytes is not a row") {
+        const auto ex = parse_dex_perf_output_ex(kPerfHdr + "3600|10|30|500|400" + pad + "\n7200|20|40|1000|2000\n");
+        REQUIRE(ex.rows.size() == 1);
+        CHECK(ex.rows[0].hour_ts == 7200);
+        CHECK(ex.info.skipped_rows == 1);
+        CHECK(ex.info.state == DexEchoParseState::kOk);
+    }
+    SECTION("procperf: a valid row padded past 4096 bytes is not a row") {
+        const auto ex = parse_dex_procperf_output_ex(kProcHdr + "big.exe|10|1|5|5|100|100|1" + pad +
+                                                     "\nok.exe|10|1|5|5|100|100|1\n");
+        REQUIRE(ex.rows.size() == 1);
+        CHECK(ex.rows[0].name == "ok.exe");
+        CHECK(ex.info.skipped_rows == 1);
+        CHECK(ex.info.state == DexEchoParseState::kOk);
+    }
+    SECTION("a row of exactly 4096 bytes is still parsed") {
+        std::string row = "3600|10|30|500|400";
+        row.append(4096 - row.size(), '|');
+        REQUIRE(row.size() == 4096);
+        const auto ex = parse_dex_perf_output_ex(kPerfHdr + row + "\n");
+        CHECK(ex.rows.size() == 1);
+        CHECK(ex.info.skipped_rows == 0);
+    }
+    SECTION("an over-long schema line is counted as skipped and no rows follow from it (no schema)") {
+        const std::string long_schema = kPerfHdr.substr(0, kPerfHdr.size() - 1) + pad + "\n";
+        const auto perf = parse_dex_perf_output_ex(long_schema + "3600|10|30|500|400\n");
+        CHECK(perf.rows.empty());
+        CHECK(perf.info.state == DexEchoParseState::kNoSchema);
+        CHECK(perf.info.skipped_rows == 2); // the schema line and the row before any schema
+        const std::string long_proc = kProcHdr.substr(0, kProcHdr.size() - 1) + pad + "\n";
+        const auto proc = parse_dex_procperf_output_ex(long_proc + "ok.exe|10|1|5|5|100|100|1\n");
+        CHECK(proc.rows.empty());
+        CHECK(proc.info.state == DexEchoParseState::kNoSchema);
+        CHECK(proc.info.skipped_rows == 2);
+    }
 }
 
 TEST_CASE("JSON builders: the device error text is cleaned the same way", "[dex][perf][procperf][json][sanitise]") {

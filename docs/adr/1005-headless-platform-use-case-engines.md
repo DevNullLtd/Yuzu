@@ -2715,6 +2715,12 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        and requires the admin role for the Execute). "Twinned" in the ledger
        therefore records reachability by a caller holding the global grant, not
        parity of audience with the dashboard.
+     - **Supersedes a count.** The earlier statement that "all three
+       `kLiveRead` holders" refuse a new wait during shutdown is superseded:
+       there are now five holders (the REST live route, the MCP
+       `get_device_live` tool, the quarantine release wait, and the two DEX
+       reads, `perf-live` and `procperf-live`, on REST and MCP as one shared
+       flow each). All of them refuse or skip a new wait once draining.
 
 ## Interim rules (until the named follow-ups ship)
 

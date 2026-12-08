@@ -429,8 +429,9 @@ inline constexpr int kDexProcPerfRowCap = 100;
 
 /// Device-supplied text made safe for a reader of an API answer (an app name, a device error): invalid
 /// UTF-8 is replaced with U+FFFD, then these are DROPPED: the C0 controls (so also CR, LF and TAB),
-/// DEL, the C1 controls (U+0080..U+009F), and the direction-steering characters U+061C, U+200E,
-/// U+200F, U+202A..U+202E and U+2066..U+2069. The result is cut to at most `max_bytes` on a character
+/// DEL, the C1 controls (U+0080..U+009F), the direction-steering characters U+061C, U+200E, U+200F,
+/// U+202A..U+202E and U+2066..U+2069, and the invisible format characters U+200B..U+200D,
+/// U+2028, U+2029, U+2060..U+2064, U+FEFF and the Tag block U+E0000..U+E007F. The result is cut to at most `max_bytes` on a character
 /// boundary. Pure; `dex_device_perf_json` and `dex_device_procperf_json` apply it to every device
 /// string they emit, and the REST and MCP surfaces apply it to the device text in an error message.
 [[nodiscard]] std::string dex_clean_device_text(std::string_view s, std::size_t max_bytes);

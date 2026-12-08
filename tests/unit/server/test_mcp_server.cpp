@@ -68165,6 +68165,20 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: truncated is true when 
             CHECK(mcp_dex_count(f.metrics, t, "output_too_large") == 1.0);
             CHECK(mcp_dex_count(f.metrics, t, "device_error") == 0.0);
         }
+        SECTION(std::string(t.read) + ": the same cut under a degraded plugin status is output_too_large, "
+                                      "not the unavailable an empty output reads as") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, std::string(1'200'000, 'x'), {}, 0,
+                      /*plugin_result_status=constrained*/ 4);
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["message"] == "device output too large");
+            CHECK(err["data"]["reason"] == "output_too_large");
+            CHECK(err["data"]["retry_after_ms"].is_null());
+            CHECK(mcp_dex_count(f.metrics, t, "output_too_large") == 1.0);
+            CHECK(mcp_dex_count(f.metrics, t, "device_error") == 0.0);
+            CHECK(mcp_dex_count(f.metrics, t, "ok") == 0.0);
+        }
         SECTION(std::string(t.read) + ": a normal answer is not truncated") {
             LiveMcpFixture f{db.dsn()};
             f.put_row("live-cmd-1", "WS-1", 1, t.good);
