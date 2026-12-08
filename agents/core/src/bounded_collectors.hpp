@@ -15,12 +15,16 @@
 #include <yuzu/plugin.h>
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace yuzu::agent {
 
@@ -84,5 +88,26 @@ YUZU_EXPORT bool drain_collector_workers(const CollectorWorkers& workers,
 using CollectorCallResult = yuzu::shared::BoundedCallResult<std::function<LocalDispatcher::Result()>>;
 using CollectorRunner = std::function<CollectorCallResult(
     std::chrono::milliseconds, std::function<LocalDispatcher::Result()>)>;
+
+/// One bounded single-flight call as it ended; what that means for a section is the caller's.
+struct CollectorCall {
+    enum class Outcome { not_loaded, busy, rejected, timed_out, completed };
+    Outcome outcome{Outcome::not_loaded};
+    LocalDispatcher::Result result; ///< completed only
+    std::int64_t duration_ms{0};    ///< real-clock telemetry
+};
+
+/// The ONE bounded call every sync source makes into a plugin: admit `plugin` on `workers`
+/// (single-flight per plugin: a worker of any action of it that outlived its limit is still inside
+/// it), run `action` on a detached worker under `limit`, and report how the call ended.
+/// `desc == nullptr` is `not_loaded`. `params` are copied into the worker's closure, which owns
+/// the key and value storage the dispatcher's C-string pairs point into. `runner`, when set,
+/// replaces the real bounded call (a test seam).
+[[nodiscard]] CollectorCall
+bounded_collector_call(std::shared_ptr<CollectorWorkers> workers, std::string_view plugin,
+                       const YuzuPluginDescriptor* desc, std::string_view action,
+                       std::vector<std::pair<std::string, std::string>> params,
+                       std::chrono::milliseconds limit, std::size_t capture_cap,
+                       const CollectorRunner& runner);
 
 } // namespace yuzu::agent
