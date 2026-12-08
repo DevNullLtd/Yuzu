@@ -4324,8 +4324,8 @@ above disagree, this section governs, and the sentences it supersedes are named 
   `docs/pki-architecture.md`); there the copy is taken from the server's own mTLS peer certificate.
   Decision 132 says the PEM fields stay. An owner-session instruction of 2026-12-07 (not a
   numbered decision) asked for field 8 to be deprecated and ignored as well; doing so would leave
-  the server no leaf to verify or store on ProxyRegister, so it was not applied, pending the
-  owner's confirmation. **Confirmed by the owner (Nathan Dornbrook) on 2026-12-08, as decision 137
+  the server no leaf to verify or store on ProxyRegister, so it was not applied until the
+  owner confirmed. **Confirmed by the owner (Nathan Dornbrook) on 2026-12-08, as decision 137
   of the mTLS/topology decision record:** field 8 stays and is not deprecated, because on
   ProxyRegister it is the only way the server receives the certificate it verifies and keeps as
   decision 132's durable copy. The only certificate-text field deprecated and ignored is
