@@ -835,8 +835,8 @@ endpoint unable to reconnect or to stop cleanly. Until those calls have a bound,
 does not run the action: the `volume` section is `unavailable` with `agent:windows_volumes_unbounded`
 and carries no rows. The operator-triggered `volumes` action is unchanged. The Windows
 `partitions` leg reads `Win32_DiskPartition` and `Win32_LogicalDiskToPartition`, and cross-checks the
-drive letters against `Win32_LogicalDisk`, through the bounded WMI helper (`agents/shared/wmi_bounded.hpp`, per-call deadlines), so it runs on the sync thread; only
-Windows `topology` is status-only (`windows:planned`). No other section is affected. The Windows volume rows return when the platform gap named in `disk_actions_win.cpp` (plugin OS
+drive letters against `Win32_LogicalDisk`, through the bounded WMI helper (`agents/shared/wmi_bounded.hpp`, per-call deadlines), and runs on a
+worker like the other section actions; only Windows `topology` is status-only (`windows:planned`). No other section is affected. The Windows volume rows return when the platform gap named in `disk_actions_win.cpp` (plugin OS
 calls have no deadline, #3925) is closed. The reason is expected on every Windows host and needs no
 operator action; the operator-triggered `volumes` action still works there.
 
@@ -2212,42 +2212,45 @@ call function `bounded_collector_call` are in `agents/core/src/bounded_collector
 is one `CollectorWorkers` instance, `AgentImpl::collector_workers_`, handed to both the
 `installed_software` and the `device_ci` source, and one call function behind both. It is the
 per-plugin single-flight for plugin captures; it is not the ADR-3008 slot-per-OS-call driver
-(`bounded_single_flight.hpp`), which it never includes or instantiates.
+(`bounded_single_flight.hpp`).
 
 **What runs on it.** The seven `device_ci` section actions (`chassis`, `baseboard`, `swap`,
 `machine_id`, `volumes`, `partitions`, `topology`; six on Windows) each run on a detached worker
-under `kDeviceCiSectionLimit`, 60 seconds, one at a time. The 15 required actions stay on the sync
-thread and have no limit. This replaces the 2026-11-01 sentence that the Windows `partitions` leg
-runs on the sync thread: it runs on a worker, under the same bounded WMI helper.
+under `kDeviceCiSectionLimit`, 60 seconds, one at a time. The Windows `partitions` leg runs on a
+worker, under the bounded WMI helper. The 15 required actions stay on the sync thread and have no
+limit. The per-plugin flag keeps out the other bounded collector calls; neither the required actions
+nor an operator-triggered dispatch take it.
 
-**What a section reports.** A timeout, a busy plugin or a worker that could not start is a section
-with status `unavailable` and provenance `agent:timeout`, `agent:busy` or `agent:rejected`, no rows
-and blank scalar positions, the shape of the Windows volumes section. The section statuses, the
-record layout and the digest are those of the 2026-11-01 entry: there is no wire, column or digest
-change, and the server's reader is untouched.
+**What an unanswered section does.** A section action that times out, finds its plugin busy or
+cannot start a worker skips the whole `device_ci` cycle: `collect` returns nothing at the first such
+section, no later section is dispatched and nothing is sent. The server replaces a device's stored
+scalars and child rows with whatever a report says, so, like the core-identity guard, the skip keeps
+the record the server holds. A section whose action answers with a failure, a truncation or an
+absent plugin keeps its typed section status in the blob.
 
-**Delivery.** A cycle with an unanswered section has a different report hash, so
-`SyncScheduler::decide_full` sends it in full, and once acknowledged it becomes the last hash. The
-first cycle after the worker returns differs from that hash and is sent in full again; an unchanged
-cycle after that sends the hash alone. A test drives a real `SyncScheduler` through these four
-cycles.
+**Delivery.** A skipped cycle leaves the scheduler's last acknowledged hash untouched, so the first
+cycle after the worker returns is an ordinary one: it sends the hash alone when the record is
+unchanged. A test drives a real `SyncScheduler` through the skipped and the recovered cycle.
 
 **One key per plugin.** The single-flight key is the plugin name, so it is shared across sources: a
 stuck `hardware` section worker makes `hardware.drivers_inventory` of `installed_software` report
-`timeout` with the token `busy`, and a stuck `drivers_inventory` worker makes the four `hardware`
-sections read `agent:busy`. A completed worker frees its slot at once, so `device_ci` adds at most
-one long-lived outstanding-call slot (`disk_actions`; `hardware` is a key `installed_software`
-already uses); a refused slot reads `agent:rejected`.
+`timeout` with the token `busy`, and a stuck `drivers_inventory` worker makes `device_ci` skip its
+cycle at its first `hardware` section. The sections take two keys, `hardware` (the key
+`drivers_inventory` uses) and `disk_actions`; a held ticket on either skips the cycle. A completed
+worker frees its slot at once, and a refused slot also skips the cycle.
 
-**Reconnect and shutdown.** The sync thread is joined on reconnect. When both plugins hang the join
-waits 120 seconds; when every section answers just inside its limit it waits at most 420 seconds
-(360 on Windows); the 15 required actions have no bound. A stop that lands while a source waits out
-its limit ends in the 20-second shutdown watchdog (exit code 4); an abandoned worker ends in the
-3-second drain and `hard_exit(3)`, on both teardown paths.
+**Reconnect and shutdown.** The sync thread is joined on reconnect. A `device_ci` section that does
+not answer ends the collection after its own 60-second limit; when every section answers just
+inside its limit the join waits at most 420 seconds (360 on Windows). These figures come on top of
+the installed-software pass: the `hardware` flag is shared, so one stalled `hardware` worker is
+waited out once per pass, by whichever source reaches it first. The 15 required actions have no
+bound. A stop that lands while a source waits out its limit ends in the 20-second shutdown watchdog
+(exit code 4); an abandoned worker ends in the 3-second drain and `hard_exit(3)`, on both teardown
+paths.
 
-**Windows `volumes` is still not run.** A worker bounds the wait, not the call: a wedged
-`DeviceIoControl` would hold `disk_actions` busy for the life of the process and make every stop a
-hard exit, so the section stays `unavailable` with `agent:windows_volumes_unbounded`.
+**Windows `volumes` is not run.** A worker bounds the wait, not the call: a wedged `DeviceIoControl`
+would hold `disk_actions` busy for the life of the process and make every stop a hard exit, so the
+section stays `unavailable` with `agent:windows_volumes_unbounded`.
 
 ## Routed-concern invariants
 

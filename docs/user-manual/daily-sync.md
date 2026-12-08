@@ -157,21 +157,22 @@ single-flight flags as the installed-software actions:
 | `partitions`, `topology` | `disk_actions` | Worker | 60 seconds |
 | `volumes` | `disk_actions` | Worker (Linux and macOS); not run on Windows | 60 seconds |
 
-A section that does not answer is `unavailable` with one of three reasons: `agent:timeout` (the
-action did not return within 60 seconds), `agent:busy` (an earlier worker of any action of that
-plugin is still inside it) or `agent:rejected` (no worker could be started). It carries no rows and
-its scalar fields are blank, so the values the server holds for that section are replaced by the
-status until a later cycle answers. One section never affects another plugin's sections or the 22
-base fields. The flag is per plugin and shared across sources: a stuck `hardware` section worker
-makes the `hardware.drivers_inventory` action of installed software report `timeout` with the token
-`busy`, and a stuck `drivers_inventory` worker makes the four `hardware` sections read
-`agent:busy` until it returns.
+A section that does not answer ends the `device_ci` collection for that day: its action did not
+return within 60 seconds (`timeout`), an earlier worker of any action of that plugin is still inside
+it (`busy`), or no worker could be started (`rejected`). The agent sends no device inventory report
+and runs no later section, so the record the server holds is kept: the server replaces a device's
+stored values with whatever a report says. The scheduler leaves the last acknowledged report hash as
+it was, so the first collection after the worker returns is an ordinary one, and it sends the hash
+alone when the record is unchanged. A skipped collection is retried one interval later. A plugin
+that never returns keeps `device_ci` skipping until it returns or the agent is restarted. A section
+whose action answers with a failure, a truncation or an absent plugin is sent as a section status
+(`unavailable` with its reason), and the rest of the record is unaffected.
 
-**Recovery is sent in full.** A cycle with an unanswered section has a different report hash from
-a healthy one, so it is sent in full and, once acknowledged, becomes the last hash. The first cycle
-after the worker returns differs from that hash and is sent in full again; only unchanged cycles
-after that send the hash alone. Nothing changes on the wire: the section statuses, the record and
-its digest use the existing format.
+The flag is per plugin and shared across sources. A stuck `hardware` section worker makes the
+`hardware.drivers_inventory` action of installed software report `timeout` with the token `busy`,
+and a stuck `drivers_inventory` worker makes `device_ci` skip its collection at its first `hardware`
+section. The flag keeps out the other bounded collector calls; the fifteen required `device_ci`
+actions and the operator-triggered dispatch do not take it.
 
 The other three sources and the fifteen required `device_ci` actions are not collected on workers:
 their plugins are called in process on the sync thread, and each is bounded by its own caps in the
@@ -180,19 +181,20 @@ the domain and adapter reads of `device_ci`. A collection that has to be skipped
 interval later.
 
 **Reconnect wait.** The sync thread is joined when the agent reconnects, so a reconnect waits for a
-`device_ci` collection in progress. When both plugins hang it waits 120 seconds (the other sections
-of each plugin answer `agent:busy` at once). When every section answers just inside its limit it
-waits at most 420 seconds, 360 seconds on Windows. The fifteen required actions have no limit of
-their own.
+`device_ci` collection in progress. A section that does not answer ends the collection after its own
+60-second limit; when every section answers just inside its limit the wait is at most 420 seconds,
+360 seconds on Windows. These figures come on top of the installed-software collection: the
+`hardware` flag is shared by both sources, so one stalled `hardware` worker is waited out once per
+pass, by whichever source reaches it first. The fifteen required actions have no limit of their own.
 
 **Shutdown with a worker still inside a plugin.** A worker abandoned at its limit, of either
-source, is left to finish inside its plugin. At shutdown the agent waits up to 3 seconds for such workers, then exits
-with code 3 rather than unload a plugin under one (the log carries a critical `collector worker(s)
-still inside a plugin` line). A stop that lands while a source is still waiting out its limit
-ends in the 20-second shutdown watchdog (exit code 4). On Windows that exit happens before the
-service reports stopped, so the Service Control Manager's recovery action restarts the agent after
-60 seconds even when an operator asked for the stop (bounded to three restarts a day; a later stop
-with no worker inside a plugin stops cleanly).
+source, is left to finish inside its plugin. At shutdown the agent waits up to 3 seconds for such
+workers, then exits with code 3 rather than unload a plugin under one (the log carries a critical
+`collector worker(s) still inside a plugin` line). A stop that lands while a source is still
+waiting out its limit ends in the 20-second shutdown watchdog (exit code 4). On Windows that exit
+happens before the service reports stopped, so the Service Control Manager's recovery action
+restarts the agent after 60 seconds even when an operator asked for the stop (bounded to three
+restarts a day; a later stop with no worker inside a plugin stops cleanly).
 
 ## Collection settings
 
@@ -659,9 +661,7 @@ sync, defeating the hash-skip protocol.
   read on this host) and `permission_denied` (the agent was refused). A section that is
   `unavailable` or `permission_denied` carries **no rows**, so an empty list under those
   levels means "not collected", not "the device has none". A reason of the form
-  `<os>:planned` means the collector for that OS is not shipped yet; `agent:timeout`,
-  `agent:busy` and `agent:rejected` mean the section's worker did not answer (see "Bounded
-  collection and what a timeout does"); `agent:action_absent`
+  `<os>:planned` means the collector for that OS is not shipped yet; `agent:action_absent`
   means the installed plugin predates the section; `agent:plugin_not_loaded` means the
   disk plugin is not loaded on that host; `agent:windows_volumes_unbounded` means the
   Windows volume probe was not run, because it has no deadline and the daily sync must not
