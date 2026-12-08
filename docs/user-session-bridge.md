@@ -600,7 +600,7 @@ in the `kv_store.db` entry of the [upgrade guide](user-manual/upgrading.md).
 the other end, not which **program**. Any process running as that user in that session (a script, a
 browser extension host, malware that already runs as the user) can win the connection race with the
 helper and receive the call the daemon was about to send. What it can do: read the parameters of that
-call (a message, a survey's questions, the do-not-disturb values), and send back rows the person never
+call (a message, a survey's questions, the do-not-disturb value), and send back rows the person never
 gave, including a false answer. That is accepted: such a process already acts as that user and could
 show the same dialogs and read the same screen. What bounds it:
 
@@ -634,7 +634,7 @@ const YuzuSessionCollector kSessionCollectors[] = {
     // name,    os_mask,                 run,            result_action,   cancel_action
     {"survey",  YUZU_SESSION_OS_WINDOWS, &survey_collect, "survey_result", "survey_cancel"},
 };
-const char* const kSessionStorageKeys[] = {"dnd_enabled", "dnd_expires_at", nullptr};
+const char* const kSessionStorageKeys[] = {"dnd_state", nullptr};
 
 // in the Plugin subclass (every other table keeps its default of nullptr / 0):
 const YuzuSessionAction* session_actions() const noexcept override { return kSessionActions; }
@@ -747,8 +747,8 @@ any other action.
    collectors; a key that was never set, or was deleted, is simply absent in the helper
    (`yuzu_ctx_storage_get` returns NULL; C++ `storage_get` returns an empty string). A value is an
    opaque string to the bridge, up to 4,096 bytes; its format is the plugin's own. `interaction`
-   keeps `dnd_enabled` as `true` or `false` and `dnd_expires_at` as decimal epoch seconds, where 0 or
-   an unreadable value means no end. Storage-key names are identifiers too (rule 2: `[A-Za-z0-9_]`,
+   keeps one key, `dnd_state`: `false`, or `true <expires_at>` with `expires_at` in decimal epoch
+   seconds, where 0 means no end; any other value reads as off. Storage-key names are identifiers too (rule 2: `[A-Za-z0-9_]`,
    at most 64 bytes). Only a namespace is reserved (`__bridge__`, section 9), never a key name inside
    the plugin's own namespace.
 10. **Personal data.** If the rows name a person or what they typed, say so: decide the stored-row
@@ -825,7 +825,7 @@ ends every other run in that helper.
    session, say session 2 with `CORP\jsmith` (`S-1-5-21-1111111111-2222222222-3333333333-1001`).
 3. For session 2 the bridge creates the pipe, runs `YuzuSessionHelper` for session 2, accepts the client
    only from session 2, sends `Hello` and gets `HelloAck`.
-4. It reads the storage keys the plugin declared (`dnd_enabled`, `dnd_expires_at`) and sends `Call` with
+4. It reads the storage keys the plugin declared (`dnd_state`) and sends `Call` with
    the parameters and the time left (300 s less what the start took).
 5. In the helper the loop checks `message_box` is flagged for Windows, installs the storage snapshot,
    and runs the plugin's `execute` on a worker. The plugin draws the form on the user's desktop, waits
