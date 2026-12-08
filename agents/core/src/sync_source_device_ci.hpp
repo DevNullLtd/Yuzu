@@ -290,7 +290,7 @@ inline constexpr std::chrono::seconds kDeviceCiSectionLimit{60};
 ///
 /// The agent always emits the v2 record: there is no capability negotiation or fallback flag. A
 /// host that cannot produce a section reports a typed section status instead, so the 22 base
-/// fields always land. The 15 original actions keep abort-on-failure and run on the sync thread;
+/// fields land whenever every action answers. The 15 original actions keep abort-on-failure and run on the sync thread;
 /// the seven section actions added with v2 each run on a detached worker under
 /// kDeviceCiSectionLimit through `workers`, the agent-lifetime CollectorWorkers the
 /// installed_software source shares (one single-flight flag per plugin). A section whose action
