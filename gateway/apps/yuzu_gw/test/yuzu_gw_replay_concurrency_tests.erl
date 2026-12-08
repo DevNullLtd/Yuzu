@@ -109,15 +109,16 @@ upstream_holds_no_fleet_copy() ->
     Pad = lists:seq(1, 1000),
     {Small, SmallHeap} = replay_footprint(1000, Pad),
     {Large, LargeHeap} = replay_footprint(4000, Pad),
-    ?debugFmt("upstream: reductions 1000 agents ~b, 4000 agents ~b (ratio ~.2f); peak heap words in use "
-              "1000 agents ~b words, 4000 agents ~b words",
+    ?debugFmt("upstream: reductions 1000 agents ~b, 4000 agents ~b (ratio ~.2f); "
+              "peak heap words in use 1000 agents ~b words, 4000 agents ~b words",
               [Small, Large, Large / max(1, Small), SmallHeap, LargeHeap]),
     %% About a sixteenth of what a copy of the 4,000 requests alone would take,
     %% and under a copy of one walk chunk of full rows (about a million words).
     %% The words in use have read up to about 46,000 at 4,000 agents; they grow
     %% a little with the fleet (the guard stamps of the replayed sessions and
-    %% the workers' results in the mailbox, a few words each). The reductions are printed only: they include the collections
-    %% the sampler forces, which add about a tenth at 4,000 agents.
+    %% the workers' results in the mailbox, a few words each). The reductions
+    %% are printed only: they include the collections the sampler forces, which
+    %% add about a tenth at 4,000 agents.
     _ = SmallHeap,
     ?assert(LargeHeap < 500000).
 
