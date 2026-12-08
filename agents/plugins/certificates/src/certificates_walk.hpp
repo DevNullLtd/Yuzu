@@ -365,8 +365,8 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
     return s;
 }
 
-/// One unit: the walk of its root with the scan's candidate rule, sniff, parser and integrity control, the disk depth,
-/// and paged directories (the one root that sets them). A root that is neither a valid root nor a bare drive root
+/// One unit: the walk of its root with the scan's candidate rule, key-directory rule, sniff, parser and integrity
+/// control, the disk depth, and paged directories (the one root that sets them). A root that is neither a valid root nor a bare drive root
 /// (`C:/`, fsw::is_drive_root_walk_path: scan::valid_root refuses its trailing slash) opens nothing.
 [[nodiscard]] inline cd::Source disk_source(const WalkUnit& unit, const cd::FileLeg& leg, bool links_are_gaps) {
     const std::string id = "walk:" + unit.path;
@@ -380,6 +380,9 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
     fr.parse = scan::scan_parser(leg.stop, nullptr); // the walk names no secret (only `scan` declares keystore_secret_ref)
     fr.depth = kWalkDiskDepth;
     fr.admit = scan::candidate;
+    // a `.ssh` or `.gnupg` directory on a disk is read by file name only, under the owner and one-link rule (ADR-3010
+    // D4), the rule a `scan` root applies: no owner of its own, so the owner is that of the file's own directory
+    fr.key_dir = scan::general_key_dir();
     fr.sniff_hit = scan::sniff_hit;
     fr.verify_multi_chunk = true;
     fr.paged_dirs = true;

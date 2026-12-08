@@ -21,6 +21,7 @@
 #include <base64.hpp>
 
 #include "cert_corpus_fixtures.hpp"
+#include "cert_ssh_openpgp_fixtures.hpp"
 #include "fs_walk_fixture_tree.hpp"
 
 #include <algorithm>
@@ -900,6 +901,101 @@ TEST_CASE("walk pace: the hook runs before every source read of the discover and
     CHECK(std::ranges::count(log, "pace") == 0);
     CHECK(std::ranges::count(log, "machine:store") == 1);
     CHECK(plain.rows == a.rows);
+}
+
+namespace {
+
+/// A disk unit over /r with one key directory, /r/home/u/.ssh, whose listing names `dir_owner` as its owner (none:
+/// the leg reports no owner), and the stamp each read reports for a file (owner, links).
+struct KeyDirRun {
+    std::vector<cd::Item> items;
+    std::vector<cd::SourceStatus> gaps;
+    std::vector<std::string> touched;
+};
+
+KeyDirRun walk_key_dir(std::optional<std::uint64_t> dir_owner, std::uint64_t file_owner, std::uint64_t links) {
+    Rig rig;
+    const std::string line = std::string(yuzu::test::ssh_openpgp_fixtures::kSshKeys[0].line) + "\n";
+    rig.add("/r/home/u/.ssh/authorized_keys", line);
+    rig.add("/r/home/u/.ssh/leaf.pem", leaf_pem()); // a certificate file in a key directory is never opened
+    rig.add("/r/etc/authorized_keys", line);        // the control: outside a key directory, the candidate rule
+    cd::FileLeg leg = rig.leg();
+    const auto list = leg.fs.list;
+    leg.fs.list = [list, dir_owner](const std::string& d, std::size_t cap) {
+        fsw::ListResult r = list(d, cap);
+        if (d == "/r/home/u/.ssh")
+            r.owner = dir_owner;
+        return r;
+    };
+    const auto read = leg.read_chunk;
+    leg.read_chunk = [read, file_owner, links](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+        cd::rd::Chunk c = read(path, offset, max_bytes);
+        c.stamp.owner = file_owner;
+        c.stamp.links = links;
+        return c;
+    };
+    const cd::Source source = cw::disk_source({"/r", "/r", {}}, leg, false);
+    KeyDirRun out;
+    std::string position;
+    for (int guard = 0; guard < 50; ++guard) {
+        cd::Chunk c = source.read(position, 256, 1u << 24);
+        REQUIRE(c.ok);
+        for (auto& i : c.items)
+            out.items.push_back(std::move(i));
+        out.gaps.insert(out.gaps.end(), c.gaps.begin(), c.gaps.end());
+        if (c.finished)
+            break;
+        position = c.end_position;
+    }
+    out.touched = rig.touched;
+    return out;
+}
+
+std::size_t items_at(const KeyDirRun& r, std::string_view path) {
+    return static_cast<std::size_t>(
+        std::ranges::count_if(r.items, [&](const cd::Item& i) { return i.occ.store_or_path == path; }));
+}
+
+bool refused(const KeyDirRun& r) {
+    return std::ranges::any_of(r.gaps, [](const cd::SourceStatus& g) {
+        return g.state == "partial" && g.reason == "owner_or_link_refused";
+    });
+}
+
+} // namespace
+
+TEST_CASE("walk key directories: a .ssh directory on a disk is read by file name only, under the owner and one-link "
+          "rule of ADR-3010 D4",
+          "[certificates_walk][key_dir]") {
+    SECTION("a file the directory's owner owns, with one link, is parsed; a certificate file there is not opened") {
+        const KeyDirRun r = walk_key_dir(1000, 1000, 1);
+        REQUIRE(items_at(r, "/r/home/u/.ssh/authorized_keys") == 1);
+        CHECK(std::ranges::all_of(r.items, [](const cd::Item& i) { return i.kind == sc::Kind::ssh_key; }));
+        CHECK_FALSE(refused(r));
+        CHECK(std::ranges::count(r.touched, "/r/home/u/.ssh/leaf.pem") == 0);
+    }
+    SECTION("root's file is parsed too") {
+        CHECK(items_at(walk_key_dir(1000, 0, 1), "/r/home/u/.ssh/authorized_keys") == 1);
+    }
+    SECTION("another account's file is refused and nothing of it is reported") {
+        const KeyDirRun r = walk_key_dir(1000, 2000, 1);
+        CHECK(items_at(r, "/r/home/u/.ssh/authorized_keys") == 0);
+        CHECK(refused(r));
+    }
+    SECTION("a file with a second hard link is refused") {
+        const KeyDirRun r = walk_key_dir(1000, 1000, 2);
+        CHECK(items_at(r, "/r/home/u/.ssh/authorized_keys") == 0);
+        CHECK(refused(r));
+    }
+    SECTION("a directory whose owner is not known refuses its files before any read") {
+        const KeyDirRun r = walk_key_dir(std::nullopt, 1000, 1);
+        CHECK(items_at(r, "/r/home/u/.ssh/authorized_keys") == 0);
+        CHECK(refused(r));
+        CHECK(std::ranges::count(r.touched, "/r/home/u/.ssh/authorized_keys") == 0);
+    }
+    SECTION("the control: the same file outside a key directory is read by the candidate rule, with no owner rule") {
+        CHECK(items_at(walk_key_dir(1000, 2000, 2), "/r/etc/authorized_keys") == 1);
+    }
 }
 
 TEST_CASE("walk pace: the governor's pace runs before every listing, page and read; a throwing hook is never a clean answer",

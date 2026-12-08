@@ -1265,8 +1265,12 @@ metadata:
     first 64 KiB hold a certificate, PKCS#7 or OpenPGP public key PEM block or an SSH public key line at the
     start of a line, a binary OpenPGP public keyring header, a GnuPG keybox header, a DER sequence or a
     keystore magic; any other file, the file secring.gpg and any file with the extension .key, is never
-    opened. Formats read: PEM and DER certificates, PKCS#7, PKCS#12, JKS, JCEKS, BKS and NSS cert9, SSH
-    public keys and SSH certificates (authorized_keys, known_hosts and public key lines), OpenPGP public
+    opened. A directory named .ssh or .gnupg that the walk meets is read as scan reads one: by file name
+    only, and a file there is parsed only when root or the owner of its own directory owns it and it has one
+    link (a directory whose owner is not known, as on Windows, refuses its files before any read); otherwise
+    it is partial with owner_or_link_refused, and a certificate file or any other file in such a directory
+    is not opened. Formats read: PEM and DER certificates, PKCS#7, PKCS#12, JKS, JCEKS, BKS and NSS cert9,
+    SSH public keys and SSH certificates (authorized_keys, known_hosts and public key lines), OpenPGP public
     keyrings (binary or armored) and the OpenPGP keys of GnuPG keyboxes (a .kbx keybox is read, its X.509
     blobs are format_unsupported); at most 4096 certificates are read from one file. A key comment, an
     option value and a known_hosts host name are never reported, and a secret key packet in a public key
