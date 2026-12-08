@@ -77,6 +77,11 @@ void send_unconfigured(httplib::Response& res) {
     send_refusal(res, api::refusal_for("unavailable"), /*hint=*/false);
 }
 
+/// The dependencies every route needs; each handler adds the ports it calls.
+[[nodiscard]] bool wired(const Deps& d) {
+    return d.auth_fn && d.perm_fn && d.audit_as_session && d.event_for_session;
+}
+
 // ---- the gate ----
 
 /// The route's row writer, bound to the session the handler gated: the row names that session and
@@ -273,8 +278,8 @@ using MintAudit = std::function<void(std::string_view result, const std::string&
 void handle_create(const Deps& d, const httplib::Request& req, httplib::Response& res) {
     detail::ensure_correlation_id(res);
     const Ports& p = d.ports;
-    if (!d.auth_fn || !d.perm_fn || !d.audit_as_session || !d.event_for_session || !p.precheck ||
-        !p.create || !p.find_started || !p.spend || !p.pending_count_for || !p.mint)
+    if (!wired(d) || !p.precheck || !p.create || !p.find_started || !p.spend || !p.pending_count_for ||
+        !p.mint)
         return send_unconfigured(res);
     const auto session = admit(d, req, res, kCreateVerb, true, "");
     if (!session)
@@ -310,7 +315,7 @@ void handle_create(const Deps& d, const httplib::Request& req, httplib::Response
 
 void handle_status(const Deps& d, const httplib::Request& req, httplib::Response& res) {
     detail::ensure_correlation_id(res);
-    if (!d.auth_fn || !d.perm_fn || !d.audit_as_session || !d.event_for_session || !d.ports.view)
+    if (!wired(d) || !d.ports.view)
         return send_unconfigured(res);
     const std::string id = req.matches[1].str();
     const auto session = admit(d, req, res, kViewVerb, false, id);
@@ -325,8 +330,7 @@ void handle_status(const Deps& d, const httplib::Request& req, httplib::Response
 
 void handle_cancel(const Deps& d, const httplib::Request& req, httplib::Response& res) {
     detail::ensure_correlation_id(res);
-    if (!d.auth_fn || !d.perm_fn || !d.audit_as_session || !d.event_for_session ||
-        !d.ports.cancel)
+    if (!wired(d) || !d.ports.cancel)
         return send_unconfigured(res);
     const std::string id = req.matches[1].str();
     const auto session = admit(d, req, res, kCancelVerb, true, id);
