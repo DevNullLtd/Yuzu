@@ -5547,13 +5547,14 @@ private:
     std::vector<std::unique_ptr<const std::string>> peer_interned_; // append-only, never freed
 
     // The teardown barrier for the collector workers of installed_software and device_ci. Their
-    // plugin actions run on bounded DETACHED workers (agents/shared/bounded_wait.hpp): a caller that gave up at the time limit
-    // leaves the worker inside a plugin's dispatcher. Call this AFTER quiesce_run_workers() (the
-    // sync thread, the only thing that starts such a worker, is joined by then) and BEFORE any
-    // plugin shutdown() or dlclose: wait the F3 orphan-drain grace for the count to reach zero,
-    // and if it does not, hard_exit(3) (hard_exit.hpp) rather than race shutdown against code the
-    // worker is executing. Same contract as main.cpp's Guardian orphan check; the supervisor
-    // restarts the agent. A plugin that never returns therefore makes that restart a hard exit.
+    // plugin actions run on bounded DETACHED workers (agents/shared/bounded_wait.hpp): a caller
+    // that gave up at the time limit leaves the worker inside a plugin's dispatcher. Call this
+    // AFTER quiesce_run_workers() (the sync thread, the only thing that starts such a worker, is
+    // joined by then) and BEFORE any plugin shutdown() or dlclose: wait the F3 orphan-drain grace
+    // for the count to reach zero, and if it does not, hard_exit(3) (hard_exit.hpp) rather than
+    // race shutdown against code the worker is executing. Same contract as main.cpp's Guardian
+    // orphan check; the supervisor restarts the agent. A plugin that never returns therefore makes
+    // that restart a hard exit.
     void drain_detached_collectors_or_exit() noexcept {
         try {
             drain_collector_workers(*collector_workers_,
