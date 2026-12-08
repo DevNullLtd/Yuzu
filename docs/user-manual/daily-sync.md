@@ -147,13 +147,46 @@ status or token changes and again after Sync now, a server request, or a restart
 the agent, not on every quiet day. The component walk has its own 45-second budget inside the
 60-second stop of the sync thread (see "Bounds, per collection cycle").
 
-The other four sources are not collected on workers: their plugins are called in process on the
-sync thread, and each is bounded by its own caps in the table of sources (a blob over its cap skips
-the cycle) and, on Windows, by the 5-second bounds on the domain and adapter reads of `device_ci`.
-A collection that has to be skipped is retried one interval later.
+**`device_ci` sections.** The seven optional section actions of `device_ci` each run on a detached
+worker under 60 seconds, one at a time, through the same call and the same agent-lifetime set of
+single-flight flags as the installed-software actions:
 
-**Shutdown with a worker still inside a plugin.** A worker abandoned at its limit is left to
-finish inside its plugin. At shutdown the agent waits up to 3 seconds for such workers, then exits
+| Section action | Plugin | Where it runs | Limit |
+|---|---|---|---|
+| `chassis`, `baseboard`, `swap`, `machine_id` | `hardware` | Worker | 60 seconds |
+| `partitions`, `topology` | `disk_actions` | Worker | 60 seconds |
+| `volumes` | `disk_actions` | Worker (Linux and macOS); not run on Windows | 60 seconds |
+
+A section that does not answer is `unavailable` with one of three reasons: `agent:timeout` (the
+action did not return within 60 seconds), `agent:busy` (an earlier worker of any action of that
+plugin is still inside it) or `agent:rejected` (no worker could be started). It carries no rows and
+its scalar fields are blank, so the values the server holds for that section are replaced by the
+status until a later cycle answers. One section never affects another plugin's sections or the 22
+base fields. The flag is per plugin and shared across sources: a stuck `hardware` section worker
+makes the `hardware.drivers_inventory` action of installed software report `timeout` with the token
+`busy`, and a stuck `drivers_inventory` worker makes the four `hardware` sections read
+`agent:busy` until it returns.
+
+**Recovery is sent in full.** A cycle with an unanswered section has a different report hash from
+a healthy one, so it is sent in full and, once acknowledged, becomes the last hash. The first cycle
+after the worker returns differs from that hash and is sent in full again; only unchanged cycles
+after that send the hash alone. Nothing changes on the wire: the section statuses, the record and
+its digest use the existing format.
+
+The other three sources and the fifteen required `device_ci` actions are not collected on workers:
+their plugins are called in process on the sync thread, and each is bounded by its own caps in the
+table of sources (a blob over its cap skips the cycle) and, on Windows, by the 5-second bounds on
+the domain and adapter reads of `device_ci`. A collection that has to be skipped is retried one
+interval later.
+
+**Reconnect wait.** The sync thread is joined when the agent reconnects, so a reconnect waits for a
+`device_ci` collection in progress. When both plugins hang it waits 120 seconds (the other sections
+of each plugin answer `agent:busy` at once). When every section answers just inside its limit it
+waits at most 420 seconds, 360 seconds on Windows. The fifteen required actions have no limit of
+their own.
+
+**Shutdown with a worker still inside a plugin.** A worker abandoned at its limit, of either
+source, is left to finish inside its plugin. At shutdown the agent waits up to 3 seconds for such workers, then exits
 with code 3 rather than unload a plugin under one (the log carries a critical `collector worker(s)
 still inside a plugin` line). A stop that lands while a source is still waiting out its limit
 ends in the 20-second shutdown watchdog (exit code 4). On Windows that exit happens before the
@@ -626,7 +659,9 @@ sync, defeating the hash-skip protocol.
   read on this host) and `permission_denied` (the agent was refused). A section that is
   `unavailable` or `permission_denied` carries **no rows**, so an empty list under those
   levels means "not collected", not "the device has none". A reason of the form
-  `<os>:planned` means the collector for that OS is not shipped yet; `agent:action_absent`
+  `<os>:planned` means the collector for that OS is not shipped yet; `agent:timeout`,
+  `agent:busy` and `agent:rejected` mean the section's worker did not answer (see "Bounded
+  collection and what a timeout does"); `agent:action_absent`
   means the installed plugin predates the section; `agent:plugin_not_loaded` means the
   disk plugin is not loaded on that host; `agent:windows_volumes_unbounded` means the
   Windows volume probe was not run, because it has no deadline and the daily sync must not
@@ -736,6 +771,7 @@ Every number in this document, with the named constant it comes from, where the 
 | 7 days, the full resend of the other sources | `SyncScheduler::kFullFloor` | `agents/core/src/sync_scheduler.hpp` |
 | 0 to 86,400 seconds, `delay_max_s` | `kSyncNowMaxDelaySeconds` | `agents/core/src/sync_now_decision.hpp` |
 | 10 minutes, a collected facet is reused | `kPassCooldown` | `agents/core/src/sync_source_installed_software.hpp` |
+| 60 seconds, the limit of a `device_ci` section action | `kDeviceCiSectionLimit` | `agents/core/src/sync_source_device_ci.hpp` |
 | 120 seconds and 60 seconds, the worker limits | `kSlowActionLimit`; `InventoryAction::time_limit` (default 60) | `agents/core/src/sync_source_installed_software.cpp` |
 | 3 seconds, the shutdown wait; exit code 3 | `kOrphanDrainGrace`; `hard_exit(3)` | `agents/core/src/hard_exit.hpp`; `agents/core/src/agent.cpp` |
 | 20 seconds, the shutdown watchdog; exit code 4 | `kShutdownDeadlineGrace`; `hard_exit(4)` | `agents/core/src/agent.cpp` |

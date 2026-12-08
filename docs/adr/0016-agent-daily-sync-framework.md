@@ -2205,6 +2205,50 @@ legs of the coverage filter, and a per-group switch. No measurement of a cycle o
 claimed: how long a cycle takes, how many entries it examines and how often each bound is reached are
 not measured. The reference is [The Daily Sync](../user-manual/daily-sync.md).
 
+### 2026-12-08 — one bounded-collection primitive: `device_ci` sections on the shared workers
+
+**Where it lives.** `CollectorWorkers`, `drain_collector_workers`, `CollectorRunner` and the one
+call function `bounded_collector_call` are in `agents/core/src/bounded_collectors.{hpp,cpp}`. There
+is one `CollectorWorkers` instance, `AgentImpl::collector_workers_`, handed to both the
+`installed_software` and the `device_ci` source, and one call function behind both. It is the
+per-plugin single-flight for plugin captures; it is not the ADR-3008 slot-per-OS-call driver
+(`bounded_single_flight.hpp`), which it never includes or instantiates.
+
+**What runs on it.** The seven `device_ci` section actions (`chassis`, `baseboard`, `swap`,
+`machine_id`, `volumes`, `partitions`, `topology`; six on Windows) each run on a detached worker
+under `kDeviceCiSectionLimit`, 60 seconds, one at a time. The 15 required actions stay on the sync
+thread and have no limit. This replaces the 2026-11-01 sentence that the Windows `partitions` leg
+runs on the sync thread: it runs on a worker, under the same bounded WMI helper.
+
+**What a section reports.** A timeout, a busy plugin or a worker that could not start is a section
+with status `unavailable` and provenance `agent:timeout`, `agent:busy` or `agent:rejected`, no rows
+and blank scalar positions, the shape of the Windows volumes section. The section statuses, the
+record layout and the digest are those of the 2026-11-01 entry: there is no wire, column or digest
+change, and the server's reader is untouched.
+
+**Delivery.** A cycle with an unanswered section has a different report hash, so
+`SyncScheduler::decide_full` sends it in full, and once acknowledged it becomes the last hash. The
+first cycle after the worker returns differs from that hash and is sent in full again; an unchanged
+cycle after that sends the hash alone. A test drives a real `SyncScheduler` through these four
+cycles.
+
+**One key per plugin.** The single-flight key is the plugin name, so it is shared across sources: a
+stuck `hardware` section worker makes `hardware.drivers_inventory` of `installed_software` report
+`timeout` with the token `busy`, and a stuck `drivers_inventory` worker makes the four `hardware`
+sections read `agent:busy`. A completed worker frees its slot at once, so `device_ci` adds at most
+one long-lived outstanding-call slot (`disk_actions`; `hardware` is a key `installed_software`
+already uses); a refused slot reads `agent:rejected`.
+
+**Reconnect and shutdown.** The sync thread is joined on reconnect. When both plugins hang the join
+waits 120 seconds; when every section answers just inside its limit it waits at most 420 seconds
+(360 on Windows); the 15 required actions have no bound. A stop that lands while a source waits out
+its limit ends in the 20-second shutdown watchdog (exit code 4); an abandoned worker ends in the
+3-second drain and `hard_exit(3)`, on both teardown paths, as before.
+
+**Windows `volumes` is still not run.** A worker bounds the wait, not the call: a wedged
+`DeviceIoControl` would hold `disk_actions` busy for the life of the process and make every stop a
+hard exit, so the section stays `unavailable` with `agent:windows_volumes_unbounded`.
+
 ## Routed-concern invariants
 
 Moved verbatim from the `Agent daily-sync framework` row of `.claude/routed-concerns.md` on 2026-11-12, when that always-loaded row was compressed to its catastrophic clauses plus a pointer here. This text is the authoritative long form of that row.
