@@ -521,8 +521,9 @@ inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optio
 //
 // The unit of one read is ONE FILE: the walk resumes from `position`, stops at the first file that yields an
 // object, and the chunk is that file's objects. The position the driver stores is `<fs1 walker token>|<blocks
-// already delivered>|<file stamp>`: a resume inside a file re-reads it, drops the delivered blocks, and
-// restarts from block 0 (restarted) when the file's stamp moved. A directory is listed whole, at most the
+// already delivered>|<file stamp>|<objects the file gave>`: a resume inside a file re-reads it, drops the delivered
+// blocks, and restarts from block 0 (restarted) when the file's stamp moved or when the file gives another number
+// of objects than the delivered blocks came from. A directory is listed whole, at most the
 // walker's default (WalkLimits::max_dir_entries): one over it is skipped whole and reported `partial` with
 // `walk_budget`, and its entries are not read. Paged listing (fs_walk.hpp, PAGED DIRECTORIES) is not used until
 // #9314 lands. Between two slices the walk resumes above the last file it delivered, by name: an entry created
@@ -633,6 +634,7 @@ struct FilePos {
     fsr::Position pos;
     std::size_t skip = 0;
     std::optional<rd::FileStamp> stamp;
+    std::size_t count = 0; ///< the objects the file gave when its blocks were delivered; set exactly when `stamp` is
 };
 
 inline constexpr fsr::QueryHash kZeroQuery{};
@@ -666,7 +668,8 @@ inline constexpr fsr::QueryHash kZeroQuery{};
     fsr::Cursor c;
     c.query_hash = kZeroQuery;
     c.position = p.pos;
-    return fsr::encode_cursor(c) + "|" + std::to_string(p.skip) + "|" + (p.stamp ? stamp_text(*p.stamp) : std::string{});
+    return fsr::encode_cursor(c) + "|" + std::to_string(p.skip) + "|" +
+           (p.stamp ? stamp_text(*p.stamp) + "|" + std::to_string(p.count) : std::string{});
 }
 
 [[nodiscard]] inline std::optional<FilePos> decode_file_pos(std::string_view t) {
@@ -683,10 +686,15 @@ inline constexpr fsr::QueryHash kZeroQuery{};
         return std::nullopt;
     out.pos = cursor->position;
     out.skip = static_cast<std::size_t>(*skip);
-    if (const auto text = t.substr(b + 1); !text.empty()) {
-        out.stamp = parse_stamp(text);
-        if (!out.stamp)
+    if (const auto text = t.substr(b + 1); !text.empty()) { // `<file stamp>|<objects the file gave>`, both or neither
+        const std::size_t bar = text.find('|');
+        if (bar == std::string_view::npos)
             return std::nullopt;
+        const auto count = sc::detail::parse_i64(text.substr(bar + 1));
+        out.stamp = parse_stamp(text.substr(0, bar));
+        if (!out.stamp || !count || *count < 0)
+            return std::nullopt;
+        out.count = static_cast<std::size_t>(*count);
     }
     return out;
 }
@@ -886,8 +894,9 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         for (auto& g : found->parsed.gaps)
             detail::push_unique(chunk.gaps, std::move(g));
         std::size_t skip = resume->skip;
-        if (skip != 0 && (!resume->stamp || !found->stamp || *resume->stamp != *found->stamp)) {
-            chunk.restarted = true; // the file changed since a block of it was delivered: from its start
+        if (skip != 0 && (!resume->stamp || !found->stamp || *resume->stamp != *found->stamp ||
+                          resume->count != found->parsed.objects.size())) {
+            chunk.restarted = true; // the file, or what it gives, changed since a block of it was delivered: from its start
             skip = 0;
         }
         for (std::size_t k = skip; k < found->parsed.objects.size(); ++k) {
@@ -921,7 +930,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             for (auto& p : key_answer(o.key_association)) // a file says nothing about a key unless its container does
                 item.occ.props.push_back(std::move(p));
             item.position_before = k == 0 ? detail::encode_file_pos({resume->pos, 0, std::nullopt})
-                                          : detail::encode_file_pos({resume->pos, k, found->stamp});
+                                          : detail::encode_file_pos({resume->pos, k, found->stamp, found->parsed.objects.size()});
             chunk.items.push_back(std::move(item));
         }
         return chunk;

@@ -70,6 +70,26 @@ HARDWARE ACTIONS (server/core/src/hardware_routes.{hpp,cpp} + server.cpp), the
       refusal): the only dispatch callback in hardware_routes.cpp is `sync_dispatch_fn`, the fixed
       `__sync__` command. A new `dispatch_fn`-style seam must be reviewed against Decision A.
 
+DEX PERF / PROCPERF (server/core/src/dex_routes.{hpp,cpp} + server.cpp), the
+`/fragments/dex/device/{perf,procperf}/result` polls and their two run arms:
+  D1. server.cpp hands DexRoutes the SAME three objects the Echo and hardware polls get, by name and
+      once each: `dex_routes_->set_command_record_fn(poll_command_record_fn)`,
+      `set_record_owner_admits_fn(record_owner_admits_fn)`,
+      `set_poll_record_degrade_fn(yuzu::server::live::make_poll_record_degrade_fn(&metrics_))`.
+  D2. dex_routes.cpp calls `decide_poll_record_bind(` exactly once, inside `DexRoutes::poll_binds_`,
+      with `RequireOwner{std::move(admits)}` (an unwired closure is an empty predicate the helper
+      refuses), plugin "echo" and action "sql"; a degrade is counted only when the verdict names one,
+      under the surface `dex_perf`; the body names no `execution_owner_key`.
+  D3. Each result route refuses a malformed id (`command_id_chars_ok(`) BEFORE `poll_binds_(` and reads
+      stored rows (`responses_fn_(`, once per route, twice in the file) only behind
+      `bound ?`, where `bound` starts false and is set from `poll_binds_(*poll_session, command_id)`
+      with the poll's own authentication on a throwaway `httplib::Response unused` (as the hardware
+      poll: an expired session renders pending, never a 401).
+  D4. Each run arm refuses a service-scoped session (`!session->token_scope_service.empty()`, audit row
+      `service_scoped_refused`, the `kServiceScopedRunRefusal` note) BEFORE its only `dispatch_fn_(`
+      call; the file has exactly those two dispatch calls, both echo/sql.
+  D5. The DEX route TU names no owner type and includes neither the tracker nor the scope rules.
+
 The self-test mutates the real sources in memory and requires each mutation to be reported. A
 pattern that stops matching fails loudly.
 """
@@ -86,7 +106,9 @@ ECHO_CPP = "server/core/src/echo_tree_routes.cpp"
 ECHO_HPP = "server/core/src/echo_tree_routes.hpp"
 HW_CPP = "server/core/src/hardware_routes.cpp"
 HW_HPP = "server/core/src/hardware_routes.hpp"
-FILES = (SERVER, ECHO_CPP, ECHO_HPP, HW_CPP, HW_HPP)
+DEX_CPP = "server/core/src/dex_routes.cpp"
+DEX_HPP = "server/core/src/dex_routes.hpp"
+FILES = (SERVER, ECHO_CPP, ECHO_HPP, HW_CPP, HW_HPP, DEX_CPP, DEX_HPP)
 
 ECHO_POLL_PAIRS = {("pcmd", "sql"), ("tcmd", "sql"), ("hcmd", "sql"), ("dcmd", "sql"),
                    ("acmd", "sql"), ("scmd", "status"), ("ccmd", "compatibility")}
@@ -311,6 +333,7 @@ def problems(files: dict[str, str]) -> list[str]:
     # 7. the operator-facing dispatch callers stamp the owner.
     errs.extend(caller_problems(srv))
     errs.extend(hardware_problems(files, srv))
+    errs.extend(dex_problems(files, srv))
     return errs
 
 
@@ -424,6 +447,105 @@ def hardware_problems(files: dict[str, str], srv: str) -> list[str]:
                    "live::PollRecordDegradeFn poll_record_degrade_fn;"):
         if member not in hhpp:
             errs.append(f"{HW_HPP}: Deps member `{member}` is missing")
+    return errs
+
+
+def dex_problems(files: dict[str, str], srv: str) -> list[str]:
+    errs: list[str] = []
+    dcpp = text(files[DEX_CPP])
+    dhpp = text(files[DEX_HPP])
+
+    # D1. server.cpp: the same three objects, by name, once each.
+    for setter, value in (("set_command_record_fn", "poll_command_record_fn"),
+                          ("set_record_owner_admits_fn", "record_owner_admits_fn"),
+                          ("set_poll_record_degrade_fn",
+                           "yuzu::server::live::make_poll_record_degrade_fn(&metrics_)")):
+        got = [g.strip() for g in re.findall(r"dex_routes_->" + setter + r"\(([^;]*)\);", srv)]
+        if got != [value]:
+            errs.append(f"{SERVER}: DexRoutes must be handed `{setter}({value})` exactly once (found {got})")
+
+    # D2. the one decision site.
+    if len(re.findall(r"\bdecide_poll_record_bind\(", dcpp)) != 1:
+        errs.append(f"{DEX_CPP}: decide_poll_record_bind( must be called exactly once")
+    pb = body_after(dcpp, r"bool DexRoutes::poll_binds_\([^)]*\) const \{")
+    if pb is None:
+        errs.append(f"{DEX_CPP}: DexRoutes::poll_binds_ not found")
+    else:
+        if not re.search(r"if \(record_owner_admits_fn_\) admits = \[this, &session\]\(const CommandRecord& "
+                         r"rec\) \{ return record_owner_admits_fn_\(session, rec\); \};", pb):
+            errs.append(f"{DEX_CPP}: poll_binds_ must build the owner predicate from the injected closure "
+                        f"bound to the session, only when the closure is wired")
+        if "RequireOwner{std::move(admits)}" not in pb or "NoOwnerCheck" in pb:
+            errs.append(f"{DEX_CPP}: poll_binds_ must decide with RequireOwner{{std::move(admits)}}, "
+                        f"never NoOwnerCheck")
+        if 'command_record_fn_, command_id, "echo", "sql"' not in pb:
+            errs.append(f'{DEX_CPP}: poll_binds_ must bind plugin "echo" and action "sql" on the lookup')
+        if not re.search(r'if \(!verdict\.degrade_reason\.empty\(\) && poll_record_degrade_fn_\) '
+                         r'poll_record_degrade_fn_\("dex_perf", verdict\.degrade_reason\);', pb):
+            errs.append(f"{DEX_CPP}: poll_binds_ must count ONLY a verdict degrade, on surface dex_perf")
+        if "return verdict.bound;" not in pb:
+            errs.append(f"{DEX_CPP}: poll_binds_ must return verdict.bound")
+        if "execution_owner_key" in pb:
+            errs.append(f"{DEX_CPP}: poll_binds_ must not derive an owner key (the closure is injected)")
+
+    # D3. the result polls read rows only behind the verdict, after the id check.
+    for route in ("/fragments/dex/device/perf/result", "/fragments/dex/device/procperf/result"):
+        rb = route_body(dcpp, route)
+        if rb is None:
+            errs.append(f"{DEX_CPP}: route {route} not found")
+            continue
+        if len(re.findall(r"\bresponses_fn_\(", rb)) != 1:
+            errs.append(f"{DEX_CPP}: {route} must call responses_fn_( exactly once")
+        i_chars = rb.find("command_id_chars_ok(command_id)")
+        i_bind = rb.find("bool bound = false;")
+        i_auth = rb.find("httplib::Response unused; if (const auto poll_session = auth_fn_(req, unused)) "
+                         "bound = poll_binds_(*poll_session, command_id);")
+        i_read = rb.find("bound ? responses_fn_(command_id, id) : std::vector<DexAgentResponse>{}")
+        if not (0 <= i_chars < i_bind < i_auth < i_read):
+            errs.append(f"{DEX_CPP}: {route} must check command_id_chars_ok(command_id), then start "
+                        f"`bool bound = false;`, set it from poll_binds_(*poll_session, command_id) on a "
+                        f"throwaway `httplib::Response unused` (never the real response), and read stored "
+                        f"rows only as `bound ? responses_fn_(command_id, id) : "
+                        f"std::vector<DexAgentResponse>{{}}`")
+    if len(re.findall(r"\bresponses_fn_\(", dcpp)) != 2:
+        errs.append(f"{DEX_CPP}: responses_fn_( must be called exactly twice (the two result polls); a "
+                    f"new reader needs its own record bind")
+
+    # D4. the service-scoped refusal before each run arm's dispatch.
+    for route, verb in (("/fragments/dex/device/perf", "dex.device.perf.query"),
+                        ("/fragments/dex/device/procperf", "dex.device.procperf.query")):
+        b = route_body(dcpp, route)
+        if b is None:
+            errs.append(f"{DEX_CPP}: route {route} not found")
+            continue
+        i_ref = b.find("if (!session->token_scope_service.empty()) {")
+        i_dis = b.find('dispatch_fn_(*session, "echo", "sql"')
+        refusal = b[i_ref:i_dis] if 0 <= i_ref < i_dis else ""
+        if not refusal:
+            errs.append(f"{DEX_CPP}: {route} must refuse a service-scoped session "
+                        f"(`!session->token_scope_service.empty()`) BEFORE its dispatch_fn_ call")
+        else:
+            if "kServiceScopedRunRefusal" not in refusal or "return;" not in refusal:
+                errs.append(f"{DEX_CPP}: {route}'s service-scoped refusal must answer the refusal note and return")
+            if f'"{verb}", "failure", "Agent", id, "service_scoped_refused"' not in refusal:
+                errs.append(f"{DEX_CPP}: {route}'s service-scoped refusal must write the "
+                            f"`{verb}` failure audit row with detail service_scoped_refused")
+    if len(re.findall(r"\bdispatch_fn_\(", dcpp)) != 2:
+        errs.append(f"{DEX_CPP}: dispatch_fn_( must be called exactly twice (perf and procperf run arms); "
+                    f"a new dispatch arm needs the Decision A service-scoped refusal")
+
+    # D5. the route TU names no owner type.
+    for rel, t in ((DEX_CPP, lexh.code_only(files[DEX_CPP])), (DEX_HPP, lexh.code_only(files[DEX_HPP]))):
+        for banned in ("execution_owner_key", "execution_tracker.hpp", "execution_scope_rules.hpp"):
+            if banned in t:
+                errs.append(f"{rel}: must not name `{banned}` (the owner closure is injected)")
+        for inc in re.findall(r'#include\s+"([^"]+)"', lexh.live_text(files[rel])):
+            if inc in ("execution_tracker.hpp", "execution_scope_rules.hpp"):
+                errs.append(f"{rel}: must not include {inc} (the owner closure is injected)")
+    for member in ("CommandRecordLookupFn command_record_fn_;", "SessionRecordOwnerAdmitsFn record_owner_admits_fn_;",
+                   "live::PollRecordDegradeFn poll_record_degrade_fn_;"):
+        if member not in dhpp:
+            errs.append(f"{DEX_HPP}: member `{member}` is missing")
     return errs
 
 
@@ -562,6 +684,64 @@ def self_test(files: dict[str, str]) -> list[str]:
                 "for (const auto& r : deps_.responses_fn(command_id, tier, id)) { (void)poll_binds_(*session, command_id, \"x\");")
     expect_fail("a new hardware dispatch arm", HW_CPP, "const auto r = deps_.sync_dispatch_fn(id, source);",
                 "const auto r = deps_.sync_dispatch_fn(id, source); deps_.run_dispatch_fn(id);")
+    # DEX: server.cpp wiring
+    expect_fail("dex not handed the record lookup", SERVER,
+                "dex_routes_->set_command_record_fn(poll_command_record_fn);", "")
+    expect_fail("dex handed an inline owner closure", SERVER,
+                "dex_routes_->set_record_owner_admits_fn(record_owner_admits_fn);",
+                "dex_routes_->set_record_owner_admits_fn([](const auto&, const auto&) { return true; });")
+    expect_fail("dex not handed the degrade fn", SERVER,
+                "dex_routes_->set_poll_record_degrade_fn(", "dex_routes_->unused_degrade_fn(")
+    # DEX: the decision site
+    expect_fail("dex unwired-closure guard removed", DEX_CPP,
+                "if (record_owner_admits_fn_)\n        admits = ", "admits = ")
+    expect_fail("dex owner policy weakened to NoOwnerCheck", DEX_CPP,
+                "RequireOwner{std::move(admits)}", "NoOwnerCheck{}")
+    expect_fail("dex owner closure dropped from the decision", DEX_CPP,
+                "return record_owner_admits_fn_(session, rec);", "return true;")
+    expect_fail("dex action not bound", DEX_CPP, 'command_id, "echo", "sql",', 'command_id, "echo", "status",')
+    expect_fail("dex miss counted as a degrade", DEX_CPP,
+                "if (!verdict.degrade_reason.empty() && poll_record_degrade_fn_)",
+                "if (poll_record_degrade_fn_)")
+    expect_fail("dex degrade counted on the wrong surface", DEX_CPP,
+                'poll_record_degrade_fn_("dex_perf"', 'poll_record_degrade_fn_("hardware_ci"')
+    expect_fail("dex decision bypassed", DEX_CPP, "return verdict.bound;", "return true;")
+    expect_fail("dex derives its own owner key", DEX_CPP,
+                "RecordOwnerAdmitsFn admits;\n    if (record_owner_admits_fn_)",
+                "auto leak = execution_owner_key(session);\n    RecordOwnerAdmitsFn admits;\n    if (record_owner_admits_fn_)")
+    # DEX: the polls
+    expect_fail("dex perf poll reads without the verdict", DEX_CPP,
+                "const auto rows = bound ? responses_fn_(command_id, id) : std::vector<DexAgentResponse>{};",
+                "const auto rows = responses_fn_(command_id, id);")
+    expect_fail("dex procperf poll reads without the verdict", DEX_CPP,
+                "const auto rows =\n                     bound ? responses_fn_(command_id, id) : std::vector<DexAgentResponse>{};",
+                "const auto rows = responses_fn_(command_id, id);")
+    expect_fail("dex poll id characters unchecked", DEX_CPP, "||\n            !command_id_chars_ok(command_id)", "")
+    expect_fail("dex poll verdict from the wrong id", DEX_CPP,
+                "bound = poll_binds_(*poll_session, command_id);",
+                "bound = poll_binds_(*poll_session, id);")
+    expect_fail("dex poll authenticates onto the real response", DEX_CPP,
+                "auth_fn_(req, unused)", "auth_fn_(req, res)")
+    expect_fail("dex poll verdict starts true", DEX_CPP, "bool bound = false;", "bool bound = true;")
+    expect_fail("a third dex reader", DEX_CPP, "if (!responses_fn_) {",
+                'if (!responses_fn_ || responses_fn_("x", "y").empty()) {')
+    # DEX: the run arms
+    expect_fail("dex perf run refusal removed", DEX_CPP,
+                "        if (!session->token_scope_service.empty()) {\n            (void)detail::emit_behavioral_audit(audit_fn_, req, res, \"dex.device.perf.query\",\n                                                \"failure\", \"Agent\", id, \"service_scoped_refused\");\n            note(res, kServiceScopedRunRefusal);\n            return;\n        }\n",
+                "")
+    expect_fail("dex procperf run refusal removed", DEX_CPP,
+                "                 if (!session->token_scope_service.empty()) {\n",
+                "                 if (false) {\n")
+    expect_fail("dex perf refusal audit row dropped", DEX_CPP,
+                'audit_fn_, req, res, "dex.device.perf.query",\n                                                "failure", "Agent", id, "service_scoped_refused");',
+                "audit_fn_, req, res, \"dex.device.perf.query\", \"failure\", \"Agent\", id, \"refused\");")
+    expect_fail("a third dex dispatch arm", DEX_CPP, "if (!dispatch_fn_ || !responses_fn_) {",
+                'if (!dispatch_fn_ || !responses_fn_ || dispatch_fn_(*auth_fn_(req, res), "echo", "sql", {}, "", {}).sent < 0) {', 1)
+    # DEX: no owner type in the route
+    expect_fail("dex route names the owner key", DEX_CPP, "bool DexRoutes::poll_binds_(",
+                "static auto leak = execution_owner_key;\nbool DexRoutes::poll_binds_(")
+    expect_fail("dex route includes the tracker", DEX_CPP, '#include "http_route_sink.hpp"',
+                '#include "http_route_sink.hpp"\n#include "execution_tracker.hpp"')
     return errs
 
 

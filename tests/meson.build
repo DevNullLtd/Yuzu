@@ -2047,6 +2047,9 @@ if build_server
       'unit/server/test_route_sink_harness.cpp',
       'unit/server/test_rest_echo_purge.cpp',
       'unit/server/test_api_token_store.cpp',
+      'unit/server/test_token_issuance_hardening.cpp', # token issuance hardening: cross-replica recheck under the principal lock, lineage lifetime, degraded paths, v5 migration
+      'unit/server/test_token_issuance_gate.cpp', # pre-lock principal-state gate + IssuanceCaller (pure + [pg][scim])
+      'unit/server/test_token_lifetime_policy.cpp', # pure lineage-lifetime decision code
       'unit/server/test_rotation_sweep_naming.cpp', # P2 #11: sweep-driver metric/audit family discrimination by principal_kind
       'unit/server/test_rotation_warn_dedup.cpp', # P2 #11: successor-unused log/count/audit cadence (audit is once per state, never per tick)
       'unit/server/test_engine_principal_store.cpp',
@@ -3011,7 +3014,7 @@ if build_server
   # shard's clause tolerated routes/store/token; docs-writer, governance Gate
   # 2 2026-08-22 — the parenthetical previously read present-tense against
   # code that, three lines below, now plainly does carry exclusions):
-  # SCIM routes (test_scim_routes.cpp, 101 cases),
+  # SCIM routes (test_scim_routes.cpp, 208 cases),
   # DEX routes (test_dex_routes.cpp + one case in test_dex_perf_model.cpp:916
   # that also carries [pg][routes][dex], 37 — adversarial-review COD-P2-005/K4
   # caught the initial 36-only count; the partition was never affected, only
@@ -5495,6 +5498,20 @@ test('guardian baseline fleet signal drift gate (#5605)',
   timeout: 30,
 )
 
+# #7658: drift gate for the Guardian Spark fault-counter fleet signal. The agent's three catch-counter
+# tags (written by emit_guardian_spark_fault_tags) must equal the server's count-of-agents table in
+# both directions, the two routine tags must be SUM-table rows, server.cpp must register HELP by
+# looping the table, agent_registry.cpp must clear, read and PUBLISH (os-labelled, gated on
+# reporting > 0) from it, agent.cpp must keep its one call site, metrics.md must have a row per
+# gauge and tag, and no alert may read them. The C++ pin test stays green under a coordinated
+# rename; this gate does not. Carries its own in-memory mutation self-test. No build required.
+test('guardian spark fault fleet signal drift gate (#7658)',
+  _python3_test,
+  args: [files('test_guardian_spark_fault_fleet_tags_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # guardian_backend reader wiring (#2240): lexical pins for what no unit test can see. Every
 # health-store freshness read (sweep, perf/net snapshot, both device accessors) passes the ONE
 # kAgentHealthStaleness constant (the tests only ever use windows of 0 and 300 s); the field is
@@ -6470,6 +6487,25 @@ test('execution owner key tripwire selftest',
   args: [files('test_execution_owner_key_tripwire_selftest.py')],
   suite: 'docs',
   # One scan of the tree plus about a hundred mutations, each re-scanning only the file it changed.
+  timeout: 300,
+)
+
+# Token issuance hardening: production API-token issuance goes through create_token_for /
+# rotate_token_for with IssuanceCaller::from_session_fields, the pre-lock gate is wired in
+# server.cpp, the recheck runs under the principal advisory lock. Best-effort lexical tripwire with
+# an in-memory mutation selftest (--selftest); both also run in .github/workflows/docs-lint.yml.
+test('token issuance tripwire',
+  _python3_test,
+  args: [files('test_token_issuance_tripwire.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('token issuance tripwire selftest',
+  _python3_test,
+  args: [files('test_token_issuance_tripwire.py'), '--selftest'],
+  suite: 'docs',
+  # One scan of the tree plus a re-scan of just the pinned files per mutation: about 25 seconds on
+  # an idle machine. It keeps the same generous bound as the owner-key selftest for a loaded runner.
   timeout: 300,
 )
 
