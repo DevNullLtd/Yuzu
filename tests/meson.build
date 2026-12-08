@@ -5359,6 +5359,17 @@ test('agent kv_store heartbeat tags wiring lexical gate',
   timeout: 30,
 )
 
+# The clock-offset heartbeat wiring (ADR-0076): the disable flag on both blocks, the flush on a
+# jump, the per-connection window, the send-time reads before the RPC and the sample under the
+# status.ok() guard. No unit seam in the heartbeat loop (#1492). Carries its own in-memory
+# mutation self-tests. No build required.
+test('agent clock-offset heartbeat wiring lexical gate',
+  _python3_test,
+  args: [files('test_clock_offset_heartbeat_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # Windows-only statements in kv_store.cpp, the shared permissions pass and the owner probe, pinned
 # lexically so they are checked on every host. (1) The positive owner test's two callers (the
 # probe file KvStore creates before a move, and the pass's main-file check): no unit seam makes

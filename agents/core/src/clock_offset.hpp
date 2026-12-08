@@ -9,7 +9,7 @@
 /// the heartbeat: a gateway for an agent behind one, otherwise the server.
 ///
 ///     offset_ms      = t1_wall_ms + rtt_ms / 2 - ts_ms   (positive: agent clock AHEAD)
-///     uncertainty_ms = rtt_ms / 2 + 1                     (+1 for millisecond granularity)
+///     uncertainty_ms = ceil(rtt_ms / 2) + 2               (+2 for millisecond truncation)
 ///
 /// The estimate is the usable sample with the shortest round trip among the
 /// last kClockWindowSize, which is the sample least affected by uneven network
@@ -18,7 +18,7 @@
 /// WHAT THIS IS NOT. It measures the agent's clock against the responder's
 /// clock, not against true time, and the value is SELF-REPORTED by the agent:
 /// it is a health signal and must never be an input to a security decision
-/// (authorisation, certificate checks, audit timestamps). Nothing here sets
+/// (authorization, certificate checks, audit timestamps). Nothing here sets
 /// or adjusts any clock.
 ///
 /// Everything in this header is pure: no clock reads, no I/O. Callers pass the
@@ -41,7 +41,7 @@ namespace yuzu::agent::clockoff {
 // does (ADR-0076 PR 2) its copies must be pinned to these constants.
 /// Estimated offset in ms, signed decimal; positive means the agent clock is ahead.
 inline constexpr const char* kClockTagOffsetMs = "yuzu.clock_offset_ms";
-/// Uncertainty of that estimate in ms (half the round trip, plus one).
+/// Uncertainty of that estimate in ms (half the round trip rounded up, plus two).
 inline constexpr const char* kClockTagUncertMs = "yuzu.clock_uncert_ms";
 /// Number of wall-clock jumps detected since the agent started.
 inline constexpr const char* kClockTagJumps = "yuzu.clock_jumps";
@@ -59,6 +59,14 @@ inline constexpr std::int64_t kClockMaxRttMs = 2000;
 inline constexpr std::int64_t kClockMaxSampleAgeMs = 10 * 60 * 1000;
 /// Wall-versus-monotonic disagreement above this between two readings is a jump.
 inline constexpr std::int64_t kClockJumpThresholdMs = 1000;
+/// An exchange is discarded when the sleep-inclusive clock measured its round
+/// trip this much longer than the steady clock did: the system slept during
+/// the call, and the steady clock (which on Linux and macOS stops in sleep)
+/// would hide the delay. Well above GetTickCount64's 10-16 ms resolution.
+inline constexpr std::int64_t kClockMaxSuspendGapMs = 100;
+/// Millisecond rounding allowance in the uncertainty: the agent's send time,
+/// the round trip and the responder's time are each truncated to whole ms.
+inline constexpr std::int64_t kClockRoundingMs = 2;
 
 /// One usable heartbeat exchange.
 struct ClockSample {
@@ -95,13 +103,23 @@ namespace detail {
 
 /// Turns one heartbeat exchange into a sample, or nullopt when it is unusable:
 /// the responder sent no time (`ts_ms <= 0`, an older responder), the round
-/// trip is negative or above kClockMaxRttMs, or the arithmetic would overflow.
-/// The caller passes only exchanges whose RPC returned OK.
+/// trip is negative or above kClockMaxRttMs, the system slept during the call
+/// (`inclusive_rtt_ms`, the same round trip on the sleep-inclusive clock,
+/// exceeds `rtt_ms` by more than kClockMaxSuspendGapMs), or the arithmetic
+/// would overflow. The caller passes only exchanges whose RPC returned OK.
+///
+/// The uncertainty is a bound on the offset's error when the network delay is
+/// the same in both directions: half the round trip, rounded up, plus
+/// kClockRoundingMs for the three readings truncated to whole milliseconds.
 [[nodiscard]] inline std::optional<ClockSample> make_sample(std::int64_t t1_wall_ms,
                                                             std::int64_t rtt_ms,
+                                                            std::int64_t inclusive_rtt_ms,
                                                             std::int64_t ts_ms,
                                                             std::int64_t now_mono_ms) noexcept {
     if (ts_ms <= 0 || rtt_ms < 0 || rtt_ms > kClockMaxRttMs)
+        return std::nullopt;
+    const auto slept = detail::checked_sub(inclusive_rtt_ms, rtt_ms);
+    if (!slept || *slept > kClockMaxSuspendGapMs)
         return std::nullopt;
     const auto midpoint = detail::checked_add(t1_wall_ms, rtt_ms / 2);
     if (!midpoint)
@@ -109,7 +127,7 @@ namespace detail {
     const auto offset = detail::checked_sub(*midpoint, ts_ms);
     if (!offset)
         return std::nullopt;
-    return ClockSample{*offset, rtt_ms / 2 + 1, rtt_ms, now_mono_ms};
+    return ClockSample{*offset, (rtt_ms + 1) / 2 + kClockRoundingMs, rtt_ms, now_mono_ms};
 }
 
 /// Rolling window of usable samples. Used by one thread only.
@@ -154,8 +172,13 @@ private:
 /// Detects a step of the wall clock by comparing how far it moved against a
 /// monotonic clock that keeps counting through system sleep. Fed one pair of
 /// readings per heartbeat. Because the monotonic clock includes sleep, a
-/// resume from sleep advances both together and is not reported. Gradual
-/// slewing by a time service stays far below the threshold per interval.
+/// resume from sleep advances both together and is not reported. On Linux and
+/// macOS a time service's gradual slewing adjusts both clocks and cancels out.
+/// On Windows GetTickCount64 is not adjusted, so a slew accumulates in the
+/// wall clock only and counts as a jump if it exceeds the threshold within one
+/// heartbeat interval (far above any slew rate at the default 30 s interval).
+/// The detector lives with one connection: a step while disconnected is not
+/// counted.
 class ClockJumpDetector {
 public:
     /// Records a reading. Returns the jump size in ms (Δwall - Δmonotonic) when

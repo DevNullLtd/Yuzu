@@ -28,7 +28,7 @@ pre-staged/queryable-empty, not hard-unsupported).
 
 _Last re-verified against code: 2026-07-21 (all rows re-checked against the cited
 sources on the consolidated macOS-parity branch; see [Verification](#verification))._
-_Last hand-updated: 2026-10-03 (network_config `routes` action; before that 2026-08-24,
+_Last hand-updated: 2026-12-08 (endpoint clock offset row); before that 2026-10-03 (network_config `routes` action; before that 2026-08-24,
 the network_config native-leg migration). Scope note: only the `network_config` rows
 were re-verified against source on those dates — the full-matrix re-verification stamp
 above deliberately still reads 2026-07-21, because no other row was re-checked._
@@ -45,6 +45,7 @@ duplicates.
 |---|:---:|:---:|:---:|---|
 | **━━ Agent core ━━** | | | | |
 | **Agent core** (enroll, heartbeat, plugin host, triggers, KV, mTLS) | ✅ | ✅ | ✅ | `agents/core/` builds + enrolls on all three |
+| **Endpoint clock offset** (heartbeat offset + clock-jump detection, ADR-0076) | ✅ | ✅ | ✅ | Offset arithmetic identical on all three (`clock_offset.hpp`). Jump detection uses a sleep-inclusive clock (`clock_suspend_inclusive.cpp`): Win `GetTickCount64`, Linux `CLOCK_BOOTTIME`, macOS `CLOCK_MONOTONIC`. Win caveat: `GetTickCount64` is not slewed, so a time-service slew above 1 s within one heartbeat interval counts as a jump (unreachable at the default 30 s interval). Agent-side tags only; no server display yet |
 | **━━ Guardian guards — agent-side enforcement (Guaranteed State) ━━** | | | | The engine dispatches exactly **three** guard families in `guardian_engine.cpp` (`start_guard_for_rule_locked`, by `rule.spark().type()`). No process/firewall/launchd guard exists. `IGuard` interface: `agents/core/include/yuzu/agent/guard.hpp` |
 | **Guardian — registry guard** (`registry-change` / `registry-value-equals`) | ✅ enforce | ⛔ | ⛔ | `guard_registry.cpp` / `RegistryGuard`: full impl under `#ifdef _WIN32` (advapi32 watch; enforce recreates key chain + rewrites value). Non-Windows `start()`→`false` no-op (covers Linux **and** macOS). Support array `registry_support::kHives = {HKLM,HKCU,HKCR,HKU}` (`guard_registry.hpp:43`), H2-cross-checked vs published schema enum |
 | **Guardian — file guard** (`file-change` / `file-exists`, `file-hash-equals`) | 🟡 observe-only | ⛔ | ⛔ | `guard_file.cpp` / `FileGuard`: Windows impl (`ReadDirectoryChangesW` + bounded SHA-256) is **detection-only by design — it never writes on any platform** (content remediation is deferred to Content Distribution). Non-Windows `start()`→`false` no-op (Linux + macOS) |

@@ -9,7 +9,7 @@
 #endif
 #include <windows.h>
 #else
-#include <ctime>
+#include <time.h> // POSIX clock_gettime, CLOCK_BOOTTIME (not guaranteed by <ctime>)
 #endif
 
 namespace yuzu::agent::clockoff {

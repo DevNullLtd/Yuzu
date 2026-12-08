@@ -401,11 +401,11 @@ Heartbeat interval is configured agent-side (default: 30 seconds). The server's 
 Each heartbeat reply carries the responder's clock time (`server_time`). The responder is the gateway for an agent connected through one, otherwise the server. The agent times each heartbeat's round trip and computes how far its own clock is from the responder's:
 
 - **Offset** = agent time at send + half the round trip − responder time. A positive value means the endpoint clock is ahead.
-- **Uncertainty** = half the round trip + 1 ms. The true offset lies within this distance of the reported value, provided the network delay is the same in both directions.
+- **Uncertainty** = half the round trip (rounded up) + 2 ms, the 2 ms covering the three times being read in whole milliseconds. The true offset lies within this distance of the reported value, provided the network delay is the same in both directions.
 
-The agent keeps the last eight usable exchanges and reports the one with the shortest round trip, which is the least affected by uneven network delay. An exchange is not used when the call failed, when the reply carries no time (an older responder), or when the round trip exceeds 2 seconds. An exchange older than 10 minutes is dropped. A reconnect starts the window again, since the new responder may be a different machine.
+The agent keeps the last eight usable exchanges and reports the one with the shortest round trip, which is the least affected by uneven network delay. An exchange is not used when the call failed, when the reply carries no time (an older responder), when the round trip exceeds 2 seconds, or when the system slept during the call. An exchange older than 10 minutes is dropped. A reconnect starts the window again, since the new responder may be a different machine.
 
-The agent also compares how far its wall clock moved between two heartbeats with a clock that keeps counting while the system sleeps (`CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS, `GetTickCount64` on Windows). A difference above 1 second is reported as a clock jump and discards the window. Waking from sleep moves both clocks together and is not a jump; gradual correction by a time service is too small to count as one.
+The agent also compares how far its wall clock moved between two heartbeats on the same connection with a clock that keeps counting while the system sleeps (`CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS, `GetTickCount64` on Windows). A difference above 1 second is reported as a clock jump and discards the window. Waking from sleep moves both clocks together and is not a jump. On Linux and macOS a time service's gradual correction adjusts both clocks and is not a jump either. On Windows `GetTickCount64` is not adjusted, so a gradual correction of more than 1 second within one heartbeat interval counts as a jump; at the default 30-second interval no time service corrects that fast. A clock step while the agent is disconnected is not counted.
 
 The results are sent as heartbeat status tags:
 
@@ -421,10 +421,11 @@ A missing offset tag means the offset is unknown (for example straight after the
 Limits:
 
 - The offset is measured against the responder's clock, not against true time. A gateway or server with a wrong clock makes every agent it answers look wrong by the same amount, so keep gateways and servers synchronised with NTP.
-- The value is reported by the agent itself. It is a health signal and is not used for authorisation, certificate checks or audit timestamps.
+- The gateway reads its time from the Erlang runtime, which does not follow a step of the host clock made after the gateway started. Start the gateway after the host clock is synchronised, and restart it after the host clock is stepped; otherwise every agent behind it shows the step as its own offset while the host itself looks correct.
+- The value is reported by the agent itself. It is a health signal and is not used for authorization, certificate checks or audit timestamps.
 - The agent never changes the endpoint's clock.
 
-This release adds the measurement on the agent only; the server does not yet display or alert on these tags. `--clock-offset-disable` turns the measurement off.
+The server does not yet display or alert on these tags. `--clock-offset-disable` turns the measurement off.
 
 ---
 

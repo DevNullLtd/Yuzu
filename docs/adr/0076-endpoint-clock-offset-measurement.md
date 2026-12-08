@@ -1,6 +1,7 @@
 # ADR-0076: Endpoint clock offset, measured on the heartbeat and reported, never corrected
 
-- **Status:** Proposed
+- **Status:** Proposed. Accepted when the PR that adds it merges (`docs/agents/domain.md`, ADR
+  Acceptance Convention); no further acceptance gate.
 - **Date:** 2026-12-08
 - **Authors:** Mendon (platform block `0xxx`; see `docs/adr/README.md`)
 - **Deciders:** Mendon. The decisions below were made in a design review on 2026-12-07, plus one
@@ -11,7 +12,7 @@
   - `docs/user-manual/device-management.md` "Endpoint clock offset": the operator description.
   - `docs/user-manual/network.md`: the network-quality tags, the nearest precedent for a measured
     heartbeat value that is absent rather than zero when unknown.
-- **Code references:** at `DevNullLtd/Yuzu@2c7adeb7b5` (the branch base) plus this change.
+- **Code references:** drafted at `DevNullLtd/Yuzu@2c7adeb7b5`, plus this change.
 
 ## Context
 
@@ -46,6 +47,13 @@ otherwise the server. It is not measured against true time. Composing the chain 
 gateway→server) waits for gateway self-measurement (D12); until then a gateway with a wrong clock makes
 every agent behind it look wrong by the same amount, which D10 exists to catch.
 
+The gateway's time is the Erlang runtime's `erlang:system_time`, which in the gateway's no-time-warp
+mode keeps a fixed offset from the host clock at start and does not follow a later step of it. A
+gateway started before its host synchronised, or whose host clock was stepped since, reports a wrong
+time while the host's NTP status looks correct. The user manual says to start the gateway after the
+host clock is synchronised and restart it after a step; D10's gateway check must measure the runtime's
+clock, not the host's.
+
 ### D3. The agent computes; the server stores and reads
 
 The agent holds the samples, filters them and reports the estimate. The server never re-derives an
@@ -57,11 +65,21 @@ per-agent state on the server or the gateway.
 From each successful heartbeat:
 
     offset_ms      = t1_wall_ms + rtt_ms / 2 - server_time_ms   (positive: agent clock ahead)
-    uncertainty_ms = rtt_ms / 2 + 1                             (+1 for millisecond granularity)
+    uncertainty_ms = ceil(rtt_ms / 2) + 2                       (+2: three readings truncated to ms)
+
+The uncertainty is a bound on the error when the network delay is the same in both directions. The
++2 covers the agent's send time, the round trip and the responder's time each being truncated to
+whole milliseconds; a first draft's +1 did not, and a simulation found it exceeded in about 1 in 600
+exchanges with responder processing time included (governance, 2026-12-08).
 
 - `t1_wall_ms` is read immediately before the RPC, not reused from `sent_at`, which is stamped before
   the status tags are built and would bias the offset by the tag-building time.
 - The round trip is timed on `steady_clock`, so a wall-clock step during the call cannot corrupt it.
+- The round trip is timed on the sleep-inclusive clock (D5) as well, and the sample is discarded when
+  that reading exceeds the steady one by more than 100 ms. `steady_clock` stops during sleep on Linux
+  and macOS, so a call that spanned a sleep would otherwise show a short round trip while the
+  responder's time moved on by the sleep, giving an offset wrong by the sleep's length with a small
+  uncertainty. The jump detector cannot see that case, because both of its clocks include the sleep.
 - A rolling window of 8 usable samples; the estimate is the sample with the shortest round trip
   (ties go to the newer one), the filter NTP uses because it is least affected by asymmetric delay.
 - A sample is unusable when the call failed, `server_time` is absent or not positive, the round trip
@@ -88,8 +106,16 @@ jump. Per OS, each confirmed against the platform documentation:
 | macOS | `CLOCK_MONOTONIC` | Continues to increment while the system is asleep (clock_gettime(3)). |
 | Windows | `GetTickCount64` | Microsoft's Interrupt Time guidance names it for elapsed time that accounts for sleep or hibernation. |
 
-An unsupported platform reports no jumps and no offset rather than a wrong one. Gradual correction
-by a time service is far below the threshold and is not a jump.
+An unsupported platform reports no jumps and no offset rather than a wrong one.
+
+On Linux and macOS a time service's gradual correction (slewing) adjusts the sleep-inclusive clock as
+well, so it cancels out. On Windows `GetTickCount64` is not adjusted, so a slew accumulates in the wall
+clock only and counts as a jump when it exceeds 1 s within one heartbeat interval. At the default 30 s
+interval that needs a slew rate above 3%, which no time service uses; with a long non-default interval
+(`--heartbeat`) a real slew can count. PR 3 must weigh this before alerting on `yuzu.clock_jumps`.
+
+The detector lives with one connection, like the window, so a step while the agent is disconnected
+or reconnecting is not counted. The offset is still right: the new window starts empty.
 
 ### D6. Health bands: 5 s warn, 60 s critical, configurable (server, PR 2)
 
@@ -116,6 +142,12 @@ The server records which responder each offset was measured against. When most a
 gateway are off by a similar amount, the gateway is the likely cause, and the server says so rather
 than raising one alarm per agent.
 
+The label is derived by the server, never taken from the agent: a direct heartbeat arrives on the
+server's own path, and a relayed one carries `BatchHeartbeatRequest.gateway_node`. Because the window
+resets per connection and a session's heartbeats go through the gateway holding it, every estimate
+describes the node that relays it. PR 1 therefore needs no responder tag. Under ADR-0073's opaque
+relay the gateway must not add one either.
+
 ### D11. On by default, with an off switch
 
 `--clock-offset-disable` (`YUZU_AGENT_CLOCK_OFFSET_DISABLE`) stops both the measurement and the tags.
@@ -140,7 +172,10 @@ normal approval and capability-catalogue process.
 | `yuzu.clock_last_jump_ms` | Signed size of the latest jump, ms | With the count |
 
 **Absent, not zero:** no usable sample means no offset tag. `0` always means "measured as in step".
-The jump count survives reconnects (it describes the endpoint, not the connection).
+An absent offset does not say why (disabled, unsupported platform, older agent, or no sample yet); a
+later additive tag can say so if PR 2 needs it. The jump count survives reconnects (it describes the
+endpoint, not the connection) but restarts with the agent, so a reader must treat a decrease as a
+counter reset.
 
 ### D14. Never a security input
 
@@ -154,6 +189,8 @@ ADR-0073 (Proposed) sends state tags as deltas and retires `yuzu.uptime_s` becau
 beat by construction". `yuzu.clock_offset_ms` and `yuzu.clock_uncert_ms` also change by a few
 milliseconds on almost every beat, so as state tags they would be re-sent every beat fleet-wide.
 `yuzu.clock_jumps` and `yuzu.clock_last_jump_ms` change only on a jump and are ordinary state tags.
+ADR-0073 D1 requires every key the agent core can emit to be listed in its class table, so all four
+must be listed, not only the two volatile ones.
 
 **Ruling (2026-12-08): ship as-is.** Today every tag is sent whole on every beat, so nothing changes in
 cost now. When ADR-0073 is implemented, its tag-class table **must classify the two volatile clock
@@ -161,7 +198,9 @@ tags**, choosing one of:
 
 - a **deadband**: the agent holds the reported pair until the offset moves by a set amount (for
   example 100 ms) or the uncertainty halves or doubles, which keeps them state tags that rarely change;
-- the **interval class**, alongside `yuzu.perf_*` and `yuzu.net_*`, sent whole every beat.
+- the **interval class**, alongside `yuzu.perf_*` and `yuzu.net_*`, sent whole every beat. This
+  stretches that class, which is defined as measured over one beat's interval; the offset is a
+  windowed estimate, so the deadband is the better fit.
 
 Leaving them unclassified would make them the per-beat churn ADR-0073 was written to remove.
 
@@ -185,15 +224,17 @@ Leaving them unclassified would make them the per-beat churn ADR-0073 was writte
   read surfaces; PR 1 only produces the tags).
 - The measurement inherits the responder's clock error. Gateways and servers must themselves be kept
   on NTP; the user manual says so.
-- Asymmetric network delay biases the estimate by up to the reported uncertainty. The minimum-round-
-  trip filter limits this; it cannot remove it.
+- Asymmetric network delay, and the responder's own processing time between receiving the call and
+  stamping its time (the server stamps after ingesting the heartbeat), bias the estimate by up to the
+  reported uncertainty. The minimum-round-trip filter limits this; it cannot remove it. PR 2 may move
+  the server's stamp to the start of the handler.
 
 ## Delivery
 
 | PR | Scope |
 |---|---|
 | 1 (this) | Agent: estimator, jump detection, the four tags, the off switch, unit tests, user manual. |
-| 2 | Server: bands, latest value, band-change events, responder label and suspect-gateway pattern, device page, REST + MCP under `Infrastructure:Read`. |
+| 2 | Server: bands, latest value, band-change events, responder label and suspect-gateway pattern, device page, REST + MCP under `Infrastructure:Read`. Move the four tag-name constants to a pure shared header under `common/include/` so agent and server use one copy. |
 | 3 | Prometheus fleet figures, an alert rule, a DEX jump observation. |
 | later | D12 items. |
 

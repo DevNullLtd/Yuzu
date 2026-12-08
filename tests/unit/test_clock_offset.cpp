@@ -19,12 +19,13 @@ constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
 constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
 
 ClockSample sample(std::int64_t offset, std::int64_t rtt, std::int64_t at) {
-    return ClockSample{offset, rtt / 2 + 1, rtt, at};
+    return ClockSample{offset, (rtt + 1) / 2 + kClockRoundingMs, rtt, at};
 }
 } // namespace
 
 TEST_CASE("clock tag keys are stable", "[clock_offset]") {
-    // The server parses by these names; changing one silently drops the signal.
+    // Wire names: a server reader (ADR-0076 PR 2) will match on them, so renaming
+    // one would silently drop the signal.
     STATIC_CHECK(std::string_view(kClockTagOffsetMs) == "yuzu.clock_offset_ms");
     STATIC_CHECK(std::string_view(kClockTagUncertMs) == "yuzu.clock_uncert_ms");
     STATIC_CHECK(std::string_view(kClockTagJumps) == "yuzu.clock_jumps");
@@ -34,39 +35,56 @@ TEST_CASE("clock tag keys are stable", "[clock_offset]") {
 TEST_CASE("make_sample: offset sign and uncertainty", "[clock_offset]") {
     SECTION("agent ahead of responder is positive") {
         // Sent at 10'000, 100 ms round trip, responder stamped 9'050 at the midpoint.
-        const auto s = make_sample(10'000, 100, 9'050, 5);
+        const auto s = make_sample(10'000, 100, 100, 9'050, 5);
         REQUIRE(s);
         CHECK(s->offset_ms == 1'000);
-        CHECK(s->uncertainty_ms == 51);
+        CHECK(s->uncertainty_ms == 52);
         CHECK(s->rtt_ms == 100);
         CHECK(s->taken_mono_ms == 5);
     }
     SECTION("agent behind responder is negative") {
-        const auto s = make_sample(10'000, 40, 12'020, 0);
+        const auto s = make_sample(10'000, 40, 40, 12'020, 0);
         REQUIRE(s);
         CHECK(s->offset_ms == -2'000);
-        CHECK(s->uncertainty_ms == 21);
+        CHECK(s->uncertainty_ms == 22);
     }
-    SECTION("zero round trip still carries one millisecond of uncertainty") {
-        const auto s = make_sample(500, 0, 500, 0);
+    SECTION("zero round trip still carries the rounding allowance") {
+        const auto s = make_sample(500, 0, 0, 500, 0);
         REQUIRE(s);
         CHECK(s->offset_ms == 0);
-        CHECK(s->uncertainty_ms == 1);
+        CHECK(s->uncertainty_ms == kClockRoundingMs);
+    }
+    SECTION("an odd round trip rounds its half up") {
+        const auto s = make_sample(500, 1, 1, 500, 0);
+        REQUIRE(s);
+        CHECK(s->uncertainty_ms == 1 + kClockRoundingMs);
     }
 }
 
 TEST_CASE("make_sample: unusable exchanges are rejected", "[clock_offset]") {
-    CHECK_FALSE(make_sample(10'000, 50, 0, 0));   // responder sent no time
-    CHECK_FALSE(make_sample(10'000, 50, -5, 0));  // nonsense responder time
-    CHECK_FALSE(make_sample(10'000, -1, 9'000, 0)); // negative round trip
-    CHECK_FALSE(make_sample(10'000, kClockMaxRttMs + 1, 9'000, 0));
-    CHECK(make_sample(10'000, kClockMaxRttMs, 9'000, 0)); // the limit itself is usable
+    CHECK_FALSE(make_sample(10'000, 50, 50, 0, 0));   // responder sent no time
+    CHECK_FALSE(make_sample(10'000, 50, 50, -5, 0));  // nonsense responder time
+    CHECK_FALSE(make_sample(10'000, -1, -1, 9'000, 0)); // negative round trip
+    CHECK_FALSE(make_sample(10'000, kClockMaxRttMs + 1, kClockMaxRttMs + 1, 9'000, 0));
+    CHECK(make_sample(10'000, kClockMaxRttMs, kClockMaxRttMs, 9'000, 0)); // the limit is usable
+}
+
+TEST_CASE("make_sample: a sleep during the call discards the exchange", "[clock_offset]") {
+    // The steady clock stops in sleep on Linux and macOS, so a call that spanned
+    // a sleep shows a short steady round trip and a long sleep-inclusive one.
+    CHECK(make_sample(10'000, 20, 20 + kClockMaxSuspendGapMs, 9'990, 0)); // at the limit: kept
+    CHECK_FALSE(make_sample(10'000, 20, 20 + kClockMaxSuspendGapMs + 1, 9'990, 0));
+    CHECK_FALSE(make_sample(10'000, 20, 20 + 3'600'000, 9'990, 0)); // an hour asleep
+    // The sleep-inclusive clock's coarser tick can read a little shorter: kept.
+    CHECK(make_sample(10'000, 20, 5, 9'990, 0));
+    // A nonsense difference that would overflow is discarded, not undefined.
+    CHECK_FALSE(make_sample(10'000, 20, kMin, 9'990, 0));
 }
 
 TEST_CASE("make_sample: overflow is rejected, not undefined", "[clock_offset]") {
-    CHECK_FALSE(make_sample(kMax, 100, 1, 0));    // t1 + rtt/2 overflows
-    CHECK_FALSE(make_sample(kMin, 0, kMax, 0));   // t1 - ts overflows
-    const auto ok = make_sample(kMax - 50, 100, 1, 0);
+    CHECK_FALSE(make_sample(kMax, 100, 100, 1, 0));    // t1 + rtt/2 overflows
+    CHECK_FALSE(make_sample(kMin, 0, 0, kMax, 0));     // t1 - ts overflows
+    const auto ok = make_sample(kMax - 50, 100, 100, 1, 0);
     REQUIRE(ok);
     CHECK(ok->offset_ms == kMax - 1);
 }
@@ -78,7 +96,7 @@ TEST_CASE("estimator: empty and single sample", "[clock_offset]") {
     const auto e = est.estimate(0);
     REQUIRE(e);
     CHECK(e->offset_ms == 250);
-    CHECK(e->uncertainty_ms == 16);
+    CHECK(e->uncertainty_ms == 15 + kClockRoundingMs);
 }
 
 TEST_CASE("estimator: shortest round trip wins, ties go to the newest", "[clock_offset]") {
@@ -124,6 +142,13 @@ TEST_CASE("estimator: a sample stamped after 'now' is dropped", "[clock_offset]"
     CHECK_FALSE(est.estimate(500));
 }
 
+TEST_CASE("estimator: an age that would overflow drops the sample", "[clock_offset]") {
+    ClockOffsetEstimator est;
+    est.add(sample(1, 5, kMin));
+    CHECK_FALSE(est.estimate(kMax));
+    CHECK(est.size() == 0);
+}
+
 TEST_CASE("estimator: flush empties the window", "[clock_offset]") {
     ClockOffsetEstimator est;
     est.add(sample(1, 5, 0));
@@ -158,6 +183,17 @@ TEST_CASE("jump detector: the threshold itself is not a jump", "[clock_offset]")
     CHECK(d.observe(60'000 + kClockJumpThresholdMs + kClockJumpThresholdMs + 1, 60'000));
 }
 
+TEST_CASE("jump detector: the threshold backwards is not a jump either", "[clock_offset]") {
+    ClockJumpDetector d;
+    (void)d.observe(100'000, 0);
+    CHECK_FALSE(d.observe(100'000 + 30'000 - kClockJumpThresholdMs, 30'000));
+    const auto back = d.observe(100'000 + 30'000 - kClockJumpThresholdMs + 30'000 -
+                                    kClockJumpThresholdMs - 1,
+                                60'000);
+    REQUIRE(back);
+    CHECK(*back == -kClockJumpThresholdMs - 1);
+}
+
 TEST_CASE("jump detector: sleep advances both clocks and is not a jump", "[clock_offset]") {
     ClockJumpDetector d;
     (void)d.observe(1'000'000, 0);
@@ -168,8 +204,16 @@ TEST_CASE("jump detector: sleep advances both clocks and is not a jump", "[clock
 TEST_CASE("jump detector: extreme readings do not overflow", "[clock_offset]") {
     ClockJumpDetector d;
     (void)d.observe(kMin, 0);
-    CHECK_FALSE(d.observe(kMax, 0)); // delta overflows: ignored, re-baselined
+    CHECK_FALSE(d.observe(kMax, 0)); // wall delta overflows: ignored, re-baselined
     CHECK_FALSE(d.observe(kMax, 0));
+
+    ClockJumpDetector m;
+    (void)m.observe(0, kMin);
+    CHECK_FALSE(m.observe(0, kMax)); // monotonic delta overflows
+
+    ClockJumpDetector x;
+    (void)x.observe(0, 0);
+    CHECK_FALSE(x.observe(kMax, kMin + 1)); // each delta fits, their difference overflows
 }
 
 TEST_CASE("suspend-inclusive clock reads and does not go backwards", "[clock_offset]") {

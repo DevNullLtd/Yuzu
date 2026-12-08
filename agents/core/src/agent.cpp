@@ -3124,6 +3124,20 @@ public:
                         // gateway or server, whose clock the old samples do not describe.
                         clockoff::ClockOffsetEstimator hb_clock_estimator;
                         clockoff::ClockJumpDetector hb_clock_jumps;
+                        // Failures of the two contained clock-offset blocks below, warned
+                        // on the 1st and every 100th (the Guardian pattern after this).
+                        std::uint64_t hb_clock_failures = 0;
+                        auto hb_clock_contain = [&hb_clock_failures](const char* message) noexcept {
+                            const auto n = ++hb_clock_failures;
+                            if (n != 1 && n % 100 != 0)
+                                return;
+                            try {
+                                spdlog::warn("{} (failure count {}; logged on the first and "
+                                             "every 100th failure)",
+                                             message, n);
+                            } catch (...) {
+                            }
+                        };
                         // #4472 hardening: the Guardian heartbeat emit block below is
                         // split into independently contained groups (the heartbeat loop
                         // has no enclosing try/catch). One failure counter per group,
@@ -3231,7 +3245,17 @@ public:
                                         clock_last_jump_ms_.load(std::memory_order_relaxed));
                                 }
                             } catch (...) {
-                                spdlog::debug("Clock-offset heartbeat tags omitted this cycle");
+                                // Never send half a pair: a throw between two writes would
+                                // leave an offset without its uncertainty. The erase builds
+                                // a key string, so it is contained as well.
+                                try {
+                                    tags.erase(clockoff::kClockTagOffsetMs);
+                                    tags.erase(clockoff::kClockTagUncertMs);
+                                    tags.erase(clockoff::kClockTagJumps);
+                                    tags.erase(clockoff::kClockTagLastJumpMs);
+                                } catch (...) {
+                                }
+                                hb_clock_contain("Clock-offset heartbeat tags omitted this cycle");
                             }
                             tags["yuzu.commands_executed"] = std::to_string(static_cast<int64_t>(
                                 metrics_.counter("yuzu_agent_commands_executed_total").value()));
@@ -3885,13 +3909,16 @@ public:
 
                             pb::HeartbeatResponse resp;
                             // Clock-offset timing: wall clock at send, round trip on the
-                            // steady clock (a wall-clock step mid-call cannot corrupt it).
-                            // Read here rather than reusing `sent_at`, which was stamped
-                            // before the tags above were built.
+                            // steady clock (a wall-clock step mid-call cannot corrupt it)
+                            // and again on the sleep-inclusive clock (a sleep mid-call,
+                            // which the steady clock hides on Linux and macOS, discards
+                            // the sample). Read here rather than reusing `sent_at`, which
+                            // was stamped before the tags above were built.
                             const auto hb_t1_wall_ms =
                                 std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::system_clock::now().time_since_epoch())
                                     .count();
+                            const auto hb_t1_incl = clockoff::suspend_inclusive_now_ms();
                             const auto hb_t1_steady = std::chrono::steady_clock::now();
                             auto status = hb_stub->Heartbeat(&ctx, req, &resp);
                             const auto hb_rtt_ms =
@@ -3899,15 +3926,17 @@ public:
                                     std::chrono::steady_clock::now() - hb_t1_steady)
                                     .count();
                             if (status.ok() && !cfg_.clock_offset_disable) try {
-                                if (const auto mono = clockoff::suspend_inclusive_now_ms()) {
+                                const auto mono = clockoff::suspend_inclusive_now_ms();
+                                if (hb_t1_incl && mono) {
                                     if (const auto sample = clockoff::make_sample(
                                             static_cast<std::int64_t>(hb_t1_wall_ms),
                                             static_cast<std::int64_t>(hb_rtt_ms),
+                                            *mono - *hb_t1_incl,
                                             resp.server_time().millis_epoch(), *mono))
                                         hb_clock_estimator.add(*sample);
                                 }
                             } catch (...) {
-                                spdlog::debug("Clock-offset sample dropped this cycle");
+                                hb_clock_contain("Clock-offset sample dropped this cycle");
                             }
                             if (!status.ok()) {
                                 spdlog::warn("Heartbeat failed: {}", status.error_message());
@@ -5567,7 +5596,9 @@ private:
     // Clock jumps seen by the heartbeat thread since the agent started, and the
     // size of the latest (clock_offset.hpp). Members, not heartbeat-lambda
     // locals, so the count survives a reconnect; only the heartbeat thread
-    // writes them and heartbeat threads run one at a time.
+    // writes or reads them, and heartbeat threads run one at a time (joined
+    // before a respawn). The pair is consistent only for that one reader: a
+    // reader on another thread must not treat the two loads as a snapshot.
     std::atomic<std::uint64_t> clock_jumps_{0};
     std::atomic<std::int64_t> clock_last_jump_ms_{0};
     // Set when run() returns due to a fatal STARTUP failure (the #1303 fail-closed
