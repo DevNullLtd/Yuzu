@@ -1,7 +1,13 @@
 ## Desktop User Interaction Plugin Definitions
 ## Provides desktop notifications, message box dialogs, text input
-## dialogs, multi-question surveys, and Do Not Disturb mode on
+## dialogs, multi-question surveys (optionally answered later, read with
+## survey_result and withdrawn with survey_cancel), and Do Not Disturb mode on
 ## Windows, Linux, and macOS endpoints.
+##
+## Dispatch is on the Infrastructure securable. Everything the plugin stores is
+## served only to a caller holding Forensics:Read (the answers name the account
+## that gave them); see
+## server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp.
 
 ---
 apiVersion: yuzu.io/v1alpha1
@@ -9,12 +15,15 @@ kind: InstructionDefinition
 metadata:
   id: device.interaction.notify
   displayName: Desktop Notification
-  version: 1.0.0
+  version: 1.1.0
   description: >
-    Shows a desktop notification/toast on the endpoint. On Windows uses
-    ShellNotifyIcon balloon notifications, on Linux uses notify-send,
-    and on macOS uses osascript 'display notification'. Supports info,
-    warning, and error severity levels.
+    Shows a desktop notification/toast on the endpoint. On Windows it runs
+    in each signed-in user's session through the agent's user-session
+    bridge (a Shell_NotifyIconW balloon; it needs the installer-registered
+    task and helper, and answers status|not_reachable when nobody is signed
+    in or either is absent), on Linux uses notify-send, and on macOS uses
+    osascript 'display notification'. Supports info, warning, and error
+    severity levels.
   tags: [interaction, notification, user]
 
 spec:
@@ -43,13 +52,33 @@ spec:
         description: "Notification severity: info, warning, or error"
         enum: [info, warning, error]
         default: info
+      session_user:
+        type: string
+        description: >
+          Windows only: reach only the signed-in account with this name, as the device names it
+          (usually DOMAIN\name, compared without regard to ASCII case). Omit to reach every
+          active session. An account that is not signed in is answered status|not_reachable.
+          Ignored on Linux and macOS.
+        maxLength: 256
 
   result:
     columns:
+      - name: user
+        type: string
+        description: >-
+          Windows: the account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (usually DOMAIN\name).
+        example: "CORP\\alice"
+        platforms: [windows]
+      - name: session
+        type: int32
+        description: >-
+          Windows: the id of the session named by the user row before it. Values: integer.
+        example: "2"
+        platforms: [windows]
       - name: status
         type: string
         description: >-
-          Outcome of the notification attempt: ok (shown, or handed to the OS successfully), suppressed|<reason> (Do Not Disturb was active), error|<reason> (missing/invalid parameter, or an unsupported platform), or unavailable|<reason> (macOS/Linux: no reachable GUI session). Values: ok, suppressed|<reason>, error|<reason>, unavailable|<reason> (reason is free text).
+          Outcome of the notification attempt: ok (shown, or handed to the OS successfully), suppressed|<reason> (Do Not Disturb was active), error|<reason> (missing/invalid parameter, an unsupported platform, or on Windows a notification icon the system refused), not_reachable (Windows: nobody signed in, or the installer task is absent), busy (Windows: four calls already run on that helper, try again later), timeout (Windows: the call was sent and its time ran out, and the notification may have been seen), or unavailable|<reason> (macOS/Linux: no reachable GUI session). Values: ok, suppressed|<reason>, error|<reason>, not_reachable, busy, timeout, unavailable|<reason> (reason is free text).
         example: "error|missing required parameter: title"
         platforms: [windows, linux, darwin]
 
@@ -78,17 +107,20 @@ kind: InstructionDefinition
 metadata:
   id: device.interaction.message_box
   displayName: Message Box Dialog
-  version: 1.1.0
+  version: 1.2.0
   description: >
-    Shows a modal message box dialog on the endpoint desktop. On Windows
-    uses MessageBoxW, on Linux uses zenity, and on macOS uses osascript
-    'display dialog'. On success returns which button the user clicked in
-    the `response` column (ok, cancel, yes, or no); the dialog blocks until
-    the user responds. On macOS, when the agent cannot reach a desktop
+    Shows a message box dialog on the endpoint desktop. On Windows it is a
+    native form shown in each signed-in user's session through the agent's
+    user-session bridge (always on top without taking the keyboard; it needs
+    the installer-registered task and helper), on Linux it uses zenity, and
+    on macOS osascript 'display dialog'. On success returns which button the
+    user clicked in the `response` column (ok, cancel, yes, or no); the
+    dialog blocks until the user responds or its time is up (a Windows form
+    answers status|unavailable|dialog timed out). On macOS, when the agent
+    cannot reach a desktop
     session (it runs as a GUI-less root LaunchDaemon, or the user is not
     logged in), it reports `status|not_reachable` instead of a fabricated
-    button — earlier agents (interaction plugin < 0.3.0) wrongly reported
-    `response|ok` for an undelivered dialog.
+    button.
   tags: [interaction, dialog, user]
 
 spec:
@@ -117,9 +149,29 @@ spec:
         description: "Button configuration: ok, okcancel, or yesno"
         enum: [ok, okcancel, yesno]
         default: ok
+      session_user:
+        type: string
+        description: >
+          Windows only: reach only the signed-in account with this name, as the device names it
+          (usually DOMAIN\name, compared without regard to ASCII case). Omit to reach every
+          active session. An account that is not signed in is answered status|not_reachable.
+          Ignored on Linux and macOS.
+        maxLength: 256
 
   result:
     columns:
+      - name: user
+        type: string
+        description: >-
+          Windows: the account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (usually DOMAIN\name).
+        example: "CORP\\alice"
+        platforms: [windows]
+      - name: session
+        type: int32
+        description: >-
+          Windows: the id of the session named by the user row before it. Values: integer.
+        example: "2"
+        platforms: [windows]
       - name: response
         type: string
         description: >-
@@ -130,7 +182,7 @@ spec:
         type: string # not_reachable sentinel, or a Linux zenity delivery
                      # failure. Empty on a normal button-press response.
         description: >-
-          Set when no button could be returned: a validation failure (missing title/message or a bad buttons value — every platform), the macOS not_reachable sentinel (no GUI session), or a Linux zenity delivery failure. Empty on a normal button-press response. Values: not_reachable, error|<reason>, unavailable|<reason>.
+          Set when no button could be returned: a validation failure (missing title/message or a bad buttons value — every platform), the not_reachable sentinel (macOS: no GUI session; Windows: nobody signed in, or the installer task is absent), a Linux zenity delivery failure, a Windows form that reached its time, busy (Windows: four calls already run on that helper, try again later), or timeout (Windows: the call was sent and its time ran out, and the form may have been seen). Empty on a normal button-press response. Values: not_reachable, busy, timeout, error|<reason>, unavailable|<reason>.
         example: "error|missing required parameter: title"
         platforms: [windows, linux, darwin]
 
@@ -164,13 +216,16 @@ kind: InstructionDefinition
 metadata:
   id: device.interaction.input
   displayName: Text Input Dialog
-  version: 1.0.0
+  version: 1.1.0
   description: >
-    Shows a text input dialog on the endpoint desktop. On Windows uses
-    PowerShell with Microsoft.VisualBasic.Interaction.InputBox, on Linux
-    uses zenity --entry, and on macOS uses osascript 'display dialog'
-    with default answer. Returns the text entered by the user, or
-    indicates cancellation.
+    Shows a text input dialog on the endpoint desktop. On Windows it is a
+    native form shown in each signed-in user's session through the agent's
+    user-session bridge (no PowerShell; it needs the installer-registered
+    task and helper; an answer is cut at 1,024 characters), on Linux it
+    uses zenity --entry, and on macOS osascript 'display dialog' with
+    default answer. Returns the text entered by the user, or indicates
+    cancellation. On Windows an OK with no text returns an empty response
+    row, not a cancellation.
   tags: [interaction, dialog, input, user]
 
 spec:
@@ -199,13 +254,33 @@ spec:
         description: Pre-filled default text in the input field
         maxLength: 256
         default: ""
+      session_user:
+        type: string
+        description: >
+          Windows only: reach only the signed-in account with this name, as the device names it
+          (usually DOMAIN\name, compared without regard to ASCII case). Omit to reach every
+          active session. An account that is not signed in is answered status|not_reachable.
+          Ignored on Linux and macOS.
+        maxLength: 256
 
   result:
     columns:
+      - name: user
+        type: string
+        description: >-
+          Windows: the account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (usually DOMAIN\name).
+        example: "CORP\\alice"
+        platforms: [windows]
+      - name: session
+        type: int32
+        description: >-
+          Windows: the id of the session named by the user row before it. Values: integer.
+        example: "2"
+        platforms: [windows]
       - name: response
         type: string
         description: >-
-          The text the operator/user entered and confirmed. Absent when the dialog was cancelled or could not be shown. Values: free text.
+          The text the operator/user entered and confirmed (empty on Windows when OK was pressed with no text). Absent when the dialog was cancelled or could not be shown. Values: free text.
         example: "-"
         platforms: [windows, linux, darwin]
       - name: cancelled
@@ -218,7 +293,7 @@ spec:
       - name: status
         type: string
         description: >-
-          Set instead of response/cancelled when the dialog never ran: a validation failure (every platform), or an unavailable/failed dialog on Windows, macOS, or Linux. Values: error|<reason>, unavailable|<reason>.
+          Set instead of response/cancelled when the dialog never ran: a validation failure (every platform), not_reachable (Windows: nobody signed in, or the installer task is absent), an unavailable/failed dialog on Windows (including a form that reached its time), macOS, or Linux, busy (Windows: four calls already run on that helper, try again later), or timeout (Windows: the call was sent and its time ran out, and the form may have been seen). Values: not_reachable, busy, timeout, error|<reason>, unavailable|<reason>.
         example: "error|missing required parameter: title"
         platforms: [windows, linux, darwin]
 
@@ -247,17 +322,27 @@ kind: InstructionDefinition
 metadata:
   id: device.interaction.survey
   displayName: User Survey
-  version: 1.0.0
+  version: 1.1.0
   description: >
     Shows a multi-question survey form on the endpoint desktop. On Windows
-    uses a PowerShell-generated Windows.Forms dialog with text inputs,
-    checkboxes, and combo boxes. On Linux uses sequential zenity dialogs.
-    On macOS uses sequential osascript dialogs (display dialog, choose
-    from list). Supports three question types: text (free-form input),
-    yesno (boolean checkbox/question), and choice (pick from a list).
-    Returns numbered answer fields and a question_count. If the user
-    cancels at any point, cancelled=true is returned. Respects Do Not
-    Disturb mode — if DND is active, the survey is suppressed.
+    it is one native form shown in each signed-in user's session through the
+    agent's user-session bridge (text inputs, check boxes and drop-down
+    lists; it needs the installer-registered task and helper; at most 20
+    questions, 32 choices per question, and an answer is cut at 500
+    characters). On Linux uses sequential zenity dialogs. On macOS uses
+    sequential osascript dialogs (display dialog, choose from list).
+    Supports three question types: text (free-form input), yesno (boolean
+    checkbox/question), and choice (pick from a list). Returns numbered
+    answer fields and a question_count. If the user cancels at any point,
+    cancelled=true is returned. Respects Do Not Disturb mode — if DND is
+    active, the survey is suppressed. On Windows, answer_window_minutes
+    makes the call return status|pending at once with a stream_id: the form
+    stays on screen for each user signed in at that moment (and a named user
+    at next sign-in), is shown again after a sign-out, a crash or a restart
+    until the window ends, and the answers are read with
+    device.interaction.survey_result and withdrawn with
+    device.interaction.survey_cancel. Reading the answers needs
+    Forensics:Read.
   tags: [interaction, survey, user, form]
 
 spec:
@@ -287,9 +372,55 @@ spec:
            {"prompt":"Agree?","type":"yesno"},
            {"prompt":"Department","type":"choice","choices":["IT","HR","Eng"]}]
         maxLength: 8192
+      answer_window_minutes:
+        type: int32
+        description: >
+          Windows only: answer later. The number of minutes (1 to 1440) the survey
+          stays open; the call returns status|pending at once and the answers are read
+          with device.interaction.survey_result. Omit to wait for the answer in the
+          call. At most 16 surveys are open on a device at once, and a device holds at
+          most 500 surveys and 32 MiB; a survey over a limit is refused with the limit
+          named.
+        validation:
+          minimum: 1
+          maximum: 1440
+      session_user:
+        type: string
+        description: >
+          Windows only: reach only the signed-in account with this name, as the device names it
+          (usually DOMAIN\name, compared without regard to ASCII case). Omit to reach every
+          active session. Without answer_window_minutes, an account that is not signed in is
+          answered status|not_reachable; with it, the named account is kept and asked at its next
+          sign-in inside the window, and the call answers status|pending. Ignored on Linux and
+          macOS.
+        maxLength: 256
 
   result:
     columns:
+      - name: user
+        type: string
+        description: >-
+          Windows: the account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (usually DOMAIN\name).
+        example: "CORP\\alice"
+        platforms: [windows]
+      - name: session
+        type: int32
+        description: >-
+          Windows: the id of the session named by the user row before it. Values: integer.
+        example: "2"
+        platforms: [windows]
+      - name: stream_id
+        type: string
+        description: >-
+          Windows, with answer_window_minutes: the handle of the answer-later survey on this device, 32 lower-case hex digits, returned with status|pending. Values: 32 hex digits.
+        example: "0123456789abcdef0123456789abcdef"
+        platforms: [windows]
+      - name: expires_at
+        type: int64
+        description: >-
+          Windows, with answer_window_minutes: when the answer window ends, in Unix epoch seconds, returned with status|pending. Values: epoch seconds.
+        example: "1764000000"
+        platforms: [windows]
       - name: cancelled
         type: bool
         description: >
@@ -336,7 +467,7 @@ spec:
       - name: status
         type: string
         description: >-
-          Set instead of cancelled/answers when the survey never completed: a validation failure (every platform, e.g. missing title or unparseable questions), a suppressed Do Not Disturb, or an undeliverable/unrecognized-response dialog. Values: suppressed|<reason>, error|<reason>, unavailable|<reason>.
+          Set instead of cancelled/answers when the survey never completed or has not been answered yet: pending (Windows, with answer_window_minutes), a validation failure (every platform, e.g. missing title or unparseable questions), a suppressed Do Not Disturb, not_reachable (Windows: nobody signed in, or the installer task is absent), an undeliverable/unrecognized-response dialog (on Windows including a form that reached its time), busy (Windows: four calls already run on that helper, try again later), or timeout (Windows: the call was sent and its time ran out, and the form may have been seen). Values: pending, suppressed|<reason>, error|<reason>, not_reachable, busy, timeout, unavailable|<reason>.
         example: "error|missing required parameter: title"
         platforms: [windows, linux, darwin]
 
@@ -424,8 +555,9 @@ spec:
       - name: status
         type: string
         description: >
-          Always ok — set_dnd is a local KV-store write with no external
-          dependency and no failure path once dispatched.
+          ok when the setting was stored. error|<reason> when it could not be (the agent's
+          store is unavailable): no dnd_* rows are then returned and the setting is unchanged.
+          Values: ok, error|<reason>.
         example: "ok"
         platforms: [windows, linux, darwin]
 
@@ -443,6 +575,227 @@ spec:
 
   compatibility:
     minAgentVersion: 0.2.0
+    requiredPlugins: [interaction]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: device.interaction.survey_result
+  displayName: User Survey Result
+  version: 1.0.0
+  description: >
+    Reads what a device holds for an answer-later survey (device.interaction.survey
+    sent with answer_window_minutes): the state of the survey (pending, complete,
+    expired or cancelled), and for each user the survey was shown to, whether that
+    user answered, declined or was suppressed (Do Not Disturb), the answers, and a
+    short trail of when the form was shown, shown again or closed. Select the survey
+    by stream_id (the handle the survey call returned, one per device) or by
+    survey_command_id (the command id of the survey dispatch, which reaches every
+    device it was sent to, so one read covers a fleet); give exactly one. A device
+    that holds no such survey answers state|not_found and succeeds, so a fleet read
+    is not a wall of failures. Answers name the account that gave them and are
+    personal data: the stored result is readable only with Forensics:Read. Windows
+    only; other platforms answer an error.
+  tags: [interaction, survey, user, results]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: interaction
+    action: survey_result
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      stream_id:
+        type: string
+        description: >
+          The handle of one survey on this device, as returned by the survey call
+          (32 lower-case hex digits). Give this or survey_command_id, not both.
+        validation:
+          maxLength: 32
+      survey_command_id:
+        type: string
+        description: >
+          The command id of the survey dispatch (printable ASCII, at most 256
+          characters); every device the survey was sent to selects its own record by it.
+          Give this or stream_id, not both.
+        validation:
+          maxLength: 256
+
+  result:
+    columns:
+      - name: stream_id
+        type: string
+        description: >-
+          The survey's handle on this device. Absent when no survey matched. Values: 32 hex digits.
+        example: "0123456789abcdef0123456789abcdef"
+        platforms: [windows]
+      - name: state
+        type: string
+        description: >-
+          The survey as a whole: pending (somebody can still answer), complete (every user answered, declined or was suppressed), expired (the window ended with someone still pending), cancelled, or not_found (this device holds no such survey; the call still succeeds). Values: pending, complete, expired, cancelled, not_found.
+        example: "pending"
+        platforms: [windows]
+      - name: expires_at
+        type: int64
+        description: >-
+          When the answer window ends, in Unix epoch seconds. Values: epoch seconds.
+        example: "1764000000"
+        platforms: [windows]
+      - name: user
+        type: string
+        description: >-
+          One row per user the survey was sent to; the rows after it, up to the next user row, are that user's. Values: account name (usually DOMAIN\name).
+        example: "CORP\\alice"
+        platforms: [windows]
+      - name: status
+        type: string
+        description: >-
+          Where this user stands: pending, answered, suppressed (Do Not Disturb), declined (the form was closed without answering), cancelled (withdrawn before an answer), or expired (the window ended first). Values: pending, answered, suppressed, declined, cancelled, expired.
+        example: "answered"
+        platforms: [windows]
+      - name: cancelled
+        type: bool
+        description: >-
+          The survey's own answer row for this user: false when it was submitted, true when it was dismissed. Values: true, false.
+        example: "false"
+        platforms: [windows]
+      - name: question_count
+        type: int32
+        description: >-
+          The number of questions answered by this user. Only present for a submitted survey. Values: integer.
+        example: "3"
+        platforms: [windows]
+      - name: answer_0
+        type: string
+        description: >-
+          This user's answer to question 0 (0-indexed), in the form the survey call documents; the later questions follow as answer_1, answer_2 and so on, up to the survey's question_count. Values: free text, or yes/no for a yesno question.
+        example: "-"
+        platforms: [windows]
+      - name: gap
+        type: string
+        description: >-
+          A stretch of the user's collection that was not kept, as <from>/<to> <reason> (epoch seconds), so a missing answer is never silent; its presence makes the answer partial. Values: <from>/<to> <reason>.
+        example: "-"
+        platforms: [windows]
+      - name: trail
+        type: string
+        description: >-
+          When the form was shown, shown again or closed for this user and why, newest events last, each with a UTC time; the count is capped, and an elided count says how many older events were dropped. Values: <event> [<reason>] <time>, or elided <count>.
+        example: "-"
+        platforms: [windows]
+
+  readablePayload: "Read survey result"
+
+  gather:
+    ttlSeconds: 30
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 1.0.0
+    requiredPlugins: [interaction]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: device.interaction.survey_cancel
+  displayName: Cancel User Survey
+  version: 1.0.0
+  description: >
+    Withdraws an answer-later survey (device.interaction.survey sent with
+    answer_window_minutes): every user who has not answered becomes cancelled,
+    their forms close within seconds and are not shown again, and answers already
+    collected are kept until the 30-day purge. Select the survey by stream_id (the
+    handle the survey call returned, one per device) or by survey_command_id (the
+    command id of the survey dispatch, which reaches every device it was sent to);
+    give exactly one. Cancelling a survey that is complete, expired or already
+    cancelled changes nothing and reports cancelled_members 0, and a device that
+    holds no such survey answers state|not_found and succeeds. It needs no approval
+    and no read permission: it closes forms and deletes nothing. Windows only;
+    other platforms answer an error.
+  tags: [interaction, survey, user, control]
+
+spec:
+  type: action
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: interaction
+    action: survey_cancel
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      stream_id:
+        type: string
+        description: >
+          The handle of one survey on this device, as returned by the survey call
+          (32 lower-case hex digits). Give this or survey_command_id, not both.
+        validation:
+          maxLength: 32
+      survey_command_id:
+        type: string
+        description: >
+          The command id of the survey dispatch (printable ASCII, at most 256
+          characters); every device the survey was sent to selects its own record by it.
+          Give this or stream_id, not both.
+        validation:
+          maxLength: 256
+
+  result:
+    columns:
+      - name: stream_id
+        type: string
+        description: >-
+          The survey's handle on this device. Absent when no survey matched. Values: 32 hex digits.
+        example: "0123456789abcdef0123456789abcdef"
+        platforms: [windows]
+      - name: state
+        type: string
+        description: >-
+          The survey after the call: cancelled when this call withdrew it, the survey's own state (complete, expired or cancelled) when it had nothing left to cancel, or not_found when this device holds no such survey (the call still succeeds). Values: cancelled, complete, expired, not_found.
+        example: "cancelled"
+        platforms: [windows]
+      - name: cancelled_members
+        type: int32
+        description: >-
+          How many users this call withdrew the survey from; 0 when there was nothing left to cancel. Values: integer.
+        example: "1"
+        platforms: [windows]
+
+  readablePayload: "Cancel survey"
+
+  gather:
+    ttlSeconds: 30
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 1.0.0
     requiredPlugins: [interaction]
 
 status:

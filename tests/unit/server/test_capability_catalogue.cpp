@@ -52,6 +52,7 @@
 #include "capability_decls/plugin_action_catalogue_process_introspect.hpp"
 #include "capability_decls/plugin_action_catalogue_certificates.hpp"
 #include "capability_decls/plugin_action_catalogue_file_search.hpp"
+#include "capability_decls/plugin_action_catalogue_interaction.hpp"
 #include "approval_continuation.hpp"
 #include "command_capability.hpp"
 #include "forensics_plugin_set.hpp"
@@ -183,6 +184,7 @@ struct LabeledSpan {
         {"remote_access_audit", capdecls::plugin_action_catalogue_remote_access_audit(), false},
         {"process_introspect", capdecls::plugin_action_catalogue_process_introspect(), false},
         {"file_search", capdecls::plugin_action_catalogue_file_search(), false},
+        {"interaction", capdecls::plugin_action_catalogue_interaction(), false},
         {"middleware", capdecls::plugin_action_catalogue_middleware(), false},
         {"virtualization", capdecls::plugin_action_catalogue_virtualization(), false},
         {"certificates", capdecls::plugin_action_catalogue_certificates(), false},
@@ -227,6 +229,7 @@ struct LabeledSpan {
         capdecls::plugin_action_catalogue_remote_access_audit(),
         capdecls::plugin_action_catalogue_process_introspect(),
         capdecls::plugin_action_catalogue_file_search(),
+        capdecls::plugin_action_catalogue_interaction(),
         capdecls::plugin_action_catalogue_middleware(),
         capdecls::plugin_action_catalogue_virtualization(),
         capdecls::plugin_action_catalogue_certificates(),
@@ -830,6 +833,78 @@ TEST_CASE("capability catalogue: the certificates rows pin their exact classific
     }
 }
 
+/// Exact-row pins for the `interaction` plugin's seven rows, each in the stored-row tier and none in
+/// fragment d; `survey_result` is a read and `survey_cancel` needs Infrastructure Write and no
+/// approval (owner decisions). Every row is in the Forensics read tier, because the tier is per
+/// plugin and the answers name the
+/// account that gave them. The generic invariants accept ANY seeded securable, gate and tier, so
+/// without this pin a dropped flag (answers readable at Response:Read) or a re-typed gate ships
+/// green. Checked on the fragment AND as the composed registry classifies each row.
+TEST_CASE("capability catalogue: the interaction rows pin their exact classification and read tier",
+          "[server][dispatch][capability]") {
+    struct Expected {
+        std::string_view action;
+        DispatchClass dispatch_class;
+        Mutability mutability;
+        authz::Operation operation;
+        authz::RiskTier risk_tier;
+        ExecuteGate gate;
+    };
+    constexpr Expected kExpected[] = {
+        {"notify", DispatchClass::Mutating, Mutability::Reversible, authz::Operation::Write,
+         authz::RiskTier::Medium, ExecuteGate::AdminOrApproval},
+        {"message_box", DispatchClass::Mutating, Mutability::Reversible, authz::Operation::Write,
+         authz::RiskTier::Medium, ExecuteGate::AdminOrApproval},
+        {"input", DispatchClass::Mutating, Mutability::Reversible, authz::Operation::Write,
+         authz::RiskTier::Medium, ExecuteGate::AdminOrApproval},
+        {"survey", DispatchClass::Mutating, Mutability::Reversible, authz::Operation::Write,
+         authz::RiskTier::Medium, ExecuteGate::AdminOrApproval},
+        {"set_dnd", DispatchClass::Mutating, Mutability::Reversible, authz::Operation::Write,
+         authz::RiskTier::Medium, ExecuteGate::AdminOrApproval},
+        {"survey_result", DispatchClass::ReadOnly, Mutability::None, authz::Operation::Read,
+         authz::RiskTier::Medium, ExecuteGate::None},
+        {"survey_cancel", DispatchClass::Mutating, Mutability::Irreversible,
+         authz::Operation::Write, authz::RiskTier::Medium, ExecuteGate::None},
+    };
+
+    const auto rows = capdecls::plugin_action_catalogue_interaction();
+    REQUIRE(rows.size() == std::size(kExpected));
+    const auto registry = build_registry(all_labeled_sources());
+    const auto check_row = [](const CommandCapability& r, const Expected& e) {
+        CHECK(r.plugin == "interaction");
+        CHECK(r.action == e.action);
+        CHECK(r.dispatch_class == e.dispatch_class);
+        CHECK(r.mutability == e.mutability);
+        // Dispatch stays on Infrastructure, never the single-target Forensics securable, so a
+        // dialog or a survey stays launchable at a group or the fleet.
+        CHECK(r.securable == "Infrastructure");
+        CHECK(r.securable != kForensicsSecurable);
+        CHECK(r.operation == e.operation);
+        CHECK(r.risk_tier == e.risk_tier);
+        CHECK(r.execute_gate == e.gate);
+        CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
+        CHECK_FALSE(r.system_reserved);
+    };
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        INFO("action=" << kExpected[i].action);
+        check_row(rows[i], kExpected[i]);
+        const auto classified = registry.classify("interaction", kExpected[i].action);
+        REQUIRE(classified.has_value());
+        check_row(*classified, kExpected[i]);
+    }
+
+    // The tier is per plugin: the registry that composes these rows is sound, and interaction is
+    // in the set derived from it.
+    CHECK_FALSE(forensics_catalogue_defect(registry).has_value());
+    const auto set = derive_forensics_plugin_set(registry);
+    REQUIRE(set.has_value());
+    CHECK(set->contains("interaction"));
+
+    // Fragment d holds no interaction row: a second copy would be Ambiguous.
+    for (const auto& row : capdecls::plugin_action_catalogue_d())
+        CHECK(row.plugin != "interaction");
+}
+
 /// The continuation declaration is an authority: a row that declares one lets a single approval
 /// admit more than one dispatch. It is therefore pinned to exactly the one row that needs it (a new
 /// declaring row must be acknowledged HERE), every declaring row must be one `covered_param`
@@ -1305,14 +1380,15 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
     // change for anyone who holds Response:Read but not Forensics:Read.
     // Plus the unresolved-provenance sentinel (#4990): a response whose command id has no server
     // dispatch record is stored under it and is Forensics-tier everywhere.
-    // `file_search` and `certificates` are Forensics-tier through the stored-row flag on their rows
-    // (their dispatch securables are FileRetrieval and Security, so they are not among the
-    // `forensics_rows` counted above). Every certificates result, already stored ones included, is
-    // read under the tier from this build on: docs/user-manual/upgrading.md records it.
+    // `file_search`, `interaction` and `certificates` are Forensics-tier through the stored-row flag on
+    // their rows (their dispatch securables are FileRetrieval, Infrastructure and Security, so none is
+    // one of the `forensics_rows` counted above). Every certificates result, already stored ones
+    // included, is read under the tier from this build on: docs/user-manual/upgrading.md records it.
     CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory", "certificates",
                                                    "execution_artifacts", "file_search",
-                                                   "privacy_permissions", "process_introspect",
-                                                   "remote_access_audit", "~unverified"});
+                                                   "interaction", "privacy_permissions",
+                                                   "process_introspect", "remote_access_audit",
+                                                   "~unverified"});
     CHECK(set->contains(kUnverifiedProvenanceLabel));
 
     // Every plugin whose row asks for the Forensics read tier is in the set too, and its dispatch
@@ -1331,7 +1407,9 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    CHECK(flagged_rows == 8); // file_search.search and .package_files, and the six certificates rows
+    // file_search.search and .package_files (2), the six certificates rows and the seven interaction
+    // rows (the tier is per plugin).
+    CHECK(flagged_rows == 15);
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only
