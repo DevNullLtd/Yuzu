@@ -215,7 +215,7 @@ public:
     [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
     get_job_by_approval(const std::string& approval_id, const std::string& created_by);
 
-    /// Not scoped to an owner: for a caller that has already decided who may see any job (an    /// Not scoped to an owner: for a caller that has already decided who may see any job (an
+    /// Not scoped to an owner: for a caller that has already decided who may see any job (an
     /// administrator). `std::unexpected` is a store failure; an engaged empty optional is no such
     /// job.
     [[nodiscard]] std::expected<std::optional<JobRow>, std::string>

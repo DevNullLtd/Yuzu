@@ -5,6 +5,7 @@
 ///
 ///   POST /api/v1/file-search/jobs               create: an administrator's own job, or the
 ///                                               approval mint and spend of a creator who is not
+///                                               an administrator
 ///   GET  /api/v1/file-search/jobs/{id}          status: the job's state and its device counts
 ///   POST /api/v1/file-search/jobs/{id}/cancel   cancel: stop new claims
 ///

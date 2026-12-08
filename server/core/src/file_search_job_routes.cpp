@@ -188,7 +188,7 @@ using CreateAudit = std::function<bool(std::string_view result, const std::strin
 }
 
 /// The request-match check of the spend: the ticket was minted for THIS surface and THIS subject.
-/// It names no field of the row it reads.
+/// Its refusal message echoes no field of the row it reads.
 [[nodiscard]] ConsumePrecondition request_match(std::string subject) {
     return [subject = std::move(subject)](const Approval& row) -> std::expected<void, std::string> {
         if (row.definition_id != fsj::kApprovalDefinitionId || row.scope_expression != subject)
