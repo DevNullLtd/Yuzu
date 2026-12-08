@@ -3,20 +3,23 @@
 /// @file spark_count_set_fleet_tags.hpp
 /// The shared reader/publisher for the Spark "closed count sets" (#7658): a fixed set of heartbeat
 /// tags, written together by one agent emitter, rolled up as a COUNT OF AGENTS per normalised `os`.
-/// The File verification set (spark_file_verify_fleet_tags.hpp) is the first user. A later Registry
-/// set is expected to reuse this header UNCHANGED: every set supplies its own row table, its own
-/// two meta gauge names and its own bucket, and shares only the verdicts, the tally and the
-/// publisher below. Nothing here names File or a verification, so a second set on the same
-/// mechanism needs no change to this file.
+/// The File verification set (spark_file_verify_fleet_tags.hpp) is the first user. A later set of
+/// the same SHAPE (a 0/1 witness presence row plus count rows, published as a count of agents per
+/// `os`) is expected to reuse this header: every set supplies its own row table, its own two meta
+/// gauge names and its own bucket, and shares only the verdicts, the tally and the publisher
+/// below. Nothing here names File or a verification. A set of another shape (a count-valued
+/// presence row, or a fleet SUM row) needs this header extended, not forked.
 ///
 /// Header-only, with no I/O of its own (no file, socket, clock or log). Its publisher MUTATES the
 /// metrics registry it is handed (`clear_gauge_family`, `gauge(...).set(...)`), so do not call this
 /// header pure. It holds no HELP text (only the label name and assert messages).
 ///
 /// The presence row of every set read through `tally_spark_count_rows` is a BINARY witness: exactly
-/// the one-byte token "0" or "1" (ADR-0073 retires per-beat movers, so a latched 0/1 is what a
-/// presence row may carry). Every other row is a count read through `parse_spark_count`: digits
-/// only, at most 10 characters, at most kMaxPlausibleSparkCount, never clamped.
+/// the one-byte token "0" or "1" (ADR-0073, still Proposed, calls a tag that changes on every beat
+/// the worst kind of state tag and retires `yuzu.uptime_s` for it; a latched 0/1 changes only on an
+/// event, so it stays cheap under tag deltas). Every other row is a count read through
+/// `parse_spark_count`: digits only, at most 10 characters, at most kMaxPlausibleSparkCount, never
+/// clamped.
 ///
 /// MEASURED rule: an agent is measured only if its presence row is a valid witness AND every tag of
 /// the set is present. The agent writes the presence row LAST, so a set without it, or a presence
@@ -27,6 +30,8 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <type_traits>
 
 #include "spark_fleet_tags.hpp" // parse_spark_count
 
@@ -130,28 +135,38 @@ struct SparkCountOsBucket {
     std::array<int, N> counts{};
 };
 
-/// Publishes one closed set. Clears the N count families and the two meta families, then for each
-/// `os` in `by_os`: both meta gauges ALWAYS (0 included), each count gauge (0 included) ONLY where
-/// `reporting > 0`, so an os with no measured agent has no count series (not measured), never a
-/// fabricated clean 0. Label values are the normalize_os allowlist, never agent bytes. The caller
-/// holds the lock that makes the sweep one pass.
+/// Publishes one closed set. Clears the two meta families and then the N count families, then for
+/// each `os` in `by_os`: each count gauge (0 included) ONLY where `reporting > 0`, then
+/// `_rejected`, then `_reporting` LAST. An os with no measured agent has no count series (not
+/// measured), never a fabricated clean 0, and both meta gauges are published for it (0 included).
+/// Label values are the normalize_os allowlist, never agent bytes. The caller holds the lock that
+/// makes the sweep one pass.
+///
+/// NOT scrape-atomic: the registry locks per operation and has no batch call, so a scrape (or a
+/// throw part-way) can land between two operations. The ORDER is what bounds the damage:
+/// `_reporting` is cleared first and set last, so a reader never sees `_reporting` above 0 without
+/// that os's count series. The only partial states are an absent os, or counts without
+/// `_reporting` (a ratio query then returns no data, never a clean reading). The next sweep heals
+/// every case.
 template <typename Metrics, std::size_t N, typename Buckets>
 void publish_spark_count_set(Metrics& metrics, const SparkCountRow (&rows)[N],
                              const char* reporting_gauge, const char* rejected_gauge,
                              const Buckets& by_os) {
-    for (const auto& r : rows)
-        metrics.clear_gauge_family(r.gauge);
     metrics.clear_gauge_family(reporting_gauge);
     metrics.clear_gauge_family(rejected_gauge);
+    for (const auto& r : rows)
+        metrics.clear_gauge_family(r.gauge);
     for (const auto& [os, bucket] : by_os) {
-        metrics.gauge(reporting_gauge, {{kSparkCountLabelOs, os}})
-            .set(static_cast<double>(bucket.reporting));
-        metrics.gauge(rejected_gauge, {{kSparkCountLabelOs, os}})
-            .set(static_cast<double>(bucket.rejected));
+        static_assert(std::tuple_size_v<std::remove_cvref_t<decltype(bucket.counts)>> == N,
+                      "a set's os bucket must hold exactly one count per table row");
         if (bucket.reporting > 0)
             for (std::size_t i = 0; i < N; ++i)
                 metrics.gauge(rows[i].gauge, {{kSparkCountLabelOs, os}})
                     .set(static_cast<double>(bucket.counts[i]));
+        metrics.gauge(rejected_gauge, {{kSparkCountLabelOs, os}})
+            .set(static_cast<double>(bucket.rejected));
+        metrics.gauge(reporting_gauge, {{kSparkCountLabelOs, os}}) // LAST: see the note above
+            .set(static_cast<double>(bucket.reporting));
     }
 }
 

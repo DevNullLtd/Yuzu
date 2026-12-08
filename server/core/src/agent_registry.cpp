@@ -4565,10 +4565,11 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     }
 
     // #7658: the File verification set, published from the SAME table the HELP is registered from.
-    // The whole family (six counts and both meta gauges) is cleared and republished in one call,
-    // from this sweep's buckets only: an os with a fresh agent publishes both meta gauges (0
-    // included), its counts exist only while its `_reporting` is above 0, and when the last fresh
-    // agent of an os ages out every series for that os disappears at the next sweep.
+    // The whole family (six counts and both meta gauges) is cleared and republished by one call,
+    // from this sweep's buckets only (NOT scrape-atomic: see the publisher's note, which sets
+    // `_reporting` last). An os with a fresh agent publishes both meta gauges (0 included), its
+    // counts exist only while its `_reporting` is above 0, and when the last fresh agent of an os
+    // ages out every series for that os disappears at the next sweep.
     publish_spark_count_set(metrics, kSparkFileVerifyRows, kSparkFileVerifyReportingGauge,
                             kSparkFileVerifyTagRejectedGauge, sfv_os);
 

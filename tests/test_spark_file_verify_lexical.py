@@ -69,6 +69,7 @@ REGISTRY_CPP = ROOT / "server" / "core" / "src" / "agent_registry.cpp"
 SERVER_CPP = ROOT / "server" / "core" / "src" / "server.cpp"
 METRICS_MD = ROOT / "docs" / "user-manual" / "metrics.md"
 ALERTS_YML = ROOT / "docs" / "prometheus" / "yuzu-alerts.yml"
+GRAFANA_ALERTS_YML = ROOT / "deploy" / "grafana" / "yuzu-alerts.yml"
 ASCII_SH = ROOT / "scripts" / "ci" / "check-metrics-help-ascii.sh"
 CONSTANTS = (
     "kSparkFileVerifyLaunchedTag",
@@ -184,9 +185,15 @@ def export_problems() -> list:
     meta_rep = body.find(".set(static_cast<double>(bucket.reporting))")
     meta_rej = body.find(".set(static_cast<double>(bucket.rejected))")
     count = body.find(".set(static_cast<double>(bucket.counts[i]))")
-    if not (0 <= meta_rep < meta_rej < guard < count):
-        out.append("L5: the publisher must set both meta gauges unconditionally and gate each count "
-                   "on `bucket.reporting > 0`")
+    # Order is load-bearing (up-1): counts first (gated on reporting > 0), then _rejected, then
+    # _reporting LAST, so a reader never sees _reporting above 0 without that os's counts.
+    if not (0 <= guard < count < meta_rej < meta_rep):
+        out.append("L5: the publisher must gate each count on `bucket.reporting > 0` and set the "
+                   "meta gauges unconditionally, in the order counts, _rejected, _reporting LAST")
+    clr = [body.find(f"clear_gauge_family({n})") for n in ("reporting_gauge", "rejected_gauge", "r.gauge")]
+    if not (0 <= clr[0] < clr[1] < clr[2] < guard):
+        out.append("L5: the publisher must clear _reporting first, then _rejected, then the count "
+                   "families, before any set")
     srv = lexh.code_only(read(SERVER_CPP))
     if not re.search(r"for\s*\(const auto&\s*m\s*:\s*detail::kSparkFileVerifyRows\)\s*"
                      r"metrics_\.describe\(m\.gauge,\s*m\.help,", srv):
@@ -207,9 +214,10 @@ def export_problems() -> list:
             out.append(f"L6: metrics.md has no table row for tag {t}")
 
     # L7: no alert reads the family
-    if re.search(r"yuzu_fleet_agents_spark_file_", read(ALERTS_YML)):
-        out.append("L7: an alert in docs/prometheus/yuzu-alerts.yml reads a File verification gauge "
-                   "(the allowlist is empty: add a reasoned entry here first)")
+    for alerts in (ALERTS_YML, GRAFANA_ALERTS_YML):
+        if re.search(r"yuzu_fleet_agents_spark_file_", read(alerts)):
+            out.append(f"L7: a rule in {alerts.relative_to(ROOT)} reads a File verification gauge "
+                       "(the allowlist is empty: add a reasoned entry here first)")
 
     # L9c / L9d / L11: the emitter
     hb = lexh.code_only(read(HB_HPP))
@@ -463,11 +471,32 @@ class SparkFileVerifyLexical(unittest.TestCase):
 
     def test_mutation_count_publication_guard_loosened(self):
         self._expect(self._mutate("if (bucket.reporting > 0)", "if (bucket.reporting >= 0)",
-                                  path=HELPER_HPP), "L5", "unconditionally")
+                                  path=HELPER_HPP), "L5", "gate each count")
 
     def test_mutation_count_publication_guard_removed(self):
         self._expect(self._mutate("        if (bucket.reporting > 0)\n            for",
-                                  "        for", path=HELPER_HPP), "L5", "unconditionally")
+                                  "        for", path=HELPER_HPP), "L5", "gate each count")
+
+    def test_mutation_reporting_set_before_the_counts(self):
+        def f(s):
+            blk = ("        metrics.gauge(reporting_gauge, {{kSparkCountLabelOs, os}}) // LAST: "
+                   "see the note above\n            .set(static_cast<double>(bucket.reporting));\n")
+            self.assertEqual(s.count(blk), 1)
+            s = s.replace(blk, "", 1)
+            anchor = "        if (bucket.reporting > 0)\n            for (std::size_t i = 0; i < N"
+            self.assertEqual(s.count(anchor), 1)
+            return s.replace(anchor, blk + anchor, 1)
+        self._expect({HELPER_HPP: f}, "L5", "LAST")
+
+    def test_mutation_reporting_cleared_after_the_counts(self):
+        def f(s):
+            a = "    metrics.clear_gauge_family(reporting_gauge);\n"
+            self.assertEqual(s.count(a), 1)
+            s = s.replace(a, "", 1)
+            b = "    for (const auto& r : rows)\n        metrics.clear_gauge_family(r.gauge);\n"
+            self.assertEqual(s.count(b), 1)
+            return s.replace(b, b + a, 1)
+        self._expect({HELPER_HPP: f}, "L5", "clear _reporting first")
 
     def test_mutation_presence_row_judged_by_the_count_classifier(self):
         self._expect(self._mutate("is_presence ? classify_spark_witness(it->second)\n"
@@ -488,6 +517,11 @@ class SparkFileVerifyLexical(unittest.TestCase):
     def test_mutation_an_alert_reads_a_gauge(self):
         self._expect({ALERTS_YML: lambda s: s + "\n      - alert: X\n        expr: "
                       "yuzu_fleet_agents_spark_file_verify_refused{os=\"windows\"} > 0\n"}, "L7")
+
+    def test_mutation_an_alert_in_the_deploy_copy_reads_a_gauge(self):
+        self._expect({GRAFANA_ALERTS_YML: lambda s: s + "\n      - alert: X\n        expr: "
+                      "yuzu_fleet_agents_spark_file_verify_refused{os=\"windows\"} > 0\n"},
+                     "L7", "deploy/grafana")
 
     def test_mutation_table_header_dropped_from_the_help_gate(self):
         self._expect(self._mutate('        "server/core/src/spark_file_verify_fleet_tags.hpp",\n', "",

@@ -12,7 +12,8 @@
 ///
 /// WHAT THE ROWS ARE. Row 0 (`yuzu.spark_file_verify_launched`) is the presence row and a latched
 /// 0/1 witness: it is "1" once the agent has launched at least one PERIODIC identity check since
-/// the process started, never a per-beat counter (ADR-0073 retires those), and it says nothing
+/// the process started, never a per-beat counter (ADR-0073, still Proposed, calls a tag that
+/// changes on every beat the worst kind of state tag), and it says nothing
 /// about now. Rows 1 to 5 are counts since process start, saturated by the agent at 1000000000.
 /// The wire row order is the `SparkFileVerifyStats` field order.
 ///
@@ -56,7 +57,7 @@ inline constexpr SparkCountRow kSparkFileVerifyRows[] = {
         "Counts only agents in yuzu_fleet_agents_spark_file_verify_reporting for the same os. "
         "Since that agent process started, not currently. Per core replica (sum across "
         "replicas): an agent with no heartbeat for more than 90 s leaves the count. Names no "
-        "agent, agent-reported, no alert reads it."},
+        "agent, agent-reported, no alert reads it. Diagnostic only, not control evidence."},
     {"yuzu.spark_file_verify_unverifiable",
      "yuzu_fleet_agents_spark_file_verify_unverifiable",
         "Agents that had a periodic File directory-identity check fail to decide at least once "
@@ -68,7 +69,7 @@ inline constexpr SparkCountRow kSparkFileVerifyRows[] = {
         "yuzu_fleet_agents_spark_file_verify_reporting for the same os. Since that agent "
         "process started, not currently. Per core replica (sum across replicas): an agent with "
         "no heartbeat for more than 90 s leaves the count. Names no agent, agent-reported, no "
-        "alert reads it."},
+        "alert reads it. Diagnostic only, not control evidence."},
     {"yuzu.spark_file_verify_refused",
      "yuzu_fleet_agents_spark_file_verify_refused",
         "Agents that had a File verification launch (periodic or parent-directory-driven) "
@@ -77,7 +78,7 @@ inline constexpr SparkCountRow kSparkFileVerifyRows[] = {
         "Counts only agents in yuzu_fleet_agents_spark_file_verify_reporting for the same os. "
         "Since that agent process started, not currently. Per core replica (sum across "
         "replicas): an agent with no heartbeat for more than 90 s leaves the count. Names no "
-        "agent, agent-reported, no alert reads it."},
+        "agent, agent-reported, no alert reads it. Diagnostic only, not control evidence."},
     {"yuzu.spark_file_verify_launch_failed",
      "yuzu_fleet_agents_spark_file_verify_launch_failed",
         "Agents that had a File verification launch (periodic or parent-directory-driven) fail "
@@ -86,7 +87,7 @@ inline constexpr SparkCountRow kSparkFileVerifyRows[] = {
         "yuzu_fleet_agents_spark_file_verify_reporting for the same os. Since that agent "
         "process started, not currently. Per core replica (sum across replicas): an agent with "
         "no heartbeat for more than 90 s leaves the count. Names no agent, agent-reported, no "
-        "alert reads it."},
+        "alert reads it. Diagnostic only, not control evidence."},
     {"yuzu.spark_file_path_lost_stuck",
      "yuzu_fleet_agents_spark_file_path_lost_stuck",
         "Agents that had a watched directory lost whose cancelled read had not drained after 30 "
@@ -95,7 +96,7 @@ inline constexpr SparkCountRow kSparkFileVerifyRows[] = {
         "yuzu_fleet_agents_spark_file_verify_reporting for the same os. Since that agent "
         "process started, not currently. Per core replica (sum across replicas): an agent with "
         "no heartbeat for more than 90 s leaves the count. Names no agent, agent-reported, no "
-        "alert reads it."},
+        "alert reads it. Diagnostic only, not control evidence."},
     {"yuzu.spark_file_verify_starved",
      "yuzu_fleet_agents_spark_file_verify_starved",
         "Agents that had a due periodic File directory-identity check not launched for three "
@@ -105,7 +106,7 @@ inline constexpr SparkCountRow kSparkFileVerifyRows[] = {
         "yuzu_fleet_agents_spark_file_verify_reporting for the same os. Since that agent "
         "process started, not currently. Per core replica (sum across replicas): an agent with "
         "no heartbeat for more than 90 s leaves the count. Names no agent, agent-reported, no "
-        "alert reads it."},
+        "alert reads it. Diagnostic only, not control evidence."},
 };
 
 inline constexpr std::size_t kNSparkFileVerifyRows = std::size(kSparkFileVerifyRows);
@@ -127,7 +128,8 @@ inline constexpr const char* kSparkFileVerifyReportingHelp =
     "was accepted and then failed later. Not the agents watching now and not the agents "
     "being checked. An agent that never registered a File watch (every released agent "
     "today), or one that predates the tags, is not counted. Published including 0 for each "
-    "os with at least one agent heard from in the last 90 s, absent for an os with none.";
+    "os with at least one agent heard from in the last 90 s, absent for an os with none. "
+    "Agent-reported diagnostic only, not control evidence.";
 
 inline constexpr const char* kSparkFileVerifyTagRejectedGauge =
     "yuzu_fleet_agents_spark_file_verify_tag_rejected";
@@ -138,6 +140,6 @@ inline constexpr const char* kSparkFileVerifyTagRejectedHelp =
     "another tag non-numeric, empty, longer than 10 characters or above 1000000000). "
     "Invalid, incomplete or out-of-contract telemetry, not proof of forgery. Zeros in the "
     "counts are a clean reading only where this is 0, and this being 0 does not show that "
-    "every expected agent reported.";
+    "every expected agent reported. Agent-reported diagnostic only, not control evidence.";
 
 } // namespace yuzu::server::detail

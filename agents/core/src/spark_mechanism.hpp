@@ -940,9 +940,8 @@ struct FileMechanismTestControls {
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry.
 /// Point-in-time skew like SparkMechanismStats - never derive an invariant
-/// across two fields. Test-visible surface, except the six fields that
-/// `SparkFileVerifyStats` mirrors on `SparkMechanismStats::file_verify` (#7658; mirrors
-/// RegistryMechanismDebugCounters).
+/// across two fields. Test-visible surface, except the six fields that are also surfaced as
+/// `SparkMechanismStats::file_verify` (#7658). Shape follows RegistryMechanismDebugCounters.
 struct FileMechanismDebugCounters {
     std::uint64_t probe_launched{0};
     std::uint64_t probe_admission_rejected{0};

@@ -22,7 +22,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
@@ -478,6 +480,125 @@ TEST_CASE("file verify: the witness is exactly 0 or 1, counts saturate at the ce
             CHECK(detail::classify_spark_witness(v) != detail::SparkCountVerdict::kRejected);
         else if (k.starts_with("yuzu.spark_file_"))
             CHECK(detail::classify_spark_count(v).verdict != detail::SparkCountVerdict::kRejected);
+    }
+}
+
+TEST_CASE("file verify: each field feeds ITS OWN row (distinct values, none saturated)",
+          "[spark][fleet][file_verify]") {
+    // Distinct sub-ceiling values, so a swap of two rows cannot pass. Table order is the struct
+    // field order: launched (witness, 1), unverifiable, refused, launch_failed, path_lost_stuck,
+    // starved.
+    const auto tags = emit_file_verify(SparkFileVerifyStats{.verify_launched_total = 9,
+                                                            .verify_unverifiable_total = 11,
+                                                            .verify_refused_total = 22,
+                                                            .verify_launch_failed_total = 33,
+                                                            .path_lost_stuck_total = 44,
+                                                            .verify_starved_total = 55});
+    const char* expect[] = {"1", "11", "22", "33", "44", "55"};
+    for (std::size_t i = 0; i < detail::kNSparkFileVerifyRows; ++i) {
+        INFO("row " << i << " " << detail::kSparkFileVerifyRows[i].tag);
+        CHECK(tags.at(detail::kSparkFileVerifyRows[i].tag) == expect[i]);
+    }
+}
+
+TEST_CASE("file verify: a set that fails inside the REAL composer is contained, legacy tags stay",
+          "[spark][fleet][file_verify]") {
+    // The composer-level wrapper, not the helper alone: a tag map that throws ONLY on the six
+    // closed-set keys must not stop emit_spark_heartbeat_tags, and the legacy per-mechanism keys
+    // written before the set must survive.
+    struct FileSetFailTags {
+        std::map<std::string, std::string> m;
+        struct Slot {
+            FileSetFailTags* owner;
+            std::string key;
+            Slot& operator=(std::string v) {
+                for (const auto& row : detail::kSparkFileVerifyRows)
+                    if (key == row.tag)
+                        throw std::runtime_error("injected closed-set failure");
+                owner->m[key] = std::move(v);
+                return *this;
+            }
+        };
+        Slot operator[](const std::string& k) { return Slot{this, k}; }
+        Slot operator[](const char* k) { return Slot{this, k}; }
+    };
+    std::map<SparkType, yuzu::agent::SparkMechanismStats> by_type;
+    by_type[SparkType::File].slow_op_total = 4;
+    by_type[SparkType::File].file_verify = SparkFileVerifyStats{.verify_launched_total = 1};
+    FileSetFailTags tags;
+    CHECK_NOTHROW(yuzu::agent::emit_spark_heartbeat_tags(tags, /*running=*/true,
+                                                         yuzu::agent::SparkEngineStats{}, by_type));
+    CHECK(tags.m.count("yuzu.spark_file_slow_op") == 1);
+    for (const auto& row : detail::kSparkFileVerifyRows)
+        CHECK(tags.m.count(row.tag) == 0);
+}
+
+TEST_CASE("count set: the publisher never shows _reporting without that os's counts",
+          "[spark][fleet][file_verify]") {
+    // The registry locks per operation, so a scrape (or a throw) can land between any two
+    // operations. Inject a throw at EVERY operation and check the state it leaves.
+    using Bucket = detail::SparkCountOsBucket<detail::kNSparkFileVerifyRows>;
+    struct FakeMetrics {
+        std::map<std::string, std::map<std::string, double>> fam; // gauge -> os -> value
+        int ops_before_throw;
+        struct Gauge {
+            FakeMetrics* owner;
+            std::string name;
+            std::string os;
+            void set(double v) {
+                if (owner->ops_before_throw-- <= 0)
+                    throw std::runtime_error("injected publish failure");
+                owner->fam[name][os] = v;
+            }
+        };
+        void clear_gauge_family(const std::string& name) {
+            if (ops_before_throw-- <= 0)
+                throw std::runtime_error("injected publish failure");
+            fam[name].clear();
+        }
+        Gauge gauge(const std::string& name,
+                    const std::vector<std::pair<std::string, std::string>>& labels) {
+            return Gauge{this, name, labels.at(0).second};
+        }
+    };
+    std::map<std::string, Bucket> by_os;
+    by_os["windows"].reporting = 3;
+    by_os["windows"].rejected = 1;
+    by_os["windows"].counts = {1, 2, 0, 0, 1, 0};
+    by_os["linux"].reporting = 2;
+    by_os["other"].reporting = 0; // seen, nobody measured: meta gauges only
+    by_os["other"].rejected = 4;
+
+    for (int budget = 0; budget < 64; ++budget) {
+        FakeMetrics m{{}, budget};
+        // Seed the previous sweep's state, so a clear that never ran would show as stale series.
+        for (const auto& r : detail::kSparkFileVerifyRows)
+            m.fam[r.gauge]["windows"] = 99;
+        m.fam[detail::kSparkFileVerifyReportingGauge]["windows"] = 99;
+        bool threw = false;
+        try {
+            detail::publish_spark_count_set(m, detail::kSparkFileVerifyRows,
+                                            detail::kSparkFileVerifyReportingGauge,
+                                            detail::kSparkFileVerifyTagRejectedGauge, by_os);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        INFO("operations allowed before the throw: " << budget);
+        // THE invariant: an os with _reporting above 0 has every count series.
+        for (const auto& [os, rep] : m.fam[detail::kSparkFileVerifyReportingGauge]) {
+            if (rep > 0)
+                for (const auto& r : detail::kSparkFileVerifyRows)
+                    CHECK(m.fam[r.gauge].count(os) == 1);
+        }
+        if (!threw) {
+            CHECK(m.fam[detail::kSparkFileVerifyReportingGauge].at("windows") == 3);
+            CHECK(m.fam[detail::kSparkFileVerifyReportingGauge].at("other") == 0);
+            CHECK(m.fam[detail::kSparkFileVerifyTagRejectedGauge].at("other") == 4);
+            CHECK(m.fam[detail::kSparkFileVerifyRows[1].gauge].at("windows") == 2);
+            // Not measured: no count series for an os with reporting 0.
+            for (const auto& r : detail::kSparkFileVerifyRows)
+                CHECK(m.fam[r.gauge].count("other") == 0);
+        }
     }
 }
 

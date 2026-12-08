@@ -943,7 +943,7 @@ struct DirWatch {
     /// re-arm the warn or the count until the next Same or commit. The warn is per WATCH (a
     /// pinned lane or a post-resume queue can emit one per queued watch in a single pass) and
     /// the count is a debug counter, also surfaced on SparkMechanismStats::file_verify as
-    /// verify_starved_total (#7658); no standing gauge.
+    /// verify_starved_total (#7658); no per-watch gauge.
     bool verify_starved{false};
     /// Path-loss damping (#5719 item 5). A loss is a FLAP when this watch was just
     /// re-established from a path-loss fault and no verify has decided Same since that commit.
@@ -6047,8 +6047,9 @@ private:
     std::atomic<std::uint64_t> verify_starved_{0};       ///< due verifications unlaunched past the threshold
     std::atomic<std::uint64_t> sweep_passes_{0};         ///< sweep_probes_locked passes (debug: spin check)
     std::atomic<std::uint64_t> stash_dropped_{0};        ///< handed-back stash entries dropped, not replayed
-    /// A watch registration has been committed (#7658). Set once under mu_ in watch_incarnation;
-    /// never reset, so it outlives the last unwatch and stop(). Gates stats().file_verify only.
+    /// A watch registration has been committed (#7658). Stored (true, idempotent) under mu_ on
+    /// every committed watch_incarnation; never reset, so it outlives the last unwatch and stop().
+    /// Gates stats().file_verify only.
     std::atomic<bool> file_engaged_{false};
 
     // Parent-directory watch, the "sentinel" (#7877 F2): counters (test surface only) and the

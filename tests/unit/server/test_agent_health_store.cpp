@@ -5626,3 +5626,22 @@ TEST_CASE("REAL AgentHealthStore: a File verification set does not disturb the G
     CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 1.0);
     CHECK(series_val(out, fault_series(sfv_gauge(1), "windows")) == 1.0);
 }
+
+TEST_CASE("REAL AgentHealthStore: file verify a later beat without the set removes the agent from "
+          "the count, never merges with the old one",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "a", "windows", sfv_set({"1", "3", "0", "0", "0", "0"}));
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(1), "windows")) == 1.0);
+    // The SAME agent id sends its next beat without the set: the stored tags are replaced, not
+    // merged, so the agent leaves _reporting and the counts leave with it.
+    fault_beat(store, "a", "windows", {});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 0.0);
+    CHECK_FALSE(fault_has_series(out, sfv_gauge(1), "windows"));
+}
