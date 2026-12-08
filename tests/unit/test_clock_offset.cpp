@@ -196,9 +196,38 @@ TEST_CASE("jump detector: a step below the jump threshold is still reported for 
     REQUIRE(step);
     CHECK(*step == 900);
     CHECK_FALSE(is_reported_jump(*step)); // flushed, not counted as a jump
-    // The flush threshold itself is not a step, one more millisecond is.
-    CHECK_FALSE(d.observe(60'900 + kClockFlushThresholdMs, 60'000));
-    CHECK(d.observe(91'000 + kClockFlushThresholdMs + 1, 90'000));
+    // The flush threshold (plus 3 ms of drift allowance over 30 s) is not a step; one more
+    // millisecond is.
+    constexpr std::int64_t kLimit30s = kClockFlushThresholdMs + 30'000 / kClockDriftAllowanceDivisor;
+    CHECK_FALSE(d.observe(60'900 + kLimit30s, 60'000));
+    CHECK(d.observe(90'900 + kLimit30s + kLimit30s + 1, 90'000));
+}
+
+TEST_CASE("jump detector: the drift allowance grows with the time between readings",
+          "[clock_offset]") {
+    // Windows: GetTickCount64 is not disciplined, so over an hour it drifts from a corrected
+    // wall clock by the crystal error. 100 ppm of an hour is 360 ms on top of the 100 ms.
+    constexpr std::int64_t kHour = 3'600'000;
+    ClockJumpDetector d;
+    (void)d.observe(0, 0);
+    CHECK_FALSE(d.observe(kHour + 300, kHour)); // 83 ppm of drift: not a step
+    CHECK_FALSE(d.observe(2 * kHour + 300 + 460, 2 * kHour)); // at the limit
+    const auto step = d.observe(3 * kHour + 760 + 461, 3 * kHour);
+    REQUIRE(step);
+    CHECK(*step == 461);
+}
+
+TEST_CASE("jump detector: opposite steps around one call are each seen", "[clock_offset]") {
+    // Readings at the tag build, just before the RPC and just after it: a +500 ms step before
+    // the call and a -500 ms step after it would cancel over the whole interval.
+    ClockJumpDetector d;
+    (void)d.observe(1'000'000, 0);                  // tag build
+    const auto before = d.observe(1'000'010 + 500, 10); // just before the RPC
+    REQUIRE(before);
+    CHECK(*before == 500);
+    const auto after = d.observe(1'000'050, 50); // just after the RPC, stepped back
+    REQUIRE(after);
+    CHECK(*after == -500);
 }
 
 TEST_CASE("jump detector: forward and backward steps", "[clock_offset]") {
@@ -223,10 +252,11 @@ TEST_CASE("jump detector: the reporting threshold in both directions", "[clock_o
 TEST_CASE("jump detector: the flush threshold backwards", "[clock_offset]") {
     ClockJumpDetector d;
     (void)d.observe(100'000, 0);
-    CHECK_FALSE(d.observe(100'000 + 30'000 - kClockFlushThresholdMs, 30'000));
-    const auto back = d.observe(100'000 + 60'000 - 2 * kClockFlushThresholdMs - 1, 60'000);
+    constexpr std::int64_t kLimit30s = kClockFlushThresholdMs + 30'000 / kClockDriftAllowanceDivisor;
+    CHECK_FALSE(d.observe(100'000 + 30'000 - kLimit30s, 30'000));
+    const auto back = d.observe(100'000 + 60'000 - 2 * kLimit30s - 1, 60'000);
     REQUIRE(back);
-    CHECK(*back == -kClockFlushThresholdMs - 1);
+    CHECK(*back == -kLimit30s - 1);
 }
 
 TEST_CASE("jump detector: sleep advances both clocks and is not a jump", "[clock_offset]") {

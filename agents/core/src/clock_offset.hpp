@@ -67,6 +67,13 @@ inline constexpr std::int64_t kClockMaxSampleAgeMs = 10 * 60 * 1000;
 /// (ntpd steps above 128 ms), above GetTickCount64's resolution plus normal
 /// Windows slewing within a 30 s interval.
 inline constexpr std::int64_t kClockFlushThresholdMs = 100;
+/// Drift allowance added to kClockFlushThresholdMs, as a fraction of the time
+/// between the two readings: 1/kClockDriftAllowanceDivisor = 100 ppm. On
+/// Windows GetTickCount64 runs at the uncorrected hardware rate while the time
+/// service corrects the wall clock, so the two drift apart by the crystal
+/// error; without this, a long heartbeat interval would flush the window on
+/// every beat and never report an offset. 3 ms at 30 s, 360 ms at one hour.
+inline constexpr std::int64_t kClockDriftAllowanceDivisor = 10'000;
 /// A step larger than this is also counted and reported as a clock jump.
 inline constexpr std::int64_t kClockJumpThresholdMs = 1000;
 /// An exchange is discarded when the sleep-inclusive clock measured its round
@@ -210,20 +217,25 @@ private:
 };
 
 /// Detects a step of the wall clock by comparing how far it moved against a
-/// monotonic clock that keeps counting through system sleep. Fed one pair of
-/// readings per heartbeat. Because the monotonic clock includes sleep, a
+/// monotonic clock that keeps counting through system sleep. Fed a pair of
+/// readings at each check point (the agent uses three per heartbeat: the tag
+/// build, just before the RPC and just after it). Because the monotonic clock
+/// includes sleep, a
 /// resume from sleep advances both together and is not reported. On Linux and
 /// macOS a time service's gradual slewing adjusts both clocks and cancels out.
 /// On Windows GetTickCount64 is not adjusted, so a slew accumulates in the
-/// wall clock only: above kClockFlushThresholdMs within one heartbeat interval
-/// it flushes the window, above kClockJumpThresholdMs it also counts as a jump
-/// (neither is reached by normal slewing at the default 30 s interval). The
+/// wall clock only: above kClockFlushThresholdMs plus the drift allowance
+/// between two readings it flushes the window, above kClockJumpThresholdMs it
+/// also counts as a jump (neither is reached by normal slewing at the default
+/// 30 s interval). The drift allowance also means a step smaller than it is not
+/// seen over a long interval (36 ms per hour of interval, beyond the 100 ms). The
 /// detector lives with one connection: a step while disconnected is not
 /// counted.
 class ClockJumpDetector {
 public:
     /// Records a reading. Returns the step in ms (Δwall - Δmonotonic) when it
-    /// exceeds kClockFlushThresholdMs in either direction, else nullopt; the
+    /// exceeds kClockFlushThresholdMs plus the drift allowance for the elapsed
+    /// monotonic time in either direction, else nullopt; the
     /// caller flushes on any step and counts it when is_reported_jump(). The
     /// first reading only sets the baseline.
     [[nodiscard]] std::optional<std::int64_t> observe(std::int64_t wall_ms,
@@ -234,7 +246,11 @@ public:
             const auto d_mono = detail::checked_sub(mono_ms, prev_mono_ms_);
             if (d_wall && d_mono) {
                 const auto diff = detail::checked_sub(*d_wall, *d_mono);
-                if (diff && (*diff > kClockFlushThresholdMs || *diff < -kClockFlushThresholdMs))
+                // d_mono / divisor cannot overflow; a negative d_mono gets no allowance.
+                const std::int64_t limit =
+                    kClockFlushThresholdMs +
+                    (*d_mono > 0 ? *d_mono / kClockDriftAllowanceDivisor : 0);
+                if (diff && (*diff > limit || *diff < -limit))
                     jump = *diff;
             }
         }

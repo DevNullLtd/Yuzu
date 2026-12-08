@@ -104,9 +104,17 @@ single estimate but costs traffic and needs a trigger; it is planned as `clock.c
 
 ### D5. Jump detection: detect, flush, report
 
-Between two heartbeats the agent compares how far its wall clock moved with how far a
-**sleep-inclusive** monotonic clock moved. A difference above 100 ms is a step: the window is flushed
-(its samples describe the old clock). Above 1,000 ms it is also a jump: counted, with its signed size
+The agent compares how far its wall clock moved with how far a **sleep-inclusive** monotonic clock
+moved, at three points per heartbeat: the tag build, just before the RPC and just after it. A
+difference above 100 ms, plus 100 ppm of the monotonic time between the two readings, is a step: the
+window is flushed (its samples describe the old clock), and a step seen just after the RPC also drops
+that exchange's sample. Checking around the call, not only once per beat, catches two opposite steps
+on either side of a call (VM guest tools and a time daemon fighting over the clock), which cancel over
+a whole interval and would otherwise leave a sample of a different clock in the window. The 100 ppm
+allowance exists for Windows, where `GetTickCount64` runs at the uncorrected hardware rate while the
+time service corrects the wall clock: without it a long heartbeat interval would flush on every beat
+and never report. Its cost is that a step smaller than the allowance goes unseen over a long interval
+(460 ms in total at a one-hour interval); at the default 30 s interval the limit is 103 ms. Above 1,000 ms it is also a jump: counted, with its signed size
 recorded. The 100 ms flush threshold catches the steps NTP daemons make (ntpd steps corrections above
 128 ms); a first draft flushed only above 1,000 ms, and a 900 ms step was then reported as the old
 offset for minutes (governance, 2026-12-08).
@@ -125,7 +133,7 @@ An unsupported platform reports no jumps and no offset rather than a wrong one.
 On Linux and macOS a time service's gradual correction (slewing) adjusts the sleep-inclusive clock as
 well, so it cancels out. On Windows `GetTickCount64` is not adjusted, so a slew accumulates in the wall
 clock only and counts as a jump when it exceeds 1 s within one heartbeat interval. It flushes the window above
-100 ms per interval (a slew rate above 0.33% at the default 30 s interval; ntpd slews at most 0.05%)
+the step limit (a slew rate above about 0.34% at the default 30 s interval; ntpd slews at most 0.05%)
 and counts as a jump above 1 s; with a long non-default interval (`--heartbeat`) a real slew can do
 both. PR 3 must weigh this before alerting on `yuzu.clock_jumps`.
 
@@ -170,6 +178,12 @@ estimate.
 
 `--clock-offset-disable` (`YUZU_AGENT_CLOCK_OFFSET_DISABLE`) stops both the measurement and the tags.
 The cost is a few arithmetic operations and four short tags per beat.
+
+The data is machine health, attributable to a device but not usage-class: it describes the
+endpoint's clock, not what anyone does on it, and the jump count records changes to the clock, not
+user activity. It is default-on for that reason, with the flag as the deployment-level opt-out in the
+same shape as `--dex-disable` and `--inventory-disable`. It is not evidence of log or audit timestamp
+integrity: audit timestamps are server-authored (D14).
 
 ### D12. Later, in order; resync undecided
 

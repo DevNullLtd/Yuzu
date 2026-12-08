@@ -3149,6 +3149,37 @@ public:
                             } catch (...) {
                             }
                         };
+                        // Feeds one (wall, sleep-inclusive) reading to the step detector.
+                        // Called at the tag build, just before the heartbeat RPC and just
+                        // after it, so a step between any two readings is seen, including
+                        // two opposite steps around one call that would cancel out across
+                        // a whole interval. A step flushes the window; one above 1 s is
+                        // also counted as a jump. Returns true when a step was seen.
+                        auto hb_clock_step = [this, &hb_clock_estimator, &hb_clock_jumps](
+                                                 std::int64_t wall_ms,
+                                                 std::int64_t mono_ms) noexcept -> bool {
+                            const auto step = hb_clock_jumps.observe(wall_ms, mono_ms);
+                            if (!step)
+                                return false;
+                            hb_clock_estimator.flush();
+                            const bool jump = clockoff::is_reported_jump(*step);
+                            if (jump) {
+                                clock_jumps_.fetch_add(1, std::memory_order_relaxed);
+                                clock_last_jump_ms_.store(*step, std::memory_order_relaxed);
+                            }
+                            try {
+                                if (jump)
+                                    spdlog::info("Wall clock jumped by {} ms; clock-offset "
+                                                 "samples discarded",
+                                                 *step);
+                                else
+                                    spdlog::debug("Wall clock stepped by {} ms; clock-offset "
+                                                  "samples discarded",
+                                                  *step);
+                            } catch (...) {
+                            }
+                            return true;
+                        };
                         // #4472 hardening: the Guardian heartbeat emit block below is
                         // split into independently contained groups (the heartbeat loop
                         // has no enclosing try/catch). One failure counter per group,
@@ -3233,22 +3264,7 @@ public:
                                         std::chrono::duration_cast<std::chrono::milliseconds>(
                                             std::chrono::system_clock::now().time_since_epoch())
                                             .count();
-                                    if (const auto step = hb_clock_jumps.observe(
-                                            static_cast<std::int64_t>(wall_ms), *mono)) {
-                                        hb_clock_estimator.flush();
-                                        if (clockoff::is_reported_jump(*step)) {
-                                            clock_jumps_.fetch_add(1, std::memory_order_relaxed);
-                                            clock_last_jump_ms_.store(*step,
-                                                                      std::memory_order_relaxed);
-                                            spdlog::info("Wall clock jumped by {} ms; "
-                                                         "clock-offset samples discarded",
-                                                         *step);
-                                        } else {
-                                            spdlog::debug("Wall clock stepped by {} ms; "
-                                                          "clock-offset samples discarded",
-                                                          *step);
-                                        }
-                                    }
+                                    (void)hb_clock_step(static_cast<std::int64_t>(wall_ms), *mono);
                                     if (const auto est = hb_clock_estimator.estimate(*mono)) {
                                         tags[clockoff::kClockTagOffsetMs] =
                                             std::to_string(est->offset_ms);
@@ -3937,6 +3953,9 @@ public:
                                     std::chrono::system_clock::now().time_since_epoch())
                                     .count();
                             const auto hb_t1_incl = clockoff::suspend_inclusive_now_ms();
+                            if (!cfg_.clock_offset_disable && hb_t1_incl)
+                                (void)hb_clock_step(static_cast<std::int64_t>(hb_t1_wall_ms),
+                                                    *hb_t1_incl);
                             const auto hb_t1_steady = std::chrono::steady_clock::now();
                             auto status = hb_stub->Heartbeat(&ctx, req, &resp);
                             const auto hb_rtt_ms =
@@ -3945,7 +3964,14 @@ public:
                                     .count();
                             if (status.ok() && !cfg_.clock_offset_disable) try {
                                 const auto mono = clockoff::suspend_inclusive_now_ms();
-                                if (hb_t1_incl && mono) {
+                                const auto wall_after =
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count();
+                                // A step during the call (seen against the reading taken just
+                                // before it) means the sample mixes two clocks: drop it.
+                                if (hb_t1_incl && mono &&
+                                    !hb_clock_step(static_cast<std::int64_t>(wall_after), *mono)) {
                                     if (const auto sample = clockoff::make_sample(
                                             static_cast<std::int64_t>(hb_t1_wall_ms),
                                             static_cast<std::int64_t>(hb_rtt_ms),

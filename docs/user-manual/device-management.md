@@ -405,7 +405,7 @@ Each heartbeat reply carries the responder's clock time (`server_time`). The res
 
 The agent keeps the last eight usable exchanges and reports the one with the shortest round trip, which is the least affected by uneven network delay. An exchange is not used when the call failed, when the reply carries no time (an older responder), when the round trip exceeds 2 seconds, or when the system slept during the call. An exchange older than 10 minutes, or two heartbeat intervals when the interval is longer, is dropped. A reconnect starts the window again, since the new responder may be a different machine.
 
-The agent also compares how far its wall clock moved between two heartbeats on the same connection with a clock that keeps counting while the system sleeps (`CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS, `GetTickCount64` on Windows). A difference above 100 ms means the clock was stepped and discards the window; a difference above 1 second is also counted and reported as a clock jump. Waking from sleep moves both clocks together and is not a jump. On Linux and macOS a time service's gradual correction adjusts both clocks and is not a jump either. On Windows `GetTickCount64` is not adjusted, so a gradual correction of more than 100 ms within one heartbeat interval discards the window, and of more than 1 second counts as a jump; at the default 30-second interval normal correction stays below both. A clock step while the agent is disconnected is not counted.
+The agent also compares how far its wall clock moved with a clock that keeps counting while the system sleeps, at three points in each heartbeat on the same connection (when it builds the heartbeat, just before sending it and just after the reply). The sleep-inclusive clock is `CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS and `GetTickCount64` on Windows. A difference above 100 ms, plus 100 ppm of the time between the two readings (3 ms at the default 30-second interval), means the clock was stepped and discards the window; an exchange during which the clock was stepped is not used. A difference above 1 second is also counted and reported as a clock jump. Waking from sleep moves both clocks together and is not a jump. On Linux and macOS a time service's gradual correction adjusts both clocks and is not a jump either. On Windows `GetTickCount64` is not adjusted, so a gradual correction beyond that allowance within one heartbeat interval discards the window, and one of more than 1 second counts as a jump; at the default 30-second interval normal correction stays below both. With a long interval the allowance also hides a step smaller than it (for example 460 ms at a one-hour interval). A clock step while the agent is disconnected is not counted.
 
 The results are sent as heartbeat status tags:
 
@@ -416,17 +416,17 @@ The results are sent as heartbeat status tags:
 | `yuzu.clock_jumps` | Clock jumps detected since the agent started | At least one jump has been detected |
 | `yuzu.clock_last_jump_ms` | Signed size of the most recent jump in milliseconds (positive: the clock moved forward) | Together with the jump count |
 
-A missing offset tag means the offset is unknown (for example straight after the agent connects, or after a jump); it is never sent as `0`.
+A missing offset tag means the offset is unknown; it is never sent as `0`. It is missing on the first heartbeat after the agent connects (each heartbeat reports exchanges made before it), after a step of the clock, when every recent exchange was rejected, on a platform without a sleep-inclusive clock, and when the measurement is disabled.
 
 Limits:
 
 - The offset is measured against the responder's clock, not against true time. A gateway or server with a wrong clock makes every agent it answers look wrong by the same amount, so keep gateways and servers synchronised with NTP.
 - The gateway reads its time from the Erlang runtime, which does not follow a step of the host clock made after the gateway started. Start the gateway after the host clock is synchronised, and restart it after the host clock is stepped; otherwise every agent behind it shows the step as its own offset while the host itself looks correct.
-- The value is reported by the agent itself. It is a health signal and is not used for authorization, certificate checks or audit timestamps.
+- The value is reported by the agent itself. It is a health signal and is not used for authorization, certificate checks or audit timestamps. It describes the machine's clock, not what anyone does on the machine; the jump count records changes to the clock, not user activity.
 - While a time service gradually corrects the clock on Linux or macOS, the reported offset can trail the correction until a newer exchange becomes the best one or the old one ages out. A step of the clock is not affected: it discards the window.
 - The agent never changes the endpoint's clock.
 
-The server does not yet display or alert on these tags. `--clock-offset-disable` turns the measurement off.
+The server stores the latest tags with the rest of the heartbeat but does not yet display, export or alert on them, and there is no supported way to read them yet; a server view, REST and MCP reads, and alerting are planned (ADR-0076). To turn the measurement off, start the agent with `--clock-offset-disable` or set `YUZU_AGENT_CLOCK_OFFSET_DISABLE=1` (for example in `/etc/yuzu-agent/yuzu-agent.env` under the shipped systemd unit on Linux, in the launchd `EnvironmentVariables` on macOS, or on the service command line on Windows; the installers have no dedicated switch, as for the other `--*-disable` flags). All four tags then stop, and the agent logs the opt-out at startup.
 
 ---
 
