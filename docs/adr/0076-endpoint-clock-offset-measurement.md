@@ -286,6 +286,8 @@ Leaving them unclassified would make them the per-beat churn ADR-0073 was writte
 
 ## Delivery
 
+Tracked in #9999. PR 1 is #10003. Follow-ups from its governance run: #10000, #10001, #10002.
+
 | PR | Scope |
 |---|---|
 | 1 (this) | Agent: estimator, jump detection, the four tags, the off switch, unit tests, user manual. |
