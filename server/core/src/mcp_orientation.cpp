@@ -143,7 +143,9 @@ constexpr std::string_view kDexPerf[] = {"get_dex_perf_fleet",   "get_dex_perf_c
                                          "list_dex_app_perf_devices",
                                          "get_dex_group_app_perf",   "get_dex_tag_app_perf",
                                          "compare_app_perf_versions",
-                                         "get_dex_device_app_perf"};
+                                         "get_dex_device_app_perf",
+                                         "get_dex_device_perf_live",
+                                         "get_dex_device_procperf_live"};
 constexpr std::string_view kNetwork[] = {"get_network_fleet", "list_network_devices",
                                         "list_discovered_devices"};
 constexpr std::string_view kExecution[] = {"execute_instruction", "execute_instruction_definition",
