@@ -2301,6 +2301,15 @@ TEST_CASE("file_search driver: a leg factory that blocks is a timed-out slice, t
         throw std::runtime_error("factory released");
     };
     rig.b.run_bounded = &bounded_100ms;
+    // bounded_100ms takes a slot on bounded_wait's ceiling counter, which every bounded_call_ex in
+    // this test image shares, and the abandoned worker holds that slot until it ends. Start from
+    // zero (an earlier case's worker can still be retiring) so the drain at the end can ask for
+    // exactly zero; the bound is liveness only (spin_until scales it on sanitizer legs).
+    using yuzu::shared::detail::g_outstanding_bounded_calls;
+    const auto no_call_outstanding = [] {
+        return g_outstanding_bounded_calls.load() == 0;
+    };
+    REQUIRE(yuzu::test::spin_until(no_call_outstanding, std::chrono::seconds{10}));
 
     const SliceResult first = checked_slice(make_request(kCtl), rig.b);
     CHECK(first.status == Status::failed);
@@ -2316,6 +2325,11 @@ TEST_CASE("file_search driver: a leg factory that blocks is a timed-out slice, t
     CHECK(row_of(next, "volume|").find("volume|/|ext4|partial|stalled|") == 0);
 
     release->set_value(); // the test lets the factory go before it ends
+    // ...and waits for the released worker to end and give its slot back. Without this the
+    // worker retired after the case returned, so a later case that sampled the shared counter
+    // counted this case's slot and then watched it disappear (the bounded_wait slot case in
+    // test_local_path_policy.cpp read `1 == 2` in the nightly).
+    CHECK(yuzu::test::spin_until(no_call_outstanding, std::chrono::seconds{10}));
 }
 
 // ---- the version and product filters ----

@@ -2360,6 +2360,14 @@ pkgdb::HostReader parked_reader(std::shared_ptr<Parked> st) {
 TEST_CASE("pkgdb bounded: a completed read returns its rows; a parked reader is given up on at the wall",
           "[installed_apps][pkgdb]") {
     using yuzu::shared::detail::g_outstanding_bounded_calls;
+    // Every section starts from zero outstanding calls (Catch2 re-enters the case per section).
+    // The counter is shared by every bounded_call_ex in this image, and a worker an earlier case
+    // left behind gives its slot back a moment after that case returns. Sampled into the parked
+    // section's baseline, that slot could end the drain while this case's own worker still held
+    // its slot; counted into the saturation, its return would let the reader run. The bound is
+    // liveness only (spin_until scales it on sanitizer legs).
+    REQUIRE(yuzu::test::spin_until([] { return g_outstanding_bounded_calls.load() == 0; },
+                                   std::chrono::seconds{10}));
 
     SECTION("a fixture root completes with rows") {
         Root root;

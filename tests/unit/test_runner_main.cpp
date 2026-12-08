@@ -44,7 +44,8 @@
 // Windows AND macOS (#ifdef, not a runtime check): nightly's coverage
 // (-Db_coverage) and the ASan/UBSan/TSan legs need a normal process exit
 // for their atexit dumps (gcov's .gcda write, LSan's leak report) —
-// hard_exit() skips atexit entirely by design. Those legs are Linux and
+// hard_exit() skips atexit entirely by design. (OpenSSL's own atexit cleanup
+// is switched off at the top of main(), #9979.) Those legs are Linux and
 // Windows only (nightly.yml, sanitizer-tests.yml declare no macOS job), so
 // extending to __APPLE__ breaks no instrumentation that exists today; the
 // sanitizer exclusion below is still written to cover macOS, so a future
@@ -116,6 +117,7 @@
 #include "hard_exit.hpp"
 
 #include <catch2/catch_session.hpp>
+#include <openssl/crypto.h>
 
 #include <cstdio>
 
@@ -186,6 +188,35 @@ __tsan_default_suppressions() {
 #endif
 
 int main(int argc, char* argv[]) {
+    // #9979: keep OpenSSL's per-thread state freed by thread exit, never by an
+    // atexit cleanup. By default the first OpenSSL init registers
+    // OPENSSL_cleanup() with atexit(); it runs when main() returns and deletes
+    // the thread-exit key, so a thread that is still alive then and exits a
+    // moment later (a gRPC event-engine worker reaped after a TLS test) never
+    // frees its error state or thread DRBG. LeakSanitizer, whose own atexit
+    // handler runs after OpenSSL's, reports those blocks and fails a shard
+    // whose tests all passed (nightly run 47894484942, server shard C: three
+    // gRPC workers, about 14 KB). Without the atexit cleanup, OpenSSL's global
+    // state stays reachable from its globals, so LeakSanitizer does not report
+    // it, and every thread still frees its own state when it exits. It must
+    // be the first OpenSSL call in the process: the atexit registration is
+    // decided once, by the first init, and a later call returns 1 and changes
+    // nothing. Nothing in either test binary calls OpenSSL before main()
+    // (checked with a breakpoint on OPENSSL_init_crypto); a static initializer
+    // that does would bring the leak report back.
+    //
+    // Two things this gives up, both deliberate. A leaked object that test
+    // code allocated (an EVP_PKEY, an EVP_MD_CTX, a buffer) is still
+    // reported, but a leaked REFERENCE to an object OpenSSL caches in its
+    // default library context (an EVP_*_fetch() result never freed, an
+    // OSSL_PROVIDER_load() never unloaded) stays reachable and is not; no
+    // first-party code calls either today. And the production server and
+    // agent keep OpenSSL's atexit cleanup, so these binaries no longer
+    // exercise a worker thread using OpenSSL after that cleanup has run.
+    if (OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, nullptr) != 1) {
+        std::fprintf(stderr, "[DIAG] OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT) failed\n");
+    }
+
     Catch::Session session;
 
     int rc = session.applyCommandLine(argc, argv);
