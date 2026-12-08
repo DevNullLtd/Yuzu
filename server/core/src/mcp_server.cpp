@@ -73,9 +73,9 @@
 #include "app_usage_read_model.hpp"        // AppUsageModel, app_usage_json (Rule 1 shared builder)
 #include "app_usage_store.hpp"            // get_agent_app_usage (wave 7 PR7.2 projection)
 #include "rbac_store.hpp"                 // rbac_enforcement_in_effect (#1717 fail-closed SLE gate)
+#include "guardian_rule_error.hpp" // guardian_rule_error_is_store_fault
 #include "mgmt_group_agent_known.hpp" // lookup_agent_known: the add-member `agent_known` audit flag, REST and MCP
 #include "mgmt_group_body_shape.hpp"      // update-body field set (REST PUT, MCP update)
-#include "guardian_rule_error.hpp" // guardian_rule_error_is_store_fault
 #include "mgmt_group_error.hpp"            // mgmt_group_error_is_store_fault: one classifier for REST and MCP
 #include "mgmt_group_limits.hpp"           // name / group id bounds and the clean-text rule (REST, MCP, Settings)
 #include "mgmt_group_update_detail.hpp" // the detail of the management_group.update rows (REST and MCP)
@@ -2059,7 +2059,8 @@ static const ToolDef kTools[] = {
     {"create_guardian_rule",
      "Author a new Guaranteed State Guard (rule). Twin of POST "
      "/api/v1/guaranteed-state/rules: same derive_rule_spec validation, same "
-     "create_rule store write; the scope alias `scope` is not accepted here, only scope_expr. A structured Guard needs both 'spark' and 'assertion' blocks "
+     "create_rule store write; the scope alias `scope` is not accepted here, only scope_expr. A "
+     "structured Guard needs both 'spark' and 'assertion' blocks "
      "(each with a 'type'); 'remediation' defaults to alert-only when omitted. Omit all three "
      "structured blocks and supply 'yaml_source' instead for a legacy, non-agent-enforceable "
      "Guard. Use get_guardian_schemas to discover the spark/assertion/remediation type "
@@ -16139,7 +16140,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 // A present membership_type outside {static, dynamic} is refused here, the one
-                // definition shared with the REST routes (no audit row, like the type checks above).
+                // definition shared with the REST routes (no audit row, like the type checks
+                // above).
                 if (args.contains("membership_type") &&
                     !mgmt_group_membership_type_ok(args["membership_type"].get<std::string>())) {
                     res.set_content(
@@ -16391,16 +16393,17 @@ McpServer::HandlerFn McpServer::build_handler(
                 // (a typo such as "membership"), is refused: it used to answer success and change
                 // nothing (SG-5 governance, B-up-3).
                 {
-                    // approval_id and idempotency_key ride along on an approval-gated call (the supervised
-                    // tier ticket and the retry key); both are read before this handler.
+                    // approval_id and idempotency_key ride along on an approval-gated call (the
+                    // supervised tier ticket and the retry key); both are read before this handler.
                     static constexpr std::array<const char*, 3> kGroupIdOnly = {
                         "group_id", "approval_id", "idempotency_key"};
                     if (!mgmt_group_update_fields_ok(args, kGroupIdOnly)) {
-                        res.set_content(a4_error(kInvalidParams,
-                                                 "update_management_group needs at least one of name, "
-                                                 "description, parent_id, membership_type and "
-                                                 "scope_expression, and no other field"),
-                                        "application/json");
+                        res.set_content(
+                            a4_error(kInvalidParams,
+                                     "update_management_group needs at least one of name, "
+                                     "description, parent_id, membership_type and "
+                                     "scope_expression, and no other field"),
+                            "application/json");
                         return;
                     }
                 }
@@ -21242,13 +21245,15 @@ McpServer::HandlerFn McpServer::build_handler(
                             : std::string{},
                         refusal->audit_detail());
                     // retry-hint-exempt: caller-input rejection, not a store fault.
-                    res.set_content(error_response(id, kInvalidParams, std::string(refusal->message)),
-                                    "application/json");
+                    res.set_content(
+                        error_response(id, kInvalidParams, std::string(refusal->message)),
+                        "application/json");
                     return;
                 }
                 GuaranteedStateRuleRow row;
                 row.rule_id = param_str(args, "rule_id");
-                // Every audit row of this create names the rule by this capped token (see the REST create).
+                // Every audit row of this create names the rule by this capped token (see the REST
+                // create).
                 const std::string audit_rid = audit_token(std::string_view(row.rule_id).substr(
                     0, ::yuzu::server::guardian::kRuleAuditTargetMaxBytes));
                 row.name = param_str(args, "name");
@@ -21465,8 +21470,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 const auto rule_id_arg = param_string_strict(args, "rule_id", "");
                 if (!rule_id_arg) {
                     // retry-hint-exempt: caller-input rejection.
-                    res.set_content(error_response(id, kInvalidParams, "rule_id must be a JSON string"),
-                                    "application/json");
+                    res.set_content(
+                        error_response(id, kInvalidParams, "rule_id must be a JSON string"),
+                        "application/json");
                     return;
                 }
                 const std::string& rule_id = *rule_id_arg;
@@ -21481,7 +21487,8 @@ McpServer::HandlerFn McpServer::build_handler(
                         "guaranteed_state.rule.update", "GuaranteedState",
                         "Guaranteed State rule update denied to a service-scoped token (MCP "
                         "update_guardian_rule)",
-                        "service-scoped tokens may not update Guaranteed State rules", audit_rule_id))
+                        "service-scoped tokens may not update Guaranteed State rules",
+                        audit_rule_id))
                     return;
                 if (!perm_fn(req, res, "GuaranteedState", "Write"))
                     return;
@@ -21520,8 +21527,9 @@ McpServer::HandlerFn McpServer::build_handler(
                         audit_fn, req, "guaranteed_state.rule.update", "denied", "GuaranteedState",
                         audit_rule_id, refusal->audit_detail());
                     // retry-hint-exempt: caller-input rejection, not a store fault.
-                    res.set_content(error_response(id, kInvalidParams, std::string(refusal->message)),
-                                    "application/json");
+                    res.set_content(
+                        error_response(id, kInvalidParams, std::string(refusal->message)),
+                        "application/json");
                     return;
                 }
                 auto updated = existing_rule;
@@ -21542,8 +21550,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (args.contains("enforcement_mode") && args["enforcement_mode"].is_string() &&
                     args["enforcement_mode"].get<std::string>() != existing_rule.enforcement_mode) {
                     (void)yuzu::server::detail::try_persist_audit(
-                        audit_fn, req, "guaranteed_state.rule.update", "denied",
-                        "GuaranteedState", audit_rule_id, "attempt to change immutable enforcement_mode");
+                        audit_fn, req, "guaranteed_state.rule.update", "denied", "GuaranteedState",
+                        audit_rule_id, "attempt to change immutable enforcement_mode");
                     // retry-hint-exempt: immutable-field validation, not a store fault.
                     res.set_content(
                         error_response(id, kInvalidParams,
@@ -21624,7 +21632,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                      ::yuzu::log_key_token(result.error()));
                         const bool fault_audit_ok = yuzu::server::detail::try_persist_audit(
                             audit_fn, req, "guaranteed_state.rule.update", "failure",
-                            "GuaranteedState", audit_rule_id, std::string(kGuardianTokenStoreError));
+                            "GuaranteedState", audit_rule_id,
+                            std::string(kGuardianTokenStoreError));
                         res.set_content(a4_error(kInternalError, "Guardian rule store unavailable",
                                                  "retry shortly", mcp::kMcpStoreFaultRetryMs, {},
                                                  fault_audit_ok),
@@ -21685,7 +21694,8 @@ McpServer::HandlerFn McpServer::build_handler(
                         "guaranteed_state.rule.delete", "GuaranteedState",
                         "Guaranteed State rule delete denied to a service-scoped token (MCP "
                         "delete_guardian_rule)",
-                        "service-scoped tokens may not delete Guaranteed State rules", audit_rule_id))
+                        "service-scoped tokens may not delete Guaranteed State rules",
+                        audit_rule_id))
                     return;
                 if (!perm_fn(req, res, "GuaranteedState", "Delete"))
                     return;
@@ -21731,7 +21741,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                      ::yuzu::log_key_token(result.error()));
                         const bool fault_audit_ok = yuzu::server::detail::try_persist_audit(
                             audit_fn, req, "guaranteed_state.rule.delete", "failure",
-                            "GuaranteedState", audit_rule_id, std::string(kGuardianTokenStoreError));
+                            "GuaranteedState", audit_rule_id,
+                            std::string(kGuardianTokenStoreError));
                         res.set_content(a4_error(kInternalError, "Guardian rule store unavailable",
                                                  "retry shortly", mcp::kMcpStoreFaultRetryMs, {},
                                                  fault_audit_ok),

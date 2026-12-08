@@ -75,7 +75,8 @@ inline constexpr std::string_view kMgmtGroupModifiedSinceRead =
 inline constexpr std::string_view kMgmtGroupTokenNameConflict = "name_conflict";
 inline constexpr std::string_view kMgmtGroupTokenStoreError = "store_error";
 inline constexpr std::string_view kMgmtGroupTokenValidationRefused = "validation_refused";
-/// The update was refused because the group changed after it was read (`kMgmtGroupModifiedSinceRead`).
+/// The update was refused because the group changed after it was read
+/// (`kMgmtGroupModifiedSinceRead`).
 inline constexpr std::string_view kMgmtGroupTokenConflict = "conflict";
 /// The delete's COMMIT was not acknowledged and the transaction status does not settle it (it was
 /// unavailable or in progress, or it said committed and the group is still there or unreadable),

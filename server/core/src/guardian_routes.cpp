@@ -1385,12 +1385,12 @@ void GuardianRoutes::delete_guard_action(const httplib::Request& req, httplib::R
             spdlog::warn("guaranteed_state.rule.delete store failure: {}",
                          ::yuzu::log_key_token(r.error()));
         res.status = fault ? 503 : 404;
-        res.set_content(
-            fault ? detail::a4_error(res, "Guardian rule store unavailable",
-                                     detail::A4ErrorOpts{.retry_after_ms = mcp::kMcpStoreFaultRetryMs,
-                                                         .remediation = "retry shortly"})
-                  : detail::a4_error(res, r.error()),
-            "application/json");
+        res.set_content(fault ? detail::a4_error(res, "Guardian rule store unavailable",
+                                                 detail::A4ErrorOpts{
+                                                     .retry_after_ms = mcp::kMcpStoreFaultRetryMs,
+                                                     .remediation = "retry shortly"})
+                              : detail::a4_error(res, r.error()),
+                        "application/json");
         (void)detail::emit_behavioral_audit(
             audit_fn_, req, res, kVerb, "failure", "GuaranteedState", rule_id,
             fault ? std::string(kGuardianTokenStoreError) : r.error());

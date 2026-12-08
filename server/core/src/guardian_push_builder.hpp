@@ -376,8 +376,9 @@ inline const std::vector<double>& push_bytes_buckets() {
 // real size in `yuzu_guardian_push_bytes`; a refusal also counts
 // `yuzu_guardian_push_refused_total{reason="too_large"}`. Every production send of a
 // `GuaranteedStatePush` goes through this one function, so no writer can skip the check. Pinned
-// (best effort, lexical) by the two tripwire cases in tests/unit/server/test_guaranteed_state_store.cpp:
-// both send sites call it, and no other source file that handles a push serializes one directly.
+// (best effort, lexical) by the two tripwire cases in
+// tests/unit/server/test_guaranteed_state_store.cpp: both send sites call it, and no other source
+// file that handles a push serializes one directly.
 [[nodiscard]] std::optional<std::string>
 serialize_push_bounded(const ::yuzu::guardian::v1::GuaranteedStatePush& push,
                        std::size_t max_bytes, ::yuzu::MetricsRegistry* metrics);

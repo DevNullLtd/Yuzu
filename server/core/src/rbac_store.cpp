@@ -1067,8 +1067,13 @@ void RbacStore::seed_defaults() {
             // actually ran, so `decommission_migrated` must reflect that or
             // the trailing grant() below runs unconditionally on a migration
             // that never durably committed.
-            if (decommission_migrated)
+            if (decommission_migrated) {
                 decommission_migrated = txn.commit();
+                if (!decommission_migrated)
+                    spdlog::error("RbacStore: seed_defaults Decommission carry-forward could not "
+                                  "commit; the migration is retried at the next start: {}",
+                                  pg::query_failure_detail("COMMIT", PQerrorMessage(c)));
+            }
             // else: probe, insert, delete, or commit failed -- txn
             // destructor rolls back everything (including a lock-only
             // transaction with no writes); decommission_migrated stays

@@ -25,9 +25,9 @@
  * SKIPs when YUZU_TEST_POSTGRES_DSN is unset and FAILs when it is set but broken.
  */
 
+#include "management_group_store.hpp"
 #include "mgmt_group_body_shape.hpp"
 #include "mgmt_group_error.hpp"
-#include "management_group_store.hpp"
 #include "rbac_store.hpp"
 #include "rest_api_v1.hpp"
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePgShared

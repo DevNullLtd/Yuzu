@@ -798,10 +798,10 @@ private:
 
     // The policy generation each agent's over-size push was last reported (log + audit row) at, so
     // an agent that stays over the limit is reported once per generation, not on every 25 s slot.
-    // Bounded at kOversizeReportedMax agents: at the cap, entries recorded for an earlier generation
-    // are erased; if the map is still full, the agent is counted (the metrics) but gets no log line
-    // and no audit row, so a replica with more than that many over-limit agents has agents without
-    // a row.
+    // Bounded at kOversizeReportedMax agents: at the cap, entries recorded for an earlier
+    // generation are erased; if the map is still full, the agent is counted (the metrics) but gets
+    // no log line and no audit row, so a replica with more than that many over-limit agents has
+    // agents without a row.
     static constexpr std::size_t kOversizeReportedMax = 10000;
     std::mutex oversize_mu_;
     std::unordered_map<std::string, std::uint64_t> oversize_reported_;

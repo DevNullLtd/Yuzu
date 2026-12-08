@@ -12379,7 +12379,7 @@ struct Sg5gCase {
 };
 
 const char* const kSg5gSpecTooBigText =
-    "the structured spark, assertion and remediation blocks must total at most 65536 bytes";
+    "the structured spark, assertion and remediation blocks are too large: the compact spec and its generated yaml_source may each be at most 65536 bytes";
 
 // Every refusal that applies to BOTH create and update (the scope alias is create-only).
 std::vector<Sg5gCase> sg5g_shared_cases() {

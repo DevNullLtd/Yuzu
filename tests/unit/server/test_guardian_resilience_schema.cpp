@@ -913,7 +913,8 @@ TEST_CASE("derive_rule_spec: an assertion type the server does not publish is re
     auto spark = good_body("file-exists");
     spark["spark"]["type"] = "registry-changed";
     CHECK(derive_error(spark) == "unsupported spark type");
-    // Every published pair still derives.
+    // Every published assertion type still derives (good_body pairs each with the spark the agent
+    // arms it with, so this covers the pairing too).
     for (const auto t : kKnownGuardAssertionTypes)
         CHECK(derive_error(good_body(std::string(t))) == "");
 }
@@ -936,7 +937,7 @@ TEST_CASE("derive_rule_spec: the generated yaml_source is bounded too",
         body["spark"]["params"] = {{"note", nest}, {"pad", std::string(pad, 'a')}};
         auto spec = derive_rule_spec(body, "n", 1, true, "audit");
         if (spec.error) {
-            CHECK(spec.error->message.find("must total at most 65536 bytes") != std::string::npos);
+            CHECK(spec.error->message.find("may each be at most 65536 bytes") != std::string::npos);
             refused = true;
             break;
         }
@@ -949,13 +950,35 @@ TEST_CASE("derive_rule_spec: the generated yaml_source is bounded too",
     CHECK(last_accepted_spec + kStep < kRuleSpecMaxBytes);
 }
 
+TEST_CASE("derive_rule_spec: a generated yaml_source of exactly the bound is accepted, one byte "
+          "over is refused",
+          "[guardian][sg5][nested]") {
+    const auto derive_with_pad = [](std::size_t pad) {
+        auto body = good_body("file-exists");
+        body["spark"]["params"] = {{"pad", std::string(pad, 'a')}};
+        return derive_rule_spec(body, "n", 1, true, "audit");
+    };
+    // The rendering grows by one byte per pad byte, so one probe gives the pad that lands exactly
+    // on the bound.
+    const auto probe = derive_with_pad(1000);
+    REQUIRE_FALSE(probe.error);
+    REQUIRE(probe.yaml_source.size() < kRuleYamlSourceMaxBytes);
+    const std::size_t exact_pad = 1000 + (kRuleYamlSourceMaxBytes - probe.yaml_source.size());
+    const auto at_bound = derive_with_pad(exact_pad);
+    REQUIRE_FALSE(at_bound.error);
+    CHECK(at_bound.yaml_source.size() == kRuleYamlSourceMaxBytes);
+    const auto over = derive_with_pad(exact_pad + 1);
+    REQUIRE(over.error);
+    CHECK(over.error->message.find("may each be at most 65536 bytes") != std::string::npos);
+}
+
 TEST_CASE("derive_rule_spec: the derived structured spec is bounded",
           "[guardian][sg5][nested]") {
     auto body = good_body("file-exists");
     // One long-but-individually-legal string param pushes the whole spec over the bound.
     body["spark"]["params"] = {{"note", std::string(kRuleSpecMaxBytes, 'a')}};
     const auto msg = derive_error(body);
-    CHECK(msg.find("must total at most 65536 bytes") != std::string::npos);
+    CHECK(msg.find("may each be at most 65536 bytes") != std::string::npos);
     // The good body is nowhere near it.
     CHECK(derive_error(good_body("file-exists")) == "");
 }

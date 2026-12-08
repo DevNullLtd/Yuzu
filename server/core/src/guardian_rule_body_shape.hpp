@@ -19,8 +19,8 @@
 ///     its reader assumes?" (`null` is a wrong type). After it passes, the `body.value(...)` /
 ///     `param_str` reads that follow are well-typed and stay as written. `version` is not in the
 ///     table: create reads it strictly on both transports (a JSON integer from 1 to
-///     2147483647); update never reads it (the stored version is bumped server-side; a write over a rule that
-///     changed since the call read it is refused as a conflict, and a client-supplied
+///     2147483647); update never reads it (the stored version is bumped server-side; a write over a
+///     rule that changed since the call read it is refused as a conflict, and a client-supplied
 ///     precondition is still tracked in #4303).
 ///   - The value predicates are checked on a PRESENT field, at the route and tool, never in a
 ///     store, so a stored rule holding a legacy value stays editable when the edit omits that

@@ -7,16 +7,17 @@
 /// edit and enable/disable actions (guardian_routes.cpp), so those cannot drift.
 ///
 /// A fault of the store (not open, no pool connection, the push-size probe could not run, a
-/// statement, the generation bump or the commit failed) is a retryable condition: REST 503, MCP `kInternalError`, both with a retry hint, and the audit row
-/// carries the fixed token below, never the store's text. Every other message is the store's own
-/// answer to the request (a conflict, `not found`, a validation text, the push-size refusal): a
-/// client error with its fixed text. The match is on a fixed PREFIX only, because some messages
-/// echo caller text (`rule name '<value>' already exists`) and a caller value must never be able
-/// to turn a client error into a retryable fault.
+/// statement, the generation bump or the commit failed) is a retryable condition: REST 503, MCP
+/// `kInternalError`, both with a retry hint, and the audit row carries the fixed token below, never
+/// the store's text. Every other message is the store's own answer to the request (a conflict, `not
+/// found`, a validation text, the push-size refusal): a client error with its fixed text. The match
+/// is on a fixed PREFIX only, because some messages echo caller text (`rule name '<value>' already
+/// exists`) and a caller value must never be able to turn a client error into a retryable fault.
 ///
 /// A new fault message in guaranteed_state_store.cpp's `create_rule` / `update_rule` forces a
-/// decision: the test tagged `[guardian_rule_error]` (tests/unit/server/test_guaranteed_state_store.cpp)
-/// pins each prefix below to the message the store really returns.
+/// decision: the test tagged `[guardian_rule_error]`
+/// (tests/unit/server/test_guaranteed_state_store.cpp) pins each prefix below to the message the
+/// store really returns.
 
 #include <array>
 #include <string_view>

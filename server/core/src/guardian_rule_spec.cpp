@@ -490,9 +490,11 @@ RuleSpecResult derive_rule_spec(const nlohmann::json& body, const std::string& n
     out.spec_json = spec.dump();
     if (out.spec_json.size() > kRuleSpecMaxBytes) {
         out = RuleSpecResult{};
-        out.error = ResilienceParamError{
-            "the structured spark, assertion and remediation blocks must total at most 65536 bytes",
-            "shorten the params"};
+        out.error =
+            ResilienceParamError{"the structured spark, assertion and remediation blocks are too "
+                                 "large: the compact spec "
+                                 "and its generated yaml_source may each be at most 65536 bytes",
+                                 "shorten the params"};
         return out;
     }
     // yaml_source is a generated, never-parsed human-readable rendering (decision
@@ -505,9 +507,11 @@ RuleSpecResult derive_rule_spec(const nlohmann::json& body, const std::string& n
     // one text for both, so a stored `yaml_source` is never larger than the documented bound.
     if (out.yaml_source.size() > kRuleYamlSourceMaxBytes) {
         out = RuleSpecResult{};
-        out.error = ResilienceParamError{
-            "the structured spark, assertion and remediation blocks must total at most 65536 bytes",
-            "shorten the params"};
+        out.error =
+            ResilienceParamError{"the structured spark, assertion and remediation blocks are too "
+                                 "large: the compact spec "
+                                 "and its generated yaml_source may each be at most 65536 bytes",
+                                 "shorten the params"};
         return out;
     }
     return out;

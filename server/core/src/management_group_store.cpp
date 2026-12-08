@@ -440,8 +440,8 @@ ManagementGroupStore::get_children(const std::string& parent_id) const {
     return result;
 }
 
-std::expected<void, std::string> ManagementGroupStore::update_group(const ManagementGroup& group,
-                                                                    const ManagementGroup* expected) {
+std::expected<void, std::string>
+ManagementGroupStore::update_group(const ManagementGroup& group, const ManagementGroup* expected) {
     if (!open_)
         return std::unexpected("database not open");
     if (!group.parent_id.empty() && group.parent_id == group.id)
@@ -472,20 +472,21 @@ std::expected<void, std::string> ManagementGroupStore::update_group(const Manage
                       "FROM $12::text";
         params.emplace_back(sanitize_pg_text(expected->name));
         params.emplace_back(sanitize_pg_text(expected->description));
-        params.emplace_back(expected->parent_id.empty()
-                                ? std::nullopt
-                                : std::optional<std::string>(sanitize_pg_text(expected->parent_id)));
+        params.emplace_back(
+            expected->parent_id.empty()
+                ? std::nullopt
+                : std::optional<std::string>(sanitize_pg_text(expected->parent_id)));
         params.emplace_back(sanitize_pg_text(expected->membership_type));
         params.emplace_back(expected->scope_expression.empty()
                                 ? std::nullopt
                                 : std::optional<std::string>(
                                       sanitize_pg_text(expected->scope_expression)));
     }
-    const char* const kUpdateSql = update_sql.c_str();
+    const char* const update_sql_cstr = update_sql.c_str();
     // The UPDATE and its answers, on the connection `c` (a lease or a transaction): the existing
     // error texts, unchanged.
     const auto run_update = [&](PGconn* c) -> std::expected<void, std::string> {
-        pg::PgResult r = pg::exec_params(c, kUpdateSql, params);
+        pg::PgResult r = pg::exec_params(c, update_sql_cstr, params);
         if (r.status() != PGRES_COMMAND_OK) {
             if (is_group_name_conflict(r.get()))
                 return std::unexpected("a group with that name already exists");
@@ -502,7 +503,8 @@ std::expected<void, std::string> ManagementGroupStore::update_group(const Manage
                 if (exists.status() != PGRES_TUPLES_OK)
                     return std::unexpected(std::string("update failed: ") + PQerrorMessage(c));
                 if (PQntuples(exists.get()) > 0)
-                    return std::unexpected("group changed since it was read; read it again and retry");
+                    return std::unexpected(
+                        "group changed since it was read; read it again and retry");
             }
             return std::unexpected("group not found");
         }

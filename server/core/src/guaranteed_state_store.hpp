@@ -463,10 +463,9 @@ public:
     /// resolution. The token also changes on every update, so a write over a rule updated since
     /// it was read is a conflict even when the update left every column as it was (measured on
     /// PostgreSQL). It is a 32-bit transaction id, so it repeats only after about four billion
-    /// transactions. The content comparison refuses
-    /// the lost update of two parallel edits, including an enable/disable that rewrites the whole
-    /// row with the version unchanged (D-up-1). A missing rule is still `not found`. Without it
-    /// the write is last-writer-wins. Every production writer (REST PUT, MCP update, dashboard
+    /// transactions. The content comparison refuses the lost update of two parallel edits,
+    /// including an enable/disable that rewrites the whole row with the version unchanged
+    /// (D-up-1). A missing rule is still `not found`. Without it the write is last-writer-wins. Every production writer (REST PUT, MCP update, dashboard
     /// edit, dashboard enable/disable) passes it.
     std::expected<void, std::string> update_rule(const GuaranteedStateRuleRow& row,
                                                  const GuaranteedStateRuleRow* expected = nullptr);

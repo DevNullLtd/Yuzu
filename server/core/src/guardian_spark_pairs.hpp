@@ -1,11 +1,12 @@
 #pragma once
 
-// The Guardian spark-type, assertion-type and pairing tables, split out of guardian_push_builder.hpp
-// so the AGENT test suite can bind them to the agent's own parser without pulling in the server's
-// store and proto headers. This header is deliberately dependency-light (<array>, <string_view>
-// only) and must stay that way: tests/unit/test_guardian_spark_pairs_crosscheck.cpp includes it by
-// relative path from the agent test target. guardian_push_builder.hpp includes it, so every
-// existing user of these names keeps compiling unchanged.
+// The Guardian spark-type, assertion-type and pairing tables, split out of
+// guardian_push_builder.hpp so the AGENT test suite can bind them to the agent's own parser without
+// pulling in the server's store and proto headers. This header is deliberately dependency-light
+// (<array>, <string_view> only) and must stay that way:
+// tests/unit/test_guardian_spark_pairs_crosscheck.cpp includes it by relative path from the agent
+// test target. guardian_push_builder.hpp includes it, so every existing user of these names keeps
+// compiling unchanged.
 
 #include <array>
 #include <string_view>
@@ -22,16 +23,14 @@ namespace yuzu::server::guardian {
 // can no longer drift out of sync silently.
 //
 // What that cross-check does NOT bind (governance Gate 8 re-review,
-// architect + consistency-auditor): guardian_push_builder.hpp's guardian_guard_supported_on_platform
-// if-chain is a set of STRING LITERALS, not a lookup over this array —
-// adding a 4th entry here and to the schema catalog, with no corresponding
-// branch in that function, leaves the cross-check green while the actual
-// platform-support decision silently falls through to the Windows-only
-// default. test_guardian_push_builder.cpp's platform test pins this array's
-// entries against that function's literal branches directly (an
-// unrecognised entry there fails loudly); update BOTH tests, and this
-// function's branch, when adding a spark type — the schema-registry side is
-// guardian_schema_registry.cpp's build_catalog().
+// architect + consistency-auditor): guardian_push_builder.hpp's
+// guardian_guard_supported_on_platform if-chain is a set of STRING LITERALS, not a lookup over this
+// array — adding a 4th entry here and to the schema catalog, with no corresponding branch in that
+// function, leaves the cross-check green while the actual platform-support decision silently falls
+// through to the Windows-only default. test_guardian_push_builder.cpp's platform test pins this
+// array's entries against that function's literal branches directly (an unrecognised entry there
+// fails loudly); update BOTH tests, and this function's branch, when adding a spark type — the
+// schema-registry side is guardian_schema_registry.cpp's build_catalog().
 inline constexpr std::array<std::string_view, 3> kKnownGuardSparkTypes = {
     "registry-change", "file-change", "service-status-change"};
 
@@ -76,8 +75,8 @@ struct GuardSparkAssertionPair {
 // agent's Spark-bridge parser: it runs every spark type x assertion type through it and requires
 // the agent to accept the pair if and only if it is a row here. That test does NOT
 // reach the legacy engine's strings (`start_guard_for_rule_locked` arms real OS guards and is not
-// run by it), so the legacy side is bound only through that Spark-bridge test and by reading. Adding a
-// spark or assertion type means a row here too.
+// run by it), so the legacy side is bound only through that Spark-bridge test and by reading.
+// Adding a spark or assertion type means a row here too.
 inline constexpr std::array<GuardSparkAssertionPair, 5> kKnownGuardPairs = {{
     {"registry-change", "registry-value-equals"},
     {"file-change", "file-exists"},

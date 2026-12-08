@@ -2611,6 +2611,36 @@ TEST_CASE("dashboard guard create refuses a name over 256 bytes and stores nothi
     CHECK(rules->empty());
 }
 
+TEST_CASE("dashboard guard create and edit accept a name of exactly 256 bytes",
+          "[pg][guardian_routes][guard][create][update][sg5]") {
+    Harness h;
+    const std::string exact(256, 'n');
+    // A file-exists trigger needs only its two required params, so the create reaches the store.
+    auto created = h.sink.dispatch("POST",
+                                   "/fragments/guardian/guards?name=" + exact +
+                                       "&trigger_type=file-exists&file-exists__path=/etc/x"
+                                       "&file-exists__expected=present",
+                                   /*body=*/"", "application/x-www-form-urlencoded");
+    REQUIRE(created != nullptr);
+    CHECK(created->body.find("name must be at most 256 bytes") == std::string::npos);
+    auto rules = h.store->list_rules();
+    REQUIRE(rules.has_value());
+    REQUIRE(rules->size() == 1);
+    CHECK((*rules)[0].name == exact);
+
+    h.seed_guard("edit-me", "short");
+    const std::string exact_edit(256, 'e');
+    auto edited = h.sink.dispatch(
+        "POST", "/fragments/guardian/guard/edit-me/update?name=" + exact_edit + "&severity=low", "",
+        "application/x-www-form-urlencoded");
+    REQUIRE(edited != nullptr);
+    CHECK(edited->status == 200);
+    auto row = h.store->get_rule("edit-me");
+    REQUIRE(row.has_value());
+    REQUIRE(row->has_value());
+    CHECK((*row)->name == exact_edit);
+}
+
 TEST_CASE("dashboard guard edit: an over-long stored name stays editable, a new over-long name is refused",
           "[pg][guardian_routes][guard][update][sg5]") {
     Harness h;

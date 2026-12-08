@@ -7666,15 +7666,21 @@ TEST_CASE("MCP Guardian: create_guardian_rule refuses an unresolvable scope, an 
     };
     const auto before = ts.audit_log.size();
     int refusals = 0;
-    for (const auto& args : {nlohmann::json{{"scope_expr", "tag:env=prod"}},
-                             nlohmann::json{{"scope_expr", "ostyp != \"windows\""}},
-                             nlohmann::json{{"scope_expr", "NOT os == \"windows\""}},
-                             nlohmann::json{{"name", std::string(257, 'n')}},
-                             nlohmann::json{{"yaml_source", std::string(65537, 'y')}}}) {
+    namespace guardian = yuzu::server::guardian;
+    const std::vector<std::pair<nlohmann::json, std::string_view>> refused = {
+        {nlohmann::json{{"scope_expr", "tag:env=prod"}}, guardian::kRuleScopeExprInvalidText},
+        {nlohmann::json{{"scope_expr", "ostyp != \"windows\""}},
+         guardian::kRuleScopeExprInvalidText},
+        {nlohmann::json{{"scope_expr", "NOT os == \"windows\""}},
+         guardian::kRuleScopeExprInvalidText},
+        {nlohmann::json{{"name", std::string(257, 'n')}}, guardian::kRuleNameText},
+        {nlohmann::json{{"yaml_source", std::string(65537, 'y')}}, guardian::kRuleYamlSourceText}};
+    for (const auto& [args, text] : refused) {
         INFO(args.dump().substr(0, 80));
         auto b = create(args);
         REQUIRE(b.contains("error"));
         CHECK(b["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(b["error"]["message"] == std::string(text));
         ++refusals;
     }
     // A structured body whose assertion the spark does not arm with.
@@ -68245,7 +68251,7 @@ struct Sg5mCase {
 };
 
 const char* const kSg5mSpecTooBigText =
-    "the structured spark, assertion and remediation blocks must total at most 65536 bytes";
+    "the structured spark, assertion and remediation blocks are too large: the compact spec and its generated yaml_source may each be at most 65536 bytes";
 
 std::vector<Sg5mCase> sg5m_cases() {
     namespace g = yuzu::server::guardian;
