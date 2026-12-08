@@ -106,6 +106,7 @@
 #include "guardian_backend_fleet_tags.hpp" // yuzu.guardian_backend fleet gauge names + HELP (#2240)
 #include "guardian_baseline_fleet_tags.hpp" // Guardian baseline-persistence fleet gauge names + HELP (#5605)
 #include "guardian_health_fleet_tags.hpp" // Guardian M1 health-stream fleet gauge names + HELP (#2298 item 6d)
+#include "spark_file_verify_fleet_tags.hpp" // File verification count set gauge names + HELP (#7658)
 #include "guardian_io_ceiling_fleet_tags.hpp" // Guardian io-ceiling fleet gauge names + HELP (rung 9c PR-3)
 #include "guardian_journal_fleet_tags.hpp" // Guardian journal fleet gauge names + HELP (#2298)
 #include "instruction_definition_model.hpp" // #4029: shared row/detail/export builders
@@ -3581,6 +3582,15 @@ public:
                           detail::kGuardianSparkFaultReportingHelp, "gauge");
         metrics_.describe(detail::kGuardianSparkFaultTagRejectedGauge,
                           detail::kGuardianSparkFaultTagRejectedHelp, "gauge");
+        // #7658: the File mechanism's verification set (a count of agents per os) and its two
+        // `{os}` meta gauges, from the SAME table AgentHealthStore::recompute_metrics clears and
+        // publishes from, so a count cannot ship without HELP.
+        for (const auto& m : detail::kSparkFileVerifyRows)
+            metrics_.describe(m.gauge, m.help, "gauge");
+        metrics_.describe(detail::kSparkFileVerifyReportingGauge,
+                          detail::kSparkFileVerifyReportingHelp, "gauge");
+        metrics_.describe(detail::kSparkFileVerifyTagRejectedGauge,
+                          detail::kSparkFileVerifyTagRejectedHelp, "gauge");
         // rung 9c PR-3 arm-ledger fleet rollup (Decision 1). Registered from the
         // SAME table AgentHealthStore::recompute_metrics clears and publishes from
         // (guardian_arm_fleet_tags.hpp). RE-STATABLE gauges, not cumulative
