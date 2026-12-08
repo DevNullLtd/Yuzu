@@ -656,8 +656,10 @@ DexPerfParse parse_dex_perf_output_ex(const std::string& output) {
         if (line.starts_with("error|") && !valid_row) {
             // An `error|<text>` line after the schema is the device failing part-way, unless it is
             // wide enough AND every required cell is a valid number (a complete data row whose
-            // first cell happens to read `error`). Too short, or not parseable as a row, it is
-            // never counted as a torn row: the read answers a device error.
+            // first cell happens to read `error`; under the real schema `hour_ts` is column 0 and
+            // must be a number, so this escape only ever matters for the procperf read). Too
+            // short, or not parseable as a row, it is never counted as a torn row: the read
+            // answers a device error.
             info.state = DexEchoParseState::kDeviceError;
             info.device_error = device_error_text(line);
             out.clear();

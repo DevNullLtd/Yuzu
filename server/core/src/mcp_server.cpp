@@ -24058,8 +24058,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                      (polled.outcome == live::LiveOutcome::kDeviceFailed
                                           ? "device query failed (device text): "
                                           : "device reported an error (device text): ") +
-                                         yuzu::server::utf8_clean_clamp(polled.detail,
-                                                                        live::kLiveDetailMaxBytes),
+                                         yuzu::server::dex_clean_device_text(polled.detail,
+                                                                             live::kLiveDetailMaxBytes),
                                      "the device answered with a failure; retrying the same call "
                                      "is unlikely to change that",
                                      -1, cid, true, live::to_token(polled.outcome)),

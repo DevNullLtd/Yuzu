@@ -7741,6 +7741,35 @@ TEST_CASE("REST dex/devices/{id}/live: a device text cut inside a multi-byte cha
         CHECK(j["error"]["message"].get<std::string>() ==
               "device reported an error: " + std::string(199, 'a'));
     }
+    // The generic route cleans the device text exactly as the DEX twins do: C0 controls and the
+    // bidi override are dropped, not just made valid UTF-8.
+    SECTION("a failure row's error_detail carries no control or direction characters") {
+        RestGsHarness h(true, true, true, true, &pool);
+        StoredResponse r;
+        r.instruction_id = "os_info-live";
+        r.agent_id = "WS-1";
+        r.status = kStatusFatal;
+        r.error_detail = "bad\x1b[0m \xe2\x80\xae" "text";
+        h.resp_store->store(r);
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=uptime", "");
+        REQUIRE(res);
+        CHECK(res->status == 502);
+        CHECK(nlohmann::json::parse(res->body)["error"]["message"] == "device query failed: bad[0m text");
+    }
+    SECTION("an error| output line carries no control or direction characters") {
+        RestGsHarness h(true, true, true, true, &pool);
+        StoredResponse r;
+        r.instruction_id = "os_info-live";
+        r.agent_id = "WS-1";
+        r.status = kStatusSuccess;
+        r.output = "error|bad\x1b[0m \xe2\x80\xae" "text";
+        h.resp_store->store(r);
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=uptime", "");
+        REQUIRE(res);
+        CHECK(res->status == 502);
+        CHECK(nlohmann::json::parse(res->body)["error"]["message"] ==
+              "device reported an error: bad[0m text");
+    }
 }
 
 TEST_CASE("REST dex/devices/{id}/live: a chokepoint refusal is a dispatch_denied answer, never a "
@@ -12343,6 +12372,31 @@ TEST_CASE("REST dex perf-live and procperf-live: a device error and an unreadabl
             CHECK(dex_echo_count(h, r, "device_failed") == 1.0);
             CHECK(dex_echo_count(h, r, "ok") == 0.0);
             REQUIRE(h.audit_log.size() == 1); // the requested row alone
+            CHECK(h.audit_log[0].result == "requested");
+            CHECK(lease_returned(h));
+        }
+        DYNAMIC_SECTION(r.name << " device failure text carries no control or direction characters") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse chunk;
+            chunk.instruction_id = "echo-live";
+            chunk.agent_id = "WS-1";
+            chunk.status = 0;
+            chunk.output = "error|bad\x1b[0m \xe2\x80\xae" "text\n";
+            h.resp_store->store(chunk);
+            StoredResponse fin;
+            fin.instruction_id = "echo-live";
+            fin.agent_id = "WS-1";
+            fin.status = 2;
+            h.resp_store->store(fin);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            REQUIRE(res->status == 502);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "device_failed");
+            CHECK(j["error"]["message"] == "device query failed: bad[0m text");
+            REQUIRE(h.audit_log.size() == 1);
+            CHECK(h.audit_log[0].detail.find("bad") == std::string::npos); // device text never enters an audit row
         }
         DYNAMIC_SECTION(r.name << " device error text carries no control or direction characters") {
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};

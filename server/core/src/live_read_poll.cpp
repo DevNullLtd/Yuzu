@@ -30,8 +30,10 @@ std::string detail_of(std::string_view text) {
     return std::string(utf8_clamp_prefix(text, kLiveDetailMaxBytes));
 }
 
-/// The text after the first `error|` at the start of a line of `text`, cut at the end of that line
-/// (a trailing '\r' dropped). Empty when no line starts with `error|`.
+/// The text after the first NON-EMPTY `error|` at the start of a line of `text`, cut at the end of
+/// that line (a trailing '\r' dropped). An `error|` line with nothing after it is skipped and the
+/// scan goes on, so an empty first line does not hide the device's real words. Empty when no line
+/// qualifies. Mid-line occurrences never match.
 std::string_view first_error_line_text(std::string_view text) {
     constexpr std::string_view kPrefix = "error|";
     while (!text.empty()) {
@@ -41,7 +43,8 @@ std::string_view first_error_line_text(std::string_view text) {
             line.remove_prefix(kPrefix.size());
             if (!line.empty() && line.back() == '\r')
                 line.remove_suffix(1);
-            return line;
+            if (!line.empty())
+                return line;
         }
         if (nl == std::string_view::npos)
             break;
@@ -96,21 +99,39 @@ LiveRowsVerdict reduce_rows(std::span<const StoredResponse> rows, std::string_vi
         v.outcome = LiveOutcome::kDeviceFailed;
         // The agent reports a plugin failure by writing `error|<text>` to the output and returning
         // non-zero, which the frame mapping makes a FAILURE frame with no `error` field. With no
-        // failure text, the device's own words are the first `error|` line of the output (rows in
-        // ingest order, then the head chunk the store's cut may have dropped), so the answer does
-        // not read as an empty reason. A failure that has text keeps it; nothing else changes.
-        if (failure_text.empty()) {
+        // failure text, the device's own words are the first non-empty `error|` line, searched in
+        // this order and the first hit wins:
+        //   1. the true head chunk from the facts, ONLY when the store's cut dropped the oldest
+        //      rows (the head is the device's first words; a later surviving chunk must not beat it);
+        //   2. the output of the terminal (status >= 2) rows, so an earlier chunk of data that
+        //      happens to start a line with `error|` (an application named `error`) cannot win;
+        //   3. every row's output in ingest order;
+        //   4. the head chunk from the facts, when the cut did not apply.
+        // A failure that has text keeps it; nothing else changes. The text is clamped as a view, so
+        // a huge line is never copied whole.
+        std::string_view device_text;
+        const bool head_first = facts != nullptr && rows_cut;
+        if (failure_text.empty() && head_first)
+            device_text = first_error_line_text(facts->head_output);
+        if (failure_text.empty() && device_text.empty()) {
             for (const auto* r : mine) {
-                const auto text = first_error_line_text(r->output);
-                if (!text.empty()) {
-                    failure_text.assign(text);
+                if (r->status < 2)
+                    continue;
+                device_text = first_error_line_text(r->output);
+                if (!device_text.empty())
                     break;
-                }
             }
-            if (failure_text.empty() && facts != nullptr)
-                failure_text.assign(first_error_line_text(facts->head_output));
         }
-        v.detail = detail_of(failure_text);
+        if (failure_text.empty() && device_text.empty()) {
+            for (const auto* r : mine) {
+                device_text = first_error_line_text(r->output);
+                if (!device_text.empty())
+                    break;
+            }
+        }
+        if (failure_text.empty() && device_text.empty() && facts != nullptr && !head_first)
+            device_text = first_error_line_text(facts->head_output);
+        v.detail = failure_text.empty() ? detail_of(device_text) : detail_of(failure_text);
         return v;
     }
 

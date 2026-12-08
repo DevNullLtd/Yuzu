@@ -15618,6 +15618,21 @@ TEST_CASE("MCP get_device_live: a device failure text cut inside a multi-byte ch
           "device query failed (device text): " + std::string(199, 'a'));
 }
 
+// The generic read cleans the device text as the DEX twins do: controls and the bidi override are
+// dropped, not just made valid UTF-8.
+TEST_CASE("MCP get_device_live: a device failure text carries no control or direction characters",
+          "[pg][mcp][integration][live][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    LiveMcpFixture f{db.dsn()};
+    f.put_row("live-cmd-1", "WS-1", 2, "", "bad\x1b[0m \xe2\x80\xae" "text");
+    f.start();
+    auto res = f.call("WS-1", "uptime");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body, nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(body.is_discarded());
+    CHECK(body["error"]["message"].get<std::string>() == "device query failed (device text): bad[0m text");
+}
+
 // CS-1 (c): a read that was ADMITTED before the drain began is allowed to finish: the drain waits
 // for it, and `draining` alone never aborts a poll (only the budget closing does).
 TEST_CASE("MCP get_device_live: a drain that begins while a read is held lets that read answer (CS-1)",
@@ -68064,6 +68079,15 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: a device error and an u
             CHECK(mcp_dex_count(f.metrics, t, "device_failed") == 1.0);
             CHECK(mcp_dex_count(f.metrics, t, "ok") == 0.0);
             CHECK(dex_domain_rows(f.ts) == std::vector<std::string>{dex_requested(t)});
+        }
+        SECTION(std::string(t.read) + ": a device failure text carries no control or direction characters") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 0, "error|bad\x1b[0m \xe2\x80\xae" "text\n", {}, 100);
+            f.put_row("live-cmd-1", "WS-1", 2, "", {}, 101);
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["message"] == "device query failed (device text): bad[0m text");
+            CHECK(err["data"]["reason"] == "device_failed");
         }
         // The poll catches an error line only at the head of the output; every other shape is the
         // builder's verdict, and it must be the same tool error carrying the same device text.

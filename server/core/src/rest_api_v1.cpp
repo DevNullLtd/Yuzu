@@ -59,7 +59,6 @@
                                      // response query/aggregate/export row builders
 #include "forensics_read_audit.hpp" // #4990: response.forensics.read (separately countable usage-class read)
 #include "live_gauge_mirror.hpp" // LiveGaugeMirror: the yuzu_server_live_in_flight mirror (shared with MCP)
-#include "utf8_clamp.hpp"        // utf8_clean_clamp: untrusted device text on an error envelope
 #include "response_export_metrics.hpp"
 #include "response_query_params.hpp" // #4644/#4703: strict numeric params + export byte cap
 #include "execution_statistics_model.hpp" // #2146 Batch B3: shared execution/fleet statistics builders
@@ -21743,13 +21742,14 @@ void RestApiV1::register_routes(
             }
             case live::LiveOutcome::kDeviceFailed:
                 answer(502,
-                       "device query failed: " + utf8_clean_clamp(polled.detail, live::kLiveDetailMaxBytes),
+                       "device query failed: " +
+                           yuzu::server::dex_clean_device_text(polled.detail, live::kLiveDetailMaxBytes),
                        std::nullopt, "");
                 return;
             case live::LiveOutcome::kDeviceError:
                 answer(502,
                        "device reported an error: " +
-                           utf8_clean_clamp(polled.detail, live::kLiveDetailMaxBytes),
+                           yuzu::server::dex_clean_device_text(polled.detail, live::kLiveDetailMaxBytes),
                        std::nullopt, "");
                 return;
             case live::LiveOutcome::kOutputTooLarge:

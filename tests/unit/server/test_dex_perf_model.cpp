@@ -2009,7 +2009,9 @@ TEST_CASE("parsers: a late error| line is a device error even when it is as wide
         int n = 0;
         for (const std::string tail : {"error|x|y|z|1|2|3|4\n", "error|10|1|5|5|100|100|bad\n",
                                        "error|10|1|5|5|100|100\n", // seven cells: too short
-                                       "error|a|b|c|d|e|f|g|h\n"}) {
+                                       "error|a|b|c|d|e|f|g|h\n",
+                                       // every cell numeric, but the working set is over the sanity cap
+                                       "error|10|1|5|5|99999999999999999|99999999999999999|1\n"}) {
             DYNAMIC_SECTION("procperf tail " << n++) {
                 const auto parsed = parse_dex_procperf_output_ex(
                     kProcHdr + "a.exe|10|1|5|5|100|100|1\n" + tail);
