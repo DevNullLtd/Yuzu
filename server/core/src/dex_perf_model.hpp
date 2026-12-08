@@ -318,8 +318,10 @@ std::vector<DexPerfPoint> parse_dex_perf_output(const std::string& output);
 /// function is `.rows` of this one. Rows with one `hour_ts` keep the order the device sent them in.
 /// Bounded work on any input: a line over 4096 bytes is counted and skipped without being split, and
 /// the parser stops once 10000 lines have been skipped (`row_cap_hit` says data was left unread).
-/// An `error|<text>` line is a device error wherever it sits, except a full-width row whose first
-/// cell happens to be `error`; a device error leaves `rows` empty.
+/// An `error|<text>` line is a device error wherever it sits, unless it is wide enough AND every
+/// required cell passes the row validation (a complete data row whose first cell happens to read
+/// `error`); a line that starts `error|` and does not parse as a row is never a skipped row. A
+/// device error leaves `rows` empty.
 struct DexPerfParse {
     std::vector<DexPerfPoint> rows;
     DexEchoParseInfo info;

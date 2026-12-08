@@ -643,15 +643,27 @@ DexPerfParse parse_dex_perf_output_ex(const std::string& output) {
         }
         const auto cells = split_pipe(line);
         const int need = (std::max)({col_ts, col_cpu, col_mem, col_rlat, col_wlat});
-        if (static_cast<int>(cells.size()) <= need) {
-            if (line.starts_with("error|")) {
-                // an `error|<text>` line after the schema is too short to be a row: the device
-                // failed part-way. (A full-width row whose first cell is `error` is a row.)
-                info.state = DexEchoParseState::kDeviceError;
-                info.device_error = device_error_text(line);
-                out.clear();
-                return res;
-            }
+        const bool wide = static_cast<int>(cells.size()) > need;
+        std::optional<double> ts, cpu, mem, rl, wl;
+        if (wide) {
+            ts = cell_double(cells[static_cast<std::size_t>(col_ts)]);
+            cpu = cell_double(cells[static_cast<std::size_t>(col_cpu)]);
+            mem = cell_double(cells[static_cast<std::size_t>(col_mem)]);
+            rl = cell_double(cells[static_cast<std::size_t>(col_rlat)]);
+            wl = cell_double(cells[static_cast<std::size_t>(col_wlat)]);
+        }
+        const bool valid_row = wide && ts && cpu && mem && rl && wl;
+        if (line.starts_with("error|") && !valid_row) {
+            // An `error|<text>` line after the schema is the device failing part-way, unless it is
+            // wide enough AND every required cell is a valid number (a complete data row whose
+            // first cell happens to read `error`). Too short, or not parseable as a row, it is
+            // never counted as a torn row: the read answers a device error.
+            info.state = DexEchoParseState::kDeviceError;
+            info.device_error = device_error_text(line);
+            out.clear();
+            return res;
+        }
+        if (!wide) {
             // trailer ("__total__|N") or a torn row
             if (!is_trailer_line(line) && skip_line()) {
                 stopped_on_skips = remainder_has_data(output, pos);
@@ -659,12 +671,7 @@ DexPerfParse parse_dex_perf_output_ex(const std::string& output) {
             }
             continue;
         }
-        const auto ts = cell_double(cells[static_cast<std::size_t>(col_ts)]);
-        const auto cpu = cell_double(cells[static_cast<std::size_t>(col_cpu)]);
-        const auto mem = cell_double(cells[static_cast<std::size_t>(col_mem)]);
-        const auto rl = cell_double(cells[static_cast<std::size_t>(col_rlat)]);
-        const auto wl = cell_double(cells[static_cast<std::size_t>(col_wlat)]);
-        if (!ts || !cpu || !mem || !rl || !wl) {
+        if (!valid_row) {
             if (skip_line()) {
                 stopped_on_skips = remainder_has_data(output, pos);
                 break;
@@ -768,36 +775,43 @@ DexProcPerfParse parse_dex_procperf_output_ex(const std::string& output) {
         const auto cells = split_pipe(line);
         const int need = (std::max)({col_name, col_samples, col_inst, col_cpu_avg, col_cpu_max,
                                      col_ws_avg, col_ws_max, col_hours});
-        if (static_cast<int>(cells.size()) <= need) {
-            if (line.starts_with("error|")) {
-                // an `error|<text>` line after the schema is too short to be a row: the device
-                // failed part-way. (A full-width row whose first cell is `error` is a row.)
-                info.state = DexEchoParseState::kDeviceError;
-                info.device_error = device_error_text(line);
-                out.clear();
-                return res;
+        const bool wide = static_cast<int>(cells.size()) > need;
+        std::string_view name;
+        bool keep = false;
+        std::optional<double> samples, inst, cpu_avg, cpu_max, ws_avg, ws_max, hours;
+        if (wide) {
+            name = cells[static_cast<std::size_t>(col_name)];
+            keep = !(name.empty() || name.size() > 256); // a forged/torn name cell must not render
+            if (keep) {
+                samples = cell_double(cells[static_cast<std::size_t>(col_samples)]);
+                inst = cell_double(cells[static_cast<std::size_t>(col_inst)]);
+                cpu_avg = cell_double(cells[static_cast<std::size_t>(col_cpu_avg)]);
+                cpu_max = cell_double(cells[static_cast<std::size_t>(col_cpu_max)]);
+                ws_avg = cell_double(cells[static_cast<std::size_t>(col_ws_avg)]);
+                ws_max = cell_double(cells[static_cast<std::size_t>(col_ws_max)]);
+                hours = cell_double(cells[static_cast<std::size_t>(col_hours)]);
+                keep = samples && inst && cpu_avg && cpu_max && ws_avg && ws_max && hours &&
+                       // a forged working-set claim rejects the row
+                       *ws_avg <= kMaxSaneWsBytes && *ws_max <= kMaxSaneWsBytes;
             }
+        }
+        if (line.starts_with("error|") && !keep) {
+            // An `error|<text>` line after the schema is the device failing part-way, unless it is
+            // wide enough AND passes the full row validation (a complete data row for an
+            // application named `error`). Too short, or not parseable as a row, it is never
+            // counted as a torn row: the read answers a device error.
+            info.state = DexEchoParseState::kDeviceError;
+            info.device_error = device_error_text(line);
+            out.clear();
+            return res;
+        }
+        if (!wide) {
             // trailer ("__total__|N") or a torn row
             if (!is_trailer_line(line) && skip_line()) {
                 stopped_on_skips = remainder_has_data(output, pos);
                 break;
             }
             continue;
-        }
-        const auto name = cells[static_cast<std::size_t>(col_name)];
-        bool keep = !(name.empty() || name.size() > 256); // a forged/torn name cell must not render
-        std::optional<double> samples, inst, cpu_avg, cpu_max, ws_avg, ws_max, hours;
-        if (keep) {
-            samples = cell_double(cells[static_cast<std::size_t>(col_samples)]);
-            inst = cell_double(cells[static_cast<std::size_t>(col_inst)]);
-            cpu_avg = cell_double(cells[static_cast<std::size_t>(col_cpu_avg)]);
-            cpu_max = cell_double(cells[static_cast<std::size_t>(col_cpu_max)]);
-            ws_avg = cell_double(cells[static_cast<std::size_t>(col_ws_avg)]);
-            ws_max = cell_double(cells[static_cast<std::size_t>(col_ws_max)]);
-            hours = cell_double(cells[static_cast<std::size_t>(col_hours)]);
-            keep = samples && inst && cpu_avg && cpu_max && ws_avg && ws_max && hours &&
-                   // a forged working-set claim rejects the row
-                   *ws_avg <= kMaxSaneWsBytes && *ws_max <= kMaxSaneWsBytes;
         }
         if (!keep) {
             if (skip_line()) {

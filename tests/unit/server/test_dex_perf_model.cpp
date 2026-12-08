@@ -1988,7 +1988,64 @@ TEST_CASE("parsers: an error| line is a device error before or after the schema 
     }
 }
 
-TEST_CASE("procperf parser: a full-width row whose first cell is error is a row, not a device error",
+TEST_CASE("parsers: a late error| line is a device error even when it is as wide as a row, unless it parses as one",
+          "[dex][perf][procperf][parse][error]") {
+    SECTION("perf: error| lines of every width after good rows are a device error, never a skipped row") {
+        int n = 0;
+        for (const std::string tail : {"error|a|b|c|d\n",         // exactly five cells, none numeric
+                                       "error|a|b|c|d|e|f\n",     // wider than the schema
+                                       "error|1|2|3|4\n",         // numeric tail, first cell is the word
+                                       "error|a|b\n", "error|\n", "error|late"}) {
+            DYNAMIC_SECTION("perf tail " << n++) {
+                const auto parsed = parse_dex_perf_output_ex(kPerfHdr + "3600|1|2|3|4\n" + tail);
+                CHECK(parsed.info.state == DexEchoParseState::kDeviceError);
+                CHECK(parsed.rows.empty());
+                CHECK(parsed.info.skipped_rows == 0);
+                CHECK(dex_device_perf_json(parsed, {}).at("status") == "device_error");
+            }
+        }
+    }
+    SECTION("procperf: an eight-cell error| line that does not parse numerically is a device error") {
+        int n = 0;
+        for (const std::string tail : {"error|x|y|z|1|2|3|4\n", "error|10|1|5|5|100|100|bad\n",
+                                       "error|10|1|5|5|100|100\n", // seven cells: too short
+                                       "error|a|b|c|d|e|f|g|h\n"}) {
+            DYNAMIC_SECTION("procperf tail " << n++) {
+                const auto parsed = parse_dex_procperf_output_ex(
+                    kProcHdr + "a.exe|10|1|5|5|100|100|1\n" + tail);
+                CHECK(parsed.info.state == DexEchoParseState::kDeviceError);
+                CHECK(parsed.rows.empty());
+                CHECK(parsed.info.skipped_rows == 0);
+                CHECK(dex_device_procperf_json(parsed, {}).at("status") == "device_error");
+            }
+        }
+    }
+    SECTION("procperf: an application named error with valid numbers stays a row, beside others") {
+        const auto parsed = parse_dex_procperf_output_ex(
+            kProcHdr + "a.exe|10|1|5|5|100|100|1\nerror|10|1|5|5|100|100|1\nb.exe|10|1|5|5|100|100|1\n");
+        CHECK(parsed.info.state == DexEchoParseState::kOk);
+        CHECK(parsed.rows.size() == 3);
+        CHECK(parsed.info.skipped_rows == 0);
+    }
+    SECTION("a non-error torn row is still skipped and counted, not a device error") {
+        const auto perf = parse_dex_perf_output_ex(kPerfHdr + "3600|1|2|3|4\nbad|a|b|c|d\n7200|1|2|3|4\n");
+        CHECK(perf.info.state == DexEchoParseState::kOk);
+        CHECK(perf.rows.size() == 2);
+        CHECK(perf.info.skipped_rows == 1);
+        const auto proc = parse_dex_procperf_output_ex(kProcHdr + "a.exe|10|1|5|5|100|100|1\nb.exe|x|y|z|1|2|3|4\n");
+        CHECK(proc.info.state == DexEchoParseState::kOk);
+        CHECK(proc.rows.size() == 1);
+        CHECK(proc.info.skipped_rows == 1);
+    }
+    SECTION("error| before the schema line and a too-short line keep their device-error answer") {
+        CHECK(parse_dex_perf_output_ex("error|before").info.state == DexEchoParseState::kDeviceError);
+        CHECK(parse_dex_procperf_output_ex("error|before").info.state == DexEchoParseState::kDeviceError);
+        CHECK(parse_dex_perf_output_ex(kPerfHdr + "error|x").info.state == DexEchoParseState::kDeviceError);
+        CHECK(parse_dex_procperf_output_ex(kProcHdr + "error|x").info.state == DexEchoParseState::kDeviceError);
+    }
+}
+
+TEST_CASE("procperf parser: a full-width row whose first cell is error and parses as a row is a row, not a device error",
           "[dex][procperf][parse][error]") {
     const auto parsed = parse_dex_procperf_output_ex(kProcHdr + "error|10|1|5|5|100|100|1\n");
     CHECK(parsed.info.state == DexEchoParseState::kOk);
