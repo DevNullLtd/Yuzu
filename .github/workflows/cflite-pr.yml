@@ -20,8 +20,9 @@ on:
     # Only fuzz PRs that can change fuzzed behavior. The harnesses compile
     # first-party C++ directly (no meson/vcpkg), and their entire compile
     # closure is the parser families below (under server/core/src/, agents/shared/ and the
-    # component_inventory ZIP reader) plus tests/fuzz/ itself -
-    # nothing in sdk/, proto/, the rest of agents/ or the rest of server/
+    # component_inventory ZIP reader) plus tests/fuzz/ itself and the one
+    # SDK header the session wire header includes (sdk/include/yuzu/plugin.h) -
+    # nothing else in sdk/, proto/, the rest of agents/ or the rest of server/
     # reaches them. Family globs (not exact files) so a sibling header/impl added
     # to a family stays covered. KEEP IN SYNC with BOTH
     # .clusterfuzzlite/build.sh's inputs AND cflite-batch.yml's identical
@@ -44,6 +45,7 @@ on:
       - 'agents/shared/fs_walk*'
       - 'agents/shared/base64*'
       - 'agents/shared/wire_utf8*'
+      - 'agents/shared/session_bridge_wire*'
       - 'agents/shared/sha256*'
       - 'agents/shared/hmac_sha256*'
       - 'agents/shared/sealed_token*'
@@ -60,6 +62,8 @@ on:
       - 'server/core/src/guardian_rule_spec*'
       - 'server/core/src/guardian_resilience_schema*'
       - 'server/core/src/guardian_schema_registry*'
+      - 'server/core/src/result_parsing*'
+      - 'sdk/include/yuzu/plugin.h'
       - 'agents/shared/zip_directory*'
       - 'agents/plugins/component_inventory/src/component_native_parsers*'
       - 'agents/shared/binary_header_*'

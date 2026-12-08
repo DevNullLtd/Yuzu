@@ -34,7 +34,7 @@ the properties the threat model depends on:
      with every test green.
  11. The agent wipes the bag the moment the plugin call returns, on every way out: in agent.cpp one
      `const WipeCommandSecretsOnExit wipe_secrets{secrets};` is declared before the
-     `std::optional<ScopedCommandSecrets> secret_scope;` and before `target->execute(`, the block it
+     `std::optional<ScopedCommandSecrets> secret_scope;` and before `route_execute(target,` (the one daemon call of a plugin's `execute`, which may hand a session action to the user-session bridge), the block it
      guards closes before `ctx_impl.flush_output();`, and no hand `secrets->wipe()` remains. No unit
      test reaches `execute_command_task`, so deleting the guard would leave every test green.
 
@@ -255,13 +255,13 @@ def problems(files):
     # run after the flush and the response writes
     guard = "{ const WipeCommandSecretsOnExit wipe_secrets{secrets};"
     scope = "std::optional<ScopedCommandSecrets> secret_scope;"
-    execute = agent.find("target->execute(")
+    execute = agent.find("route_execute(target,")
     closes = re.search(r"rc = 1; \} \} ctx_impl\.flush_output\(\);", agent)
     if (agent.count(guard) != 1 or agent.count(scope) != 1 or execute < 0
             or not agent.find(guard) < agent.find(scope) < execute
             or not closes or closes.start() < execute or "secrets->wipe()" in agent):
         out.append("11: agent.cpp must open the plugin-call block with `{ const WipeCommandSecretsOnExit wipe_secrets{secrets};` "
-                   "once, before `std::optional<ScopedCommandSecrets> secret_scope;` and target->execute(, close "
+                   "once, before `std::optional<ScopedCommandSecrets> secret_scope;` and route_execute(target,, close "
                    "its block before ctx_impl.flush_output(), and hold no hand `secrets->wipe()`")
     return out
 
