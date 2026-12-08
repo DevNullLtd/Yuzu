@@ -1160,20 +1160,20 @@ TEST_CASE("openapi_spec_json(): the file search job operations are typed, closed
 
     // The three paths and methods exist, with their operationIds, and nothing else under them.
     REQUIRE(paths.contains("/file-search/jobs"));
-    REQUIRE(paths.contains("/file-search/jobs/{job_id}"));
-    REQUIRE(paths.contains("/file-search/jobs/{job_id}/cancel"));
+    REQUIRE(paths.contains("/file-search/jobs/{id}"));
+    REQUIRE(paths.contains("/file-search/jobs/{id}/cancel"));
     CHECK(paths["/file-search/jobs"].size() == 1);
-    CHECK(paths["/file-search/jobs/{job_id}"].size() == 1);
-    CHECK(paths["/file-search/jobs/{job_id}/cancel"].size() == 1);
+    CHECK(paths["/file-search/jobs/{id}"].size() == 1);
+    CHECK(paths["/file-search/jobs/{id}/cancel"].size() == 1);
     REQUIRE(paths["/file-search/jobs"].contains("post"));
-    REQUIRE(paths["/file-search/jobs/{job_id}"].contains("get"));
-    REQUIRE(paths["/file-search/jobs/{job_id}/cancel"].contains("post"));
+    REQUIRE(paths["/file-search/jobs/{id}"].contains("get"));
+    REQUIRE(paths["/file-search/jobs/{id}/cancel"].contains("post"));
     const auto& create = paths["/file-search/jobs"]["post"];
-    const auto& status = paths["/file-search/jobs/{job_id}"]["get"];
-    const auto& cancel = paths["/file-search/jobs/{job_id}/cancel"]["post"];
+    const auto& status = paths["/file-search/jobs/{id}"]["get"];
+    const auto& cancel = paths["/file-search/jobs/{id}/cancel"]["post"];
     CHECK(create["operationId"] == "postFileSearchJobs");
-    CHECK(status["operationId"] == "getFileSearchJobById");
-    CHECK(cancel["operationId"] == "postFileSearchJobCancel");
+    CHECK(status["operationId"] == "getFileSearchJobsById");
+    CHECK(cancel["operationId"] == "postFileSearchJobsByIdCancel");
 
     // The create request is closed and bounded, in the schema and not in prose alone.
     const auto& body = create["requestBody"]["content"]["application/json"]["schema"];
@@ -2621,7 +2621,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"9f9f0f9f64b8d315\"";
+    static const std::string kOperationIdChecksum = "\"62632933d2c187d7\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -3438,10 +3438,10 @@ TEST_CASE("openapi documents: the response status set of the hand-checked operat
         // one answer); 411, 413 and 415 (the pre-routing stage answers a GET that frames a body, or
         // carries a Content-Encoding, under the same class); 500 (an unknown token); 503 (a store
         // fault, never zero counts). A GET has no 400 and no 429.
-        {"/file-search/jobs/{job_id}", "get", {"200", "401", "403", "404", "411", "413", "415", "500", "503"}},
+        {"/file-search/jobs/{id}", "get", {"200", "401", "403", "404", "411", "413", "415", "500", "503"}},
         // sink.Post(.../jobs/([A-Za-z0-9_-]{1,128})/cancel): 200 (changed or not); 401; 403; 404; 411
         // (a POST with no Content-Length), 413 and 415 (the same stage); 500 (an unknown token); 503.
-        {"/file-search/jobs/{job_id}/cancel", "post", {"200", "401", "403", "404", "411", "413", "415", "500", "503"}},
+        {"/file-search/jobs/{id}/cancel", "post", {"200", "401", "403", "404", "411", "413", "415", "500", "503"}},
         // register_routes(): sink.Post("/api/v1/quarantine"): 201; 400 (body, whitelist, dispatch
         // check cannot classify); 401 (auth_fn); 403 (scoped gate, dispatch check); 500 (gate or
         // authorizer not wired); 503 (store not open, store fault, attempt audit unavailable).
