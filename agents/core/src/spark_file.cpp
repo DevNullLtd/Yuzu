@@ -1037,13 +1037,17 @@ struct FilePassWork {
         DetachedLaunch status{DetachedLaunch::LaunchFailed};
         std::optional<DetachedCall<FileProbeResult>> call;
         /// An identity verification (launched on verify_lane_, `gen` is the
-        /// watch's verify_gen), not a discovery probe. Deliberately the LAST
-        /// member: every discovery staging site aggregate-initialises the first
-        /// five positionally.
+        /// watch's verify_gen), not a discovery probe. Placed after the first five
+        /// members because every discovery staging site aggregate-initialises those
+        /// five positionally; `rearm` and `sentinel` follow for the same reason.
         bool verify{false};
         /// A standalone sentinel re-arm (launched on rearm_lane_, `gen` is the watch's
         /// sentinel_gen). After `verify`, for the same positional-initialisation reason.
         bool rearm{false};
+        /// An identity verification staged for sentinel debt rather than periodically (only
+        /// meaningful with `verify`). Recorded at staging so reconcile counts the launch in its
+        /// own class even when its watch was removed or restaged before reconcile (#7658).
+        bool sentinel{false};
     };
     struct Notice {
         enum class Kind : std::uint8_t { Emit, Fault } kind{Kind::Emit};
@@ -2462,7 +2466,9 @@ private:
         job.sentinel_open_hook = sentinel_open_hook_;
         w.verify_gen = ++gen_;
         work.probe_launches.push_back({std::move(dirkey_copy), w.verify_gen, std::move(job),
-                                       DetachedLaunch::LaunchFailed, std::nullopt, true});
+                                       DetachedLaunch::LaunchFailed, std::nullopt,
+                                       /*verify=*/true, /*rearm=*/false,
+                                       /*sentinel=*/for_sentinel_debt});
     }
 
     /// Consume a finished verification, if any. Same resets the could-not-decide
@@ -4904,9 +4910,11 @@ private:
                 // test of "verification off" asserts this stays 0 (it cannot rely on the
                 // verify hook alone, because the launch returns before the worker runs).
                 // A check staged for sentinel debt is counted apart, so verify_launched keeps
-                // meaning "periodic" (it stays 0 with the periodic check off).
+                // meaning "periodic" (it stays 0 with the periodic check off). The class is the
+                // one recorded at staging (pl.sentinel), so a launch whose watch was removed or
+                // restaged before this point is still counted in its own class (#7658).
                 const bool current = vw && vw->verify_gen == pl.gen;
-                (current && vw->verify_is_sentinel ? sentinel_verify_launched_ : verify_launched_)
+                (pl.sentinel ? sentinel_verify_launched_ : verify_launched_)
                     .fetch_add(1, std::memory_order_relaxed);
                 if (current && !vw->verify_call && verify_eligible(*vw) && !vw->path_lost) {
                     vw->verify_call = std::move(pl.call);
