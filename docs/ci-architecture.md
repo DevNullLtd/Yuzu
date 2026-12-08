@@ -1762,7 +1762,8 @@ once (a script or action it runs is not counted): release tags move only through
 `image-publish.sh tag`. Every workflow must set top-level `permissions:`. Every job whose token gets
 `packages: write` must be a gated release job or listed as not a release image, so the workflow
 token's registry write cannot reach an unlisted job; this is a step towards #8224, whose runtime
-guard on registry write credentials is still open.
+guard on registry write credentials, and stricter rule that only gated jobs hold `packages: write`,
+are still open.
 
 The checks read text, so some things are not seen: a push assembled at run time (an `eval`, a
 command read from a file) or inside a remote action; a tag call or retag tool reached through a
