@@ -1193,6 +1193,63 @@ TEST_CASE("GuaranteedStateStore: update_rule with an expected row keeps not-foun
     CHECK(store.update_rule(disabled, &legacy).has_value());
 }
 
+// #8952 G10-cpps-5: the SQL size probe and `rule_push_cost_bytes` agree to the byte. The last rule
+// is sized, with multibyte text (octet and character counts differ), so its C++ cost is exactly
+// the room left: it is accepted, and one more byte of spec is refused. A SQL formula that drifted
+// from the C++ one moves this edge.
+TEST_CASE("GuaranteedStateStore: the SQL push-size probe agrees with rule_push_cost_bytes at the "
+          "edge",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    const std::string big(65536, 'x');
+    for (int i = 0; i < 80; ++i) {
+        auto r = make_rule("fill-" + std::to_string(i), "fill-name-" + std::to_string(i));
+        r.spec_json = big;
+        if (!store.create_rule(r).has_value())
+            break;
+    }
+    std::size_t others = 0;
+    const auto all = store.list_rules();
+    REQUIRE(all.has_value());
+    for (const auto& r : *all)
+        if (r.enabled)
+            others += rule_push_cost_bytes(r);
+    REQUIRE(others < kGuardianPushMaxBytes);
+    const std::size_t room = kGuardianPushMaxBytes - others;
+
+    // The text of `n` bytes: two-byte characters, plus one ASCII byte when n is odd.
+    const auto text_of = [](std::size_t n) {
+        std::string t;
+        for (std::size_t i = 0; i + 1 < n; i += 2)
+            t += "\xC3\xA9";
+        if (n % 2)
+            t += 'a';
+        return t;
+    };
+    auto edge = make_rule("edge-1", "edge-name-1");
+    std::size_t fit = 0;
+    for (std::size_t n = 1; n < 200000; ++n) {
+        edge.spec_json = text_of(n);
+        if (rule_push_cost_bytes(edge) > room)
+            break;
+        fit = n;
+    }
+    REQUIRE(fit > 0);
+    // One byte more of spec is over the limit: refused, and nothing stored.
+    auto over = make_rule("edge-2", "edge-name-2"); // same id and name lengths as `edge`
+    over.spec_json = text_of(fit + 1);
+    REQUIRE(rule_push_cost_bytes(over) > room);
+    auto refused = store.create_rule(over);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("push size limit") != std::string::npos);
+    // The largest rule that still fits is accepted.
+    edge.spec_json = text_of(fit);
+    CHECK(store.create_rule(edge).has_value());
+}
+
 // #8952 D-up-6: the stored rules are bounded in total, so no agent's push can outgrow what an agent
 // receives. An estimate (the real size is checked at send time), refusing growth only.
 TEST_CASE("GuaranteedStateStore: the total push cost of the stored rules is bounded; shrinking "

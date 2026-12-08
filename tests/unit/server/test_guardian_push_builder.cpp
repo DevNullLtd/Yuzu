@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <nlohmann/json.hpp>
+
 #include <chrono>
 #include <functional>
 #include <string>
@@ -1515,4 +1517,32 @@ TEST_CASE("build_agent_push: an enabled rule no agent can arm is delivered and c
                           {{"reason", "no_structured_spec"}}).value() == 1.0);
     CHECK(metrics.counter("yuzu_guardian_push_rule_unarmable_total",
                           {{"reason", "unarmable_spec"}}).value() == 1.0);
+}
+
+// #8952 G10-up-6: the create-time estimate (`rule_push_cost_bytes`) must not fall below the real
+// serialized size, or the size gate at create would admit a set the send-time check withholds.
+// Checked over rules of different shapes, from a bare spec to a many-parameter one.
+TEST_CASE("rule_push_cost_bytes: the estimate is at least the serialized size of the push it "
+          "describes",
+          "[guardian_push_builder][sg5]") {
+    for (const int params : {0, 1, 8, 64, 512}) {
+        std::vector<GuaranteedStateRuleRow> rules;
+        for (int i = 0; i < 6; ++i) {
+            auto r = row("rule-" + std::to_string(i), "", i % 2 ? "tag:a" : "");
+            nlohmann::json spec = nlohmann::json::parse(r.spec_json);
+            for (int p = 0; p < params; ++p)
+                spec["spark"]["params"]["k" + std::to_string(p)] = "v" + std::to_string(p);
+            r.spec_json = spec.dump();
+            r.name = "a rule name of ordinary length number " + std::to_string(i);
+            rules.push_back(std::move(r));
+        }
+        std::size_t estimate = 0;
+        for (const auto& r : rules)
+            estimate += rule_push_cost_bytes(r);
+        auto push = guardian::build_agent_push(rules, "windows", always_in_scope,
+                                               /*full_sync=*/true, /*generation=*/1);
+        REQUIRE(push.rules_size() == static_cast<int>(rules.size()));
+        INFO("params per rule: " << params);
+        CHECK(push.ByteSizeLong() <= estimate);
+    }
 }

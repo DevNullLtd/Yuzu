@@ -2078,8 +2078,13 @@ static const ToolDef kTools[] = {
      "type the schemas route does not publish or a pair that cannot be armed together, or a "
      "`scope` argument (not accepted: use scope_expr) is refused with -32602 and nothing is "
      "stored; each writes one denied audit row, except a rule_id that is not a JSON string on "
-     "update and an update of a rule that does not exist (no row). Every length in this "
-     "description is in bytes, not characters. ",
+     "update and an update of a rule that does not exist (no row). Defaults when omitted: "
+     "enforcement_mode enforce, os_target every OS, scope_expr every agent of the os_target, so a "
+     "create with only rule_id, name and a structured Guard arms an enforcing rule for the whole "
+     "fleet. A write bumps the policy generation, and one that would take the enabled rules past "
+     "the 3670016-byte push limit (an estimate) is refused with -32602 and nothing stored: a "
+     "disable, a delete and an update that does not grow a rule are never refused on size. "
+     "Every length in this description is in bytes, not characters. ",
      R"j({"type":"object","properties":{)j"
      R"j("rule_id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]+$","description":"Unique Guard identifier"},)j"
      R"j("name":{"type":"string","minLength":1,"maxLength":256,"description":"Unique human-authored Guard name; at most 256 bytes (not characters)"},)j"
@@ -2132,7 +2137,10 @@ static const ToolDef kTools[] = {
      "type the schemas route does not publish or a pair that cannot be armed together, or a "
      "`scope` argument (not accepted: use scope_expr) is refused with -32602 and nothing is "
      "stored; each writes one denied audit row, except a rule_id that is not a JSON string on "
-     "update and an update of a rule that does not exist (no row). Every length in this "
+     "update and an update of a rule that does not exist (no row). A write bumps the policy "
+     "generation, and one that would take the enabled rules past the 3670016-byte push limit (an "
+     "estimate) is refused with -32602 and nothing stored: a disable, a delete and an update that "
+     "does not grow a rule are never refused on size. Every length in this "
      "description is in bytes, not characters. A rule_id that is not a JSON string is -32602 with "
      "no audit row.",
      R"j({"type":"object","properties":{)j"
@@ -16406,6 +16414,16 @@ McpServer::HandlerFn McpServer::build_handler(
                 // known one - same input class, different outcome).
                 std::optional<std::string> new_name, new_description, new_parent_id,
                     new_membership_type, new_scope_expression;
+                // A description, membership_type or scope_expression that fails its check is held
+                // here, not answered yet: one equal to the value the group already holds is let
+                // through (as on the REST twin), and that needs the stored group. The answer for a
+                // value that IS refused is the same whether or not the group resolves.
+                struct DeferredRefusal {
+                    std::string_view field;
+                    std::string text;
+                    bool too_large;
+                };
+                std::vector<DeferredRefusal> deferred_refusals;
                 if (args.contains("name")) {
                     if (!args["name"].is_string()) {
                         res.set_content(a4_error(kInvalidParams, "name must be a string"),
@@ -16427,9 +16445,11 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     new_description = args["description"].get<std::string>();
                     if (new_description->size() > kMgmtGroupDescriptionMaxLen) {
-                        reject_field_too_large(std::format(
-                            "description must be at most {} bytes", kMgmtGroupDescriptionMaxLen));
-                        return;
+                        deferred_refusals.push_back(
+                            {"description",
+                             std::format("description must be at most {} bytes",
+                                         kMgmtGroupDescriptionMaxLen),
+                             true});
                     }
                 }
                 if (args.contains("parent_id")) {
@@ -16453,10 +16473,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     new_membership_type = args["membership_type"].get<std::string>();
                     if (!mgmt_group_membership_type_ok(*new_membership_type)) {
-                        res.set_content(
-                            a4_error(kInvalidParams, kMgmtGroupMembershipTypeText),
-                            "application/json");
-                        return;
+                        deferred_refusals.push_back(
+                            {"membership_type", std::string(kMgmtGroupMembershipTypeText), false});
                     }
                 }
                 if (args.contains("scope_expression")) {
@@ -16467,13 +16485,22 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     new_scope_expression = args["scope_expression"].get<std::string>();
                     if (new_scope_expression->size() > kMgmtGroupScopeExprMaxLen) {
-                        reject_field_too_large(
-                            std::format("scope_expression must be at most {} bytes",
-                                        kMgmtGroupScopeExprMaxLen));
-                        return;
+                        deferred_refusals.push_back(
+                            {"scope_expression",
+                             std::format("scope_expression must be at most {} bytes",
+                                         kMgmtGroupScopeExprMaxLen),
+                             true});
                     }
                 }
                 if (!mgmt_store) {
+                    if (!deferred_refusals.empty()) {
+                        const auto& d = deferred_refusals.front();
+                        if (d.too_large)
+                            reject_field_too_large(d.text);
+                        else
+                            res.set_content(a4_error(kInvalidParams, d.text), "application/json");
+                        return;
+                    }
                     res.set_content(a4_error(kInternalError, "Management group store unavailable",
                                              "retry the request", /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
                                     "application/json");
@@ -16489,8 +16516,32 @@ McpServer::HandlerFn McpServer::build_handler(
                     // through get_group_checked and answers a failed read as
                     // a store fault (503), only an authoritative absence as
                     // 404.
+                    if (!deferred_refusals.empty()) {
+                        const auto& d = deferred_refusals.front();
+                        if (d.too_large)
+                            reject_field_too_large(d.text);
+                        else
+                            res.set_content(a4_error(kInvalidParams, d.text), "application/json");
+                        return;
+                    }
                     mcp_audit("denied", "group not found");
                     res.set_content(a4_error(kInvalidParams, "group not found"), "application/json");
+                    return;
+                }
+
+                for (const auto& d : deferred_refusals) {
+                    const bool unchanged =
+                        (d.field == "description" && new_description == existing->description) ||
+                        (d.field == "membership_type" &&
+                         new_membership_type == existing->membership_type) ||
+                        (d.field == "scope_expression" &&
+                         new_scope_expression == existing->scope_expression);
+                    if (unchanged)
+                        continue;
+                    if (d.too_large)
+                        reject_field_too_large(d.text);
+                    else
+                        res.set_content(a4_error(kInvalidParams, d.text), "application/json");
                     return;
                 }
 
@@ -21494,11 +21545,16 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 const GuaranteedStateRuleRow& existing_rule = **existing;
-                // The same refusal as create, targeted at the rule the call names; the existing
-                // stored values are untouched (a rule holding a legacy severity or os_target stays
-                // editable by a call that omits the field).
+                // The same refusal as create, targeted at the rule the call names. A member equal
+                // to the stored value is not re-checked, so a rule holding a legacy severity or
+                // os_target stays editable by a call that omits the field or sends it back
+                // unchanged.
+                const ::yuzu::server::guardian::StoredRuleStrings stored_strings{
+                    existing_rule.name, existing_rule.severity, existing_rule.os_target,
+                    existing_rule.scope_expr, existing_rule.yaml_source};
                 if (const auto refusal = ::yuzu::server::guardian::check_rule_body(
-                         args, ::yuzu::server::guardian::RuleBodyMode::Update)) {
+                         args, ::yuzu::server::guardian::RuleBodyMode::Update, {},
+                         &stored_strings)) {
                     (void)yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.rule.update", "denied", "GuaranteedState",
                         rule_id, refusal->audit_detail());

@@ -11,6 +11,8 @@
 #include <nlohmann/json.hpp>
 
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace yuzu::server::guardian;
 using nlohmann::json;
@@ -450,4 +452,60 @@ TEST_CASE("Guardian rule body: a NUL byte in a text field is a client error nami
     CHECK(on_create->field == "scope");
     // A clean body still passes.
     CHECK_FALSE(check_rule_body(nlohmann::json{{"name", "ok"}}, RuleBodyMode::Create));
+}
+
+TEST_CASE("Guardian rule body: a member equal to the stored value skips the value checks only",
+          "[guardian][sg5][body_shape]") {
+    const std::string long_scope(kRuleScopeExprMaxBytes + 1, 'x');
+    const std::string long_yaml(kRuleYamlSourceMaxBytes + 1, 'y');
+    const StoredRuleStrings stored{"n", "Critical", "Windows", long_scope, long_yaml};
+
+    // Sent back unchanged, each legacy value passes.
+    nlohmann::json echo = {{"severity", "Critical"},
+                           {"os_target", "Windows"},
+                           {"scope_expr", long_scope},
+                           {"yaml_source", long_yaml}};
+    CHECK_FALSE(check_rule_body(echo, RuleBodyMode::Update, {}, &stored));
+
+    // The same body without the stored rule is refused (create, or no stored row).
+    CHECK(check_rule_body(echo, RuleBodyMode::Update));
+
+    // A different bad value is still refused, field by field.
+    for (const auto& [key, bad] : std::vector<std::pair<const char*, std::string>>{
+             {"severity", "Urgent"}, {"os_target", "Plan9"}, {"yaml_source", long_yaml + "z"}}) {
+        nlohmann::json body = {{key, bad}};
+        const auto refusal = check_rule_body(body, RuleBodyMode::Update, {}, &stored);
+        REQUIRE(refusal);
+        CHECK(refusal->field == key);
+    }
+    // The type check is never skipped, and neither is the NUL check.
+    CHECK(check_rule_body(nlohmann::json{{"severity", 5}}, RuleBodyMode::Update, {}, &stored));
+    const StoredRuleStrings nul_stored{std::string("a\0b", 3), "", "", "", ""};
+    CHECK(check_rule_body(nlohmann::json{{"name", std::string("a\0b", 3)}}, RuleBodyMode::Update,
+                          {}, &nul_stored));
+}
+
+TEST_CASE("Guardian rule body: the audit target is cut with a marker no rule id can hold",
+          "[guardian][sg5][body_shape]") {
+    CHECK(capped_audit_target("rule-1") == "rule-1");
+    const std::string exact(kRuleAuditTargetMaxBytes, 'a');
+    CHECK(capped_audit_target(exact) == exact);
+    const std::string over(kRuleAuditTargetMaxBytes + 40, 'a');
+    const auto cut = capped_audit_target(over);
+    CHECK(cut.size() == kRuleAuditTargetMaxBytes);
+    CHECK(cut.back() == '~');
+    CHECK(cut != exact);
+}
+
+TEST_CASE("Guardian rule body: the REST remediation names the field", "[guardian][sg5][body_shape]") {
+    const auto sev = check_rule_body(nlohmann::json{{"severity", "x"}}, RuleBodyMode::Create);
+    REQUIRE(sev);
+    CHECK(sev->remediation() == "correct severity and re-send");
+    const auto scope = check_rule_body(nlohmann::json{{"scope_expr", "nonsense_attr == 1"}},
+                                       RuleBodyMode::Create);
+    REQUIRE(scope);
+    CHECK(scope->remediation().find("discover_scope_kinds") != std::string::npos);
+    const auto alias = check_rule_body(nlohmann::json{{"scope", "x"}}, RuleBodyMode::Update);
+    REQUIRE(alias);
+    CHECK(alias->remediation() == "send scope_expr instead of scope");
 }

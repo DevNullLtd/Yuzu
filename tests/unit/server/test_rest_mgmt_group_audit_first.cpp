@@ -3323,6 +3323,29 @@ TEST_CASE("PUT /management-groups/{id}: a PRESENT membership_type, description o
         CHECK(after->membership_type == "manual");
         CHECK(after->description.size() == 2000);
     }
+    SECTION("a stored legacy value sent back unchanged is accepted, a different bad one is not") {
+        ManagementGroup legacy;
+        legacy.name = "legacy-echo";
+        legacy.membership_type = "manual";
+        legacy.description = std::string(2000, 'x');
+        legacy.created_by = "tester";
+        auto lid = h.mgmt_bundle->create_group(legacy);
+        REQUIRE(lid.has_value());
+        auto same = h.update_group(
+            *lid, nlohmann::json{{"membership_type", "manual"},
+                                 {"description", std::string(2000, 'x')},
+                                 {"name", "legacy-echo-renamed"}}
+                      .dump());
+        REQUIRE(same);
+        CHECK(same->status == 200);
+        auto changed = h.update_group(
+            *lid, nlohmann::json{{"description", std::string(2001, 'x')}}.dump());
+        REQUIRE(changed);
+        CHECK(changed->status == 400);
+        auto other_type = h.update_group(*lid, R"({"membership_type":"other"})");
+        REQUIRE(other_type);
+        CHECK(other_type->status == 400);
+    }
     SECTION("a caller without ManagementGroup:Write sees 403 (the gate runs first)") {
         h.perm_override = [](const std::string& type, const std::string& op) {
             return !(type == "ManagementGroup" && op == "Write");

@@ -4052,6 +4052,48 @@ tests:
         eval_time: 30m
         exp_samples: []
 
+  # CASE: two replicas withholding at once are one signal (the rule sums over
+  # instances, so the alert carries no instance label and pages once).
+  - interval: 1m
+    name: guardian push withheld - two climbing replicas page once
+    input_series:
+      - series: 'yuzu_guardian_push_refused_total{job="yuzu",instance="s1",reason="too_large"}'
+        values: "0+1x40"
+      - series: 'yuzu_guardian_push_refused_total{job="yuzu",instance="s2",reason="too_large"}'
+        values: "0+2x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing", severity="warning"}'
+            value: 1
+
+  # CASE: a replica restart resets its counter to 0. A climbing replica that restarts
+  # mid-run keeps climbing and still pages; a flat one that restarts stays quiet (a
+  # drop is a reset, not a negative increase).
+  - interval: 1m
+    name: guardian push withheld - a counter reset pages only if the climb continues
+    input_series:
+      - series: 'yuzu_guardian_push_refused_total{job="yuzu",instance="s1",reason="too_large"}'
+        values: "0+1x10 0+1x30"
+      - series: 'yuzu_guardian_push_refused_total{job="yuzu",instance="s2",reason="too_large"}'
+        values: "0x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing", severity="warning"}'
+            value: 1
+  - interval: 1m
+    name: guardian push withheld - a flat counter that restarts stays quiet
+    input_series:
+      - series: 'yuzu_guardian_push_refused_total{job="yuzu",instance="s1",reason="too_large"}'
+        values: "7x10 0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianPushWithheld"}'
+        eval_time: 35m
+        exp_samples: []
+
   # ── YuzuGuardianAgentGenerationAhead ─────────────────────────────────────
   #
   # `sum(increase(yuzu_server_guardian_agent_generation_ahead_total[15m]))

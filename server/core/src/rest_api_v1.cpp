@@ -5277,16 +5277,17 @@ void RestApiV1::register_routes(
                 updated.scope_expression = body["scope_expression"].get<std::string>();
 
             // A PRESENT membership_type, description or scope_expression is held to the same set
-            // and bounds as create (decided on the body, not on the merged row, so a PUT that
-            // omits a field keeps a stored legacy value). 400, fixed text, no audit row.
+            // and bounds as create, unless it equals the stored value: a PUT that omits a field
+            // or sends it back unchanged keeps a stored legacy value. 400, fixed text, no audit row.
             if (body.contains("membership_type") &&
+                updated.membership_type != existing.membership_type &&
                 !mgmt_group_membership_type_ok(updated.membership_type)) {
                 res.status = 400;
                 res.set_content(detail::a4_error(res, kMgmtGroupMembershipTypeText),
                                 "application/json");
                 return;
             }
-            if (body.contains("description") &&
+            if (body.contains("description") && updated.description != existing.description &&
                 updated.description.size() > kMgmtGroupDescriptionMaxBytes) {
                 res.status = 400;
                 res.set_content(
@@ -5297,6 +5298,7 @@ void RestApiV1::register_routes(
                 return;
             }
             if (body.contains("scope_expression") &&
+                updated.scope_expression != existing.scope_expression &&
                 updated.scope_expression.size() > kMgmtGroupScopeExprMaxBytes) {
                 res.status = 400;
                 res.set_content(
@@ -19418,15 +19420,15 @@ void RestApiV1::register_routes(
         if (const auto refusal = guardian::check_rule_body(body, guardian::RuleBodyMode::Create)) {
             res.status = 400;
             res.set_content(detail::error_json_a4(400, std::string(refusal->message), cid,
-                                                  "correct the field and re-send"),
+                                                  refusal->remediation()),
                             "application/json");
             const auto rid_it = body.find("rule_id");
             audit_fn(req, "guaranteed_state.rule.create", "denied", "GuaranteedState",
                      // Capped like every caller-supplied audit target: an uncapped one can exceed
                      // the index's row limit and lose the very row this refusal exists to write.
                      rid_it != body.end() && rid_it->is_string()
-                         ? audit_token(std::string_view(rid_it->get_ref<const std::string&>())
-                                           .substr(0, guardian::kRuleAuditTargetMaxBytes))
+                         ? audit_token(guardian::capped_audit_target(
+                               rid_it->get_ref<const std::string&>()))
                          : std::string{},
                      refusal->audit_detail());
             return;
@@ -19436,8 +19438,7 @@ void RestApiV1::register_routes(
         // Every audit row of this create names the rule by this capped token: the caller's id is
         // not yet bounded by the charset check, and an over-long target loses the row (the audit
         // index has a row-size limit).
-        const std::string audit_rid = audit_token(
-            std::string_view(row.rule_id).substr(0, guardian::kRuleAuditTargetMaxBytes));
+        const std::string audit_rid = audit_token(guardian::capped_audit_target(row.rule_id));
         row.name = body.value("name", "");
         // ABSENT defaults to 1; a PRESENT version must be one JSON integer (a string, float,
         // bool, null or a value above INT64_MAX is nullopt: the old `body.value` threw on the
@@ -19574,7 +19575,7 @@ void RestApiV1::register_routes(
                          req, res, "guaranteed_state.rule.read", "GuaranteedState",
                          "Guaranteed State rule read denied to a service-scoped token",
                          "service-scoped tokens may not read Guaranteed State rules",
-                         req.matches[1].str()))
+                         audit_token(guardian::capped_audit_target(req.matches[1].str()))))
                      return;
                  if (!perm_fn(req, res, "GuaranteedState", "Read"))
                      return;
@@ -19724,7 +19725,8 @@ void RestApiV1::register_routes(
                          req, res, "guaranteed_state.rule.update", "GuaranteedState",
                          "Guaranteed State rule update denied to a service-scoped token",
                          "service-scoped tokens may not update Guaranteed State rules",
-                         req.matches[1].str(), "GuaranteedState:Write"))
+                         audit_token(guardian::capped_audit_target(req.matches[1].str())),
+                         "GuaranteedState:Write"))
                      return;
                  auto session = auth_fn(req, res);
                  if (!session)
@@ -19745,6 +19747,7 @@ void RestApiV1::register_routes(
                      return;
                  }
                  auto id = req.matches[1].str();
+                 const std::string audit_id = audit_token(guardian::capped_audit_target(id));
                  // get_rule is now three-state (ADR-0038): found / genuinely absent /
                  // degraded — a degrade must render 503, never collapse into 404.
                  auto existing = guaranteed_state_store->get_rule(id);
@@ -19776,7 +19779,7 @@ void RestApiV1::register_routes(
                                                "flatten the request body; spark/assertion/"
                                                "remediation blocks may nest at most 32 levels deep"),
                          "application/json");
-                     audit_fn(req, "guaranteed_state.rule.update", "denied", "GuaranteedState", id,
+                     audit_fn(req, "guaranteed_state.rule.update", "denied", "GuaranteedState", audit_id,
                               "request body nests too deeply");
                      return;
                  }
@@ -19791,7 +19794,7 @@ void RestApiV1::register_routes(
                      // leave a denied audit trail so SIEM sees the probe/fuzz
                      // attempt. Asymmetric audit coverage across sibling branches
                      // was flagged as UP-R1 in the Guardian PR 2 governance re-run.
-                     audit_fn(req, "guaranteed_state.rule.update", "denied", "GuaranteedState", id,
+                     audit_fn(req, "guaranteed_state.rule.update", "denied", "GuaranteedState", audit_id,
                               "invalid JSON body");
                      return;
                  }
@@ -19801,14 +19804,17 @@ void RestApiV1::register_routes(
                  // wrong-typed member (nlohmann::json::type_error; no server-wide exception
                  // handler is installed on web_server_, so httplib answers HTTP 500 with an empty
                  // body). They are well-typed from here on, so the reads below stay as written.
-                 if (const auto refusal =
-                         guardian::check_rule_body(body, guardian::RuleBodyMode::Update, id)) {
+                 const guardian::StoredRuleStrings stored_strings{
+                     existing_rule.name, existing_rule.severity, existing_rule.os_target,
+                     existing_rule.scope_expr, existing_rule.yaml_source};
+                 if (const auto refusal = guardian::check_rule_body(
+                         body, guardian::RuleBodyMode::Update, id, &stored_strings)) {
                      res.status = 400;
                      res.set_content(
                          detail::error_json_a4(400, std::string(refusal->message), cid,
-                                               "correct the field and re-send"),
+                                               refusal->remediation()),
                          "application/json");
-                     audit_fn(req, "guaranteed_state.rule.update", "denied", "GuaranteedState", id,
+                     audit_fn(req, "guaranteed_state.rule.update", "denied", "GuaranteedState", audit_id,
                               refusal->audit_detail());
                      return;
                  }
@@ -19829,7 +19835,7 @@ void RestApiV1::register_routes(
                                   "different posture (Watch vs Enforce)",
                              cid, "create a new Guard instead of changing its mode"),
                          "application/json");
-                     audit_fn(req, "guaranteed_state.rule.update", "denied", "GuaranteedState", id,
+                     audit_fn(req, "guaranteed_state.rule.update", "denied", "GuaranteedState", audit_id,
                               "attempt to change immutable enforcement_mode");
                      return;
                  }
@@ -19845,7 +19851,7 @@ void RestApiV1::register_routes(
                          detail::error_json_a4(409, "rule version counter exhausted", cid,
                                                "create a new rule instead of updating this one"),
                          "application/json");
-                     audit_fn(req, "guaranteed_state.rule.update", "denied", "GuaranteedState", id,
+                     audit_fn(req, "guaranteed_state.rule.update", "denied", "GuaranteedState", audit_id,
                               "rule version counter exhausted");
                      return;
                  }
@@ -19865,7 +19871,7 @@ void RestApiV1::register_routes(
                      res.set_content(
                          detail::error_json_a4(400, spec.error->message, cid, spec.error->remediation),
                          "application/json");
-                     audit_fn(req, "guaranteed_state.rule.update", "denied", "GuaranteedState", id,
+                     audit_fn(req, "guaranteed_state.rule.update", "denied", "GuaranteedState", audit_id,
                               spec.error->message);
                      return;
                  }
@@ -19893,7 +19899,7 @@ void RestApiV1::register_routes(
                                      "non-protected target"),
                                  "application/json");
                              audit_fn(req, "guaranteed_state.rule.update", "denied",
-                                      "GuaranteedState", id, "enforce on denylisted target");
+                                      "GuaranteedState", audit_id, "enforce on denylisted target");
                              return;
                          }
                      }
@@ -19917,7 +19923,7 @@ void RestApiV1::register_routes(
                                                      .remediation = "retry shortly"}),
                              "application/json");
                          audit_fn(req, "guaranteed_state.rule.update", "failure", "GuaranteedState",
-                                  id, std::string(kGuardianTokenStoreError));
+                                  audit_id, std::string(kGuardianTokenStoreError));
                          return;
                      }
                      const bool update_conflict = is_conflict_error(result.error());
@@ -19941,12 +19947,12 @@ void RestApiV1::register_routes(
                                          "application/json");
                      }
                      audit_fn(req, "guaranteed_state.rule.update",
-                              update_conflict ? "failure" : "denied", "GuaranteedState", id,
+                              update_conflict ? "failure" : "denied", "GuaranteedState", audit_id,
                               update_conflict ? std::string(kGuardianTokenConflict)
                                               : result.error());
                      return;
                  }
-                 audit_fn(req, "guaranteed_state.rule.update", "success", "GuaranteedState", id,
+                 audit_fn(req, "guaranteed_state.rule.update", "success", "GuaranteedState", audit_id,
                           updated.name);
                  res.set_content(ok_json(JObj()
                                              .add("updated", true)
@@ -19965,7 +19971,8 @@ void RestApiV1::register_routes(
                             req, res, "guaranteed_state.rule.delete", "GuaranteedState",
                             "Guaranteed State rule delete denied to a service-scoped token",
                             "service-scoped tokens may not delete Guaranteed State rules",
-                            req.matches[1].str(), "GuaranteedState:Delete"))
+                            audit_token(guardian::capped_audit_target(req.matches[1].str())),
+                            "GuaranteedState:Delete"))
                         return;
                     // PR2 Gate 4 consistency-B1: Guardian rule DELETE is
                     // equally destructive to UPDATE — gating both keeps
@@ -19986,6 +19993,7 @@ void RestApiV1::register_routes(
                         return;
                     }
                     auto id = req.matches[1].str();
+                    const std::string audit_id = audit_token(guardian::capped_audit_target(id));
                     auto result = guaranteed_state_store->delete_rule(id);
                     if (!result) {
                         if (guardian_rule_error_is_store_fault(result.error())) {
@@ -20001,16 +20009,16 @@ void RestApiV1::register_routes(
                                                         .remediation = "retry shortly"}),
                                 "application/json");
                             audit_fn(req, "guaranteed_state.rule.delete", "failure",
-                                     "GuaranteedState", id, std::string(kGuardianTokenStoreError));
+                                     "GuaranteedState", audit_id, std::string(kGuardianTokenStoreError));
                             return;
                         }
                         res.status = 404;
                         res.set_content(detail::a4_error(res, result.error()), "application/json");
                         audit_fn(req, "guaranteed_state.rule.delete", "denied", "GuaranteedState",
-                                 id, result.error());
+                                 audit_id, result.error());
                         return;
                     }
-                    audit_fn(req, "guaranteed_state.rule.delete", "success", "GuaranteedState", id,
+                    audit_fn(req, "guaranteed_state.rule.delete", "success", "GuaranteedState", audit_id,
                              "");
                     res.set_content(ok_json(JObj().add("deleted", true).str()), "application/json");
                 });

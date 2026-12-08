@@ -148,6 +148,18 @@ static_assert(kRuleYamlSourceMaxBytes == 65536 && kRuleSpecMaxBytes == 65536,
               "and the schema texts");
 static_assert(kRuleAuditTargetMaxBytes == 256, "the audit target bound is the rule id bound");
 
+/// A caller-supplied rule id bounded to `kRuleAuditTargetMaxBytes` for an audit row's target. A
+/// longer one is cut to the bound minus one byte and ends in `~` (a character no rule id can
+/// hold), so a cut value cannot be mistaken for a real id of exactly the bound. The caller still
+/// passes the result through `audit_token`.
+[[nodiscard]] inline std::string capped_audit_target(std::string_view id) {
+    if (id.size() <= kRuleAuditTargetMaxBytes)
+        return std::string(id);
+    std::string out(id.substr(0, kRuleAuditTargetMaxBytes - 1));
+    out.push_back('~');
+    return out;
+}
+
 /// Exact lower-case tokens only: `Critical` is refused (the dashboard renders severity into a CSS
 /// class, so the closed set is also an XSS bound).
 [[nodiscard]] constexpr bool rule_severity_ok(std::string_view v) noexcept {
@@ -209,6 +221,31 @@ struct RuleBodyRefusal {
         }
         return "invalid " + std::string(field) + " value";
     }
+
+    /// The remediation text of the REST 400: names the field, never a caller byte.
+    [[nodiscard]] std::string remediation() const {
+        if (field == "scope_expr" && kind == RuleBodyRefusalKind::Value)
+            return "use only attributes discover_scope_kinds lists, or omit scope_expr (or send "
+                   "an empty string) for every agent of the os_target";
+        if (field == "scope" && kind == RuleBodyRefusalKind::Unused)
+            return "send scope_expr instead of scope";
+        if (field == "rule_id" && kind == RuleBodyRefusalKind::Unused)
+            return "omit rule_id from the body or make it equal to the rule id in the URL";
+        return "correct " + std::string(field) + " and re-send";
+    }
+};
+
+/// The stored string members of the rule an update names. A present body member that EQUALS its
+/// stored value is let through the value checks (never the type or NUL checks): a client that
+/// reads a rule and sends it back unchanged is not refused for a value the rule already holds
+/// (a legacy severity, a scope over the bound, the generated `yaml_source` that GET returns).
+/// The views must outlive the `check_rule_body` call.
+struct StoredRuleStrings {
+    std::string_view name;
+    std::string_view severity;
+    std::string_view os_target;
+    std::string_view scope_expr;
+    std::string_view yaml_source;
 };
 
 inline constexpr std::string_view kRuleScopeUnusedText =
@@ -222,9 +259,12 @@ inline constexpr std::string_view kRuleIdMismatchText =
 /// default on create and its stored value on update).
 ///
 /// `url_rule_id` is the id in the URL for a REST update (empty for create and for MCP, whose id
-/// is an argument, not a body member). Never throws; `body` must be a JSON object.
+/// is an argument, not a body member). `stored` is the rule an update names (null on create): a
+/// body member equal to its stored value skips the value checks only. Never throws; `body` must
+/// be a JSON object.
 [[nodiscard]] inline std::optional<RuleBodyRefusal>
-check_rule_body(const nlohmann::json& body, RuleBodyMode mode, std::string_view url_rule_id = {}) {
+check_rule_body(const nlohmann::json& body, RuleBodyMode mode, std::string_view url_rule_id = {},
+                const StoredRuleStrings* stored = nullptr) {
     // A present `scope` of ANY type is refused on update and on the MCP tools (the type row of
     // `scope` applies to REST create only, where the alias is accepted), so this runs first.
     if (mode == RuleBodyMode::Update && body.contains("scope"))
@@ -263,25 +303,36 @@ check_rule_body(const nlohmann::json& body, RuleBodyMode mode, std::string_view 
         if (const auto* v = str(f.key); v && v->find('\0') != std::string::npos)
             return RuleBodyRefusal{f.key, f.message, RuleBodyRefusalKind::Value};
     }
-    if (const auto* nm = str("name"); nm && nm->size() > kRuleNameMaxBytes)
+    using namespace std::string_view_literals;
+    const auto unchanged = [&](const std::string* v, std::string_view held) {
+        return stored != nullptr && v != nullptr && *v == held;
+    };
+    if (const auto* nm = str("name"); nm && !unchanged(nm, stored ? stored->name : ""sv) &&
+                                      nm->size() > kRuleNameMaxBytes)
         return RuleBodyRefusal{"name", kRuleNameText, RuleBodyRefusalKind::Value};
-    if (const auto* sv = str("severity"); sv && !rule_severity_ok(*sv))
+    if (const auto* sv = str("severity");
+        sv && !unchanged(sv, stored ? stored->severity : ""sv) && !rule_severity_ok(*sv))
         return RuleBodyRefusal{"severity", kRuleSeverityText,
                                RuleBodyRefusalKind::Value};
-    if (const auto* os = str("os_target"); os && !rule_os_target_ok(*os))
+    if (const auto* os = str("os_target");
+        os && !unchanged(os, stored ? stored->os_target : ""sv) && !rule_os_target_ok(*os))
         return RuleBodyRefusal{"os_target", kRuleOsTargetText,
                                RuleBodyRefusalKind::Value};
     // On create the effective scope is `scope_expr`, else the `scope` alias.
     const std::string* scope = str("scope_expr");
     if (!scope && mode == RuleBodyMode::Create)
         scope = str("scope");
-    if (scope && !rule_scope_expr_ok(*scope))
+    const bool scope_unchanged =
+        mode == RuleBodyMode::Update && unchanged(scope, stored ? stored->scope_expr : ""sv);
+    if (scope && !scope_unchanged && !rule_scope_expr_ok(*scope))
         return RuleBodyRefusal{"scope_expr", kRuleScopeExprText,
                                RuleBodyRefusalKind::Value};
-    if (scope && !rule_scope_expr_parses(*scope))
+    if (scope && !scope_unchanged && !rule_scope_expr_parses(*scope))
         return RuleBodyRefusal{"scope_expr", kRuleScopeExprInvalidText,
                                RuleBodyRefusalKind::Value};
-    if (const auto* y = str("yaml_source"); y && y->size() > kRuleYamlSourceMaxBytes)
+    if (const auto* y = str("yaml_source");
+        y && !unchanged(y, stored ? stored->yaml_source : ""sv) &&
+        y->size() > kRuleYamlSourceMaxBytes)
         return RuleBodyRefusal{"yaml_source", kRuleYamlSourceText,
                                RuleBodyRefusalKind::Value};
     return std::nullopt;

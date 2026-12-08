@@ -1741,6 +1741,38 @@ TEST_CASE("REST gs.rules: a stored rule holding a legacy severity or os_target s
     CHECK((*stored)->enabled == false);
 }
 
+TEST_CASE("REST gs.rules: a stored legacy severity sent back unchanged is accepted, a different bad "
+          "one is refused",
+          "[pg][rest][guaranteed_state][update][sg5]") {
+    RestGsHarness h;
+    REQUIRE(h.sink
+                .Post("/api/v1/guaranteed-state/rules",
+                      RestGsHarness::make_rule_body("r-echo", "rule-echo"))
+                ->status == 201);
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(h.gs_db_pg->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        auto r = yuzu::server::pg::exec_params(
+            conn.get(),
+            "UPDATE guaranteed_state_store.guaranteed_state_rules SET severity = 'Critical' "
+            "WHERE rule_id = 'r-echo'",
+            std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+    auto same = h.sink.Put("/api/v1/guaranteed-state/rules/r-echo",
+                           R"({"severity":"Critical","enabled":false})");
+    REQUIRE(same);
+    CHECK(same->status == 200);
+    auto other = h.sink.Put("/api/v1/guaranteed-state/rules/r-echo", R"({"severity":"Urgent"})");
+    REQUIRE(other);
+    CHECK(other->status == 400);
+    CHECK(other->body.find("correct severity and re-send") != std::string::npos);
+    auto stored = h.store->get_rule("r-echo");
+    REQUIRE(stored.has_value());
+    REQUIRE(stored->has_value());
+    CHECK((*stored)->severity == "Critical");
+}
+
 TEST_CASE("REST gs.rules: delete unknown id → 404 + denied audit",
           "[pg][rest][guaranteed_state][not_found]") {
     RestGsHarness h;
@@ -12454,7 +12486,7 @@ TEST_CASE("REST gs.rules: the enforcement_mode and derive_rule_spec create refus
           "[pg][rest][guaranteed_state][create][sg5]") {
     RestGsHarness h;
     const std::string huge(5000, 'x');
-    const std::string capped(256, 'x');
+    const std::string capped = std::string(255, 'x') + "~"; // capped_audit_target of a 5000-byte id
     REQUIRE(huge.size() > capped.size());
 
     SECTION("enforcement_mode outside enforce|audit") {
@@ -12598,7 +12630,7 @@ TEST_CASE("REST gs.rules: update answers each new authoring refusal with its fix
 // the handler keeps `updated.scope_expr` as stored (rest_api_v1.cpp ~19808) and update_rule
 // writes it back without validating it. Sending the same bad scope is still refused.
 TEST_CASE("REST gs.rules: update that omits scope_expr succeeds on a stored rule whose scope is "
-          "unresolvable; sending that scope is refused",
+          "unresolvable; sending that scope back unchanged is accepted, a different bad one is refused",
           "[pg][rest][guaranteed_state][update][sg5]") {
     RestGsHarness h;
     const std::string rid = "sg5g-stale-scope";
@@ -12614,9 +12646,9 @@ TEST_CASE("REST gs.rules: update that omits scope_expr succeeds on a stored rule
     REQUIRE(h.store->create_rule(row).has_value());
     h.audit_log.clear();
 
-    // Sending the unresolvable scope back is refused, and nothing changes.
+    // A DIFFERENT unresolvable scope is refused, and nothing changes.
     auto refused = h.sink.Put("/api/v1/guaranteed-state/rules/" + rid,
-                              nlohmann::json{{"scope_expr", stale}}.dump());
+                              nlohmann::json{{"scope_expr", "ostyp != \"linux\""}}.dump());
     REQUIRE(refused);
     CHECK(refused->status == 400);
     CHECK(sg5g_error_message(refused->body) ==
@@ -12629,9 +12661,11 @@ TEST_CASE("REST gs.rules: update that omits scope_expr succeeds on a stored rule
         CHECK((*got)->name == "stale-scope");
     }
 
-    // Omitting it: a metadata-only update succeeds and the stored scope is carried through.
-    auto ok = h.sink.Put("/api/v1/guaranteed-state/rules/" + rid,
-                         nlohmann::json{{"name", "stale-scope-renamed"}}.dump());
+    // Omitting it, or sending it back unchanged: the update succeeds and the stored scope is
+    // carried through.
+    auto ok = h.sink.Put(
+        "/api/v1/guaranteed-state/rules/" + rid,
+        nlohmann::json{{"name", "stale-scope-renamed"}, {"scope_expr", stale}}.dump());
     REQUIRE(ok);
     CHECK(ok->status == 200);
     const auto after = h.store->get_rule(rid);
