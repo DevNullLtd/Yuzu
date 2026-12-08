@@ -776,12 +776,15 @@ does (agentic-first parity):
   row, so an empty list proves nothing; the shipped action does not report one,
   so it is rare. Two device errors are a `502` (an MCP tool error). When the
   device's `echo` query itself fails, the agent reports a failure whose reason
-  is its own `error|` line, so the message reads `device query failed: <device
-  text>` (reason `device_failed`; bad SQL, an offline store and an
-  uninitialised database differ in that text). `device_error` (message `device
-  reported an error: <text>`) is the agent answering an error line anywhere in a
-  successful output, even after rows, or an output that was not the expected
-  shape. The perf answer has no `generated_at` and its
+  is its own `error|` line, so the message carries that device text (reason
+  `device_failed`; bad SQL, an offline store and an uninitialised database
+  differ in that text). `device_error` is the agent answering an error line
+  anywhere in a successful output, even after rows, or an output that was not
+  the expected shape. The REST messages read `device query failed: <text>` and
+  `device reported an error: <text>`; the MCP messages carry the label
+  `device query failed (device text): <text>` and `device reported an error
+  (device text): <text>`. The text is the device's own, cleaned (control and
+  direction characters removed) and cut to 200 bytes. The perf answer has no `generated_at` and its
   query has no time bound, so a device that stopped collecting still answers its
   last rollups: check the newest `hour_ts`. The apps answer has no timestamp at
   all, and a device whose clock is skewed from the server's can read
