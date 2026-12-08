@@ -3469,6 +3469,14 @@ def job_packages_write(body, workflow_grant):
     return _grants_packages_write(m.group(1), m.group(2))
 
 
+def stale_push_listings(found, granted, gated_push_jobs, not_release_images):
+    """Listed jobs with nothing to be listed for: a GATED_PUSH_JOBS entry must push (found); a
+    NOT_RELEASE_IMAGES entry must push or get packages: write (granted), the second being how a
+    package cleanup or signing job that pushes nothing is listed (#9726, up8-R2)."""
+    listed = set(gated_push_jobs) | set(not_release_images)
+    return listed - set(found) - (set(not_release_images) & set(granted))
+
+
 def job_if(body):
     """A job body's job-level `if:` expression (the one at the body's own indent), or None."""
     lines = [ln for ln in body.splitlines() if ln.strip()]
@@ -4079,7 +4087,7 @@ class WorkflowWiring(unittest.TestCase):
             text = wf.read_text(encoding="utf-8")
             grant = workflow_packages_write(text)
             granted |= {(wf.name, job) for job, body in jobs_of(text).items() if job_packages_write(body, grant)}
-        stale = (GATED_PUSH_JOBS | set(NOT_RELEASE_IMAGES)) - found - (set(NOT_RELEASE_IMAGES) & granted)
+        stale = stale_push_listings(found, granted, GATED_PUSH_JOBS, NOT_RELEASE_IMAGES)
         self.assertFalse(stale, "listed as pushing (or, in NOT_RELEASE_IMAGES, as getting packages: write), but "
                                 f"no push marker or grant found: {sorted(stale)}")
 
@@ -4284,6 +4292,15 @@ class WorkflowWiring(unittest.TestCase):
                 errs = publish_job_list_errors(w, r, m.get("check", check), m.get("gated"), m.get("not_release"),
                                                m.get("published"))
                 self.assertTrue(any(m["want"] in e for e in errs), f"{label} survived: {errs}")
+
+    def test_stale_listings(self):
+        g, n = ("w", "gated"), ("w", "listed")
+        self.assertEqual(stale_push_listings({g, n}, set(), {g}, {n: "why"}), set())
+        # A NOT_RELEASE_IMAGES entry may be a grant without a push; a gated entry may not.
+        self.assertEqual(stale_push_listings({g}, {n}, {g}, {n: "why"}), set())
+        self.assertEqual(stale_push_listings({n}, {g}, {g}, {n: "why"}), {g})
+        # Neither a push nor a grant: stale.
+        self.assertEqual(stale_push_listings({g}, set(), {g}, {n: "why"}), {n})
 
     def test_packages_write_follows_job_and_workflow_permissions(self):
         self.assertIsNone(workflow_packages_write("on: push\njobs:\n  a:\n    runs-on: x\n"))
