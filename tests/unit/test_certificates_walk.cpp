@@ -914,18 +914,14 @@ struct KeyDirRun {
     std::vector<std::string> touched;
 };
 
-KeyDirRun walk_key_dir(std::optional<std::uint64_t> dir_owner, std::uint64_t file_owner, std::uint64_t links,
-                       const std::string& unit_root = "/r") {
-    Rig rig;
-    const std::string line = std::string(yuzu::test::ssh_openpgp_fixtures::kSshKeys[0].line) + "\n";
-    rig.add("/r/home/u/.ssh/authorized_keys", line);
-    rig.add("/r/home/u/.ssh/leaf.pem", leaf_pem()); // a certificate file in a key directory is never opened
-    rig.add("/r/etc/authorized_keys", line);        // the control: outside a key directory, the candidate rule
+/// The disk unit over `unit_root` of the tree in `rig`, where the listing of `key_dir` names `dir_owner`.
+KeyDirRun walk_rig(Rig& rig, const std::string& key_dir, std::optional<std::uint64_t> dir_owner,
+                   std::uint64_t file_owner, std::uint64_t links, const std::string& unit_root) {
     cd::FileLeg leg = rig.leg();
     const auto list = leg.fs.list;
-    leg.fs.list = [list, dir_owner](const std::string& d, std::size_t cap) {
+    leg.fs.list = [list, key_dir, dir_owner](const std::string& d, std::size_t cap) {
         fsw::ListResult r = list(d, cap);
-        if (d == "/r/home/u/.ssh")
+        if (d == key_dir)
             r.owner = dir_owner;
         return r;
     };
@@ -951,6 +947,31 @@ KeyDirRun walk_key_dir(std::optional<std::uint64_t> dir_owner, std::uint64_t fil
     }
     out.touched = rig.touched;
     return out;
+}
+
+KeyDirRun walk_key_dir(std::optional<std::uint64_t> dir_owner, std::uint64_t file_owner, std::uint64_t links,
+                       const std::string& unit_root = "/r") {
+    Rig rig;
+    const std::string line = std::string(yuzu::test::ssh_openpgp_fixtures::kSshKeys[0].line) + "\n";
+    rig.add("/r/home/u/.ssh/authorized_keys", line);
+    rig.add("/r/home/u/.ssh/leaf.pem", leaf_pem()); // a certificate file in a key directory is never opened
+    rig.add("/r/etc/authorized_keys", line);        // the control: outside a key directory, the candidate rule
+    return walk_rig(rig, "/r/home/u/.ssh", dir_owner, file_owner, links, unit_root);
+}
+
+/// A disk unit whose root lies BELOW a key directory spelled in mixed case, /r/home/u/.GnuPG/sub (a disk mounted
+/// there): the unit's own path is the only place the key directory is named, nothing below the root names one.
+constexpr const char* kBelowGnupg = "/r/home/u/.GnuPG/sub";
+
+KeyDirRun walk_below_gnupg(std::optional<std::uint64_t> dir_owner, std::uint64_t file_owner, std::uint64_t links) {
+    namespace fx = yuzu::test::ssh_openpgp_fixtures;
+    const std::string root = kBelowGnupg;
+    Rig rig;
+    rig.add(root + "/pubring.gpg",
+            std::string(reinterpret_cast<const char*>(fx::kAlice.binary.data()), fx::kAlice.binary.size()));
+    rig.add(root + "/leaf.pem", leaf_pem());   // a certificate file: no D4 name, never opened
+    rig.add(root + "/server.key", leaf_pem()); // a private-key-looking name: no D4 name, never opened
+    return walk_rig(rig, root, dir_owner, file_owner, links, root);
 }
 
 std::size_t items_at(const KeyDirRun& r, std::string_view path) {
@@ -1006,6 +1027,31 @@ TEST_CASE("walk key directories: a .ssh directory on a disk is read by file name
         const KeyDirRun foreign = walk_key_dir(1000, 2000, 1, "/r/home/u/.ssh");
         CHECK(items_at(foreign, "/r/home/u/.ssh/authorized_keys") == 0);
         CHECK(refused(foreign));
+    }
+    SECTION("a unit whose root lies below a key directory spelled in mixed case (.GnuPG/sub) takes the same rule") {
+        const std::string root = kBelowGnupg;
+        const auto opened_only_admitted = [&](const KeyDirRun& r) {
+            CHECK(std::ranges::count(r.touched, root + "/leaf.pem") == 0);
+            CHECK(std::ranges::count(r.touched, root + "/server.key") == 0);
+        };
+        const KeyDirRun own = walk_below_gnupg(1000, 1000, 1);
+        CHECK(items_at(own, root + "/pubring.gpg") >= 1);
+        CHECK(std::ranges::all_of(own.items, [](const cd::Item& i) { return i.kind == sc::Kind::openpgp; }));
+        CHECK_FALSE(refused(own));
+        opened_only_admitted(own);
+        const KeyDirRun foreign = walk_below_gnupg(1000, 2000, 1);
+        CHECK(foreign.items.empty());
+        CHECK(refused(foreign));
+        opened_only_admitted(foreign);
+        const KeyDirRun linked = walk_below_gnupg(1000, 1000, 2);
+        CHECK(linked.items.empty());
+        CHECK(refused(linked));
+        opened_only_admitted(linked);
+        const KeyDirRun unknown = walk_below_gnupg(std::nullopt, 1000, 1);
+        CHECK(unknown.items.empty());
+        CHECK(refused(unknown));
+        CHECK(std::ranges::count(unknown.touched, root + "/pubring.gpg") == 0);
+        opened_only_admitted(unknown);
     }
 }
 
