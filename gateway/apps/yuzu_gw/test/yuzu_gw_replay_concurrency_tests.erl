@@ -109,21 +109,25 @@ upstream_holds_no_fleet_copy() ->
     Pad = lists:seq(1, 1000),
     {Small, SmallHeap} = replay_footprint(1000, Pad),
     {Large, LargeHeap} = replay_footprint(4000, Pad),
-    ?debugFmt("upstream: reductions 1000 agents ~b, 4000 agents ~b (ratio ~.2f); peak live heap "
+    ?debugFmt("upstream: reductions 1000 agents ~b, 4000 agents ~b (ratio ~.2f); peak heap words in use "
               "1000 agents ~b words, 4000 agents ~b words",
               [Small, Large, Large / max(1, Small), SmallHeap, LargeHeap]),
-    %% A quarter of what a copy of the 4,000 requests alone would take. (The
-    %% heap does grow a little with the fleet: the guard stamps of the replayed
-    %% sessions and the workers' results in the mailbox, a few words each.)
+    %% About a sixteenth of what a copy of the 4,000 requests alone would take,
+    %% and under a copy of one walk chunk of full rows (about a million words).
+    %% The words in use have read up to about 46,000 at 4,000 agents; they grow
+    %% a little with the fleet (the guard stamps of the replayed sessions and
+    %% the workers' results in the mailbox, a few words each). The reductions are printed only: they include the collections
+    %% the sampler forces, which add about a tenth at 4,000 agents.
     _ = SmallHeap,
-    ?assert(LargeHeap < 2000000).
+    ?assert(LargeHeap < 500000).
 
 %%--------------------------------------------------------------------
 %% Plumbing
 %%--------------------------------------------------------------------
 
 %% Replay N agents (each stored request carrying Pad) and return the upstream's
-%% reductions over the replay and the peak of its LIVE heap, sampled every 5 ms.
+%% reductions over the replay and the peak of the heap words it still uses just
+%% after a full collection, sampled every 5 ms.
 replay_footprint(N, Pad) ->
     register_agents(N, Pad),
     reset_counters(),
@@ -143,12 +147,16 @@ replay_footprint(N, Pad) ->
     ok = wait_until(fun() -> yuzu_gw_registry:agent_count() =:= 0 end, 10000),
     {R1 - R0, Peak}.
 
-%% Each sample collects the upstream's garbage first, so it measures what the
-%% process still holds (a copy of the stored requests would be live data),
-%% not how far its heap happened to grow between two collections. Sampling the
-%% raw total_heap_size made the bound a measure of GC timing (#9979): the same
-%% code measured 75,112 and 1,023,477 words at 1,000 agents, and 2,540,858 at
-%% 4,000 on a loaded runner.
+%% Each sample collects the upstream's garbage first and then reads the words
+%% its heaps still USE (young heap, old heap and heap fragments, from
+%% garbage_collection_info), so it measures what the process holds: a copy of
+%% the stored requests would be live data, and so would the messages queued on
+%% its heap. Not total_heap_size, which is the size of the heap BLOCKS: before
+%% a collection it measures how far the heap grew since the last one (#9979:
+%% the same code read 75,112 and 1,023,477 words at 1,000 agents, and 2,540,858
+%% at 4,000 on a loaded runner), and even right after a full collection the VM
+%% can keep a block far larger than what survived (1,636,118 words of blocks
+%% holding 18,448 words, measured locally).
 sample_heap(Up, Test, Peak) ->
     receive stop -> Test ! {peak, self(), Peak}
     after 5 ->
@@ -161,8 +169,10 @@ sample_heap(Up, Test, Peak) ->
 live_heap(Pid) ->
     case erlang:garbage_collect(Pid) of
         true ->
-            case process_info(Pid, total_heap_size) of
-                {total_heap_size, H} -> {ok, H};
+            case process_info(Pid, garbage_collection_info) of
+                {garbage_collection_info, Info} ->
+                    {ok, lists:sum([proplists:get_value(K, Info)
+                                    || K <- [heap_size, old_heap_size, mbuf_size]])};
                 undefined -> undefined
             end;
         false -> undefined
