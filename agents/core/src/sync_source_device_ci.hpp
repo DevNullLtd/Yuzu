@@ -285,12 +285,6 @@ YUZU_EXPORT bool core_identity_unavailable(const CiRecord& rec);
 /// partitions, topology). The 15 required actions have none.
 inline constexpr std::chrono::seconds kDeviceCiSectionLimit{60};
 
-/// Test seams of the device_ci source; production passes none.
-struct DeviceCiTuning {
-    std::chrono::milliseconds time_limit{0}; ///< non-zero replaces kDeviceCiSectionLimit
-    CollectorRunner runner;                  ///< empty = the real bounded call
-};
-
 /// Build the `device_ci` SyncSource. The first four arguments are loaded plugin descriptors; if
 /// ANY is null (not built/loaded — e.g. `build_agent=false`) the source's collect returns
 /// `std::nullopt` and the scheduler no-ops it (a partial CI record is never synced). The fifth,
@@ -304,13 +298,14 @@ struct DeviceCiTuning {
 /// worker under kDeviceCiSectionLimit through `workers`, the agent-lifetime CollectorWorkers the
 /// installed_software source shares (one single-flight flag per plugin). A section whose worker
 /// timed out, found its plugin busy or could not start is `unavailable` with `agent:timeout`,
-/// `agent:busy` or `agent:rejected`.
+/// `agent:busy` or `agent:rejected`. `runner`, when set, replaces the real bounded call (a test
+/// seam; production passes none).
 YUZU_EXPORT SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
                                              const YuzuPluginDescriptor* device_identity,
                                              const YuzuPluginDescriptor* os_info,
                                              const YuzuPluginDescriptor* network_config,
                                              const YuzuPluginDescriptor* disk_actions,
                                              std::shared_ptr<CollectorWorkers> workers,
-                                             DeviceCiTuning tuning = {});
+                                             CollectorRunner runner = {});
 
 } // namespace yuzu::agent

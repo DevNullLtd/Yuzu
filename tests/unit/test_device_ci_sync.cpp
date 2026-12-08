@@ -32,7 +32,6 @@ using yuzu::agent::CiActionResult;
 using yuzu::agent::CollectorCallResult;
 using yuzu::agent::CollectorRunner;
 using yuzu::agent::CollectorWorkers;
-using yuzu::agent::DeviceCiTuning;
 using yuzu::agent::drain_collector_workers;
 using yuzu::agent::SyncScheduler;
 using yuzu::agent::SyncSource;
@@ -902,17 +901,17 @@ void reset_ci_fakes() {
 }
 
 SyncSource make_ci(const YuzuPluginDescriptor* hw, bool with_disk_actions,
-                   std::shared_ptr<CollectorWorkers> workers, DeviceCiTuning tuning = {}) {
+                   std::shared_ptr<CollectorWorkers> workers, CollectorRunner runner = {}) {
     return make_device_ci_source(hw, &kCiId, &kCiOs, &kCiNet,
                                  with_disk_actions ? &kCiDisk : nullptr, std::move(workers),
-                                 std::move(tuning));
+                                 std::move(runner));
 }
 
 std::optional<std::pair<std::string, std::string>>
 collect_ci(bool with_disk_actions = true,
            std::shared_ptr<CollectorWorkers> workers = std::make_shared<CollectorWorkers>(),
-           DeviceCiTuning tuning = {}) {
-    return make_ci(&kCiHw, with_disk_actions, std::move(workers), std::move(tuning)).collect();
+           CollectorRunner runner = {}) {
+    return make_ci(&kCiHw, with_disk_actions, std::move(workers), std::move(runner)).collect();
 }
 
 bool dispatched(const std::string& action) {
@@ -1335,11 +1334,6 @@ struct CiRunner {
             return {fn(), BoundedCallStatus::Completed};
         };
     }
-    DeviceCiTuning tuning() {
-        DeviceCiTuning t;
-        t.runner = runner();
-        return t;
-    }
 };
 
 constexpr const char* kRoutedSections[] = {"chassis", "baseboard", "swap",      "machine_id",
@@ -1355,7 +1349,7 @@ TEST_CASE("device_ci collect(): the section actions go through the shared bounde
     REQUIRE(base.has_value());
     reset_ci_fakes();
     CiRunner run;
-    const auto r = collect_ci(true, std::make_shared<CollectorWorkers>(), run.tuning());
+    const auto r = collect_ci(true, std::make_shared<CollectorWorkers>(), run.runner());
     REQUIRE(r.has_value());
 #ifdef _WIN32
     CHECK(run.limits.size() == 6); // volumes is not run on Windows
@@ -1380,7 +1374,7 @@ TEST_CASE("device_ci collect(): a hung section times out and its plugin's other 
     run.hang = &hang;
     run.arm_hang_next();
     auto workers = std::make_shared<CollectorWorkers>();
-    const auto r = make_ci(&kCiHungHw, true, workers, run.tuning()).collect();
+    const auto r = make_ci(&kCiHungHw, true, workers, run.runner()).collect();
     REQUIRE(r.has_value());
     const auto p = parse_blob(r->first);
     CHECK(p.status.at("chassis") == kUnanswered("agent:timeout"));
@@ -1415,12 +1409,12 @@ TEST_CASE("device_ci collect(): a rebuilt source shares the parked worker's flag
     run.hang = &hang;
     run.arm_hang_next();
     auto workers = std::make_shared<CollectorWorkers>();
-    REQUIRE(make_ci(&kCiHungHw, true, workers, run.tuning()).collect().has_value());
+    REQUIRE(make_ci(&kCiHungHw, true, workers, run.runner()).collect().has_value());
 
     // A reconnect builds a new source over the same agent-lifetime workers.
     CiRunner plain;
     g_dispatched.clear();
-    const auto again = make_ci(&kCiHungHw, true, workers, plain.tuning()).collect();
+    const auto again = make_ci(&kCiHungHw, true, workers, plain.runner()).collect();
     REQUIRE(again.has_value());
     CHECK(parse_blob(again->first).status.at("chassis") == kUnanswered("agent:busy"));
     CHECK(g_ci_hang_entries.load() == 1);
@@ -1438,7 +1432,7 @@ TEST_CASE("device_ci collect(): the teardown barrier waits for a parked section 
     run.hang = &hang;
     run.arm_hang_next();
     auto workers = std::make_shared<CollectorWorkers>();
-    REQUIRE(make_ci(&kCiHungHw, true, workers, run.tuning()).collect().has_value());
+    REQUIRE(make_ci(&kCiHungHw, true, workers, run.runner()).collect().has_value());
 
     std::size_t seen = 0;
     // Real-clock grace is the contract under test (as for installed_software); bounded at 60 ms.
@@ -1488,7 +1482,7 @@ TEST_CASE("device_ci sync: a recovered section is sent in full again and then ha
             rpcs.push_back(std::move(rpc));
             return std::vector<std::string>{}; // acknowledged, nothing needed
         });
-    sched.add_source(make_ci(&kCiHungHw, true, workers, run.tuning()));
+    sched.add_source(make_ci(&kCiHungHw, true, workers, run.runner()));
 
     // A live agent wakes at least every kMaxTickSeconds; a single far tick is a resume from sleep.
     const auto walk = [&](std::int64_t from, std::int64_t to, std::size_t want_rpcs) {
@@ -1537,7 +1531,7 @@ TEST_CASE("device_ci collect(): a section whose worker could not start reads rej
     CiRunner run;
     run.reject = true;
     auto workers = std::make_shared<CollectorWorkers>();
-    auto src = make_ci(&kCiHw, true, workers, run.tuning());
+    auto src = make_ci(&kCiHw, true, workers, run.runner());
     const auto r = src.collect();
     REQUIRE(r.has_value()); // the 22 base fields still land
     const auto p = parse_blob(r->first);

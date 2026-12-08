@@ -634,18 +634,14 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
                                  const YuzuPluginDescriptor* network_config,
                                  const YuzuPluginDescriptor* disk_actions,
                                  std::shared_ptr<CollectorWorkers> workers,
-                                 DeviceCiTuning tuning) {
+                                 CollectorRunner runner) {
     SyncSource src;
     src.name = "device_ci";
     src.interval = std::chrono::hours{24};
-    const auto limit = tuning.time_limit.count() > 0
-                           ? tuning.time_limit
-                           : std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 kDeviceCiSectionLimit);
     src.collect = [hardware, device_identity, os_info, network_config, disk_actions,
-                   workers = std::move(workers), limit,
-                   runner = std::move(tuning.runner)]() -> std::optional<std::pair<std::string,
-                                                                                 std::string>> {
+                   workers = std::move(workers),
+                   runner = std::move(runner)]() -> std::optional<std::pair<std::string,
+                                                                          std::string>> {
         if (hardware == nullptr || device_identity == nullptr || os_info == nullptr ||
             network_config == nullptr) {
             spdlog::debug("sync: a device_ci source plugin is not loaded — source idle "
@@ -737,8 +733,9 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
         // section is only a debug line.
         auto run_section = [&](const YuzuPluginDescriptor* d, const char* action,
                                CiActionResult& dst) {
-            CollectorCall call = bounded_collector_call(workers, d->name, d, action, {}, limit,
-                                                        LocalDispatcher::kCaptureMaxBytes, runner);
+            CollectorCall call =
+                bounded_collector_call(workers, d->name, d, action, {}, kDeviceCiSectionLimit,
+                                       LocalDispatcher::kCaptureMaxBytes, runner);
             switch (call.outcome) {
             case CollectorCall::Outcome::completed:
                 dst = to_action_result(std::move(call.result));
