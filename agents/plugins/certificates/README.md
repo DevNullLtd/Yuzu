@@ -5,11 +5,11 @@
 |---|---|
 | **What it does** | Certificate inventory and management for system stores |
 | **Version** | 1.0.0 |
-| **Kind** | Action · mutating · gathered (security.certificates.list, security.certificates.details, security.certificates.delete, security.certificates.discover, security.certificates.protocols, security.certificates.scan) |
+| **Kind** | Action · mutating · gathered (security.certificates.list, security.certificates.details, security.certificates.delete, security.certificates.discover, security.certificates.protocols, security.certificates.scan, security.certificates.walk) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
-| **Actions** | `delete` (definition `security.certificates.delete`) · `details` (definition `security.certificates.details`) · `discover` (definition `security.certificates.discover`) · `list` (definition `security.certificates.list`) · `protocols` (definition `security.certificates.protocols`) · `scan` (definition `security.certificates.scan`) |
-| **Security** | `list`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `details`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `discover`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `protocols`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `scan`: securable `Security` · operation Read · risk Medium · dispatch ReadOnly · approval gate AdminOrApproval; `delete`: securable `Security` · operation Delete · risk High · dispatch Destructive · approval gate AdminOrApproval |
-| **Roles** | execute: `list`: endpoint-admin, endpoint-operator, security-admin; `details`: endpoint-admin, endpoint-operator, security-admin; `delete`: endpoint-admin, security-admin; `discover`: endpoint-admin, endpoint-operator, security-admin; `protocols`: endpoint-admin, endpoint-operator, security-admin; `scan`: endpoint-admin, security-admin · author: content-author |
+| **Actions** | `delete` (definition `security.certificates.delete`) · `details` (definition `security.certificates.details`) · `discover` (definition `security.certificates.discover`) · `list` (definition `security.certificates.list`) · `protocols` (definition `security.certificates.protocols`) · `scan` (definition `security.certificates.scan`) · `walk` (definition `security.certificates.walk`) |
+| **Security** | `list`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `details`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `discover`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `protocols`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `scan`: securable `Security` · operation Read · risk Medium · dispatch ReadOnly · approval gate AdminOrApproval; `walk`: securable `Security` · operation Read · risk High · dispatch ReadOnly · approval gate AdminOrApproval; `delete`: securable `Security` · operation Delete · risk High · dispatch Destructive · approval gate AdminOrApproval |
+| **Roles** | execute: `list`: endpoint-admin, endpoint-operator, security-admin; `details`: endpoint-admin, endpoint-operator, security-admin; `delete`: endpoint-admin, security-admin; `discover`: endpoint-admin, endpoint-operator, security-admin; `protocols`: endpoint-admin, endpoint-operator, security-admin; `scan`: endpoint-admin, security-admin; `walk`: endpoint-admin, security-admin · author: content-author |
 <!-- END GENERATED -->
 
 ## How it works
@@ -572,6 +572,7 @@ A CurrentUser fallback row is announced by a `not_available` line before that st
 | `list` | ✅ supported · rung 1 · CryptoAPI (CertEnumCertificatesInStore) | ✅ supported · rung 2 · SecItem (System/root, in-process) + security find-certificate argv via subprocess runner (login) | ✅ supported · rung 1 · libcrypto X509 (in-process PEM parse) |
 | `protocols` | 🟡 constrained · rung 1 · bounded registry reads (SCHANNEL, HTTP.sys, RDP, SQL Server in both registry views), the bounded content read over IIS, WLAN and dot3 profiles, sshd and ssh, OpenVPN and Java and over the certificate files a binding names, and one bounded find by thumbprint in the LocalMachine system store per binding; no subprocess | 🟡 constrained · rung 1 · bounded content read + no-link walker over the fixed configuration paths of OpenSSL, nginx, Apache, Java, sshd and ssh, strongSwan and OpenVPN; certificates a binding names are read through the same bounded reader; no subprocess | 🟡 constrained · rung 1 · bounded content read + no-link walker over the fixed configuration paths of OpenSSL, crypto-policies, GnuTLS, nginx, Apache, Java, sshd and ssh, strongSwan, ipsec.conf, OpenVPN, NetworkManager and wpa_supplicant; certificates a binding names are read through the same bounded reader; no subprocess |
 | `scan` | 🟡 constrained · rung 1 · bounded content read + ordered walker over fixed locations resolved through known folders, libcrypto, the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image | 🟡 constrained · rung 1 · bounded content read + ordered walker over fixed locations, libcrypto, the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image | ✅ supported · rung 1 · bounded content read + ordered walker over fixed locations and the local users' profiles, libcrypto, the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image |
+| `walk` | 🟡 constrained · rung 1 · bounded content read + ordered walker over every fixed drive after discover's and scan's places, libcrypto, the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image | 🟡 constrained · rung 2 · discover's stores (SecItem keychain pages and trust settings in process, the login keychain through a security find-certificate argv via the subprocess runner), then bounded content read + ordered walker over scan's places and every local mount, libcrypto, the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image | 🟡 constrained · rung 1 · bounded content read + ordered walker over every local mount after discover's and scan's places, libcrypto, the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
@@ -586,6 +587,9 @@ A CurrentUser fallback row is announced by a `not_available` line before that st
 - **`scan` / Windows** — per-user profile directories are not read (not_attempted, user_dir_unmeasured); files, keystore passwords and unsupported formats as on Linux, and a file in a directory named .ssh or .gnupg under a root is refused with owner_or_link_refused, as no directory owner is known there
 - **`scan` / macOS** — per-user profile directories are not read (not_attempted, user_dir_unmeasured); files, keystore passwords and unsupported formats as on Linux, and a directory named .ssh or .gnupg under a root is read by file name under the owner rule of its own directory
 - **`scan` / Linux** — reads files named like a certificate, keystore or SSH key file (authorized_keys, known_hosts; 16 MiB each; a name with no such extension, or a .pub, .gpg, .pgp, .asc or .kbx name, is read only when its first 64 KiB hold a certificate, PKCS#7 or OpenPGP public key PEM block or an SSH public key line at the start of a line, a binary OpenPGP public keyring or GnuPG keybox header, a DER sequence or a keystore magic); each user's .ssh and .gnupg are read by file name when root or the user's own account owns the file with one link, and every other root reads a directory with either name by the same file names, under the same rule with the owner of the file's own directory, so a certificate file there is not opened; keystore passwords tried on a machine root: the secret the dispatch names by reference (keystore_secret_ref) when one is delivered, then none, empty and the Java default, and on a per-user profile root only none, empty and the Java default; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported, never parsed
+- **`walk` / Windows** — user profile directories are not read (not_attempted, user_dir_unmeasured); a drive that is not fixed is not walked (reported not_attempted); a reparse point is skipped and reported; files as for scan, and a file in a directory named .ssh or .gnupg is refused with owner_or_link_refused, as no directory owner is known there; keystore passwords none, empty and the Java default (walk takes no keystore_secret_ref)
+- **`walk` / macOS** — a profile directory under /Users/<name> (not /Users/Shared), /private/var/root or the same paths below /Volumes/<volume> is not read (not_attempted, user_dir_unmeasured) and a home kept elsewhere is read; network and pseudo filesystems and mounts the plan refuses are not walked (reported not_attempted); files and key directories as for scan; keystore passwords none, empty and the Java default (walk takes no keystore_secret_ref)
+- **`walk` / Linux** — network and pseudo filesystems and mounts the plan refuses are not walked (reported not_attempted), so a walk from / reads partial; files and key directories as for scan; keystore passwords none, empty and the Java default (walk takes no keystore_secret_ref); a directory over 50,000 entries is read in pages; one walk at a time per device
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -657,6 +661,26 @@ Binaries and network: Windows runs none, in-process CryptoAPI only, and links Op
 | `security.certificates.scan` | `serial` | string | no | - | maxLength 1024 | Keep certificates with this serial number, in hex, with or without colons and leading zeros. |
 | `security.certificates.scan` | `kind` | string | no | - | enum: x509, ssh_cert, ssh_key, openpgp | Keep objects of this kind (x509, ssh_cert, ssh_key or openpgp). |
 | `security.certificates.scan` | `key_present` | string | no | - | enum: true, false, present, none, unknown | Keep certificates a store says a private key is associated with (true or present), says none is (false or none), or cannot say (unknown). The answer is the store's metadata; no key is opened to give it, and the key may since have been deleted. |
+| `security.certificates.walk` | `source_kinds` | string | no | - | maxLength 128 | Optional comma-separated list of the source kinds to read: machine, user, service, policy, enterprise and trust (the stores of the discover action), file (the places of the scan action) and disk (the disks and the notes on what is not walked). Empty reads every source. A name outside the list is refused with bad_source_kinds; the kind disk is refused by the discover and scan actions, as their kinds are not the walk's disk kind. |
+| `security.certificates.walk` | `where` | string | no | - | maxLength 4096 | Optional device-side filter: key op value items separated by a semicolon, all of which must hold for a certificate and one of its places. Operators are exists, absent, eq, contains, lt, gt and in; the value is the rest of the item after the operator and one space, %XX escapes a byte, and in takes a comma-separated list. Keys are the field and property keys the rows carry (README key table), ext.<oid>, ext.<oid>.critical, name.subject.<oid> or name.issuer.<oid>, x509.ext.aia.<oid>, x509.ext.sia.<oid> and win.prop.<id>; any other key is refused, so a mistyped key never reads as an empty answer (the OID or id inside a family is checked for form, not for existence). A key that repeats on a certificate matches when any value matches (ssh.principal eq alice returns the SSH certificates valid for alice; openpgp.user_id contains @example.org returns the OpenPGP keys with a matching user id). At most 16 predicates in all, counting the convenience parameters. A refused filter answers invalid with its own token (too_many_predicates, unknown_operator, unknown_key, bad_predicate, bad_escape, bad_value, operator_not_for_type, where_too_long). |
+| `security.certificates.walk` | `as_of` | string | no | - | maxLength 20 | The instant the age and expiry parameters are measured from, as seconds since the epoch or as RFC 3339 UTC (YYYY-MM-DDTHH:MM:SSZ). Required with expires_within_days, age_over_days or a where predicate on x509.age_days or x509.expires_in_days (as_of_required otherwise), because the device is never asked what time it is for a fleet-wide comparison. |
+| `security.certificates.walk` | `cursor` | string | no | - | maxLength 65408 | The token of the cursor row of the previous slice of this same walk; leave empty for the first slice. A cursor is valid only in the agent process that issued it, for this request (source kinds, filters and as_of): a token the agent did not issue, one sealed under a key this agent process does not hold (an agent restart draws a new key), one from the discover or scan action and one carried to a changed request or to a changed list of local disks are refused with bad_cursor before any certificate is read. |
+| `security.certificates.walk` | `issuer` | string | no | - | maxLength 1024 | Keep certificates whose issuer name contains this text (x509.issuer_name contains). |
+| `security.certificates.walk` | `subject` | string | no | - | maxLength 1024 | Keep certificates whose subject name contains this text (x509.subject_name contains). |
+| `security.certificates.walk` | `san` | string | no | - | maxLength 1024 | Keep certificates with a subject alternative name that contains this text (x509.san contains). |
+| `security.certificates.walk` | `sig_alg` | string | no | - | maxLength 1024 | Keep certificates whose signature algorithm name contains this text, for example sha1 (x509.sig_alg.name contains). |
+| `security.certificates.walk` | `key_alg` | string | no | - | maxLength 1024 | Keep certificates whose public key algorithm name contains this text, for example rsa or ec (x509.key.alg contains). |
+| `security.certificates.walk` | `key_bits_below` | int32 | no | - | minimum 0 · maximum 999999999 | Keep certificates whose public key is smaller than this many bits (x509.key.bits lt). |
+| `security.certificates.walk` | `expires_within_days` | int32 | no | - | minimum 0 · maximum 999999999 | Keep certificates that expire within this many days of as_of, including those already expired (x509.expires_in_days lt the value plus one). Needs as_of. |
+| `security.certificates.walk` | `age_over_days` | int32 | no | - | minimum 0 · maximum 999999999 | Keep certificates issued more than this many days before as_of (x509.age_days gt). Needs as_of. |
+| `security.certificates.walk` | `validity_over_days` | int32 | no | - | minimum 0 · maximum 999999999 | Keep certificates whose validity period is longer than this many days (x509.validity_days gt). |
+| `security.certificates.walk` | `ca` | string | no | - | enum: true, false | Keep certificates whose basic constraints say they are (true) or are not (false) a certificate authority. |
+| `security.certificates.walk` | `self_signed` | string | no | - | enum: true, false | Keep certificates whose issuer and subject are the same name (true), or the others (false); no signature is verified. |
+| `security.certificates.walk` | `eku` | string | no | - | maxLength 1024 | Keep certificates that list this extended key usage: a name (serverauth, clientauth, codesigning, emailprotection, timestamping, ocspsigning, anyextendedkeyusage) or a dotted OID. |
+| `security.certificates.walk` | `fingerprint` | string | no | - | maxLength 1024 | Keep the certificate with this fingerprint of its encoded bytes: SHA-256 (64 hex digits), SHA-1 (40) or MD5 (32), upper or lower case, with or without colons. The length picks the hash. |
+| `security.certificates.walk` | `serial` | string | no | - | maxLength 1024 | Keep certificates with this serial number, in hex, with or without colons and leading zeros. |
+| `security.certificates.walk` | `kind` | string | no | - | enum: x509, ssh_cert, ssh_key, openpgp | Keep objects of this kind (x509, ssh_cert, ssh_key or openpgp). |
+| `security.certificates.walk` | `key_present` | string | no | - | enum: true, false, present, none, unknown | Keep certificates a store says a private key is associated with (true or present), says none is (false or none), or cannot say (unknown). The answer is the store's metadata; no key is opened to give it, and the key may since have been deleted. |
 <!-- END GENERATED -->
 
 ### Outputs
@@ -747,6 +771,23 @@ Binaries and network: Windows runs none, in-process CryptoAPI only, and links Op
 | `field_9` | string | - | Windows, Linux, macOS | `2048` | cert: the public key size in bits, or "-". name: the length of the value in the object, or "-". occ: the label or alias the store gives the place, or "-". |
 | `field_10` | string | - | Windows, Linux, macOS | `sha256WithRSAEncryption` | cert: the signature algorithm, or "-". occ: the ordinal of the place within its source. |
 | `field_11` | string | - | Windows, Linux, macOS | `-` | cert: notes about the object, comma-joined, or "-" (v1, negative_serial, empty_serial, ber, trailing_bytes, duplicate_extension, value_unlocated). occ: the offset of the object within the file it was found in, or "-". |
+
+**`security.certificates.walk` — `row_kind|field_1|field_2|field_3|field_4|field_5|field_6|field_7|field_8|field_9|field_10|field_11`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `row_kind` | string | `cert` `ext` `name` `san` `field` `occ` `prop` `bytes` `coverage` `cursor` `discover` | Windows, Linux, macOS | `cert` | Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), bytes (the exact encoded bytes, in chunks), coverage (one per source read), cursor (the token to continue) and discover (the last row of every slice). |
+| `field_1` | string | - | Windows, Linux, macOS | `0f7c2a51e9d3b6a84c1d0e5f7a9b2c3d4e6f8091a2b3c4d5e6f708192a3b4c5d` | cert, ext, name, san, field, prop and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error. |
+| `field_2` | string | - | Windows, Linux, macOS | `x509` | cert: the object kind (x509). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, file or disk). discover: the reason, or "-". |
+| `field_3` | string | - | Windows, Linux, macOS | `ok` | cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported or not_attempted). discover: seq=<n>, the slice number. |
+| `field_4` | string | - | Windows, Linux, macOS | `CN=Example Root CA,O=Example` | cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the closed reason, or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor. |
+| `field_5` | string | - | Windows, Linux, macOS | `CN=Example Root CA,O=Example` | cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">. |
+| `field_6` | string | - | Windows, Linux, macOS | `2024-01-09T00:00:00Z` | cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does). |
+| `field_7` | string | - | Windows, Linux, macOS | `2034-01-09T00:00:00Z` | cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, "-" for one past year 9999; for an OpenPGP key its expiry, "-" for one that never expires), or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-". |
+| `field_8` | string | - | Windows, Linux, macOS | `rsaEncryption` | cert: the public key algorithm, or "-". ext: the offset of the extension value in the object. name: the offset of the value in the object, or "-". occ: the container (a keychain or a file within a bundle), or "-". |
+| `field_9` | string | - | Windows, Linux, macOS | `2048` | cert: the public key size in bits, or "-". name: the length of the value in the object, or "-". occ: the label or alias the store gives the place, or "-". |
+| `field_10` | string | - | Windows, Linux, macOS | `sha256WithRSAEncryption` | cert: the signature algorithm, or "-". occ: the ordinal of the place within its source. |
+| `field_11` | string | - | Windows, Linux, macOS | `-` | cert: notes about the object, comma-joined, or "-" (v1, negative_serial, empty_serial, ber, trailing_bytes, duplicate_extension, value_unlocated). occ: the offset of the object within the file it was found in, or "-". |
 <!-- END GENERATED -->
 
 ### Result status
@@ -784,7 +825,7 @@ Binaries and network: Windows runs none, in-process CryptoAPI only, and links Op
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-07 · LocalSystem (elevated) · leg-hash f2816d2b98a9
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-08 · LocalSystem (elevated, machine SID redacted) · leg-hash 34dd0b5faa05
 
 ```
 == action=list
@@ -829,15 +870,15 @@ occ|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765
 prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|container.format|text|ssh_authorized_keys|19
 prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|ssh.line.option|text|command|7
 prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|ssh.line.option|text|from|4
-prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|file.modified|time|2026-12-07T11:30:54Z|20
-prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|file.changed|time|2026-12-07T12:28:56Z|20
-prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|file.birth|time|2026-12-07T12:28:56Z|20
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|file.modified|time|2026-12-08T12:50:57Z|20
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|file.changed|time|2026-12-08T13:05:55Z|20
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|file.birth|time|2026-12-08T13:05:55Z|20
 prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|key.association|text|unknown|7
 prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|key.exportable|text|unknown|7
 prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|key.note|text|key_may_since_have_been_deleted|31
 cert|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|ssh_key|ok|-|-|-|-|ssh-rsa|3072|-|-
 field|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|ssh.key.type|text|ssh-rsa|4|7
-… 12 of 208 rows shown
+… 12 of 252 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=delete
@@ -860,9 +901,25 @@ proto|tls|schannel|both|default|win.schannel.ciphers|SYSTEM\CurrentControlSet\Co
 proto|tls|schannel|both|default|win.schannel.hashes|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Hashes|hash|enabled|os_default
 … 12 of 42 rows shown
 [result_status] UNDECLARED / UNKNOWN
+
+== action=walk source_kinds=disk where="occ.store_or_path contains yuzu_test_snrcertssh;kind in ssh_cert,ssh_key,openpgp"
+occ|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|b950c3a59ac0dd721066c4b10f2cf952|disk|walk:C:/|C:/|C:/ProgramData/yuzu_test_snrcertssh/authorized_keys||||0|0
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|b950c3a59ac0dd721066c4b10f2cf952|container.format|text|ssh_authorized_keys|19
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|b950c3a59ac0dd721066c4b10f2cf952|ssh.line.option|text|command|7
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|b950c3a59ac0dd721066c4b10f2cf952|ssh.line.option|text|from|4
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|b950c3a59ac0dd721066c4b10f2cf952|file.modified|time|2026-12-08T12:50:57Z|20
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|b950c3a59ac0dd721066c4b10f2cf952|file.changed|time|2026-12-08T13:05:55Z|20
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|b950c3a59ac0dd721066c4b10f2cf952|file.birth|time|2026-12-08T13:05:55Z|20
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|b950c3a59ac0dd721066c4b10f2cf952|key.association|text|unknown|7
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|b950c3a59ac0dd721066c4b10f2cf952|key.exportable|text|unknown|7
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|b950c3a59ac0dd721066c4b10f2cf952|key.note|text|key_may_since_have_been_deleted|31
+cert|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|ssh_key|ok|-|-|-|-|ssh-rsa|3072|-|-
+field|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|ssh.key.type|text|ssh-rsa|4|7
+… 12 of 234 rows shown
+[result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-07 · euid 501 · leg-hash f2816d2b98a9
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-08 · euid 501 · leg-hash 34dd0b5faa05
 
 ```
 == action=list
@@ -905,7 +962,7 @@ prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74
 prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|ssh.line.option|text|command|7
 prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|ssh.line.option|text|from|4
 prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|file.modified|time|2026-12-07T11:16:48Z|20
-prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|file.changed|time|2026-12-07T11:47:44Z|20
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|file.changed|time|2026-12-08T14:29:11Z|20
 prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|file.birth|time|2026-12-07T11:16:48Z|20
 prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|key.association|text|unknown|7
 prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|key.exportable|text|unknown|7
@@ -935,9 +992,25 @@ coverage|mac.profiles|unsupported|unsupported|profiles_not_readable|rows=0
 coverage|mac.managed_prefs|unsupported|unsupported|binary_plist_unsupported|rows=0
 … 12 of 13 rows shown
 [result_status] UNDECLARED / UNKNOWN
+
+== action=walk source_kinds=disk fingerprint=17F3DE5E9F0F19E98EF61F32266E20C407AE30EE
+occ|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|disk|walk:/|/|/System/Library/AssetsV2/com_apple_MobileAsset_PKITrustStore/purpose_auto/d1b36c40ecf011c1a2dfeacc93215881ad4cf525.asset/.AssetData/Anchors/018E13F0772532CF809BD1B17281867283FC48C6E13BE9C69812854A490C1B05.cer||||0|0
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|container.format|text|der|3
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|file.modified|time|2026-09-28T21:43:07Z|20
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|file.changed|time|2026-09-28T21:43:07Z|20
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|file.birth|time|2026-09-28T21:43:07Z|20
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|key.association|text|unknown|7
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|key.exportable|text|unknown|7
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|key.note|text|key_may_since_have_been_deleted|31
+cert|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509|ok|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|2021-01-15T00:00:00Z|2046-01-14T23:59:59Z|ecPublicKey|384|ecdsa-with-SHA384|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.version|int|3|12|1
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.serial|text|9E09365ACF7D9C8B93E1C0B042A2EF3|15|16
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.serial.raw|bytes|09e09365acf7d9c8b93e1c0b042a2ef3|15|16
+… 12 of 64 rows shown
+[result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) x86_64 · container · 2026-12-07 · euid 0 · leg-hash f2816d2b98a9
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) x86_64 · container · 2026-12-08 · euid 0 · leg-hash 34dd0b5faa05
 
 ```
 == action=list
@@ -964,9 +1037,9 @@ C=US, O=Google Trust Services LLC, CN=GTS Root R4|C=US, O=Google Trust Services 
 == action=discover where="kind in ssh_cert,ssh_key,openpgp"
 occ|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|machine|linux:ssh:/etc/ssh|/etc/ssh|/etc/ssh/ssh_host_yuzu_test_ed25519_key.pub||||0|0
 prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|container.format|text|ssh_public_key|14
-prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|file.modified|time|2026-12-07T13:23:56Z|20
-prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|file.changed|time|2026-12-07T13:23:56Z|20
-prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|file.birth|time|2026-12-07T13:23:56Z|20
+prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|file.modified|time|2026-12-08T15:33:58Z|20
+prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|file.changed|time|2026-12-08T15:33:58Z|20
+prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|file.birth|time|2026-12-08T15:33:58Z|20
 prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|key.association|text|unknown|7
 prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|key.exportable|text|unknown|7
 prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|key.note|text|key_may_since_have_been_deleted|31
@@ -1013,6 +1086,22 @@ coverage|linux.ssh|file|complete|absent|rows=0
 coverage|linux.strongswan|file|complete|absent|rows=0
 … 12 of 17 rows shown
 [result_status] UNDECLARED / UNKNOWN
+
+== action=walk source_kinds=disk subject="ISRG Root X1"
+occ|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|03555ba9409fb7c89f8cf3090294b645|disk|walk:/srv/walk|/srv/walk|/srv/walk/isrg-root-x1.pem||||0|0
+prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|03555ba9409fb7c89f8cf3090294b645|container.format|text|pem|3
+prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|03555ba9409fb7c89f8cf3090294b645|file.modified|time|2026-12-08T15:33:58Z|20
+prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|03555ba9409fb7c89f8cf3090294b645|file.changed|time|2026-12-08T15:33:58Z|20
+prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|03555ba9409fb7c89f8cf3090294b645|file.birth|time|2026-12-08T15:33:58Z|20
+prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|03555ba9409fb7c89f8cf3090294b645|key.association|text|unknown|7
+prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|03555ba9409fb7c89f8cf3090294b645|key.exportable|text|unknown|7
+prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|03555ba9409fb7c89f8cf3090294b645|key.note|text|key_may_since_have_been_deleted|31
+cert|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|x509|ok|CN=ISRG Root X1,O=Internet Security Research Group,C=US|CN=ISRG Root X1,O=Internet Security Research Group,C=US|2015-06-04T11:04:38Z|2035-06-04T11:04:38Z|rsaEncryption|4096|sha256WithRSAEncryption|-
+field|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|x509.version|int|3|12|1
+field|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|x509.serial|text|8210CFB0D240E3594463E0BB63828B00|15|17
+field|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|x509.serial.raw|bytes|008210cfb0d240e3594463e0bb63828b00|15|17
+… 12 of 81 rows shown
+[result_status] UNDECLARED / UNKNOWN
 ```
 <!-- END GENERATED -->
 
@@ -1027,10 +1116,10 @@ coverage|linux.strongswan|file|complete|absent|rows=0
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/certificates/src/certificates_contained.hpp` · `agents/plugins/certificates/src/certificates_discover.hpp` · `agents/plugins/certificates/src/certificates_discover_linux.cpp` · `agents/plugins/certificates/src/certificates_discover_macos.cpp` · `agents/plugins/certificates/src/certificates_discover_win.cpp` · `agents/plugins/certificates/src/certificates_file_leg.hpp` · `agents/plugins/certificates/src/certificates_keystore_bks.hpp` · `agents/plugins/certificates/src/certificates_keystore_java.hpp` · `agents/plugins/certificates/src/certificates_keystore_nss.hpp` · `agents/plugins/certificates/src/certificates_keystore_pkcs.hpp` · `agents/plugins/certificates/src/certificates_linux_store.hpp` · `agents/plugins/certificates/src/certificates_macos_parsers.hpp` · `agents/plugins/certificates/src/certificates_p11kit.hpp` · `agents/plugins/certificates/src/certificates_plugin.cpp` · `agents/plugins/certificates/src/certificates_scan.hpp` · `agents/plugins/certificates/src/certificates_scan_linux.cpp` · `agents/plugins/certificates/src/certificates_scan_macos.cpp` · `agents/plugins/certificates/src/certificates_scan_win.cpp` · `agents/plugins/certificates/src/certificates_ssh_openpgp.hpp` · `agents/plugins/certificates/src/certificates_win_blob.hpp` · `agents/plugins/certificates/src/protocols_action.hpp` · `agents/plugins/certificates/src/protocols_legs.hpp` · `agents/plugins/certificates/src/protocols_linux.cpp` · `agents/plugins/certificates/src/protocols_macos.cpp` · `agents/plugins/certificates/src/protocols_model.hpp` · `agents/plugins/certificates/src/protocols_parsers_ipsec.hpp` · `agents/plugins/certificates/src/protocols_parsers_servers.hpp` · `agents/plugins/certificates/src/protocols_parsers_ssh.hpp` · `agents/plugins/certificates/src/protocols_parsers_tls.hpp` · `agents/plugins/certificates/src/protocols_reader.cpp` · `agents/plugins/certificates/src/protocols_win.cpp`
+- Plugin: `agents/plugins/certificates/src/certificates_contained.hpp` · `agents/plugins/certificates/src/certificates_discover.hpp` · `agents/plugins/certificates/src/certificates_discover_linux.cpp` · `agents/plugins/certificates/src/certificates_discover_macos.cpp` · `agents/plugins/certificates/src/certificates_discover_win.cpp` · `agents/plugins/certificates/src/certificates_file_leg.hpp` · `agents/plugins/certificates/src/certificates_keystore_bks.hpp` · `agents/plugins/certificates/src/certificates_keystore_java.hpp` · `agents/plugins/certificates/src/certificates_keystore_nss.hpp` · `agents/plugins/certificates/src/certificates_keystore_pkcs.hpp` · `agents/plugins/certificates/src/certificates_linux_store.hpp` · `agents/plugins/certificates/src/certificates_macos_parsers.hpp` · `agents/plugins/certificates/src/certificates_p11kit.hpp` · `agents/plugins/certificates/src/certificates_plugin.cpp` · `agents/plugins/certificates/src/certificates_scan.hpp` · `agents/plugins/certificates/src/certificates_scan_linux.cpp` · `agents/plugins/certificates/src/certificates_scan_macos.cpp` · `agents/plugins/certificates/src/certificates_scan_win.cpp` · `agents/plugins/certificates/src/certificates_ssh_openpgp.hpp` · `agents/plugins/certificates/src/certificates_walk.hpp` · `agents/plugins/certificates/src/certificates_walk_linux.cpp` · `agents/plugins/certificates/src/certificates_walk_macos.cpp` · `agents/plugins/certificates/src/certificates_walk_win.cpp` · `agents/plugins/certificates/src/certificates_win_blob.hpp` · `agents/plugins/certificates/src/protocols_action.hpp` · `agents/plugins/certificates/src/protocols_legs.hpp` · `agents/plugins/certificates/src/protocols_linux.cpp` · `agents/plugins/certificates/src/protocols_macos.cpp` · `agents/plugins/certificates/src/protocols_model.hpp` · `agents/plugins/certificates/src/protocols_parsers_ipsec.hpp` · `agents/plugins/certificates/src/protocols_parsers_servers.hpp` · `agents/plugins/certificates/src/protocols_parsers_ssh.hpp` · `agents/plugins/certificates/src/protocols_parsers_tls.hpp` · `agents/plugins/certificates/src/protocols_reader.cpp` · `agents/plugins/certificates/src/protocols_win.cpp`
 - Definitions: `content/definitions/certificates.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp`
-- Tests: `tests/test_certificates_definition.py` · `tests/test_certificates_no_key_material.py` · `tests/unit/test_certificates_discover.cpp` · `tests/unit/test_certificates_discover_legs.cpp` · `tests/unit/test_certificates_discover_local_dispatcher.cpp` · `tests/unit/test_certificates_keystore_java.cpp` · `tests/unit/test_certificates_keystore_misc.cpp` · `tests/unit/test_certificates_keystore_pkcs.cpp` · `tests/unit/test_certificates_linux_store.cpp` · `tests/unit/test_certificates_macos.cpp` · `tests/unit/test_certificates_macos_actions.cpp` · `tests/unit/test_certificates_protocols_action.cpp` · `tests/unit/test_certificates_protocols_legs.cpp` · `tests/unit/test_certificates_protocols_local_dispatcher.cpp` · `tests/unit/test_certificates_protocols_parsers_ipsec.cpp` · `tests/unit/test_certificates_protocols_parsers_servers.cpp` · `tests/unit/test_certificates_protocols_parsers_ssh.cpp` · `tests/unit/test_certificates_protocols_parsers_tls.cpp` · `tests/unit/test_certificates_scan.cpp` · `tests/unit/test_certificates_store_honesty.cpp` · `tests/unit/test_certificates_x509.cpp`
+- Tests: `tests/test_certificates_definition.py` · `tests/test_certificates_no_key_material.py` · `tests/unit/test_certificates_discover.cpp` · `tests/unit/test_certificates_discover_legs.cpp` · `tests/unit/test_certificates_discover_local_dispatcher.cpp` · `tests/unit/test_certificates_keystore_java.cpp` · `tests/unit/test_certificates_keystore_misc.cpp` · `tests/unit/test_certificates_keystore_pkcs.cpp` · `tests/unit/test_certificates_linux_store.cpp` · `tests/unit/test_certificates_macos.cpp` · `tests/unit/test_certificates_macos_actions.cpp` · `tests/unit/test_certificates_protocols_action.cpp` · `tests/unit/test_certificates_protocols_legs.cpp` · `tests/unit/test_certificates_protocols_local_dispatcher.cpp` · `tests/unit/test_certificates_protocols_parsers_ipsec.cpp` · `tests/unit/test_certificates_protocols_parsers_servers.cpp` · `tests/unit/test_certificates_protocols_parsers_ssh.cpp` · `tests/unit/test_certificates_protocols_parsers_tls.cpp` · `tests/unit/test_certificates_scan.cpp` · `tests/unit/test_certificates_store_honesty.cpp` · `tests/unit/test_certificates_walk.cpp` · `tests/unit/test_certificates_x509.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
-- Changelog: `changelog.d/9309-certificates-discover-stores.added.md` · `changelog.d/9309-certificates-protocols.added.md` · `changelog.d/9309-certificates-restricted-tier.changed.md` · `changelog.d/9309-certificates-scan-operator-passwords.added.md` · `changelog.d/9309-certificates-scan.added.md` · `changelog.d/9309-certificates-ssh-openpgp.added.md`
+- Changelog: `changelog.d/9309-certificates-discover-stores.added.md` · `changelog.d/9309-certificates-protocols.added.md` · `changelog.d/9309-certificates-restricted-tier.changed.md` · `changelog.d/9309-certificates-scan-operator-passwords.added.md` · `changelog.d/9309-certificates-scan.added.md` · `changelog.d/9309-certificates-ssh-openpgp.added.md` · `changelog.d/9309-certificates-walk.added.md`
 <!-- END GENERATED -->
