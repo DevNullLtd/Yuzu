@@ -120,7 +120,7 @@ upstream_holds_no_fleet_copy() ->
     %% a little with the fleet (the guard stamps of the replayed sessions and
     %% the workers' results in the mailbox, a few words each). The reductions
     %% are printed only: they include the collections the sampler forces, which
-    %% add about a tenth at 4,000 agents.
+    %% add a few percent at 4,000 agents.
     _ = SmallHeap,
     %% At least one sample landed: a reading of 0 would pass the bound vacuously.
     ?assert(LargeHeap > 0),
@@ -132,7 +132,7 @@ upstream_holds_no_fleet_copy() ->
 
 %% Replay N agents (each stored request carrying Pad) and return the upstream's
 %% reductions over the replay and the peak of the heap words it still uses, as
-%% measured by its full collections (forced every 5 ms).
+%% measured by its full collections (forced at least 5 ms apart).
 replay_footprint(N, Pad) ->
     register_agents(N, Pad),
     reset_counters(),
@@ -153,7 +153,9 @@ replay_footprint(N, Pad) ->
     {R1 - R0, Peak}.
 
 %% The sampler traces the upstream's garbage collections and forces a full
-%% collection every 5 ms. Each `gc_major_end' event carries the heap words the
+%% collection after each 5 ms with no trace event (the upstream's own minor
+%% collections restart that wait, so in practice one every 15-25 ms during a
+%% replay, plus one at the end). Each `gc_major_end' event carries the words the
 %% collection itself found still in use (young plus old heap; heap fragments
 %% are merged by a full collection), so the reading is what the process holds
 %% at that instant: a copy of the stored requests would be live data, and so
