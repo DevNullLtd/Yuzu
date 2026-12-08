@@ -2334,7 +2334,7 @@ from them (#9026). The record is the agent's own log (it rotates).
 Published on every fleet-health sweep (~15 s). A metric nobody reported is
 **absent**, never zero (exception: server-owned agent counts such as
 `yuzu_fleet_echo_db_corruption_agents`, `yuzu_fleet_echo_storage_offline{reason}`, `yuzu_fleet_inventory_sync_skipping{source}` and
-the `yuzu_fleet_agents_dedup_*` counts are published every sweep, 0 included, and so are the two `yuzu_fleet_agents_guardian_spark_fault_*` meta gauges, per `os` the sweep saw; the three `yuzu_fleet_agents_guardian_*_failures` counts are published, 0 included, only for an `os` whose `_spark_fault_reporting` is above 0, and have no series elsewhere); values are validated server-side (forged
+the `yuzu_fleet_agents_dedup_*` counts are published every sweep, 0 included, and so are the two `yuzu_fleet_agents_guardian_spark_fault_*` meta gauges and the two `yuzu_fleet_agents_spark_file_verify_{reporting,tag_rejected}` meta gauges, per `os` the sweep saw; the three `yuzu_fleet_agents_guardian_*_failures` counts are published, 0 included, only for an `os` whose `_spark_fault_reporting` is above 0, and have no series elsewhere); values are validated server-side (forged
 non-finite / out-of-range readings are rejected).
 
 | Metric | Type | Description |
@@ -3500,9 +3500,11 @@ A1's enforcement-state changes are covered by the separate, threshold-free `Yuzu
 
 ### Spark File verification fleet gauges (#7658)
 
-Six heartbeat tags export the File mechanism's directory-identity verification counters: how many
-times the agent launched a periodic check, could not decide one, had a launch refused or fail to
-start, found a lost path whose read would not drain, or left a due check unlaunched. The server
+Six heartbeat tags export the verification counters of the Windows file-watching part of the
+Guardian Spark detection engine (the "File mechanism", see `guaranteed-state.md`): whether the agent
+has ever launched a periodic directory-identity check, and whether a check could not decide, had a
+launch refused or fail to start, found a lost path whose read would not drain, or left a due check
+unlaunched. The server
 publishes each as a **count of agents** (those with a value above 0), not a fleet sum, in the same
 shape as the Guardian Spark fault counts above: the question an operator asks, "how many
 endpoints?", is the number published.
@@ -3522,7 +3524,7 @@ does a legacy-path agent, a Spark path that failed to start, and an agent that p
 Each of those is *not measured*, never a clean `0`.
 
 **What each agent contributes in a sweep.** The agent writes `yuzu.spark_file_verify_launched`, the
-presence tag, **last**, so a valid presence tag means the other five were written before it:
+marker tag, **last**, so if the server sees a valid marker tag the other five were written before it:
 
 | The agent's latest heartbeat carries | `..._spark_file_verify_reporting{os}` | `..._spark_file_verify_tag_rejected{os}` | Counts |
 |---|---|---|---|
@@ -3532,8 +3534,8 @@ presence tag, **last**, so a valid presence tag means the other five were writte
 | a tag absent, or the presence tag absent | no change | +1 | none |
 | the presence tag present but not exactly `0` or `1` | no change | +1 | none |
 
-The presence tag is a **latched witness**, exactly the one-byte value `0` or `1`; anything else is
-refused. Every other tag is a count: a refused value is non-numeric, empty, negative, longer than 10
+The marker tag is a yes/no flag that becomes `1` the first time a timed check launches and stays `1`
+until the agent restarts: exactly the one-byte value `0` or `1`; anything else is refused. Every other tag is a count: a refused value is non-numeric, empty, negative, longer than 10
 digits or above 1,000,000,000, dropped and never clamped. (The agent itself saturates a count at
 1,000,000,000, so a real agent never sends a refused value.) A count never exceeds
 `..._spark_file_verify_reporting` for the same `os`.
@@ -3548,8 +3550,9 @@ the periodic timer. Parent-directory-driven checks are not counted in it. So the
 
 **What the counts do not see.** A `0` in `..._verify_refused`, `..._verify_launch_failed`,
 `..._path_lost_stuck` or `..._verify_starved` does not mean no watch is waiting for a check: a check
-that is running and hung is counted nowhere, and a parent-directory-driven check that is owed and not
-launched is counted nowhere. `..._verify_unverifiable` can precede a fault but a watch can fault
+that is running and hung, and a parent-directory-driven check that is owed and not launched, are not
+exported (the agent keeps counters for both and logs them at warning level, but they do not reach the
+heartbeat). `..._verify_unverifiable` can precede a fault but a watch can fault
 while it stays 0, because parent-directory-driven undecided results share the same streak without
 being counted.
 
@@ -3573,16 +3576,35 @@ agent-controlled tag and bounded to five values; it is not an authenticated OS i
 throws part-way leaves these families half-published, which is why
 `yuzu_fleet_health_sweep_last_success_timestamp_seconds` is the "rollup is current" signal.
 
-**Versions.** The tags travel in the whole-tag-map heartbeat, so the set is complete or absent per
-beat. A server older than this change ignores the tags; an agent older than this change sends none,
+**Versions.** The tags travel in the whole-tag-map heartbeat. The agent writes the six together with
+the marker last, so a beat carries all six or none; the one exception is an out-of-memory failure
+part-way through the write, which can ship a partial set. The server counts that agent once in
+`..._tag_rejected` and in no count. A server older than this change ignores the tags; an agent older than this change sends none,
 so either way the fleet reads as not measured. There is no agent-upgrade effect today because no
 released agent has a File mechanism on the live path.
 
 **No alert reads these, and why.** A count latches since each agent's last restart and never
 resolves on its own, one agent can self-report it, and the family is unreachable on a released fleet.
-`YuzuSparkFileMechanismInert` already covers a File mechanism that cannot serve. In particular
-"witness below reporting" is not an alert candidate, and a rule on `_tag_rejected > 0` stays a graph
-because one agent can forge it.
+`YuzuSparkFileMechanismInert` is narrower than these gauges: it fires when an agent reporting Spark
+does not list the File mechanism among those serving, which covers a mechanism that cannot serve
+(including a stalled worker, #8985) and not a mechanism that serves but fails its checks. In
+particular "witness below reporting" is not an alert candidate, and a rule on `_tag_rejected > 0`
+stays a graph because one agent can forge it.
+
+**When `..._tag_rejected` stays above 0.** The gauge counts agents per `os` and cannot name one; the
+server logs nothing per rejected agent. First compare `..._verify_reporting{os}` with
+`yuzu_fleet_agents_by_os{os}`, and check `yuzu_fleet_agents_by_version` for a mixed fleet: a partial
+set comes from an agent build that disagrees with the closed set, so roll the agents to one build and
+never relax the server. Second, an agent whose heartbeat carries more than 512 status tags or an
+oversized tag has ALL its tags dropped by the gateway: it leaves `_reporting`, its `os` reads
+`unknown`, and `_tag_rejected` does not move; the only signal is
+`yuzu_gw_heartbeat_buffer_dropped_total{reason="heartbeat_oversize"}` (see the heartbeat-tag limits
+above). Third, one agent can forge the value, so treat a steady non-zero as telemetry hygiene, not an
+incident, and never page on it. If the counts are frozen while
+`yuzu_fleet_health_sweep_last_success_timestamp_seconds` stops advancing, the sweep is failing (check
+`yuzu_server_health_sweep_failures_total`) and the gauges are stale, not clean. Read `..._reporting`
+at 0 as "not measured": zeros in the counts are a clean reading only where `..._reporting` is above 0
+and `..._tag_rejected` is 0, and a `or vector(0)` fallback turns not measured into a false clean.
 
 **Canary (rig only; no released agent can show it).** On a rig-patched binary, read `os="windows"`:
 `_reporting` is the number of agents whose File mechanism has committed at least one watch

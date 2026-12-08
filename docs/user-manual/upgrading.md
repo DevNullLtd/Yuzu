@@ -9193,13 +9193,16 @@ Before upgrading any component:
   publishes `yuzu_fleet_agents_spark_file_verify_launched{os}`, `..._verify_unverifiable{os}`, `..._verify_refused{os}`, `..._verify_launch_failed{os}`,
   `yuzu_fleet_agents_spark_file_path_lost_stuck{os}`, `..._verify_starved{os}` and the two meta gauges `yuzu_fleet_agents_spark_file_verify_reporting{os}`
   and `yuzu_fleet_agents_spark_file_verify_tag_rejected{os}`.
-  - **What you will see on every fleet, including an all-legacy one.** The two meta gauges publish **`0` for each `os` the server has seen**: that `0`
+  - **What you will see on every fleet, including an all-legacy one.** The two meta gauges publish **`0` for each `os` with an agent heard from in the last 90 s**: that `0`
     means no agent reports the verification tags, which is neither a sign that anything is wrong nor a measurement of anything. The six counts stay
-    **absent**: absent means not measured, never clean. The family is a diagnostic, not evidence that Guardian or the File mechanism is enforcing.
+    **absent**: absent means not measured, never clean. A `0` count is reassuring only where `..._verify_reporting` is above `0` and
+    `..._verify_tag_rejected` is `0`; do not write `or vector(0)` around a count. `os="unknown"` has no match in `yuzu_fleet_agents_by_os`. When the
+    last agent of an `os` ages out, all eight series for it disappear at the next sweep. The family is a diagnostic, not evidence that Guardian or the File mechanism is enforcing.
   - **No agent-upgrade effect today.** An agent ships the six `yuzu.spark_file_*` tags only once its File mechanism has accepted a watch registration, and
     no released agent has the File mechanism on the live path, so upgrading agents changes nothing on the wire. The tags carry no user, process or path
     identity. No alert rule ships with them.
-  - **Mixed versions.** An older server ignores the unknown tags and an older agent ships none, so either way the fleet reads as not measured. With several
+  - **Mixed versions.** An older server ignores the unknown tags and an older agent ships none, so either way the fleet reads as not measured. Upgrade the
+    server first: the six-tag set is closed, and a later widening needs the server first. Rolling the server back only removes the eight families. With several
     core replicas the gauges are per replica; sum them in a query, never in an alert.
   - See [Metrics](metrics.md#spark-file-verification-fleet-gauges-7658).
 - [ ] **Changed agent signal handling (Linux/macOS):** graceful shutdown now runs
