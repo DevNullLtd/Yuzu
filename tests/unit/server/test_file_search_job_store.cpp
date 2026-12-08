@@ -876,7 +876,7 @@ TEST_CASE("FileSearchJobStore: count_active counts the canary and running jobs o
     CHECK(query_errors() == 1.0);
 }
 
-TEST_CASE("FileSearchJobStore: the unscoped job read and count_active report a lease timeout as a "
+TEST_CASE("FileSearchJobStore: the job reads and count_active report a lease timeout as a "
           "fault, each counted once",
           "[pg][store][file_search_job]") {
     JobPg fx;
@@ -899,6 +899,37 @@ TEST_CASE("FileSearchJobStore: the unscoped job read and count_active report a l
     CHECK(timeouts() == 1.0);
     CHECK_FALSE(fx.store().count_active().has_value());
     CHECK(timeouts() == 2.0);
+    // The two reads of the routes have a bounded acquire of their own. The approval id is not empty:
+    // an empty one answers before it asks for a lease.
+    CHECK_FALSE(fx.store().get_job_by_approval("ticket-1", "alice").has_value());
+    CHECK(timeouts() == 3.0);
+    CHECK_FALSE(fx.store().get_job_view("j1").has_value());
+    CHECK(timeouts() == 4.0);
+}
+
+TEST_CASE("FileSearchJobStore: the approval and view reads report a query the database cannot answer "
+          "as a fault, each counted once",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const auto query_errors = [&] {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                     {{"reason", "query_error"}})
+            .value();
+    };
+    create(fx, "j1", numbered("a", 3));
+
+    fx.exec("ALTER TABLE file_search_job_store.jobs RENAME TO jobs_moved");
+    CHECK_FALSE(fx.store().get_job_view("j1").has_value());
+    CHECK(query_errors() == 1.0);
+    CHECK_FALSE(fx.store().get_job_by_approval("ticket-1", "alice").has_value());
+    CHECK(query_errors() == 2.0);
+    fx.exec("ALTER TABLE file_search_job_store.jobs_moved RENAME TO jobs");
+    CHECK(fx.store().get_job_view("j1").has_value());
+    CHECK(fx.store().get_job_by_approval("ticket-1", "alice").has_value());
+    CHECK(query_errors() == 2.0);
 }
 
 TEST_CASE("FileSearchJobStore: the ready read is served by the pending index with no sort",
