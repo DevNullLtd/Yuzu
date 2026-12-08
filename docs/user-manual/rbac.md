@@ -728,7 +728,7 @@ Eight roles are created automatically and cannot be deleted:
 
 | Securable type | Description |
 |---|---|
-| `Infrastructure` | Agent endpoints (query, command, patch); also the per-device live reads of services, adapters, Wi-Fi, IP addresses, ARP, the DNS cache, listening ports, active connections and capture sources, and the connections of a process tree (`POST /api/v1/dex/devices/{id}/live`, MCP `get_device_live`), which return personal data (see below) |
+| `Infrastructure` | Agent endpoints (query, command, patch); also the per-device live reads of services, adapters, Wi-Fi, IP addresses, ARP, the DNS cache, listening ports, active connections and capture sources, and the connections of a process tree (`POST /api/v1/dex/devices/{id}/live`, MCP `get_device_live`), which return personal data (see below); also the global grant of the `echo`/`sql` pair that the per-device DEX reads `POST /api/v1/dex/devices/{id}/perf-live` and `/procperf-live` (MCP `get_dex_device_perf_live` and `get_dex_device_procperf_live`) dispatch as the caller, on top of their two per-device scoped grants |
 | `Tag` | Asset tags applied to devices |
 | `InstructionDefinition` | YAML-defined instruction templates |
 | `InstructionSet` | Grouped collections of instructions |

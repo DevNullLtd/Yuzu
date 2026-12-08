@@ -125,6 +125,13 @@ sources, disk, the eight hardware and disk kinds and Wi-Fi), each with its own
   (the answer carries a `reason` and is worth retrying), or when the audit row
   cannot be stored, and in the last case nothing is sent. It answers `504` when
   the device did not answer in time; that does not cancel the instruction.
+- `POST /api/v1/dex/devices/{id}/perf-live` and `POST /api/v1/dex/devices/{id}/procperf-live`
+  read the device's hourly performance and per-application tiers from its own Echo store, the
+  way the device drill-down's **Load performance** and **Load applications** panels do. They
+  take no `kind`, no window and no body, share the live read's lease limit (2 per caller, 4 in
+  all), and answer in the same way as `/live` when the device cannot (`429`, `502`, `409`,
+  `422`, `403`, `503`, `504`). The answers are described in
+  [performance](performance.md) and [app performance](app-performance.md).
 
 ## MCP
 
@@ -139,6 +146,8 @@ sources, disk, the eight hardware and disk kinds and Wi-Fi), each with its own
 | `get_dex_device_history` | One device's signal history. |
 | `get_dex_observation` | One observation in detail. |
 | `get_device_live` | One device's live state (`kind` one of the 22 kinds: `uptime`, `processes`, `process_tree`, `services`, `users`, `netconfig`, `arp`, `dns_cache`, `listening`, `connections`, `capture_sources`, `disk`, `hw_disks`, `hw_memory`, `hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart`, `volumes`, `adapters` or `wifi`), up to about 20 seconds when the store answers quickly (never longer than the 25 second poll deadline plus one 0.5 second interval and one store read), with a per-kind row cap (2000 rows for `process_tree`, at most 1000 for every other kind). |
+| `get_dex_device_perf_live` | One device's last 48 hourly CPU, memory and disk-latency rollups, read from the device now; takes `agent_id` only. A live probe like `get_device_live` (see [performance](performance.md)). |
+| `get_dex_device_procperf_live` | One device's top 25 applications by CPU over the fixed last 24 hours, read from the device now; takes `agent_id` only. A live probe like `get_device_live` (see [app performance](app-performance.md)). |
 
 `get_device_live` is the MCP tool for live info; it takes `agent_id` and `kind`, and refuses a `readonly` or `supervised` token, `--mcp-read-only` and a draining server, because it sends a probe to the device. It is labelled as an action, not a passive read: it is served not read-only and not idempotent, each call writes audit rows and stores the result in the response store for the retention period, and a client must not retry it blindly or loop over it. It answers only after the device has finished (partial output without a final row is never returned, except an answer already over the size cap, which MCP cuts and flags `truncated` at once and REST refuses; a chunk the server failed to store cannot be detected). On every OS a process row can carry an empty SHA-256 and path (protected or kernel processes, network, device or non-fixed images) or a `hash_unavailable:<cause>` marker in the SHA-256 field; an unprivileged Linux agent additionally cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent. Every answer, on REST and MCP, carries `result_status` (the typed status the plugin reported for its own answer) and a bounded `notes` array of the device lines that are not data rows; an answer with no rows and a `constrained`, `unavailable` or `permission_denied` status is a read that failed, not an empty device (see [REST API](../user-manual/rest-api.md)). Arguments match the REST parameters above,
 except that the per-device tools take the device as `agent_id` where the REST
@@ -165,7 +174,8 @@ three.
 On REST, an audited read refuses to answer if its audit row cannot be stored
 (`503` with `Sec-Audit-Failed: true`; the MCP live-info tool returns a retryable error instead). A service-scoped token is refused on the
 catalogue, rollup, scope and signal drill-down reads. The per-device reads and
-live info accept such a token only for a device tagged with its own service.
+live info accept such a token only for a device tagged with its own service;
+the `perf-live` and `procperf-live` reads and their MCP tools refuse it.
 See [surfaces](surfaces.md#the-rest-api).
 
 ## Limits and privacy

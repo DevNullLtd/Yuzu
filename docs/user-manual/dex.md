@@ -552,6 +552,13 @@ its own, so leaving it, and the Scoring **Reload** button, still return to 7d.
   only, and is not an authorization control: the stored rows stay readable by
   command id through the generic response readers.
 
+  The same read is available to scripts and agentic workers as
+  `POST /api/v1/dex/devices/{id}/perf-live` and the MCP tool
+  `get_dex_device_perf_live` (see the machine-readable endpoints below): they
+  dispatch the same canned query as the caller, so they additionally need the
+  global `Infrastructure:Read` grant, and they refuse a service-scoped token
+  outright.
+
   Below the panel, **vs fleet & cohort strips** place the device's *current*
   heartbeat values against the current fleet p50–p90 band (the marker turns
   red above the fleet p90) and show its percentile position in the fleet and
@@ -574,6 +581,10 @@ its own, so leaving it, and the Scoring **Reload** button, still return to 7d.
   clicked **Load applications** in the same way as the performance panel above
   (the same note and `service_scoped_refused` audit row, under
   `dex.device.procperf.query`).
+  The machine-readable twins are `POST /api/v1/dex/devices/{id}/procperf-live`
+  and the MCP tool `get_dex_device_procperf_live`, which read the same top 25
+  applications over the fixed last 24 hours (there is no window parameter) under
+  the same verb.
 
   A third **Application performance over time** panel (behind its own "Load
   history" click) is the *retained* companion to the live Top-applications query:
@@ -726,6 +737,26 @@ does (agentic-first parity):
   4 in all; the tool is labelled as an action, not a passive read (not read-only,
   not idempotent), because every call dispatches a command to the device, writes
   audit rows and stores the result.
+- **`POST /api/v1/dex/devices/{id}/perf-live`** and
+  **`POST /api/v1/dex/devices/{id}/procperf-live`**, the device drill-down's
+  **Load performance** and **Load applications** reads: each dispatches one
+  canned read-only Echo query to the device and waits for the answer (POST, not
+  GET, for the same reason as `/live`). `perf-live` answers the device's last 48
+  hourly CPU, memory and disk-latency rollups as `points[]`; `procperf-live`
+  answers the top 25 applications by CPU over the fixed last 24 hours as
+  `apps[]` (image names only, never command lines), and is usage-class data
+  audited under its own verb. Neither takes a window or a body. Both need scoped
+  `GuaranteedState:Read` and `Execution:Execute` plus the global
+  `Infrastructure:Read` of the `echo`/`sql` pair (the query runs as the caller,
+  which the dashboard panels do not), refuse a service-scoped token, take a
+  lease of the same budget as `/live` (2 per caller, 4 in all) and write
+  `dex.device.perf.query` or `dex.device.procperf.query` with `result=requested`
+  before the dispatch, failing closed if the row cannot be stored. `data.status`
+  is `ok`, `no_history` or `unavailable` (no row and a constrained plugin, so an
+  empty list proves nothing); an agent error or an unreadable answer is a `502`,
+  never an empty success. Their MCP twins are `get_dex_device_perf_live` and
+  `get_dex_device_procperf_live`, which cut an answer over 1 MiB where REST
+  refuses over 4 MiB. See the REST reference for the full error table.
 
 The signal endpoints take a `window` of `24h`/`7d`/`30d`/`all` (and the
 catalogue rollup + per-signal drill-down additionally take the optional `os`

@@ -106,10 +106,22 @@ reads per-application usage from the device. That is covered in
 | `get_dex_perf_cohorts` | Cohort benchmarking table. |
 | `get_dex_perf_cohort_diff` | Direct comparison of two cohorts. |
 | `list_dex_perf_devices` | Devices behind a metric, a cohort or not reporting. |
+| `get_dex_device_perf_live` | One device's last 48 hourly CPU, memory and disk-latency rollups, read from the device now. |
 
-The per-device live performance panel is a dashboard feature; it has no REST
-route or MCP tool. The retained per-device history is covered in
-[app performance](app-performance.md).
+The per-device live performance panel has a machine-readable twin on each
+surface: `POST /api/v1/dex/devices/{id}/perf-live` and the tool above. The tool
+takes the device as `agent_id`. Neither takes a window: the read is always the
+device's last 48 hourly rollups, answered as `points[]` ascending by `hour_ts`
+with `cpu_avg_pct`, `mem_avg_pct` and `disk_latency_ms` (the worse of the read
+and write average per-IO service time). The `status` is `ok`, `no_history` (the
+device answered and has no usable row yet) or `unavailable` (no row, and the
+agent's plugin status says the read did not cover the question, so an empty
+list proves nothing); an agent error or an unreadable answer is an error, never
+an empty success. It is a live probe, not a free read: it dispatches one canned
+Echo query to the device, so it is synchronous, takes one of the 2 per caller
+and 4 in all live-read slots shared with `get_device_live` and the other live
+reads, and the tool is served as not read-only and not idempotent. The retained
+per-device history is covered in [app performance](app-performance.md).
 
 ## Permissions and audit
 
@@ -117,14 +129,14 @@ route or MCP tool. The retained per-device history is covered in
 |---|---|---|
 | Fleet, cohorts, cohort comparison | `GuaranteedState:Read` | Not audited. They are machine-health aggregates. |
 | Device lists | `GuaranteedState:Read` | `dex.perf.device.view`. REST refuses to answer if the row cannot be stored. |
-| Per-device performance panel | `GuaranteedState:Read` and `Execution:Execute`, both scoped to the device | `dex.device.perf.query` |
+| Per-device performance panel, `perf-live` and `get_dex_device_perf_live` | `GuaranteedState:Read` and `Execution:Execute`, both scoped to the device; REST and MCP also need the global `Infrastructure:Read` of the `echo`/`sql` pair, because they dispatch as the caller | `dex.device.perf.query`; REST and MCP write `result=requested` before the dispatch and fail closed if the row cannot be stored |
 
 A grant scoped to one management group does not pass the aggregate reads. A
 service-scoped token is refused on the fleet, cohort, cohort comparison and
-device-list reads. The per-device performance panel follows the per-device rule
-instead: it accepts such a token only for a device tagged with its own service,
-with RBAC enforcement on, and then runs its read-only Echo query on that one
-device. See [surfaces](surfaces.md#the-rest-api).
+device-list reads. The per-device performance panel and its REST and MCP twins
+also refuse a service-scoped token (REST `403` and MCP `-32003`, with the reason
+`service_scoped_refused`), after the per-device gates and before anything is
+sent. See [surfaces](surfaces.md#the-rest-api).
 
 ## Limits and privacy
 
