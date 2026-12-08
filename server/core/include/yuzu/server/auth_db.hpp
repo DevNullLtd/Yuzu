@@ -402,7 +402,8 @@ public:
     /// callback refuses the sign-in on it (see `AuthManager::provision_sso_identity`). An
     /// embedded NUL in `iss`, `sub`, `principal` or `idp_admin_group` is refused
     /// (`WriteFailed`); one in `display_name` (an IdP-controlled label) is dropped before the
-    /// write.
+    /// write. The write is one short transaction that waits at most `kWriteTimeout` (2 s) for a
+    /// contended `auth.users` row; a lock-wait expiry is `WriteFailed` like any other failure.
     ///
     /// `idp_admin_group` is the administrator-group fact of THIS sign-in, written in both arms
     /// with the same statement: the group id the sign-in resolved admin through, or empty when

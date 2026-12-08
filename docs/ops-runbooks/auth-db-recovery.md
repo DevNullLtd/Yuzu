@@ -2388,10 +2388,12 @@ left alone) and no cookie is set.
    different principals refused over the same minutes point to an outage of the auth store: recover it through the
    sections above. One principal refused every time while others sign in points to that principal's own row
    rather than an outage; keep the audit rows for that principal and its
-   `auth.users` row as they are and escalate with them.
+   `auth.users` row as they are and escalate with them. A refusal can also be a lock wait: the write waits at
+   most 2 seconds for the principal's `auth.users` row, so a long transaction holding that row (a deactivation or
+   role change in progress) refuses that principal's sign-in until it ends.
 3. Do not edit `auth.users` by hand to clear the alert. Nothing needs repairing afterwards.
 
-**Recovery.** There is no state to repair. Sign-ins succeed again as soon as the write can land, and each refused user
+**Recovery.** There is no `auth.users` state to repair, and a refused sign-in may already have applied the group memberships the identity provider sent (they match the provider). Sign-ins succeed again as soon as the write can land, and each refused user
 only needs to sign in again. The alert clears once no refusal has occurred for 10 minutes.
 
 ## The last-Administrator guard counts a departed SSO administrator
