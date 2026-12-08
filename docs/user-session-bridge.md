@@ -784,7 +784,8 @@ stopped before plugins are shut down, and the OS calls named only in their bound
 the run is cancelled. `fn` is called at most once, **from another thread**, when the run is cancelled,
 or at once if it already was. Passing `NULL` clears it and does not return while a call of `fn` is in
 progress. `fn` must not block and must not call any `yuzu_stream_*` function. `yuzu_stream_emit`
-returns non-zero when the run is cancelled, a budget would be passed or the host is gone;
+returns non-zero when the run is cancelled, a budget would be passed, the host is gone or the
+host could not send the row;
 `yuzu_stream_expires_at` (epoch seconds) is the one other read. A
 collector must end within seconds of a cancel: after a 10 s grace (or up to one helper start, 15 s,
 later when the daemon is busy starting another) the daemon closes the helper's channel, which also
