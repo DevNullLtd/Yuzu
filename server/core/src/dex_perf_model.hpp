@@ -378,9 +378,12 @@ struct DexEchoReadFacts {
     /// The calling surface cut the device output before it reached the parser (a byte cap). The
     /// rows are then a prefix of the answer and `truncated` is true whatever the parser saw.
     bool output_truncated{false};
-    /// The caller already knows the device answered `error|<text>` (the shared live poll reports
-    /// that as a device error and returns no output to parse). Forces status "device_error" with
-    /// `device_error_text` (UTF-8 cleaned and cut to 200 bytes) and no rows.
+    /// The caller already knows the device answered `error|<text>`. Forces status "device_error"
+    /// with `device_error_text` (UTF-8 cleaned and cut to 200 bytes) and no rows. NO production
+    /// surface sets this today: the REST and MCP handlers answer the shared poll's device error
+    /// themselves (a 502, a tool error) before they call a builder, so only the unit tests
+    /// exercise it. It is kept, and tested, for a caller that learns of the failure without text
+    /// to parse; delete it if none appears.
     bool device_error{false};
     std::string_view device_error_text{};
 };
