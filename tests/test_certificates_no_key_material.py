@@ -164,7 +164,7 @@ PKCS12_TEXT_FILES = {"certificates_scan.hpp", "cert_rows.hpp", KEYSTORE_FILE}
 PRIVATE_KEY_IDENT = re.compile(r"\b\w*[Pp]rivate_?[Kk]ey\w*\b")
 PRIVATE_KEY_IDENT_ALLOWED = {"private_key_hashes"}
 
-# The ABI-seam containment of `discover` and `scan` is the shared template (certificates_contained.hpp): a test
+# The ABI-seam containment of `discover`, `scan` and `walk` is the shared template (certificates_contained.hpp): a test
 # captures the template's log line (a fixed line with no exception text), so the recovery lives there and nowhere else.
 PLUGIN_FILE = "certificates_plugin.cpp"
 SLICE_CONTAINED = re.compile(r"\bint\s+run_slice_contained\s*\([^)]*\)\s*noexcept\s*\{")
@@ -368,7 +368,7 @@ def containment_findings(name: str, ident: str) -> list[str]:
     exactly one call (the recovery that logs a fixed line is the header template a test can capture)."""
     body = _function_body(ident, SLICE_CONTAINED)
     if not body:
-        return [f"{name}: run_slice_contained not found (the containment of discover and scan: update this gate)"]
+        return [f"{name}: run_slice_contained not found (the containment of discover, scan and walk: update this gate)"]
     out = []
     if re.search(r"\bcatch\b", body):
         out.append(f"{name}: run_slice_contained holds a catch (the recovery is run_contained in "
@@ -1056,7 +1056,7 @@ def self_check() -> list[str]:
                           ("certificates_plugin.cpp", f'log("tried {DEFAULT_PASSWORD}");\n')):
         if not findings(bad_file, bad):
             errs.append(f"self-check: did not flag {bad!r} in {bad_file}")
-    # the containment of discover and scan: the shared template only (a positive control first, then each mutation)
+    # the containment of discover, scan and walk: the shared template only (a positive control first, then each mutation)
     contained_good = ("int run_slice_contained(Ctx& ctx, Params p, bool scan) noexcept {\n"
                       "  return run_contained([&] { return run_slice_action(ctx, p, scan); }, [&] {}, [&] {}, \"x\");\n"
                       "}\n")
