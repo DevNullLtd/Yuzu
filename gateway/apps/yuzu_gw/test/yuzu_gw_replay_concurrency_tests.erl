@@ -81,10 +81,10 @@ cleanup({Prev, Dummy}) ->
 %% there, and the wait fails), then all 2,000 run at 10 ms each and the peak
 %% must never pass the cap. An earlier version asserted the whole replay took
 %% under 6 s (about 940 ms unloaded): on an oversubscribed host it took 25 to
-%% 56 s with the peak still 24: on average fewer than one call was in flight, so the
-%% time went to starting and finishing the calls (the upstream and the
-%% processes it and its workers ask) waiting for a CPU, not to the calls. The
-%% time is printed, not asserted.
+%% 56 s with the peak still 24. On average fewer than one call was in flight;
+%% the time went to starting and finishing calls, with the upstream and the
+%% processes it asks waiting for a CPU, not to the calls themselves. The time
+%% is printed, not asserted.
 replay_is_parallel_and_capped() ->
     N = 2000,
     Cap = 24,
@@ -290,11 +290,13 @@ mock_latency(Ms) ->
                end
            end).
 
+%% An atomic max: select_replace rewrites the row only while it still holds a
+%% smaller peak, so a worker preempted between reading and writing cannot
+%% overwrite a higher peak another worker stored meanwhile
+%% (replay_is_parallel_and_capped asserts the peak is exactly the cap).
 bump_peak(In) ->
-    case In > ets:lookup_element(?TAB, peak, 2) of
-        true -> ets:insert(?TAB, {peak, In});
-        false -> ok
-    end.
+    _ = ets:select_replace(?TAB, [{{peak, '$1'}, [{'<', '$1', In}], [{{peak, In}}]}]),
+    ok.
 
 wait_until(Pred, Timeout) ->
     Deadline = erlang:monotonic_time(millisecond) + Timeout,
