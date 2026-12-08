@@ -954,7 +954,8 @@ bool bump_policy_generation_in_txn(PGconn* conn, std::string& err) {
         "WHERE key = 'policy_generation' RETURNING value",
         std::vector<std::string>{});
     if (r.status() != PGRES_TUPLES_OK || PQntuples(r.get()) != 1) {
-        err = PQerrorMessage(conn);
+        err = r.status() != PGRES_TUPLES_OK ? std::string(PQerrorMessage(conn))
+                                            : std::string("policy_generation row missing");
         return false;
     }
     return true;

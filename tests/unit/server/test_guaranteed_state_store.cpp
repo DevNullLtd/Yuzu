@@ -273,7 +273,7 @@ TEST_CASE("GuaranteedStateStore: policy_generation persists across reopen",
 
 namespace {
 
-// Make the best-effort generation bump fail deterministically: with its table renamed the
+// Make the generation bump fail deterministically: with its table renamed the
 // UPDATE errors (42P01), while the rule tables the mutation itself writes are untouched.
 // Restores on destruction.
 class BrokenBump {

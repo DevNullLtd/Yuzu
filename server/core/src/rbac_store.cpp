@@ -1043,12 +1043,14 @@ void RbacStore::seed_defaults() {
                         decommission_migrated = true;
                     } else if (rbac_sql::bump_generation_in_txn(c).has_value()) {
                         decommission_migrated = true;
-                        // The one record of this removal: it restores an operator's earlier
-                        // revocation of the seeded grant (revoked_seed_defaults), applied once
-                        // per database at the first boot of this build.
+                        // The one record of this removal: it removes the seeded grant because an
+                        // operator had revoked a sibling Delete grant of the role (inferred from
+                        // revoked_seed_defaults, not from a revocation of this grant itself),
+                        // applied once per database at the first boot of this build.
                         spdlog::info("RbacStore: seed_defaults removed the ITServiceOwner "
-                                     "Decommission:Delete grant an operator had revoked earlier "
-                                     "(write_generation advanced)");
+                                     "Decommission:Delete grant because an operator had revoked "
+                                     "a sibling Delete grant of the role (write_generation "
+                                     "advanced)");
                     } else {
                         spdlog::error("RbacStore: seed_defaults Decommission carry-forward "
                                       "could not advance write_generation: {}",

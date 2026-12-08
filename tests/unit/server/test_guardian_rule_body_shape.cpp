@@ -430,3 +430,24 @@ TEST_CASE("rule_scope_expr_resolvable: LEN, STARTSWITH and the plain attributes 
     CHECK(rule_scope_expr_resolvable("hostname LIKE \"WIN-%\""));
     CHECK_FALSE(rule_scope_expr_resolvable("host_name LIKE \"WIN-%\""));
 }
+
+TEST_CASE("Guardian rule body: a NUL byte in a text field is a client error naming the field",
+          "[guardian][sg5][body_shape]") {
+    // The database refuses a NUL, so without this check a NUL name answered a retryable 503.
+    for (const char* key : {"name", "yaml_source", "scope_expr"}) {
+        nlohmann::json body = nlohmann::json::object();
+        body[key] = std::string("a\0b", 3);
+        const auto refusal = check_rule_body(body, RuleBodyMode::Create);
+        REQUIRE(refusal);
+        CHECK(refusal->field == key);
+        CHECK(refusal->kind == RuleBodyRefusalKind::Value);
+        CHECK(refusal->message.find("NUL byte") != std::string_view::npos);
+    }
+    // The `scope` alias is checked on create only (update refuses `scope` outright, earlier).
+    nlohmann::json alias = {{"scope", std::string("a\0b", 3)}};
+    const auto on_create = check_rule_body(alias, RuleBodyMode::Create);
+    REQUIRE(on_create);
+    CHECK(on_create->field == "scope");
+    // A clean body still passes.
+    CHECK_FALSE(check_rule_body(nlohmann::json{{"name", "ok"}}, RuleBodyMode::Create));
+}

@@ -100,9 +100,9 @@ inline constexpr std::size_t kGuardianPushMaxBytes = 3 * 1024 * 1024 + 512 * 102
 /// the scope and the fixed members) in `rule_push_cost_bytes`.
 inline constexpr std::size_t kGuardianPushRuleOverheadBytes = 1024;
 /// A rule's `spec_json` is re-encoded into the push's typed message (a map of parameters, nested
-/// blocks), which measured between 1.13x and 1.29x the stored JSON on dense specs. The estimate
-/// charges 3/2 of it, so a set the estimate admits does not serialize over the limit for that
-/// reason. It is still an estimate: the send-time check on the real size is the guarantee.
+/// blocks), which is larger than the stored JSON. The estimate charges 3/2 of it; that factor is
+/// not pinned by a test against the real serialized size. It is an estimate: the send-time check
+/// on the real size is the guarantee.
 inline constexpr std::size_t kGuardianPushSpecFactorNum = 3;
 inline constexpr std::size_t kGuardianPushSpecFactorDen = 2;
 /// The create-time estimate of how many bytes one ENABLED rule adds to a push (a disabled rule is

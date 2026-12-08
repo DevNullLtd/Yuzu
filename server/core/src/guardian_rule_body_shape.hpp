@@ -247,6 +247,22 @@ check_rule_body(const nlohmann::json& body, RuleBodyMode mode, std::string_view 
         return it != body.end() && it->is_string() ? &it->get_ref<const std::string&>()
                                                    : nullptr;
     };
+    // A NUL can never be stored (the database refuses it), so refuse it as a client error here
+    // rather than let it surface as a retryable store fault.
+    struct NulField {
+        std::string_view key;
+        std::string_view message;
+    };
+    static constexpr NulField kNulFields[] = {
+        {"name", "name must not contain a NUL byte"},
+        {"yaml_source", "yaml_source must not contain a NUL byte"},
+        {"scope_expr", "scope_expr must not contain a NUL byte"},
+        {"scope", "scope must not contain a NUL byte"},
+    };
+    for (const auto& f : kNulFields) {
+        if (const auto* v = str(f.key); v && v->find('\0') != std::string::npos)
+            return RuleBodyRefusal{f.key, f.message, RuleBodyRefusalKind::Value};
+    }
     if (const auto* nm = str("name"); nm && nm->size() > kRuleNameMaxBytes)
         return RuleBodyRefusal{"name", kRuleNameText, RuleBodyRefusalKind::Value};
     if (const auto* sv = str("severity"); sv && !rule_severity_ok(*sv))

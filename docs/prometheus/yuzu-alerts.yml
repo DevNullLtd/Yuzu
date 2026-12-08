@@ -6091,7 +6091,10 @@ groups:
             agent in that scope receives no rules at all. Find the agents: the
             guaranteed_state.reconcile audit rows with result=degraded and a detail beginning
             "heartbeat reconcile ABORTED — push over the size limit" name them, one row per
-            agent per policy generation. Shrink the set by disabling or deleting rules (a
+            agent per policy generation and replica (a replica records at most 10000 agents per
+            generation; beyond that use the counter). Withheld agents are looked at again every
+            reconcile slot and spend reconcile budget, so also watch
+            yuzu_server_guardian_reconciles_total{result="shed"}. Shrink the set by disabling or deleting rules (a
             disabled rule is not in a push); a change takes effect at the next heartbeat
             reconcile. yuzu_guardian_push_bytes shows how large the pushes being built are.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#push-size-limit"
