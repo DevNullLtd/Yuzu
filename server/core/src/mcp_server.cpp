@@ -23439,7 +23439,10 @@ McpServer::HandlerFn McpServer::build_handler(
             // the route decides (GuaranteedState:Read, Execution:Execute), twice each (the second
             // time after the `requested` row, #7110), as literal calls the api-parity gate
             // comparison reads. Order of checks, matching the REST route:
-            //   tier -> strict arguments -> scoped gates -> approval / read-only refusals -> kind
+            //   tier -> server-wide `arguments` object check (a non-object `arguments` is refused
+            //   there, one `denied` row, before this handler runs, so a tier-denied caller sending a
+            //   non-object `arguments` gets that refusal, not the tier one) -> strict arguments ->
+            //   scoped gates -> approval / read-only refusals -> kind
             //   -> wiring -> lease -> `requested` row (FAIL CLOSED) -> re-decision -> dispatch as
             //   the caller -> zero-reach / poll -> answer.
             // A refusal that needs no slot writes no domain row. After the `requested` row, a
@@ -23494,8 +23497,10 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 // Strict arguments. The generic schema check runs only for approval-gated calls,
-                // so this handler validates itself: object arguments, exactly agent_id and kind,
-                // one device (never __all__). An argument-shape refusal writes no audit row.
+                // so this handler validates itself: exactly agent_id and kind, one device (never
+                // __all__). A refusal here writes no audit row. A non-object `arguments` never gets
+                // this far (the server-wide check refuses it first and writes one `denied` row), so
+                // the `!args.is_object()` arm below is defence in depth only.
                 const auto refuse_input = [&](const std::string& why) {
                     res.set_content(a4_error(kInvalidParams, why, {}, -1, cid), // retry-hint-exempt: a permanent refusal of this input, not a store fault
                                     "application/json");

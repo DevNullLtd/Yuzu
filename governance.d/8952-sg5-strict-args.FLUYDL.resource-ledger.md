@@ -100,3 +100,15 @@ temp path, subprocess, thread, detached work, raw cast or manual cleanup.
 | `static_assert` on `kGuardianPushMaxBytes` | compile-time check | no object |
 | `update_sql_cstr` (`management_group_store.cpp`) | renamed local `const char*` | borrows `update_sql`, which outlives the `exec_params` call, as before |
 | new tests (`test_guardian_routes.cpp`, `test_guardian_resilience_schema.cpp`, `test_mcp_server.cpp`) | Catch2 cases over locals and a per-case database | owned values; the MCP refusal table holds `std::string_view` of namespace-scope constants |
+
+## Merge governance fixes (the commit after aa8205eddd)
+
+No fd, HANDLE, SOCKET, `FILE*`, SQLite object, OpenSSL object, BCrypt handle, allocated C string, mapped library,
+temp path, subprocess, thread, detached work, raw cast or manual cleanup. The C++ change is comment text, one OpenAPI
+string literal (the `conflict` token added to a documented list), and three numeric floors in a test.
+
+| Item | Kind | Ownership and lifetime |
+|---|---|---|
+| comments in `mcp_server.cpp` (`get_device_live`) | comment text | no object |
+| `conflict` in the `management_group.update` OpenAPI text (`rest_api_v1.cpp`) | string literal content | static storage, as before; the segment stays under the 15,000-byte ceiling (both literal-segment gates pass) |
+| floors in `test_rest_mgmt_group_roles_floor.cpp` | integer constants in a Catch2 case | no object |
