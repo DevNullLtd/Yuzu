@@ -2243,7 +2243,7 @@ already uses); a refused slot reads `agent:rejected`.
 waits 120 seconds; when every section answers just inside its limit it waits at most 420 seconds
 (360 on Windows); the 15 required actions have no bound. A stop that lands while a source waits out
 its limit ends in the 20-second shutdown watchdog (exit code 4); an abandoned worker ends in the
-3-second drain and `hard_exit(3)`, on both teardown paths, as before.
+3-second drain and `hard_exit(3)`, on both teardown paths.
 
 **Windows `volumes` is still not run.** A worker bounds the wait, not the call: a wedged
 `DeviceIoControl` would hold `disk_actions` busy for the life of the process and make every stop a
