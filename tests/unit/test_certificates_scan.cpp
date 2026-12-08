@@ -3130,8 +3130,8 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
     REQUIRE_FALSE(positions.empty());
     // the control for the decoded names: a position names a file of the root, so the names are what a leak would sit in
     CHECK(std::ranges::any_of(names, [&](const std::string& name) { return tree.files.contains("/r/" + name); }));
-    CHECK(logged.find("a file's read or parse threw") != std::string::npos);
-    CHECK(logged.find(kStopMarker) != std::string::npos); // the exception text reaches the log: why no throw may carry the password
+    CHECK(logged.find("a file's read or parse ended with an exception") != std::string::npos);
+    CHECK(logged.find(kStopMarker) == std::string::npos); // a fixed line: what() can carry a path or a certificate subject
     // the password, its UTF-16BE bytes and its hex are in no row, no cursor position (as sealed or decoded) and no log line
     for (const std::string& form : password_forms(op::kPassword)) {
         INFO("form of length " << form.size());
