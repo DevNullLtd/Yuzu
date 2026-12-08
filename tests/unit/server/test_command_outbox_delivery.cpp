@@ -379,15 +379,16 @@ TEST_CASE("CommandOutboxDelivery[pg]: a flaky arming read that alternates availa
     }
 
     // Every other ask is UNAVAILABLE, so the cap counts them cumulatively across the tick: the
-    // (kMaxArmingUnavailablePerTick)th unavailable answer holds the rest of THAT tick even though
-    // available answers are interleaved. The cap is per tick, not per streak.
+    // Nth unavailable answer (N = kMaxArmingUnavailablePerTick) holds the rest of THAT tick even
+    // though available answers are interleaved. The cap is per tick, not per streak.
+    yuzu::MetricsRegistry metrics;
     int asked = 0;
     std::vector<std::string> sent_ids;
     DispatchProbe probe;
     probe.next.sent = 1;
     probe.on_call = [&] { sent_ids.push_back(probe.last_command_id); };
     auto loop = fx.make_delivery(
-        probe, /*arming_allow=*/true, nullptr, yuzu::kMaxOutboxRedeliveryHorizonCommands, nullptr,
+        probe, /*arming_allow=*/true, &metrics, yuzu::kMaxOutboxRedeliveryHorizonCommands, nullptr,
         [&asked](const std::string&, const std::string&, const std::string&,
                  const std::unordered_map<std::string, std::string>&)
             -> std::expected<bool, std::string> {
@@ -396,7 +397,8 @@ TEST_CASE("CommandOutboxDelivery[pg]: a flaky arming read that alternates availa
             return true;
         });
 
-    // First tick: asks stop at the 3rd unavailable answer (asks 1, 3, 5), i.e. after 5 asks.
+    // First tick: the asks (0-based 0, 2, 4 are unavailable) stop at the 3rd unavailable answer,
+    // i.e. after 5 asks.
     loop.tick();
     CHECK(asked == 2 * yuzu::server::kMaxArmingUnavailablePerTick - 1);
     CHECK(static_cast<int>(sent_ids.size()) == yuzu::server::kMaxArmingUnavailablePerTick - 1);
@@ -417,6 +419,10 @@ TEST_CASE("CommandOutboxDelivery[pg]: a flaky arming read that alternates availa
 
     CHECK(static_cast<int>(sent_ids.size()) == kRows);
     CHECK(probe.calls == kRows); // each row dispatched exactly once
+    // The observable signal the alert keys on counts every unavailable ask (asks 0, 2, 4, ...).
+    CHECK(metrics.counter("yuzu_server_command_outbox_deliver_arming_unavailable_total").value() ==
+          static_cast<double>((asked + 1) / 2));
+    CHECK(metrics.counter("yuzu_server_command_outbox_deliver_denied_total").value() == 0.0);
     std::set<std::string> unique(sent_ids.begin(), sent_ids.end());
     CHECK(unique.size() == sent_ids.size()); // no command_id dispatched twice
     for (int i = 0; i < kRows; ++i)

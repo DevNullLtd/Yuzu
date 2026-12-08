@@ -68,10 +68,12 @@ using ArmingResult = std::expected<bool, std::string>;
 /// evidently down, a tick that kept asking per held schedule would starve everything behind it
 /// (and the outbox delivery sharing that thread). The remaining occurrences stay due: nothing is
 /// advanced, denied or lost; the next tick asks the ones not currently held.
-/// The count is per TICK, not per streak: an available answer does not reset it, so a flaky read
-/// that alternates answers still stops the tick at this many unavailable ones, and the rows behind
-/// are left for the next tick (pinned by the alternating-answer test in
-/// `test_command_outbox_delivery.cpp`). A per-row attempt ceiling is a separate decision.
+/// The count is per TICK, not per streak, in both consumers (the outbox delivery loop and the
+/// schedule runner): an available answer does not reset it, so a flaky read that alternates
+/// answers still stops the tick at this many unavailable ones, and the rows behind are left for
+/// the next tick. The two differ only in how an asked row is kept from being asked at once again
+/// (the outbox reschedules it with a back-off; the runner holds it for `kArmingHoldSeconds`). A
+/// per-row attempt ceiling is a separate decision.
 inline constexpr int kMaxArmingUnavailablePerTick = 3;
 
 /// How long a scheduled occurrence whose arming answer was UNAVAILABLE is left alone before it is
