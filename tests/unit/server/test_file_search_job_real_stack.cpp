@@ -161,6 +161,9 @@ public:
     /// The runner's audit sink answers this, and keeps every row it was given.
     bool audit_ok{true};
     std::vector<AuditEvent> audit_rows;
+    /// The runner's dispatch-permission check (the arming check): false is a creator the dispatch
+    /// chokepoint would refuse for the search's own permission, FileRetrieval:Read.
+    bool arming_permits{true};
 
     Stack() {
         if (yuzu::test::pg_admin_dsn_env() == nullptr)
@@ -312,6 +315,10 @@ public:
                     return yuzu::server::file_search_job_approval_covers(approvals.get(),
                                                                          approval_id, creator, subject);
                 },
+            .arming_check =
+                [this](const std::string&, const std::string&, const std::string&,
+                       const std::unordered_map<std::string, std::string>&)
+                    -> std::expected<bool, std::string> { return arming_permits; },
         }};
     }
 
@@ -984,6 +991,32 @@ TEST_CASE("route 9: an unconfirmed request for 101 devices is refused and mints 
     REQUIRE(pending.has_value());
     CHECK(*pending == 0);
     CHECK(active_jobs(fx) == 0);
+}
+
+TEST_CASE("route 11: a non-administrator the dispatch would refuse is refused before any approval is "
+          "minted",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    fx.arming_permits = false; // no FileRetrieval:Read: every slice would be refused at the chokepoint
+    Api api(fx, runner);
+
+    const auto refused = api.create(Api::body_for(kOneAgent));
+    CHECK(refused->status == 403);
+    CHECK(reason_of(*refused) == "file_retrieval_read_required");
+    CHECK(json::parse(refused->body).at("error").value("permission", std::string()) ==
+          "FileRetrieval:Read");
+    const auto pending = fx.approvals->pending_count_checked();
+    REQUIRE(pending.has_value());
+    CHECK(*pending == 0); // the approval store gains no row: there is nothing to approve
+    CHECK(active_jobs(fx) == 0);
+
+    // The same creator with the permission is asked for the approval as before.
+    fx.arming_permits = true;
+    const auto asked = api.create(Api::body_for(kOneAgent));
+    CHECK(asked->status == 202);
+    CHECK(data_of(*asked).at("status") == "pending_approval");
 }
 
 TEST_CASE("route 10: an engine session is refused on all three routes and no approval row is made",

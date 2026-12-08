@@ -91,6 +91,13 @@ using AdminAnswer = std::expected<bool, std::string>;
 AdminAnswer not_admin() { return false; }
 AdminAnswer admin_unavailable() { return std::unexpected(std::string("auth store unavailable")); }
 
+/// An arming check (the dispatch-permission question) that permits every creator: for a runner whose
+/// test is not about it.
+AdminAnswer permits(const std::string&, const std::string&, const std::string&,
+                    const std::unordered_map<std::string, std::string>&) {
+    return true;
+}
+
 ConfinedDispatchOutcome delivered() {
     ConfinedDispatchOutcome outcome;
     outcome.sent = 1;
@@ -259,6 +266,7 @@ public:
     std::vector<std::string> resolver_asked;
     std::map<std::string, AdminAnswer> admin; // by creator; absent = an administrator
     std::vector<std::string> admin_asked;
+    std::map<std::string, AdminAnswer> arming; // dispatch permission by creator; absent = permitted
     std::vector<Sent> sent;
     std::function<ConfinedDispatchOutcome(const Sent&)> on_dispatch; // unset = delivered
     std::map<std::string, ChunkRead> answers; // by execution id; absent = no row stored
@@ -364,6 +372,12 @@ public:
                           })
                     : std::function<AdminAnswer(const std::string&, const std::string&,
                                                 const std::string&)>{},
+            .arming_check =
+                [this](const std::string& principal, const std::string&, const std::string&,
+                       const std::unordered_map<std::string, std::string>&) -> AdminAnswer {
+                const auto it = arming.find(principal);
+                return it == arming.end() ? AdminAnswer{true} : it->second;
+            },
         }};
     }
 
@@ -545,6 +559,7 @@ TEST_CASE("FileSearchJobRunner create asks the administrator after the entitleme
                 return answer;
             },
         .audit = audit_log.sink(),
+        .arming_check = permits,
     };
     FileSearchJobRunner runner{deps};
     deps.admin_for = nullptr; // the same runner, with the administrator check unwired
@@ -579,6 +594,97 @@ TEST_CASE("FileSearchJobRunner create asks the administrator after the entitleme
     CHECK(admin_calls == 3);
 }
 
+TEST_CASE("FileSearchJobRunner create and precheck ask the dispatch permission after the "
+          "entitlement and before the confirmation",
+          "[file_search_job]") {
+    struct Ask {
+        std::string principal;
+        std::string plugin;
+        std::string action;
+        std::map<std::string, std::string> parameters;
+    };
+    std::vector<Ask> asked;
+    AdminAnswer arming = true;
+    ForensicsVisibility visibility = granted();
+    int admin_calls = 0;
+    AuditLog audit_log;
+    FileSearchJobRunner::Deps deps{
+        .forensics_for = [&](const std::string&) { return visibility; },
+        .admin_for =
+            [&](const std::string&) {
+                ++admin_calls;
+                return AdminAnswer{true};
+            },
+        .audit = audit_log.sink(),
+        .arming_check =
+            [&](const std::string& principal, const std::string& plugin, const std::string& action,
+                const std::unordered_map<std::string, std::string>& parameters) {
+                asked.push_back({principal, plugin, action,
+                                 std::map<std::string, std::string>(parameters.begin(),
+                                                                    parameters.end())});
+                return arming;
+            },
+    };
+    FileSearchJobRunner runner{deps};
+    const auto created = [&](std::vector<std::string> ids, bool confirm) {
+        const auto made = runner.create(spec(), std::move(ids), confirm, "alice");
+        return made ? std::string("(created)") : made.error();
+    };
+    const auto prechecked = [&](std::vector<std::string> ids, bool confirm) {
+        const auto checked = runner.precheck(spec(), std::move(ids), confirm, "alice");
+        return checked ? std::string("(subject)") : checked.error();
+    };
+
+    // The question is the slice's own pair with the job's own arguments, put for the creator.
+    arming = false;
+    CHECK(created(agents(3), false) == "file_retrieval_read_required");
+    REQUIRE(asked.size() == 1);
+    CHECK(asked.front().principal == "alice");
+    CHECK(asked.front().plugin == "file_search");
+    CHECK(asked.front().action == "search");
+    CHECK(asked.front().parameters ==
+          std::map<std::string, std::string>{{"root", "/srv"}, {"pattern", "*.log"}, {"kinds", "files"}});
+
+    // A refusal is the caller's: create writes ONE denied row naming it, precheck writes none, and
+    // neither goes on to ask the administrator.
+    REQUIRE(audit_log.rows.size() == 1);
+    CHECK(audit_log.rows.front().result == "denied");
+    CHECK(audit_log.rows.front().detail.starts_with("reason=file_retrieval_read_required "));
+    CHECK(prechecked(agents(3), false) == "file_retrieval_read_required");
+    CHECK(audit_log.rows.size() == 1);
+    CHECK(admin_calls == 0);
+
+    // It comes after the entitlement (a creator without Forensics:Read is told that first, and the
+    // permission is not asked) and before the confirmation (a creator who may not send is not asked
+    // to confirm).
+    asked.clear();
+    visibility = denied();
+    CHECK(created(agents(3), false) == "forensics_read_required");
+    visibility = unknown();
+    CHECK(created(agents(3), false) == "unavailable");
+    CHECK(asked.empty());
+    visibility = granted();
+    CHECK(created(agents(101), false) == "file_retrieval_read_required");
+    arming = true;
+    CHECK(created(agents(101), false) == "confirmation_required");
+    CHECK(prechecked(agents(101), false) == "confirmation_required");
+
+    // An answer that could not be determined is a fault of the server: unavailable, and no row.
+    const std::size_t rows = audit_log.rows.size();
+    arming = admin_unavailable();
+    CHECK(created(agents(3), false) == "unavailable");
+    CHECK(prechecked(agents(3), false) == "unavailable");
+    CHECK(audit_log.rows.size() == rows);
+
+    // A runner with no arming check cannot answer it: unavailable, never a permit.
+    deps.arming_check = nullptr;
+    FileSearchJobRunner unwired{deps};
+    CHECK(unwired.create(spec(), agents(3), false, "alice").error() == "unavailable");
+    CHECK(unwired.precheck(spec(), agents(3), false, "alice").error() == "unavailable");
+    CHECK(audit_log.rows.size() == rows);
+    CHECK(admin_calls == 0);
+}
+
 TEST_CASE("FileSearchJobRunner precheck answers the token create answers for each refusal that "
           "precedes the administrator, and writes no row",
           "[file_search_job]") {
@@ -607,6 +713,7 @@ TEST_CASE("FileSearchJobRunner precheck answers the token create answers for eac
             ++cover_calls;
             return true;
         },
+        .arming_check = permits,
     }};
 
     struct Case {
@@ -2336,12 +2443,15 @@ TEST_CASE("FileSearchJobRunner create writes one denied row for every refusal th
           "[file_search_job]") {
     ForensicsVisibility visibility = granted();
     AdminAnswer admin = true;
+    AdminAnswer arming = true;
     AuditLog audit_log;
     // No store: every refusal below is decided before the store is reached.
     FileSearchJobRunner runner{FileSearchJobRunner::Deps{
         .forensics_for = [&](const std::string&) { return visibility; },
         .admin_for = [&](const std::string&) { return admin; },
         .audit = audit_log.sink(),
+        .arming_check = [&](const std::string&, const std::string&, const std::string&,
+                            const std::unordered_map<std::string, std::string>&) { return arming; },
     }};
     const FileSearchJobRunner::Origin origin{"Operator", "10.0.0.7", "curl/8", "sess-1", "human"};
     const auto attempt = [&](const FileSearchJobRunner::JobSpec& shape, std::vector<std::string> ids,
@@ -2385,6 +2495,9 @@ TEST_CASE("FileSearchJobRunner create writes one denied row for every refusal th
     visibility = denied();
     rows_after("forensics_read_required", spec(), agents(3), 3);
     visibility = granted();
+    arming = false;
+    rows_after("file_retrieval_read_required", spec(), agents(3), 3);
+    arming = true;
     rows_after("confirmation_required", spec(), agents(101), 101);
     admin = false;
     rows_after("creator_not_administrator", spec(), agents(3), 3);
@@ -2394,6 +2507,9 @@ TEST_CASE("FileSearchJobRunner create writes one denied row for every refusal th
     visibility = unknown();
     CHECK(attempt(spec(), agents(3), false) == "unavailable");
     visibility = granted();
+    arming = admin_unavailable();
+    CHECK(attempt(spec(), agents(3), false) == "unavailable");
+    arming = true;
     admin = admin_unavailable();
     CHECK(attempt(spec(), agents(3), false) == "unavailable");
     admin = true; // an administrator, and no store to write the job to

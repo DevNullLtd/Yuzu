@@ -271,6 +271,7 @@ TEST_CASE("file search job routes: each refusal token has its status, retry hint
         {"empty_targets", 400, false, false, ""},
         {"confirmation_required", 400, false, false, ""},
         {"forensics_read_required", 403, false, false, "Forensics:Read"},
+        {"file_retrieval_read_required", 403, false, false, "FileRetrieval:Read"},
         {"creator_not_administrator", 403, false, false, ""},
         {"approval_refused", 403, false, false, ""},
         {"unavailable", 503, true, false, ""},

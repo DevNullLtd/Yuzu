@@ -242,27 +242,41 @@ public:
         std::function<std::expected<bool, std::string>(
             const std::string& approval_id, const std::string& creator, const std::string& subject)>
             approval_covers;
+        /// May the stored creator send the slice's own pair (`file_search.search`, which the
+        /// dispatch chokepoint gates on `FileRetrieval:Read`) with this job's `root`, `pattern` and
+        /// `kinds`? The shape of `ScheduleRunner::ArmingCheckFn`, bound to the same
+        /// `schedule_arming` the schedule runner and the command outbox ask. true = yes; false = the
+        /// chokepoint would refuse it; unexpected = could not be determined. Asked by `create` and
+        /// `precheck` so a creator whose every slice would be refused is told so before an approval
+        /// is minted or spent. The tick does not ask it: the chokepoint decides each send. Unset =
+        /// unanswerable.
+        std::function<std::expected<bool, std::string>(
+            const std::string& principal, const std::string& plugin, const std::string& action,
+            const std::unordered_map<std::string, std::string>& parameters)>
+            arming_check;
     };
 
     explicit FileSearchJobRunner(Deps deps);
 
     /// The job id, or a refusal token: `invalid_root`, `invalid_pattern`, `invalid_kinds`,
     /// `invalid_targets` (an id that cannot be written to an audit row), `empty_targets`,
-    /// `forensics_read_required`, `confirmation_required`, `creator_not_administrator`,
-    /// `approval_refused`, `unavailable` or `audit_unavailable`. The last two are the retryable
-    /// ones, faults of the server and not of the request: `unavailable` is Forensics,
-    /// administrator or approval authority that could not be determined, an audit sink that is not
-    /// wired, a store that is not open or no random id; `audit_unavailable` is a `requested` row
-    /// that did not persist. A refusal stores nothing and dispatches nothing. The shape of the
-    /// request is judged first and asks no authority. The checks run in this order: shape,
-    /// targets, entitlement (Forensics), confirmation, administrator, store; each refusal asks
-    /// nothing after it.
+    /// `forensics_read_required`, `file_retrieval_read_required`, `confirmation_required`,
+    /// `creator_not_administrator`, `approval_refused`, `unavailable` or `audit_unavailable`. The
+    /// last two are the retryable ones, faults of the server and not of the request: `unavailable`
+    /// is Forensics, dispatch-permission, administrator or approval authority that could not be
+    /// determined, an audit sink that is not wired, a store that is not open or no random id;
+    /// `audit_unavailable` is a `requested` row that did not persist. A refusal stores nothing and
+    /// dispatches nothing. The shape of the request is judged first and asks no authority. The
+    /// checks run in this order: shape, targets, entitlement (Forensics), dispatch permission
+    /// (`Deps::arming_check`: `FileRetrieval:Read`, else `file_retrieval_read_required`),
+    /// confirmation, administrator, store; each refusal asks nothing after it.
     /// `confirm` is the caller's explicit choice and is never inferred. `create` asks the same
     /// `admin_for` as `tick`: a creator who is not an administrator is refused, and `tick` ends the
     /// job of a creator who stops being one.
     ///
     /// Audit. Every refusal that `create` decides for a reason that is the caller's (the shape,
-    /// the targets, no Forensics grant, no confirmation, not an administrator) writes ONE
+    /// the targets, no Forensics grant, no dispatch permission, no confirmation, not an
+    /// administrator) writes ONE
     /// `file_search_job.create` row with result `denied`, `reason=<token>` and no job id, best
     /// effort: a row that does not persist changes nothing and the caller gets the same token.
     /// `unavailable` and `audit_unavailable` are faults of the server and write no row. A request
@@ -288,7 +302,7 @@ public:
 
     /// Everything `create` decides before it asks for an administrator or an approval, in the same
     /// order and with the same tokens: the shape of the request, the targets, the Forensics
-    /// entitlement, the confirmation and the digest. The answer is the approval subject of the
+    /// entitlement, the dispatch permission, the confirmation and the digest. The answer is the approval subject of the
     /// request (`file_search_job::approval_subject`), or the refusal token `create` would answer. It
     /// asks no administrator or approval authority, stores nothing and writes no audit row. A
     /// surface that mints or spends a ticket asks it first, so the subject it names is the one

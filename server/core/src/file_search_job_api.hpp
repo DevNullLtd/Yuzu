@@ -138,7 +138,7 @@ static_assert(fsj::kConfirmAbove == 100, "the confirmation_required message name
 
 /// Every token a route answers: the runner's create and cancel tokens, and the four of the
 /// approval mint. The closed list the docs and the OpenAPI text repeat.
-inline constexpr std::array<Refusal, 16> kRefusals{{
+inline constexpr std::array<Refusal, 17> kRefusals{{
     {"invalid_root", 400, false, false, "", "root must be 1 to 4096 bytes with no control character"},
     {"invalid_pattern", 400, false, false, "",
      "pattern must be 1 to 128 bytes with no control character"},
@@ -149,6 +149,8 @@ inline constexpr std::array<Refusal, 16> kRefusals{{
      "a request for more than 100 devices needs confirm set to true"},
     {"forensics_read_required", 403, false, false, "Forensics:Read",
      "the Forensics:Read permission is required"},
+    {"file_retrieval_read_required", 403, false, false, "FileRetrieval:Read",
+     "the FileRetrieval:Read permission is required"},
     {"creator_not_administrator", 403, false, false, "",
      "an administrator or an approved request is required"},
     {"approval_refused", 403, false, false, "", "the approval cannot be used for this request"},

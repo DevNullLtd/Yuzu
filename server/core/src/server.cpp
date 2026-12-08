@@ -15288,8 +15288,8 @@ private:
     /// store error, or no auth store at all — yields an EMPTY-principal,
     /// deny-all caller, which `build_classified_command` refuses as
     /// `AnonymousOperator` before any permission check runs.
-    /// The ONE arming check, used by BOTH the schedule runner and the outbox delivery loop (a
-    /// second hand-copied lambda is how the two would drift). Tri-state: permitted / denied /
+    /// The ONE arming check, used by the schedule runner, the outbox delivery loop and the file
+    /// search job runner's create (a hand-copied lambda is how they would drift). Tri-state: permitted / denied /
     /// UNAVAILABLE (a transient auth-store fault while resolving the creator's role): the caller
     /// holds, it never records "authority denied" for an infrastructure fault. The creator's
     /// legacy admin role is read LAZILY and fresh (never cached); JIT elevation does not count (a
@@ -21433,6 +21433,14 @@ private:
                         }
                         return covered;
                     },
+                // May the creator send the slice's own pair (file_search.search, FileRetrieval:Read)?
+                // The same arming seam the schedule runner and the command outbox ask, asked by
+                // `create` and `precheck` before an approval is minted or spent.
+                .arming_check = [this](const std::string& principal, const std::string& plugin,
+                                   const std::string& action,
+                const std::unordered_map<std::string, std::string>& parameters) -> yuzu::server::ArmingResult {
+                return schedule_arming(principal, plugin, action, parameters);
+            },
             });
         schedule_tick_thread_ = std::thread([this]() {
             spdlog::info("Schedule runner thread started (schedule eval 30s, outbox delivery 5s)");

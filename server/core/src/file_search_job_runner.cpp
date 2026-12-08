@@ -30,6 +30,11 @@ namespace {
 constexpr const CommandCapability& kSliceCapability =
     capdecls::detail::kPluginActionCatalogueFileSearch[0];
 static_assert(kSliceCapability.action == "search", "a slice runs the search action");
+// `judge` answers `file_retrieval_read_required` for a creator the dispatch chokepoint would refuse:
+// the token names the permission the catalogue row declares, so it cannot drift from the row.
+static_assert(kSliceCapability.securable == "FileRetrieval" &&
+                  kSliceCapability.operation == authz::Operation::Read,
+              "the slice's dispatch permission is FileRetrieval:Read, the one the refusal token names");
 // A job's approval covers it for as long as one first use covers a continuation, and the job window is
 // what the approval subject names: the two windows are one number.
 static_assert(fsj::kJobWindowMs == approval_continuation::kCoverSeconds * 1000,
@@ -226,6 +231,18 @@ FileSearchJobRunner::judge(const JobSpec& spec, std::vector<std::string> targets
         return refuse("unavailable");
     if (visible->has_value()) // a present set is Denied; only nullopt is a global grant
         return refuse("forensics_read_required");
+    // The creator must also be one the dispatch chokepoint will send the slice for: a job whose
+    // every slice would be refused is never minted an approval or spent one. The tick does not ask
+    // this again; the chokepoint decides each send.
+    if (!d_.arming_check)
+        return refuse("unavailable");
+    const auto armed = d_.arming_check(
+        creator, std::string(kSliceCapability.plugin), std::string(kSliceCapability.action),
+        {{"root", spec.root}, {"pattern", spec.pattern}, {"kinds", spec.kinds}});
+    if (!armed)
+        return refuse("unavailable");
+    if (!*armed)
+        return refuse("file_retrieval_read_required");
     if (decision == fsj::CreateDecision::confirmation_required)
         return refuse(fsj::to_token(decision));
     // The digest of the target ids is stored with every job and bound into an approved job's
