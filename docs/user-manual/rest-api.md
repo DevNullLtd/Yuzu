@@ -12888,7 +12888,7 @@ Fetch a single rule.
 - **Permission:** `GuaranteedState:Read`
 - **Response:** `data` is a `GuaranteedStateRule` object.
 - **4xx:** `404` if the rule does not exist; `403` if a service-scoped API token queries this route (same reasoning as `GET .../rules` above).
-- **5xx:** `503` if the store degrades (A4 envelope, `retry_after_ms: 5000`).
+- **5xx:** `503` if the rule store cannot run the create (no connection, a failed statement, the policy-generation bump or the commit; A4 envelope, `retry_after_ms: 5000`, audited `failure` with the detail `store_error`); the create is undone, so retrying is safe. A `400` also covers `the Guardian rule set would exceed the push size limit` (see "Push size limit" in the Guaranteed State manual); a `409` (rule_id or name already exists) is audited `failure` with the detail `conflict`.
 - **Audit:** `guaranteed_state.rule.read` (`denied` only).
 - **MCP twin:** `get_guardian_rule` (#2146 Batch B1) — same store read.
 
@@ -12901,7 +12901,8 @@ Update a rule. Version is incremented on every successful update regardless of w
 - **`enforcement_mode` is immutable.** A body whose `enforcement_mode` differs from the stored value is rejected with `400` (`enforcement_mode is immutable — create a new Guard for a different posture (Watch vs Enforce)`); a different posture is a different Guard. A no-op echo of the current value is accepted.
 - **Response:** `200` with `data.updated = true` and `data.version`.
 - **4xx:** `400` invalid JSON, a request body nesting deeper than 32 levels (`kMcpMaxJsonDepth`), an invalid resilience policy (A4 envelope), a wrong-typed field, a `severity`, `os_target`, `name` or `scope_expr` outside the values create accepts, a `scope` field of any type, a body `rule_id` that names another rule, a `yaml_source` or structured spec over 65536 bytes, an unpublished `spark.type` or `assertion.type`, a pair that cannot be armed together, or an `enforcement_mode` change; `404` rule not found; `409` on name conflict, when the rule was changed by another request between the route's read and its write (`rule changed since it was read; read it again and retry`: nothing is written, read the rule again and repeat the update; this includes a rule deleted and created again under the same id), or when the stored version counter is exhausted (a row stored at `2147483647` or above, which only a row written before the bound existed can be; create a new rule instead); `403` if a service-scoped API token calls this route (same reasoning as the create route above). `503` with `retry_after_ms` when the rule store is unavailable, including when the push-size check cannot run (nothing is written; retry).
-- **5xx:** `503` if the pre-update rule lookup hits a degraded store (A4 envelope, `retry_after_ms: 5000`).
+- **409:** a name already in use, or the rule changed between the route's read and its write (`rule changed since it was read; read it again and retry`); nothing is written. Audited `failure` with the detail `conflict`. A `400` also covers `the Guardian rule set would exceed the push size limit` for a change that makes an enabled rule larger (a disable, a smaller rule and a delete are always accepted; see "Push size limit" in the Guaranteed State manual).
+- **5xx:** `503` if the rule store cannot run the request (the pre-update lookup, a failed statement, the policy-generation bump or the commit; A4 envelope, `retry_after_ms: 5000`, audited `failure` with the detail `store_error`); the write is undone, so retrying is safe.
 - **Audit:** `guaranteed_state.rule.update`.
 - **MCP twin:** `update_guardian_rule` (#2146 Batch B1) — same validation and version-bump. On both transports the write lands only while the stored rule still equals the row the call read, so two parallel updates of one rule cannot revert each other; there is still no client-supplied precondition (`If-Match`), which stays tracked in #4303.
 
@@ -12910,7 +12911,8 @@ Update a rule. Version is incremented on every successful update regardless of w
 Delete a rule.
 
 - **Permission:** `GuaranteedState:Delete`
-- **4xx:** `404` if the rule does not exist, and also when the store faults on the delete (the audit row tells them apart: `denied` for a missing rule, `failure` for a store fault); `403` if a service-scoped API token calls this route (same reasoning as create/update above).
+- **4xx:** `404` if the rule does not exist (audited `denied`); `403` if a service-scoped API token calls this route (same reasoning as create/update above).
+- **5xx:** `503` when the rule store cannot run the delete (no connection, a failed statement, the policy-generation bump or the commit; A4 envelope, `retry_after_ms: 5000`, audited `failure` with the detail `store_error`); the delete is undone, so retrying is safe.
 - **Audit:** `guaranteed_state.rule.delete`. The delete removes the rule's census rows and retires its pending census events in one transaction, fleet-wide.
 - **MCP twin:** `delete_guardian_rule` (#2146 Batch B1). Does NOT automatically push an unarm to agents already enforcing the rule (tracked in #4304).
 

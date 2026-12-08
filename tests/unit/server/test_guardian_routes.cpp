@@ -2220,7 +2220,10 @@ TEST_CASE("guard page shell: dialog module loads first and the delete copy is th
     CHECK(dlg < ctl);
     CHECK(html.find("Deletes the Guard and its live compliance state; agents already enforcing it keep enforcing until the next push (#4304).") !=
           std::string::npos);
-    CHECK(html.find("Last write wins") != std::string::npos);
+    // The dialog carries no row token, so it must NOT claim a concurrent-edit check (#8952 D-up-1:
+    // only the REST and MCP twins compare against the row they read).
+    CHECK(html.find("does not check for a concurrent edit") != std::string::npos);
+    CHECK(html.find("Last write wins") == std::string::npos);
     CHECK(html.find("(read-only)") != std::string::npos);
 }
 

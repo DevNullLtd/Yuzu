@@ -5173,6 +5173,7 @@ public:
                           "Serialized size in bytes of every Guardian push built, sent or "
                           "withheld",
                           "histogram");
+        (void)metrics_.histogram("yuzu_guardian_push_bytes", guardian::push_bytes_buckets());
         // An enabled rule delivered in a push that no agent can arm (no structured spec, or an
         // unknown type or mismatched pair stored before authoring refused them). Delivery is
         // unchanged; the series says how many such rows each push carried.
@@ -25895,13 +25896,13 @@ private:
                 // Build and send a per-agent FILTERED push (M4 / #1209): each agent
                 // receives only the enabled rules that target its OS and name it in
                 // scope, so a Linux box is no longer handed Windows registry guards.
+                std::size_t oversize_skipped = 0; // agents withheld for the push size limit
                 int sent = 0;
                 // #4990: one dispatch record is written per target below. A degraded record store
                 // costs this loop ONE short wait (the first failed write trips the latch and the
                 // rest are skipped, still dispatched), never one lease wait per agent ahead of
                 // forward_gateway_pending(). Local to this loop: never carried into another push.
                 yuzu::server::DispatchRecordLatch record_latch{"operator Guardian push"};
-                std::size_t oversize_skipped = 0;
                 for (const auto& aid : targets) {
                     auto sess = registry_.get_session(aid);
                     const std::string agent_os = sess ? sess->os : std::string{};

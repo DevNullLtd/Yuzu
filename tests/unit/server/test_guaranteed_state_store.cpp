@@ -362,7 +362,7 @@ TEST_CASE("GuaranteedStateStore: the rule-mutation hook fires once per successfu
     CHECK(fired == 4);
 }
 
-TEST_CASE("GuaranteedStateStore: the rule-mutation hook still fires when the generation bump FAILED",
+TEST_CASE("GuaranteedStateStore: a failed generation bump undoes the rule write and the hook does not fire",
           "[pg][guaranteed_state_store][generation][rule_hook]") {
     YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -371,20 +371,33 @@ TEST_CASE("GuaranteedStateStore: the rule-mutation hook still fires when the gen
     int fired = 0;
     store.set_on_rule_mutation([&] { ++fired; });
 
-    BrokenBump broken(pool);
-    // The mutation itself succeeds (the caller is told so) even though the bump cannot.
-    REQUIRE(store.create_rule(make_rule("r1", "guard-one")));
+    // A rule that exists before the bump is broken, so update and delete have something to act on.
+    REQUIRE(store.create_rule(make_rule("r0", "guard-zero")));
     CHECK(fired == 1);
-    auto upd = make_rule("r1", "guard-one");
+    CHECK(store.current_policy_generation() == 1);
+
+    BrokenBump broken(pool);
+    // The write and the bump commit together (#8952): a bump that cannot run fails the write, so no
+    // caller is told a change succeeded that no agent will be told about.
+    const auto created = store.create_rule(make_rule("r1", "guard-one"));
+    REQUIRE_FALSE(created);
+    CHECK(created.error().find("policy generation bump failed: ") == 0);
+    auto upd = make_rule("r0", "guard-zero");
     upd.enabled = false;
-    REQUIRE(store.update_rule(upd));
-    CHECK(fired == 2);
-    REQUIRE(store.delete_rule("r1"));
-    CHECK(fired == 3);
+    const auto updated = store.update_rule(upd);
+    REQUIRE_FALSE(updated);
+    CHECK(updated.error().find("policy generation bump failed: ") == 0);
+    REQUIRE_FALSE(store.delete_rule("r0"));
+    CHECK(fired == 1);
 
     REQUIRE(broken.restore());
-    // The generation never moved: this is exactly the case a generation-keyed cache cannot see.
-    CHECK(store.current_policy_generation() == 0);
+    // Nothing committed: the rule set and the generation are as they were.
+    CHECK(store.current_policy_generation() == 1);
+    CHECK_FALSE(store.get_rule("r1").value().has_value());
+    const auto r0 = store.get_rule("r0");
+    REQUIRE(r0.has_value());
+    REQUIRE(r0->has_value());
+    CHECK((*r0)->enabled);
 }
 
 TEST_CASE("GuaranteedStateStore: a throwing rule-mutation hook never breaks the mutation",
@@ -1086,10 +1099,16 @@ TEST_CASE("guardian_rule_error_is_store_fault classifies the store's own message
     CHECK(guardian_rule_error_is_store_fault("database not open"));
     CHECK(guardian_rule_error_is_store_fault("no database connection: pool exhausted"));
     CHECK(guardian_rule_error_is_store_fault(std::string(kGuardianPushProbeFault)));
+    // A failed statement, the generation bump or the commit is a fault of the store, whatever
+    // text the database adds after the prefix.
+    for (const char* prefix : {"BEGIN failed: ", "insert failed: ", "update failed: ",
+                               "delete failed: ", "policy generation bump failed: ",
+                               "commit failed: "})
+        CHECK(guardian_rule_error_is_store_fault(std::string(prefix) + "ERROR: canceling statement"));
     // The push-size REFUSAL is the store's verdict on the request, a client error.
     CHECK_FALSE(guardian_rule_error_is_store_fault(
-        "the Guardian rule set would exceed the push size limit (3670016 bytes in total across "
-        "all rules): shorten or delete a rule first"));
+        "the Guardian rule set would exceed the push size limit (an estimated 3700000 of 3670016 "
+        "bytes across the enabled rules): disable, shorten or delete a rule first"));
     CHECK_FALSE(guardian_rule_error_is_store_fault(
         std::string(kConflictPrefix) + std::string(GuaranteedStateStore::kRuleModifiedSinceRead)));
     CHECK_FALSE(guardian_rule_error_is_store_fault("not found: rule_id 'x'"));
@@ -1111,6 +1130,34 @@ TEST_CASE("every store-fault message the classifier names is one the store retur
     CHECK(src.find("std::unexpected(\"database not open\")") != std::string::npos);
     CHECK(src.find("std::unexpected(\"no database connection: \"") != std::string::npos);
     CHECK(src.find("std::string(kGuardianPushProbeFault)") != std::string::npos);
+    // Every prefix `store_fault(...)` is called with is one the classifier names...
+    const std::string mark = "store_fault(\"";
+    int seen = 0;
+    for (auto pos = src.find(mark); pos != std::string::npos; pos = src.find(mark, pos + 1)) {
+        const auto start = pos + mark.size();
+        const auto end = src.find('"', start);
+        REQUIRE(end != std::string::npos);
+        const std::string prefix = src.substr(start, end - start);
+        // The helper's own definition passes a variable, not a literal, so it never matches here.
+        if (prefix.empty() || prefix == "{}")
+            continue;
+        ++seen;
+        INFO("prefix in guaranteed_state_store.cpp: " << prefix);
+        CHECK(guardian_rule_error_is_store_fault(prefix + "x"));
+    }
+    CHECK(seen >= 10);
+    // ...and the three rule writers return NO other string built from a database error: every
+    // `std::unexpected(` argument in create_rule .. delete_rule is a fixed client answer
+    // (a conflict, not found, the version range, the size refusal) or a store_fault(...).
+    const auto first = src.find("GuaranteedStateStore::create_rule(");
+    const auto last = src.find("bool GuaranteedStateStore::delete_agent");
+    REQUIRE(first != std::string::npos);
+    REQUIRE(last != std::string::npos);
+    const std::string writers = src.substr(first, last - first);
+    CHECK(writers.find("std::unexpected(\"insert failed") == std::string::npos);
+    CHECK(writers.find("std::unexpected(\"update failed") == std::string::npos);
+    CHECK(writers.find("std::unexpected(\"delete failed") == std::string::npos);
+    CHECK(writers.find("std::unexpected(std::string(\"BEGIN failed") == std::string::npos);
 }
 
 TEST_CASE("GuaranteedStateStore: update_rule with an expected row keeps not-found, the name "
@@ -1168,9 +1215,10 @@ TEST_CASE("GuaranteedStateStore: the total push cost of the stored rules is boun
             break;
         }
     }
-    // About 3.5 MiB / (64 KiB + overhead) rules fit, so the loop stopped on the limit, not the cap.
+    // About 3.5 MiB / (1.5 x 64 KiB + overhead) rules fit, so the loop stopped on the limit, not
+    // the cap.
     REQUIRE(created < 80);
-    REQUIRE(created >= 50);
+    REQUIRE(created >= 30);
 
     // A small rule still does not fit once the budget is spent; growing a stored one is refused.
     auto small = make_rule("small-1", "small-name-1");
@@ -1198,6 +1246,137 @@ TEST_CASE("GuaranteedStateStore: the total push cost of the stored rules is boun
     fits.spec_json = big;
     CHECK(store.create_rule(fits).has_value());
     CHECK(store.delete_rule("big-1").has_value());
+}
+
+// #8952 review (UP-1, UP-2, UP-5, UP-6, hp-2): the size estimate counts ENABLED rules only, a
+// disable and a delete are never refused for size, a re-enable is growth, and an update of a rule
+// that does not exist answers not found, not the size refusal.
+TEST_CASE("GuaranteedStateStore: the size bound counts enabled rules; disable and delete are "
+          "never refused; a re-enable is growth",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    const std::string big(65536, 'x');
+    int created = 0;
+    for (; created < 80; ++created) {
+        auto r = make_rule("en-" + std::to_string(created), "en-name-" + std::to_string(created));
+        r.spec_json = big;
+        if (!store.create_rule(r).has_value())
+            break;
+    }
+    REQUIRE(created < 80);
+    REQUIRE(created >= 30);
+
+    // Full: a disabled rule is not in a push, so it costs nothing and is admitted.
+    auto parked = make_rule("parked-1", "parked-name-1");
+    parked.spec_json = big;
+    parked.enabled = false;
+    CHECK(store.create_rule(parked).has_value());
+
+    // An update of a rule that does not exist is not found, not the size refusal.
+    auto ghost = make_rule("ghost-1", "ghost-name-1");
+    ghost.spec_json = std::string(1 << 20, 'g');
+    auto missing = store.update_rule(ghost, &ghost);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().find("not found") != std::string::npos);
+    CHECK(missing.error().find("push size limit") == std::string::npos);
+
+    // Re-enabling the parked rule would put it into the push: refused while the room is spent.
+    const auto parked_row = **store.get_rule("parked-1");
+    auto reenabled = parked_row;
+    reenabled.enabled = true;
+    auto refused = store.update_rule(reenabled, &parked_row);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("push size limit") != std::string::npos);
+
+    // Disabling an enabled rule frees its room and is never refused, even though the stored
+    // spec grows by a byte on the way (the disabled row is not counted at all).
+    const auto first = **store.get_rule("en-0");
+    auto off = first;
+    off.enabled = false;
+    off.spec_json += "y";
+    CHECK(store.update_rule(off, &first).has_value());
+
+    // The freed room admits the re-enable, and a delete is never refused.
+    const auto parked_again = **store.get_rule("parked-1");
+    auto on = parked_again;
+    on.enabled = true;
+    CHECK(store.update_rule(on, &parked_again).has_value());
+    CHECK(store.delete_rule("en-1").has_value());
+}
+
+TEST_CASE("GuaranteedStateStore: a set already over the limit can still be shrunk",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    // A set stored before the bound existed: seed past the limit directly.
+    for (int i = 0; i < 3; ++i) {
+        auto r = make_rule("legacy-" + std::to_string(i), "legacy-name-" + std::to_string(i));
+        r.spec_json = "{}";
+        REQUIRE(store.create_rule(r).has_value());
+    }
+    exec_sql(db.dsn(), "UPDATE guaranteed_state_store.guaranteed_state_rules SET spec_json = "
+                       "repeat('x', 1500000)");
+    auto fresh = make_rule("fresh-1", "fresh-name-1");
+    CHECK_FALSE(store.create_rule(fresh).has_value()); // growth: refused
+
+    const auto row = **store.get_rule("legacy-0");
+    auto shorter = row;
+    shorter.spec_json = "{}";
+    CHECK(store.update_rule(shorter, &row).has_value()); // shrinking: accepted
+    const auto next = **store.get_rule("legacy-1");
+    auto off = next;
+    off.enabled = false;
+    CHECK(store.update_rule(off, &next).has_value());    // disabling: accepted
+    CHECK(store.delete_rule("legacy-2").has_value());    // deleting: accepted
+    CHECK(store.create_rule(fresh).has_value());         // and the room is back
+}
+
+// #8952 review (UP-4): the policy-generation bump commits WITH the rule write, so a bump that
+// cannot run undoes the write instead of leaving a change no agent was told about.
+TEST_CASE("GuaranteedStateStore: a failed generation bump rolls the rule write back",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    REQUIRE(store.create_rule(make_rule("atomic-a", "atomic-a-name")).has_value());
+    const auto before = store.current_policy_generation();
+    REQUIRE(before.has_value());
+
+    // Without its row the bump matches nothing: the statement answers zero rows.
+    exec_sql(db.dsn(), "DELETE FROM guaranteed_state_store.guardian_meta "
+                       "WHERE key = 'policy_generation'");
+
+    auto created = store.create_rule(make_rule("atomic-b", "atomic-b-name"));
+    REQUIRE_FALSE(created.has_value());
+    CHECK(created.error().starts_with("policy generation bump failed: "));
+    CHECK(guardian_rule_error_is_store_fault(created.error()));
+    CHECK_FALSE((*store.get_rule("atomic-b")).has_value());
+
+    const auto row = **store.get_rule("atomic-a");
+    auto changed = row;
+    changed.severity = "low";
+    auto updated = store.update_rule(changed, &row);
+    REQUIRE_FALSE(updated.has_value());
+    CHECK(guardian_rule_error_is_store_fault(updated.error()));
+    CHECK((**store.get_rule("atomic-a")).severity == row.severity);
+
+    auto deleted = store.delete_rule("atomic-a");
+    REQUIRE_FALSE(deleted.has_value());
+    CHECK(guardian_rule_error_is_store_fault(deleted.error()));
+    CHECK((*store.get_rule("atomic-a")).has_value()); // the delete did not stick
+
+    // Restore the row: the same writes now land, and each moves the generation by one.
+    exec_sql(db.dsn(), "INSERT INTO guaranteed_state_store.guardian_meta(key, value) "
+                       "VALUES ('policy_generation', " +
+                           std::to_string(*before) + ")");
+    REQUIRE(store.create_rule(make_rule("atomic-c", "atomic-c-name")).has_value());
+    CHECK(store.current_policy_generation().value_or(0) == *before + 1);
 }
 
 // Tripwire (best effort, lexical): the store's update writers are compare-and-set only when a

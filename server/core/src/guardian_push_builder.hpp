@@ -358,6 +358,16 @@ build_operator_push(const std::vector<GuaranteedStateRuleRow>& rules, std::strin
                     bool full_sync, std::uint64_t generation, bool emit_verdicts,
                     ::yuzu::MetricsRegistry* metrics);
 
+/// Bucket bounds of `yuzu_guardian_push_bytes` (16 KiB to the 4 MiB transport edge, with the
+/// 3.5 MiB send limit and its 3 MiB approach in between). One definition: the serializer observes
+/// into it and `server.cpp` creates the family with it at boot, so the series exists from the
+/// first scrape.
+inline const std::vector<double>& push_bytes_buckets() {
+    static const std::vector<double> kBuckets{16384,   65536,   262144,  524288,  1048576,
+                                              2097152, 3145728, 3670016, 4194304};
+    return kBuckets;
+}
+
 // Serialize a built push for the wire, or refuse to: nullopt when the serialized message is larger
 // than `max_bytes` (production: `kGuardianPushMaxBytes`, guardian_types.hpp), in which case NOTHING
 // is sent. Never truncates: a full_sync push means "a rule not listed is removed", so a narrowed

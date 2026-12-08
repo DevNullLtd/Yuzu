@@ -1172,9 +1172,11 @@ void GuardianRoutes::apply_guard_change(const httplib::Request& req, httplib::Re
                                                 std::string(kGuardianTokenStoreError));
             return fail("The rule store is unavailable. Try again shortly.");
         }
-        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.rule.update",
-                                            "failure", "GuaranteedState", rule_id, r.error());
-        return fail("Update failed: " + r.error());
+        const bool conflict = is_conflict_error(r.error());
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, "guaranteed_state.rule.update", "failure", "GuaranteedState",
+            rule_id, conflict ? std::string(kGuardianTokenConflict) : r.error());
+        return fail("Update failed: " + std::string(strip_conflict_prefix(r.error())));
     }
 
     // STATE-ONLY (no push). A Guard's enabled flag is global state, not an
@@ -1334,8 +1336,9 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
         res.status = conflict ? 409 : 400;
         res.set_content(detail::a4_error(res, std::string(strip_conflict_prefix(r.error()))),
                         "application/json");
-        (void)detail::emit_behavioral_audit(audit_fn_, req, res, kVerb, "failure", "GuaranteedState",
-                                            rule_id, r.error());
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, kVerb, "failure", "GuaranteedState", rule_id,
+            conflict ? std::string(kGuardianTokenConflict) : r.error());
         return;
     }
     res.set_content(nlohmann::json{{"updated", true}, {"version", updated.version}}.dump(),
@@ -1377,10 +1380,20 @@ void GuardianRoutes::delete_guard_action(const httplib::Request& req, httplib::R
                                        rule_id, (*found)->name))
         return audit_unavailable(res);
     if (auto r = store_->delete_rule(rule_id); !r) {
-        res.status = 404;
-        res.set_content(detail::a4_error(res, r.error()), "application/json");
-        (void)detail::emit_behavioral_audit(audit_fn_, req, res, kVerb, "failure", "GuaranteedState",
-                                            rule_id, r.error());
+        const bool fault = guardian_rule_error_is_store_fault(r.error());
+        if (fault)
+            spdlog::warn("guaranteed_state.rule.delete store failure: {}",
+                         ::yuzu::log_key_token(r.error()));
+        res.status = fault ? 503 : 404;
+        res.set_content(
+            fault ? detail::a4_error(res, "Guardian rule store unavailable",
+                                     detail::A4ErrorOpts{.retry_after_ms = mcp::kMcpStoreFaultRetryMs,
+                                                         .remediation = "retry shortly"})
+                  : detail::a4_error(res, r.error()),
+            "application/json");
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, kVerb, "failure", "GuaranteedState", rule_id,
+            fault ? std::string(kGuardianTokenStoreError) : r.error());
         return;
     }
     // Does NOT unarm agents already enforcing it (#4304): they keep enforcing until
@@ -1496,9 +1509,15 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
         if (guardian_rule_error_is_store_fault(r.error())) {
             spdlog::warn("guaranteed_state.rule.create store failure: {}",
                          ::yuzu::log_key_token(r.error()));
+            audit_fn_(req, "guaranteed_state.rule.create", "failure", "GuaranteedState",
+                      row.rule_id, std::string(kGuardianTokenStoreError));
             return fail("The rule store is unavailable. Try again shortly.");
         }
-        return fail("Create failed: " + r.error());
+        const bool conflict = is_conflict_error(r.error());
+        audit_fn_(req, "guaranteed_state.rule.create", conflict ? "failure" : "denied",
+                  "GuaranteedState", row.rule_id,
+                  conflict ? std::string(kGuardianTokenConflict) : r.error());
+        return fail("Create failed: " + std::string(strip_conflict_prefix(r.error())));
     }
 
     audit_fn_(req, "guaranteed_state.rule.create", "success", "GuaranteedState", row.rule_id,

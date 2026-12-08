@@ -21336,7 +21336,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         spdlog::warn("guaranteed_state.rule.create store failure: {}",
                                      ::yuzu::log_key_token(result.error()));
                         const bool fault_audit_ok = yuzu::server::detail::try_persist_audit(
-                            audit_fn, req, "guaranteed_state.rule.create", "denied",
+                            audit_fn, req, "guaranteed_state.rule.create", "failure",
                             "GuaranteedState", audit_rid, std::string(kGuardianTokenStoreError));
                         res.set_content(a4_error(kInternalError, "Guardian rule store unavailable",
                                                  "retry shortly", mcp::kMcpStoreFaultRetryMs, {},
@@ -21344,9 +21344,11 @@ McpServer::HandlerFn McpServer::build_handler(
                                         "application/json");
                         return;
                     }
+                    const bool create_conflict = is_conflict_error(result.error());
                     (void)yuzu::server::detail::try_persist_audit(
-                        audit_fn, req, "guaranteed_state.rule.create", "denied",
-                        "GuaranteedState", audit_rid, result.error());
+                        audit_fn, req, "guaranteed_state.rule.create",
+                        create_conflict ? "failure" : "denied", "GuaranteedState", audit_rid,
+                        create_conflict ? std::string(kGuardianTokenConflict) : result.error());
                     // retry-hint-exempt: a UNIQUE conflict (duplicate rule_id/name) or a
                     // store-side validation error — a client-input error, not a transient
                     // store fault; mirrors REST's own 409/400 (never 503) for this branch.
@@ -21604,7 +21606,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         spdlog::warn("guaranteed_state.rule.update store failure: {}",
                                      ::yuzu::log_key_token(result.error()));
                         const bool fault_audit_ok = yuzu::server::detail::try_persist_audit(
-                            audit_fn, req, "guaranteed_state.rule.update", "denied",
+                            audit_fn, req, "guaranteed_state.rule.update", "failure",
                             "GuaranteedState", rule_id, std::string(kGuardianTokenStoreError));
                         res.set_content(a4_error(kInternalError, "Guardian rule store unavailable",
                                                  "retry shortly", mcp::kMcpStoreFaultRetryMs, {},
@@ -21612,12 +21614,15 @@ McpServer::HandlerFn McpServer::build_handler(
                                         "application/json");
                         return;
                     }
+                    const bool update_conflict = is_conflict_error(result.error());
                     (void)yuzu::server::detail::try_persist_audit(
-                        audit_fn, req, "guaranteed_state.rule.update", "denied",
-                        "GuaranteedState", rule_id, result.error());
-                    // retry-hint-exempt: a UNIQUE conflict (duplicate name) or a
-                    // store-side validation error — a client-input error, not a
-                    // transient store fault; mirrors REST's own 409/400.
+                        audit_fn, req, "guaranteed_state.rule.update",
+                        update_conflict ? "failure" : "denied", "GuaranteedState", rule_id,
+                        update_conflict ? std::string(kGuardianTokenConflict) : result.error());
+                    // retry-hint-exempt: a conflict (a duplicate name, or the rule changed since
+                    // it was read) or a store-side validation error. Repeating the SAME call
+                    // cannot succeed, so no retry_after_ms is honest: for a stale read the
+                    // message tells the caller to read the rule again and resubmit.
                     res.set_content(
                         error_response(id, kInvalidParams,
                                        is_conflict_error(result.error())
@@ -21702,15 +21707,23 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 auto result = guaranteed_state_store->delete_rule(rule_id);
                 if (!result) {
+                    if (guardian_rule_error_is_store_fault(result.error())) {
+                        spdlog::warn("guaranteed_state.rule.delete store failure: {}",
+                                     ::yuzu::log_key_token(result.error()));
+                        const bool fault_audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "guaranteed_state.rule.delete", "failure",
+                            "GuaranteedState", rule_id, std::string(kGuardianTokenStoreError));
+                        res.set_content(a4_error(kInternalError, "Guardian rule store unavailable",
+                                                 "retry shortly", mcp::kMcpStoreFaultRetryMs, {},
+                                                 fault_audit_ok),
+                                        "application/json");
+                        return;
+                    }
                     (void)yuzu::server::detail::try_persist_audit(
-                        audit_fn, req, "guaranteed_state.rule.delete",
-                        result.error().starts_with("not found") ? "denied" : "failure",
+                        audit_fn, req, "guaranteed_state.rule.delete", "denied",
                         "GuaranteedState", rule_id, result.error());
-                    // retry-hint-exempt: delete_rule returns one error string for a
-                    // missing rule and for a store fault (the audit row above tells them
-                    // apart by that string's prefix), so the fault half cannot yet carry an
-                    // honest retry_after_ms; mirrors REST, which answers 404 for both. The
-                    // error-class split that would close this is tracked in #7148.
+                    // retry-hint-exempt: the only other answer is `not found` (the rule is not
+                    // there), a client-input error; a store fault is answered above.
                     res.set_content(error_response(id, kInvalidParams, result.error()),
                                     "application/json");
                     return;

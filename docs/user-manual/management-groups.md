@@ -10,7 +10,7 @@ Management groups organize devices into a hierarchy for scoped access control an
 | **Root group** | The built-in "All Devices" group (ID `000000000000`) is auto-created on server startup. It cannot be deleted or re-parented. Every newly enrolled agent is automatically added to this group. |
 | **Static membership** | Agents are explicitly added to or removed from the group by an operator. |
 | **Dynamic membership** | A scope expression (e.g., `ostype == "Windows" AND tag:department == "Finance"`) is stored with the group. Yuzu does not compute members from it for any group created through the API, so add them with `POST /api/v1/management-groups/{id}/members`; only the root group is filled automatically, at enrollment. |
-| **Hierarchy** | Groups form a tree with a maximum depth of 5 levels below the root (root + 5 child levels). Role assignments on a parent group cascade to all children. |
+| **Hierarchy** | Groups form a tree. A chain from a top-level group down to its deepest descendant is at most 5 groups long (the top-level group and 4 levels below it). Role assignments on a parent group cascade to all children. |
 | **Service groups** | A `service` tag write no longer creates a management group. A group named `Service: {name}` on a stack built earlier is an ordinary group; see "Service Groups (leftover)" below. |
 | **Visibility filtering** | Non-admin users only see agents that belong to management groups where they hold a role assignment. Global administrators see all agents regardless of group membership. |
 
@@ -230,7 +230,7 @@ curl -s -b cookies.txt -X PUT \
 
 **Root group restriction:** The root "All Devices" group cannot be re-parented. Attempting to set `parent_id` on the root group returns `400 Bad Request`.
 
-**Depth limit:** Re-parenting must not push the group beyond the maximum hierarchy depth of 5 levels below root. Returns `400` if exceeded.
+**Depth limit:** A chain of groups is at most 5 groups long (a top-level group and 4 levels below it). Creating a group under a parent that already sits 4 levels below its top-level group, and re-parenting a group so that it would, are refused with `400 maximum hierarchy depth (5) exceeded`. Before #8952, create admitted a sixth group in the chain; trees built that way are left as they are.
 
 #### Convert to Dynamic Membership
 
@@ -555,7 +555,7 @@ Two gauges are exposed on the `/metrics` endpoint, refreshed on every scrape:
 | Constraint | Value |
 |---|---|
 | Root group ID | `000000000000` -- auto-created on startup, cannot be deleted or re-parented |
-| Maximum hierarchy depth | 5 levels below root (root + 5 child levels) |
+| Maximum hierarchy depth | A chain of 5 groups (a top-level group and 4 levels below it), for create and for re-parenting |
 | Cycle detection | Re-parenting a group under one of its own descendants is rejected |
 | Membership types | `static`, `dynamic`. A write that carries any other value, the empty string included, is refused with `400` on REST and `-32602` on MCP and in the Settings form; a group already holding another value is read as static and stays editable by a request that omits the field (a request that echoes the stored value back is refused) |
 | Delegatable roles | Only `Operator` and `Viewer` can be delegated via the roles API |

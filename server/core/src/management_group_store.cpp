@@ -274,9 +274,10 @@ ManagementGroupStore::validate_new_group(const ManagementGroup& group) const {
             ancestors = get_ancestor_ids(group.parent_id);
         if (!ancestors) // confinement/hierarchy read degraded — refuse rather than mis-validate
             return std::unexpected("failed to resolve ancestor chain (store degraded)");
-        // `ancestors` excludes the parent itself, so a new child has `ancestors->size() + 2`
-        // levels below the root: refused from 4 on, which is the limit re-parenting enforces
-        // (`chain_size + 1 >= 5`) and the manual states (5 levels below the root).
+        // `ancestors` excludes the parent itself, so the chain from the top group down to the new
+        // child is `ancestors->size() + 2` groups long. A chain is at most 5 groups (the top group
+        // and 4 below it): refused from `ancestors->size() >= 4`, the same limit re-parenting
+        // enforces (`chain_size + 1 >= 5`, where `chain_size` also excludes the parent).
         if (ancestors->size() >= 4)
             return std::unexpected("maximum hierarchy depth (5) exceeded");
     }

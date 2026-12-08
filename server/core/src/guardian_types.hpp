@@ -99,15 +99,24 @@ inline constexpr std::size_t kGuardianPushMaxBytes = 3 * 1024 * 1024 + 512 * 102
 /// Per-rule allowance for the push framing around a rule's text fields (field tags, lengths,
 /// the scope and the fixed members) in `rule_push_cost_bytes`.
 inline constexpr std::size_t kGuardianPushRuleOverheadBytes = 1024;
-/// The create-time estimate of how many bytes one rule adds to a push: the stored text a push
-/// carries plus `kGuardianPushRuleOverheadBytes`. The sum over every stored rule bounds the largest
-/// push any one agent can be sent (a push is a subset of the rules); it is an estimate, so
-/// the send-time check against the real serialized size is the guarantee. `yaml_source` is not
-/// in a push and is not counted. The same formula is evaluated in SQL by
+/// A rule's `spec_json` is re-encoded into the push's typed message (a map of parameters, nested
+/// blocks), which measured between 1.13x and 1.29x the stored JSON on dense specs. The estimate
+/// charges 3/2 of it, so a set the estimate admits does not serialize over the limit for that
+/// reason. It is still an estimate: the send-time check on the real size is the guarantee.
+inline constexpr std::size_t kGuardianPushSpecFactorNum = 3;
+inline constexpr std::size_t kGuardianPushSpecFactorDen = 2;
+/// The create-time estimate of how many bytes one ENABLED rule adds to a push (a disabled rule is
+/// not in a push and costs nothing): the stored text a push carries, `spec_json` at
+/// `kGuardianPushSpecFactorNum/Den`, plus `kGuardianPushRuleOverheadBytes`. The sum over every
+/// enabled rule bounds the largest push any one agent can be sent (a push is a subset of the
+/// rules, so a rule for another OS or scope is counted too: the estimate errs high). `yaml_source`
+/// is not in a push and is not counted. The same formula is evaluated in SQL by
 /// `GuaranteedStateStore` (`kRulePushCostSql`); keep the two equal.
 inline std::size_t rule_push_cost_bytes(const GuaranteedStateRuleRow& r) noexcept {
-    return r.spec_json.size() + r.name.size() + r.rule_id.size() + r.scope_expr.size() +
-           r.prerequisites.size() + kGuardianPushRuleOverheadBytes;
+    return (r.spec_json.size() * kGuardianPushSpecFactorNum + kGuardianPushSpecFactorDen - 1) /
+               kGuardianPushSpecFactorDen +
+           r.name.size() + r.rule_id.size() + r.scope_expr.size() + r.prerequisites.size() +
+           kGuardianPushRuleOverheadBytes;
 }
 
 struct GuaranteedStateEventRow {

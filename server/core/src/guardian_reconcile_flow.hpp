@@ -45,7 +45,10 @@
 /// shutdown order (servers drained before any store is reset).
 ///
 /// Thread-safe to the extent its collaborators are: `run()` is called concurrently from every
-/// heartbeat thread and holds no state of its own except the two log-throttle atomics.
+/// heartbeat thread and holds no state of its own except the two log-throttle atomics and the
+/// per-replica map of agents already reported over the push size limit (`oversize_reported_`,
+/// guarded by `oversize_mu_`, bounded by `kOversizeReportedMax`; in memory only, so a restart or
+/// another replica reports an agent again).
 
 #include <atomic>
 #include <chrono>
@@ -625,11 +628,23 @@ public:
             bool first_at_generation = false;
             {
                 std::lock_guard lk(oversize_mu_);
-                if (oversize_reported_.size() >= kOversizeReportedMax)
-                    oversize_reported_.clear();
-                auto [it, inserted] = oversize_reported_.try_emplace(agent_id, fresh_generation);
-                first_at_generation = inserted || it->second != fresh_generation;
-                it->second = fresh_generation;
+                if (auto it = oversize_reported_.find(agent_id); it != oversize_reported_.end()) {
+                    first_at_generation = it->second != fresh_generation;
+                    it->second = fresh_generation;
+                } else {
+                    // At the cap, drop the entries recorded for an earlier generation (they can
+                    // never suppress anything again). Still full: this agent is counted but not
+                    // reported, so a fleet of over-limit agents past the cap cannot defeat the
+                    // once-per-generation rule by forcing a wholesale clear on every pass.
+                    if (oversize_reported_.size() >= kOversizeReportedMax)
+                        std::erase_if(oversize_reported_, [&](const auto& kv) {
+                            return kv.second != fresh_generation;
+                        });
+                    if (oversize_reported_.size() < kOversizeReportedMax) {
+                        oversize_reported_.emplace(agent_id, fresh_generation);
+                        first_at_generation = true;
+                    }
+                }
             }
             if (first_at_generation) {
                 spdlog::warn("Guardian heartbeat reconcile: the rule set for agent_id={} is "

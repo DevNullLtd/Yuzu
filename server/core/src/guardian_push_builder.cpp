@@ -422,9 +422,7 @@ serialize_push_bounded(const ::yuzu::guardian::v1::GuaranteedStatePush& push,
     const std::size_t size = push.ByteSizeLong();
     if (metrics) {
         metrics
-            ->histogram("yuzu_guardian_push_bytes",
-                        std::vector<double>{16384, 65536, 262144, 524288, 1048576, 2097152,
-                                            3145728, 3670016, 4194304})
+            ->histogram("yuzu_guardian_push_bytes", push_bytes_buckets())
             .observe(static_cast<double>(size));
     }
     if (size > max_bytes) {

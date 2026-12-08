@@ -1337,7 +1337,9 @@ TEST_CASE("REST gs.rules: duplicate name → 409 via kConflictPrefix",
     CHECK(res->body.find("dup-name") != std::string::npos);
 
     REQUIRE(h.audit_log.size() == 2);
-    CHECK(h.audit_log[1].result == "denied");
+    // A conflict is a refused write, not a refused input: a failure row with the fixed token.
+    CHECK(h.audit_log[1].result == "failure");
+    CHECK(h.audit_log[1].detail == "conflict");
 }
 
 TEST_CASE("REST gs.rules: create bounds version to 1..2147483647 with a denied audit",
@@ -10755,7 +10757,7 @@ TEST_CASE("REST gs.device-compliance and all-guards: a pair that gains a census 
     REQUIRE(g["guards"].size() == 1);
 }
 
-TEST_CASE("REST gs.rules: a store fault on delete answers 404 but is audited as failure (#5690)",
+TEST_CASE("REST gs.rules: a store fault on delete answers 503 and is audited as failure (#5690, #8952)",
           "[pg][rest][guaranteed_state][ordering]") {
     RestGsHarness h;
     h.seed_rule("r1", "rule-1");
@@ -10776,7 +10778,8 @@ TEST_CASE("REST gs.rules: a store fault on delete answers 404 but is audited as 
     }
     auto del = h.sink.Delete("/api/v1/guaranteed-state/rules/r1");
     REQUIRE(del);
-    CHECK(del->status == 404); // documented: any delete failure answers 404
+    CHECK(del->status == 503); // a store fault is retryable, not "not found"
+    CHECK(del->body.find("retry_after_ms") != std::string::npos);
     REQUIRE(h.audit_log.size() == 1);
     CHECK(h.audit_log[0].result == "failure");
 }

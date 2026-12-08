@@ -1025,7 +1025,7 @@ void RbacStore::seed_defaults() {
                 if (del.status() != PGRES_COMMAND_OK) {
                     spdlog::error("RbacStore: seed_defaults Decommission carry-forward delete "
                                   "failed: {}",
-                                  PQerrorMessage(c));
+                                  pg::query_failure_detail("DELETE", PQerrorMessage(c)));
                 } else {
                     // A zero-row DELETE is decisive too (nothing to carry
                     // forward). A DELETE that removed a grant must advance the
@@ -1043,10 +1043,17 @@ void RbacStore::seed_defaults() {
                         decommission_migrated = true;
                     } else if (rbac_sql::bump_generation_in_txn(c).has_value()) {
                         decommission_migrated = true;
+                        // The one record of this removal: it restores an operator's earlier
+                        // revocation of the seeded grant (revoked_seed_defaults), applied once
+                        // per database at the first boot of this build.
+                        spdlog::info("RbacStore: seed_defaults removed the ITServiceOwner "
+                                     "Decommission:Delete grant an operator had revoked earlier "
+                                     "(write_generation advanced)");
                     } else {
                         spdlog::error("RbacStore: seed_defaults Decommission carry-forward "
                                       "could not advance write_generation: {}",
-                                      PQerrorMessage(c));
+                                      pg::query_failure_detail("write_generation bump",
+                                                               PQerrorMessage(c)));
                     }
                 }
             }
