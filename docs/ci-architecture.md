@@ -1779,17 +1779,41 @@ a persistent local cache, so each of those steps reads the `YUZU_PACKAGE_REFRESH
 which the workflow sets to `<run_id>-<run_attempt>`: every run attempt takes current packages,
 and the scan build and the push build of one attempt share the layer. That writes new blobs into
 the cache on every attempt; `cache-prune.yml` removes the ones no cache index references (see
-"Cache pruning + weekly maintenance"). `tests/test_image_vuln_gate.py` (`docs` suite) is a
-lexical tripwire over every workflow job: it flags a job whose steps match a push marker (the
-`push:` input, `docker`/`podman`/`buildah`/`nerdctl` push or manifest push, one through a
-variable named for the tool, `--push` or `--push=true`, an `--output`/`-o`/`outputs:` of
-`type=registry` or `push=true`, a registry copy or retag with `imagetools create`, crane, skopeo,
-oras, regctl or `cosign copy`), following local composite actions, local reusable workflows and
-the repository scripts a job names, and counting a remote reusable workflow as a push; it fails
-unless the job is a gated release job or listed as not a release image. It reads text, so it
-cannot see a push assembled at run time (an `eval`, a command read from a file) or inside a remote
-action. It also pins the gate-before-push order, `--release`, the evidence upload and its status
+"Cache pruning + weekly maintenance"). `tests/test_image_vuln_gate.py` (`docs` suite) is a lexical
+tripwire over every workflow job. It flags a job whose steps match a push marker: the `push:` input;
+a `docker`, `podman`, `buildah` or `nerdctl` push, manifest push or compose push, with global flags
+before the subcommand (a value containing a space is not matched), or one through a variable named
+for the tool; a `docker-compose` or `podman-compose` push; `--push` or `--push=true`; an
+`--output`/`-o`/`outputs:` of `type=registry` or `push=true`; or a registry copy or retag with
+`imagetools create`, crane, skopeo, oras, regctl or `cosign copy`. It follows local composite
+actions, local reusable workflows and the repository scripts a job names, counts a remote reusable
+workflow as a push, and fails unless the job is a gated release job or listed as not a release
+image. It also pins the gate-before-push order, `--release`, the evidence upload and its status
 function, `--error-on=any` and the refresh argument.
+
+Four further rules hold whatever the lists say. A job whose own text names a registry retag tool
+(crane, skopeo, oras, regctl, `imagetools` other than `inspect`, or `cosign copy`) fails even if it
+is a gated release job or is listed as not a release image, and a gated job's own text may push only
+once (a script or action it runs is not counted): release tags move only through
+`image-publish.sh tag`. Every workflow must set top-level `permissions:`. Every job whose token gets
+`packages: write` must be a gated release job or listed as not a release image, so the workflow
+token's registry write cannot reach an unlisted job; this is a step towards #8224, whose runtime
+guard on registry write credentials, and stricter rule that only gated jobs hold `packages: write`,
+are still open.
+
+The checks read text, so some things are not seen: a push assembled at run time (an `eval`, a
+command read from a file) or inside a remote action; a tag call or retag tool reached through a
+variable, a wrapper script or an action (an unlisted job that pushes through a local script or
+action is still caught by the push markers); a flag value containing a space (a `$(...)` one
+included) or a line continuation before `push`; a tool name in quotes, with an extension
+(`docker.exe`) or found by `command -v`; a workflow whose `jobs:` key is quoted; a `packages: write`
+grant spelled through a YAML alias, tag or folded scalar; an ordinary push of a release tag from a
+job listed as not a release image (that listing's rationale is the review point); and a raw registry
+API write (curl or `gh api` to a manifests URL) or a marketplace action's push, which with the
+workflow token needs `packages: write` and so must be listed, but with another credential, such as a
+personal access token, a registry login by OIDC or a GitHub App token, is not seen. This applies the
+owner ruling on #9273, made for the metadata-action flavor lint: lexical checks like these target
+accidental edits, not disguised scripts.
 
 **Trivy.** The script downloads Trivy `0.70.0` and checks it against a sha256 pinned in the
 script (the release's checksums file and tarball were verified with `cosign verify-blob` when
@@ -2227,6 +2251,11 @@ than the tag under test (#5150). The other jobs check the following:
 - **install-windows**: two install/uninstall passes. With `/NOTLS` the service
   must start and stay Running. With the default TLS posture the agent must
   fail closed because no CA is pinned. The uninstall wait is bounded (#5145).
+  The job also requires `yuzu-session-helper.exe` to be installed and the
+  scheduled task `YuzuSessionHelper` to be registered with no triggers and the
+  helper as its action (the installer ignores the exit code of
+  `--register-session-task`, so this is the only place a failed registration
+  shows).
 - **install-macos**: the `.pkg` is present and installs, `--version` runs, the
   launchd plist is in place, and at least 5 plugins are installed.
 - **artifact-verify**: checks the archive contents and ELF hardening (a

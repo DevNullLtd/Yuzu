@@ -257,6 +257,8 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"interaction", "input", kWin | kLin | kMac},
     {"interaction", "survey", kWin | kLin | kMac},
     {"interaction", "set_dnd", kWin | kLin | kMac},
+    {"interaction", "survey_result", kWin | kLin | kMac},
+    {"interaction", "survey_cancel", kWin | kLin | kMac},
     {"ioc", "check", kWin | kLin | kMac},
     {"license_scan", "list", kWin | kLin | kMac},
     {"license_scan", "surfaces", kWin | kLin | kMac},
