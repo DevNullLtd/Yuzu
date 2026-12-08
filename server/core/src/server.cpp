@@ -12847,9 +12847,6 @@ public:
             schedule_tick_thread_.join();
         }
         schedule_runner_.reset();
-        // Ticks in the thread just joined; borrows file_search_job_store_, response_store_,
-        // rbac_store_ and auth_db_, all torn down later.
-        file_search_job_runner_.reset();
         // WS-3 3.3: the delivery loop ticks in the schedule thread just joined and
         // borrows execution_tracker_/audit_store_/command_outbox_store_/
         // leader_elector_ — drop it here so it can't be ticked again before those
@@ -13007,6 +13004,13 @@ public:
                 std::_Exit(1);
             }
         }
+
+        // The file search job runner ticks on the schedule thread joined above and is called by the
+        // web handlers of the file search job routes through their ports, which hold it by raw
+        // pointer: `web_server_->stop()` only stops accepting, so an admitted handler may still be
+        // running until the listener join just done. It borrows file_search_job_store_,
+        // response_store_, rbac_store_ and auth_db_, all torn down later.
+        file_search_job_runner_.reset();
 
         // The web listener is joined (or was never started), so nothing registers on or reads
         // from this server's route inventory any more: drop its record so a later server that
@@ -26524,8 +26528,9 @@ private:
         // The file search job routes (POST /api/v1/file-search/jobs, GET .../jobs/{id}, POST
         // .../jobs/{id}/cancel). The runner owns every authority; the routes ask it through the
         // ports `make_ports` binds, the one place that mints and spends an approval. The runner is
-        // built above, before this registration, and `web_server_->stop()` runs before the runner
-        // and the approval manager are reset (the stop sequence), so no handler outlives either.
+        // built above, before this registration. The listener JOIN in the stop sequence, not
+        // `web_server_->stop()` (which only stops accepting), keeps a handler from outliving the
+        // runner and the approval manager: both are reset after it.
         {
             HttplibRouteSink file_search_job_sink{*web_server_};
             yuzu::server::file_search_job_routes::register_file_search_job_routes(
