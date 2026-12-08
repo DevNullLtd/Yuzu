@@ -2,7 +2,7 @@
 
 - **Status:** Proposed. Decisions taken by Nathan Dornbrook on 2026-12-06 (the package itself, and later the same day the domain-joined Windows route and the credential's life after enrollment); the ADR is ratified with ADR-0074's wave 0 sign-off. Text marked as from the governance review of 2026-12-06, to be confirmed at the wave 0 sign-off, is the review's; Nathan Dornbrook confirmed the review's changes later on 2026-12-06, so that text now reads as confirmed, and the markers stay as a record of where it came from. Text this ADR marks as the design of a later slice, for its review to confirm, is not yet confirmed; the Gate 8 additions to section 4 were signed off by him on 2026-12-06 (ADR-0074, update of 2026-12-06, item 27), and the retirement paragraph in section 4 is his decision of the same day (item 28).
 - **Shipped:** nothing. Today an agent enrolls over a port that does not require a client certificate (see Context). Do not cite this ADR as a current capability.
-- **Date:** 2026-12-06
+- **Date:** 2026-12-06 (ML-DSA deferred by Nathan Dornbrook on 2026-12-08: "Update (2026-12-08)" at the end)
 - **Authors:** Nathan Dornbrook
 - **Supersedes:** nothing. Supplies the credential that ADR-0074's update of 2026-12-06 (one mutual-TLS agent port, D2) requires.
 - **Related:**
@@ -141,3 +141,12 @@ Resolved on 2026-12-06 by Nathan Dornbrook: the domain-joined Windows route (sec
 - **Whether a package's token is bound into its certificate** (for example the token id in the certificate) or only shipped beside it.
 - **Whether a package can be refreshed on an installed machine that has not enrolled,** without a reinstall (section 4: the server cannot re-deliver a key it does not keep, and an unenrolled machine has no session to refresh over).
 - These, and the slice placement, are settled in review (decision of 2026-12-06).
+
+## Update (2026-12-08): ML-DSA deferred; packages and leaves use the CA's classical algorithm
+
+On 2026-12-08 Nathan Dornbrook dropped ML-DSA from the mandate until Microsoft supports it more widely, and kept ML-KEM (ADR-0074, "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange"). The sections above are kept as written; read them as follows:
+
+- **Every "ML-DSA-65" key or certificate above is ECDSA:** the bootstrap certificate and its key (section 1), the agent's fresh key pair for the server-pushed refresh (section 4), and the leaf route B issues (section 7) are ECDSA P-256, issued under the ECDSA P-384 issuing intermediate (ADR-0053's update of 2026-12-08). Section 3's checks read "TLS 1.3, the hybrid group, an ECDSA leaf, the chain to the trust root through an allowed direct issuer, the CRL, the tenant".
+- **Section 7's weighing of route A against route B.** Route A's ML-DSA constraint (AD CS issues ML-DSA-65 only from a new Windows Server 2025 CA to Windows 11 24H2 or later clients) no longer applies, but its other reasons stand: the key lives in Windows key storage, which gRPC on OpenSSL cannot use without exporting it, issuance would leave `sign_agent_csr`, and revocation would depend on the customer's CRL. Route B now, route A later, and W1 to W8 are unchanged. W7's precondition "an ML-DSA AD CS hierarchy" and "a customer CA is not ML-DSA today" in Alternatives considered are deferred with ML-DSA.
+- **The owed Windows lab spikes:** the ML-DSA ones (certificate template and GPO autoenrollment, PKINIT with ML-DSA, the TPM) are deferred; route B's Kerberos spikes (key export, the SID field, channel bindings with a non-Windows acceptor) remain owed before route B's slices.
+- **Crypto-agility.** The package path, the refresh path and the installers carry no assumption about the key type, so ML-DSA can return without changing this ADR's mechanism.

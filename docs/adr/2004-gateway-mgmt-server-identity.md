@@ -621,9 +621,20 @@ compose is the first real run.
 
 ## Update (2026-12-06): ML-DSA-65 keys, ML-DSA-signed CRLs and TLS 1.3 on the management port (ADR-0074)
 
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08; ADR-0074, "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange"). The ML-DSA leaf and CRL statements below are read through "Update (2026-12-08)" at the end of this ADR; the TLS 1.3 and hybrid-group statement stands. The text is kept as written.
+
 Added by Nathan Dornbrook with ADR-0074's update of 2026-12-06, which makes mutual TLS, ML-KEM key exchange and ML-DSA certificates mandatory on every Yuzu gRPC hop. Edits, not inversions, of this ADR:
 
 - **The management hop runs TLS 1.3 with the hybrid group `X25519MLKEM768` only,** and both leaves are ML-DSA-65. `{allow_insecure_mgmt, true}` is removed at that ADR's flip (slice S8); lab rigs use generated certificates (decided by Nathan Dornbrook on 2026-12-06).
 - **Pins keep their meaning.** A pin is the SHA-256 of the full-DER SubjectPublicKeyInfo, whatever the key type; only the pinned values change when the server's key does.
 - **The identity rule is unchanged in kind:** one byte-exact URI SAN, matched against any one SAN, and only as strong as the issuing CA's refusal to mint it for anyone else. (ADR-0074 D3 already moves its form to SPIFFE.)
 - **The CRL (A1 to A3) becomes ML-DSA-signed.** "Trusted by its signature only" (A2) and "fail closed, per stream, in every mode" (A3) stand: a CRL whose signature the gateway cannot verify, an ML-DSA one included, is refused and never evicts the one in force. Before the flip, a test on OTP 28.5 must show `yuzu_gw_mgmt_crl` verifying an ML-DSA-65 CRL signature; OTP's `public_key` verifies ML-DSA signatures, but `yuzu_gw_mgmt_crl:ca_key/1` handles only RSA, EC and EdDSA keys today, so an ML-DSA CRL would be refused (fail closed) until slice S4 adds an ML-DSA clause. An empty ML-DSA-signed CRL is about 3.4 KB, which does not approach A6's size limits.
+
+## Update (2026-12-08): ML-DSA deferred on the management port (ADR-0074)
+
+On 2026-12-08 Nathan Dornbrook dropped ML-DSA from the mandate until Microsoft supports it more widely, and kept ML-KEM (ADR-0074, "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange"). For the management hop:
+
+- **TLS 1.3 with the hybrid group `X25519MLKEM768` only stands,** and so does the removal of `{allow_insecure_mgmt, true}` at ADR-0074's flip (S8).
+- **Both leaves stay ECDSA P-256, under the ECDSA P-384 CA,** as today. Pins keep their meaning and the identity rule is unchanged.
+- **The CRL (A1 to A3) stays ECDSA-signed.** `yuzu_gw_mgmt_crl:ca_key/1` needs no ML-DSA clause, and the OTP 28.5 proof of an ML-DSA-65 CRL signature is deferred with ML-DSA. "Trusted by its signature only" and "fail closed, per stream, in every mode" stand.
+- **Crypto-agility.** Nothing on this hop may assume a signature algorithm: `ca_key/1` refuses a key type it does not handle (fail closed, as today), and A6's size limits admit an ML-DSA-65 CRL (about 3.4 KB empty), so ML-DSA can return by adding a clause, not by a redesign.

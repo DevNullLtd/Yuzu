@@ -1,8 +1,8 @@
 # ADR-0074: Gateway transport security and topology: mutual TLS on every hop, SPIFFE identities, many gateways, many servers
 
-- **Status:** Proposed. The owner's decisions below were taken between 2026-10-28 and 2026-12-06 (text marked as the governance review's of 2026-12-06 was confirmed by him on 2026-12-06, item 19 of that update, and the Gate 8 additions after it were signed off the same day, item 27; the markers stay as provenance); the whole ADR needs the owner's sign-off at the end of wave 0.
+- **Status:** Proposed. The owner's decisions below were taken between 2026-10-28 and 2026-12-08 (text marked as the governance review's of 2026-12-06 was confirmed by him on 2026-12-06, item 19 of that update, and the Gate 8 additions after it were signed off the same day, item 27; the markers stay as provenance); the whole ADR needs the owner's sign-off at the end of wave 0.
 - **Shipped:** nothing in D1 to D13; of D14, only the memory measures in its last paragraphs are on `dev`. Today the agent-to-gateway hop is one-way TLS (see Context). Do not cite this ADR as a current capability.
-- **Date:** 2026-10-28 (wave 0 decisions folded in 2026-10-29; the decisions of 2026-10-30 on replication, CRL signing and the protective set, and Nathan Dornbrook's answers of 2026-10-30 to the remaining governance questions, folded in 2026-10-30; his answers of 2026-10-30 to 2026-11-01 to the fold-in questions, on tenancy, zones, revocation, clocks, TLS defaults, the CA and evidence retention, folded in 2026-11-01; his decision of 2026-11-01 that single-tenant and multi-tenant installs share one tenant boundary, folded in 2026-11-01; his decisions 95 to 99 of 2026-11-03, on the hibernation work, the allocator flags, the management reads, the G2a and G2b stopgaps and kTLS sequencing, folded in 2026-11-03; his decisions of 2026-11-03 to 2026-12-04 on the agent listener's idle defaults and its bound on unauthenticated connections, the HPACK decode table, the allocator and busy-wait flags, the after-storm reclaim, the idle-only sweeper, how a reattach meets the enrolled-id proof once ADR-0073 slice 7b lands, and a refused registration replay, folded in 2026-12-04; his decisions of 2026-12-06 making mutual TLS, ML-KEM and ML-DSA mandatory, added as dated updates and summarised in "Update (2026-12-06): mandatory mutual TLS with post-quantum cryptography")
+- **Date:** 2026-10-28 (wave 0 decisions folded in 2026-10-29; the decisions of 2026-10-30 on replication, CRL signing and the protective set, and Nathan Dornbrook's answers of 2026-10-30 to the remaining governance questions, folded in 2026-10-30; his answers of 2026-10-30 to 2026-11-01 to the fold-in questions, on tenancy, zones, revocation, clocks, TLS defaults, the CA and evidence retention, folded in 2026-11-01; his decision of 2026-11-01 that single-tenant and multi-tenant installs share one tenant boundary, folded in 2026-11-01; his decisions 95 to 99 of 2026-11-03, on the hibernation work, the allocator flags, the management reads, the G2a and G2b stopgaps and kTLS sequencing, folded in 2026-11-03; his decisions of 2026-11-03 to 2026-12-04 on the agent listener's idle defaults and its bound on unauthenticated connections, the HPACK decode table, the allocator and busy-wait flags, the after-storm reclaim, the idle-only sweeper, how a reattach meets the enrolled-id proof once ADR-0073 slice 7b lands, and a refused registration replay, folded in 2026-12-04; his decisions of 2026-12-06 making mutual TLS, ML-KEM and ML-DSA mandatory, added as dated updates and summarised in "Update (2026-12-06): mandatory mutual TLS with post-quantum cryptography"; his decision of 2026-12-08 deferring ML-DSA, added as "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange")
 - **Authors:** Nathan Dornbrook
 - **Supersedes:** nothing. Amends ADR-2002 (see its section 7h, added with this ADR). Amends ADR-2004 (the server identity form and the `mgmt_peer_auth_mode` default; see "Rules this design re-opens").
 - **Related:**
@@ -14,6 +14,8 @@
   - Issues: #1292 and #5578 (cryptographic agent identity through the gateway; `docs/user-manual/gateway.md` tracks the agent-edge mutual TLS design there; D5 answers #5578's R-5, binding the identity to `agent_id`, and D10 answers R-6, per-gateway `agent_id` scoping, by tenant and zone), #6016 (server identity by URI SAN, open), #5647 to #5651 (several upstream servers, open), #5649 (the reconcile decision, open), #4669 (agent-to-cluster affinity, closed).
 
 > **Update (2026-12-06).** Mutual TLS, ML-KEM key exchange and ML-DSA certificates are now mandatory on every Yuzu gRPC hop (decided by Nathan Dornbrook on 2026-12-06). One mutual-TLS agent port replaces D2's enrollment and main ports, and TLS 1.3 with the hybrid group `X25519MLKEM768` replaces every TLS 1.2 allowance. The superseded text is kept; each changed decision carries a dated update, summarised in "Update (2026-12-06): mandatory mutual TLS with post-quantum cryptography" before Open questions.
+
+> **Update (2026-12-08).** ML-DSA is deferred until Microsoft supports it more widely (decided by Nathan Dornbrook on 2026-12-08). Certificates stay on the CA's existing algorithm, ECDSA (a P-384 CA, P-256 leaves); TLS 1.3 with the hybrid group `X25519MLKEM768` and mandatory mutual TLS on `:50051` stand; nothing may assume a particular signature algorithm, so ML-DSA can return without a redesign. See "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange" before Open questions.
 
 ## Context
 
@@ -69,6 +71,8 @@ All three, in this order:
 
 #### Update (2026-12-06): one port, mutual TLS on every connection, enrollment included
 
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08): certificates stay ECDSA, the hybrid ML-KEM group stays. Read this section's ML-DSA statements through "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange" below; the text is kept as written.
+
 **Supersedes the two-port split above** (decided by Nathan Dornbrook on 2026-12-06, together with the mandatory cryptography in D8's update of the same date). The agent listener requires and verifies a client certificate on every connection, and enrollment is no exception. The separate enrollment port was never built; the bullets above stay as the record of the decision of 2026-10-28 and 2026-10-30.
 
 - **One port, three admission classes.** The gateway's `:50051` completes a handshake only for a client certificate that chains to the install's trust root through an allowed direct issuer (D4), is not revoked (D7), and is either inside its validity window or inside the expired-leaf window of D6's update. After the handshake and before any request is served, the identity check in Erlang (D8) assigns the connection one class, from the SPIFFE path (D3) and the leaf's validity:
@@ -101,6 +105,8 @@ The URI SAN takes the SPIFFE form, `spiffe://<trust-domain>/<role>/<name>`. Exam
 
 #### Update (2026-12-06): the bootstrap role, and ML-DSA-65 on every certificate of a gRPC hop
 
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08): certificates stay ECDSA, the hybrid ML-KEM group stays. Read this section's ML-DSA statements through "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange" below; the text is kept as written.
+
 - **A fourth role, `bootstrap`.** An enrollment package's certificate names `spiffe://<trust-domain>/tenant/<tenant_id>/bootstrap/<package_id>` (ADR-0077). `<package_id>` is an opaque id the server assigns, never an operator's name for the package. The tenant segment answers the item above on how an enrollment credential names its tenant: the server gives an enrolling agent the tenant recorded with its package, never one taken from the request. The role comes from the path, as for every leaf, and the EKU follows the rule above. A bootstrap identity is never an agent identity: no check that accepts `.../agent/<agent_id>` accepts `.../bootstrap/<package_id>`, or the reverse, and `sign_agent_csr` never issues a bootstrap identity.
 - **Every certificate on a Yuzu gRPC hop is ML-DSA-65, and so are the CAs that issue them (decided by Nathan Dornbrook on 2026-12-06).** That is agent, gateway, server, management-port and bootstrap leaves, the default install's root and its issuing intermediate (D4). The parameter set is ML-DSA-65 everywhere; no hop negotiates a weaker one.
 - **Outside that scope, and classical until their ecosystems accept ML-DSA:** the HTTPS dashboard's leaf, which browsers must accept, and code-signing leaves, whose key floor (`subject_key_meets_code_signing_floor`) and detached-CMS verifier stay as they are. Widening either goes through its own routed-concern row (artifact signature verification for code signing).
@@ -122,6 +128,8 @@ The URI SAN takes the SPIFFE form, `spiffe://<trust-domain>/<role>/<name>`. Exam
 - **Later:** TPM or RATS evidence is added at the enrollment step.
 
 #### Update (2026-12-06): pre-provisioned certificates, file-held keys, the intermediate left out of the handshake, and the open Windows route
+
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08): certificates stay ECDSA, the hybrid ML-KEM group stays. Read this section's ML-DSA statements through "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange" below; the text is kept as written.
 
 - **The machine certificate stays an application-layer credential.** Under one mutual-TLS port (D2's update) the agent first completes a handshake with its enrollment package's certificate, in the bootstrap class, and then proves it holds the machine certificate by signing the server's challenge through the platform key store, as above. gRPC 1.81.1, the vcpkg pin since this ADR was first written, still offers a private-key signing hook only when it is built on BoringSSL, and Yuzu builds gRPC on OpenSSL. So a key held in CNG, a TPM or the Keychain still cannot be the TLS client key, as the bullet above says of 1.76.
 - **Agent keys are files, for now (decided by Nathan Dornbrook on 2026-12-06).** The agent's ML-DSA-65 key, and the enrollment package's key, are held in owner-only files, as the agent's key is today. Hardware-backed agent keys are recorded as a later requirement, outside this ADR's waves (Accepted risks, update of 2026-12-06).
@@ -188,6 +196,8 @@ Within the window, what a kept result or a receipt needs to be checked is kept t
 
 #### Update (2026-12-06): the expired-leaf path under one mutual-TLS port, and the enrollment package's lifetime
 
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08): certificates stay ECDSA, the hybrid ML-KEM group stays. Read this section's ML-DSA statements through "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange" below; the text is kept as written.
+
 The renewal on an expired certificate's own key above happens "there", on the enrollment port, which no longer exists (D2's update). Under mandatory verification an expired leaf fails the handshake. **Decided by Nathan Dornbrook on 2026-12-06: a narrow exception, renewal only.**
 
 - **What the edge admits.** A verifier at the agent edge (the gateway on both TLS paths, and the server's direct listener) admits an agent leaf whose only defect is that it is past its notAfter by no more than 30 days, judged on that verifier's clock (plus that edge's stated clock-skew tolerance: see After 30 days below; governance review of 2026-12-06, to be confirmed at the wave 0 sign-off). Every other check still runs: chain, direct issuer, CRL, identity and tenant. No other expiry is excused: not a gateway, server or bootstrap leaf, not an intermediate, and not an agent leaf more than 30 days past its notAfter.
@@ -222,6 +232,8 @@ The renewal on an expired certificate's own key above happens "there", on the en
 
 #### Update (2026-12-06): ML-DSA-signed CRLs
 
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08): certificates stay ECDSA, the hybrid ML-KEM group stays. Read this section's ML-DSA statements through "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange" below; the text is kept as written.
+
 - **The CRLs are signed with ML-DSA-65 once the CA keys are** (D3's update): the issuing intermediate's list over leaves and the root's list over intermediates. `CaStore::publish_next_crl` keeps its contract; only the signer's key type changes. An empty list grows from under 200 bytes to about 3.4 KB, and an entry stays about 40 bytes, so the 12,000-entry estimate above barely moves.
 - **ML-DSA signs without a separate digest.** Every signing site in the CA (leaves, CSRs and CRLs, and the agent's CSR) must pass no digest for an ML-DSA key. Today's sites choose a digest from the key's size, which would select SHA-512 for ML-DSA-65, and OpenSSL refuses that. It is a defect to fix in the first slice (S1), not a design choice.
 - **To prove before the flip (S4):** that the gateway verifies an ML-DSA-65 CRL signature on OTP 28.5: the management port's CRL (ADR-2004, A1 to A3) and the agent-leaf CRL above, on both TLS paths. Today that is known only from reading OTP's code.
@@ -252,6 +264,8 @@ The difference from nginx is recorded: nginx runs handshakes in worker processes
 The kTLS branch (`perf/gateway-idle-mem-ktls`, not on `dev`) currently refuses `ktls` together with `verify_peer`; that refusal goes away.
 
 #### Update (2026-12-06): TLS 1.3 only, the hybrid ML-KEM group only, ML-DSA-65 certificates, on every Yuzu gRPC hop
+
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08): certificates stay ECDSA, the hybrid ML-KEM group stays. Read this section's ML-DSA statements through "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange" below; the text is kept as written.
 
 **Decided by Nathan Dornbrook on 2026-12-06: mutual TLS, ML-KEM key exchange and ML-DSA certificates are mandatory.** This supersedes the TLS version paragraph above where it allows TLS 1.2 (an internal gateway configured to allow it, decided 2026-10-31), and closes the open question on whether the hops that are not agent-facing move to TLS 1.3: they do.
 
@@ -354,6 +368,8 @@ The memory measures in this ADR's companion change (on `dev` since commit 857ac3
 
 #### Update (2026-12-06): the handshake under the mandated cryptography (estimates until slice S9)
 
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08): certificates stay ECDSA, the hybrid ML-KEM group stays. Read this section's ML-DSA statements through "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange" below; the text is kept as written.
+
 These are not evidence. They were measured off the repository on one developer workstation (an Apple M5, OpenSSL 3.5.10, handshakes over in-memory buffers with no network, one core, sessions not resumed) and projected for the rocky9 test host. Slice S9 measures them on rocky9 before they gate anything, and wave 7 re-runs the 100,000-agent budget and the 64 KiB check on the post-quantum build.
 
 - **Server CPU per handshake.** About 0.70 to 0.75 ms for TLS 1.3 with the hybrid group and ML-DSA-65 mutual TLS, the intermediate sent; about 0.16 ms for today's TLS 1.2 ECDSA P-256 mutual TLS. Almost all of the increase is the gateway's own ML-DSA signature (about 0.39 ms on that machine); the hybrid key exchange adds about 25 µs. Projected for rocky9: about 1.4 to 1.8 ms.
@@ -383,6 +399,8 @@ Several standing rules, and one earlier ADR, say the opposite of a decision abov
 - **Alternatives ADR-2004 rejected and this ADR takes up:** short-lived server certificates (rejected there because the server never renews its leaf and client credentials have no hot reload), and CRL checks at the handshake only on the long-lived management connection. So wave 1 must add credential hot reload on server and gateway, and the teardown of a live connection whose peer certificate is revoked.
 
 #### Update (2026-12-06): rules the mandatory cryptography re-opens or inverts
+
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08): certificates stay ECDSA, the hybrid ML-KEM group stays. Read this section's ML-DSA statements through "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange" below; the text is kept as written.
 
 The decisions of 2026-12-06 (D2, D3, D4, D6, D7, D8 updates) change the first bullet above from "moves to a second port" to "inverts", and re-open more rules. As above, each current rule stands, and code follows it, until the named slice amends it with `security-guardian`. The rewritten invariants are stated once, in `docs/pki-architecture.md` ("Catastrophic invariants", the update of 2026-12-06); the PKI row points at them.
 
@@ -567,6 +585,8 @@ Wave 0 compared this design with open-source systems that answer the same questi
 
 ## Update (2026-12-06): mandatory mutual TLS with post-quantum cryptography
 
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08): certificates stay ECDSA, the hybrid ML-KEM group stays. Read this section's ML-DSA statements through "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange" below; the text is kept as written.
+
 **Decided by Nathan Dornbrook on 2026-12-06:** mutual TLS, ML-KEM key exchange and ML-DSA certificates are mandatory. His choices among the options put to him the same day, which the dated updates to D2, D3, D4, D6, D7, D8 and D14 and to "Rules this design re-opens" carry:
 
 1. **The agent listener requires and verifies a client certificate on every connection, enrollment included.** One port; the installer carries an enrollment package's certificate (ADR-0077). The two-port split of D2 is superseded.
@@ -611,6 +631,8 @@ Wave 0 compared this design with open-source systems that answer the same questi
 
 ### Slices
 
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08): certificates stay ECDSA, the hybrid ML-KEM group stays. Read this section's ML-DSA statements through "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange" below; the text is kept as written.
+
 Each slice is reviewed on its own. The proposed placement in the waves is for the owner to confirm.
 
 | Slice | Content | Wave (proposed) |
@@ -640,6 +662,8 @@ This expands the S8 row's entry conditions above; it does not replace them.
 
 ### Accepted risks this update adds (all accepted on 2026-12-06)
 
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08): certificates stay ECDSA, the hybrid ML-KEM group stays. Read this section's ML-DSA statements through "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange" below; the text is kept as written.
+
 Nathan Dornbrook accepted five of the rows below on 2026-12-06 (item 20 above), two record his own decisions, he accepted four more later the same day (item 26), and one records a consequence of his retention decision (item 25). A row "tracked by him" is tracked here and in the branch's governance ledger, with an issue opened for each when the branch's PR opens, and is re-reviewed at every wave sign-off until its end column is met. Every row is reviewed again before S8 merges and at each later wave's sign-off; a row he does not accept becomes a requirement on the named slice.
 
 | Risk | Accepted by, date | Scope | Ends when |
@@ -659,6 +683,8 @@ Nathan Dornbrook accepted five of the rows below on 2026-12-06 (item 20 above), 
 
 ### Consequences this update adds
 
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08): certificates stay ECDSA, the hybrid ML-KEM group stays. Read this section's ML-DSA statements through "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange" below; the text is kept as written.
+
 - The release that carries the flip (S8) breaks every agent installed without an enrollment package certificate, on the gateway and on the direct port. If it ships after the first production deployment, its upgrade section re-enrolls the whole fleet (item 12 above), and since an agent enrolled before the flip holds no package credential and no leaf the new edge accepts, each one needs a new package credential, by a reinstall or by replacing its credential files. With it, the agent keeps its id only with a fresh single-use token an operator minted outside any package, or a machine proof once route B ships; otherwise its approval enrolls a new agent id (while the id's last classical leaf is still live, at most 24 hours, it gets the uniform refusal and keeps retrying; once that leaf has expired it gets the typed lapsed-id refusal that sends it to a fresh id, ADR-0077 section 2), and the operator decommissions the old record (`agent_decommission`) so its tags, groups and history are not silently orphaned (governance review of 2026-12-06, to be confirmed at the wave 0 sign-off). That upgrade path is designed and written in `docs/user-manual/upgrading.md` before S8 merges (an S8 entry condition). The flip is one-way: once an install's root is ML-DSA (S7), a server binary from before S1 cannot sign with it, and an agent that was offline across the flip cannot fetch an update over TLS 1.2, so it needs a reinstall or a new package (governance review of 2026-12-06, to be confirmed at the wave 0 sign-off). Rolling upgrades put servers and gateways that accept the new classes in place before any agent uses them; the protocol change is additive.
 - **Platform floors.** The agent and server link the OpenSSL that vcpkg builds (`vcpkg.json`), not the host's, so a host with an older system OpenSSL (RHEL 9, Ubuntu LTS) is not a blocker for them; the gateway image and the kTLS NIF need OpenSSL 3.5 or later in the image. S5 states the NIF's linkage, and the platform table in `docs/os-capability-matrix.md` gains the minimum Windows, macOS and Linux versions the ML-DSA agent is tested on before S8 (governance review of 2026-12-06, to be confirmed at the wave 0 sign-off).
 - Every verifier needs OpenSSL 3.5 or later and, at the gateway, OTP 28.5 or later with the explicit settings; a host or image below either cannot run the mandatory posture.
@@ -667,12 +693,79 @@ Nathan Dornbrook accepted five of the rows below on 2026-12-06 (item 20 above), 
 
 ### Open points this update leaves (for Nathan Dornbrook)
 
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08): certificates stay ECDSA, the hybrid ML-KEM group stays. Read this section's ML-DSA statements through "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange" below; the text is kept as written.
+
 Resolved later on 2026-12-06 (items 13 to 18 above): the domain-joined Windows route, the package credential after enrollment, the re-registration modes, the lab-only switches, partial-chain anchoring and Erlang distribution.
 
 - **`ca_issued` size under ML-DSA:** the retention is decided (item 23; ADR-0053's update of 2026-12-06). The metadata rows' deletion 13 months plus a 30-day margin after notAfter (item 25) and the signed daily batches (item 24) are decided. Still open before wave 2 sizes the store: the storage form (DER for new rows). The fingerprint and public-key columns D5 needs, and the batch job, are entry conditions of the slice that builds the PEM pass (ADR-0053's update).
 - **ADR-0077's remaining details** (token binding, refreshing an unenrolled machine's package credential; the kept credential's refresh is decided, item 22) and **the slices' placement in the waves** (the table above), settled in review.
 - **Requirements the review of 2026-12-06 assigned to slices, without a design yet:** the agent's renewal and bootstrap fallback across the 30-day line (D6's update) and its retry and jitter rules (S6); the gateway's and server's own leaf issuance and their recovery when a gateway's 7-day leaf lapses (S7); renewal behaviour while the signer is down, which answers with retry-after and never with a terminal refusal (S6); the server's leaf-copy store, its location, failover and sizing (S6, with the `ca_issued` decision above); and, before S8, the upgrade section and the readiness gauge above.
 - **Owed spikes on a small Windows domain** before route B's slices: Kerberos channel-binding data through the Windows provider and a Linux acceptor, and the SID field AD CS writes into computer certificates (ADR-0077 section 7).
+
+## Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange
+
+**Decided by Nathan Dornbrook on 2026-12-08:** ML-DSA is dropped from the mandate until Microsoft supports it more widely; it is too constrained today. ML-KEM stays. This supersedes item 4 of the update of 2026-12-06 and the ML-DSA statements in that update's changes to D2, D3, D4, D6, D7, D8, D14, "Rules this design re-opens", the slices, the accepted risks and the consequences. The text of 2026-12-06 is kept as written; each place it states ML-DSA carries a forward marker to this section, and this section says how to read it now.
+
+1. **Certificates use the CA's existing classical algorithm, ECDSA.** What the CA issues today (`DevNullLtd/Yuzu@5717abbdc4`: `KeyAlgo` in `server/core/src/x509_ca.hpp`, `default_certs.cpp`, `agent_csr.cpp`): the install root is an ECDSA P-384 key and signs with ECDSA and SHA-384 (`digest_for_key`); leaves are ECDSA P-256 keys; the agent makes a P-256 key and signs its CSR with SHA-256; the CRL is signed by the issuing CA's key. Under this ADR that reads: the root and the issuing intermediate (D4) are ECDSA P-384 (`KeyAlgo::EcP384` is documented as "the install root / issuing CA"), and every leaf on a Yuzu gRPC hop (agent, gateway, server, management port, and the enrollment package's bootstrap certificate) is ECDSA P-256. ADR-0053's `ca_root.algo` keeps recording `EcP384`. The HTTPS dashboard and code signing were already classical and are unchanged.
+2. **ML-KEM stays as decided (item 3 of the update of 2026-12-06):** TLS 1.3 only, the hybrid group `X25519MLKEM768` only, a peer with no hybrid key share refused, on every Yuzu gRPC hop. Why it is kept when ML-DSA is not: the agent does TLS through its own bundled OpenSSL (vcpkg's 3.6.5, linked statically; D4's update), never through Windows SChannel, so the key exchange does not depend on Microsoft's ML-DSA support; and the hybrid key exchange protects recorded traffic against later decryption by a quantum computer (harvest now, decrypt later), the threat that applies today. A classical signature can only be forged by someone who holds a cryptographically relevant quantum computer at the time of the handshake; forging it later does not expose traffic recorded earlier.
+3. **Mandatory mutual TLS on `:50051` is unchanged:** the listener requires and verifies a client certificate on every connection, enrollment included (items 1, 2 and 5 to 29 of the update of 2026-12-06 stand).
+4. **Crypto-agility is a requirement on every slice.** Nothing may assume a particular certificate signature algorithm, so ML-DSA can be re-added later without a redesign:
+   - the signing digest is chosen from the key's type, never its size (today's `digest_for_key` chooses by size, and would choose SHA-512 for an ML-DSA-65 key, which OpenSSL refuses); S1 replaces it;
+   - key types are an extensible set (`KeyAlgo`, `ca_root.algo`), and every test that issues, verifies, pins or stores a certificate is parameterised over the key type rather than written for ECDSA alone;
+   - the signature algorithms each TLS stack offers and accepts (OTP `ssl` `signature_algs`, the kTLS NIF's context, gRPC's credentials) come from one stated list per stack, never a constant buried in code;
+   - a pin stays the SHA-256 of the full-DER SubjectPublicKeyInfo, whatever the key type (D3's update);
+   - every size limit on a certificate, a chain or a CRL (the NIF's `MAX_PEER_DER`, ADR-2004's CRL limits, column types, the gateway's pending-registration bound) admits an ML-DSA-65 chain, not only an ECDSA one;
+   - the fingerprint, public-key and batch formats of ADR-0053's update of 2026-12-06 are algorithm-neutral.
+5. **Re-adding ML-DSA is gated on Microsoft's support,** re-tested in the Windows lab, and is a new owner decision. The branch that adds ML-DSA-65 to `x509_ca` (`feat/x509-ca-ml-dsa-65` at `d372104d58`, local, unmerged) is parked unmerged as its starting point; its entry conditions stay tracked in #9984.
+6. **Moot:** an ML-DSA intermediate under a customer's classical root (item 4's last sentence; D3's update, "Customer roots"; the accepted-risk row on subordinate mode).
+
+**How to read the updates of 2026-12-06 now:**
+
+- **D2's update, the pre-handshake limits.** The gateway's CertificateVerify is now one ECDSA P-256 signature (about 11 µs on the measuring machine below), not one ML-DSA-65 signature, so a certless client no longer costs "several times today's whole handshake". A client that presents a chain still makes the gateway verify it (two P-384 signatures and one P-256, about 0.4 ms there). The per-source rate limit, the connection cap and the global cap on handshakes in progress all stay: they bound connection count and verification work, not only the signature.
+- **D3's update.** Its bullets on ML-DSA-65 on every certificate, on what stays classical and on customer roots are superseded by items 1 and 6. The bootstrap role and "Pins keep their meaning" stand.
+- **D4's update.** The agent's key and the enrollment package's key are ECDSA P-256 keys held in owner-only files; the custody decision stands. Route B issues a classical leaf through `sign_agent_csr`; W1 to W8 stand. The intermediate is still not sent in the handshake; that now saves about 0.4 KB each way (measured: about 400 bytes between the one-tier and two-tier ECDSA rows below), not about 5.5 KB.
+- **D6's update.** The CA signs with ECDSA P-384: about 10,700 signatures per second per core on the measuring machine (measured with `openssl speed`), so a mass re-enrollment of 100,000 agents in 60 seconds (about 1,670 signatures a second) needs about a sixth of one such core, or about a third of an x86 core on the CA host (an estimate). Wave 1's CA-rate measurement counts it with ECDSA keys.
+- **D7's update.** The CRLs stay ECDSA-signed, as today. The ML-DSA bullets are deferred with ML-DSA, except the digest fix, which stays in S1 as crypto-agility (item 4). The proof that the gateway verifies an ML-DSA-65 CRL on OTP 28.5 is deferred with it.
+- **D8's update.** "Both sides present ML-DSA-65 leaves" now reads "both sides present ECDSA P-256 leaves chained to the ECDSA P-384 CA"; `signature_algs` is set explicitly to the ECDSA algorithms (item 4); the shared accept/refuse suite uses ECDSA chains. TLS 1.3 only, the hybrid group only and every other check stand. On what kTLS still buys, see the re-estimate below.
+- **D14's update.** Replaced by the re-estimate below; it stays estimates until S9.
+- **Rules this design re-opens.** ADR-2004's CRL is not re-opened: it stays ECDSA-signed, and `yuzu_gw_mgmt_crl:ca_key/1` needs no ML-DSA clause until ML-DSA returns. Every other rule there stands.
+- **Slices.** S1 is now: the key-type-aware digest at every signing site, the extensible key type with key-type-parameterised tests, the stable SPKI-based issuer key id, and the `version>=` 3.5 floor for `openssl` in `vcpkg.json` (still needed for `X25519MLKEM768`); no ML-DSA key type (that is the parked branch). S2 (the agent's ML-DSA key) is deferred with ML-DSA; the agent keeps its P-256 key, and its CSR path's key-type agility is part of S1. S4: TLS 1.3, the hybrid group and the ECDSA signature algorithms; its ML-DSA identity and CRL work is deferred. S5: the fuzz corpus and the shared suite use ECDSA chains, plus chains at ML-DSA-65 sizes for the size limits (item 4). S7: the defaults are today's algorithms, an ECDSA P-384 root and issuing intermediate and P-256 leaves. S9 measures this build: the hybrid group with ECDSA certificates.
+- **Accepted risks.** The subordinate-mode row ("not post-quantum end to end") is moot. The handshake-CPU row stands with the re-estimate below in place of "about four to five times today's". One row is added (Accepted risks this update adds, below).
+- **Consequences.** The platform floors stand (OpenSSL 3.5 for the hybrid group), and "the ML-DSA agent" reads "the agent in the mandatory posture". The `ca_issued` sizes are re-estimated below. The assurance package states TLS 1.3, `X25519MLKEM768`, mutual TLS with ECDSA certificates, crypto-agile, and ML-DSA deferred: the claim is "post-quantum key exchange", never "post-quantum" without that qualifier.
+- **Open points.** DER instead of PEM for new `ca_issued` rows is still open, and matters about ten times less (below). **Added for Nathan Dornbrook (2026-12-08):** whether the issuing intermediate keeps the root's curve. Under item 1 it is P-384, and the two P-384 verifications per handshake are most of the remaining handshake cost (below); a P-256 issuing intermediate under the P-384 root would cut it. Not decided here.
+
+### Re-estimate under classical certificates and `X25519MLKEM768` (2026-12-08)
+
+Same marking as the update of 2026-12-06: **measured** means the 2026-12-06 bench on one developer workstation (an Apple M5, OpenSSL 3.5.10, handshakes over in-memory buffers with no network, one core, sessions not resumed, mutual TLS, 3 × 2,000 handshakes per cell), and **estimated** means derived from those measurements. Nothing new was measured for this update. S9 measures on rocky9 before any of it gates anything.
+
+**Handshake CPU.**
+
+- **Measured:** TLS 1.3, ECDSA P-256 certificates, `X25519MLKEM768`, mutual TLS: 178 to 191 µs of server CPU per handshake with a one-tier P-256 chain; 219 to 235 µs with a P-256 intermediate sent. ECDSA primitives on the same machine (`openssl speed`): P-256 signs in about 11 µs and verifies in about 31 µs; P-384 signs in about 93 µs and verifies in about 198 µs. ML-KEM-768 adds about 25 µs of the handshake.
+- **Estimated, the decided shape** (a P-384 root and issuing intermediate, P-256 leaves, the intermediate not sent, the full chain verified on every handshake, D4's update): the bench's P-256 chain verifications become two P-384 ones, about 0.33 ms more, so about **0.55 to 0.57 ms** of server CPU per handshake on the measuring machine, against 0.70 to 0.75 ms for the ML-DSA-65 shape of 2026-12-06 and 0.16 ms for today's TLS 1.2 ECDSA mutual TLS.
+- **Estimated for rocky9,** by the method of 2026-12-06 (about twice the measuring machine's cost, plus about 0.19 ms for the kTLS NIF's Erlang share): about **1.2 to 1.4 ms** per handshake, against 1.4 to 1.8 ms for ML-DSA-65. How P-384 verification scales from the measuring machine to x86 is the least certain step.
+- **A full reconnect of 100,000 in 60 seconds** (about 1,670 a second), with the 2026-11-04 storm's 1.9 ms per reconnect of which its TLS was 0.45 ms: about **2.0 to 2.3 cores for TLS alone and about 4.4 to 4.8 cores of 8 for the whole reconnect** (estimated), against about 2.4 to 3.0 and about 5 to 5.7 for ML-DSA-65, and about 3.2 projected for today's tree. Still before D5's per-session signature checks, which run at the server.
+- **Sensitivity (estimated, not decided):** a P-256 issuing intermediate under the P-384 root makes it about 0.39 to 0.40 ms on the measuring machine, about 1.0 ms on rocky9 and about 4.1 cores for the whole reconnect; an all-P-256 chain about 0.6 to 0.7 ms on rocky9 and about 3.5 cores.
+- **kTLS.** Both TLS paths still pay the same OpenSSL cost per handshake, now about 0.7 to 0.9 ms on rocky9 above today's (estimated), so the kTLS NIF's absolute saving of about 0.2 to 0.5 ms per handshake stays and its ratio stays about 1.2 to 1.4 times (estimated), as for ML-DSA-65, because the P-384 verifications are paid in libcrypto on both paths. The idle-memory advantage is unchanged.
+
+**Handshake bytes.** Measured, one-tier ECDSA chain with the hybrid group: 2,084 bytes client to server and 1,991 bytes back; a P-384-signed leaf adds about 30 bytes each way (estimated). So about 2.1 KB each way, against about 10.4 KB for ML-DSA-65 with the intermediate left out; the server's first flight fits a 10-segment initial congestion window, so no extra round trip. A 100,000-agent storm moves about 0.2 GB each way. The ClientHello still grows by about 1.2 KB for the hybrid key share.
+
+**Memory at the gateway.** The kept fingerprint is 32 bytes whatever the algorithm (D2's update). A registration in flight carries about 0.7 to 0.8 KB of PEM, not about 7.6 KB.
+
+**Certificate storage per 100,000 agents** (estimated; leaf size: the bench's P-256 leaf is 457 bytes as DER, measured; a Yuzu leaf, with its P-384 signature and its SPIFFE URI SAN, about 0.5 to 0.6 KB as DER and 0.7 to 0.8 KB as PEM; about two leaves per agent per day, ADR-0053):
+
+| What | ML-DSA-65 (2026-12-06) | ECDSA (2026-12-08) |
+|---|---|---|
+| Every leaf's PEM kept 13 months, no prune (the figure the 2026-12-06 consequences give) | about 0.6 TB | about 55 to 65 GB (about 40 to 47 GB as DER) |
+| PEM kept 90 days after notAfter (decided retention) | about 140 GB | about 13 to 15 GB |
+| Metadata rows kept 13 months plus 30 days (decided retention; their public-key column is about 1.95 KB for ML-DSA-65 and 91 bytes for P-256) | about 205 GB | about 35 to 40 GB |
+| Signed daily batches (hashes, so independent of the algorithm) | about 30 GB | about 30 GB |
+| Total at steady state under the decided retention | about 375 GB | about 80 to 85 GB |
+
+### Accepted risks this update adds
+
+| Risk | Accepted by, date | Scope | Ends when |
+|---|---|---|---|
+| Authentication on every Yuzu gRPC hop is classical (ECDSA P-256 leaves under an ECDSA P-384 CA), so an attacker who holds a cryptographically relevant quantum computer at the time of a handshake could forge a certificate or a CertificateVerify and impersonate a peer. Recorded traffic stays protected by the hybrid key exchange. | Nathan Dornbrook, 2026-12-08 (decision) | Every install. | ML-DSA is re-adopted (item 5), or D3 is restated. Reviewed at each wave sign-off. |
 
 ## Open questions
 

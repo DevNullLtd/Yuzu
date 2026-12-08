@@ -4354,7 +4354,8 @@ Register.
 
 **Memory.** The gateway keeps 32 bytes of fingerprint per agent with a presented certificate, plus
 term overhead, in place of about 1 to 2 KB of PEM today and about 7.6 KB under ADR-0074's ML-DSA-65
-leaves (ADR-0074, D14's update of 2026-12-06, Memory). A registration in flight still carries the
+leaves (ADR-0074, D14's update of 2026-12-06, Memory). (ML-DSA was deferred on 2026-12-08, so the leaf stays ECDSA, about
+0.7 to 0.8 KB of PEM; ADR-0074, "Update (2026-12-08)".) A registration in flight still carries the
 full leaf through the gateway while it is pending (ADR-0074 D14).
 
 **Trust is unchanged.** The fingerprint grants nothing the kept certificate did not: both are public
