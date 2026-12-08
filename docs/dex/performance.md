@@ -114,9 +114,10 @@ takes the device as `agent_id`. Neither takes a window: the read is always the
 device's last 48 hourly rollups, answered as `points[]` ascending by `hour_ts`
 with `cpu_avg_pct`, `mem_avg_pct` and `disk_latency_ms` (the worse of the read
 and write average per-IO service time). The `status` is `ok`, `no_history` (the
-device answered and has no usable row: a disabled collector, a disabled perf
-source, a quarantined Echo database and an empty rollup table all read this
-way, because the shipped Echo `sql` action reports no plugin status) or
+device answered and has no usable row: a device that never collected, an empty
+rollup table and a quarantined Echo database all read this way, because the
+shipped Echo `sql` action reports no plugin status; a disabled perf source does
+not, because the query has no time bound and its old rollups still answer `ok`) or
 `unavailable` (no row, and the agent's plugin status is constrained,
 unavailable or permission denied, so an empty list proves nothing). An agent
 error line anywhere in the output, even after rows, and an answer of the wrong

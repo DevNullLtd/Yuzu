@@ -763,9 +763,14 @@ does (agentic-first parity):
 
   **Reading an empty or failed answer.** `no_history` (a `200`) means the device
   answered with a valid schema and no usable row. The shipped Echo `sql` action
-  reports no plugin status, so a disabled collector, a disabled perf source, a
-  quarantined Echo database and an empty rollup table all read `no_history`; the
-  server cannot tell them apart, so check the device's Echo and per-app
+  reports no plugin status, so a device that has never collected, an empty
+  rollup table and a quarantined Echo database all read `no_history`, and the
+  server cannot tell them apart. A disabled collector is not one of them for the
+  perf read: its query has no time bound and disabling a collector leaves its
+  existing rows queryable, so a disabled perf source answers `ok` with its
+  stale rollups (check the newest `hour_ts`). The apps read is bounded to the
+  last 24 hours, so a disabled or quiet per-app collector reads `no_history`
+  once its last rows are older than that. Check the device's Echo and per-app
   sampling settings. `unavailable` (a `200`) is returned only when the plugin
   itself reports `constrained`, `unavailable` or `permission_denied` with no
   row, so an empty list proves nothing; the shipped action does not report one,
