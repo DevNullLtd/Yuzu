@@ -110,6 +110,13 @@ struct Deps {
     using AuditFn = std::function<bool(const httplib::Request&, const std::string& action,
                                        const std::string& result, const std::string& target_type,
                                        const std::string& target_id, const std::string& detail)>;
+    /// `AuthRoutes::audit_as_session_fn()`: the row names the `session` it is given and never
+    /// resolves the request again, which can name a different actor. A handler binds it to the
+    /// session it gated and writes every row of the route through that binding.
+    using AuditAsSessionFn = std::function<bool(
+        const httplib::Request&, const auth::Session& session, const std::string& principal_role,
+        const std::string& action, const std::string& result, const std::string& target_type,
+        const std::string& target_id, const std::string& detail)>;
     /// `AuthRoutes::audit_event_for_session_fn()`: the audit event a session-bound row would carry
     /// (role, class, source address, user agent, session correlator), which is where a job's
     /// `Origin` is copied from, so the runner's rows and the route's rows name one actor one way.
@@ -120,7 +127,7 @@ struct Deps {
 
     AuthFn auth_fn;
     PermFn perm_fn;
-    AuditFn audit_fn; ///< the route's own rows; unset = audit-off, as everywhere else
+    AuditAsSessionFn audit_as_session; ///< the route's own rows; unset = unwired, the routes answer 503
     EventForSessionFn event_for_session;
     WriteGate write_gate;
     /// Told the securable a service-scoped refusal is counted under (path_class `rest`).

@@ -79,6 +79,18 @@ void send_unconfigured(httplib::Response& res) {
 
 // ---- the gate ----
 
+/// The route's row writer, bound to the session the handler gated: the row names that session and
+/// the request is never resolved again for it. The effective role is read once per binding.
+[[nodiscard]] Deps::AuditFn bind_audit(const Deps& d, const auth::Session& session) {
+    std::string role = auth::role_to_string(auth::effective_role(session));
+    return [writer = d.audit_as_session, session, role = std::move(role)](
+               const httplib::Request& req, const std::string& action, const std::string& result,
+               const std::string& target_type, const std::string& target_id,
+               const std::string& detail) {
+        return writer(req, session, role, action, result, target_type, target_id, detail);
+    };
+}
+
 /// The session a handler runs for, or nullopt once a refusal has been written. The order is the
 /// contract: authenticate; a service-scoped token; an engine principal; `Execution:Execute`; the
 /// same principal on a second resolution; and, for a POST, the same-site write gate.
@@ -88,27 +100,29 @@ void send_unconfigured(httplib::Response& res) {
     const auto first = d.auth_fn(req, res);
     if (!first)
         return std::nullopt;
+    const Deps::AuditFn audit_first = bind_audit(d, *first);
     if (detail::deny_service_scoped_token(
-            *first, req, res, d.audit_fn, d.service_scope_denied_fn, verb, kTargetType,
+            *first, req, res, audit_first, d.service_scope_denied_fn, verb, kTargetType,
             "service-scoped token blocked from file search jobs",
             "service-scoped tokens cannot use file search jobs", target_id, ""))
         return std::nullopt;
     // This refusal is the ONE control that keeps an engine principal from raising a file search job
     // approval: the unbound mint (`submit_typed`) checks for an `engine:` submitter only for a bound
     // request, and this surface never makes one. It is not a second line of defence behind anything.
-    if (detail::deny_engine_session(*first, req, res, d.audit_fn, verb, kTargetType,
+    if (detail::deny_engine_session(*first, req, res, audit_first, verb, kTargetType,
                                     target_id.c_str()))
         return std::nullopt;
     if (!d.perm_fn(req, res, "Execution", "Execute"))
         return std::nullopt;
     // The second resolution must name the SAME principal as the first: a request whose credentials
-    // resolve to two principals was gated as one and would be attributed to the other.
+    // resolve to two principals was gated as one and would be attributed to the other. The row
+    // names the first, the principal the request was gated as.
     const auto second = d.auth_fn(req, res);
     if (!second)
         return std::nullopt;
     if (second->username != first->username) {
         (void)detail::emit_behavioral_audit(
-            d.audit_fn, req, res, verb, "denied", kTargetType, target_id,
+            audit_first, req, res, verb, "denied", kTargetType, target_id,
             "reason=principal_changed now=" + audit_token(second->username));
         res.status = 401;
         res.set_content(detail::a4_denial(res, 401,
@@ -119,7 +133,7 @@ void send_unconfigured(httplib::Response& res) {
         return std::nullopt;
     }
     // The same-site refusal is labelled by the route's own verb.
-    if (is_post && d.write_gate.refuse_cross_site(d.audit_fn, req, res, verb))
+    if (is_post && d.write_gate.refuse_cross_site(bind_audit(d, *second), req, res, verb))
         return std::nullopt;
     return *second;
 }
@@ -259,8 +273,8 @@ using MintAudit = std::function<void(std::string_view result, const std::string&
 void handle_create(const Deps& d, const httplib::Request& req, httplib::Response& res) {
     detail::ensure_correlation_id(res);
     const Ports& p = d.ports;
-    if (!d.auth_fn || !d.perm_fn || !d.event_for_session || !p.precheck || !p.create ||
-        !p.find_started || !p.spend || !p.pending_count_for || !p.mint)
+    if (!d.auth_fn || !d.perm_fn || !d.audit_as_session || !d.event_for_session || !p.precheck ||
+        !p.create || !p.find_started || !p.spend || !p.pending_count_for || !p.mint)
         return send_unconfigured(res);
     const auto session = admit(d, req, res, kCreateVerb, true, "");
     if (!session)
@@ -276,8 +290,9 @@ void handle_create(const Deps& d, const httplib::Request& req, httplib::Response
         return;
     }
     const FileSearchJobRunner::Origin origin = make_origin(d, req, *session);
+    const Deps::AuditFn row_writer = bind_audit(d, *session);
     const MintAudit audit = [&](std::string_view result, const std::string& detail_text) {
-        (void)detail::emit_behavioral_audit(d.audit_fn, req, res, kCreateVerb, std::string(result),
+        (void)detail::emit_behavioral_audit(row_writer, req, res, kCreateVerb, std::string(result),
                                             kTargetType, "", detail_text);
     };
     const StartOutcome out = start(d, *parsed, session->username, origin, audit);
@@ -295,7 +310,7 @@ void handle_create(const Deps& d, const httplib::Request& req, httplib::Response
 
 void handle_status(const Deps& d, const httplib::Request& req, httplib::Response& res) {
     detail::ensure_correlation_id(res);
-    if (!d.auth_fn || !d.perm_fn || !d.event_for_session || !d.ports.view)
+    if (!d.auth_fn || !d.perm_fn || !d.audit_as_session || !d.event_for_session || !d.ports.view)
         return send_unconfigured(res);
     const std::string id = req.matches[1].str();
     const auto session = admit(d, req, res, kViewVerb, false, id);
@@ -310,7 +325,8 @@ void handle_status(const Deps& d, const httplib::Request& req, httplib::Response
 
 void handle_cancel(const Deps& d, const httplib::Request& req, httplib::Response& res) {
     detail::ensure_correlation_id(res);
-    if (!d.auth_fn || !d.perm_fn || !d.event_for_session || !d.ports.cancel)
+    if (!d.auth_fn || !d.perm_fn || !d.audit_as_session || !d.event_for_session ||
+        !d.ports.cancel)
         return send_unconfigured(res);
     const std::string id = req.matches[1].str();
     const auto session = admit(d, req, res, kCancelVerb, true, id);

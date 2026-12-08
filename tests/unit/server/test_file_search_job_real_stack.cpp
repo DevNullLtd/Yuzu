@@ -632,9 +632,10 @@ struct Api {
             -> std::optional<yuzu::server::auth::Session> { return session; };
         deps.perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
                           const std::string&) { return true; };
-        deps.audit_fn = [this](const httplib::Request&, const std::string& action,
-                               const std::string& result, const std::string&, const std::string&,
-                               const std::string&) {
+        deps.audit_as_session = [this](const httplib::Request&, const yuzu::server::auth::Session&,
+                                       const std::string&, const std::string& action,
+                                       const std::string& result, const std::string&,
+                                       const std::string&, const std::string&) {
             route_audit.emplace_back(action, result);
             return true;
         };

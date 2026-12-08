@@ -26537,12 +26537,7 @@ private:
                                       const std::string& type, const std::string& op) -> bool {
                         return require_permission(req, res, type, op);
                     },
-                    .audit_fn = [this](const httplib::Request& req, const std::string& action,
-                                       const std::string& result, const std::string& target_type,
-                                       const std::string& target_id,
-                                       const std::string& detail) -> bool {
-                        return audit_log(req, action, result, target_type, target_id, detail);
-                    },
+                    .audit_as_session = auth_routes_->audit_as_session_fn(),
                     .event_for_session = auth_routes_->audit_event_for_session_fn(),
                     .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
                     .service_scope_denied_fn =

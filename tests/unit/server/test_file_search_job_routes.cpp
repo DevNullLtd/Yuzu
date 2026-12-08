@@ -369,6 +369,7 @@ struct AuditRow {
     std::string target_type;
     std::string target_id;
     std::string detail;
+    std::string session; ///< the user of the session the row was written for
 };
 
 constexpr const char* kCreatePath = "/api/v1/file-search/jobs";
@@ -451,9 +452,11 @@ struct Rig {
                 res.status = 403;
             return perm_admits;
         };
-        d.audit_fn = [this](const httplib::Request&, const std::string& action, const std::string& result,
-                            const std::string& type, const std::string& id, const std::string& detail) {
-            audit.push_back({action, result, type, id, detail});
+        d.audit_as_session = [this](const httplib::Request&, const auth::Session& as,
+                                    const std::string&, const std::string& action,
+                                    const std::string& result, const std::string& type,
+                                    const std::string& id, const std::string& detail) {
+            audit.push_back({action, result, type, id, detail, as.username});
             return audit_ok;
         };
         d.event_for_session = [this](const httplib::Request&, const auth::Session&,
@@ -609,7 +612,7 @@ TEST_CASE("file search job routes: a route with an unwired dependency or port an
         INFO(route.name);
         // Nothing wired at all.
         CHECK(status_of(routes::Deps{}, route) == 503);
-        // Everything but the ports, and the origin source.
+        // Everything but the ports, the origin source, and the session-bound row writer.
         Rig rig;
         auto no_ports = rig.deps();
         no_ports.ports = {};
@@ -617,6 +620,9 @@ TEST_CASE("file search job routes: a route with an unwired dependency or port an
         auto no_origin = rig.deps();
         no_origin.event_for_session = nullptr;
         CHECK(status_of(no_origin, route) == 503);
+        auto no_audit = rig.deps();
+        no_audit.audit_as_session = nullptr;
+        CHECK(status_of(no_audit, route) == 503);
         CHECK(rig.calls.empty());
     }
     // Each port the create sequence uses is needed by it, one by one.
@@ -656,6 +662,7 @@ TEST_CASE("file search job routes: a service-scoped session is refused by the ro
         REQUIRE(rig.audit.size() == 1);
         CHECK(rig.audit.front().action == route.verb);
         CHECK(rig.audit.front().result == "denied");
+        CHECK(rig.audit.front().session == "alice");
         CHECK(rig.scope_counted.size() == 1);
     }
 }
@@ -678,6 +685,7 @@ TEST_CASE("file search job routes: an engine session is refused by the route its
         CHECK(rig.audit.front().action == route.verb);
         CHECK(rig.audit.front().result == "denied");
         CHECK(rig.audit.front().detail == "engine_session_denied");
+        CHECK(rig.audit.front().session == "alice");
     }
 }
 
@@ -694,6 +702,8 @@ TEST_CASE("file search job routes: a second resolution that names another user i
         REQUIRE(rig.audit.size() == 1);
         CHECK(rig.audit.front().action == route.verb);
         CHECK(rig.audit.front().result == "denied");
+        // The row names the principal the request was gated as, never the second resolution.
+        CHECK(rig.audit.front().session == "alice");
     }
 }
 
@@ -720,6 +730,7 @@ TEST_CASE("file search job routes: a cookie POST must name this site; a token PO
         for (const auto& row : rig.audit) {
             CHECK(row.action == "csrf.denied");
             CHECK(row.target_id == post.endpoint);
+            CHECK(row.session == "alice");
         }
         // This site's own Origin is admitted.
         const auto own = rig.post(post.body, post.path,
@@ -815,6 +826,7 @@ TEST_CASE("file search job routes: the approval mint refuses by its bounds and c
         CHECK(rig->refused("approval_cap_reached") == 1.0);
         REQUIRE(rig->audit.size() == 1);
         CHECK(rig->audit.front().result == "denied");
+        CHECK(rig->audit.front().session == "alice"); // written for the session the request was gated as
     }
     SECTION("a full global queue is a 503 with no retry hint") {
         auto rig = mint_rig();
@@ -852,6 +864,7 @@ TEST_CASE("file search job routes: the approval mint refuses by its bounds and c
         REQUIRE(rig->audit.size() == 1);
         CHECK(rig->audit.front().action == "file_search_job.create");
         CHECK(rig->audit.front().result == "pending");
+        CHECK(rig->audit.front().session == "alice");
         CHECK(rig->audit.front().detail.find("approval=A1B2C3D4") != std::string::npos);
         CHECK(rig->audit.front().detail.find("E5F6") == std::string::npos);
         CHECK(rig->refused("approval_cap_reached") == 0.0);
