@@ -21816,6 +21816,14 @@ void RestApiV1::register_routes(
         std::function<nlohmann::json(const std::string& output,
                                      const yuzu::server::DexEchoReadFacts&)>
             make_json;
+        /// The two per-device scoped gates, read then execute, supplied by the registration so
+        /// each route's own registration holds the literal gate calls the api-parity gate
+        /// comparison reads. The handler calls them only after it has checked that
+        /// `scoped_perm_fn` is wired, so neither is ever invoked over an empty function.
+        std::function<bool(const httplib::Request&, httplib::Response&, const std::string&)>
+            scoped_read;
+        std::function<bool(const httplib::Request&, httplib::Response&, const std::string&)>
+            scoped_execute;
     };
     // Returns the handler; the two registrations below name their route as a literal at the
     // `sink.Post` call, which is what the route inventories (body cap, step-up) scan for.
@@ -21865,11 +21873,11 @@ void RestApiV1::register_routes(
                                     "application/json");
                     return;
                 }
-                if (!scoped_perm_fn(req, res, "GuaranteedState", "Read", agent_id)) {
+                if (!spec.scoped_read(req, res, agent_id)) {
                     outcome = live::LiveOutcome::kGateRefused;
                     return;
                 }
-                if (!scoped_perm_fn(req, res, "Execution", "Execute", agent_id)) {
+                if (!spec.scoped_execute(req, res, agent_id)) {
                     outcome = live::LiveOutcome::kGateRefused;
                     return;
                 }
@@ -22184,6 +22192,14 @@ void RestApiV1::register_routes(
         .make_json = [](const std::string& output, const yuzu::server::DexEchoReadFacts& facts) {
             return yuzu::server::dex_device_perf_json(yuzu::server::parse_dex_perf_output_ex(output),
                                                       facts);
+        },
+        .scoped_read = [scoped_perm_fn](const httplib::Request& req, httplib::Response& res,
+                                        const std::string& agent_id) {
+            return scoped_perm_fn(req, res, "GuaranteedState", "Read", agent_id);
+        },
+        .scoped_execute = [scoped_perm_fn](const httplib::Request& req, httplib::Response& res,
+                                           const std::string& agent_id) {
+            return scoped_perm_fn(req, res, "Execution", "Execute", agent_id);
         }}));
     sink.Post(R"(/api/v1/dex/devices/([^/]+)/procperf-live)", make_dex_echo_read_handler(DexEchoReadSpec{
         .read = "procperf",
@@ -22193,6 +22209,14 @@ void RestApiV1::register_routes(
         .make_json = [](const std::string& output, const yuzu::server::DexEchoReadFacts& facts) {
             return yuzu::server::dex_device_procperf_json(
                 yuzu::server::parse_dex_procperf_output_ex(output), facts);
+        },
+        .scoped_read = [scoped_perm_fn](const httplib::Request& req, httplib::Response& res,
+                                        const std::string& agent_id) {
+            return scoped_perm_fn(req, res, "GuaranteedState", "Read", agent_id);
+        },
+        .scoped_execute = [scoped_perm_fn](const httplib::Request& req, httplib::Response& res,
+                                           const std::string& agent_id) {
+            return scoped_perm_fn(req, res, "Execution", "Execute", agent_id);
         }}));
 
     // GET /dex/scope — per-OS signal coverage (how many distinct obs_types each

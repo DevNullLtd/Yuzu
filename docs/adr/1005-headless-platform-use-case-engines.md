@@ -2656,6 +2656,41 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        `docs/user-manual/audit-log.md`.
      - Raised by fjarvis in review of #9285 (review 6159980953). Recorded by
        the change author; ADR-owner acceptance pending.
+   - **2026-12-08 - the per-device DEX performance and application-performance
+     reads are served on REST and MCP, and the rows `get.fragments-dex-device-perf`
+     and `get.fragments-dex-device-procperf` flip to twinned.** This is the next
+     change of the per-device read ladder (#2146), after the 2026-11-30 entry
+     above. The two rows move from `planned:#2146` to `twinned` (REST twins
+     `POST /api/v1/dex/devices/{id}/perf-live` and
+     `POST /api/v1/dex/devices/{id}/procperf-live`, MCP twins
+     `get_dex_device_perf_live` and `get_dex_device_procperf_live`). Their two
+     result-polling fragments, `get.fragments-dex-device-perf-result` and
+     `get.fragments-dex-device-procperf-result`, leave `exception:#5955` and
+     become `composed-of:` their run row, as `device/live/result` is: the twin
+     answers synchronously and returns the parsed rows, so there is no separate
+     poll to twin, and the audit verb the fragment wrote
+     (`dex.device.perf.query`, `dex.device.procperf.query`) is written by the
+     twin on the same terms. The two strict exception pins for the result rows
+     are removed. `BASELINE_UNTWINNED` goes 196 to 194 and
+     `BASELINE_GENERIC_PLANNED` 68 to 66 (the two retired exceptions stay
+     untwinned, so only the two flipped rows move the first count). The 2026-10-22
+     entry's UI-only list of 23 exceptions becomes 21; the remaining 21 keep the
+     shared revisit date of the #5955 waiver, which this entry does not move
+     (that is the owner's decision). The rows' gate-parity check (check 6) now
+     evaluates both pairs for the first time and agrees with no allowlist entry:
+     the first REST gate is the scoped `GuaranteedState:Read` the MCP tool's
+     `confined` label names, and the second REST gate, the scoped
+     `Execution:Execute` check, is matched by the same call in the MCP handler.
+     `GATE_PARITY_NO_GATE_MAX` (16) and `GATE_PARITY_KNOWN_MISMATCHES_MAX` (7) do
+     not move.
+     - **Caller dispatch, no service-scoped caller.** Both reads dispatch the
+       canned `echo`/`sql` query AS THE CALLER, so the dispatch chokepoint also
+       requires the global `Infrastructure:Read` that pair is classified under
+       (the dashboard cards dispatch as the server's own system caller and do
+       not). A service-scoped token is refused outright (403, reason
+       `service_scoped_refused`, one failure audit row), as the cards refuse it;
+       the live-read service ceiling is not consulted and its kind table gains
+       no row. Both reads are audited before dispatch and fail closed.
 
 ## Interim rules (until the named follow-ups ship)
 
