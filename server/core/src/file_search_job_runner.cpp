@@ -365,11 +365,35 @@ void FileSearchJobRunner::audit_forensics_read(const FileSearchJobStore::JobRow&
                                          job.job_id, served.detail(ForensicsSurface::kJob))));
 }
 
+FileSearchJobRunner::Lookup FileSearchJobRunner::find_for(const std::string& job_id,
+                                                          const std::string& actor) const {
+    if (!d_.store || !d_.admin_for)
+        return {Lookup::Kind::unavailable, {}};
+    // The owner's own job first. A job that is not the actor's reads as absent here, whether it is
+    // another creator's or does not exist; only an administrator may look further.
+    auto owned = d_.store->get_job_checked(job_id, actor);
+    if (!owned)
+        return {Lookup::Kind::unavailable, {}};
+    if (*owned)
+        return {Lookup::Kind::found, std::move(**owned)};
+    const auto administrator = d_.admin_for(actor);
+    if (!administrator)
+        return {Lookup::Kind::unavailable, {}};
+    if (!*administrator)
+        return {Lookup::Kind::hidden, {}};
+    auto any = d_.store->get_job(job_id);
+    if (!any)
+        return {Lookup::Kind::unavailable, {}};
+    if (!*any)
+        return {Lookup::Kind::absent, {}};
+    return {Lookup::Kind::found, std::move(**any)};
+}
+
 std::expected<FileSearchJobRunner::CancelResult, std::string>
 FileSearchJobRunner::cancel(const std::string& job_id, const std::string& actor,
                             const Origin& origin) {
     const auto refuse = [](std::string_view token) { return std::unexpected(std::string(token)); };
-    if (!d_.audit || !d_.store || !d_.admin_for)
+    if (!d_.audit)
         return refuse("unavailable");
     const auto row = [&](std::string_view result, std::string_view reason) {
         return job_event(d_.now_ms(), actor, origin, kCancelVerb, result, bounded_token(job_id),
@@ -380,36 +404,28 @@ FileSearchJobRunner::cancel(const std::string& job_id, const std::string& actor,
                job.status == fsj::to_token(fsj::JobStatus::running);
     };
 
-    // The owner's own job first. A job that is not the actor's reads as absent here, whether it is
-    // another creator's or does not exist; only an administrator may look further.
-    auto owned = d_.store->get_job_checked(job_id, actor);
-    if (!owned)
+    auto found = find_for(job_id, actor);
+    switch (found.kind) {
+    case Lookup::Kind::unavailable:
         return refuse("unavailable");
-    std::optional<FileSearchJobStore::JobRow> job = std::move(*owned);
-    if (!job) {
-        const auto administrator = d_.admin_for(actor);
-        if (!administrator)
-            return refuse("unavailable");
-        if (!*administrator) {
-            // The same answer as an unknown id, with the refusal evidenced.
-            static_cast<void>(d_.audit(row("denied", "not_administrator")));
-            return refuse("not_found");
-        }
-        auto any = d_.store->get_job(job_id);
-        if (!any)
-            return refuse("unavailable");
-        job = std::move(*any);
-        if (!job)
-            return refuse("not_found"); // nothing was refused and nothing changes: no row
+    case Lookup::Kind::hidden:
+        // The same answer as an unknown id, with the refusal evidenced.
+        static_cast<void>(d_.audit(row("denied", "not_administrator")));
+        return refuse("not_found");
+    case Lookup::Kind::absent:
+        return refuse("not_found"); // nothing was refused and nothing changes: no row
+    case Lookup::Kind::found:
+        break;
     }
-    if (!is_active(*job))
-        return CancelResult{job->status, job->reason, false};
+    const FileSearchJobStore::JobRow& job = found.job;
+    if (!is_active(job))
+        return CancelResult{job.status, job.reason, false};
 
     // Evidence first: no row, no change.
     if (!d_.audit(row("requested", "")))
         return refuse("audit_unavailable");
     const std::int64_t now = d_.now_ms();
-    if (finish(*job, "cancelled", "cancelled", now))
+    if (finish(job, "cancelled", "cancelled", now))
         return CancelResult{"cancelled", "cancelled", true};
     // The guarded transition missed: another writer moved the job between the read and the write.
     // Read it once more. An ended job answers as it stands; a job that advanced from `canary` to

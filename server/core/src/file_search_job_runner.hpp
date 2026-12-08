@@ -340,6 +340,21 @@ private:
     judge(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
           const std::string& creator) const;
 
+    /// The answer of `find_for`. `job` is set only for `found`.
+    struct Lookup {
+        enum class Kind {
+            found,       ///< the actor's own job, or any job to an administrator
+            hidden,      ///< no such job to an actor who is not an administrator: unknown or foreign
+            absent,      ///< no such job, to an administrator
+            unavailable, ///< the store or the administrator check could not answer, or is not wired
+        };
+        Kind kind;
+        FileSearchJobStore::JobRow job;
+    };
+    /// The creator-or-administrator lookup `cancel` and `view` share: `actor` is shown a job it
+    /// created, and an administrator (the stored role, `Deps::admin_for`) any job.
+    [[nodiscard]] Lookup find_for(const std::string& job_id, const std::string& actor) const;
+
     /// What one tick carries from job to job; defined in the .cpp.
     struct Pass;
 
