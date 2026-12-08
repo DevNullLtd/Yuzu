@@ -748,9 +748,9 @@ any other action.
    (`yuzu_ctx_storage_get` returns NULL; C++ `storage_get` returns an empty string). A value is an
    opaque string to the bridge, up to 4,096 bytes; its format is the plugin's own. `interaction`
    keeps one key, `dnd_state`: `false`, or `true <expires_at>` with `expires_at` in decimal epoch
-   seconds, where 0 means no end; any other value reads as off. Storage-key names are identifiers too (rule 2: `[A-Za-z0-9_]`,
-   at most 64 bytes). Only a namespace is reserved (`__bridge__`, section 9), never a key name inside
-   the plugin's own namespace.
+   seconds, where 0 or less means no end; any other value reads as off. Storage-key names are
+   identifiers too (rule 2: `[A-Za-z0-9_]`, at most 64 bytes). Only a namespace is reserved
+   (`__bridge__`, section 9), never a key name inside the plugin's own namespace.
 10. **Personal data.** If the rows name a person or what they typed, say so: decide the stored-row
     read tier in the capability catalogue row (`StoredRowTier::ForensicsRead`, per plugin), and add the
     plugin to every Forensics-tier list in the docs.
@@ -784,8 +784,8 @@ stopped before plugins are shut down, and the OS calls named only in their bound
 the run is cancelled. `fn` is called at most once, **from another thread**, when the run is cancelled,
 or at once if it already was. Passing `NULL` clears it and does not return while a call of `fn` is in
 progress. `fn` must not block and must not call any `yuzu_stream_*` function. `yuzu_stream_emit`
-returns non-zero when the run is cancelled, a budget would be passed, the host is gone or the
-host could not send the row;
+returns non-zero when the run is cancelled, a budget would be passed,
+the host is gone or the host could not send the row;
 `yuzu_stream_expires_at` (epoch seconds) is the one other read. A
 collector must end within seconds of a cancel: after a 10 s grace (or up to one helper start, 15 s,
 later when the daemon is busy starting another) the daemon closes the helper's channel, which also
@@ -825,7 +825,7 @@ ends every other run in that helper.
    session, say session 2 with `CORP\jsmith` (`S-1-5-21-1111111111-2222222222-3333333333-1001`).
 3. For session 2 the bridge creates the pipe, runs `YuzuSessionHelper` for session 2, accepts the client
    only from session 2, sends `Hello` and gets `HelloAck`.
-4. It reads the storage keys the plugin declared (`dnd_state`) and sends `Call` with
+4. It reads the storage key the plugin declared (`dnd_state`) and sends `Call` with
    the parameters and the time left (300 s less what the start took).
 5. In the helper the loop checks `message_box` is flagged for Windows, installs the storage snapshot,
    and runs the plugin's `execute` on a worker. The plugin draws the form on the user's desktop, waits
