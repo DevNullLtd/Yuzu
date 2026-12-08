@@ -43,7 +43,15 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      certificates_scan.hpp ONLY (PER_FILE_LITERALS), and the private key labels and `.key` never are;
   5. every OS: no string literal naming a private key PEM label or a key or key-store file extension, no
      PKCS#11 call (C_Login, C_GetAttributeValue, C_Sign*, ...), no dlopen or dlsym (a PKCS#11 module is
-     never loaded).
+     never loaded);
+  6. the content sniff reads text and decodes nothing (ADR-3010 D10b: "parses nothing"): the bodies of
+     `ssh_key_line_start` (cert_ssh.hpp) and `sniff_magic` (certificates_scan.hpp) name no decoder, parser,
+     splitter or base64 decode;
+  7. the bytes of a file the owner and link rule refuses are wiped (ADR-3010 D4: "held in a buffer that is wiped and
+     never parsed"): in file_reader's `process` (certificates_discover.hpp) the guard `WipeOnExit wipe_sniff{sniff.bytes}`
+     is declared after the sniff read and before the first `stamp_refused(sniff.stamp)` refusal, and `WipeOnExit
+     wipe_read{read.bytes}` after the whole read and before `stamp_refused(f.stamp)`. The buffers are locals of
+     `process`, so no behavioural test can read them after the return: the order is pinned on the text.
 
   6. the keystore password (ADR-3011): `yuzu_ctx_get_secret(` appears exactly once under the plugin source, in
      certificates_plugin.cpp inside run_slice_action, and the C++ wrapper `get_secret(` nowhere; the identifier
@@ -73,8 +81,26 @@ WIN_READ_HPP = ROOT / "agents/core/include/yuzu/agent/win_cert_store_read.hpp"
 KEYCHAIN_CPP = ROOT / "agents/core/src/keychain_read.cpp"
 KEYCHAIN_HPP = ROOT / "agents/core/include/yuzu/agent/keychain_read.hpp"
 SHARED_NAMES = ("cert_der.hpp", "cert_object.hpp", "cert_rows.hpp", "cert_filter.hpp", "cert_x509.hpp",
+                "cert_ssh_blob.hpp", "cert_ssh.hpp", "cert_openpgp.hpp", "cert_keybox.hpp",
                 "sealed_token.hpp")
 WIN_READ = WIN_READ_CPP.name
+
+# The SSH and OpenPGP fixtures hold PUBLIC material only and say where they came from.
+FIXTURES = ROOT / "tests/unit/cert_ssh_openpgp_fixtures.hpp"
+FIXTURE_FORBIDDEN = re.compile(r"PRIVATE KEY|private-keys-v1\.d|SECRET KEY|SECRET SUBKEY", re.I)
+FIXTURE_PROVENANCE = (re.compile(r"debian:[\w.-]+@sha256:[0-9a-f]{64}"), re.compile(r"GnuPG \d+\.\d+\.\d+"),
+                      re.compile(r"OpenSSH_\d+\.\d+"))
+
+
+def fixture_findings(text: str) -> list[str]:
+    out = [f"{FIXTURES.name}: names {m.group(0)!r} (the fixtures hold public material only)"
+           for m in FIXTURE_FORBIDDEN.finditer(text)]
+    for rx in FIXTURE_PROVENANCE:
+        if not rx.search(text):
+            out.append(f"{FIXTURES.name}: does not record its provenance ({rx.pattern})")
+    return out
+
+
 KEYCHAIN = KEYCHAIN_CPP.name
 
 # ---- 1. OpenSSL ----
@@ -589,6 +615,60 @@ def table_findings(header_text: str) -> list[str]:
     return out
 
 
+# ---- 6. the sniff decodes nothing ----
+SNIFF_FUNCTIONS = {
+    "cert_ssh.hpp": (re.compile(r"\bssh_key_line_start\s*\([^)]*\)\s*\{"),
+                     re.compile(r"\b(?:try_read_key|decode_key_blob|decode_ssh|base64_decode|parse_ssh_text|"
+                                r"read_known_hosts_prefix|parse_key_options)\b")),
+    "certificates_scan.hpp": (re.compile(r"\bsniff_magic\s*\([^)]*\)\s*\{"),
+                              re.compile(r"\b(?:parse_\w+|decode_\w+|split_\w+|dearmor_\w+|frame_\w+|scan_pem|"
+                                         r"base64_decode|try_read_key)\b")),
+}
+
+
+def sniff_findings(name: str, src: str) -> list[str]:
+    """The sniff function of a file (if it holds one) names no decoder; a file that must hold one and does not is named."""
+    if name not in SNIFF_FUNCTIONS:
+        return []
+    header, banned = SNIFF_FUNCTIONS[name]
+    code = lexh.lex(src, keep_strings=False)
+    if not header.search(code):
+        return [f"{name}: the sniff function is missing (the gate would pass over nothing: update it)"]
+    body = _function_body(code, header)
+    return [f"{name}: the content sniff names {m.group(0)} (the sniff reads text and decodes nothing)"
+            for m in banned.finditer(body)]
+
+
+# ---- 7. the bytes of a refused file are wiped ----
+DISCOVER_FILE = "certificates_discover.hpp"
+PROCESS_START = re.compile(r"const auto process = \[&\]\(")
+PROCESS_END = re.compile(r"const auto visit = \[&\]\(")
+WIPE_ORDER = (  # (the read, its guard, the refusal that returns before the parser)
+    ("rd::ReadResult sniff =", "const WipeOnExit wipe_sniff{sniff.bytes};", "stamp_refused(sniff.stamp)"),
+    ("rd::ReadResult read = read_whole();", "const WipeOnExit wipe_read{read.bytes};", "stamp_refused(f.stamp)"),
+)
+
+
+def wipe_findings(name: str, src: str) -> list[str]:
+    """In process(): each read is followed by its wipe guard, and the guard by the refusal that returns early."""
+    if name != DISCOVER_FILE:
+        return []
+    code = re.sub(r"\s+", " ", lexh.lex(src, keep_strings=False))
+    start, end = PROCESS_START.search(code), PROCESS_END.search(code)
+    if not start or not end or end.start() < start.end():
+        return [f"{name}: file_reader's process is missing (the gate would pass over nothing: update it)"]
+    body = code[start.end():end.start()]
+    out = []
+    for read, guard, refusal in WIPE_ORDER:
+        r, g, f = body.find(read), body.find(guard), body.find(refusal)
+        if r < 0 or g < 0 or f < 0:
+            out.append(f"{name}: process does not hold `{read}`, `{guard}` and `{refusal}` (update this gate)")
+        elif body.count(guard) != 1 or not r < g < f:
+            out.append(f"{name}: `{guard}` must be declared after `{read}` and before the refusal `{refusal}`, "
+                       "so a refused file's bytes are wiped on that return")
+    return out
+
+
 def scanned_files() -> list[pathlib.Path]:
     plugin = sorted(p for p in PLUGIN_DIR.rglob("*") if p.is_file())
     return plugin + [WIN_READ_CPP, WIN_READ_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
@@ -616,11 +696,17 @@ def scan() -> list[str]:
             out.append(f"{path.name}: not found")
             continue
         out.extend(findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(sniff_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(wipe_findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
             out.extend(wipe_guard_findings(path.read_text(encoding="utf-8")))
     out.extend(secret_call_findings({p.name: p.read_text(encoding="utf-8") for p in files
                                      if p.is_file() and p.parent == PLUGIN_DIR}))
+    if FIXTURES.is_file():
+        out.extend(fixture_findings(FIXTURES.read_text(encoding="utf-8")))
+    else:
+        out.append(f"{FIXTURES.name}: not found")
     if WIN_READ_HPP.is_file():
         out.extend(table_findings(WIN_READ_HPP.read_text(encoding="utf-8")))
     if WIN_READ_CPP.is_file():
@@ -1032,6 +1118,76 @@ def self_check() -> list[str]:
     for good in good_shapes:
         if findings("self", good):
             errs.append(f"self-check: flagged {good!r}: {findings('self', good)}")
+    # the sniff: a function that only reads text is clean; a decoder, a parser, a splitter or a base64 decode in it is named
+    ssh_sniff_good = ("bool ssh_key_line_start(std::string_view text) {\n  if (detail::token_leads_with_name(t, n)) return true;\n"
+                      "  return false;\n}\n")
+    scan_sniff_good = ("Magic sniff_magic(std::string_view b) {\n  if (shc::keybox_magic(b)) return Magic::keybox;\n"
+                       "  return shc::ssh_key_line_start(b) ? Magic::ssh : Magic::none;\n}\n")
+    for name, good in (("cert_ssh.hpp", ssh_sniff_good), ("certificates_scan.hpp", scan_sniff_good)):
+        if sniff_findings(name, good):
+            errs.append(f"self-check: flagged the good sniff of {name}: {sniff_findings(name, good)}")
+        if not sniff_findings(name, "int unrelated;\n"):
+            errs.append(f"self-check: did not flag a missing sniff function in {name}")
+        if sniff_findings(name, "// try_read_key in a comment\n" + good):
+            errs.append(f"self-check: flagged a comment in {name}")
+    for name, good, bad_call in (("cert_ssh.hpp", ssh_sniff_good, "sb::try_read_key(line, 0)"),
+                                 ("cert_ssh.hpp", ssh_sniff_good, "sb::decode_key_blob(x)"),
+                                 ("cert_ssh.hpp", ssh_sniff_good, "yuzu::shared::base64_decode(token)"),
+                                 ("certificates_scan.hpp", scan_sniff_good, "parse_scan_file(n, b)"),
+                                 ("certificates_scan.hpp", scan_sniff_good, "split_openpgp_keyring(s, 1)"),
+                                 ("certificates_scan.hpp", scan_sniff_good, "dearmor_public_blocks(t, o, bl)")):
+        planted = good.replace("  return false;\n}\n", f"  (void){bad_call};\n  return false;\n}}\n").replace(
+            "  return shc::ssh_key_line_start(b)", f"  (void){bad_call};\n  return shc::ssh_key_line_start(b)")
+        if not sniff_findings(name, planted):
+            errs.append(f"self-check: did not flag {bad_call} in the sniff of {name}")
+    # the four SSH and OpenPGP decoder headers are read by this gate, and a signature check or a key call planted in any
+    # of them is named: the decoders read signatures and never verify one, and no key is ever built (ADR-3010 D9)
+    for header in ("cert_ssh_blob.hpp", "cert_ssh.hpp", "cert_openpgp.hpp", "cert_keybox.hpp"):
+        if header not in SHARED_NAMES:
+            errs.append(f"self-check: {header} is not among the files this gate reads")
+        for bad in ("EVP_DigestVerifyFinal(ctx, sig, n);", "EVP_VerifyFinal(ctx, sig, n, key);", "EVP_PKEY_new();",
+                    "RSA_verify(t, d, n, s, sn, r);", "ECDSA_do_verify(d, n, sig, key);", "EVP_DigestVerify(ctx, s, n, d, m);"):
+            if not findings(header, f"void f() {{ {bad} }}\n"):
+                errs.append(f"self-check: did not flag {bad!r} planted in {header}")
+        if findings(header, "// EVP_DigestVerifyFinal is never called here\nvoid f() {}\n"):
+            errs.append(f"self-check: flagged a comment in {header}")
+    # the wipe order: the real shape is clean; a guard removed, declared after its refusal or declared twice is named
+    wipe_good = ("const auto process = [&](const std::string& name) -> bool {\n"
+                 "  rd::ReadResult sniff = rd::read_bounded(a, 0, b);\n"
+                 "  const WipeOnExit wipe_sniff{sniff.bytes};\n"
+                 "  if (stamp_refused(sniff.stamp)) return emit_gap(p, g);\n"
+                 "  rd::ReadResult read = read_whole();\n"
+                 "  const WipeOnExit wipe_read{read.bytes};\n"
+                 "  if (stamp_refused(f.stamp)) return emit_gap(p, g);\n"
+                 "};\nconst auto visit = [&](const std::string& dir) {};\n")
+    if wipe_findings(DISCOVER_FILE, wipe_good):
+        errs.append(f"self-check: flagged the good wipe order: {wipe_findings(DISCOVER_FILE, wipe_good)}")
+    if wipe_findings("elsewhere.hpp", "int x;"):
+        errs.append("self-check: wipe pin applied to a file it is not about")
+    if not wipe_findings(DISCOVER_FILE, "int unrelated;\n"):
+        errs.append("self-check: did not flag a missing process()")
+    wipe_bad = (
+        wipe_good.replace("  const WipeOnExit wipe_sniff{sniff.bytes};\n", ""),
+        wipe_good.replace("  const WipeOnExit wipe_read{read.bytes};\n", ""),
+        wipe_good.replace("  const WipeOnExit wipe_sniff{sniff.bytes};\n  if (stamp_refused(sniff.stamp)) return emit_gap(p, g);\n",
+                          "  if (stamp_refused(sniff.stamp)) return emit_gap(p, g);\n  const WipeOnExit wipe_sniff{sniff.bytes};\n"),
+        wipe_good.replace("  const WipeOnExit wipe_read{read.bytes};\n  if (stamp_refused(f.stamp)) return emit_gap(p, g);\n",
+                          "  if (stamp_refused(f.stamp)) return emit_gap(p, g);\n  const WipeOnExit wipe_read{read.bytes};\n"),
+        wipe_good.replace("  const WipeOnExit wipe_read{read.bytes};\n", "  const WipeOnExit wipe_read{read.bytes};\n  const WipeOnExit wipe_read{read.bytes};\n"),
+        wipe_good.replace("  const WipeOnExit wipe_sniff{sniff.bytes};", "  // const WipeOnExit wipe_sniff{sniff.bytes};"),
+        wipe_good.replace("rd::ReadResult sniff = ", "rd::ReadResult sniff2 = "),
+    )
+    for bad in wipe_bad:
+        if not wipe_findings(DISCOVER_FILE, bad):
+            errs.append(f"self-check: did not flag a mutated wipe order: {bad!r}")
+    provenance = ("// debian:trixie-slim@sha256:" + "a" * 64 + " GnuPG 2.4.7 OpenSSH_10.5p1\n")
+    if fixture_findings(provenance):
+        errs.append(f"self-check: flagged good fixture text: {fixture_findings(provenance)}")
+    for bad in (provenance + "// the secret key of x", provenance + "// private-keys-v1.d", provenance + "-----BEGIN PGP PRIVATE KEY BLOCK-----"):
+        if not fixture_findings(bad):
+            errs.append(f"self-check: did not flag fixture text {bad!r}")
+    if not fixture_findings("// nothing recorded\n"):
+        errs.append("self-check: did not flag fixtures with no provenance")
     return errs
 
 

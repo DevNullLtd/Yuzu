@@ -447,13 +447,15 @@ inline constexpr std::pair<std::string_view, std::string_view> kEkuNames[] = {
             p.value = h;
             break;
         }
-        case Rewrite::kind:
-            if (detail::lower(v) != "x509") {
+        case Rewrite::kind: {
+            const auto k = kind_from_name(detail::lower(v));
+            if (!k) {
                 out.error = "bad_value";
                 return out;
             }
-            p.value = "x509";
+            p.value = std::string(kind_name(*k));
             break;
+        }
         case Rewrite::key_present: {
             const std::string l = detail::lower(v);
             if (l == "true" || l == "present") p.value = "present";

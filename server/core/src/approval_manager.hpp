@@ -88,6 +88,14 @@ enum class ApprovalOrigin {
     /// so the consume commits or rolls back with the deploy itself. Its definition
     /// ids live under the reserved `guardian.` prefix (reserved_definition_id.hpp).
     kGuardianDeploy,
+    /// A file search job's approval (definition id `file_search_job.create`). Always an UNBOUND
+    /// ticket (`requires_bound_request` is false): it is spent once, by the surface, in the
+    /// request that creates the job, and then covers every slice of that one job's dispatches for
+    /// `approval_continuation::kCoverSeconds`, or until the approval's own lifetime ends,
+    /// whichever comes first (`covers_continuation`, asked by the job runner). It binds one
+    /// subject (the search, the device count and a digest of the device ids), not one request.
+    /// Never redeemable as, or by, any other surface.
+    kFileSearchJob,
     /// A stored value this build does not know — a row written by a newer
     /// binary, or a corrupted column. DISTINCT from kUnspecified because they
     /// are different FACTS ("declared nothing" vs. "this build cannot
@@ -856,8 +864,9 @@ public:
     /// is refused learns nothing about WHICH condition failed. An empty argument or an origin that
     /// names no concrete surface is `false` too. A store failure is an error, never `false`, so the
     /// caller can answer it as it answers any other store fault on the lookup (fail closed, retry).
-    /// One production caller, the MCP C8 cover arm; a second caller is a security decision (the
-    /// #1398 routed row).
+    /// Two production callers: the MCP C8 cover arm, and the file search job runner's cover
+    /// (`file_search_job_approval_covers`, for a job's tick: owner ruling 2026-12-07); a third
+    /// caller is a security decision (the #1398 routed row).
     [[nodiscard]] std::expected<bool, StoreReadError>
     covers_continuation(const std::string& id, const std::string& principal,
                         ApprovalOrigin expected_origin, const std::string& definition_id,

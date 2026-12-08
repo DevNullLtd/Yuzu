@@ -47,6 +47,7 @@
 
 #include "cert_corpus_fixtures.hpp"
 #include "certificates_keystore_fixtures.hpp"
+#include "cert_ssh_openpgp_fixtures.hpp"
 #include "certificates_operator_password_fixtures.hpp"
 #include "test_log_capture.hpp"
 
@@ -103,6 +104,10 @@ struct FakeTree {
     std::set<std::string> deny; ///< paths whose every read answers permission_denied
     std::map<std::string, std::size_t> deny_from_read; ///< path -> read number from which its reads answer permission_denied
     std::size_t chunk_limit = 1024 * 1024; ///< the most one call serves: the real reader's chunk size
+    std::map<std::string, std::uint64_t> owners;      ///< path -> the uid its stamp reports (absent: the stamp reports none)
+    std::map<std::string, std::uint64_t> link_counts; ///< path -> the hard-link count its stamp reports (absent: none)
+    std::map<std::string, std::uint64_t> dir_owners;  ///< directory -> the uid its listing reports (absent: none)
+    std::set<std::string> links;                      ///< file paths a listing types as a link
 
     [[nodiscard]] cd::FileLeg leg() {
         cd::FileLeg l;
@@ -123,10 +128,12 @@ struct FakeTree {
                     e.type = cd::fsw::DirEntry::Type::dir;
                 } else {
                     e.name = rest;
-                    e.type = cd::fsw::DirEntry::Type::file;
+                    e.type = links.contains(path) ? cd::fsw::DirEntry::Type::link : cd::fsw::DirEntry::Type::file;
                 }
                 r.entries.push_back(std::move(e));
             }
+            if (const auto o = dir_owners.find(dir); o != dir_owners.end())
+                r.owner = o->second;
             return r;
         };
         l.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
@@ -160,6 +167,10 @@ struct FakeTree {
             c.eof = n < max_bytes; // a short read: fewer bytes than asked
             c.stamp.size = it->second.size(); // the stamp never moves: only the content does
             c.stamp.mtime_s = 1;
+            if (const auto o = owners.find(path); o != owners.end())
+                c.stamp.owner = o->second;
+            if (const auto lk = link_counts.find(path); lk != link_counts.end())
+                c.stamp.links = lk->second;
             return c;
         };
         l.now = [] { return std::chrono::steady_clock::now(); };
@@ -227,7 +238,7 @@ TEST_CASE("scan request: source_kinds is a closed vocabulary per action, never a
 
 TEST_CASE("scan coverage: the reasons a keystore read can give are in the closed table", "[certificates_scan][kinds]") {
     for (const auto r : {"keystore_locked", "format_unsupported", "kdf_over_bound", "user_dir_unmeasured",
-                         "legacy_cipher_unavailable"})
+                         "legacy_cipher_unavailable", "owner_or_link_refused"})
         CHECK(cd::known_reason(r));
     CHECK_FALSE(cd::known_reason("keystore_locked "));
 }
@@ -740,9 +751,9 @@ TEST_CASE("scan sniff: only a certificate or PKCS#7 block at the start of a line
     // a key block first and a certificate later is a hit (the certificate is there to read)
     CHECK(scan::sniff_hit("-----BEGIN PRIVATE KEY-----\nbody\n-----END PRIVATE KEY-----\n-----BEGIN CERTIFICATE-----\nMIIB\n"));
     // a DER hit needs a SEQUENCE with a length byte a DER object can have: indefinite or one to four length bytes
-    for (const unsigned char len : {0x80, 0x81, 0x82, 0x83, 0x84})
+    for (const int len : {0x80, 0x81, 0x82, 0x83, 0x84})
         CHECK(scan::sniff_hit(std::string("\x30") + static_cast<char>(len) + "\x01\x02"));
-    for (const unsigned char len : {0x00, 0x05, 0x7f, 0x85, 0x86, 0xff})
+    for (const int len : {0x00, 0x05, 0x7f, 0x85, 0x86, 0xff})
         CHECK_FALSE(scan::sniff_hit(std::string("\x30") + static_cast<char>(len) + "\x01\x02"));
 }
 
@@ -1176,12 +1187,31 @@ TEST_CASE("scan roots: the local users of a passwd text, capped, filtered and co
         exact += "u" + std::to_string(i) + ":x:" + std::to_string(2000 + i) + ":1::/home/u" + std::to_string(i) + ":/bin/sh\n";
     CHECK_FALSE(scan::local_user_homes(exact).truncated);
     // each user gets the four browser and NSS directories, carrying the user's name; the machine roots carry none
-    const auto roots = scan::linux_roots({{"alice", "/home/alice"}});
-    CHECK(roots.size() == scan::kLinuxRoots.size() + 4);
-    CHECK(roots.back().path == "/home/alice/.thunderbird");
-    CHECK(roots.back().depth == 2);
-    CHECK(roots.back().user == "alice");
+    const auto roots = scan::linux_roots({{"alice", "/home/alice", 1000}});
+    CHECK(roots.size() == scan::kLinuxRoots.size() + scan::kLinuxUserRoots.size() + scan::kLinuxUserKeyRoots.size());
+    const auto& thunderbird = roots[roots.size() - 3];
+    CHECK(thunderbird.path == "/home/alice/.thunderbird");
+    CHECK(thunderbird.depth == 2);
+    CHECK(thunderbird.user == "alice");
     CHECK(roots.front().user.empty());
+    // the browser and NSS roots carry no owner rule; the key directories carry the account's uid and are read by name
+    for (const auto& r : roots) {
+        const bool key_dir = r.path == "/home/alice/.ssh" || r.path == "/home/alice/.gnupg";
+        CHECK(r.owner.has_value() == key_dir);
+        CHECK(static_cast<bool>(r.admit) == key_dir);
+        if (key_dir) {
+            CHECK(*r.owner == 1000);
+            CHECK(r.user == "alice");
+            CHECK(r.depth == 1);
+        }
+    }
+    CHECK(roots[roots.size() - 2].key_sibling); // .ssh asks for the presence answer
+    CHECK_FALSE(roots.back().key_sibling);      // .gnupg does not
+    // two accounts that share a home keep the first line's uid, as they keep its name
+    const auto shared = scan::local_user_homes("first:x:1001:1::/home/shared:/bin/sh\nsecond:x:1002:1::/home/shared:/bin/sh\n");
+    REQUIRE(shared.users.size() == 1);
+    CHECK(shared.users[0].name == "first");
+    CHECK(shared.users[0].uid == 1001);
 }
 
 TEST_CASE("scan roots: a per-user root's rows carry the account name, a machine root's carry none",
@@ -1238,9 +1268,7 @@ Slice run_slice_rows(std::vector<cd::Source> plan, const cd::Request& req, std::
     env.key.fill(0x42);
     env.slice_bytes = slice_bytes;
     env.tail_reserve = tail_reserve;
-    env.decode = [](std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
-        return yuzu::certificates_x509::decode_x509(der, as_of);
-    };
+    env.decode = yuzu::certificates_ssh_openpgp::decode_object;
     Slice out;
     const auto result = cd::run_slice(env, [&](std::string_view row) { out.rows.emplace_back(row); });
     out.exit_code = result.exit_code;
@@ -1541,6 +1569,74 @@ TEST_CASE("scan roots: the per-user profiles row is one definition, in the close
     CHECK(cd::known_reason(chunk.failure.reason));
 }
 
+// ---- SSH public keys, OpenPGP public keyrings and GnuPG keyboxes ----
+//
+// MUTATION NOTES for the cases below and the cases that follow them (each guard was removed in turn and a named case
+// went red): the kind passed to the decoder and the kind carried by a file object ("the driver hands each object's
+// kind", "scan parser"); the needs_whole_file erase ("scan whole file"); the owner test, its root arm, the link test and
+// the absent owner (`stamp_refused`: "a file that neither root nor the account owns, or with another link" and the
+// keybox case); the same test
+// before a sniff hit ("the owner and link rule is applied before a sniff"); the presence listing's error, truncation
+// and file-type tests ("a public key beside its private key file says present"); the `-cert.pub` sibling name; the
+// secring.gpg skip in `candidate` and in `keyring_dir_admit`; the SSH arm of the sniff; the secret-packet and secret-blob
+// returns of the parsers; the unknown-type and walk_budget gaps of the SSH parser; the by-name `unsupported` answer; and
+// each of the four name-only admit rules; `fr.owner = root.owner` in scan_source ("scan_source gives a dedicated root the
+// owner it checks"); the key-directory rule of a root with no admit rule (`FileRoot::key_dir`: the name-only admit, the rule's parser
+// and presence answer, the owner of the CONTAINING directory, an unknown or failed directory listing refusing before any
+// read, and the outermost key-directory component deciding: "a key directory under a general root is read by file name
+// only"); the directory a dedicated root reads left to it (`ScanRoot::left_to`, `FileRoot::skip_dir`, `at_or_below`: "a
+// home under a general root is read once" and "left to a dedicated root on a component boundary"); the key-file parser chosen by a root's admit rule ("a keybox with a header and
+// no key blob"); a keybox that frames whole with no key blob saying nothing; the hash id and the MPI count refusals at
+// file level ("an OpenPGP signature hash outside the table"); the kind filter's mapping ("a filtered scan returns only the
+// SSH certificate by principal"); and each arm of `key_source` ("no leg"). The wipe order of a refused file's buffers is
+// pinned on the source text by tests/test_certificates_no_key_material.py, which plants each defect.
+
+namespace {
+
+namespace sfx = yuzu::test::ssh_openpgp_fixtures;
+
+std::string text_of(std::span<const unsigned char> b) {
+    return std::string(reinterpret_cast<const char*>(b.data()), b.size());
+}
+
+std::vector<std::string> prop_values(const cd::Item& item, std::string_view key) {
+    std::vector<std::string> out;
+    for (const auto& p : item.occ.props)
+        if (p.key == key)
+            out.push_back(p.value);
+    return out;
+}
+
+std::string key_line_of(std::string_view name) {
+    for (const auto& k : sfx::kSshKeys)
+        if (k.name == name)
+            return std::string(k.line);
+    FAIL("no such fixture");
+    return {};
+}
+
+/// A key line of a type the table does not know (ssh-dss) whose blob leads with its own name.
+std::string dss_line() {
+    std::string blob;
+    for (const std::string_view s : {std::string_view("ssh-dss"), std::string_view("p")}) {
+        const auto n = static_cast<std::uint32_t>(s.size());
+        for (int i = 3; i >= 0; --i)
+            blob += static_cast<char>((n >> (8 * i)) & 0xFF);
+        blob += s;
+    }
+    return "ssh-dss " + yuzu::shared::base64_encode(blob) + " c";
+}
+
+bool has_gap(const Walked& w, std::string_view state, std::string_view reason) {
+    return std::ranges::any_of(w.gaps, [&](const cd::SourceStatus& g) { return g.state == state && g.reason == reason; });
+}
+
+Walked scan_walk(FakeTree& tree, const std::string& root = "/r") {
+    return walk_all(scan::scan_source({root, 2}, tree.leg(), nullptr).read);
+}
+
+} // namespace
+
 // ---- the operator password through the scan source ----
 
 namespace {
@@ -1596,6 +1692,459 @@ cd::Source source_of(cd::FileRoot root, FakeTree& tree) {
 
 } // namespace
 
+TEST_CASE("scan candidates: the SSH names are read by name, the key extensions are sniffed, secring.gpg is never opened",
+          "[certificates_scan][candidates][ssh][openpgp]") {
+    using A = cd::Admit;
+    for (const char* name : {"authorized_keys", "authorized_keys2", "administrators_authorized_keys", "known_hosts", "ssh_known_hosts",
+                             "AUTHORIZED_KEYS", "Known_Hosts"})
+        CHECK(scan::candidate(name) == A::read);
+    for (const char* name : {"id_ed25519.pub", "x.gpg", "x.pgp", "x.asc", "pubring.kbx", "trustedkeys.gpg", "X.PUB"})
+        CHECK(scan::candidate(name) == A::sniff);
+    for (const char* name : {"secring.gpg", "SECRING.GPG", "x.ppk", "x.key"})
+        CHECK(scan::candidate(name) == A::skip);
+    CHECK(scan::kUnsupportedExtensions.size() == 4); // .kbx is read, not unsupported
+    // secring.gpg never reaches the reader, whatever it holds
+    FakeTree tree;
+    tree.files["/r/secring.gpg"] = text_of(sfx::kAlice.binary);
+    tree.files["/r/server.ppk"] = text_of(sfx::kAlice.binary);
+    const Walked w = scan_walk(tree);
+    CHECK(w.items.empty());
+    CHECK(tree.reads.empty());
+}
+
+TEST_CASE("scan sniff: SSH key lines, armored public keys, binary keyrings and keyboxes are hits; private markers are not",
+          "[certificates_scan][sniff][ssh][openpgp]") {
+    CHECK(scan::sniff_hit(key_line_of("ed25519") + "\n"));
+    CHECK(scan::sniff_hit(dss_line() + "\n")); // a recognisable key of an unknown type is a hit: it is then format_unsupported
+    CHECK(scan::sniff_hit(std::string(sfx::kAlice.armored)));
+    CHECK(scan::sniff_hit(text_of(sfx::kAlice.binary)));
+    CHECK(scan::sniff_hit(text_of(sfx::kKeyboxTwoKeys.binary)));
+    CHECK(scan::sniff_magic(text_of(sfx::kKeyboxTwoKeys.binary)) == scan::Magic::keybox);
+    CHECK(scan::sniff_magic(text_of(sfx::kAlice.binary)) == scan::Magic::openpgp);
+    CHECK(scan::sniff_magic(key_line_of("ecdsa_256") + "\n") == scan::Magic::ssh);
+    // a private key marker, a secret keyring header and an armored block of another label are no hit
+    CHECK_FALSE(scan::sniff_hit("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEA\n-----END OPENSSH PRIVATE KEY-----\n"));
+    CHECK_FALSE(scan::sniff_hit("-----BEGIN PGP MESSAGE-----\n\nQUJD\n-----END PGP MESSAGE-----\n"));
+    CHECK_FALSE(scan::sniff_hit("-----BEGIN PGP SIGNATURE-----\n\nQUJD\n-----END PGP SIGNATURE-----\n"));
+    const sfx::builder::Bytes secret = sfx::builder::packet(5, sfx::builder::Bytes(40, 's'));
+    CHECK_FALSE(scan::sniff_hit(std::string(secret.begin(), secret.end())));
+    CHECK(scan::sniff_magic("plain prose with ssh-ed25519 in it\n") == scan::Magic::none);
+}
+
+TEST_CASE("scan sniff: a file whose only content is a private key marker or a secret keyring header is read once and never whole",
+          "[certificates_scan][sniff][ssh][openpgp]") {
+    FakeTree tree;
+    tree.files["/r/id_ed25519"] = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEA\n-----END OPENSSH PRIVATE KEY-----\n";
+    const sfx::builder::Bytes secret = sfx::builder::packet(5, sfx::builder::Bytes(40, 's'));
+    tree.files["/r/old.gpg"] = std::string(secret.begin(), secret.end());
+    tree.files["/r/key.pub"] = key_line_of("ed25519") + "\n"; // the positive control: a hit is read again from offset 0
+    const Walked w = scan_walk(tree);
+    CHECK(w.items.size() == 1);
+    CHECK(tree.reads["/r/id_ed25519"] == 1);
+    CHECK(tree.reads["/r/old.gpg"] == 1);
+    CHECK(tree.reads["/r/key.pub"] == 2); // the sniff, then the whole read
+}
+
+TEST_CASE("scan parser: authorized_keys, known_hosts and a .pub give objects of their kind and format",
+          "[certificates_scan][parser][ssh]") {
+    FakeTree tree;
+    tree.files["/r/authorized_keys"] = "command=\"/bin/true\",no-pty " + key_line_of("ed25519") + "\n";
+    tree.files["/r/known_hosts"] = "host.example.org " + key_line_of("ecdsa_256") + "\n";
+    tree.files["/r/user.pub"] = std::string(sfx::kSshCerts[0].line) + "\n";
+    const Walked w = scan_walk(tree);
+    REQUIRE(w.items.size() == 3);
+    CHECK(w.gaps.empty());
+    std::map<std::string, const cd::Item*> by_path;
+    for (const auto& i : w.items)
+        by_path[i.occ.store_or_path] = &i;
+    CHECK(by_path["/r/authorized_keys"]->kind == sc::Kind::ssh_key);
+    CHECK(prop_values(*by_path["/r/authorized_keys"], "container.format") == std::vector<std::string>{"ssh_authorized_keys"});
+    CHECK(prop_values(*by_path["/r/authorized_keys"], "ssh.line.option") == std::vector<std::string>{"command", "no-pty"});
+    CHECK(prop_values(*by_path["/r/known_hosts"], "container.format") == std::vector<std::string>{"ssh_known_hosts"});
+    CHECK(prop_values(*by_path["/r/known_hosts"], "ssh.known_hosts.host_count") == std::vector<std::string>{"1"});
+    CHECK(by_path["/r/user.pub"]->kind == sc::Kind::ssh_cert);
+    CHECK(prop_values(*by_path["/r/user.pub"], "container.format") == std::vector<std::string>{"ssh_public_key"});
+    // the bytes of an object are the decoded blob, never the line
+    for (const auto& i : w.items)
+        CHECK(i.id == sc::object_id({i.bytes.data(), i.bytes.size()}));
+}
+
+TEST_CASE("scan parser: a refused line makes the root partial and the good lines are still delivered",
+          "[certificates_scan][parser][ssh]") {
+    FakeTree tree;
+    tree.files["/r/authorized_keys"] = key_line_of("ed25519") + "\nthis is not a key line\n" + key_line_of("ecdsa_256") + "\n";
+    tree.files["/r/known_hosts"] = "h.example.org " + dss_line() + "\n";
+    const Walked w = scan_walk(tree);
+    CHECK(w.items.size() == 2);
+    CHECK(has_gap(w, "partial", "unreadable_file"));
+    // an unknown key type (a line that names its own type) is format_unsupported
+    FakeTree dss;
+    dss.files["/r/x.pub"] = dss_line() + "\n";
+    const Walked d = scan_walk(dss);
+    CHECK(d.items.empty());
+    CHECK(has_gap(d, "partial", "format_unsupported"));
+    // the same line in a file reached by the sniff: the sniff hits on the text of the line and the parser then says why
+    FakeTree sniffed;
+    sniffed.files["/r/keys.txt"] = "# old keys\n" + dss_line() + "\n";
+    const Walked s = scan_walk(sniffed);
+    CHECK(s.items.empty());
+    CHECK(has_gap(s, "partial", "format_unsupported"));
+}
+
+TEST_CASE("scan parser: a .txt and an extensionless file of bare key lines reached by the sniff give ssh_key objects",
+          "[certificates_scan][parser][ssh]") {
+    FakeTree tree;
+    tree.files["/r/keys.txt"] = "# my keys\n" + key_line_of("ed25519") + "\n";
+    tree.files["/r/KEYS"] = key_line_of("rsa_3072") + "\n";
+    const Walked w = scan_walk(tree);
+    REQUIRE(w.items.size() == 2);
+    for (const auto& i : w.items) {
+        CHECK(i.kind == sc::Kind::ssh_key);
+        CHECK(prop_values(i, "container.format") == std::vector<std::string>{"ssh_public_key"});
+    }
+    CHECK(w.gaps.empty());
+}
+
+TEST_CASE("scan parser: an OpenPGP keyring, binary or armored, gives certificates in order with offsets and indexes",
+          "[certificates_scan][parser][openpgp]") {
+    FakeTree tree;
+    tree.files["/r/ring.gpg"] = text_of(sfx::kAlice.binary) + text_of(sfx::kBob.binary);
+    tree.files["/r/export.asc"] = std::string(sfx::kCarol.armored) + std::string(sfx::kBob.armored);
+    const Walked w = scan_walk(tree);
+    REQUIRE(w.items.size() == 4);
+    CHECK(w.gaps.empty());
+    for (const auto& i : w.items) {
+        CHECK(i.kind == sc::Kind::openpgp);
+        CHECK(prop_values(i, "container.format") == std::vector<std::string>{"openpgp"});
+    }
+    // binary: the offset is the file offset of the certificate's first packet; armored: none
+    const auto& ring = w.items[2]; // /r/ring.gpg sorts after export.asc
+    CHECK(ring.occ.store_or_path == "/r/ring.gpg");
+    CHECK(w.items[0].occ.store_or_path == "/r/export.asc");
+    CHECK_FALSE(w.items[0].occ.offset.has_value());
+    CHECK(w.items[3].occ.offset == sfx::kAlice.binary.size());
+}
+
+TEST_CASE("scan parser: a secret packet in any stream of an OpenPGP file gives no object from it",
+          "[certificates_scan][parser][openpgp]") {
+    // CONSTRUCTED: a tag 5 packet of filler stands for a secret key; no key material of any kind is here
+    const sfx::builder::Bytes secret = sfx::builder::packet(5, sfx::builder::Bytes(20, 's'));
+    const std::string secret_text(secret.begin(), secret.end());
+    FakeTree tree;
+    tree.files["/r/a.gpg"] = text_of(sfx::kAlice.binary) + secret_text;
+    const Walked w = scan_walk(tree);
+    CHECK(w.items.empty());
+    CHECK(has_gap(w, "partial", "format_unsupported"));
+    // in an armored file with two public blocks, a secret packet in the SECOND takes the first block's objects too
+    const std::string secret_block = [&] {
+        std::string body = yuzu::shared::base64_encode(text_of(sfx::kBob.binary) + secret_text);
+        std::string out = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n";
+        for (std::size_t i = 0; i < body.size(); i += 64)
+            out += body.substr(i, 64) + "\n";
+        return out + "-----END PGP PUBLIC KEY BLOCK-----\n";
+    }();
+    FakeTree two;
+    two.files["/r/b.asc"] = std::string(sfx::kAlice.armored) + secret_block;
+    const Walked b = scan_walk(two);
+    CHECK(b.items.empty());
+    CHECK(has_gap(b, "partial", "format_unsupported"));
+}
+
+TEST_CASE("scan parser: an OpenPGP signature hash outside the table is format_unsupported and a padded MPI is unreadable_file",
+          "[certificates_scan][parser][openpgp]") {
+    // CONSTRUCTED over filler key material
+    namespace bld = sfx::builder;
+    constexpr std::uint32_t kCreated = 1700000000;
+    const bld::Bytes uid = bld::packet(13, bld::Bytes{'Z', 'e', 'd'});
+    const auto stream_of = [&](bld::Bytes key_body, unsigned hash) {
+        const bld::Bytes sig = bld::packet(2, bld::sig_body(0x13, bld::sp_created(kCreated), bld::Bytes{}, hash));
+        const bld::Bytes all = bld::cat({bld::packet(6, key_body), uid, sig});
+        return std::string(all.begin(), all.end());
+    };
+    const auto walk_one = [&](const std::string& bytes) {
+        FakeTree tree;
+        tree.files["/r/a.gpg"] = bytes;
+        return scan_walk(tree);
+    };
+
+    const Walked control = walk_one(stream_of(bld::rsa_key_body(kCreated), 8));
+    CHECK(control.items.size() == 1);
+    CHECK_FALSE(has_gap(control, "partial", "format_unsupported"));
+    CHECK_FALSE(has_gap(control, "partial", "unreadable_file"));
+
+    const Walked unknown_hash = walk_one(stream_of(bld::rsa_key_body(kCreated), 255));
+    CHECK(unknown_hash.items.empty());
+    CHECK(has_gap(unknown_hash, "partial", "format_unsupported"));
+    CHECK_FALSE(has_gap(unknown_hash, "partial", "unreadable_file"));
+
+    bld::Bytes padded = bld::rsa_key_body(kCreated);
+    padded[8] = 0x00; // the first octet of n: the count 1024 includes a zero octet
+    const Walked padded_n = walk_one(stream_of(padded, 8));
+    CHECK(padded_n.items.empty());
+    CHECK(has_gap(padded_n, "partial", "unreadable_file"));
+}
+
+TEST_CASE("scan parser: the de-armor buffer and the file buffer are zero after an OpenPGP parse", "[certificates_scan][wipe][openpgp]") {
+    const auto all_zero = [](const std::string& s) { return std::ranges::all_of(s, [](char c) { return c == '\0'; }); };
+    std::string bytes(sfx::kAlice.armored);
+    REQUIRE_FALSE(all_zero(bytes));
+    std::string scratch;
+    const auto parsed = cd::parse_and_wipe(
+        [&scratch](const std::string&, std::string& b) {
+            return yuzu::certificates_ssh_openpgp::parse_openpgp_file(b, false, scratch);
+        },
+        "k.asc", bytes);
+    CHECK(parsed.objects.size() == 1);
+    CHECK_FALSE(scratch.empty());
+    CHECK(all_zero(scratch));
+    CHECK(all_zero(bytes));
+}
+
+TEST_CASE("scan parser: an armored block that opens with a marker packet is read, and a private key under an admitted name emits nothing",
+          "[certificates_scan][openpgp][ssh]") {
+    // CONSTRUCTED: the binary export of Alice's key behind a tag 10 marker packet, armored without a CRC line
+    const std::string alice(reinterpret_cast<const char*>(sfx::kAlice.binary.data()), sfx::kAlice.binary.size());
+    const std::string marker{'\xCA', '\x03', 'P', 'G', 'P'};
+    const std::string b64 = yuzu::shared::base64_encode(marker + alice);
+    std::string armored = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n";
+    for (std::size_t at = 0; at < b64.size(); at += 64)
+        armored += b64.substr(at, 64) + "\n";
+    armored += "-----END PGP PUBLIC KEY BLOCK-----\n";
+    std::string scratch;
+    const auto parsed = yuzu::certificates_ssh_openpgp::parse_openpgp_file(armored, false, scratch);
+    CHECK(parsed.objects.size() == 1);
+    CHECK(parsed.gaps.empty());
+    // a private key saved as `x.pub` is read whole and run through the line grammar: no object, no row text
+    std::string private_key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n-----END OPENSSH PRIVATE KEY-----\n";
+    const auto by_name = yuzu::certificates_ssh_openpgp::parse_key_file("x.pub", private_key, yuzu::certificates_ssh_openpgp::KeyFormat::ssh, true);
+    CHECK(by_name.objects.empty());
+}
+
+TEST_CASE("scan whole file: an object that needs the whole file is not delivered from a read cut at the window",
+          "[certificates_scan][whole_file]") {
+    FakeTree tree;
+    // a window of bytes and one over: the fake parser yields a marked object and an unmarked one from each
+    const std::string cut(static_cast<std::size_t>(cd::kFileWindowBytes) + 1, 'x');
+    const std::string whole(1024, 'x');
+    tree.files["/r/cut.dat"] = cut;
+    tree.files["/r/whole.dat"] = whole;
+    cd::FileRoot root = root_over("/r");
+    root.parse = [](const std::string&, std::string&) {
+        cd::ParsedFile p;
+        for (const bool marked : {true, false}) {
+            cd::FileObject o;
+            o.der = {0x01, 0x02, static_cast<unsigned char>(marked ? 1 : 2)};
+            o.needs_whole_file = marked;
+            p.objects.push_back(std::move(o));
+        }
+        return p;
+    };
+    root.admit = [](const std::string&) { return cd::Admit::read; };
+    const Walked w = walk_all(cd::file_reader(std::move(root), tree.leg()));
+    std::map<std::string, std::size_t> per_file;
+    for (const auto& i : w.items)
+        ++per_file[i.occ.store_or_path];
+    CHECK(per_file["/r/whole.dat"] == 2); // a file read whole delivers both
+    CHECK(per_file["/r/cut.dat"] == 1);   // the cut read delivers only the unmarked one
+    CHECK(has_gap(w, "partial", "walk_budget"));
+}
+
+TEST_CASE("scan rows: no row holds a comment, an option value, a host name, a salt or a hash of the seeded files",
+          "[certificates_scan][rows][ssh]") {
+    FakeTree tree;
+    tree.files["/r/authorized_keys"] =
+        "command=\"/opt/secret-script --token=hunter2\",from=\"203.0.113.9\" " + key_line_of("ed25519") + " alice@private-laptop\n";
+    tree.files["/r/known_hosts"] = "|1|c2FsdHNhbHRzYWx0c2FsdA==|aGFzaGhhc2hoYXNoaGFzaA== " + key_line_of("ecdsa_256") + "\n" +
+                                   "internal-db.example.org,10.9.8.7 " + key_line_of("rsa_3072") + "\n";
+    const auto req = request_with({}, cd::kScanSourceKinds);
+    const Slice s = run_slice_rows(one_root(tree), req);
+    REQUIRE(s.exit_code == 0);
+    for (const char* secret : {"secret-script", "hunter2", "203.0.113.9", "private-laptop", "c2FsdH", "aGFzaG", "internal-db", "10.9.8.7",
+                               "fixture@example.org"})
+        CHECK_FALSE(any_row_has(s, secret));
+    CHECK(any_row_has(s, "|ssh_key|ok|"));
+    CHECK(any_row_has(s, "ssh.known_hosts.host_count"));
+    CHECK(any_row_has(s, "ssh.line.option"));
+}
+
+TEST_CASE("scan acceptance: a filtered scan returns only the SSH certificate by principal and only the OpenPGP key by user id",
+          "[certificates_scan][ssh][openpgp][acceptance]") {
+    FakeTree tree;
+    tree.files["/r/user.pub"] = std::string(sfx::kSshCerts[0].line) + "\n";                 // principals alice, bob
+    tree.files["/r/host.pub"] = std::string(sfx::kSshCerts[1].line) + "\n";                 // principals web01.example.org, web02.example.org
+    tree.files["/r/alice.gpg"] = text_of(sfx::kAlice.binary);                                 // alice@example.org
+    tree.files["/r/bob.gpg"] = text_of(sfx::kBob.binary);                                     // bob@example.org
+    tree.files["/r/ca.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));                           // an X.509 certificate beside them
+    tree.files["/r/plain.pub"] = key_line_of("ed25519") + "\n";                              // one plain SSH key, no certificate
+    const auto count_cert_rows = [&](const Slice& s) {
+        return std::ranges::count_if(s.rows, [](const std::string& r) { return r.starts_with("cert|"); });
+    };
+    {
+        const Slice s = run_slice_rows(one_root(tree), request_with({{"where", "ssh.principal eq alice"}}, cd::kScanSourceKinds));
+        REQUIRE(s.exit_code == 0);
+        CHECK(count_cert_rows(s) == 1);
+        CHECK(any_row_has(s, "alice-laptop"));
+        CHECK_FALSE(any_row_has(s, "web01-host"));
+        CHECK(std::ranges::any_of(s.rows, [](const std::string& r) { return r.starts_with("coverage|"); }));
+        CHECK(s.trailer.starts_with("discover|ok|"));
+    }
+    {
+        const Slice s = run_slice_rows(one_root(tree), request_with({{"where", "openpgp.user_id contains alice@example.org"}}, cd::kScanSourceKinds));
+        REQUIRE(s.exit_code == 0);
+        CHECK(count_cert_rows(s) == 1);
+        CHECK(any_row_has(s, "Alice Example"));
+        CHECK_FALSE(any_row_has(s, "Bob Example"));
+    }
+    {
+        const Slice s = run_slice_rows(one_root(tree), request_with({{"kind", "ssh_cert"}}, cd::kScanSourceKinds));
+        CHECK(count_cert_rows(s) == 2);
+        for (const auto& r : s.rows)
+            if (r.starts_with("cert|"))
+                CHECK(r.find("|ssh_cert|") != std::string::npos);
+    }
+    {
+        // the plain key is the only ssh_key object: the kind filter keeps it and nothing of another kind
+        const Slice s = run_slice_rows(one_root(tree), request_with({{"kind", "ssh_key"}}, cd::kScanSourceKinds));
+        CHECK(count_cert_rows(s) == 1);
+        for (const auto& r : s.rows)
+            if (r.starts_with("cert|"))
+                CHECK(r.find("|ssh_key|") != std::string::npos);
+    }
+    {
+        const Slice s = run_slice_rows(one_root(tree), request_with({{"kind", "openpgp"}}, cd::kScanSourceKinds));
+        CHECK(count_cert_rows(s) == 2);
+    }
+    {
+        const Slice s = run_slice_rows(one_root(tree), request_with({{"kind", "x509"}}, cd::kScanSourceKinds));
+        CHECK(count_cert_rows(s) == 1);
+    }
+}
+
+TEST_CASE("scan parser: a pubring.kbx gives OpenPGP objects; an X.509 blob, a secret blob and a cut file are told apart",
+          "[certificates_scan][parser][openpgp][keybox]") {
+    {
+        FakeTree tree;
+        tree.files["/r/pubring.kbx"] = text_of(sfx::kKeyboxTwoKeys.binary);
+        const Walked w = scan_walk(tree);
+        REQUIRE(w.items.size() == 2);
+        CHECK(w.gaps.empty());
+        for (const auto& i : w.items) {
+            CHECK(i.kind == sc::Kind::openpgp);
+            CHECK(prop_values(i, "container.format") == std::vector<std::string>{"gnupg_keybox"});
+        }
+    }
+    { // an X.509 blob: counted format_unsupported, the OpenPGP object still delivered
+        FakeTree tree;
+        tree.files["/r/pubring.kbx"] = text_of(sfx::kKeyboxWithX509.binary);
+        const Walked w = scan_walk(tree);
+        CHECK(w.items.size() == 1);
+        CHECK(has_gap(w, "partial", "format_unsupported"));
+    }
+    { // a blob flagged secret: no object from the file
+        std::string kbx = text_of(sfx::kKeyboxTwoKeys.binary);
+        kbx[32 + 7] = static_cast<char>(kbx[32 + 7] | 1); // flags bit 0 of the first OpenPGP blob
+        FakeTree tree;
+        tree.files["/r/pubring.kbx"] = kbx;
+        const Walked w = scan_walk(tree);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "format_unsupported"));
+    }
+    { // a keybox larger than the read window yields no object, and the root says why
+        std::string kbx = text_of(sfx::kKeyboxTwoKeys.binary);
+        kbx.append(static_cast<std::size_t>(cd::kFileWindowBytes), '\0');
+        FakeTree tree;
+        tree.files["/r/pubring.kbx"] = kbx;
+        const Walked w = scan_walk(tree);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "walk_budget"));
+    }
+}
+
+TEST_CASE("scan parser: a known_hosts with more lines than a container may deliver is partial with walk_budget",
+          "[certificates_scan][parser][ssh]") {
+    std::string text;
+    const std::string line = "h.example.org " + key_line_of("ed25519") + "\n";
+    for (std::size_t i = 0; i < cd::kMaxCertsPerContainer + 5; ++i)
+        text += line;
+    std::string bytes = text;
+    const auto parsed = yuzu::certificates_ssh_openpgp::parse_key_file("known_hosts", bytes, yuzu::certificates_ssh_openpgp::KeyFormat::ssh, false);
+    CHECK(parsed.objects.size() == cd::kMaxCertsPerContainer);
+    REQUIRE(parsed.gaps.size() == 1);
+    CHECK(parsed.gaps[0].reason == "walk_budget");
+}
+
+TEST_CASE("scan parser: a by-name key file that holds no key and is not blank is unsupported; a sniff miss says nothing",
+          "[certificates_scan][parser][ssh][openpgp]") {
+    namespace k = yuzu::certificates_ssh_openpgp;
+    std::string prose = "this file holds words\nand no keys\n";
+    const auto by_name = k::parse_key_file("x.pub", prose, k::KeyFormat::ssh, true);
+    CHECK(by_name.objects.empty());
+    REQUIRE(by_name.gaps.size() == 1);
+    CHECK(by_name.gaps[0].state == "unsupported");
+    CHECK(by_name.gaps[0].reason == "format_unsupported");
+    std::string again = prose;
+    const auto sniffed = k::parse_key_file("x.pub", again, k::KeyFormat::ssh, false);
+    CHECK(sniffed.objects.empty());
+    CHECK(sniffed.gaps.empty());
+    std::string blank = "  \n\n";
+    CHECK(k::parse_key_file("x.pub", blank, k::KeyFormat::ssh, true).gaps.empty());
+    std::string garbage = "not a keyring at all";
+    const auto pgp = k::parse_key_file("pubring.gpg", garbage, k::KeyFormat::openpgp, true);
+    REQUIRE(pgp.gaps.size() == 1);
+    CHECK(pgp.gaps[0].state == "unsupported");
+    std::string pgp_again = garbage;
+    CHECK(k::parse_key_file("pubring.gpg", pgp_again, k::KeyFormat::openpgp, false).gaps.empty());
+}
+
+// ---- the per-user key directories (ADR-0070 D8) ----
+
+namespace {
+
+constexpr std::uint64_t kAliceUid = 1000;
+constexpr std::uint64_t kBobUid = 2000; ///< another account: neither root nor the owner of the home
+
+const scan::ScanRoot kSshRoot{"/home/alice/.ssh", 1, "alice", yuzu::certificates_ssh_openpgp::ssh_user_dir_admit, true, 1000};
+const scan::ScanRoot kGnupgRoot{"/home/alice/.gnupg", 1, "alice", yuzu::certificates_ssh_openpgp::gnupg_dir_admit, false, 1000};
+
+/// Marks a file's stamp as the account's own, with one link.
+void own(FakeTree& tree, const std::string& path, std::uint64_t uid = 1000, std::uint64_t links = 1) {
+    tree.owners[path] = uid;
+    tree.link_counts[path] = links;
+}
+
+/// Marks a directory's listing as owned by `uid`.
+void own_dir(FakeTree& tree, const std::string& dir, std::uint64_t uid) {
+    tree.dir_owners[dir] = uid;
+}
+
+/// The same root as the shell builds it, with a counting parser, so a refusal can be seen to happen BEFORE the parser.
+cd::Source counted_source(const scan::ScanRoot& root, FakeTree& tree, std::size_t& parser_calls) {
+    cd::FileRoot fr;
+    fr.id = "scan:" + root.path;
+    fr.kind = "file";
+    fr.root = root.path;
+    fr.store_id = root.path;
+    const auto real = yuzu::certificates_ssh_openpgp::key_dir_parser();
+    fr.parse = [&parser_calls, real](const std::string& name, std::string& bytes) {
+        ++parser_calls;
+        return real(name, bytes);
+    };
+    fr.depth = root.depth;
+    fr.user = root.user;
+    fr.admit = root.admit;
+    fr.owner = root.owner;
+    if (root.key_sibling)
+        fr.key_sibling = yuzu::certificates_ssh_openpgp::ssh_key_sibling;
+    fr.verify_multi_chunk = true;
+    cd::Source s;
+    s.id = fr.id;
+    s.kind = fr.kind;
+    s.read = cd::file_reader(std::move(fr), tree.leg());
+    return s;
+}
+
+} // namespace
+
 TEST_CASE("scan passwords: the delivered password reaches every keystore reader, each file's own occurrence says so",
           "[certificates_scan][passwords]") {
     FakeTree tree;
@@ -1646,7 +2195,9 @@ TEST_CASE("scan passwords: a per-user root is scanned without the delivered pass
             CHECK(any_row_has(with, "operator_password")); // a machine root opens it with the delivered password
         } else {
             CHECK_FALSE(any_row_has(with, "operator_password"));
-            CHECK(has_coverage(coverage_of(with), "partial", "keystore_locked")); // and the file stays locked
+            // a root with an admit rule (a per-user .ssh or .gnupg) reads key files by name and opens no keystore
+            if (!root.admit)
+                CHECK(has_coverage(coverage_of(with), "partial", "keystore_locked")); // and the file stays locked
         }
     }
 }
@@ -1766,9 +2317,7 @@ TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs the exce
                 return plan;
             };
             env.key.fill(0x42);
-            env.decode = [](std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
-                return yuzu::certificates_x509::decode_x509(der, as_of);
-            };
+            env.decode = yuzu::certificates_ssh_openpgp::decode_object;
             return cd::run_slice(env, [&](std::string_view row) {
                        if (row.starts_with("discover|"))
                            throw std::runtime_error(kMarker);
@@ -1872,6 +2421,648 @@ Rotation rotate(const char* first_password, const char* second_password) {
 
 } // namespace
 
+TEST_CASE("scan key directories: only the named files are opened; a private key file never reaches the reader",
+          "[certificates_scan][ssh][openpgp][roots]") {
+    FakeTree tree;
+    const std::string pub = key_line_of("ed25519") + "\n";
+    for (const char* name : {"authorized_keys", "authorized_keys2", "id_ed25519.pub"})
+        tree.files[std::string("/home/alice/.ssh/") + name] = pub;
+    tree.files["/home/alice/.ssh/known_hosts"] = "h.example.org " + pub;
+    for (const char* name : {"id_ed25519", "id_rsa", "config", "authorized_keys.bak", "known_hosts.old", "key.ppk", "notes.txt"})
+        tree.files[std::string("/home/alice/.ssh/") + name] = "-----BEGIN OPENSSH PRIVATE KEY-----\n";
+    for (const char* name : {"authorized_keys", "authorized_keys2", "known_hosts", "id_ed25519.pub"})
+        own(tree, std::string("/home/alice/.ssh/") + name);
+    const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr).read);
+    CHECK(w.items.size() == 4);
+    CHECK(tree.reads.size() == 4);
+    for (const char* never : {"id_ed25519", "id_rsa", "config", "key.ppk"})
+        CHECK_FALSE(tree.reads.contains(std::string("/home/alice/.ssh/") + never));
+    // ~/.gnupg: the four names, and nothing else (the lock file, the backup, the secret keyring, the private keys)
+    FakeTree gpg;
+    for (const char* name : {"pubring.gpg", "trustedkeys.gpg"})
+        gpg.files[std::string("/home/alice/.gnupg/") + name] = text_of(sfx::kAlice.binary);
+    for (const char* name : {"pubring.kbx", "trustedkeys.kbx"})
+        gpg.files[std::string("/home/alice/.gnupg/") + name] = text_of(sfx::kKeyboxTwoKeys.binary);
+    for (const char* name : {"pubring.kbx~", "pubring.kbx.lock", "secring.gpg", "trustdb.gpg", "random_seed", "private-keys-v1.d/abc.key"})
+        gpg.files[std::string("/home/alice/.gnupg/") + name] = "x";
+    for (const char* name : {"pubring.gpg", "trustedkeys.gpg", "pubring.kbx", "trustedkeys.kbx"})
+        own(gpg, std::string("/home/alice/.gnupg/") + name);
+    const Walked g = walk_all(scan::scan_source(kGnupgRoot, gpg.leg(), nullptr).read);
+    CHECK(g.items.size() == 1 + 1 + 2 + 2);
+    CHECK(gpg.reads.size() == 4);
+    CHECK_FALSE(gpg.reads.contains("/home/alice/.gnupg/secring.gpg"));
+}
+
+TEST_CASE("scan key directories: a file that neither root nor the account owns, or with another link, is never parsed",
+          "[certificates_scan][owner][ssh]") {
+    const std::string pub = key_line_of("ed25519") + "\n";
+    struct Row {
+        const char* what;
+        std::optional<std::uint64_t> owner;
+        std::optional<std::uint64_t> links;
+    };
+    const Row refused[] = {{"another owner", kBobUid, 1}, {"two links", kAliceUid, 2}, {"no link count", kAliceUid, std::nullopt},
+                           {"no owner", std::nullopt, 1}, {"neither", std::nullopt, std::nullopt}, {"zero links", kAliceUid, 0},
+                           {"root with two links", 0, 2}, {"root with no link count", 0, std::nullopt}};
+    for (const auto& row : refused) {
+        CAPTURE(row.what);
+        FakeTree tree;
+        tree.files["/home/alice/.ssh/authorized_keys"] = pub;
+        tree.files["/home/alice/.ssh/known_hosts"] = "h.example.org " + pub; // the control: delivered
+        own(tree, "/home/alice/.ssh/known_hosts");
+        if (row.owner)
+            tree.owners["/home/alice/.ssh/authorized_keys"] = *row.owner;
+        if (row.links)
+            tree.link_counts["/home/alice/.ssh/authorized_keys"] = *row.links;
+        std::size_t parser_calls = 0;
+        const Walked w = walk_all(counted_source(kSshRoot, tree, parser_calls).read);
+        CHECK(parser_calls == 1);       // the delivered file only: the refused one never reached the parser
+        REQUIRE(w.items.size() == 1);   // and nothing of it reached a row
+        CHECK(w.items[0].occ.store_or_path == "/home/alice/.ssh/known_hosts");
+        CHECK(has_gap(w, "partial", "owner_or_link_refused"));
+    }
+    // root's own file and the account's own file, one link each, are parsed: the control for the refusals above
+    for (const std::uint64_t uid : {std::uint64_t{0}, kAliceUid}) {
+        CAPTURE(uid);
+        FakeTree accepted;
+        accepted.files["/home/alice/.ssh/authorized_keys"] = pub;
+        own(accepted, "/home/alice/.ssh/authorized_keys", uid, 1);
+        std::size_t parsed = 0;
+        const Walked w = walk_all(counted_source(kSshRoot, accepted, parsed).read);
+        CHECK(parsed == 1);
+        REQUIRE(w.items.size() == 1);
+        CHECK_FALSE(has_gap(w, "partial", "owner_or_link_refused"));
+    }
+    // the same stamps under a root with no owner rule change nothing
+    FakeTree tree;
+    tree.files["/r/authorized_keys"] = pub;
+    tree.owners["/r/authorized_keys"] = 0;
+    tree.link_counts["/r/authorized_keys"] = 3;
+    const Walked free = scan_walk(tree);
+    CHECK(free.items.size() == 1);
+    CHECK_FALSE(has_gap(free, "partial", "owner_or_link_refused"));
+    // the owner of the account is the owner of the root, whoever the process is
+    FakeTree other;
+    other.files["/home/alice/.ssh/authorized_keys"] = pub;
+    own(other, "/home/alice/.ssh/authorized_keys", 1000, 1);
+    std::size_t calls = 0;
+    CHECK(walk_all(counted_source(kSshRoot, other, calls).read).items.size() == 1);
+    CHECK(calls == 1);
+}
+
+TEST_CASE("scan key directories: scan_source gives a dedicated root the owner it checks, so a foreign owner or a second link is refused",
+          "[certificates_scan][owner][ssh][openpgp][scan_source_owner]") {
+    // through scan_source, the way the shell builds the root: every refusal case above builds its own FileRoot
+    const std::string pub = key_line_of("ed25519") + "\n";
+    FakeTree ssh;
+    ssh.files["/home/alice/.ssh/authorized_keys"] = pub;                        // another account's
+    ssh.files["/home/alice/.ssh/authorized_keys2"] = pub;                       // a second link
+    ssh.files["/home/alice/.ssh/known_hosts"] = "h.example.org " + pub;         // the control: the account's own
+    ssh.files["/home/alice/.ssh/id_ed25519.pub"] = pub;                         // root's own, one link: parsed
+    ssh.owners["/home/alice/.ssh/authorized_keys"] = kBobUid;
+    ssh.link_counts["/home/alice/.ssh/authorized_keys"] = 1;
+    own(ssh, "/home/alice/.ssh/authorized_keys2", kAliceUid, 2);
+    own(ssh, "/home/alice/.ssh/known_hosts");
+    own(ssh, "/home/alice/.ssh/id_ed25519.pub", 0, 1);
+    const Walked w = walk_all(scan::scan_source(kSshRoot, ssh.leg(), nullptr).read);
+    REQUIRE(w.items.size() == 2);
+    std::set<std::string> delivered;
+    for (const auto& i : w.items) {
+        delivered.insert(i.occ.store_or_path);
+        CHECK(i.occ.user == "alice");
+    }
+    CHECK(delivered == std::set<std::string>{"/home/alice/.ssh/known_hosts", "/home/alice/.ssh/id_ed25519.pub"});
+    CHECK(has_gap(w, "partial", "owner_or_link_refused"));
+
+    FakeTree gpg;
+    gpg.files["/home/alice/.gnupg/pubring.gpg"] = text_of(sfx::kAlice.binary);   // another account's
+    gpg.files["/home/alice/.gnupg/trustedkeys.gpg"] = text_of(sfx::kBob.binary); // the control
+    gpg.owners["/home/alice/.gnupg/pubring.gpg"] = kBobUid;
+    gpg.link_counts["/home/alice/.gnupg/pubring.gpg"] = 1;
+    own(gpg, "/home/alice/.gnupg/trustedkeys.gpg");
+    const Walked g = walk_all(scan::scan_source(kGnupgRoot, gpg.leg(), nullptr).read);
+    REQUIRE(g.items.size() == 1);
+    CHECK(g.items[0].occ.store_or_path == "/home/alice/.gnupg/trustedkeys.gpg");
+    CHECK(has_gap(g, "partial", "owner_or_link_refused"));
+}
+
+TEST_CASE("scan roots: a home under a general root is read once, by its key directories, under the owner and one-link rule",
+          "[certificates_scan][owner][roots][ssh][openpgp][general_root]") {
+    const std::string pub = key_line_of("ed25519") + "\n";
+    // a passwd home under /srv: the general root /srv reaches the same files the dedicated roots read
+    const auto run_plan = [&](FakeTree& tree) {
+        Walked all;
+        for (const scan::ScanRoot& root : scan::linux_roots({{"alice", "/srv/alice", 1000}})) {
+            auto w = walk_all(scan::scan_source(root, tree.leg(), nullptr).read);
+            for (auto& i : w.items)
+                all.items.push_back(std::move(i));
+            for (auto& g : w.gaps)
+                all.gaps.push_back(std::move(g));
+        }
+        return all;
+    };
+    FakeTree tree;
+    tree.files["/srv/alice/.ssh/authorized_keys"] = pub;                       // another owner: refused
+    tree.files["/srv/alice/.ssh/id_ed25519.pub"] = pub;                        // a second link: refused
+    tree.files["/srv/alice/.ssh/known_hosts"] = "h.example.org " + pub;        // the account's own: read
+    tree.files["/srv/alice/.ssh/id_ed25519"] = "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n"; // a private key file
+    tree.files["/srv/alice/.ssh/notes"] = "words\n";                           // an extensionless file: a sniff candidate
+    tree.files["/srv/alice/.gnupg/pubring.gpg"] = text_of(sfx::kAlice.binary); // the account's own
+    tree.files["/srv/alice/.gnupg/old/trustedkeys.gpg"] = text_of(sfx::kBob.binary); // a directory below the dedicated root
+    tree.files["/srv/alice/.gnupg/private-keys-v1.d/abc.key"] = "x";
+    tree.files["/srv/alice/.gnupg/secring.gpg"] = "x";
+    own_dir(tree, "/srv/alice/.ssh", kAliceUid); // known, so that /srv WOULD read the key directories if it did not leave them
+    own_dir(tree, "/srv/alice/.gnupg", kAliceUid);
+    own_dir(tree, "/srv/alice/.gnupg/old", kAliceUid);
+    tree.owners["/srv/alice/.ssh/authorized_keys"] = kBobUid;
+    tree.link_counts["/srv/alice/.ssh/authorized_keys"] = 1;
+    own(tree, "/srv/alice/.ssh/id_ed25519.pub", 1000, 2);
+    own(tree, "/srv/alice/.ssh/known_hosts");
+    own(tree, "/srv/alice/.gnupg/pubring.gpg");
+    own(tree, "/srv/alice/.gnupg/old/trustedkeys.gpg");
+    const Walked w = run_plan(tree);
+    CHECK(has_gap(w, "partial", "owner_or_link_refused"));
+    REQUIRE(w.items.size() == 3); // no row from any source for a refused file, and no second row for a clean one
+    for (const auto& i : w.items) {
+        CHECK(i.occ.user == "alice"); // every row carries the account: no general root made it
+        CHECK((i.occ.source_id.ends_with("/.ssh") || i.occ.source_id.ends_with("/.gnupg")));
+    }
+    // each file of the home was opened by ONE source: the dedicated one. The private key files and the notes never were
+    for (const auto& [path, calls] : tree.reads)
+        CHECK(calls == 1);
+    for (const char* never : {"/srv/alice/.ssh/id_ed25519", "/srv/alice/.ssh/notes", "/srv/alice/.gnupg/private-keys-v1.d/abc.key",
+                              "/srv/alice/.gnupg/secring.gpg"})
+        CHECK_FALSE(tree.reads.contains(never));
+
+    // the control for the home above: a general root with no key-directory rule and no exclusion reads the same files again
+    // (the two dedicated sources already delivered them), and sniffs the private key file and the notes
+    cd::FileRoot open_root;
+    open_root.id = "scan:/srv";
+    open_root.kind = "file";
+    open_root.root = "/srv";
+    open_root.store_id = "/srv";
+    open_root.parse = scan::scan_parser({}, nullptr);
+    open_root.depth = 4;
+    open_root.admit = scan::candidate;
+    open_root.sniff_hit = scan::sniff_hit;
+    open_root.verify_multi_chunk = true;
+    FakeTree control;
+    control.files = tree.files;
+    (void)walk_all(cd::file_reader(open_root, control.leg()));
+    CHECK(control.reads.contains("/srv/alice/.ssh/id_ed25519"));
+    CHECK(control.reads.contains("/srv/alice/.ssh/notes"));
+}
+
+TEST_CASE("scan roots: the key directory names are one table, and a directory is left to a dedicated root on a component boundary",
+          "[certificates_scan][roots][ssh][openpgp][general_root]") {
+    // the outermost component that names a key directory decides, in ASCII lower case
+    CHECK(scan::user_key_dir_of("/alice/.ssh") == 0u);
+    CHECK(scan::user_key_dir_of("/alice/.gnupg/private-keys-v1.d") == 1u);
+    CHECK(scan::user_key_dir_of("/.SSH") == 0u);
+    CHECK(scan::user_key_dir_of("/a/.GnuPG/b") == 1u);
+    CHECK(scan::user_key_dir_of(".ssh") == 0u);
+    CHECK(scan::user_key_dir_of("/a/.ssh/.gnupg") == 0u);
+    CHECK(scan::user_key_dir_of("/a/.gnupg/.ssh") == 1u);
+    CHECK_FALSE(scan::user_key_dir_of("").has_value());
+    CHECK_FALSE(scan::user_key_dir_of("/alice/ssh").has_value());
+    CHECK_FALSE(scan::user_key_dir_of("/alice/.sshx/keys").has_value());
+    CHECK_FALSE(scan::user_key_dir_of("/alice/x.ssh").has_value());
+    for (std::size_t i = 0; i < scan::kLinuxUserKeyRoots.size(); ++i)
+        CHECK(scan::user_key_dir_of(std::string("/h/") + std::string(scan::kLinuxUserKeyRoots[i].path)) == i);
+    // at or below, on a component boundary
+    CHECK(scan::at_or_below("/srv/alice/.ssh", "/srv/alice/.ssh"));
+    CHECK(scan::at_or_below("/srv/alice/.ssh/sub", "/srv/alice/.ssh"));
+    CHECK_FALSE(scan::at_or_below("/srv/alice/.ssh2", "/srv/alice/.ssh"));
+    CHECK_FALSE(scan::at_or_below("/srv/alice", "/srv/alice/.ssh"));
+    CHECK_FALSE(scan::at_or_below("/srv/alice/.ssh", ""));
+    CHECK(scan::at_or_below("/srv", "/"));
+    // the plan: a general root leaves the dedicated roots below it to them, and no other root gets any
+    const auto roots = scan::linux_roots({{"alice", "/srv/alice", 1000}, {"bob", "/home/bob", 1001}});
+    for (const auto& r : roots) {
+        CAPTURE(r.path);
+        if (r.path == "/srv")
+            CHECK(r.left_to == std::vector<std::string>{"/srv/alice/.ssh", "/srv/alice/.gnupg"});
+        else
+            CHECK(r.left_to.empty());
+    }
+}
+
+TEST_CASE("scan roots: a key directory under a general root is read by file name only, under the rule of its own directory's owner",
+          "[certificates_scan][owner][roots][ssh][openpgp][general_root]") {
+    const std::string pub = key_line_of("ed25519") + "\n";
+    const auto walk_opt = [](FakeTree& tree) { return walk_all(scan::scan_source({"/opt", 4}, tree.leg(), nullptr).read); };
+    const auto paths_of = [](const Walked& w) {
+        std::set<std::string> out;
+        for (const auto& i : w.items)
+            out.insert(i.occ.store_or_path);
+        return out;
+    };
+    SECTION("root's file, the directory owner's file and one link each are parsed, with no account on the row") {
+        FakeTree tree;
+        own_dir(tree, "/opt/app/.ssh", kAliceUid);
+        own_dir(tree, "/opt/app/.gnupg", kBobUid);
+        tree.files["/opt/app/.ssh/authorized_keys"] = pub;
+        tree.files["/opt/app/.ssh/known_hosts"] = "h.example.org " + pub;
+        tree.files["/opt/app/.ssh/id_ed25519.pub"] = pub;
+        tree.files["/opt/app/.ssh/id_ed25519"] = "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n"; // beside its public half
+        tree.files["/opt/app/.gnupg/pubring.gpg"] = text_of(sfx::kAlice.binary);
+        own(tree, "/opt/app/.ssh/authorized_keys", 0, 1);
+        own(tree, "/opt/app/.ssh/known_hosts", kAliceUid, 1);
+        own(tree, "/opt/app/.ssh/id_ed25519.pub", kAliceUid, 1);
+        own(tree, "/opt/app/.gnupg/pubring.gpg", kBobUid, 1); // the owner of ITS directory, not of .ssh
+        const Walked w = walk_opt(tree);
+        CHECK(paths_of(w) == std::set<std::string>{"/opt/app/.ssh/authorized_keys", "/opt/app/.ssh/known_hosts",
+                                                  "/opt/app/.ssh/id_ed25519.pub", "/opt/app/.gnupg/pubring.gpg"});
+        CHECK_FALSE(has_gap(w, "partial", "owner_or_link_refused"));
+        for (const auto& i : w.items) {
+            CHECK(i.occ.user.empty());
+            CHECK(i.occ.source_id == "scan:/opt");
+            if (i.occ.store_or_path.ends_with("id_ed25519.pub"))
+                CHECK(prop_values(i, "key.association") == std::vector<std::string>{"present"});
+        }
+        CHECK_FALSE(tree.reads.contains("/opt/app/.ssh/id_ed25519")); // listed for the presence answer, never opened
+    }
+    SECTION("another uid and a second link are refused with the gap, and nothing of them reaches a row") {
+        FakeTree tree;
+        own_dir(tree, "/opt/app/.ssh", kAliceUid);
+        tree.files["/opt/app/.ssh/authorized_keys"] = pub;           // another account's
+        tree.files["/opt/app/.ssh/authorized_keys2"] = pub;          // root's, with a second link
+        tree.files["/opt/app/.ssh/known_hosts"] = "h.example.org " + pub; // the directory owner's, with a second link
+        tree.files["/opt/app/.ssh/id_ed25519.pub"] = pub;            // the control: the directory owner's, one link
+        own(tree, "/opt/app/.ssh/authorized_keys", kBobUid, 1);
+        own(tree, "/opt/app/.ssh/authorized_keys2", 0, 2);
+        own(tree, "/opt/app/.ssh/known_hosts", kAliceUid, 2);
+        own(tree, "/opt/app/.ssh/id_ed25519.pub", kAliceUid, 1);
+        const Walked w = walk_opt(tree);
+        CHECK(paths_of(w) == std::set<std::string>{"/opt/app/.ssh/id_ed25519.pub"});
+        CHECK(has_gap(w, "partial", "owner_or_link_refused"));
+    }
+    SECTION("a stamp with no owner or no link count is refused") {
+        for (const bool no_owner : {true, false}) {
+            FakeTree tree;
+            own_dir(tree, "/opt/app/.ssh", kAliceUid);
+            tree.files["/opt/app/.ssh/authorized_keys"] = pub;
+            if (no_owner)
+                tree.link_counts["/opt/app/.ssh/authorized_keys"] = 1;
+            else
+                tree.owners["/opt/app/.ssh/authorized_keys"] = kAliceUid;
+            const Walked w = walk_opt(tree);
+            CHECK(w.items.empty());
+            CHECK(has_gap(w, "partial", "owner_or_link_refused"));
+        }
+    }
+    SECTION("a directory whose owner is unknown refuses its key files before any read") {
+        FakeTree tree; // no listing reports an owner: the Windows leg, or a failed fstat
+        tree.files["/opt/app/.ssh/authorized_keys"] = pub;
+        tree.files["/opt/app/.gnupg/pubring.gpg"] = text_of(sfx::kAlice.binary);
+        own(tree, "/opt/app/.ssh/authorized_keys", 0, 1); // root's own, one link: refused all the same
+        own(tree, "/opt/app/.gnupg/pubring.gpg", 0, 1);
+        const Walked w = walk_opt(tree);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "owner_or_link_refused"));
+        CHECK(tree.reads.empty());
+    }
+    SECTION("a listing of the directory that fails refuses its key files before any read") {
+        FakeTree tree;
+        own_dir(tree, "/opt/app/.ssh", kAliceUid);
+        tree.files["/opt/app/.ssh/authorized_keys"] = pub;
+        own(tree, "/opt/app/.ssh/authorized_keys", kAliceUid, 1);
+        cd::FileLeg leg = tree.leg();
+        const auto base = leg.fs.list;
+        std::map<std::string, int> asked;
+        leg.fs.list = [base, &asked](const std::string& dir, std::size_t cap) {
+            auto r = base(dir, cap);
+            r.error = ++asked[dir] > 1; // the walk's own listing answers; the owner listing of the same directory fails
+            return r;
+        };
+        const Walked w = walk_all(scan::scan_source({"/opt", 4}, leg, nullptr).read);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "owner_or_link_refused"));
+        CHECK(tree.reads.empty());
+    }
+    SECTION("only the key file names are opened: no private key file, no certificate file, no sniff") {
+        FakeTree tree;
+        own_dir(tree, "/opt/app/.ssh", kAliceUid);
+        own_dir(tree, "/opt/app/.gnupg", kAliceUid);
+        own_dir(tree, "/opt/app/.gnupg/private-keys-v1.d", kAliceUid);
+        const std::string cert = pem_of(raw_of(corpus::kRsaLeafHex));
+        for (const char* never : {"/opt/app/.ssh/id_ed25519", "/opt/app/.ssh/id_rsa", "/opt/app/.ssh/notes", "/opt/app/.ssh/config",
+                                  "/opt/app/.ssh/server.crt", "/opt/app/.ssh/server.pem", "/opt/app/.ssh/key.ppk",
+                                  "/opt/app/.gnupg/secring.gpg", "/opt/app/.gnupg/trustdb.gpg", "/opt/app/.gnupg/random_seed",
+                                  "/opt/app/.gnupg/private-keys-v1.d/abc.key", "/opt/app/.gnupg/private-keys-v1.d/old.gpg"}) {
+            tree.files[never] = std::string(never).ends_with(".crt") || std::string(never).ends_with(".pem")
+                                    ? cert
+                                    : "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n";
+            own(tree, never, 0, 1); // every one would pass the owner rule: only its name keeps it unread
+        }
+        tree.files["/opt/app/.ssh/authorized_keys"] = pub; // the positive control
+        own(tree, "/opt/app/.ssh/authorized_keys", 0, 1);
+        const Walked w = walk_opt(tree);
+        CHECK(paths_of(w) == std::set<std::string>{"/opt/app/.ssh/authorized_keys"});
+        CHECK(tree.reads.size() == 1);
+        CHECK(tree.reads.contains("/opt/app/.ssh/authorized_keys"));
+    }
+    SECTION("a linked key file is neither followed nor parsed") {
+        FakeTree tree;
+        own_dir(tree, "/opt/app/.ssh", kAliceUid);
+        tree.files["/opt/app/.ssh/authorized_keys"] = pub; // what the link would lead to
+        tree.files["/opt/app/.ssh/known_hosts"] = "h.example.org " + pub;
+        tree.links.insert("/opt/app/.ssh/authorized_keys");
+        own(tree, "/opt/app/.ssh/authorized_keys", kAliceUid, 1);
+        own(tree, "/opt/app/.ssh/known_hosts", kAliceUid, 1);
+        const Walked w = walk_opt(tree);
+        CHECK(paths_of(w) == std::set<std::string>{"/opt/app/.ssh/known_hosts"}); // the control is read, the link is not
+        CHECK_FALSE(tree.reads.contains("/opt/app/.ssh/authorized_keys"));
+        // the walker reports no link, so no coverage row says it (filed: a linked key file is coverage-silent)
+    }
+    SECTION("a file named for keys that holds prose is said, as the dedicated roots say it") {
+        FakeTree tree;
+        own_dir(tree, "/opt/app/.gnupg", kAliceUid);
+        tree.files["/opt/app/.gnupg/pubring.gpg"] = "not a keyring at all";
+        own(tree, "/opt/app/.gnupg/pubring.gpg", kAliceUid, 1);
+        const Walked w = walk_opt(tree);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "unsupported", "format_unsupported")); // the rule's parser: a sniffed .gpg would say nothing
+    }
+    SECTION("the owner of the CONTAINING directory decides, below the key directory and in any case") {
+        FakeTree tree;
+        own_dir(tree, "/opt/app/.ssh", kAliceUid);
+        own_dir(tree, "/opt/app/.ssh/sub", kBobUid);
+        own_dir(tree, "/opt/app/deep/er/.GnuPG", kAliceUid);
+        tree.files["/opt/app/.ssh/sub/authorized_keys"] = pub;      // the owner of .ssh, in a directory Bob owns: refused
+        tree.files["/opt/app/.ssh/sub/known_hosts"] = "h.example.org " + pub; // Bob's, in Bob's directory: parsed
+        tree.files["/opt/app/deep/er/.GnuPG/trustedkeys.gpg"] = text_of(sfx::kBob.binary); // any depth, any case
+        own(tree, "/opt/app/.ssh/sub/authorized_keys", kAliceUid, 1);
+        own(tree, "/opt/app/.ssh/sub/known_hosts", kBobUid, 1);
+        own(tree, "/opt/app/deep/er/.GnuPG/trustedkeys.gpg", 0, 1);
+        const Walked w = walk_opt(tree);
+        CHECK(paths_of(w) == std::set<std::string>{"/opt/app/.ssh/sub/known_hosts", "/opt/app/deep/er/.GnuPG/trustedkeys.gpg"});
+        CHECK(has_gap(w, "partial", "owner_or_link_refused"));
+    }
+    SECTION("a directory that is not a key directory keeps the candidate rule and no owner rule") {
+        FakeTree tree;
+        tree.files["/opt/app/keys/deploy.pub"] = pub;
+        tree.files["/opt/app/ssh/authorized_keys"] = pub;
+        tree.files["/opt/app/.sshx/authorized_keys"] = pub;
+        tree.owners["/opt/app/ssh/authorized_keys"] = kBobUid; // any owner, any link count: no rule applies
+        tree.link_counts["/opt/app/ssh/authorized_keys"] = 3;
+        const Walked w = walk_opt(tree);
+        CHECK(paths_of(w) == std::set<std::string>{"/opt/app/keys/deploy.pub", "/opt/app/ssh/authorized_keys",
+                                                  "/opt/app/.sshx/authorized_keys"});
+        CHECK_FALSE(has_gap(w, "partial", "owner_or_link_refused"));
+    }
+}
+
+TEST_CASE("scan key directories: a keybox in ~/.gnupg is held to the same owner and link rule", "[certificates_scan][owner][openpgp][keybox]") {
+    for (const bool wrong_owner : {true, false}) {
+        FakeTree tree;
+        tree.files["/home/alice/.gnupg/pubring.kbx"] = text_of(sfx::kKeyboxTwoKeys.binary);
+        tree.owners["/home/alice/.gnupg/pubring.kbx"] = wrong_owner ? kBobUid : kAliceUid;
+        tree.link_counts["/home/alice/.gnupg/pubring.kbx"] = wrong_owner ? 1 : 2;
+        std::size_t parser_calls = 0;
+        const Walked w = walk_all(counted_source(kGnupgRoot, tree, parser_calls).read);
+        CHECK(parser_calls == 0); // split_keybox is never reached
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "owner_or_link_refused"));
+    }
+    FakeTree good;
+    good.files["/home/alice/.gnupg/pubring.kbx"] = text_of(sfx::kKeyboxTwoKeys.binary);
+    own(good, "/home/alice/.gnupg/pubring.kbx");
+    std::size_t calls = 0;
+    CHECK(walk_all(counted_source(kGnupgRoot, good, calls).read).items.size() == 2);
+}
+
+TEST_CASE("scan key directories: a keybox with a header and no key blob is a complete read with nothing in it; a file that is not a keybox is unreadable",
+          "[certificates_scan][keybox][roots]") {
+    // the file gpg writes on its first use (a header blob alone) frames whole: no object and no gap
+    FakeTree first_use;
+    first_use.files["/home/alice/.gnupg/pubring.kbx"] = text_of(sfx::kKeyboxHeaderOnly.binary);
+    own(first_use, "/home/alice/.gnupg/pubring.kbx");
+    const Walked empty = walk_all(scan::scan_source(kGnupgRoot, first_use.leg(), nullptr).read);
+    CHECK(first_use.reads.size() == 1);
+    CHECK(empty.items.empty());
+    CHECK(empty.gaps.empty());
+    // a file of that name that is not a keybox does not frame: the file is partial, never a clean miss
+    FakeTree other;
+    other.files["/home/alice/.gnupg/pubring.kbx"] = "this is not a keybox, it is words\n";
+    own(other, "/home/alice/.gnupg/pubring.kbx");
+    const Walked refused = walk_all(scan::scan_source(kGnupgRoot, other.leg(), nullptr).read);
+    CHECK(refused.items.empty());
+    CHECK(has_gap(refused, "partial", "unreadable_file"));
+}
+
+TEST_CASE("scan key directories: a public key beside its private key file says present, from a listing alone", "[certificates_scan][presence][ssh]") {
+    const std::string pub = key_line_of("ed25519") + "\n";
+    const auto association_of = [](const cd::Item& i) { return prop_values(i, "key.association"); };
+    {
+        FakeTree tree;
+        tree.files["/home/alice/.ssh/id_ed25519.pub"] = pub;
+        tree.files["/home/alice/.ssh/id_ed25519"] = "x";
+        own(tree, "/home/alice/.ssh/id_ed25519.pub");
+        const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr).read);
+        REQUIRE(w.items.size() == 1);
+        CHECK(association_of(w.items[0]) == std::vector<std::string>{"present"});
+        CHECK_FALSE(tree.reads.contains("/home/alice/.ssh/id_ed25519")); // no chunk call on the private key file
+    }
+    { // no sibling: unknown, never none
+        FakeTree tree;
+        tree.files["/home/alice/.ssh/id_ed25519.pub"] = pub;
+        own(tree, "/home/alice/.ssh/id_ed25519.pub");
+        const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr).read);
+        REQUIRE(w.items.size() == 1);
+        CHECK(association_of(w.items[0]) == std::vector<std::string>{"unknown"});
+    }
+    { // a directory of that name is not the key file: unknown
+        FakeTree tree;
+        tree.files["/home/alice/.ssh/id_ed25519.pub"] = pub;
+        tree.files["/home/alice/.ssh/id_ed25519/inner.txt"] = "x";
+        own(tree, "/home/alice/.ssh/id_ed25519.pub");
+        const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr).read);
+        REQUIRE(w.items.size() == 1);
+        CHECK(association_of(w.items[0]) == std::vector<std::string>{"unknown"});
+    }
+    { // a certificate file names its key by dropping `-cert.pub`
+        FakeTree tree;
+        tree.files["/home/alice/.ssh/id_x-cert.pub"] = std::string(sfx::kSshCerts[0].line) + "\n";
+        tree.files["/home/alice/.ssh/id_x"] = "x";
+        own(tree, "/home/alice/.ssh/id_x-cert.pub");
+        const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr).read);
+        REQUIRE(w.items.size() == 1);
+        CHECK(association_of(w.items[0]) == std::vector<std::string>{"present"});
+    }
+    { // a listing that failed or was cut answers nothing
+        for (const bool failed : {true, false}) {
+            FakeTree tree;
+            tree.files["/home/alice/.ssh/id_ed25519.pub"] = pub;
+            tree.files["/home/alice/.ssh/id_ed25519"] = "x";
+            own(tree, "/home/alice/.ssh/id_ed25519.pub");
+            cd::FileLeg leg = tree.leg();
+            const auto base = leg.fs.list;
+            int calls = 0;
+            leg.fs.list = [base, &calls, failed](const std::string& dir, std::size_t cap) {
+                auto r = base(dir, cap);
+                if (++calls > 1) { // the walk's own listing is the first; the presence listing is the second
+                    r.error = failed;
+                    r.truncated = !failed;
+                }
+                return r;
+            };
+            const Walked w = walk_all(scan::scan_source(kSshRoot, leg, nullptr).read);
+            REQUIRE(w.items.size() == 1);
+            CHECK(association_of(w.items[0]) == std::vector<std::string>{"unknown"});
+        }
+    }
+    CHECK(yuzu::certificates_ssh_openpgp::ssh_key_sibling("id_x-cert.pub") == "id_x");
+    CHECK(yuzu::certificates_ssh_openpgp::ssh_key_sibling("id_x.pub") == "id_x");
+    CHECK(yuzu::certificates_ssh_openpgp::ssh_key_sibling("known_hosts").empty());
+    CHECK(yuzu::certificates_ssh_openpgp::ssh_key_sibling(".pub").empty());
+}
+
+// ---- discover's machine key directories ----
+
+TEST_CASE("discover key directories: the machine tables are valid roots and the admit rules open only public material",
+          "[certificates_scan][ssh][openpgp][roots]") {
+    namespace k = yuzu::certificates_ssh_openpgp;
+    using A = cd::Admit;
+    CHECK(scan::valid_root(k::kLinuxSshRoot));
+    CHECK(scan::valid_root(k::kMacosSshRoot));
+    CHECK(scan::valid_root(std::string(k::kMacosSshRoot)));
+    for (const auto root : k::kLinuxKeyringRoots)
+        CHECK(scan::valid_root(root));
+    CHECK(k::kLinuxKeyringRoots.size() == 3);
+    CHECK(k::kKeyDirDepth == 1);
+    // /etc/apt/keyrings is reached by /etc/apt at depth 1, so it is not a root of its own
+    CHECK(std::ranges::find(k::kLinuxKeyringRoots, std::string_view("/etc/apt/keyrings")) == k::kLinuxKeyringRoots.end());
+    // /etc is a link on macOS, and a link root is refused: the root is /private/etc/ssh
+    CHECK(k::kMacosSshRoot == "/private/etc/ssh");
+
+    for (const char* name : {"ssh_known_hosts", "ssh_host_ed25519_key.pub", "ssh_host_rsa_key-cert.pub", "SSH_KNOWN_HOSTS"})
+        CHECK(k::ssh_machine_dir_admit(name) == A::read);
+    for (const char* name : {"ssh_host_ed25519_key", "ssh_host_rsa_key", "authorized_keys", "known_hosts", "sshd_config", "ssh_config",
+                             "moduli", "ssh_host_rsa_key.pub.bak", ".pub"})
+        CHECK(k::ssh_machine_dir_admit(name) == A::skip);
+
+    for (const char* name : {"debian-archive.gpg", "ubuntu.pgp", "docker.asc", "RPM-GPG-KEY-fedora-40-primary", "RPM-GPG-KEY-redhat-release",
+                             "pubring.kbx", "trusted.GPG", "rpm-gpg-key-x"})
+        CHECK(k::keyring_dir_admit(name) == A::read);
+    for (const char* name : {"secring.gpg", "SECRING.GPG", "sources.list", "docker.list", "random_seed", "trustdb.gpg~", "notes.txt"})
+        CHECK(k::keyring_dir_admit(name) == A::skip);
+    // the per-user key directory compares names case-insensitively too, like its siblings; a private ring stays skipped
+    for (const char* name : {"pubring.gpg", "PUBRING.GPG", "Trustedkeys.kbx", "trustedkeys.gpg", "pubring.kbx"})
+        CHECK(k::gnupg_dir_admit(name) == A::read);
+    for (const char* name : {"secring.gpg", "private-keys-v1.d", "random_seed", "trustdb.gpg", "pubring.gpg~"})
+        CHECK(k::gnupg_dir_admit(name) == A::skip);
+
+    // through the real source: a host private key, authorized_keys and sshd_config never reach the reader
+    FakeTree tree;
+    const std::string pub = key_line_of("ed25519") + "\n";
+    tree.files["/etc/ssh/ssh_host_ed25519_key.pub"] = pub;
+    tree.files["/etc/ssh/ssh_known_hosts"] = "h.example.org " + pub;
+    tree.files["/etc/ssh/ssh_host_ed25519_key"] = "x";
+    tree.files["/etc/ssh/authorized_keys"] = pub;
+    tree.files["/etc/ssh/sshd_config"] = "PermitRootLogin no\n";
+    const Walked w = walk_all(k::key_dir_source("linux:ssh:/etc/ssh", "machine", "/etc/ssh", 1, k::ssh_machine_dir_admit, true, tree.leg()).read);
+    CHECK(w.items.size() == 2);
+    CHECK(tree.reads.size() == 2);
+    for (const auto& i : w.items) {
+        CHECK(i.occ.user.empty());
+        CHECK(i.occ.source_kind == "machine");
+    }
+    // the host public key says its private key is present, from the listing alone
+    const auto host = std::ranges::find_if(w.items, [](const cd::Item& i) { return i.occ.store_or_path.ends_with(".pub"); });
+    REQUIRE(host != w.items.end());
+    CHECK(prop_values(*host, "key.association") == std::vector<std::string>{"present"});
+    CHECK_FALSE(tree.reads.contains("/etc/ssh/ssh_host_ed25519_key"));
+
+    FakeTree keyrings;
+    keyrings.files["/etc/apt/trusted.gpg.d/a.gpg"] = text_of(sfx::kAlice.binary);
+    keyrings.files["/etc/apt/keyrings/b.asc"] = std::string(sfx::kBob.armored);
+    keyrings.files["/etc/apt/sources.list"] = "deb http://example.org stable main\n";
+    keyrings.files["/etc/apt/secring.gpg"] = text_of(sfx::kAlice.binary);
+    const Walked kr = walk_all(k::key_dir_source("linux:openpgp:/etc/apt", "trust", "/etc/apt", 1, k::keyring_dir_admit, false, keyrings.leg()).read);
+    CHECK(kr.items.size() == 2);
+    CHECK(keyrings.reads.size() == 2);
+    for (const auto& i : kr.items) {
+        CHECK(i.kind == sc::Kind::openpgp);
+        CHECK(i.occ.source_kind == "trust");
+    }
+}
+
+TEST_CASE("discover key directories: no leg (an unreadable mount table, a failed ProgramData lookup) is one failing source that reads nothing",
+          "[certificates_scan][ssh][openpgp][roots][discover_failure]") {
+    namespace k = yuzu::certificates_ssh_openpgp;
+    const std::string pub = key_line_of("ed25519") + "\n";
+    struct Row {
+        const char* id;
+        const char* kind;
+        const char* root;
+        std::function<cd::Admit(const std::string&)> admit;
+        bool ssh;
+    };
+    const Row rows[] = {
+        {"linux:ssh:/etc/ssh", "machine", "/etc/ssh", k::ssh_machine_dir_admit, true},
+        {"linux:openpgp:/etc/apt", "trust", "/etc/apt", k::keyring_dir_admit, false},
+        {"mac:ssh:/private/etc/ssh", "machine", "/private/etc/ssh", k::ssh_machine_dir_admit, true},
+        {"win:ssh", "machine", "", k::ssh_machine_dir_admit, true},
+    };
+    for (const Row& r : rows) {
+        CAPTURE(r.id);
+        // no leg: the source keeps its id and kind and answers `inaccessible` with `read_failed`, never an empty success
+        const cd::Source failing = k::key_source(r.id, r.kind, r.root, k::kKeyDirDepth, r.admit, r.ssh, std::nullopt);
+        CHECK(failing.id == r.id);
+        CHECK(failing.kind == r.kind);
+        const cd::Chunk c = failing.read("", 256, 1u << 20);
+        CHECK_FALSE(c.ok);
+        CHECK(c.failure.state == "inaccessible");
+        CHECK(c.failure.reason == "read_failed");
+        CHECK(c.items.empty());
+        CHECK(c.gaps.empty());
+        // the same arguments with a leg are the reader of the directory: the files are read and rows come out
+        FakeTree tree;
+        tree.files[std::string(r.root) + "/ssh_known_hosts"] = "h.example.org " + pub;
+        tree.files[std::string(r.root) + "/a.gpg"] = text_of(sfx::kAlice.binary);
+        const cd::Source live = k::key_source(r.id, r.kind, r.root, k::kKeyDirDepth, r.admit, r.ssh, tree.leg());
+        CHECK(live.id == r.id);
+        CHECK(live.kind == r.kind);
+        if (std::string_view(r.root).empty())
+            continue; // the failing lookup has no root to read
+        const Walked w = walk_all(live.read);
+        CHECK(w.items.size() == 1);
+        CHECK(tree.reads.size() == 1);
+    }
+}
+
+TEST_CASE("scan key directories: the owner and link rule is applied before a sniff reads its hit and before a whole read",
+          "[certificates_scan][owner]") {
+    // a root with an owner AND a sniffed name: the refusal comes after the sniff read and before sniff_hit sees the bytes
+    FakeTree tree;
+    tree.files["/home/alice/.ssh/x.dat"] = key_line_of("ed25519") + "\n";
+    tree.owners["/home/alice/.ssh/x.dat"] = kBobUid; // neither root's nor the account's own
+    tree.link_counts["/home/alice/.ssh/x.dat"] = 1;
+    std::size_t hits_asked = 0;
+    cd::FileRoot fr;
+    fr.id = "test:sniffed-owner";
+    fr.kind = "file";
+    fr.root = "/home/alice/.ssh";
+    fr.store_id = fr.root;
+    fr.parse = [](const std::string& name, std::string& bytes) { return scan::parse_scan_file(name, bytes); };
+    fr.admit = [](const std::string&) { return cd::Admit::sniff; };
+    fr.sniff_hit = [&hits_asked](std::string_view bytes) {
+        ++hits_asked;
+        return scan::sniff_hit(bytes);
+    };
+    fr.owner = 1000;
+    const Walked refused = walk_all(cd::file_reader(fr, tree.leg()));
+    CHECK(refused.items.empty());
+    CHECK(has_gap(refused, "partial", "owner_or_link_refused"));
+    CHECK(hits_asked == 0);
+    CHECK(tree.reads["/home/alice/.ssh/x.dat"] == 1); // the sniff only: never read whole
+    // the account's own file, one link: the sniff hits and the file is read whole and parsed
+    tree.owners["/home/alice/.ssh/x.dat"] = 1000;
+    const Walked accepted = walk_all(cd::file_reader(fr, tree.leg()));
+    CHECK(accepted.items.size() == 1);
+    CHECK(hits_asked == 1);
+}
 TEST_CASE("scan rotation: with one password for both slices the second resumes without a restart and nothing repeats",
           "[certificates_scan][rotation]") {
     const Rotation r = rotate(op::kPassword, op::kPassword);
