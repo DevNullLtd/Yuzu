@@ -176,7 +176,7 @@ TEST_CASE("dnd_active: only a value the writer produces is on", "[interaction]")
     CHECK(dnd_active("true -5", now));           // not after 0: no expiry
     CHECK(dnd_active("true 1800000001", now));   // on before the expiry
     CHECK_FALSE(dnd_active("true 1800000000", now)); // the expiry itself has passed
-    CHECK_FALSE(dnd_active("true 1700000000", now)); // on after the expiry
+    CHECK_FALSE(dnd_active("true 1700000000", now)); // after the expiry: off
 
     CHECK(dnd_state_value(false, 0) == "false");
     CHECK(dnd_state_value(true, 0) == "true 0");
