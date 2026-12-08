@@ -13,8 +13,8 @@
 %%%     at most the replay cap of the register pool);
 %%%   - the upstream process walks the agents table in chunks of small pairs and
 %%%     never copies every stored RegisterRequest into its own heap (the workers
-%%%     read each request when they run): the heap words it uses, sampled just
-%%%     after forced collections, stay under a bound well below one walk chunk
+%%%     read each request when they run): the heap words it uses, as its forced
+%%%     full collections measure them, stay under a bound well below one walk chunk
 %%%     of full requests. Its reductions are printed for N and 4N agents as a
 %%%     rough linearity check; they include those forced collections.
 %%%
@@ -130,8 +130,8 @@ upstream_holds_no_fleet_copy() ->
 %%--------------------------------------------------------------------
 
 %% Replay N agents (each stored request carrying Pad) and return the upstream's
-%% reductions over the replay and the peak of the heap words it still uses just
-%% after a full collection, sampled every 5 ms.
+%% reductions over the replay and the peak of the heap words it still uses, as
+%% measured by its full collections (forced every 5 ms).
 replay_footprint(N, Pad) ->
     register_agents(N, Pad),
     reset_counters(),
@@ -151,36 +151,52 @@ replay_footprint(N, Pad) ->
     ok = wait_until(fun() -> yuzu_gw_registry:agent_count() =:= 0 end, 10000),
     {R1 - R0, Peak}.
 
-%% Each sample collects the upstream's garbage first and then reads the words
-%% its heaps still USE (young heap, old heap and heap fragments, from
-%% garbage_collection_info), so it measures what the process holds: a copy of
-%% the stored requests would be live data, and so would the messages queued on
-%% its heap. Not total_heap_size, which is the size of the heap BLOCKS: before
-%% a collection it measures how far the heap grew since the last one (#9979:
-%% the same code read 75,112 and 1,023,477 words at 1,000 agents, and 2,540,858
-%% at 4,000 on a loaded runner), and even right after a full collection the VM
-%% can keep a block far larger than what survived (1,636,118 words of blocks
-%% holding 18,448 words, measured locally).
+%% The sampler traces the upstream's garbage collections and forces a full
+%% collection every 5 ms. Each `gc_major_end' event carries the heap words the
+%% collection itself found still in use (young plus old heap; heap fragments
+%% are merged by a full collection), so the reading is what the process holds
+%% at that instant: a copy of the stored requests would be live data, and so
+%% would the messages queued on its heap. Two cheaper readings were tried and
+%% measure something else (#9979):
+%%   - total_heap_size between collections measures how far the heap grew
+%%     since the last one: the same code read 75,112 and 1,023,477 words at
+%%     1,000 agents, and 2,540,858 at 4,000 on a loaded runner;
+%%   - garbage_collect/1 followed by a separate process_info/2 read counts
+%%     whatever the upstream allocates in between, and each walk chunk's
+%%     ets:select leaves about a million words of short-lived heap fragments
+%%     (the match spec copies whole rows): under load 10 of 60 runs read about
+%%     1,050,000 words on correct code, while the trace reading stayed under
+%%     46,000 in all 60.
 sample_heap(Up, Test, Peak) ->
-    receive stop -> Test ! {peak, self(), Peak}
+    _ = erlang:trace(Up, true, [garbage_collection, {tracer, self()}]),
+    sample_loop(Up, Test, Peak).
+
+sample_loop(Up, Test, Peak) ->
+    receive
+        {trace, Up, gc_major_end, Info} ->
+            sample_loop(Up, Test, max(words_in_use(Info), Peak));
+        {trace, Up, _, _} ->
+            sample_loop(Up, Test, Peak);
+        stop ->
+            _ = erlang:garbage_collect(Up),
+            catch erlang:trace(Up, false, [garbage_collection]),
+            Test ! {peak, self(), drain_gc(Up, Peak)}
     after 5 ->
-        case live_heap(Up) of
-            {ok, H} -> sample_heap(Up, Test, max(H, Peak));
-            undefined -> sample_heap(Up, Test, Peak)
-        end
+        _ = erlang:garbage_collect(Up),
+        sample_loop(Up, Test, Peak)
     end.
 
-live_heap(Pid) ->
-    case erlang:garbage_collect(Pid) of
-        true ->
-            case process_info(Pid, garbage_collection_info) of
-                {garbage_collection_info, Info} ->
-                    {ok, lists:sum([proplists:get_value(K, Info)
-                                    || K <- [heap_size, old_heap_size, mbuf_size]])};
-                undefined -> undefined
-            end;
-        false -> undefined
+%% The events still queued when the replay ended (the last forced collection's
+%% included).
+drain_gc(Up, Peak) ->
+    receive
+        {trace, Up, gc_major_end, Info} -> drain_gc(Up, max(words_in_use(Info), Peak));
+        {trace, Up, _, _} -> drain_gc(Up, Peak)
+    after 50 -> Peak
     end.
+
+words_in_use(Info) ->
+    proplists:get_value(heap_size, Info) + proplists:get_value(old_heap_size, Info).
 
 register_agents(N) ->
     register_agents(N, []).
