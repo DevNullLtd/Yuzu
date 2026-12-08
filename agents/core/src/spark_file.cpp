@@ -1349,6 +1349,15 @@ public:
             }
         }
 
+        // #7658: a registration has now COMMITTED, so stats().file_verify engages. Set under mu_,
+        // after either branch above has finished (a throw in either branch rolls back and
+        // rethrows before this line). Covers a fresh registration, a key joining an existing
+        // directory, the #1981 re-arm path and a watch whose establishment is deferred. NOT
+        // reached by a wrong-parameter call, a not-started mechanism or the retiring_ cap
+        // refusal (all return earlier). A throw LATER in this same call still leaves it set. It
+        // is never reset: not by the last unwatch(), not by stop().
+        file_engaged_.store(true, std::memory_order_relaxed);
+
         if (!fresh) {
             // #2012/#3840 review finding 9: a key joining an EXISTING watch
             // that is CURRENTLY faulted, with that fault already reported to
