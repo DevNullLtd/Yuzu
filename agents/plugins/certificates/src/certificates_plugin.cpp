@@ -2624,26 +2624,30 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "bounded content read + ordered walker over every local mount after discover's and scan's places, "
-         "libcrypto, the in-tree DER walk and an in-memory SQLite image",
+         "libcrypto, the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image",
          "network and pseudo filesystems and mounts the plan refuses are not walked (reported not_attempted), so a "
-         "walk from / reads partial; files and keystore passwords as for scan; a directory over 50,000 entries is "
-         "read in pages; one walk at a time per device"},
+         "walk from / reads partial; files and key directories as for scan; keystore passwords none, empty and the "
+         "Java default (walk takes no keystore_secret_ref); a directory over 50,000 entries is read in pages; one "
+         "walk at a time per device"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 2,
          "discover's stores (SecItem keychain pages and trust settings in process, the login keychain through a "
          "security find-certificate argv via the subprocess runner), then bounded content read + ordered walker "
-         "over scan's places and every local mount, libcrypto, the in-tree DER walk and an in-memory SQLite image",
+         "over scan's places and every local mount, libcrypto, the in-tree DER walk, the in-tree SSH and OpenPGP "
+         "decoders and an in-memory SQLite image",
          "a profile directory under /Users/<name> (not /Users/Shared), /private/var/root or the same paths below "
          "/Volumes/<volume> is not read (not_attempted, user_dir_unmeasured) and a home kept elsewhere is read; "
          "network and pseudo filesystems and mounts the plan refuses are not walked (reported not_attempted); "
-         "files and keystore passwords as for scan"},
+         "files and key directories as for scan; keystore passwords none, empty and the Java default (walk takes "
+         "no keystore_secret_ref)"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "bounded content read + ordered walker over every fixed drive after discover's and scan's places, "
-         "libcrypto, the in-tree DER walk and an in-memory SQLite image",
+         "libcrypto, the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image",
          "user profile directories are not read (not_attempted, user_dir_unmeasured); a drive that is not fixed "
-         "is not walked (reported not_attempted); a reparse point is skipped and reported; files and keystore "
-         "passwords as for scan"},
+         "is not walked (reported not_attempted); a reparse point is skipped and reported; files as for scan, and "
+         "a file in a directory named .ssh or .gnupg is refused with owner_or_link_refused, as no directory owner "
+         "is known there; keystore passwords none, empty and the Java default (walk takes no keystore_secret_ref)"},
     },
     {
         /* .action      = */ "delete",
