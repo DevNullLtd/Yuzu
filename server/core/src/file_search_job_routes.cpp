@@ -1,5 +1,6 @@
 #include "file_search_job_routes.hpp"
 
+#include "body_cap_policy.hpp" // resolve_body_cap (the pre-routing twin of the request's bounds)
 #include "file_search_job_api.hpp"
 #include "file_search_job_rules.hpp"
 #include "http_route_sink.hpp"
@@ -32,6 +33,15 @@ constexpr const char* kViewVerb = "file_search_job.view";
 constexpr const char* kTargetType = "FileSearchJob";
 /// The most bytes of a request's User-Agent a job's rows carry.
 constexpr std::size_t kMaxUserAgentBytes = 256;
+
+// The request's own bounds and the pre-routing cap row must agree (the epoch bump and crypto layout
+// precedent): these asserts ARE the enforcement of the pair, and a change to either fails the build.
+static_assert(api::kBodyCapBytes ==
+                  resolve_body_cap("POST", "/api/v1/file-search/jobs").max_body_bytes,
+              "body_cap_policy.hpp's /api/v1/file-search/jobs row must mirror kBodyCapBytes");
+static_assert(api::kMaxJobTargets + 64 <=
+                  resolve_body_cap("POST", "/api/v1/file-search/jobs").max_json_values,
+              "the file_search_jobs value budget must hold kMaxJobTargets ids and the other values");
 
 // The four approval-mint refusals are the shared tokens of the other approval surfaces, and every
 // one has a row in the refusal table.
