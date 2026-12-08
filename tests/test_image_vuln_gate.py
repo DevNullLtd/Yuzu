@@ -4088,8 +4088,8 @@ class WorkflowWiring(unittest.TestCase):
             grant = workflow_packages_write(text)
             granted |= {(wf.name, job) for job, body in jobs_of(text).items() if job_packages_write(body, grant)}
         stale = stale_push_listings(found, granted, GATED_PUSH_JOBS, NOT_RELEASE_IMAGES)
-        self.assertFalse(stale, "listed as pushing (or, in NOT_RELEASE_IMAGES, as getting packages: write), but "
-                                f"no push marker or grant found: {sorted(stale)}")
+        self.assertFalse(stale, "listed, but neither pushes nor (NOT_RELEASE_IMAGES only) gets packages: write: "
+                                f"{sorted(stale)}")
 
     @staticmethod
     def workflow_texts():
