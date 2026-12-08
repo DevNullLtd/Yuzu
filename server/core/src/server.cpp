@@ -1317,12 +1317,13 @@ public:
                           "the store for any redeemer that supplies a precondition, so it "
                           "mirrors yuzu_mcp_approval_precondition_denied_total (which adds the "
                           "MCP tool); each denial also writes an approval.precondition_denied "
-                          "audit row. TODAY only origin=mcp can move (every MCP "
-                          "approval-gated recall supplies a precondition: the request match, "
-                          "plus the rotation state check for confirm_engine_rotation); the "
-                          "instruction, schedule and guardian_deploy series are "
-                          "pre-seeded at zero and stay there until a redeemer for that surface "
-                          "exists",
+                          "audit row. TODAY origin=mcp and origin=file_search_job can move (every "
+                          "MCP approval-gated recall supplies a precondition: the request match, "
+                          "plus the rotation state check for confirm_engine_rotation; so does the "
+                          "spend of a file search job ticket by POST /api/v1/file-search/jobs, "
+                          "for the request match); the instruction, schedule and "
+                          "guardian_deploy series are pre-seeded at zero and stay there until a "
+                          "redeemer for that surface exists",
                           "counter");
         metrics_.describe("yuzu_mcp_approval_burned_total",
                           "MCP approval-ticket recalls that SUCCESSFULLY consumed a one-time, "
@@ -1818,7 +1819,9 @@ public:
         // queue (1000) filling is what it protects. Closed reason set, every member pre-seeded so
         // an absent() alert reads "never happened", not "no series yet".
         metrics_.describe(yuzu::server::instruction_execute::kApprovalRefusedMetric,
-                          "Approval-gated execute calls refused at the approval-submit step, by "
+                          "Approval-gated execute calls, and file search job approval mints "
+                          "(POST /api/v1/file-search/jobs by an account that is not an "
+                          "administrator), refused at the approval-submit step, by "
                           "reason: approval_cap_reached (this principal already holds about 25 pending "
                           "approvals, a per-principal soft bound; HTTP 429 on REST, JSON-RPC -32004 "
                           "with error.data.reason approval_cap_reached on MCP), approval_unavailable (no "
