@@ -3431,6 +3431,38 @@ def job_needs(body):
     return set()
 
 
+def _grants_packages_write(value, block):
+    """Whether a `permissions:` value (the text after the colon) or its indented block grants
+    `packages: write` (`write-all` grants everything)."""
+    if re.match(r"write-all\b", value):
+        return True
+    return bool(re.search(r"\bpackages:\s*write\b", value + "\n" + block))
+
+
+def workflow_packages_write(text):
+    """None if the workflow has no top-level `permissions:` (its jobs then get the repository's
+    default token permissions, which this text cannot show); else whether that block grants
+    `packages: write`."""
+    head = "\n".join(ln for ln in text.split("\njobs:")[0].splitlines() if not ln.lstrip().startswith("#"))
+    m = re.search(r"^permissions:[ \t]*(.*?)[ \t]*(?:#.*)?$\n?((?:[ \t]+\S.*\n?)*)", head, re.M)
+    if not m:
+        return None
+    return _grants_packages_write(m.group(1), m.group(2))
+
+
+def job_packages_write(body, workflow_grant):
+    """Whether a job's token has `packages: write`: its own job-level `permissions:` decides if it
+    has one, else it inherits the workflow's (workflow_grant)."""
+    lines = [ln for ln in body.splitlines() if ln.strip()]
+    if not lines:
+        return bool(workflow_grant)
+    ind = min(len(ln) - len(ln.lstrip(" ")) for ln in lines)
+    m = re.search(rf"^ {{{ind}}}permissions:[ \t]*(.*?)[ \t]*(?:#.*)?$\n?((?: {{{ind + 1},}}\S.*\n?)*)", body, re.M)
+    if not m:
+        return bool(workflow_grant)
+    return _grants_packages_write(m.group(1), m.group(2))
+
+
 def job_if(body):
     """A job body's job-level `if:` expression (the one at the body's own indent), or None."""
     lines = [ln for ln in body.splitlines() if ln.strip()]
@@ -3512,12 +3544,27 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
     that no two gated jobs (or matrix legs) gate the same image name; and that
     check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES name exactly the images the
     earlier jobs gate, and PUBLISHED (which drives pre-release.yml's post-release scan check)
-    exactly the images every gated job gates.
+    exactly the images every gated job gates. Also that every workflow has a top-level
+    `permissions:` block and that every job whose token gets `packages: write` (its own block, or
+    the workflow's when it has none) is in GATED_PUSH_JOBS or NOT_RELEASE_IMAGES, so a registry
+    write credential cannot reach an unlisted job, whatever it runs with it (a marketplace action,
+    a raw registry API write). This relates to #8224, whose runtime guard on registry write
+    credentials is still open there; a job pushing with another credential (a PAT) is not seen.
     """
     gated_keys = GATED_PUSH_JOBS if gated_push_jobs is None else gated_push_jobs
     not_release = set(NOT_RELEASE_IMAGES if not_release_images is None else not_release_images)
     published_list = PUBLISHED if published is None else published
     found = []
+    for wf, text in sorted(workflows.items()):
+        grant = workflow_packages_write(text)
+        if grant is None:
+            found.append(f"{wf} has no top-level permissions: block, so its jobs get the repository's default "
+                         "token permissions, which can include packages: write")
+        for job, body in jobs_of(text).items():
+            if job_packages_write(body, grant) and (wf, job) not in gated_keys | not_release:
+                found.append(f"{wf} job {job} gets packages: write but is in neither GATED_PUSH_JOBS nor "
+                             "NOT_RELEASE_IMAGES (a registry write credential outside the listed jobs; "
+                             "relates to #8224)")
     for wf, text in sorted(workflows.items()):
         for job, body in jobs_of(text).items():
             m = RETAG.search(body)
@@ -4152,6 +4199,28 @@ class WorkflowWiring(unittest.TestCase):
                 chisel_leg, chisel_leg + "          - {image: extra, dockerfile: x}\n")),
             "a matrix with an exclude: key": dict(want="cannot read the image names", rel=rel.replace(
                 chisel_leg, chisel_leg + "        exclude:\n          - image: agent\n")),
+            # up8-R2 (#9726 governance; relates to #8224): packages: write outside the listed jobs.
+            "an unlisted job granted packages: write": dict(
+                want="new.yml job tagger gets packages: write",
+                wfs={**wfs, "new.yml": "on: push\npermissions:\n  contents: read\njobs:\n  tagger:\n"
+                                       "    permissions:\n      packages: write   # retag\n    runs-on: x\n"
+                                       "    steps:\n      - uses: some/registry-tag-action@v1\n"}),
+            "packages: write granted at workflow level": dict(
+                want="new.yml job tagger gets packages: write",
+                wfs={**wfs, "new.yml": "on: push\npermissions:\n  packages: write\njobs:\n  tagger:\n"
+                                       "    runs-on: x\n    steps:\n      - run: curl -X PUT x\n"}),
+            "write-all on a job": dict(
+                want="new.yml job tagger gets packages: write",
+                wfs={**wfs, "new.yml": "on: push\npermissions: {}\njobs:\n  tagger:\n    permissions: write-all\n"
+                                       "    runs-on: x\n    steps:\n      - run: true\n"}),
+            "packages: write in a flow-mapping job block": dict(
+                want="new.yml job tagger gets packages: write",
+                wfs={**wfs, "new.yml": "on: push\npermissions: {}\njobs:\n  tagger:\n"
+                                       "    permissions: {contents: read, packages: write}\n"
+                                       "    runs-on: x\n    steps:\n      - run: true\n"}),
+            "a workflow with no top-level permissions": dict(
+                want="new.yml has no top-level permissions: block",
+                wfs={**wfs, "new.yml": "on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: true\n"}),
             # Refusal branches with no other mutant (qe-9726-1).
             "release.yml has no release job": dict(want="release.yml has no release job",
                                                   rel=rel.replace("\n  release:\n", "\n  releasex:\n")),
@@ -4196,6 +4265,19 @@ class WorkflowWiring(unittest.TestCase):
                 errs = publish_job_list_errors(w, r, m.get("check", check), m.get("gated"), m.get("not_release"),
                                                m.get("published"))
                 self.assertTrue(any(m["want"] in e for e in errs), f"{label} survived: {errs}")
+
+    def test_packages_write_follows_job_and_workflow_permissions(self):
+        self.assertIsNone(workflow_packages_write("on: push\njobs:\n  a:\n    runs-on: x\n"))
+        self.assertFalse(workflow_packages_write("on: push\npermissions:\n  contents: read\njobs:\n"))
+        self.assertFalse(workflow_packages_write("on: push\npermissions: read-all\njobs:\n"))
+        self.assertTrue(workflow_packages_write("on: push\npermissions: write-all\njobs:\n"))
+        self.assertTrue(workflow_packages_write("permissions:  # why\n  packages: write\njobs:\n"))
+        self.assertFalse(workflow_packages_write("# permissions:\n#   packages: write\npermissions: {}\njobs:\n"))
+        # A job's own block replaces the workflow's, in either direction.
+        self.assertFalse(job_packages_write("    permissions:\n      contents: read\n    runs-on: x", True))
+        self.assertTrue(job_packages_write("    runs-on: x", True))
+        self.assertTrue(job_packages_write("    permissions:\n      packages: write\n    runs-on: x", False))
+        self.assertFalse(job_packages_write("    runs-on: x\n    steps:\n      - run: echo packages: write", False))
 
     def test_job_needs_reads_each_yaml_form(self):
         self.assertEqual(job_needs("    runs-on: x\n    needs: [a, 'b']\n"), {"a", "b"})
