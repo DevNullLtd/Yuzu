@@ -7,9 +7,9 @@
 // BEFORE `AuthManager::remove_user_checked`. The best-effort early refusal (`would_strand`) runs
 // before the revoke, so the LATE refusal (the guard saying no after credentials were already
 // revoked) needs state to change in the window between them. `revoke_for_principal` takes
-// `pg_advisory_xact_lock(hashtext(principal_id))`, so a test that holds the same session-level
-// advisory lock parks the request exactly there, mutates the world, and releases. No production
-// seam, hook or test-only member is involved.
+// `pg_advisory_xact_lock(hashtextextended('api_token_store:principal:' || id, 0))`, so a test
+// that holds the same session-level advisory lock parks the request exactly there, mutates the
+// world, and releases. No production seam, hook or test-only member is involved.
 //
 // Usage:
 //   PrincipalLockGate gate(pool, "alice");          // takes the lock
@@ -114,7 +114,8 @@ public:
         : pool_(pool), principal_(std::move(principal)), lease_(pool.acquire()) {
         REQUIRE(lease_);
         yuzu::server::pg::PgResult r = yuzu::server::pg::exec_params(
-            lease_.get(), "SELECT pg_advisory_lock(hashtext($1))",
+            lease_.get(),
+            "SELECT pg_advisory_lock(hashtextextended('api_token_store:principal:' || $1, 0))",
             std::vector<std::string>{principal_});
         REQUIRE(r.status() == PGRES_TUPLES_OK);
         held_ = true;
@@ -141,7 +142,9 @@ public:
         // ignoring it.
         try {
             yuzu::server::pg::PgResult r = yuzu::server::pg::exec_params(
-                lease_.get(), "SELECT pg_advisory_unlock(hashtext($1))",
+                lease_.get(),
+                "SELECT pg_advisory_unlock("
+                "hashtextextended('api_token_store:principal:' || $1, 0))",
                 std::vector<std::string>{principal_});
             if (r.status() != PGRES_TUPLES_OK)
                 std::fprintf(stderr, "PrincipalLockGate: pg_advisory_unlock('%s') failed\n",

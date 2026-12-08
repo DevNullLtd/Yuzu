@@ -173,6 +173,31 @@ using keystore::kKdfMaxEncryptedSafes;
 using keystore::kKdfMaxIterations;
 using keystore::kKdfMaxTotalIterations;
 
+// ---- the keystore password a scan names ----
+
+/// The request parameter that names the ONE keystore password of a scan: the KEY of a secret the operator configured
+/// for this plugin (ADR-3011), never a value.
+inline constexpr std::string_view kKeystoreSecretParam = "keystore_secret_ref";
+
+/// Binds the reference NAME into the request's query hash (a cursor issued under another reference, or none, is then
+/// `bad_cursor` through the driver's own check) and decides what the readers get: `delivered` when it is a secret,
+/// null when no reference was named (nothing changes). A reference the dispatch delivered nothing for (null or empty)
+/// is `secret_not_delivered`, which the driver answers as `invalid` before any read: a named password is never
+/// silently the default behaviour. The returned pointer is `delivered` itself, never a copy.
+[[nodiscard]] inline const char* apply_secret_ref(cd::Request& req, std::string_view ref, const char* delivered) {
+    if (ref.empty())
+        return nullptr;
+    std::string bound(reinterpret_cast<const char*>(req.query_hash.data()), req.query_hash.size());
+    bound += "\nkeystore_secret_ref=";
+    bound += ref;
+    req.query_hash = cd::detail::hash16(bound);
+    if (delivered != nullptr && delivered[0] != '\0')
+        return delivered;
+    if (req.error.empty())
+        req.error = "secret_not_delivered";
+    return nullptr;
+}
+
 // ---- the parser ----
 
 namespace detail {
@@ -242,9 +267,11 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
 /// PKCS#7 or PKCS#12, a JKS or JCEKS file, or (by name, as it has no magic) a BKS file. Every other format, and a
 /// file that is none of these, is `unsupported|format_unsupported`, never a silent clean answer. One call reads one
 /// file: `budget` is that file's key-derivation budget. `scratch` holds a decrypted PKCS#12 safe and is zero on return.
-/// The caller wipes `bytes` (cd::parse_and_wipe).
+/// The caller wipes `bytes` (cd::parse_and_wipe). `operator_password` is the one keystore password the action
+/// delivered (null when none was named, and for a per-user root): a pointer for this call only, handed to the three keystore readers and kept
+/// by nothing.
 [[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes, KdfBudget& budget,
-                                                    std::string& scratch) {
+                                                    std::string& scratch, const char* operator_password) {
     cd::ParsedFile out;
     // A tier 2 file is read only because its first bytes looked like something; when no reader claims it, it says
     // nothing (a binary file that merely starts with a SEQUENCE is not a finding). A tier 1 name is a promise of a
@@ -293,7 +320,7 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
             detail::set_format(*p7, "pkcs7");
             return std::move(*p7);
         }
-        if (auto p12 = keystore::parse_pkcs12(bytes, budget, scratch)) {
+        if (auto p12 = keystore::parse_pkcs12(bytes, budget, scratch, operator_password)) {
             detail::set_format(*p12, "pkcs12");
             return std::move(*p12);
         }
@@ -307,7 +334,7 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
             unsupported();
             return out;
         }
-        out = detail::java_objects(store->entries, keystore::verify_java_integrity(*store));
+        out = detail::java_objects(store->entries, keystore::verify_java_integrity(*store, operator_password));
         detail::set_format(out, store->jceks ? "jceks" : "jks");
         detail::gap_of_end(out, store->end, store->tally.foreign);
         return out;
@@ -346,7 +373,7 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
     }
     if (detail::has_keystore_extension(name)) {
         if (const auto store = keystore::read_bks_store(detail::as_bytes(bytes), cd::kMaxCertsPerContainer)) {
-            const keystore::OpenedWith opened = keystore::verify_bks_integrity(budget, *store);
+            const keystore::OpenedWith opened = keystore::verify_bks_integrity(budget, *store, operator_password);
             out = detail::java_objects(store->entries, opened);
             detail::set_format(out, "bks");
             detail::gap_of_end(out, store->end, store->tally.foreign);
@@ -358,18 +385,21 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
     return out;
 }
 
-/// The same, for one file with a fresh budget that asks `stop` before every derivation.
+/// The same, for one file with a fresh budget that asks `stop` before every derivation. `scan_parser` calls it with the
+/// delivered password, or none for a per-user root; a test may leave both defaults.
 [[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes,
-                                                    const std::function<bool()>& stop = {}) {
+                                                    const std::function<bool()>& stop = {},
+                                                    const char* operator_password = nullptr) {
     KdfBudget budget(stop);
     std::string scratch;
-    return parse_scan_file(name, bytes, budget, scratch);
+    return parse_scan_file(name, bytes, budget, scratch, operator_password);
 }
 
-/// The FileParser of a scan root: each file is parsed with a budget of its own and the action's stop predicate.
-[[nodiscard]] inline cd::FileParser scan_parser(std::function<bool()> stop) {
-    return [stop = std::move(stop)](const std::string& name, std::string& bytes) {
-        return parse_scan_file(name, bytes, stop);
+/// The FileParser of a scan root: each file is parsed with a budget of its own and the action's stop predicate. The
+/// closure holds `operator_password` for as long as the plan lives, which is the execute call that read it.
+[[nodiscard]] inline cd::FileParser scan_parser(std::function<bool()> stop, const char* operator_password) {
+    return [stop = std::move(stop), operator_password](const std::string& name, std::string& bytes) {
+        return parse_scan_file(name, bytes, stop, operator_password);
     };
 }
 
@@ -588,6 +618,10 @@ struct LocalUsers {
             home.remove_suffix(1);
         if (home.empty() || home == "/" || home == "/nonexistent")
             continue; // an account with no home
+        if (f[0].empty()) {
+            ++out.dropped; // no name: its roots could not say they are a user's, so the delivered password would reach them
+            continue;
+        }
         if (!valid_root(home)) {
             ++out.dropped;
             continue;
@@ -633,7 +667,7 @@ struct LocalUsers {
 /// failed source, never a walk of wherever it resolves. A root with no `admit` rule reads a per-user key directory below
 /// it by file name only and under the owner and one-link rule (FileRoot::key_dir), and leaves to a dedicated root of the
 /// plan the key directory that root reads (ScanRoot::left_to).
-[[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg) {
+[[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password) {
     const std::string id = "scan:" + root.path;
     if (!valid_root(root.path))
         return status_source(id, {"inaccessible", "read_failed"});
@@ -642,7 +676,10 @@ struct LocalUsers {
     fr.kind = std::string(cd::kScanSourceKinds[0]);
     fr.root = root.path;
     fr.store_id = root.path;
-    fr.parse = root.admit ? ssh::key_dir_parser() : scan_parser(leg.stop);
+    // A per-user root (a non-empty `user`; local_user_homes admits no account without a name) never gets the delivered
+    // password (ADR-3010 D10c): its owner can plant a keystore there and time the rejection.
+    fr.parse = root.admit ? ssh::key_dir_parser()
+                          : scan_parser(leg.stop, root.user.empty() ? operator_password : nullptr);
     fr.depth = root.depth;
     fr.user = root.user;
     fr.admit = root.admit ? root.admit : std::function<cd::Admit(const std::string&)>(candidate);
@@ -677,6 +714,6 @@ struct LocalUsers {
 /// The sources of this OS, in plan order. Defined by the one shell compiled for it
 /// (certificates_scan_{linux,macos,win}.cpp). Reads no object: names and listings only, plus the size-capped
 /// /etc/passwd read on Linux and the known-folder lookups on Windows, neither with a deadline of its own (ADR-3008 D7).
-[[nodiscard]] std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx);
+[[nodiscard]] std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password);
 
 } // namespace yuzu::certificates_scan

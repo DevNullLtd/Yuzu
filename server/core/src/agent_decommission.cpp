@@ -123,8 +123,10 @@ AgentDecommission::AgentDecommission(const AgentDecommissionStores& stores) {
                                    })
                                  : nullptr});
     // The tenth store (#6352): the agent's management-group memberships. Registered LAST.
-    // `deleted` means every membership row for the id was removed; the enrolment row is NOT touched,
-    // so decommission still does not un-enrol the agent.
+    // `deleted` means the COMMIT of the membership removal was acknowledged: every membership row
+    // the agent had in the groups the transaction locked at its start was removed (a membership
+    // added to another group after that point is not); the enrolment row is NOT touched, so
+    // decommission still does not un-enrol the agent.
     // It reports WHICH groups the agent left (the audit evidence of a scope change).
     if (stores.management_group_memberships) {
         add_store_with_detail(
@@ -134,9 +136,10 @@ AgentDecommission::AgentDecommission(const AgentDecommissionStores& stores) {
                 std::size_t count = 0;
                 if (!p->delete_agent(id, &removed, &count))
                     return false;
-                // The DELETE has committed: building the evidence must never turn this into a
-                // `Failed` (the contract says Failed means the delete did not commit). An
-                // exception here (out of memory) degrades the evidence, never the outcome.
+                // The COMMIT was acknowledged: building the evidence must never turn this into
+                // a `Failed` (the contract says Failed means the delete is not confirmed
+                // committed). An exception here (out of memory) degrades the evidence, never the
+                // outcome.
                 try {
                     detail = format_group_evidence(std::move(removed), count);
                     // Also in the server log, so the group set survives a lost outcome audit row.
@@ -240,10 +243,10 @@ DecommissionResult AgentDecommission::decommission(std::string_view agent_id) {
                              t.name, ::yuzu::log_id_token(agent_id));
             } else {
                 r.outcome = DecommissionOutcome::Failed;
-                r.error = "delete_agent reported failure (delete did not commit)";
+                r.error = "delete_agent reported failure (delete not confirmed committed)";
                 ++result.failed;
                 spdlog::error("AgentDecommission: store '{}' delete_agent reported failure for "
-                              "agent={} (delete did not commit — recorded Failed, not Deleted)",
+                              "agent={} (delete not confirmed committed - recorded Failed, not Deleted)",
                               t.name, ::yuzu::log_id_token(agent_id));
             }
         } catch (const std::exception& e) {

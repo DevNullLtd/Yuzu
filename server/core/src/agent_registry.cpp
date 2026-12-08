@@ -1380,7 +1380,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"certificates.delete", "Delete a certificate by thumbprint from a given store"},
         {"certificates.discover", "Discover every certificate in the OS stores of a device, with every decoded data point"},
         {"certificates.protocols", "Report the protocols a device is configured to speak and the certificate each service is configured to present"},
-        {"certificates.scan", "Scan the likely locations of a device for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries keystore passwords none, empty and changeit only; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
+        {"certificates.scan", "Scan the likely locations of a device for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries keystore passwords in this order on a machine root: the secret named by keystore_secret_ref when one is delivered, then none, empty and the Java default, and on a per-user profile root only none, empty and the Java default; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
         // event_logs
         {"event_logs.errors", "Recent error events from a specified log"},
         {"event_logs.query", "Search events by keyword"},
@@ -3342,9 +3342,15 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     metrics.clear_gauge_family("yuzu_fleet_spark_quarantined");
     metrics.clear_gauge_family("yuzu_fleet_spark_slow_op");
     metrics.clear_gauge_family("yuzu_fleet_spark_unsupported"); // F7, #2298 rung 2
-    // #2240: categorical family, rebuilt each sweep (absent-not-zero). The two meta gauges
-    // (_reporting, _tag_rejected) are NOT cleared: they are re-set unconditionally below, so a
-    // cleared-then-unpublished window can never read as "sweep did not run".
+    // #2240: categorical family, rebuilt each sweep (absent-not-zero). The two UNLABELLED backend
+    // meta gauges (_reporting, _tag_rejected) are NOT cleared: they are re-set unconditionally
+    // below, so a cleared-then-unpublished window can never read as "sweep did not run". The
+    // LABELLED meta gauges (the net *_reporting families and the #7658 spark_fault pair) ARE
+    // cleared and republished: they must be, so an os that stops reporting leaves no stale series
+    // (the registry has no per-label removal). That all happens inside one mu_ hold, but a scrape
+    // takes only the registry lock, so a scrape can land between a clear and the republish; the
+    // net families clear at the top (a window of the whole sweep) and the spark_fault family
+    // clears immediately before its publish (a window of a few registry lock acquisitions).
     metrics.clear_gauge_family(kGuardianBackendGauge);
     // Guardian durable lifecycle-journal telemetry (#2298 gate 3). Same rule, and it
     // bites hardest here: the writer is sparse (a 0 counter ships no tag), so on a
@@ -3395,6 +3401,10 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     // per-agent reading that nobody may report). The dedup agent COUNTS are server-owned counts
     // published every sweep, 0 included, so they need no clear (same as the OTA gauge).
     metrics.clear_gauge_family(kDedupRowsMaxGauge);
+    // #7658: the Spark runtime catch-counter fault trio is NOT cleared here: every gauge of the
+    // family carries the `os` label and is cleared and re-published as one block at the END of
+    // this pass (see "the Spark runtime catch-counter fault trio" below), so a scrape cannot land
+    // between a top-of-sweep clear and a bottom-of-sweep publish.
 
     // Aggregate
     std::unordered_map<std::string, int> os_counts;
@@ -3591,6 +3601,25 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     static const std::string kKeyGuardianBackend{kGuardianBackendTag};
     int gh_reporting = 0;
     int gh_tag_rejected = 0;
+    // #7658: the Spark runtime catch-counter fault trio (kGuardianSparkFaultMetrics): a COUNT OF
+    // AGENTS per normalized `os`, not a sum. One bucket per os the sweep saw (bounded: the closed
+    // normalize_os set). `reporting` is the denominator: the presence tag parsed AND all three tags
+    // present. `rejected` is the agents with a refused value OR a partial set (so an agent can be
+    // in both, when its set is complete but a sibling value was refused). `counts[i]` is the
+    // reporting agents whose row-i value is above 0.
+    struct GuardianSparkFaultOsBucket {
+        int reporting = 0;
+        int rejected = 0;
+        std::array<int, kNGuardianSparkFaultMetrics> counts{};
+    };
+    std::unordered_map<std::string, GuardianSparkFaultOsBucket> gsf_os;
+    // Same static-destruction-safety rationale as gj_keys above.
+    static const std::array<std::string, kNGuardianSparkFaultMetrics> gsf_keys = [] {
+        std::array<std::string, kNGuardianSparkFaultMetrics> keys;
+        for (std::size_t i = 0; i < kNGuardianSparkFaultMetrics; ++i)
+            keys[i] = kGuardianSparkFaultMetrics[i].tag;
+        return keys;
+    }();
     // Same static-destruction-safety rationale as gj_keys above.
     static const std::array<std::string, kNGuardianHealthMetrics> gh_keys = [] {
         std::array<std::string, kNGuardianHealthMetrics> keys;
@@ -4024,6 +4053,55 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             }
         }
 
+        // #7658: the Spark runtime catch-counter fault trio, a count of agents per os. The bucket
+        // is touched for EVERY agent so `_reporting`/`_tag_rejected` publish (0 included) for each
+        // os the sweep saw. An agent is MEASURED only if its presence tag (row
+        // kGuardianSparkFaultPresenceIndex) parsed AND every sibling tag is present: the agent
+        // writes the presence tag LAST, so a set without it, or a presence tag without a sibling,
+        // is a half-written or forged set. That is counted once in `rejected`, is NOT in
+        // `reporting`, and is in no count (never a clean 0 for a counter nobody sent). A fully
+        // absent trio is skipped (a legacy-path or pre-export agent). A measured agent whose
+        // sibling VALUE is refused is rejected once and still in `reporting`; its valid rows count
+        // and the refused row does not, never clamped. A count therefore never exceeds
+        // `reporting`. In-place reads under the existing mu_ pass: no copy, no new lock, no
+        // allocation per agent after the first agent of an os.
+        {
+            auto& bucket = gsf_os[net_os];
+            bool value_rejected = false;
+            bool presence_valid = false;
+            std::size_t present = 0;
+            std::array<bool, kNGuardianSparkFaultMetrics> counted{};
+            for (std::size_t i = 0; i < kNGuardianSparkFaultMetrics; ++i) {
+                const auto it = snap.status_tags.find(gsf_keys[i]);
+                if (it == snap.status_tags.end())
+                    continue;
+                ++present;
+                switch (classify_guardian_spark_fault_value(it->second)) {
+                case GuardianSparkFaultVerdict::kRejected:
+                    value_rejected = true;
+                    break;
+                case GuardianSparkFaultVerdict::kCounted:
+                    counted[i] = true;
+                    if (i == kGuardianSparkFaultPresenceIndex)
+                        presence_valid = true;
+                    break;
+                case GuardianSparkFaultVerdict::kNotCounted:
+                    if (i == kGuardianSparkFaultPresenceIndex)
+                        presence_valid = true;
+                    break;
+                }
+            }
+            const bool measured = presence_valid && present == kNGuardianSparkFaultMetrics;
+            if (value_rejected || (present > 0 && !measured))
+                ++bucket.rejected;
+            if (measured) {
+                ++bucket.reporting;
+                for (std::size_t i = 0; i < kNGuardianSparkFaultMetrics; ++i)
+                    if (counted[i])
+                        ++bucket.counts[i];
+            }
+        }
+
         // Guardian durable lifecycle-journal telemetry (#2298 gate 3). Unconditional -
         // unlike spark there is no posture/denominator tag to gate on: the writer is
         // sparse, so simply having a key IS the report. Reads go through get_view() so
@@ -4088,10 +4166,17 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             const auto raw = get_view(gh_keys[i]);
             if (raw.empty())
                 continue;
-            if (auto v = parse_guardian_health_count(raw)) {
-                gh_sum[i] += *v;
+            // #7658: the two cumulative VOLUME rows have their own bound (2^53 - 1, a saturating
+            // sum) and, like the age rows below, DELIBERATELY do not feed health_reported_any: an
+            // agent reporting only routine volume is not "an agent with a health counter". Every
+            // other row keeps the 1e9 ceiling and the plain sum, unchanged.
+            const bool volume = is_guardian_health_volume_row(i);
+            if (auto v = volume ? parse_guardian_health_volume_count(raw)
+                                : parse_guardian_health_count(raw)) {
+                gh_sum[i] = volume ? add_guardian_health_volume(gh_sum[i], *v) : gh_sum[i] + *v;
                 gh_reported[i] = true;
-                health_reported_any = true;
+                if (!volume)
+                    health_reported_any = true;
             } else {
                 ++gh_tag_rejected;
             }
@@ -4418,6 +4503,38 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
                     .set(static_cast<double>(counts[i]));
     metrics.gauge(kGuardianBackendReportingGauge).set(static_cast<double>(gb_reporting));
     metrics.gauge(kGuardianBackendTagRejectedGauge).set(static_cast<double>(gb_tag_rejected));
+
+    // #7658: the Spark runtime catch-counter fault trio. The whole family (all five gauges carry
+    // `os`) is cleared HERE, immediately before the republish, rather than at the top of the pass:
+    // an os no agent reported this sweep leaves no stale series, and the window in which a
+    // concurrent scrape sees the family absent shrinks from the whole sweep to the lock
+    // acquisitions below. `_reporting{os}` and `_tag_rejected{os}` publish for every os the sweep
+    // saw, INCLUDING 0; a count publishes (including 0) only for an os whose `_reporting` is above
+    // 0, so an os with no measured agent has NO count series (not measured), never a fabricated
+    // clean 0. Label values are the normalize_os allowlist, never agent bytes.
+    for (const auto& m : kGuardianSparkFaultMetrics)
+        metrics.clear_gauge_family(m.gauge);
+    metrics.clear_gauge_family(kGuardianSparkFaultReportingGauge);
+    metrics.clear_gauge_family(kGuardianSparkFaultTagRejectedGauge);
+    for (const auto& [os, bucket] : gsf_os) {
+        metrics.gauge(kGuardianSparkFaultReportingGauge, {{kGuardianSparkFaultLabelOs, os}})
+            .set(static_cast<double>(bucket.reporting));
+        metrics.gauge(kGuardianSparkFaultTagRejectedGauge, {{kGuardianSparkFaultLabelOs, os}})
+            .set(static_cast<double>(bucket.rejected));
+        if (bucket.reporting > 0)
+            for (std::size_t i = 0; i < kNGuardianSparkFaultMetrics; ++i)
+                metrics
+                    .gauge(kGuardianSparkFaultMetrics[i].gauge, {{kGuardianSparkFaultLabelOs, os}})
+                    .set(static_cast<double>(bucket.counts[i]));
+    }
+
+    // #7658: reached only when every step above completed (a throw leaves the previous value). A
+    // sweep that throws part-way leaves the families above half-published, which is why this
+    // timestamp, and not a gauge's own presence, is the signal that the rollup is current.
+    metrics.gauge(kHealthSweepLastSuccessGauge)
+        .set(static_cast<double>(std::chrono::duration_cast<std::chrono::seconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count()));
 }
 
 void AgentHealthStore::recompute_perf_os_gauges(

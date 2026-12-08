@@ -866,7 +866,7 @@ kind: InstructionDefinition
 metadata:
   id: security.certificates.scan
   displayName: Scan for Certificate Files and Keystores
-  version: 1.0.0
+  version: 1.1.0
   description: >
     Scans the places on one device where a certificate is likely to have been left, within the bounds
     stated below, and reports each certificate found with the data points it holds (subject, issuer,
@@ -876,9 +876,16 @@ metadata:
     parsed or returned: a key entry of a keystore is skipped unparsed and is reported only as a key
     answer from the keystore's own metadata. The buffer a read returns and each decrypted safe are wiped
     when the parse ends; the file reader's own copies of the bytes, what it held when a read failed and
-    OpenSSL's copy of a decoded PKCS#12 and the decode temporary of one de-armored OpenPGP line are freed, not wiped. No secret is fetched: the keystore
-    passwords tried are none, the empty password and the Java default, each against the integrity value
-    or MAC (a PKCS#12 with no MAC: its first encrypted safe), and the row says which opened the file (ks.opened_with), never the password. Read-only:
+    OpenSSL's copy of a decoded PKCS#12 and the decode temporary of one de-armored OpenPGP line are freed, not wiped. A keystore password is read only by
+    reference: keystore_secret_ref names a secret configured for the certificates plugin, a reference
+    and never a value, and the passwords tried on a keystore file under a machine root are that secret
+    first when one is delivered, then none, the empty password and the Java default, each against the
+    integrity value or MAC (a PKCS#12 with no MAC: its first encrypted safe); a per-user profile root is
+    never given the secret (a home that sits below a machine root is also walked as that machine root).
+    The row says which opened the file
+    (ks.opened_with: operator_password, no_password, empty_password, default_password or not_verified),
+    never the password; a keystore the delivered secret opens does not say whether another candidate
+    would also have opened it. Read-only:
     nothing is changed. Where it looks: Linux, /etc to four levels, /etc/pki/ca-trust/extracted/java,
     /opt, /srv, /usr/local/etc to three levels, /usr/lib/jvm, /usr/java and, for each local user (uid 0
     and from 1000, at most 64), the NSS database, Firefox, Thunderbird and snap Firefox profile
@@ -923,8 +930,8 @@ metadata:
     row stating whether all of it was read, so an empty result is never confusable with an unread one; a
     cursor is valid only in the agent process that issued it and for the same list of local users, and a
     slice is not a snapshot. The same certificate found in several places is one cert row with several
-    occ rows (join on id and occ_id). On by default on every OS; dispatched under Security:Read and
-    gated to an administrator or an approval; what it stores is readable only with a global
+    occ rows (join on id and occ_id). On by default on every OS; dispatched under Security:Read, or under PluginSecret:Read
+    when keystore_secret_ref is named, and gated to an administrator or an approval; what it stores is readable only with a global
     Forensics:Read, as is every certificates action's stored result. File paths, aliases and
     certificate subjects, SSH principals and OpenPGP user ids can name people and machines; the
     answer is personal data to the extent they do.
@@ -992,6 +999,27 @@ spec:
           before any certificate is read.
         validation:
           maxLength: 12288
+      keystore_secret_ref:
+        type: string
+        displayName: Keystore Secret Reference
+        description: >
+          Optional. The KEY of a secret configured for the certificates plugin (PUT
+          /api/v1/plugin-config/certificates/<key>/secret): a reference and never a value, so the
+          password itself is never a parameter, is never stored with the call and is not part of the
+          cursor. The agent reads it once, on the execute thread, and tries it first on every keystore
+          file under a machine root (then none, the empty password and the Java default); a keystore
+          a per-user profile root is never given it (a home below a machine root is also walked as that
+          root); a keystore it opens says
+          operator_password and never the password. The secret goes to every directly connected agent
+          the dispatch reaches, and root on any of them can read it: name the devices with agent_ids and
+          use a high-entropy secret that no other system uses. A call
+          that names it is dispatched under
+          PluginSecret:Read, and the secret is delivered only to a directly connected agent whose
+          stream presented its own certificate. Name it again on every resumed slice: a cursor issued
+          under another reference, or under none, is refused with bad_cursor. A call that names a
+          reference and is given no secret answers invalid with secret_not_delivered and reads nothing.
+        validation:
+          maxLength: 128
       issuer:
         type: string
         displayName: Issuer Contains

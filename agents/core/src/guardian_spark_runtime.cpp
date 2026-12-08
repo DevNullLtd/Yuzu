@@ -3136,8 +3136,9 @@ GuardianSparkRuntime::probe_key_health(const std::string& key, const std::string
         return KeyHealthProbe{.subscription = subscription,
                               .health = backend_->subscription_health(subscription)};
     } catch (...) {
-        // #5719 item 4: counted, in-process only (read by tests; no log, heartbeat or export
-        // reads it). registry_mu_ is not held here (the lock above is scoped to its own block),
+        // #5719 item 4: counted, exported as heartbeat tag yuzu.guardian_health_probe_failures
+        // (#7658) while prefer_spark_ is true; the throw itself is not logged. registry_mu_ is
+        // not held here (the lock above is scoped to its own block),
         // and a relaxed fetch_add takes no lock and allocates nothing.
         health_probe_failures_.fetch_add(1, std::memory_order_relaxed);
         return std::nullopt; // unknown health is not healthy: the rule is rebuilt
@@ -3163,8 +3164,9 @@ void GuardianSparkRuntime::sweep_key_health(bool report_dead) {
         for (const auto& [key, pk] : keys_)
             snapshot.emplace_back(key, pk->subscription);
     } catch (...) {
-        // #5719 item 4: counted, in-process only (read by tests; no log, heartbeat or export
-        // reads it). The lock_guard above was destroyed during the unwind, so registry_mu_ is
+        // #5719 item 4: counted, exported as heartbeat tag yuzu.guardian_sweep_snapshot_failures
+        // (#7658) while prefer_spark_ is true; the throw itself is not logged. The lock_guard
+        // above was destroyed during the unwind, so registry_mu_ is
         // released here; the counter is a relaxed atomic add.
         sweep_snapshot_failures_.fetch_add(1, std::memory_order_relaxed);
         return; // best-effort: the caller's teardown must still run (same posture as the probe)

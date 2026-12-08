@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """test_certificates_definition.py -- pins the `security.certificates.discover` and `security.certificates.scan`
 definitions to the plugin that answers them (ADR-3010; the scan definition shares discover's result columns and
-filters, has no password parameter, and states the window, tiers, depth and unsupported formats the code holds): the row_kind-first field_1..field_N columns against the row shapes
+filters, takes its one keystore password by reference (ADR-3011), and states the window, tiers, depth and unsupported formats the code holds): the row_kind-first field_1..field_N columns against the row shapes
 agents/shared/cert_rows.hpp documents and writes, the eleven row kinds, every parameter and its bound
 against the header that enforces it (the convenience table is read from cert_filter.hpp, so a parameter
 added there without a definition entry fails here), the approval mode against the catalogue gate, the
@@ -38,6 +38,7 @@ README = REPO_ROOT / "agents" / "plugins" / "certificates" / "README.md"
 DISCOVER_ID = "security.certificates.discover"
 PROTOCOLS_ID = "security.certificates.protocols"
 SCAN_ID = "security.certificates.scan"
+SECRET_PARAM = "keystore_secret_ref"  # the one parameter of scan that names a keystore password (a reference)
 SCAN = PLUGIN_SRC / "certificates_scan.hpp"
 ALL_OS = ["windows", "linux", "darwin"]
 # The window of an RFC 3339 UTC instant (YYYY-MM-DDTHH:MM:SSZ): certificates_discover.hpp parse_as_of
@@ -539,30 +540,44 @@ NUMBER_WORDS = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
 
 
 class CertificatesScanDefinition(unittest.TestCase):
-    """The scan definition: the same rows, filters and cursor as discover over a different plan, no password
-    parameter, and every bound it states pinned to the constant the agent enforces."""
+    """The scan definition: the same rows, filters and cursor as discover over a different plan, one parameter that
+    names a keystore password by reference and none that carries one, and every bound it states pinned to the
+    constant the agent enforces."""
 
     def test_it_is_the_same_rows_and_filters_with_its_own_action_gate_and_vocabulary(self):
         scan, disc = _scan_definition(), _definition()
         self.assertEqual(scan["spec"]["execution"], {"plugin": "certificates", "action": "scan", "concurrency": "per-device"})
         self.assertEqual(scan["spec"]["result"]["columns"], disc["spec"]["result"]["columns"])
-        self.assertEqual(sorted(scan["spec"]["parameters"]["properties"]), sorted(disc["spec"]["parameters"]["properties"]))
+        self.assertEqual(sorted(scan["spec"]["parameters"]["properties"]),
+                         sorted([*disc["spec"]["parameters"]["properties"], SECRET_PARAM]))
+        # the instruction runner synthesises the first property: it stays source_kinds
+        self.assertEqual(next(iter(scan["spec"]["parameters"]["properties"])), "source_kinds")
         for name, prop in scan["spec"]["parameters"]["properties"].items():
-            if name not in ("source_kinds", "cursor"):
+            if name not in ("source_kinds", "cursor", SECRET_PARAM):
                 self.assertEqual(prop, disc["spec"]["parameters"]["properties"][name], name)
         self.assertEqual(scan["spec"]["platforms"], ALL_OS)
         self.assertEqual(scan["spec"]["type"], "question")
         self.assertEqual(scan["spec"]["gather"]["ttlSeconds"], 300)
         self.assertEqual(scan["status"]["phase"], "active")
 
-    def test_no_parameter_carries_a_password_or_a_secret(self):
-        # PR 4 never calls yuzu_ctx_get_secret and has no operator-supplied password: building one is a later change
-        # on the secret plane, not a parameter here
-        for name in _scan_definition()["spec"]["parameters"]["properties"]:
+    def test_the_one_secret_parameter_is_a_reference_and_no_parameter_carries_a_password(self):
+        # ADR-3010 D10c, ADR-3011 checklist 7: exactly one scan parameter names a secret, it is a reference (a key,
+        # never a value), and discover has none. No parameter is a path, a host or a URL for the secret to go to.
+        pattern = re.compile(r"pass|secret|credential|token|pin$|key_?file", re.I)
+        scan_props = _scan_definition()["spec"]["parameters"]["properties"]
+        self.assertEqual([n for n in scan_props if pattern.search(n)], [SECRET_PARAM])
+        self.assertEqual([n for n in _definition()["spec"]["parameters"]["properties"] if pattern.search(n)], [])
+        prop = scan_props[SECRET_PARAM]
+        self.assertEqual(prop["type"], "string")
+        self.assertEqual(prop["validation"]["maxLength"], 128)
+        text = _words(prop["description"])
+        for phrase in ("reference", "never a value", "tries it first", "pluginsecret:read", "secret_not_delivered",
+                       "bad_cursor", "plugin-config/certificates/<key>/secret"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+        for name in scan_props:
             with self.subTest(parameter=name):
-                self.assertNotRegex(name, re.compile(r"pass|secret|credential|token|pin$|key_?file", re.I))
-        text = _text(SCAN) + _text(PLUGIN_SRC / "certificates_plugin.cpp")
-        self.assertNotIn("yuzu_ctx_get_secret", text)
+                self.assertNotRegex(name, re.compile(r"(^|_)(path|file|dir|host|url|uri|address|destination)(_|$)", re.I))
 
     def test_the_source_kind_is_the_one_the_agent_has_and_the_others_are_refused(self):
         kinds = _constant_list(SCAN.parent / "certificates_discover.hpp", "kScanSourceKinds")
@@ -601,7 +616,16 @@ class CertificatesScanDefinition(unittest.TestCase):
         row = re.search(r'\.action = "scan",(.*?)\n    \},', _text(FRAGMENT), re.S)
         self.assertTrue(row, "no scan row in the certificates fragment")
         self.assertIn("ExecuteGate::AdminOrApproval", row.group(1))
+        self.assertIn('.securable = "Security"', row.group(1))
+        self.assertIn("authz::Operation::Read", row.group(1))
         self.assertNotIn(".continuation_param", row.group(1))  # an approval covers one dispatch: roadmap L5
+        # the reference parameter: its YAML name, the catalogue's secret parameter and escalation key, and the agent's
+        # constant are one name, and a dispatch that names it is judged under PluginSecret (ADR-3011 D5)
+        self.assertIn(SECRET_PARAM, _scan_definition()["spec"]["parameters"]["properties"])
+        self.assertIn(f'.param_escalation_key = "{SECRET_PARAM}"', row.group(1))
+        self.assertIn(f'.secret_param = "{SECRET_PARAM}"', row.group(1))
+        self.assertIn('.param_escalation_securable = "PluginSecret"', row.group(1))
+        self.assertIn(f'kKeystoreSecretParam = "{SECRET_PARAM}"', _text(SCAN))
         self.assertIn("DispatchClass::ReadOnly", row.group(1))
         self.assertIn("StoredRowTier::ForensicsRead", row.group(1))
         self.assertEqual(_scan_definition()["spec"]["approval"]["mode"], "role-gated")
@@ -610,7 +634,9 @@ class CertificatesScanDefinition(unittest.TestCase):
         text = _words(_scan_definition()["metadata"]["description"])
         for phrase in (
             "no private key is parsed or returned", "are wiped when the parse ends", "are freed, not wiped",
-            "no secret is fetched", "read-only", "one call is one slice",
+            "keystore_secret_ref", "a reference and never a value", "operator_password", "pluginsecret:read",
+            "does not say whether another candidate would also have opened it",
+            "read-only", "one call is one slice",
             "a slice is not a snapshot", "coverage row", "join on id and occ_id", "on by default", "forensics:read",
             "personal data", "user_dir_unmeasured", "format_unsupported", "legacy_cipher_unavailable",
             "keystore_locked", "kdf_over_bound", "store_changed_during_read", "ks.opened_with", "never the password",
@@ -628,7 +654,8 @@ class CertificatesScanDefinition(unittest.TestCase):
         # what the code does not do: it reads a key-bearing file into memory while it parses it, so it never "opens
         # no private key" and never "holds no secret"
         for phrase in ("exhaustive", "no entry is skipped", "export the key", "snapshot of the device",
-                       "no private key is opened", "holds no secret", "no key material is returned"):
+                       "no private key is opened", "holds no secret", "no key material is returned",
+                       "no secret is fetched", "no password parameter", "changeit only"):
             with self.subTest(forbidden=phrase):
                 self.assertNotIn(phrase, text)
 
@@ -690,7 +717,15 @@ class CertificatesScanDefinition(unittest.TestCase):
             self.assertIn(fmt, scan)
         self.assertIn("`PUT /api/v1/plugin-config/certificates/kill-switch?action=scan", scan)
         self.assertIn("AdminOrApproval", scan)
-        self.assertNotIn("yuzu_ctx_get_secret", scan)
+        # the keystore password is read by reference (ADR-3010 D10c, ADR-3011): the reference, the escalation, the token,
+        # the refusal when nothing is delivered and the route that configures the secret are stated
+        for phrase in (SECRET_PARAM, "PluginSecret:Read", "operator_password", "secret_not_delivered",
+                       "PUT /api/v1/plugin-config/certificates/<key>/secret", "never a value"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, scan)
+        for forbidden in ("No password parameter exists", "no secret is fetched", "later change on the secret plane"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, scan)
 
 
 class CertificatesReadmeKeyTable(unittest.TestCase):
