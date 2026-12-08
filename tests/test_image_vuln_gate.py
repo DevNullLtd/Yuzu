@@ -3396,8 +3396,11 @@ TAG_MOVER = re.compile(r"\bimage-publish\.sh[\"']?\s+tag\b")
 # push`, or build-push-action with that tag): the push-marker test only requires such a job to be
 # listed, and its NOT_RELEASE_IMAGES rationale is the review point (the routed row: the hand push
 # paths bypass the gate, never add another); and a raw registry API write (curl or `gh api` to a
-# /v2/.../manifests/ URL), which no push marker matches either. It matches more than it must (a
-# step name or URL naming one of the tools, `imagetools <flag> inspect`), which fails closed.
+# /v2/.../manifests/ URL), which no push marker matches either. A job that retags or writes with
+# the workflow token through a variable, an action or the registry API needs packages: write, so
+# publish_job_list_errors requires it to be listed (relates to #8224); one using another credential
+# (a PAT) is not seen. It matches more than it must (a step name or URL naming one of the tools,
+# `imagetools <flag> inspect`), which fails closed.
 RETAG = re.compile(
     r"\b(?:crane|skopeo|oras|regctl)\b"
     r"|\bimagetools\b(?!\s+inspect\b)"

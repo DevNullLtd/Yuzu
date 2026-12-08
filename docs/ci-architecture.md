@@ -1743,26 +1743,32 @@ a persistent local cache, so each of those steps reads the `YUZU_PACKAGE_REFRESH
 which the workflow sets to `<run_id>-<run_attempt>`: every run attempt takes current packages,
 and the scan build and the push build of one attempt share the layer. That writes new blobs into
 the cache on every attempt; `cache-prune.yml` removes the ones no cache index references (see
-"Cache pruning + weekly maintenance"). `tests/test_image_vuln_gate.py` (`docs` suite) is a
-lexical tripwire over every workflow job: it flags a job whose steps match a push marker (the
-`push:` input, `docker`/`podman`/`buildah`/`nerdctl` push or manifest push, one through a
-variable named for the tool, `--push` or `--push=true`, an `--output`/`-o`/`outputs:` of
-`type=registry` or `push=true`, a registry copy or retag with `imagetools create`, crane, skopeo,
-oras, regctl or `cosign copy`), following local composite actions, local reusable workflows and
-the repository scripts a job names, and counting a remote reusable workflow as a push; it fails
-unless the job is a gated release job or listed as not a release image. A job whose own text names
-a registry retag tool (crane, skopeo, oras, regctl, `imagetools` other than `inspect`, or
-`cosign copy`) fails even if it is a gated release job or is listed as not a release image, and a
-gated job's own text may push only once (a script or action it runs is not counted): release tags
-move only through `image-publish.sh tag`. It reads text, so it cannot see a push assembled at run
-time (an `eval`, a command read from a file) or inside a remote action. Nor do the tag-call and
-retag checks see a call or tool reached through a variable, a wrapper script or an action (local
-or marketplace; an unlisted job that pushes through a local script or action is still caught by
-the push-marker check), an ordinary push of a release tag from a job listed as not a release image
-(that listing's rationale is the review point), a raw registry API write, or a `docker` push with
-global flags before `push`. This applies the owner ruling on #9273, made for the metadata-action
-flavor lint: lexical checks like these target accidental edits, not disguised scripts.
-It also pins the gate-before-push order, `--release`, the evidence upload and its status function,
+"Cache pruning + weekly maintenance"). `tests/test_image_vuln_gate.py` (`docs` suite) is a lexical
+tripwire over every workflow job: it flags a job whose steps match a push marker (the `push:` input,
+`docker`/`podman`/`buildah`/`nerdctl` push, manifest push or compose push, with any global flags
+before the subcommand, one through a variable named for the tool, `docker-compose`/`podman-compose`
+push, `--push` or `--push=true`, an `--output`/`-o`/`outputs:` of `type=registry` or `push=true`, a
+registry copy or retag with `imagetools create`, crane, skopeo, oras, regctl or `cosign copy`),
+following local composite actions, local reusable workflows and the repository scripts a job names,
+and counting a remote reusable workflow as a push; it fails unless the job is a gated release job or
+listed as not a release image. A job whose own text names a registry retag tool (crane, skopeo,
+oras, regctl, `imagetools` other than `inspect`, or `cosign copy`) fails even if it is a gated
+release job or is listed as not a release image, and a gated job's own text may push only once (a
+script or action it runs is not counted): release tags move only through `image-publish.sh tag`.
+Every workflow must set top-level `permissions:`, and every job whose token gets `packages: write`
+must be a gated release job or listed as not a release image, so the workflow token's registry write
+cannot reach an unlisted job whatever that job runs (a step towards #8224, whose runtime guard on
+registry write credentials is still open). The checks read text, so they cannot see a push assembled
+at run time (an `eval`, a command read from a file) or inside a remote action. Nor do the tag-call
+and retag checks see a call or tool reached through a variable, a wrapper script or an action (local
+or marketplace; an unlisted job that pushes through a local script or action is still caught by the
+push-marker check), or an ordinary push of a release tag from a job listed as not a release image
+(that listing's rationale is the review point). No check reads a raw registry API write (curl or
+`gh api` to a manifests URL) or a marketplace action's push: with the workflow token, such a
+job needs `packages: write` and so must be listed; with another credential, such as a personal
+access token, it is not seen. This applies the owner ruling on #9273, made for the metadata-action
+flavor lint: lexical checks like these target accidental edits, not disguised scripts. It also pins
+the gate-before-push order, `--release`, the evidence upload and its status function,
 `--error-on=any` and the refresh argument.
 
 **Trivy.** The script downloads Trivy `0.70.0` and checks it against a sha256 pinned in the
