@@ -1746,14 +1746,14 @@ the cache on every attempt; `cache-prune.yml` removes the ones no cache index re
 "Cache pruning + weekly maintenance"). `tests/test_image_vuln_gate.py` (`docs` suite) is a lexical
 tripwire over every workflow job. It flags a job whose steps match a push marker: the `push:` input;
 a `docker`, `podman`, `buildah` or `nerdctl` push, manifest push or compose push, with global flags
-before the subcommand (unquoted flag values only), or one through a variable named for the tool; a
-`docker-compose` or `podman-compose` push; `--push` or `--push=true`; an `--output`/`-o`/`outputs:`
-of `type=registry` or `push=true`; or a registry copy or retag with `imagetools create`, crane,
-skopeo, oras, regctl or `cosign copy`. It follows local composite actions, local reusable workflows
-and the repository scripts a job names, counts a remote reusable workflow as a push, and fails
-unless the job is a gated release job or listed as not a release image. It also pins the
-gate-before-push order, `--release`, the evidence upload and its status function, `--error-on=any`
-and the refresh argument.
+before the subcommand (a value containing a space is not matched), or one through a variable named
+for the tool; a `docker-compose` or `podman-compose` push; `--push` or `--push=true`; an
+`--output`/`-o`/`outputs:` of `type=registry` or `push=true`; or a registry copy or retag with
+`imagetools create`, crane, skopeo, oras, regctl or `cosign copy`. It follows local composite
+actions, local reusable workflows and the repository scripts a job names, counts a remote reusable
+workflow as a push, and fails unless the job is a gated release job or listed as not a release
+image. It also pins the gate-before-push order, `--release`, the evidence upload and its status
+function, `--error-on=any` and the refresh argument.
 
 Four further rules hold whatever the lists say. A job whose own text names a registry retag tool
 (crane, skopeo, oras, regctl, `imagetools` other than `inspect`, or `cosign copy`) fails even if it

@@ -3440,7 +3440,8 @@ def _grants_packages_write(value, block):
     followed."""
     if re.match(r"""["']?write-all\b""", value):
         return True
-    return bool(re.search(r"""(?<![\w-])["']?packages["']?\s*:\s*["']?write\b""", value + "\n" + block))
+    text = "\n".join(re.sub(r"(?:^|\s)#.*$", "", ln) for ln in (value + "\n" + block).splitlines())
+    return bool(re.search(r"""(?<![\w-])["']?packages["']?\s*:\s*["']?write\b""", text))
 
 
 def workflow_packages_write(text):
@@ -3569,7 +3570,8 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
             if job_packages_write(body, grant) and (wf, job) not in gated_keys | not_release:
                 found.append(f"{wf} job {job} gets packages: write but is in neither GATED_PUSH_JOBS nor "
                              "NOT_RELEASE_IMAGES (a registry write credential outside the listed jobs; "
-                             "relates to #8224)")
+                             "relates to #8224); a job that needs it but publishes no release image goes in "
+                             "NOT_RELEASE_IMAGES with why")
     for wf, text in sorted(workflows.items()):
         for job, body in jobs_of(text).items():
             m = RETAG.search(body)
@@ -4070,8 +4072,16 @@ class WorkflowWiring(unittest.TestCase):
         unknown = found - GATED_PUSH_JOBS - set(NOT_RELEASE_IMAGES)
         self.assertFalse(unknown, "a job pushes an image but is neither gated nor listed as "
                                   f"not a release image: {sorted(unknown)}")
-        stale = (GATED_PUSH_JOBS | set(NOT_RELEASE_IMAGES)) - found
-        self.assertFalse(stale, f"listed as pushing, but no push marker found: {sorted(stale)}")
+        # A NOT_RELEASE_IMAGES entry may instead be a job that gets packages: write without pushing
+        # (a package cleanup or signing job): that is how such a job is listed (#9726, up8-R2).
+        granted = set()
+        for wf in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
+            text = wf.read_text(encoding="utf-8")
+            grant = workflow_packages_write(text)
+            granted |= {(wf.name, job) for job, body in jobs_of(text).items() if job_packages_write(body, grant)}
+        stale = (GATED_PUSH_JOBS | set(NOT_RELEASE_IMAGES)) - found - (set(NOT_RELEASE_IMAGES) & granted)
+        self.assertFalse(stale, "listed as pushing (or, in NOT_RELEASE_IMAGES, as getting packages: write), but "
+                                f"no push marker or grant found: {sorted(stale)}")
 
     @staticmethod
     def workflow_texts():
@@ -4291,6 +4301,10 @@ class WorkflowWiring(unittest.TestCase):
         self.assertTrue(job_packages_write("    permissions: \"write-all\"\n    runs-on: x", False))
         self.assertFalse(job_packages_write("    permissions:\n      subpackages: write\n    runs-on: x", False))
         self.assertTrue(workflow_packages_write("'permissions':\n  'packages': write\njobs:\n"))
+        # A comment naming the grant is not a grant.
+        self.assertFalse(workflow_packages_write("permissions:\n  packages: read  # was packages: write\njobs:\n"))
+        self.assertFalse(job_packages_write("    permissions:\n      contents: read  # not packages: write\n"
+                                            "    runs-on: x", False))
         # A blank line inside the block does not end it (GitHub still reads the grant).
         self.assertTrue(workflow_packages_write("permissions:\n  contents: read\n\n  packages: write\njobs:\n"))
         self.assertTrue(job_packages_write("    permissions:\n      contents: read\n\n      packages: write\n"
