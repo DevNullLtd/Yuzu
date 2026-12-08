@@ -116,6 +116,7 @@
 #include "hard_exit.hpp"
 
 #include <catch2/catch_session.hpp>
+#include <openssl/crypto.h>
 
 #include <cstdio>
 
@@ -186,6 +187,24 @@ __tsan_default_suppressions() {
 #endif
 
 int main(int argc, char* argv[]) {
+    // #9979: keep OpenSSL's per-thread state freed by thread exit, never by an
+    // atexit cleanup. By default the first OpenSSL init registers
+    // OPENSSL_cleanup() with atexit(); it runs when main() returns and deletes
+    // the thread-exit key, so a thread that is still alive then and exits a
+    // moment later (a gRPC event-engine worker reaped after a TLS test) never
+    // frees its error state or thread DRBG. LeakSanitizer, whose own atexit
+    // handler runs after OpenSSL's, reports those blocks and fails a shard
+    // whose tests all passed (nightly run 47894484942, server shard C: three
+    // gRPC workers, about 14 KB). Without the atexit cleanup, OpenSSL's global
+    // state stays reachable from its globals, so LeakSanitizer does not report
+    // it, and every thread still frees its own state when it exits. It must
+    // be the first OpenSSL call in the process: the atexit registration is
+    // decided once, by the first init. Nothing in either test binary calls
+    // OpenSSL before main() (checked with a breakpoint on OPENSSL_init_crypto).
+    if (OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, nullptr) != 1) {
+        std::fprintf(stderr, "[DIAG] OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT) failed\n");
+    }
+
     Catch::Session session;
 
     int rc = session.applyCommandLine(argc, argv);
