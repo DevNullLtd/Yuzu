@@ -1,15 +1,15 @@
 #pragma once
 
-// certificates_contained.hpp -- the containment of the `protocols` action at the plugin ABI seam: nothing
-// leaves `execute` through the C boundary. An action parses its request before its slice's own catch, and its
-// slice writes coverage, cursor and trailer rows outside the source loop's catch, so an allocation failure or a
-// throwing output callback could otherwise cross. The recovery is itself no-throw, each step on its own: the
+// certificates_contained.hpp -- the containment of the paged actions (`discover`, `scan` and `protocols`) at the
+// plugin ABI seam: nothing leaves `execute` through the C boundary. An action parses its request before its
+// slice's own catch, and its slice writes coverage, cursor and trailer rows outside the source loop's catch, so
+// an allocation failure or a throwing output callback could otherwise cross. The recovery is itself no-throw, each step on its own: the
 // trailer (`internal_error`, reason `action_failed`), the typed result status and a log line. If even the
 // trailer cannot be written the call ends with exit code 1 and no row, which reads as a failure, never as an
 // empty sweep. Exit code 1 here (as for `invalid`) means the call did not produce an answer.
 //
-// `discover` and `scan` keep their own containment, `run_slice_contained` in certificates_plugin.cpp, which does
-// the same recovery over their slice runner. This one is a template so a test can throw through it.
+// All three actions run under this one template (`run_slice_contained` and `run_protocols_contained` in
+// certificates_plugin.cpp). It is a template so a test can throw through it and capture its log line.
 
 #include <spdlog/spdlog.h>
 

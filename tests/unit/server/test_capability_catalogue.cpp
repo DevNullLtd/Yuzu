@@ -67,6 +67,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility> // std::pair in kReversibleDestructive
 #include <vector>
 
@@ -963,6 +964,46 @@ TEST_CASE("capability catalogue: every row with a secret_param is well formed, a
     CHECK(ref->execute_gate == ExecuteGate::AdminOrApproval);
     CHECK(ref->secret_param == "secret_ref");
     CHECK(ref->dispatch_class == DispatchClass::ReadOnly);
+}
+
+/// ADR-3011 D5 for `certificates.scan`: the one keystore password is a delivered secret named by
+/// `keystore_secret_ref`. The row keeps its gate, base securable and operation, and a dispatch that names the
+/// reference is judged under PluginSecret:Read; one that does not is judged under Security:Read.
+TEST_CASE("capability catalogue: certificates.scan takes its keystore password as a delivered secret, and only it and "
+          "example.secret_check do",
+          "[server][dispatch][capability][dispatch_secrets]") {
+    auto registry = build_registry(all_labeled_sources());
+    const auto scan = registry.classify("certificates", "scan");
+    REQUIRE(scan.has_value());
+    CHECK(scan->secret_param == "keystore_secret_ref");
+    CHECK(scan->param_escalation_key == "keystore_secret_ref");
+    CHECK(scan->param_escalation_securable == "PluginSecret");
+    CHECK(scan->execute_gate == ExecuteGate::AdminOrApproval);
+    CHECK(scan->securable == "Security");
+    CHECK(scan->operation == authz::Operation::Read);
+    CHECK(scan->dispatch_class == DispatchClass::ReadOnly);
+    CHECK(secret_row_well_formed(*scan));
+    using Params = std::unordered_map<std::string, std::string>;
+    const Params none, blank{{"keystore_secret_ref", ""}}, other{{"cursor", "x"}}, named{{"keystore_secret_ref", "it_ks"}};
+    CHECK(effective_securable(*scan, nullptr) == "Security"); // the parameters are unknown: the row's own securable
+    CHECK(effective_securable(*scan, &none) == "Security");
+    CHECK(effective_securable(*scan, &blank) == "Security");
+    CHECK(effective_securable(*scan, &other) == "Security");
+    CHECK(effective_securable(*scan, &named) == "PluginSecret");
+    // the other certificates actions take no secret
+    for (const char* action : {"list", "details", "discover", "protocols", "delete"}) {
+        const auto row = registry.classify("certificates", action);
+        REQUIRE(row.has_value());
+        CHECK(row->secret_param.empty());
+    }
+    // exactly two rows in the catalogue declare a secret parameter
+    std::vector<std::string> declaring;
+    for (const auto& source : all_labeled_sources())
+        for (const auto& row : source.rows)
+            if (!row.secret_param.empty())
+                declaring.push_back(std::string(row.plugin) + "." + std::string(row.action));
+    std::ranges::sort(declaring);
+    CHECK(declaring == std::vector<std::string>{"certificates.scan", "example.secret_check"});
 }
 
 /// ADR-3011 D5 / the secret-row invariant: a row that takes a delivered secret is judged under
