@@ -5513,6 +5513,20 @@ test('guardian spark fault fleet signal drift gate (#7658)',
   timeout: 30,
 )
 
+# File mechanism verification stats surface (#7658): lexical pins for what no Linux or macOS build
+# can see, because spark_file.cpp is Windows-only. The stats() fill (six values from their own
+# atomics, behind the engagement latch, no lock), the latch store (once, after the registration
+# block, never reset) and the launch-class counting (by the class recorded at staging). Carries its
+# own in-memory mutation self-tests. No build required. Suite 'docs', like the other source-text
+# gates: a 'server'-only label is covered by neither the Windows --suite list nor its
+# --exclude-suite list (assert-suite-cover.py).
+test('file mechanism verification stats surface drift gate (#7658)',
+  _python3_test,
+  args: [files('test_spark_file_verify_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # guardian_backend reader wiring (#2240): lexical pins for what no unit test can see. Every
 # health-store freshness read (sweep, perf/net snapshot, both device accessors) passes the ONE
 # kAgentHealthStaleness constant (the tests only ever use windows of 0 and 300 s); the field is
