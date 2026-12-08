@@ -31,7 +31,9 @@
 /// request names the `approval_id`: the route checks the request in full, spends the ticket in
 /// the same request that creates the job, and `create` proves the spend from the approval store
 /// and answers one uniform `approval_refused` for every ticket it will not use. Nothing is spent
-/// for a request the runner would refuse for a reason of its own.
+/// for a request the runner would refuse for a reason of its own. The route writes an `attempted`
+/// row before the mint and before the spend, and a row that does not persist mints and spends
+/// nothing and answers `audit_unavailable` (ADR-0033 section 9).
 
 #include "approval_manager.hpp"
 #include "audit_store.hpp"

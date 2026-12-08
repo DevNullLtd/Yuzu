@@ -369,7 +369,8 @@ struct AuditRow {
     std::string target_type;
     std::string target_id;
     std::string detail;
-    std::string session; ///< the user of the session the row was written for
+    std::string session;     ///< the user of the session the row was written for
+    std::size_t after_calls; ///< how many port calls had been made when the row was written
 };
 
 constexpr const char* kCreatePath = "/api/v1/file-search/jobs";
@@ -400,7 +401,8 @@ struct Rig {
     int auth_calls = 0;
     std::vector<std::string> perm_asked;
     std::vector<AuditRow> audit;
-    bool audit_ok = true;
+    bool audit_ok = true;        ///< false: no row persists
+    std::string audit_fails_on;  ///< a row of this result does not persist (empty: none)
     std::vector<std::string> scope_counted;
     yuzu::MetricsRegistry metrics;
 
@@ -456,8 +458,8 @@ struct Rig {
                                     const std::string&, const std::string& action,
                                     const std::string& result, const std::string& type,
                                     const std::string& id, const std::string& detail) {
-            audit.push_back({action, result, type, id, detail, as.username});
-            return audit_ok;
+            audit.push_back({action, result, type, id, detail, as.username, calls.size()});
+            return audit_ok && result != audit_fails_on;
         };
         d.event_for_session = [this](const httplib::Request&, const auth::Session&,
                                      const std::string&, const std::string&, const std::string&,
@@ -837,8 +839,9 @@ TEST_CASE("file search job routes: the approval mint refuses by its bounds and c
         CHECK(body_of(*res).at("error").at("retry_after_ms").is_null());
         CHECK_FALSE(has_header(*res, "Retry-After"));
         CHECK(rig->refused("approval_queue_full") == 1.0);
-        REQUIRE(rig->audit.size() == 1);
-        CHECK(rig->audit.front().result == "denied");
+        REQUIRE(rig->audit.size() == 2); // the attempt, then the refusal
+        CHECK(rig->audit.front().result == "attempted");
+        CHECK(rig->audit.back().result == "denied");
     }
     SECTION("any other store error is a 500") {
         auto rig = mint_rig();
@@ -847,8 +850,9 @@ TEST_CASE("file search job routes: the approval mint refuses by its bounds and c
         CHECK(res->status == 500);
         CHECK(reason_of(*res) == "approval_submit_failed");
         CHECK(rig->refused("approval_submit_failed") == 1.0);
-        REQUIRE(rig->audit.size() == 1);
-        CHECK(rig->audit.front().result == "failure");
+        REQUIRE(rig->audit.size() == 2); // the attempt, then the failure
+        CHECK(rig->audit.front().result == "attempted");
+        CHECK(rig->audit.back().result == "failure");
     }
     SECTION("a minted approval is a 202 with its id, and one row naming only the head of the id") {
         auto rig = mint_rig();
@@ -861,20 +865,40 @@ TEST_CASE("file search job routes: the approval mint refuses by its bounds and c
         CHECK(rig->calls == std::vector<std::string>{"create", "precheck", "pending_count_for", "mint"});
         REQUIRE(rig->mints.size() == 1);
         CHECK(rig->mints.front() == std::pair<std::string, std::string>{"alice", "subject-1"});
-        REQUIRE(rig->audit.size() == 1);
-        CHECK(rig->audit.front().action == "file_search_job.create");
-        CHECK(rig->audit.front().result == "pending");
-        CHECK(rig->audit.front().session == "alice");
-        CHECK(rig->audit.front().detail.find("approval=A1B2C3D4") != std::string::npos);
-        CHECK(rig->audit.front().detail.find("E5F6") == std::string::npos);
+        REQUIRE(rig->audit.size() == 2);
+        const auto& attempt = rig->audit.front();
+        CHECK(attempt.action == "file_search_job.create");
+        CHECK(attempt.result == "attempted");
+        CHECK(attempt.detail == "step=approval_mint targets=2");
+        CHECK(attempt.after_calls == 3); // written after create, precheck and the count, before the mint
+        const auto& pending = rig->audit.back();
+        CHECK(pending.action == "file_search_job.create");
+        CHECK(pending.result == "pending");
+        CHECK(pending.session == "alice");
+        CHECK(pending.after_calls == 4); // written after the mint
+        CHECK(pending.detail.find("approval=A1B2C3D4") != std::string::npos);
+        CHECK(pending.detail.find("E5F6") == std::string::npos);
         CHECK(rig->refused("approval_cap_reached") == 0.0);
     }
-    SECTION("a pending row that does not persist is flagged and the request still answers 202") {
+    SECTION("an attempt row that does not persist mints nothing and answers 503 audit_unavailable") {
         auto rig = mint_rig();
         rig->audit_ok = false;
         const auto res = rig->post(create_body());
+        CHECK(res->status == 503);
+        CHECK(reason_of(*res) == "audit_unavailable");
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(rig->mints.empty());
+        CHECK(rig->calls == std::vector<std::string>{"create", "precheck", "pending_count_for"});
+        REQUIRE(rig->audit.size() == 1);
+        CHECK(rig->audit.front().result == "attempted");
+    }
+    SECTION("a pending row that does not persist is flagged and the request still answers 202") {
+        auto rig = mint_rig();
+        rig->audit_fails_on = "pending";
+        const auto res = rig->post(create_body());
         CHECK(res->status == 202);
         CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(rig->mints.size() == 1);
     }
     SECTION("the bound is a soft one: the route holds nothing between the count and the mint") {
         // Two requests of one account each read a count of 24, below the bound, and both mint: the
@@ -901,6 +925,24 @@ TEST_CASE("file search job routes: a request naming an approval checks, then spe
         CHECK(rig.spends.front() == std::pair<std::string, std::string>{"tok-1", "alice"});
         REQUIRE(rig.creates.size() == 1);
         CHECK(rig.creates.front().approval_id == "tok-1");
+        // One attempt row, written after the lookup and before the spend, naming the head of the id.
+        REQUIRE(rig.audit.size() == 1);
+        CHECK(rig.audit.front().action == "file_search_job.create");
+        CHECK(rig.audit.front().result == "attempted");
+        CHECK(rig.audit.front().detail == "step=approval_spend approval=tok-1");
+        CHECK(rig.audit.front().session == "alice");
+        CHECK(rig.audit.front().after_calls == 2);
+    }
+    SECTION("an attempt row that does not persist spends nothing, creates nothing and answers 503") {
+        Rig rig;
+        rig.audit_ok = false;
+        const auto res = rig.post(body);
+        CHECK(res->status == 503);
+        CHECK(reason_of(*res) == "audit_unavailable");
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(rig.calls == std::vector<std::string>{"precheck", "find_started"});
+        CHECK(rig.spends.empty());
+        CHECK(rig.creates.empty());
     }
     SECTION("a precheck that cannot answer is a 503 and nothing is spent") {
         Rig rig;
@@ -918,6 +960,7 @@ TEST_CASE("file search job routes: a request naming an approval checks, then spe
         CHECK(reason_of(*res) == "invalid_root");
         CHECK(rig.calls == std::vector<std::string>{"precheck", "create"});
         CHECK(rig.spends.empty());
+        CHECK(rig.audit.empty()); // nothing is spent, so no attempt is written
     }
     SECTION("a ticket that already started the same job answers that job and spends nothing") {
         Rig rig;
@@ -934,6 +977,7 @@ TEST_CASE("file search job routes: a request naming an approval checks, then spe
         CHECK(res->status == 202);
         CHECK(body_of(*res).at("data") == json{{"status", "joined"}, {"job_id", "job-9"}});
         CHECK(rig.calls == std::vector<std::string>{"precheck", "find_started"});
+        CHECK(rig.audit.empty()); // a joined answer writes no row
 
         // A job of the same ticket for another request is not joined.
         Rig other;

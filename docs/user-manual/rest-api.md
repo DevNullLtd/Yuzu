@@ -14138,7 +14138,7 @@ An approval that cannot be used for the request (not yet approved, expired, spen
 
 **Body size.** The route has its own `file_search_jobs` body-cap class (4 MiB, `requires_measurable`, see the body cap table): a body with no declared length is refused `411`, a body over 4 MiB `413`, and a `Content-Encoding` other than `identity` `415`.
 
-**Audit.** `file_search_job.create`: the job runner writes a `requested` row before it stores the job and refuses the request (`503`, `reason: "audit_unavailable"`, `Sec-Audit-Failed: true`) when that row cannot be stored; a minted approval writes a `pending` row. See the audit log reference.
+**Audit.** `file_search_job.create`: the job runner writes a `requested` row before it stores the job and refuses the request (`503`, `reason: "audit_unavailable"`, `Sec-Audit-Failed: true`) when that row cannot be stored. The route writes an `attempted` row before it mints an approval and another before it spends one, and when that row cannot be stored it mints nothing, spends nothing, creates nothing and answers the same `503`; a minted approval then writes a `pending` row. See the audit log reference.
 
 **Errors.** Every error is the A4 envelope with a machine-readable `error.reason`. A `Retry-After` header (whole seconds) and a non-null `retry_after_ms` appear only where the table says retryable.
 
@@ -14156,7 +14156,7 @@ An approval that cannot be used for the request (not yet approved, expired, spen
 | `429` | `approval_cap_reached` | No | The per-account soft bound on pending approvals. |
 | `500` | `approval_submit_failed` | No | The approval could not be created. |
 | `503` | `unavailable` | Yes (5 s) | A store, the Forensics or administrator answer, or the approval check could not be read, or a dependency is not wired. |
-| `503` | `audit_unavailable` | Yes (5 s) | The `requested` audit row could not be stored; nothing was created. Carries `Sec-Audit-Failed: true`. |
+| `503` | `audit_unavailable` | Yes (5 s) | The `requested` audit row of the job, or the route's `attempted` row before an approval mint or spend, could not be stored; nothing was minted, spent or created. Carries `Sec-Audit-Failed: true`. |
 | `503` | `approval_unavailable` | Yes (5 s) | The approval store could not answer (the pending count, or the spend); nothing was spent or created. |
 | `503` | `approval_queue_full` | No | The global approval queue is full; only a reviewer deciding pending approvals frees a slot. |
 

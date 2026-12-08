@@ -166,8 +166,9 @@ struct StartOutcome {
     std::string token; ///< the refusal token (refused)
 };
 
-/// Writes one `file_search_job.create` row of the approval mint: `result`, then its detail.
-using MintAudit = std::function<void(std::string_view result, const std::string& detail)>;
+/// Writes one `file_search_job.create` row of the approval mint or spend: `result`, then its
+/// detail. Answers whether the row persisted.
+using CreateAudit = std::function<bool(std::string_view result, const std::string& detail)>;
 
 [[nodiscard]] StartOutcome refused(std::string_view token) {
     return {StartOutcome::Kind::refused, {}, std::string(token)};
@@ -196,11 +197,16 @@ using MintAudit = std::function<void(std::string_view result, const std::string&
     };
 }
 
+/// Only the head of an approval id is evidence: enough to find the ticket, never the whole.
+[[nodiscard]] std::string head_of(std::string_view approval_id) {
+    return ::yuzu::log_token(approval_id.substr(0, 8));
+}
+
 /// The creator is not an administrator and named no approval: ask for one. The per-account bound
 /// is the same SOFT bound the other approval surfaces keep: the count is read, then the approval is
 /// minted, and this adds no lock and no reservation between the two.
 [[nodiscard]] StartOutcome mint_approval(const Deps& d, const api::CreateRequest& rq,
-                                         const std::string& username, const MintAudit& audit) {
+                                         const std::string& username, const CreateAudit& audit) {
     const Ports& p = d.ports;
     // A refusal of the mint: counted by its reason, and one row (`denied` for a bound, `failure`
     // for a fault).
@@ -208,7 +214,7 @@ using MintAudit = std::function<void(std::string_view result, const std::string&
                                  std::string_view cause = {}) {
         if (d.metrics != nullptr)
             d.metrics->counter(ie::kApprovalRefusedMetric, {{"reason", reason}}).increment();
-        audit(result, std::string("reason=") + reason + std::string(cause));
+        (void)audit(result, std::string("reason=") + reason + std::string(cause));
         return refused(reason);
     };
     const auto subject = p.precheck(rq.spec, rq.agent_ids, rq.confirm, username);
@@ -219,15 +225,20 @@ using MintAudit = std::function<void(std::string_view result, const std::string&
         return refuse_mint(ie::kReasonApprovalUnavailable, "failure", " cause=pending_count_unreadable");
     if (*pending >= ie::kSubmitterPendingCap)
         return refuse_mint(ie::kReasonApprovalCapReached, "denied");
+    // ADR-0033 section 9: no audit row, no mutation. The attempt is written before the mint, and a
+    // row that does not persist mints nothing.
+    if (!audit("attempted", "step=approval_mint targets=" + std::to_string(rq.agent_ids.size())))
+        return refused("audit_unavailable");
     auto minted = p.mint(username, *subject);
     if (!minted) {
         if (minted.error().kind == SubmitFailure::kQueueFull)
             return refuse_mint(ie::kReasonApprovalQueueFull, "denied");
         return refuse_mint(ie::kReasonApprovalSubmitFailed, "failure");
     }
-    // Only the head of an approval id is evidence: enough to find the ticket, never the whole.
-    audit("pending", "approval=" + ::yuzu::log_token(std::string_view(*minted).substr(0, 8)) +
-                         " targets=" + std::to_string(rq.agent_ids.size()));
+    // The outcome row reports what the mint did: set-and-proceed, its loss is flagged on the
+    // response (`Sec-Audit-Failed`).
+    (void)audit("pending", "approval=" + head_of(*minted) +
+                               " targets=" + std::to_string(rq.agent_ids.size()));
     return {StartOutcome::Kind::pending_approval, std::move(*minted), {}};
 }
 
@@ -238,7 +249,8 @@ using MintAudit = std::function<void(std::string_view result, const std::string&
 /// approval store's own cover and which one unique index keeps to one job.
 [[nodiscard]] StartOutcome ticket_arm(const Deps& d, const api::CreateRequest& rq,
                                       const std::string& username,
-                                      const FileSearchJobRunner::Origin& origin) {
+                                      const FileSearchJobRunner::Origin& origin,
+                                      const CreateAudit& audit) {
     const Ports& p = d.ports;
     const auto subject = p.precheck(rq.spec, rq.agent_ids, rq.confirm, username);
     if (subject) {
@@ -247,6 +259,10 @@ using MintAudit = std::function<void(std::string_view result, const std::string&
             return refused("unavailable"); // nothing is spent while the store cannot say
         if (*started && subject_of(**started) == *subject)
             return {StartOutcome::Kind::joined, (*started)->job_id, {}};
+        // ADR-0033 section 9: the attempt is written before the spend, and a row that does not
+        // persist spends nothing and creates nothing. A joined answer wrote no row.
+        if (!audit("attempted", "step=approval_spend approval=" + head_of(rq.approval_id)))
+            return refused("audit_unavailable");
         const auto spent = p.spend(rq.approval_id, username, request_match(*subject));
         // A store that cannot answer spends nothing and creates nothing. Every other refusal of the
         // spend (not approved, spent, foreign, expired, a request that does not match) falls
@@ -264,9 +280,9 @@ using MintAudit = std::function<void(std::string_view result, const std::string&
 
 [[nodiscard]] StartOutcome start(const Deps& d, const api::CreateRequest& rq,
                                  const std::string& username,
-                                 const FileSearchJobRunner::Origin& origin, const MintAudit& audit) {
+                                 const FileSearchJobRunner::Origin& origin, const CreateAudit& audit) {
     if (!rq.approval_id.empty())
-        return ticket_arm(d, rq, username, origin);
+        return ticket_arm(d, rq, username, origin, audit);
     auto made = d.ports.create(rq.spec, rq.agent_ids, rq.confirm, username, "", origin);
     if (made || made.error() != "creator_not_administrator")
         return from_create(std::move(made));
@@ -296,9 +312,9 @@ void handle_create(const Deps& d, const httplib::Request& req, httplib::Response
     }
     const FileSearchJobRunner::Origin origin = make_origin(d, req, *session);
     const Deps::AuditFn row_writer = bind_audit(d, *session);
-    const MintAudit audit = [&](std::string_view result, const std::string& detail_text) {
-        (void)detail::emit_behavioral_audit(row_writer, req, res, kCreateVerb, std::string(result),
-                                            kTargetType, "", detail_text);
+    const CreateAudit audit = [&](std::string_view result, const std::string& detail_text) {
+        return detail::emit_behavioral_audit(row_writer, req, res, kCreateVerb, std::string(result),
+                                             kTargetType, "", detail_text);
     };
     const StartOutcome out = start(d, *parsed, session->username, origin, audit);
     switch (out.kind) {

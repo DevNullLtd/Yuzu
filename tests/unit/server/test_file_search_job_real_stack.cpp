@@ -770,6 +770,10 @@ TEST_CASE("route 2: a non-administrator asks for an approval, then spends it in 
     CHECK(minted.scope_expression == subject_for(kOneAgent)); // byte-equal to the runner's subject
     CHECK(minted.status == "pending");
     CHECK(minted.submitted_by == "alice");
+    // The route wrote its attempt before the mint, then the outcome.
+    using Rows = std::vector<std::pair<std::string, std::string>>;
+    CHECK(api.route_audit == Rows{{"file_search_job.create", "attempted"},
+                                  {"file_search_job.create", "pending"}});
 
     // Not approved yet: one uniform refusal, and nothing is spent.
     const auto early = api.create(Api::body_for(kOneAgent, "/srv", "*.log", ticket));
@@ -787,6 +791,9 @@ TEST_CASE("route 2: a non-administrator asks for an approval, then spends it in 
     const auto spent = approval_row(*fx.approvals, ticket);
     CHECK(spent.consumed_at != 0);
     CHECK(spent.consumed_by == "alice");
+    CHECK(api.route_audit.back() == std::pair<std::string, std::string>{"file_search_job.create",
+                                                                        "attempted"});
+    const auto rows_before_repeat = api.route_audit.size();
 
     // The tick runs the job under the ticket: the caller is not an administrator, holds
     // ApprovalProvenance::Ticket, and the command is queued.
@@ -801,6 +808,7 @@ TEST_CASE("route 2: a non-administrator asks for an approval, then spends it in 
     REQUIRE(repeat->status == 202);
     CHECK(data_of(*repeat).at("status") == "joined");
     CHECK(data_of(*repeat).at("job_id") == job);
+    CHECK(api.route_audit.size() == rows_before_repeat); // a joined answer writes no row
     CHECK(active_jobs(fx) == 1);
 
     // The same ticket with another root is refused, and no second job is made.
