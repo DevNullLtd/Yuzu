@@ -73,6 +73,10 @@ struct ListResult {
     // Identity of the LISTED directory (0 = unknown): the device and the inode or file reference number.
     std::uint64_t dev{0};
     std::uint64_t file_id{0};
+    // The POSIX uid of the LISTED directory, from the same fstat as its identity. Information only: absent where the
+    // leg reports none (the Windows leg, an injected test leg) and when the listing failed, so a caller that needs
+    // it must treat an absent value as unknown.
+    std::optional<std::uint64_t> owner{};
 };
 
 // The page a stop hook cut: no entries, no error, no identity, `interrupted` set. Built field by field so the

@@ -101,10 +101,13 @@ enum class ReadStatus {
 /// whatever the OS reports (POSIX status-change time, Windows ChangeTime); two stamps are equal only when the
 /// seven fields before `birth_s` are, so that equality is the whole change contract. `birth_s` is the file's
 /// creation time in whole seconds where the OS reports one (macOS, Windows, Linux with statx and a filesystem
-/// that records it) and absent otherwise, never a stand-in such as the modification time. It is information
-/// about the file, not a sign of change: a rewrite does not move it, and a filesystem that begins to report one
-/// must not make two stamps of the same file unequal, so it is out of the comparison and out of the torn-read
-/// check of stamped_chunk. It is last, so a positional initialiser written before it existed keeps its meaning.
+/// that records it) and absent otherwise, never a stand-in such as the modification time. `owner` (the POSIX uid of
+/// the open file) and `links` (its hard-link count) follow it on the same terms: both are absent where the leg reports
+/// none (a Windows leg, an injected test leg), and a caller that needs either must treat an absent value as unknown.
+/// The three trailing fields are information about the file, not a sign of change: a rewrite does not move them, a
+/// chown or a new link moves the change time, which IS compared, and a filesystem that begins to report one must not
+/// make two stamps of the same file unequal, so they are out of the comparison and out of the torn-read check of
+/// stamped_chunk. They are last, so a positional initialiser written before they existed keeps its meaning.
 struct FileStamp {
     std::uint64_t dev{0};
     std::uint64_t id{0};
@@ -114,6 +117,8 @@ struct FileStamp {
     std::int64_t ctime_s{0};
     std::int64_t ctime_ns{0};
     std::optional<std::int64_t> birth_s{};
+    std::optional<std::uint64_t> owner{}; ///< the POSIX uid of the open file; information only
+    std::optional<std::uint64_t> links{}; ///< its hard-link count; information only
     [[nodiscard]] bool operator==(const FileStamp& o) const noexcept {
         return dev == o.dev && id == o.id && size == o.size && mtime_s == o.mtime_s && mtime_ns == o.mtime_ns &&
                ctime_s == o.ctime_s && ctime_ns == o.ctime_ns;

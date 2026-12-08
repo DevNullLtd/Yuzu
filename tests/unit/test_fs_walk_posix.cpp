@@ -542,6 +542,30 @@ TEST_CASE("component_fs_posix: list fills the device and inode of the directory 
     CHECK(missing.file_id == 0);
 }
 
+TEST_CASE("fs_walk_posix: a listing reports the owner of the listed directory, whole or paged, and none for a failed one",
+          "[fs_walk][fs_posix]") {
+    // a real directory: the only proof that the uid of the opened directory's own fstat reaches the listing
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "d"));
+    write_file(t.root / "d" / "a.txt", "a");
+    write_file(t.root / "d" / "b.txt", "b");
+    const std::string dir = (t.root / "d").string();
+    struct stat st {};
+    REQUIRE(::stat(dir.c_str(), &st) == 0);
+    const auto whole = plain_ops().list(dir, 100);
+    REQUIRE_FALSE(whole.error);
+    CHECK(whole.owner == static_cast<std::uint64_t>(st.st_uid));
+    CHECK(whole.owner == static_cast<std::uint64_t>(::geteuid())); // the test made the directory
+    const auto page = plain_ops().list_page(dir, {}, 100, {});
+    REQUIRE_FALSE(page.error);
+    CHECK(page.owner == whole.owner);
+    // a directory that cannot be listed has no owner, and a cut listing still has one
+    CHECK_FALSE(plain_ops().list((t.root / "nope").string(), 100).owner.has_value());
+    const auto cut = plain_ops().list(dir, 1);
+    CHECK(cut.truncated);
+    CHECK(cut.owner == whole.owner);
+}
+
 TEST_CASE("component_fs_posix: a directory the account may not open is a permission_denied listing",
           "[runtime][component_inventory][fs_posix][component_fs_posix]") {
     if (::geteuid() == 0) {
@@ -1134,6 +1158,28 @@ TEST_CASE("fs_walk_posix: open_checked says permission_denied for a file the acc
     const auto opened = PosixFs{}.open_checked((t.root / "locked.txt").string());
     REQUIRE_FALSE(opened.has_value());
     CHECK(opened.error() == fs_read::ReadStatus::permission_denied);
+}
+
+TEST_CASE("fs_walk_posix: content_stamp reports the owner and the link count of the open file", "[fs_walk][fs_posix]") {
+    // a real file: this is the only proof that the uid and the link count of the descriptor's own fstat reach the stamp
+    Tree t;
+    const fs::path file = t.root / "linked.bin";
+    write_file(file, "abc");
+    const auto first = PosixFs{}.open_checked(file.string());
+    REQUIRE(first.has_value());
+    const auto one = content_stamp(first->file.fd());
+    REQUIRE(one.has_value());
+    CHECK(one->owner == static_cast<std::uint64_t>(::geteuid()));
+    CHECK(one->links == 1);
+    const fs::path second_name = t.root / "linked-again.bin";
+    REQUIRE(::link(file.c_str(), second_name.c_str()) == 0);
+    const auto after = content_stamp(first->file.fd());
+    REQUIRE(after.has_value());
+    CHECK(after->links == 2);
+    CHECK(after->owner == one->owner);
+    const auto again = PosixFs{}.open_checked(second_name.string());
+    REQUIRE(again.has_value());
+    CHECK(content_stamp(again->file.fd())->links == 2); // either name reads the same count
 }
 
 TEST_CASE("fs_walk_posix: content_stamp under stamped_chunk shows a file that moved during the read (P1)",

@@ -81,6 +81,13 @@ fuzz_targets = {
     'sources': files('fuzz_file_search_glob.cpp'),
     'deps': [],
   },
+  'fuzz_session_bridge_wire': {
+    'sources': files('fuzz_session_bridge_wire.cpp'),
+    'deps': [],
+    # The frame codec takes the typed result enums and stream budgets from the SDK header.
+    # Mirror this -I path in .clusterfuzzlite/build.sh.
+    'inc': [include_directories('../../sdk/include')],
+  },
   'fuzz_file_search_volume_cursor': {
     'sources': files('fuzz_file_search_volume_cursor.cpp'),
     'deps': [],

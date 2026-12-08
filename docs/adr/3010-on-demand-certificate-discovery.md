@@ -8,7 +8,8 @@ deciders: >-
   protection rule (at least one non-author approval).
 effective: >-
   Binding on merge for the `certificates` plugin: the `discover`, `scan` and `protocols` actions (D10 and D11), the
-  restricted stored-row tier of every certificates action, and the shared extractor under `agents/shared/cert_*.hpp`.
+  restricted stored-row tier of every certificates action, and the shared extractors under `agents/shared/cert_*.hpp`
+  (the X.509 extractor and the SSH, OpenPGP and GnuPG keybox decoders, D4 and D9).
 scope: >-
   agent, server: how certificates held in operating-system stores are discovered on demand, who
   may read the stored answer, how long it is kept, what personal data it carries, and the bounds
@@ -16,8 +17,8 @@ scope: >-
   its services presents
 builds-on: >-
   ADR-3008 (bounded OS calls in agent core), ADR-0033 (restricted tier for stored rows)
-related: ["3008-bounded-os-calls-in-agent-core", "0070-cryptographic-asset-inventory-placement"]
-context-refs: ["agents/plugins/certificates/README.md", "agents/shared/cert_object.hpp", "agents/shared/cert_rows.hpp", "agents/core/include/yuzu/agent/win_cert_store_read.hpp", "agents/core/include/yuzu/agent/keychain_read.hpp", "agents/plugins/certificates/src/protocols_action.hpp", "agents/plugins/certificates/src/protocols_model.hpp", "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp", "docs/crypto-slice2-certificate-design.md"]
+related: ["3008-bounded-os-calls-in-agent-core", "3011-agent-secret-delivery", "0070-cryptographic-asset-inventory-placement"]
+context-refs: ["agents/plugins/certificates/README.md", "agents/shared/cert_object.hpp", "agents/shared/cert_rows.hpp", "agents/core/include/yuzu/agent/win_cert_store_read.hpp", "agents/core/include/yuzu/agent/keychain_read.hpp", "agents/plugins/certificates/src/protocols_action.hpp", "agents/plugins/certificates/src/protocols_model.hpp", "agents/shared/cert_ssh_blob.hpp", "agents/shared/cert_ssh.hpp", "agents/shared/cert_openpgp.hpp", "agents/shared/cert_keybox.hpp", "agents/plugins/certificates/src/certificates_ssh_openpgp.hpp", "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp", "docs/crypto-slice2-certificate-design.md"]
 ---
 
 # ADR-3010: On-demand certificate discovery
@@ -81,6 +82,53 @@ action (D11) adds connection, site, instance and listener names and certificate 
 configuration writes them: the owner ruled on 2026-12-04 that they stay in the rows, at the Forensics read
 tier, with the wording in the plugin README.
 
+**SSH and OpenPGP objects.** An object of kind `ssh_cert`, `ssh_key` or `openpgp` is its own content, stored as
+read at the Forensics read tier (owner ruling 2026-12-06, roadmap Q4): an SSH certificate's key id and principals
+(users and hosts it is valid for) and an OpenPGP key's user ids (a name and an e-mail address as the key's owner wrote them and, in a keyring, those of the other people whose keys the owner holds) are rows, searchable by filter (`ssh.principal`, `openpgp.user_id`). An SSH certificate's critical option
+and extension names are typed fields; their values (a `force-command`, a `source-address`) exist only inside the
+certificate's own bytes, which the `bytes` rows return whole. **Never stored:** a key comment, an `authorized_keys`
+option value, and a known_hosts host name, salt or hash (a known_hosts line gives a hashed-or-plain flag and a host
+count only, and an `authorized_keys` line gives option names only); GnuPG's ownertrust, validity, user id flags and
+keyring-use timestamps (a keybox is read for its keyblocks only, so its privacy is that of an OpenPGP keyring: the
+user ids come from the keyblock's user id packets). Per-user SSH and OpenPGP files are read only by `scan`: the dedicated
+roots of a Linux user's home read them, and every root of every OS reads a `.ssh` or `.gnupg` directory it meets under the
+owner rule below (D10a); `discover` reads the machine's SSH directory and the system keyrings (D5).
+
+**Owner ruling, 2026-12-07, on per-user `known_hosts` and `~/.gnupg` keyrings.** Both stay in this slice, and the
+owner accepts both effects. (1) A known_hosts line yields the host key blob and so `ssh.fingerprint`, and `discover`
+reports the same fingerprint for the machine's own host `.pub` files: a holder of `Forensics:Read` can match the two
+and learn which servers each user connects to, which defeats `HashKnownHosts` for that reader and is behavioural
+personal data (ADR-0070 D8). The rows are visible at the Forensics read tier only, and `scan` stays gated
+`AdminOrApproval`. (2) A public keyring carries the names and e-mail addresses of other people (the key owner's
+correspondents), not only the key owner's.
+
+**ADR-0070 D8, item by item.** The items that decision owes are each stated here as met, recorded or not collected, except the declared departures (fleet-wide versus single-target, the DPIA, and the owner rule below that also accepts a root-owned file), each with its ruling date.
+- *Key comments and option values* (per-user material is not machine-scope): never emitted, as above.
+- *Which files are read:* only the `.pub` halves, `authorized_keys`, `authorized_keys2` and `known_hosts`, and public keyrings. A private key file is not opened by name in a directory named `.ssh` or `.gnupg`: such a directory is read by file name only wherever a root meets it, by its dedicated root or by any other root (D10a), and the names are public material, so a certificate file or an extensionless file in one is not opened either. The guarantee is by name: a private key saved under an admitted name (`x.pub`, `authorized_keys`) is read whole and run through the line grammar, which emits nothing from it. The general `scan` rule sniffs the first 64 KiB of an extensionless file outside those directories
+  and parses nothing (D10b).
+- *Link-safe opens, and the regular-file test:* the bounded reader's: no link is followed and an entry that is not a
+  regular file is not read (ADR-3008).
+- *Owner and single link:* a file in a directory named `.ssh` or `.gnupg` is parsed only when the stamp of the read that
+  delivered its bytes says root or the expected owner, and one hard link; a file that fails is `partial` with
+  `owner_or_link_refused`. The expected owner is the account the home belongs to in a dedicated per-user root, and the
+  owner of the file's containing directory in a key directory that any other root meets (D10a); a directory whose owner
+  is not known (a failed listing; the Windows leg reports none) refuses its files before any read. **Departure from
+  ADR-0070 D8 (owner ruling, 2026-12-07):** D8 names the home directory's account only; this decision also accepts a file
+  owned by root. The check gates parsing, not the read: the bytes of that read are held in a buffer that is wiped and
+  never parsed, and nothing of the file reaches a row. An expected-owner argument on the agent-core reader would stop
+  that read as well; it is a separate change.
+- *Fleet-wide versus single-target:* **declared departure (owner ruling, 2026-12-07).** The catalogue row of `scan`
+  (`plugin_action_catalogue_certificates.hpp`) is `ReadOnly` at `Security:Read`, gated `AdminOrApproval`,
+  `StoredRowTier::ForensicsRead`, fleet-wide, and the action ships enabled. `scan` therefore reads, through a fleet-wide action that ships enabled, the per-user SSH key data (Linux accounts uid 0 and 1000 and above only) that `remote_access_audit` gates as Forensics, single-target and off by default. The row is as found; this decision
+  does not alter it.
+- *Login evidence:* not collected by this plugin.
+- *DPIA and works-council consultation:* **declared departure (owner ruling, 2026-12-07).** D8 asks the slice decision
+  to choose; here it is the operator's precondition, which the product does not enforce: the `scan` action ships
+  enabled, and the controls the operator holds are the `AdminOrApproval` gate and the `scan` kill switch (D10).
+- *Retention:* D3 applies to these rows as to every certificates row.
+- *ADR-0067:* proposed in an unmerged pull request; no ADR-0067 file exists on `dev`. This decision depends on none of it.
+- *Processor obligations:* no engine consumes these rows.
+
 ### D5. Sources, and what is not attempted
 
 | OS | Read | Not attempted, and its coverage reason |
@@ -91,6 +139,18 @@ tier, with the wording in the plugin README.
 
 A source is never removed from the plan because a device lacks it; it answers its own coverage
 row.
+
+**SSH and OpenPGP sources.** `discover` also reads machine-scope SSH and OpenPGP material, each a file source read by
+file name: the machine's SSH directory (`/etc/ssh` on Linux, `/private/etc/ssh` on macOS, where `/etc` is a link and a
+link root is refused, and `<ProgramData>/ssh` on Windows, one directory level below it), in which only
+`ssh_known_hosts` and the host `*.pub` files are opened, and on Linux the system OpenPGP keyring directories
+(`/etc/apt`, `/usr/share/keyrings` and `/etc/pki/rpm-gpg`, one level below each, so `/etc/apt/keyrings` is reached
+through `/etc/apt`). macOS and Windows have no system OpenPGP keyring location, so no source reads one. The per-user
+directories are not `discover`'s: they are `scan`'s, on Linux (D10a), and the per-user directories of macOS and Windows
+stay the one `scan:user_profiles` row. Source ids are `linux:ssh:/etc/ssh`, `mac:ssh:/private/etc/ssh` and
+`win:ssh:<path>` with kind `machine`, and `linux:openpgp:<root>` with kind `trust`. A mount table that cannot be read
+refuses the Linux and macOS sources as it refuses the trust roots (`inaccessible`, `read_failed`); a ProgramData lookup
+that fails is one failing source, `win:ssh`, with the same state and reason.
 
 The first build of this decision also read the `My` store of an unloaded profile from its directory on
 disk. The owner ruled on 2026-12-04 that this change does not read an unloaded profile's `My` store from
@@ -210,6 +270,38 @@ before the validity period) is not delivered: no row and no byte of it leaves th
 and its source is `partial` with reason `unreadable_file`. The test is one predicate
 (`CertWalk::certificate_shaped`) to reverse.
 
+**The SSH and OpenPGP kinds.** The `kind` column carries four values: `x509`, `ssh_cert`, `ssh_key` and `openpgp`.
+Each has one pure decoder in `agents/shared`, reached through the one decode seam of the slice driver (the decoder
+function takes the object's kind): `cert_ssh.hpp` over `cert_ssh_blob.hpp`, the SSH blob decoder that
+`remote_access_audit` reads through as well, so there is one SSH decoder; `cert_openpgp.hpp` for OpenPGP keyrings; and
+`cert_keybox.hpp` for the GnuPG keybox container, whose OpenPGP blobs go to the OpenPGP decoder and whose X.509 blobs are
+counted as `format_unsupported` and never decoded. None includes a library: the SHA-1 of a version 4 OpenPGP fingerprint
+is injected, so `agents/shared` gains no second OpenSSL exception.
+
+An object's bytes are the base64-decoded SSH blob exactly as the line holds it (a certificate's blob whole), or one
+certificate's OpenPGP packets with tag 6, 13, 2 and 14 exactly as encoded; ring trust packets, marker packets, and a
+user attribute with every signature that follows it up to the next user id, subkey or primary key packet are left out. A marker or ring trust packet before the first key is left out of an armored block and of a binary keyring that begins with a key; a binary file whose first packet is one of them is not recognised as a keyring by its content and reads `format_unsupported` by name, and a stream of nothing else is `format_unsupported`.
+The text of an SSH line (a comment, an option value, a host field, a salt, a hash) never reaches a `bytes`, `field` or
+`prop` row.
+
+A decoder is total. It refuses a trailing byte, a key type or algorithm it does not know (the signature algorithm of an
+SSH certificate and the hash algorithm of an OpenPGP signature included), an OpenPGP key or signature version other than
+4, an OpenPGP MPI whose bit count is not the count its leading octet gives, a partial or indeterminate packet length, and
+any length that runs past its container. A line or
+packet it refuses is never an object: it is counted, and its source is `partial` with `unreadable_file` (malformed) or
+`format_unsupported` (a type, version or algorithm this build does not read). A `webauthn-sk` certificate signature is
+refused (#6263).
+
+OpenPGP expiry, usage and revocation are what the signatures claim, chosen by fixed rules so that packet order never
+decides by accident: a signature's creation time, key expiration and key flags are read from its hashed area only; its
+issuer is the fingerprint subpacket, hashed area then unhashed, and only when none exists the key id subpacket; when one
+area holds a subpacket type more than once, the last is the value; a self-signature is a signature whose issuer is the
+primary key; the primary key's expiry, usage and hash come from ONE self-signature (type 0x10 to 0x13 or 0x1F, before the
+first subkey, with a hashed creation time; the greatest one, the later packet on a tie, no fallback to an older one),
+and a key expiration of zero is no expiry; `expires` is the creation time plus the key expiration, summed in 64 bits; a
+type 0x20 self-signature before the first subkey is a revocation; a type 0x18 or 0x28 signature belongs to the nearest
+preceding subkey. Signatures are read and never verified: no row says a key is valid or trusted.
+
 ### D10. `scan` searches the places a certificate is likely to have been left
 
 `scan` is `discover`'s driver (slices, sealed cursor, coverage rows, filters, `as_of`) over a different plan, in
@@ -227,7 +319,22 @@ the gate answers. It is on by default; the plugin-config kill switch turns it of
 **Locations (D10a).** Linux: `/etc` 4 levels, `/etc/pki/ca-trust/extracted/java` 1, `/opt` 4, `/srv` 4,
 `/usr/local/etc` 3, `/usr/lib/jvm` 4, `/usr/java` 4, and for each local user (uid 0 and from 1000, at most 64,
 read from `/etc/passwd` by a size-capped no-follow read that has no deadline of its own, ADR-3008 D7) the NSS, Firefox, snap Firefox and Thunderbird profile
-directories. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
+directories and the user's `~/.ssh` and `~/.gnupg` (one level each, read by file name only: `authorized_keys`,
+`authorized_keys2`, `known_hosts` and `*.pub` in `~/.ssh`, `pubring.gpg`, `trustedkeys.gpg`, `pubring.kbx` and
+`trustedkeys.kbx` in `~/.gnupg`; every other name, a private key file included, is skipped and not opened by name; names compare in ASCII lower case). A file of
+those two directories is parsed only when root or the account the home belongs to owns it and it has one hard link
+(ADR-0070 D8, amended in D4): any other is `partial` with `owner_or_link_refused`, the parser is never called and nothing
+of it reaches a row. Two accounts that share a home keep the first `/etc/passwd` line's account as the owner, so a file
+the second account owns in that home is refused. **Every other root reads a key directory the same way:** every root
+that reads files by the general candidate rule (the fixed roots of every OS below, the browser and NSS directories of a
+user) reads a directory named `.ssh` or `.gnupg`, compared in ASCII lower case, at any depth below the root and every
+directory below one, by the file names above only, never by the candidate rule and never by the content sniff, so a
+private key file, a certificate file (`*.crt`, `*.pem`) and an extensionless file in it are not opened. Such a file is
+parsed only when root or the owner of its CONTAINING directory owns it and it has one hard link, otherwise it is
+`partial` with `owner_or_link_refused`; the directory's owner is the owner field of one listing of that directory, and a
+directory whose owner is unknown (a failed listing; the Windows leg reports none) refuses its files before any read. A
+key directory that a dedicated root of the same plan reads (a passwd home's `~/.ssh` or `~/.gnupg`) is left to that root,
+on a component boundary, so each file is read by one source. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
 Support` 3. Windows, from the known-folder API: `ProgramData` 4, the Java vendors, Apache, OpenVPN and PostgreSQL
 directories under both Program Files folders, and the nginx, Apache and XAMPP configuration directories of the
 system drive. **The per-user profile directories of Windows and macOS are not read.** Nothing
@@ -237,28 +344,91 @@ exists there, and a network or autofs home is refused by the mount check). The t
 file counts and times per root on the lab hosts go in the pull request and any change is recorded in the pull request.
 
 **Candidates (D10b).** A name decides whether a file is opened (tier 1 read in full; tier 2, a file with no
-extension or a configuration or text extension, read in full only when its first 64 KiB hold a certificate or PKCS#7 PEM
-block at the start of a line, a DER sequence or a keystore magic; the sniff bytes are wiped and never reach a parser; a file with the extension `.key` and every unlisted name is
-never opened). The reading is in process (ADR-3002 rung 1), by magic: PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, NSS
-cert9; BKS has no magic and is read only under a keystore name (`.bks`, `.keystore`, `.truststore`, `.ks`, `cacerts`,
+extension, a `.pub`, `.gpg`, `.pgp`, `.asc` or `.kbx` extension, or a configuration or text extension, read in full only
+when its first 64 KiB hold a certificate, PKCS#7 or OpenPGP public key PEM block at the start of a line, an SSH public key
+line at the start of a line (a key type this decoder knows, spaces or tabs, then `AAAA`; or a type name it does not know,
+then a token whose text starts as the blob of that name does, compared as text with nothing decoded, which is then
+`format_unsupported`), a binary OpenPGP public keyring header (a public key packet of version
+4), a GnuPG keybox header, a DER sequence or a keystore magic; the sniff bytes are wiped and never reach a parser; the names
+`authorized_keys`, `authorized_keys2`, `administrators_authorized_keys`, `known_hosts` and `ssh_known_hosts` are tier 1 and
+read by the line grammar of that name; the file `secring.gpg` is skipped by name; a file with the extension `.key` and
+every unlisted name is never opened). The reading is in process (ADR-3002 rung 1), by magic: PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, NSS
+cert9, SSH public key lines and certificates, OpenPGP public keyrings (binary or armored; the one armor label read is the
+public key block) and GnuPG keyboxes (`.kbx`, read by their magic); BKS has no magic and is read only under a keystore name (`.bks`, `.keystore`, `.truststore`, `.ks`, `cacerts`,
 `jssecacerts`). **NSS cert8 (Berkeley DB), BCFKS, IBM KDB and BouncyCastle UBER are recognised by name and
 reported `unsupported` with `format_unsupported`, never parsed.** The Windows serialized store (`.sst`) is
 reported the same way until a Windows-written file exists to read against.
 
-**Passwords and keys (D10c).** No password parameter exists and no secret is fetched. A PKCS#12 is tried with no
-password, the empty password and Java's default, a JKS, JCEKS or BKS with the empty password and Java's default (a null password
-skips a Java store's integrity check, so nothing is verified by it and the store reads `not_verified`), each against the integrity value or MAC only (a PKCS#12 with no MAC has none: its first encrypted safe is tried instead); the row says which
-opened it (`ks.opened_with`) and never says the password. Operator-supplied passwords are a later change on the
-secret plane. **No private key is parsed or returned:** key bags and key entries are skipped
-by their length without being parsed, and `tests/test_certificates_no_key_material.py` names, per file, what each
-reader may call. The buffer a read returns (the sniff, the read and the second read), each decrypted safe and
-each derived key are wiped on every exit after the read returns, a throw included. **Freed and not wiped:** the
-chunk copies the shared file reader (`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled
-when a read failed or a chunk call threw, and OpenSSL's own copy of a decoded PKCS#12 (its structure does not
-expose it). The shared reader has other callers, so wiping it is a change of its own and not part of this one. A
-tier 2 file is read whole only on a certificate or PKCS#7 block at the start of a line, a DER sequence or a
-keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing bytes in memory: the claim is that none is
-parsed or returned, not that none is read and not that every copy is wiped.
+**Passwords and keys (D10c).** A scan takes at most one keystore password, and takes it by reference. The owner
+ruled on 2026-12-06 that the parameter `keystore_secret_ref` names a secret (a key in the `certificates` plugin's
+namespace, ADR-3011), never a value: no password is a parameter value, a stored parameter, an audit row or part of
+the cursor. The agent reads the secret the reference names once, on the execute thread, as a pointer valid until the
+call returns, hands that pointer to the keystore readers and keeps no copy of it. A call that names a reference and is
+given no secret reads nothing: it answers `invalid` with `secret_not_delivered`. On a machine root the candidates, in
+order, are the delivered secret, then none, the empty password and Java's default: a PKCS#12 is tried with all four, a
+JKS, JCEKS or BKS with the delivered secret, the empty password and Java's default (a null password skips a Java
+store's integrity check, so nothing is verified by it and the store reads `not_verified`), each against the integrity
+value or MAC only (a PKCS#12 with no MAC has none: its first encrypted safe is tried instead, the delivered secret
+first there too, and each such try is a decrypt the budget is asked for first). **The delivered secret is used on
+machine roots only.** A root that belongs to a local account (on Linux each per-user profile directory: a root with a
+user; an account whose name field is empty is left out and counted) is scanned with the candidates a scan that names
+no reference tries and never with the delivered secret: a PKCS#12 there is tried with none, the empty password and
+Java's default, a JKS, JCEKS or BKS with the empty password and Java's default, and no row from such a root says
+`operator_password`. The row says which opened it (`ks.opened_with`: `operator_password`, `no_password`,
+`empty_password`, `default_password` or `not_verified`) and never says the password. Because the delivered secret is
+tried first on a machine root, a keystore it opens there does not say whether another candidate would also have opened
+it. A password is tried on offline keystore files only, never on a keychain, token, smart card or HSM, and every key
+derivation an attempt needs is charged to the file's budget (D10d), whose limits are the ones D10d states; a JKS or
+JCEKS check derives no key. The text of the password reaches no row, cursor, log line, audit row or stored parameter;
+the UTF-16 form a JKS or JCEKS digest needs, each digest and each derived key are wiped on every exit, a throw
+included. **Residuals.** A keystore reached as a per-user root is never tried with the delivered secret, so a local
+account that places keystore files in its own profile directories (the four the scan walks below a home) learns
+nothing about the secret from that walk, by rows or by timing. A home that is itself below a machine root (a service
+account whose home is under `/srv`, `/opt` or `/usr/local/etc`) is also walked as that machine root, so a file its
+account writes anywhere in the home, within that root's depth and those profile directories included, is tried with
+the secret, and that account has the machine-root oracle below. On a machine root the guess oracle remains. Whoever
+can place a keystore file under a root of the machine table learns, for each planted file, whether its password equals
+the configured secret, and needs no row to do it. On Linux (`/etc`, `/opt`, `/srv`, `/usr/local/etc`, `/usr/lib/jvm`
+and `/usr/java`) an ordinary account cannot write there on a default install, and an operator or a service may have
+made it so; on Windows an ordinary account can, on a default install, create files under `ProgramData` and folders at
+the system drive's root, which is where the `nginx\conf`, `Apache24\conf` and `xampp\apache\conf` roots sit (read from
+the ACLs of one Windows host, not a fleet claim). A PKCS#12 stops at the first candidate that verifies, and a wrong
+guess runs the others too: for a file that none of none, the empty password and Java's default opens, two or three
+more derivations at an iteration count the file's author chooses (three up to 750,000 iterations; above that the
+per-file budget of D10d ends the third; about 0.06 to 0.07 s per derivation at 1,000,000 on the vendored OpenSSL,
+measured in review), so a hit and a miss differ in time by an amount that depends on the file's structure (a hit also
+decrypts each encrypted safe, a derivation each, D10d), visible to whoever times the scan's answer; a reader of the
+rows sees `ks.opened_with` directly. One planted file is one equality guess, so the guess rate is the number of
+planted files a scan reaches (at most 50,000 names in a directory, and 400,000 entries in the walk of one root,
+`WalkLimits::max_entries`) times the number of scans run with the reference. The per-derivation figure is the cost of
+the derivation alone; no end-to-end timing run has been made. If the secret changes between two slices of one scan, a
+keystore whose certificates were part-delivered is read again from its start when the number of certificates it gives
+differs from the number its delivered block came from (the sealed position carries that number), so its certificates
+can be reported twice and its later rows can carry another `ks.opened_with` or a `keystore_locked` gap; no readable
+certificate is left out.
+ADR-3011's residuals apply, among them that a gateway-routed agent is sent no secret. **No private key is parsed or
+returned:** key bags and key entries are skipped by their length without being parsed, and
+`tests/test_certificates_no_key_material.py` names, per file, what each reader may call. The buffer a read returns (the
+sniff, the read and the second read), each decrypted safe and each derived key are wiped on every exit after the read
+returns, a throw included. **Freed and not wiped:** the chunk copies the shared file reader
+(`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled when a read failed or a chunk call threw,
+OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it) and the base64 decode temporary of one de-armored OpenPGP line. The shared reader has other callers, so
+wiping it is a change of its own and not part of this one. A tier 2 file is read whole only on a certificate or PKCS#7
+block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
+bytes in memory: the claim is that none is parsed or returned, not that none is read and not that every copy is wiped.
+
+**OpenPGP and keybox files.** A packet stream (a binary file, or each decoded public key block) is framed from its first
+byte to its last before any certificate is emitted, and an OpenPGP object is delivered only from a file the read covered
+to its end: a file over the read window, or a read cut by the deadline, gives `walk_budget` or `deadline_exceeded` and no
+OpenPGP object. A tag 5 or 7 packet in any framed stream of a file means no OpenPGP object from that file
+(`partial` with `format_unsupported`), so a stop at a cap cannot hide one. An armor block with any other label is never
+decoded, and what it holds is not examined. A keybox is framed blob by blob from its first octet to its last before any
+object is emitted, by eight bounds that each refuse the whole file (a length below 6; a length past the buffer; the
+header first, whole, versioned and alone; an OpenPGP or X.509 blob under 16 octets; a keyblock outside its blob; a blob
+cap that keeps the walk going to the end; GnuPG's own 5 MiB blob limit, tested before the length check; a keyblock that
+frames as an OpenPGP stream and ends exactly at its stated length); a blob flagged secret, or a keyblock holding a tag
+5 or 7 packet, means no object from that keybox. Of a keybox only the keyblocks are read, never GnuPG's index, ownertrust,
+validity, timestamps or checksum. The de-armored bytes of a public key block are held in a buffer, reserved up front so that it never reallocates, that the wipe guard of the file path zeroes when the parse ends; the per-line base64 decode temporary is freed, not wiped (a block labelled public can still hold a secret packet, which makes the whole file yield no object, and a line is not capped, so the decode temporary of one line is bounded only by the 16 MiB file window).
 
 **Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
 runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,
@@ -267,9 +437,13 @@ derivation (a PKCS#12 MAC check, each safe decrypt, the BKS integrity key): one 
 iterations, a file's derivations together 3,000,000 iteration units, 16 encrypted safes a file, and the action's
 stop predicate asked before every derivation, with the iteration count read from the structure first. A scheme
 whose cost cannot be read that way (scrypt, an unknown PBES2 key function) is never run. A refusal ends the
-file's derivations with `kdf_over_bound` or `deadline_exceeded`; what was already read is reported. One derivation
-cannot be interrupted: the action's deadline can be overshot by one, and the per-call limit was not measured on a
-slow host. The lexical gate allows the derivation entry points only inside the wrappers that ask the budget first.
+file's derivations with `kdf_over_bound` or `deadline_exceeded`; what was already read is reported.
+The delivered secret is a fourth candidate on a machine root and its derivations come out of the same per-file budget as
+the other three: with a reference named and a secret that does not match, a default-password PKCS#12 with one
+encrypted safe and 600,001 to 750,000 iterations ends `kdf_over_bound`, where a scan that names no reference opens it
+up to 750,000. The total budget is the same. One derivation cannot be interrupted: the action's deadline can be
+overshot by one, and the per-call limit was not measured on a slow host. The lexical gate allows the derivation entry
+points only inside the wrappers that ask the budget first.
 
 **The PKCS#12 cipher set (D10e).** The reader decrypts in a private OpenSSL context, never the global one, with the
 default provider only and loads no provider. A safe that needs the legacy provider (RC2, RC4, RC5, DES, as a PBES1 scheme or as the encryption scheme of a PBES2 safe, whatever its key function) is
@@ -293,7 +467,7 @@ first read is not reported, as a link at listing is not); a certificate that doe
 names a keystore alias or friendly name is escaped by the row layer; the buffer a read returns and each decrypted
 safe are zero when the parse ends, a throw included (what the shared reader held before it returned is freed,
 not wiped: D10c). To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
-build the secret-plane parameter.
+drop the `secret_param` declaration from the scan row and the `keystore_secret_ref` parameter.
 
 ### D11. The `protocols` action
 
