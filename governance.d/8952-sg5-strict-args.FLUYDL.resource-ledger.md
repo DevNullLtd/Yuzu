@@ -87,3 +87,16 @@ temp path, subprocess, thread, detached work, raw cast or manual cleanup.
 | `RuleBodyRefusal::remediation()` condition | comparison of a `string_view` against a message constant | no new object |
 | `nul_name` in `test_guardian_rule_body_shape.cpp` | local `const std::string` | named so the `StoredRuleStrings` view built from it does not dangle |
 | binary search in the edge test (`test_guaranteed_state_store.cpp`) | integer locals | no resource |
+
+## Nit batch (commit 372582ad84)
+
+No fd, HANDLE, SOCKET, `FILE*`, SQLite object, OpenSSL object, BCrypt handle, allocated C string, mapped library,
+temp path, subprocess, thread, detached work, raw cast or manual cleanup.
+
+| Item | Kind | Ownership and lifetime |
+|---|---|---|
+| `spdlog::error` on a failed carry-forward `txn.commit()` (`rbac_store.cpp`) | log call | formats `PQerrorMessage(c)` of the connection the transaction holds, inside the scope that owns it |
+| `std::string_view(target_id).substr(0, 256)` in `AuthRoutes::audit_log` | borrowed view passed to `audit_token`, which returns an owned `std::string` | the view covers the caller's `const std::string&` for the one log call |
+| `static_assert` on `kGuardianPushMaxBytes` | compile-time check | no object |
+| `update_sql_cstr` (`management_group_store.cpp`) | renamed local `const char*` | borrows `update_sql`, which outlives the `exec_params` call, as before |
+| new tests (`test_guardian_routes.cpp`, `test_guardian_resilience_schema.cpp`, `test_mcp_server.cpp`) | Catch2 cases over locals and a per-case database | owned values; the MCP refusal table holds `std::string_view` of namespace-scope constants |
