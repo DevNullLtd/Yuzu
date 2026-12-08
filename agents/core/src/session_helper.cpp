@@ -355,12 +355,16 @@ bool HelperLoop::spawn(std::function<void()> job) {
             ++it;
         }
     }
-    auto done = std::make_shared<std::atomic<bool>>(false);
-    workers_.push_back({std::thread{[job = std::move(job), done] {
-                            job();
-                            done->store(true);
-                        }},
-                        done});
+    // The node exists before the thread does, so a running thread is never outside a node;
+    // splice neither allocates nor throws.
+    std::list<Worker> fresh;
+    Worker& worker = fresh.emplace_back();
+    worker.done = std::make_shared<std::atomic<bool>>(false);
+    worker.thread = std::thread{[job = std::move(job), done = worker.done] {
+        job();
+        done->store(true);
+    }};
+    workers_.splice(workers_.end(), fresh);
     return true;
 }
 
