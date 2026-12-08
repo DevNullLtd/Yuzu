@@ -16,7 +16,7 @@ scope: >-
   its services presents
 builds-on: >-
   ADR-3008 (bounded OS calls in agent core), ADR-0033 (restricted tier for stored rows)
-related: ["3008-bounded-os-calls-in-agent-core", "0070-cryptographic-asset-inventory-placement"]
+related: ["3008-bounded-os-calls-in-agent-core", "3011-agent-secret-delivery", "0070-cryptographic-asset-inventory-placement"]
 context-refs: ["agents/plugins/certificates/README.md", "agents/shared/cert_object.hpp", "agents/shared/cert_rows.hpp", "agents/core/include/yuzu/agent/win_cert_store_read.hpp", "agents/core/include/yuzu/agent/keychain_read.hpp", "agents/plugins/certificates/src/protocols_action.hpp", "agents/plugins/certificates/src/protocols_model.hpp", "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp", "docs/crypto-slice2-certificate-design.md"]
 ---
 
@@ -245,20 +245,63 @@ cert9; BKS has no magic and is read only under a keystore name (`.bks`, `.keysto
 reported `unsupported` with `format_unsupported`, never parsed.** The Windows serialized store (`.sst`) is
 reported the same way until a Windows-written file exists to read against.
 
-**Passwords and keys (D10c).** No password parameter exists and no secret is fetched. A PKCS#12 is tried with no
-password, the empty password and Java's default, a JKS, JCEKS or BKS with the empty password and Java's default (a null password
-skips a Java store's integrity check, so nothing is verified by it and the store reads `not_verified`), each against the integrity value or MAC only (a PKCS#12 with no MAC has none: its first encrypted safe is tried instead); the row says which
-opened it (`ks.opened_with`) and never says the password. Operator-supplied passwords are a later change on the
-secret plane. **No private key is parsed or returned:** key bags and key entries are skipped
-by their length without being parsed, and `tests/test_certificates_no_key_material.py` names, per file, what each
-reader may call. The buffer a read returns (the sniff, the read and the second read), each decrypted safe and
-each derived key are wiped on every exit after the read returns, a throw included. **Freed and not wiped:** the
-chunk copies the shared file reader (`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled
-when a read failed or a chunk call threw, and OpenSSL's own copy of a decoded PKCS#12 (its structure does not
-expose it). The shared reader has other callers, so wiping it is a change of its own and not part of this one. A
-tier 2 file is read whole only on a certificate or PKCS#7 block at the start of a line, a DER sequence or a
-keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing bytes in memory: the claim is that none is
-parsed or returned, not that none is read and not that every copy is wiped.
+**Passwords and keys (D10c).** A scan takes at most one keystore password, and takes it by reference. The owner
+ruled on 2026-12-06 that the parameter `keystore_secret_ref` names a secret (a key in the `certificates` plugin's
+namespace, ADR-3011), never a value: no password is a parameter value, a stored parameter, an audit row or part of
+the cursor. The agent reads the secret the reference names once, on the execute thread, as a pointer valid until the
+call returns, hands that pointer to the keystore readers and keeps no copy of it. A call that names a reference and is
+given no secret reads nothing: it answers `invalid` with `secret_not_delivered`. On a machine root the candidates, in
+order, are the delivered secret, then none, the empty password and Java's default: a PKCS#12 is tried with all four, a
+JKS, JCEKS or BKS with the delivered secret, the empty password and Java's default (a null password skips a Java
+store's integrity check, so nothing is verified by it and the store reads `not_verified`), each against the integrity
+value or MAC only (a PKCS#12 with no MAC has none: its first encrypted safe is tried instead, the delivered secret
+first there too, and each such try is a decrypt the budget is asked for first). **The delivered secret is used on
+machine roots only.** A root that belongs to a local account (on Linux each per-user profile directory: a root with a
+user; an account whose name field is empty is left out and counted) is scanned with the candidates a scan that names
+no reference tries and never with the delivered secret: a PKCS#12 there is tried with none, the empty password and
+Java's default, a JKS, JCEKS or BKS with the empty password and Java's default, and no row from such a root says
+`operator_password`. The row says which opened it (`ks.opened_with`: `operator_password`, `no_password`,
+`empty_password`, `default_password` or `not_verified`) and never says the password. Because the delivered secret is
+tried first on a machine root, a keystore it opens there does not say whether another candidate would also have opened
+it. A password is tried on offline keystore files only, never on a keychain, token, smart card or HSM, and every key
+derivation an attempt needs is charged to the file's budget (D10d), whose limits are the ones D10d states; a JKS or
+JCEKS check derives no key. The text of the password reaches no row, cursor, log line, audit row or stored parameter;
+the UTF-16 form a JKS or JCEKS digest needs, each digest and each derived key are wiped on every exit, a throw
+included. **Residuals.** A keystore reached as a per-user root is never tried with the delivered secret, so a local
+account that places keystore files in its own profile directories (the four the scan walks below a home) learns
+nothing about the secret from that walk, by rows or by timing. A home that is itself below a machine root (a service
+account whose home is under `/srv`, `/opt` or `/usr/local/etc`) is also walked as that machine root, so a file its
+account writes anywhere in the home, within that root's depth and those profile directories included, is tried with
+the secret, and that account has the machine-root oracle below. On a machine root the guess oracle remains. Whoever
+can place a keystore file under a root of the machine table learns, for each planted file, whether its password equals
+the configured secret, and needs no row to do it. On Linux (`/etc`, `/opt`, `/srv`, `/usr/local/etc`, `/usr/lib/jvm`
+and `/usr/java`) an ordinary account cannot write there on a default install, and an operator or a service may have
+made it so; on Windows an ordinary account can, on a default install, create files under `ProgramData` and folders at
+the system drive's root, which is where the `nginx\conf`, `Apache24\conf` and `xampp\apache\conf` roots sit (read from
+the ACLs of one Windows host, not a fleet claim). A PKCS#12 stops at the first candidate that verifies, and a wrong
+guess runs the others too: for a file that none of none, the empty password and Java's default opens, two or three
+more derivations at an iteration count the file's author chooses (three up to 750,000 iterations; above that the
+per-file budget of D10d ends the third; about 0.06 to 0.07 s per derivation at 1,000,000 on the vendored OpenSSL,
+measured in review), so a hit and a miss differ in time by an amount that depends on the file's structure (a hit also
+decrypts each encrypted safe, a derivation each, D10d), visible to whoever times the scan's answer; a reader of the
+rows sees `ks.opened_with` directly. One planted file is one equality guess, so the guess rate is the number of
+planted files a scan reaches (at most 50,000 names in a directory, and 400,000 entries in the walk of one root,
+`WalkLimits::max_entries`) times the number of scans run with the reference. The per-derivation figure is the cost of
+the derivation alone; no end-to-end timing run has been made. If the secret changes between two slices of one scan, a
+keystore whose certificates were part-delivered is read again from its start when the number of certificates it gives
+differs from the number its delivered block came from (the sealed position carries that number), so its certificates
+can be reported twice and its later rows can carry another `ks.opened_with` or a `keystore_locked` gap; no readable
+certificate is left out.
+ADR-3011's residuals apply, among them that a gateway-routed agent is sent no secret. **No private key is parsed or
+returned:** key bags and key entries are skipped by their length without being parsed, and
+`tests/test_certificates_no_key_material.py` names, per file, what each reader may call. The buffer a read returns (the
+sniff, the read and the second read), each decrypted safe and each derived key are wiped on every exit after the read
+returns, a throw included. **Freed and not wiped:** the chunk copies the shared file reader
+(`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled when a read failed or a chunk call threw,
+and OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it). The shared reader has other callers, so
+wiping it is a change of its own and not part of this one. A tier 2 file is read whole only on a certificate or PKCS#7
+block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
+bytes in memory: the claim is that none is parsed or returned, not that none is read and not that every copy is wiped.
 
 **Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
 runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,
@@ -267,9 +310,13 @@ derivation (a PKCS#12 MAC check, each safe decrypt, the BKS integrity key): one 
 iterations, a file's derivations together 3,000,000 iteration units, 16 encrypted safes a file, and the action's
 stop predicate asked before every derivation, with the iteration count read from the structure first. A scheme
 whose cost cannot be read that way (scrypt, an unknown PBES2 key function) is never run. A refusal ends the
-file's derivations with `kdf_over_bound` or `deadline_exceeded`; what was already read is reported. One derivation
-cannot be interrupted: the action's deadline can be overshot by one, and the per-call limit was not measured on a
-slow host. The lexical gate allows the derivation entry points only inside the wrappers that ask the budget first.
+file's derivations with `kdf_over_bound` or `deadline_exceeded`; what was already read is reported.
+The delivered secret is a fourth candidate on a machine root and its derivations come out of the same per-file budget as
+the other three: with a reference named and a secret that does not match, a default-password PKCS#12 with one
+encrypted safe and 600,001 to 750,000 iterations ends `kdf_over_bound`, where a scan that names no reference opens it
+up to 750,000. The total budget is the same. One derivation cannot be interrupted: the action's deadline can be
+overshot by one, and the per-call limit was not measured on a slow host. The lexical gate allows the derivation entry
+points only inside the wrappers that ask the budget first.
 
 **The PKCS#12 cipher set (D10e).** The reader decrypts in a private OpenSSL context, never the global one, with the
 default provider only and loads no provider. A safe that needs the legacy provider (RC2, RC4, RC5, DES, as a PBES1 scheme or as the encryption scheme of a PBES2 safe, whatever its key function) is
@@ -293,7 +340,7 @@ first read is not reported, as a link at listing is not); a certificate that doe
 names a keystore alias or friendly name is escaped by the row layer; the buffer a read returns and each decrypted
 safe are zero when the parse ends, a throw included (what the shared reader held before it returned is freed,
 not wiped: D10c). To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
-build the secret-plane parameter.
+drop the `secret_param` declaration from the scan row and the `keystore_secret_ref` parameter.
 
 ### D11. The `protocols` action
 

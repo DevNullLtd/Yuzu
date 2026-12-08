@@ -128,6 +128,13 @@ const std::vector<pg::PgMigration>& migrations() {
             "  key TEXT PRIMARY KEY, value TEXT NOT NULL);"
             "CREATE INDEX IF NOT EXISTS job_device_settled_idx ON job_device"
             "  ((CASE WHEN state IN ('done','capped','unknown','failed') THEN updated_at_ms END));"},
+        // Migration 6, additive: the approval ticket a job runs under and the digest of its target
+        // ids. An empty approval id is no approval, so the unique index covers non-empty ids only:
+        // one ticket makes at most one job, by the database and not by the caller's care.
+        {6, "ALTER TABLE jobs ADD COLUMN approval_id TEXT NOT NULL DEFAULT '';"
+            "ALTER TABLE jobs ADD COLUMN targets_sha256 TEXT NOT NULL DEFAULT '';"
+            "CREATE UNIQUE INDEX jobs_approval_idx ON jobs (approval_id)"
+            "  WHERE approval_id <> '';"},
     };
     return kMigrations;
 }
@@ -153,7 +160,7 @@ void log_failure(const char* op, const pg::PgResult& res) {
 
 constexpr const char* kJobCols =
     "job_id, created_by, root, pattern, kinds, confirmed, status, reason, total, created_at_ms, "
-    "canary_deadline_ms, deadline_at_ms, completed_at_ms";
+    "canary_deadline_ms, deadline_at_ms, completed_at_ms, approval_id, targets_sha256";
 
 FileSearchJobStore::JobRow read_job(PGresult* res, int i) {
     FileSearchJobStore::JobRow j;
@@ -174,6 +181,8 @@ FileSearchJobStore::JobRow read_job(PGresult* res, int i) {
     ++c;
     j.deadline_at_ms = to_i64(PQgetvalue(res, i, c++));
     j.completed_at_ms = to_i64(PQgetvalue(res, i, c++));
+    j.approval_id = PQgetvalue(res, i, c++);
+    j.targets_sha256 = PQgetvalue(res, i, c++);
     return j;
 }
 
@@ -310,20 +319,30 @@ FileSearchJobStore::create_job(const JobRow& job, const std::vector<std::string>
 
     const std::vector<std::string_view> ids(agent_ids.begin(), agent_ids.end());
     const std::vector<std::string_view> canaries(canary_ids.begin(), canary_ids.end());
+    bool approval_used = false;
     const bool ok = run_txn([&](PGconn* conn) -> bool {
+        // ON CONFLICT names the approval index only: a repeated job id is still an error, and an
+        // empty approval id never conflicts (the index covers non-empty ids). No row back is the
+        // approval already held by another job: a refusal, with nothing written and no degrade.
         pg::PgResult r1 = pg::exec_params(
             conn,
             "INSERT INTO file_search_job_store.jobs "
             "(job_id, created_by, root, pattern, kinds, confirmed, status, total, created_at_ms, "
-            " deadline_at_ms) "
-            "VALUES ($1,$2,$3,$4,$5,$6::boolean,$7,$8::int,$9::bigint,$10::bigint) "
+            " deadline_at_ms, approval_id, targets_sha256) "
+            "VALUES ($1,$2,$3,$4,$5,$6::boolean,$7,$8::int,$9::bigint,$10::bigint,$11,$12) "
+            "ON CONFLICT (approval_id) WHERE approval_id <> '' DO NOTHING "
             "RETURNING job_id",
             std::vector<std::string>{
                 job.job_id, job.created_by, job.root, job.pattern, job.kinds,
                 job.confirmed ? "true" : "false", job.status, std::to_string(agent_ids.size()),
-                std::to_string(job.created_at_ms), std::to_string(job.deadline_at_ms)});
-        if (!changed(Dir::write, "create_job", r1))
+                std::to_string(job.created_at_ms), std::to_string(job.deadline_at_ms),
+                job.approval_id, job.targets_sha256});
+        if (!checked(Dir::write, "create_job", r1))
             return false;
+        if (PQntuples(r1.get()) == 0) {
+            approval_used = true;
+            return false;
+        }
         pg::PgResult r2 =
             pg::exec_params(conn,
                             "INSERT INTO file_search_job_store.job_device "
@@ -335,11 +354,14 @@ FileSearchJobStore::create_job(const JobRow& job, const std::vector<std::string>
                                                      std::to_string(job.created_at_ms)});
         return changed(Dir::write, "create_job", r2);
     });
+    if (approval_used)
+        return CreateJobResult::approval_used;
     return ok ? CreateJobResult::created : CreateJobResult::error;
 }
 
 std::expected<std::optional<FileSearchJobStore::JobRow>, std::string>
-FileSearchJobStore::get_job_checked(const std::string& job_id, const std::string& created_by) {
+FileSearchJobStore::read_one_job(const char* op, const std::string& job_id,
+                                 const std::string* created_by) {
     if (!open_) {
         note_degrade(Dir::read, kReasonNotOpen);
         return std::unexpected("file search job store not open");
@@ -349,16 +371,29 @@ FileSearchJobStore::get_job_checked(const std::string& job_id, const std::string
         note_degrade(Dir::read, kReasonPoolTimeout);
         return std::unexpected("pool acquire timeout");
     }
-    const std::string sql =
-        std::string("SELECT ") + kJobCols +
-        " FROM file_search_job_store.jobs WHERE job_id = $1 AND created_by = $2";
-    pg::PgResult res =
-        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{job_id, created_by});
-    if (!checked(Dir::read, "get_job_checked", res))
+    std::string sql = std::string("SELECT ") + kJobCols +
+                      " FROM file_search_job_store.jobs WHERE job_id = $1";
+    std::vector<std::string> params{job_id};
+    if (created_by != nullptr) {
+        sql += " AND created_by = $2";
+        params.push_back(*created_by);
+    }
+    pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), params);
+    if (!checked(Dir::read, op, res))
         return std::unexpected("query failed");
     if (PQntuples(res.get()) == 0)
         return std::optional<JobRow>{std::nullopt};
     return std::optional<JobRow>{read_job(res.get(), 0)};
+}
+
+std::expected<std::optional<FileSearchJobStore::JobRow>, std::string>
+FileSearchJobStore::get_job_checked(const std::string& job_id, const std::string& created_by) {
+    return read_one_job("get_job_checked", job_id, &created_by);
+}
+
+std::expected<std::optional<FileSearchJobStore::JobRow>, std::string>
+FileSearchJobStore::get_job(const std::string& job_id) {
+    return read_one_job("get_job", job_id, nullptr);
 }
 
 std::expected<std::vector<FileSearchJobStore::JobRow>, FileSearchJobStore::StoreReadError>
@@ -487,6 +522,25 @@ std::optional<int> FileSearchJobStore::count_in_flight() {
         "SELECT count(*) FROM file_search_job_store.job_device WHERE state = 'in_flight'",
         std::vector<std::string>{});
     if (!changed(Dir::read, "count_in_flight", res))
+        return std::nullopt;
+    return to_int(PQgetvalue(res.get(), 0, 0));
+}
+
+std::optional<int> FileSearchJobStore::count_active() {
+    if (!open_) {
+        note_degrade(Dir::read, kReasonNotOpen);
+        return std::nullopt;
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        note_degrade(Dir::read, kReasonPoolTimeout);
+        return std::nullopt;
+    }
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT count(*) FROM file_search_job_store.jobs WHERE status IN ('canary','running')",
+        std::vector<std::string>{});
+    if (!changed(Dir::read, "count_active", res))
         return std::nullopt;
     return to_int(PQgetvalue(res.get(), 0, 0));
 }
