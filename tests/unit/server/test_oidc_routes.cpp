@@ -994,6 +994,15 @@ struct FactRig {
                  "FOR EACH ROW EXECUTE FUNCTION auth.yuzu_test_refuse()");
     }
 
+    /// Makes every INSERT of an auth.users row fail, so the insert arm of the identity upsert
+    /// (the first sign-in of a principal) fails while existing rows stay readable.
+    void fail_user_inserts() {
+        run_auth("CREATE FUNCTION auth.yuzu_test_refuse_insert() RETURNS trigger LANGUAGE "
+                 "plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$");
+        run_auth("CREATE TRIGGER yuzu_test_refuse_insert BEFORE INSERT ON auth.users "
+                 "FOR EACH ROW EXECUTE FUNCTION auth.yuzu_test_refuse_insert()");
+    }
+
     /// The session token a callback response set as a cookie, or empty.
     static std::string session_token(const httplib::Response& r) {
         const std::string prefix = "yuzu_session=";
@@ -1130,6 +1139,38 @@ TEST_CASE("OIDC route: a sign-in whose identity fact cannot be written is refuse
           0.0);
     CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "failed"}}) ==
           1.0);
+}
+
+TEST_CASE("OIDC route: a first sign-in whose identity row cannot be inserted is refused - no "
+          "session survives, no cookie is set and no row is left",
+          "[pg][oidc][oidc_binding][auth_routes][idp_admin_fact]") {
+    FactRig f;
+    const std::string sub = "fenn-sub";
+    const std::string p = f.principal(sub);
+    REQUIRE(f.session_rows_of(p) == 0);
+    REQUIRE(f.group_of(p) == "<null>"); // no row yet: the insert arm is the one exercised
+
+    f.fail_user_inserts();
+    auto r = f.sign_in(sub, groups_claim({"grp-admin"}));
+    CHECK(r->status == 302);
+    CHECK(r->get_header_value("Location") == "/login?error=sso_failed");
+    CHECK_FALSE(has_cookie_named(*r, "yuzu_session="));
+    CHECK(binding_cookie_cleared(*r));
+    CHECK(f.session_rows_of(p) == 0); // the minted row was deleted by its own token
+    CHECK(f.role_of(p) == "<null>");  // no auth.users row for the principal
+    CHECK(f.group_of(p) == "<null>");
+
+    const auto events = f.rig.fix.audit_events(20);
+    REQUIRE_FALSE(events.empty());
+    CHECK(events.front().action == "auth.oidc_login_failed");
+    CHECK(events.front().result == "failure");
+    CHECK(events.front().detail == "reason=identity_fact_write_failed");
+    CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "failed"}}) ==
+          1.0);
+    CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "asserted"}}) ==
+          0.0);
+    CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "cleared"}}) ==
+          0.0);
 }
 
 TEST_CASE("OIDC route: a refused sign-in whose minted session cannot be deleted says so in the "
