@@ -1336,9 +1336,9 @@ struct CiRunner {
     }
 };
 
-constexpr const char* kRoutedSections[] = {"chassis", "baseboard", "swap",      "machine_id",
-                                           "volume",  "partition", "topology"};
-const Rec kUnanswered(const char* token) { return Rec{"unavailable", token}; }
+// The section actions in dispatch order (volumes is not run on Windows).
+constexpr const char* kSectionActions[] = {"chassis",    "baseboard", "swap",    "machine_id",
+                                           "volumes",    "partitions", "topology"};
 } // namespace
 
 TEST_CASE("device_ci collect(): the section actions go through the shared bounded call at 60 s",
@@ -1361,13 +1361,8 @@ TEST_CASE("device_ci collect(): the section actions go through the shared bounde
     CHECK(*r == *base);
 }
 
-TEST_CASE("device_ci collect(): a hung section times out and its plugin's other sections read busy",
+TEST_CASE("device_ci collect(): a section that times out skips the cycle at once",
           "[sync][device_ci][v2][collect][workers]") {
-    reset_ci_fakes();
-    const auto base_r = collect_ci();
-    REQUIRE(base_r.has_value());
-    const auto base = parse_blob(base_r->first);
-
     reset_ci_fakes();
     CiHang hang;
     CiRunner run;
@@ -1375,33 +1370,18 @@ TEST_CASE("device_ci collect(): a hung section times out and its plugin's other 
     run.arm_hang_next();
     auto workers = std::make_shared<CollectorWorkers>();
     const auto r = make_ci(&kCiHungHw, true, workers, run.runner()).collect();
-    REQUIRE(r.has_value());
-    const auto p = parse_blob(r->first);
-    CHECK(p.status.at("chassis") == kUnanswered("agent:timeout"));
-    for (const char* k : {"baseboard", "swap", "machine_id"}) {
-        CAPTURE(k);
-        CHECK(p.status.at(k) == kUnanswered("agent:busy"));
-        CHECK(p.rows.count(k) == 0);
-        CHECK_FALSE(dispatched(k));
-    }
-    // The other plugin's sections, the 22 base fields and the other hardware sections are intact.
-    for (const char* k : {"volume", "partition", "topology", "cpu", "dimm", "disk"}) {
-        CAPTURE(k);
-        CHECK(p.status.at(k) == base.status.at(k));
-        if (base.rows.count(k))
-            CHECK(p.rows.at(k) == base.rows.at(k));
-    }
-    CHECK(Rec(p.scalar.begin(), p.scalar.begin() + 22) ==
-          Rec(base.scalar.begin(), base.scalar.begin() + 22));
-    for (std::size_t i = 22; i < p.scalar.size(); ++i)
-        CHECK(p.scalar[i].empty()); // chassis, baseboard and machine-id positions are blank
-    CHECK(r->second == sha256_hex(r->first));
-    CHECK(r->second != base_r->second);
-    CHECK(workers->outstanding() == 1);
+    CHECK_FALSE(r.has_value()); // no report, not a report with a blank section
+    CHECK(run.limits.size() == 1); // the first section ended the cycle
     CHECK(g_ci_hang_entries.load() == 1);
+    CHECK(dispatched("manufacturer")); // the required actions ran before the sections
+    for (const char* k : kSectionActions) {
+        CAPTURE(k);
+        CHECK_FALSE(dispatched(k)); // the hung chassis never completes; no later section is reached
+    }
+    CHECK(workers->outstanding() == 1);
 }
 
-TEST_CASE("device_ci collect(): a rebuilt source shares the parked worker's flag",
+TEST_CASE("device_ci collect(): a rebuilt source shares the parked worker's flag and skips",
           "[sync][device_ci][v2][collect][workers]") {
     reset_ci_fakes();
     CiHang hang;
@@ -1409,16 +1389,16 @@ TEST_CASE("device_ci collect(): a rebuilt source shares the parked worker's flag
     run.hang = &hang;
     run.arm_hang_next();
     auto workers = std::make_shared<CollectorWorkers>();
-    REQUIRE(make_ci(&kCiHungHw, true, workers, run.runner()).collect().has_value());
+    CHECK_FALSE(make_ci(&kCiHungHw, true, workers, run.runner()).collect().has_value());
 
     // A reconnect builds a new source over the same agent-lifetime workers.
     CiRunner plain;
     g_dispatched.clear();
-    const auto again = make_ci(&kCiHungHw, true, workers, plain.runner()).collect();
-    REQUIRE(again.has_value());
-    CHECK(parse_blob(again->first).status.at("chassis") == kUnanswered("agent:busy"));
+    CHECK_FALSE(make_ci(&kCiHungHw, true, workers, plain.runner()).collect().has_value());
+    CHECK(plain.limits.empty()); // busy is answered before any worker is started
     CHECK(g_ci_hang_entries.load() == 1);
     CHECK(dispatched("manufacturer")); // the required hardware actions still ran
+    CHECK_FALSE(dispatched("chassis"));
 }
 
 TEST_CASE("device_ci collect(): the teardown barrier waits for a parked section worker",
@@ -1432,7 +1412,7 @@ TEST_CASE("device_ci collect(): the teardown barrier waits for a parked section 
     run.hang = &hang;
     run.arm_hang_next();
     auto workers = std::make_shared<CollectorWorkers>();
-    REQUIRE(make_ci(&kCiHungHw, true, workers, run.runner()).collect().has_value());
+    CHECK_FALSE(make_ci(&kCiHungHw, true, workers, run.runner()).collect().has_value());
 
     std::size_t seen = 0;
     // Real-clock grace is the contract under test (as for installed_software); bounded at 60 ms.
@@ -1448,7 +1428,7 @@ TEST_CASE("device_ci collect(): the teardown barrier waits for a parked section 
     CHECK(*after == *base); // byte-identical to the healthy cycle
 }
 
-TEST_CASE("device_ci sync: a recovered section is sent in full again and then hash-skips",
+TEST_CASE("device_ci sync: a hung section sends nothing and leaves the last report untouched",
           "[sync][device_ci][v2][collect][workers]") {
     reset_ci_fakes();
     CiHang hang;
@@ -1500,29 +1480,27 @@ TEST_CASE("device_ci sync: a recovered section is sent in full again and then ha
     REQUIRE(rpcs.size() == 1); // cycle 1, healthy: sent in full
     REQUIRE_FALSE(rpcs[0].blob.empty());
     const std::string h0 = rpcs[0].hash;
+    const std::string last_hash_key = SyncScheduler::kv_key("device_ci", "last_hash");
+    const std::string last_full_key = SyncScheduler::kv_key("device_ci", "last_full");
+    REQUIRE(kv.at(last_hash_key) == h0);
+    const std::string last_full = kv.at(last_full_key);
 
-    run.arm_hang_next(); // cycle 2: the chassis worker hangs
+    run.arm_hang_next(); // the chassis worker hangs; the next day's attempt finds it busy
     t = walk(t, t + kTwoDays, 2);
-    REQUIRE(rpcs.size() == 2);
-    REQUIRE_FALSE(rpcs[1].blob.empty());
-    CHECK(rpcs[1].hash != h0);
-    CHECK(parse_blob(rpcs[1].blob).status.at("chassis") == kUnanswered("agent:timeout"));
+    CHECK(g_ci_hang_entries.load() == 1);
+    CHECK(rpcs.size() == 1); // no RPC carried device_ci while the worker was parked
+    CHECK(kv.at(last_hash_key) == h0); // the last acknowledged report is untouched
+    CHECK(kv.at(last_full_key) == last_full);
 
     hang.finish(); // the worker returns
-    t = walk(t, t + kTwoDays, 3);
-    REQUIRE(rpcs.size() == 3); // cycle 3: differs from the acknowledged hash, so sent in full
-    CHECK_FALSE(rpcs[2].blob.empty());
-    CHECK(rpcs[2].hash == h0);
-    CHECK(rpcs[2].blob == rpcs[0].blob);
-
-    t = walk(t, t + kTwoDays, 4);
-    REQUIRE(rpcs.size() == 4); // cycle 4, unchanged: hash only
-    CHECK(rpcs[3].hash == h0);
-    CHECK(rpcs[3].blob.empty());
-    CHECK(t - kStart < SyncScheduler::kFullFloor.count()); // the weekly floor explains no full send
+    t = walk(t, t + kTwoDays, 2);
+    REQUIRE(rpcs.size() == 2); // the first cycle after it is a normal send of the unchanged report
+    CHECK(rpcs[1].hash == h0);
+    CHECK(rpcs[1].blob.empty());
+    CHECK(t - kStart < SyncScheduler::kFullFloor.count()); // the weekly floor sends no blob here
 }
 
-TEST_CASE("device_ci collect(): a section whose worker could not start reads rejected",
+TEST_CASE("device_ci collect(): a section whose worker could not start skips the cycle",
           "[sync][device_ci][v2][collect][workers]") {
     reset_ci_fakes();
     const auto base_r = collect_ci();
@@ -1532,19 +1510,9 @@ TEST_CASE("device_ci collect(): a section whose worker could not start reads rej
     run.reject = true;
     auto workers = std::make_shared<CollectorWorkers>();
     auto src = make_ci(&kCiHw, true, workers, run.runner());
-    const auto r = src.collect();
-    REQUIRE(r.has_value()); // the 22 base fields still land
-    const auto p = parse_blob(r->first);
-    for (const char* k : kRoutedSections) {
-        CAPTURE(k);
-#ifdef _WIN32
-        if (std::string(k) == "volume") {
-            CHECK(p.status.at(k) == kUnanswered("agent:windows_volumes_unbounded"));
-            continue;
-        }
-#endif
-        CHECK(p.status.at(k) == kUnanswered("agent:rejected"));
-    }
+    CHECK_FALSE(src.collect().has_value());
+    CHECK(run.limits.size() == 1); // the first section ended the cycle
+    CHECK(dispatched("manufacturer"));
     CHECK(workers->outstanding() == 0); // the ticket died with the never-run closure
 
     run.reject = false; // the next cycle is not busy
@@ -1558,25 +1526,15 @@ TEST_CASE("device_ci collect(): the busy flag is per plugin and shared with othe
     reset_ci_fakes();
     const auto base_r = collect_ci();
     REQUIRE(base_r.has_value());
-    const auto base = parse_blob(base_r->first);
     reset_ci_fakes();
     auto workers = std::make_shared<CollectorWorkers>();
     {
         // What an installed_software hardware.drivers_inventory worker holds.
         auto held = CollectorWorkers::admit(workers, "hardware");
         REQUIRE(static_cast<bool>(held));
-        const auto r = collect_ci(true, workers);
-        REQUIRE(r.has_value());
-        const auto p = parse_blob(r->first);
-        for (const char* k : {"chassis", "baseboard", "swap", "machine_id"}) {
-            CAPTURE(k);
-            CHECK(p.status.at(k) == kUnanswered("agent:busy"));
-        }
-        for (const char* k : {"volume", "partition", "topology"}) {
-            CAPTURE(k);
-            CHECK(p.status.at(k) == base.status.at(k)); // disk_actions is a different plugin
-        }
+        CHECK_FALSE(collect_ci(true, workers).has_value());
         CHECK(dispatched("manufacturer")); // the required hardware actions ran
+        CHECK_FALSE(dispatched("chassis"));
     }
     const auto after = collect_ci(true, workers);
     REQUIRE(after.has_value());

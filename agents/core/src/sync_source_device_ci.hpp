@@ -119,9 +119,6 @@ YUZU_EXPORT std::string device_ci_canonical_blob(const CiRecord& rec);
 // Reason tokens the agent authors: `agent:action_absent` (an older plugin answered `unknown
 // action`), `agent:rc=<n>`, `agent:truncated`, `agent:plugin_not_loaded`,
 // `agent:windows_volumes_unbounded` (the Windows `volumes` probe is not run on the sync thread),
-// `agent:timeout` (a section action did not return within its limit), `agent:busy` (an earlier
-// worker of ANY action of that plugin is still inside it), `agent:rejected` (no worker could be
-// started),
 // `agent:mount_points_redacted` (a mount point under a user profile or a /Volumes label was
 // replaced), and the cap disclosure `agent_cap:<kept>/<total>`; otherwise the plugin's own typed
 // provenance / status-row token passes through verbatim (e.g. `linux:planned`).
@@ -168,7 +165,7 @@ struct CiActionResult {
 /// shutdown. A worker bounds the WAIT, not the call: a wedged `DeviceIoControl` would hold
 /// `disk_actions` busy for the life of the process and make every stop a hard exit. Until those
 /// calls have a bound the daily record reports the section instead of running it; the
-/// operator-triggered `volumes` dispatch is unchanged.
+/// operator-triggered `volumes` dispatch still runs the leg.
 YUZU_EXPORT CiActionResult windows_volumes_deferred_result();
 
 /// Replace every entry of a comma-separated mount-point list that sits under a user profile
@@ -294,12 +291,13 @@ inline constexpr std::chrono::seconds kDeviceCiSectionLimit{60};
 /// The agent always emits the v2 record: there is no capability negotiation or fallback flag. A
 /// host that cannot produce a section reports a typed section status instead, so the 22 base
 /// fields always land. The 15 original actions keep abort-on-failure and run on the sync thread;
-/// the seven section actions added with v2 never abort the cycle and each runs on a detached
-/// worker under kDeviceCiSectionLimit through `workers`, the agent-lifetime CollectorWorkers the
-/// installed_software source shares (one single-flight flag per plugin). A section whose worker
-/// timed out, found its plugin busy or could not start is `unavailable` with `agent:timeout`,
-/// `agent:busy` or `agent:rejected`. `runner`, when set, replaces the real bounded call (a test
-/// seam; production passes none).
+/// the seven section actions added with v2 each run on a detached worker under
+/// kDeviceCiSectionLimit through `workers`, the agent-lifetime CollectorWorkers the
+/// installed_software source shares (one single-flight flag per plugin). A section whose action
+/// answers with a failure keeps its typed status; a section whose worker timed out, found its
+/// plugin busy or could not start skips the cycle (`collect` returns `std::nullopt`), because the
+/// server replaces a device's stored values with what a report says. `runner`, when set, replaces
+/// the real bounded call (a test seam; production passes none).
 YUZU_EXPORT SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
                                              const YuzuPluginDescriptor* device_identity,
                                              const YuzuPluginDescriptor* os_info,
