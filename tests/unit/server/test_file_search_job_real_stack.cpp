@@ -1012,7 +1012,7 @@ TEST_CASE("route 11: a non-administrator the dispatch would refuse is refused be
     CHECK(*pending == 0); // the approval store gains no row: there is nothing to approve
     CHECK(active_jobs(fx) == 0);
 
-    // The same creator with the permission is asked for the approval as before.
+    // The same creator with the permission is asked for the approval.
     fx.arming_permits = true;
     const auto asked = api.create(Api::body_for(kOneAgent));
     CHECK(asked->status == 202);
