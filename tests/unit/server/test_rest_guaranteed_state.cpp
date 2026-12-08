@@ -12239,8 +12239,8 @@ TEST_CASE("REST dex perf-live and procperf-live: the typed plugin status rides t
     }
 }
 
-TEST_CASE("REST dex perf-live and procperf-live: a device error, an unreadable answer and a "
-          "no-history answer are three different statuses",
+TEST_CASE("REST dex perf-live and procperf-live: a device error and an unreadable answer are a 502 "
+          "device_error, a no-history answer is a 200",
           "[pg][rest][dex][device][live][perfread]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     for (const auto& r : dex_echo_reads()) {
@@ -12250,12 +12250,14 @@ TEST_CASE("REST dex perf-live and procperf-live: a device error, an unreadable a
             store_live_answer(h, "echo", {"error|no such table: $Perf_Hourly"}, 1);
             auto res = h.sink.Post(dex_echo_path(r), "");
             REQUIRE(res);
-            CHECK(res->status == 200); // a typed answer, not a transport failure
-            const auto d = nlohmann::json::parse(res->body)["data"];
-            CHECK(d["status"] == "device_error");
-            CHECK(d["device_error"] == "no such table: $Perf_Hourly");
-            CHECK(d["count"] == 0);
-            CHECK(d[r.array].empty());
+            // The live route's own answer for an agent error line: a client that checks only the
+            // HTTP status must not read a failed read as a success.
+            CHECK(res->status == 502);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK_FALSE(j.contains("data"));
+            CHECK(j["error"]["reason"] == "device_error");
+            CHECK(j["error"]["message"] == "device reported an error: no such table: $Perf_Hourly");
+            CHECK_FALSE(res->get_header_value("X-Correlation-Id").empty());
             CHECK(dex_echo_count(h, r, "device_error") == 1.0);
             CHECK(dex_echo_count(h, r, "ok") == 0.0);
             REQUIRE(h.audit_log.size() == 1); // the requested row alone
@@ -12266,10 +12268,12 @@ TEST_CASE("REST dex perf-live and procperf-live: a device error, an unreadable a
             store_live_answer(h, "echo", {"error|" + std::string(199, 'a') + "\xc3\xa9\xc3\xa9"}, 1);
             auto res = h.sink.Post(dex_echo_path(r), "");
             REQUIRE(res);
-            REQUIRE(res->status == 200);
+            REQUIRE(res->status == 502);
             const auto j = nlohmann::json::parse(res->body, nullptr, /*allow_exceptions=*/false);
             REQUIRE_FALSE(j.is_discarded());
-            CHECK(j["data"]["device_error"].get<std::string>() == std::string(199, 'a'));
+            // Cut at 200 bytes on a character boundary, never inside the two-byte letter.
+            CHECK(j["error"]["message"].get<std::string>() ==
+                  "device reported an error: " + std::string(199, 'a'));
         }
         DYNAMIC_SECTION(r.name << " valid schema, no row") {
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -12281,6 +12285,8 @@ TEST_CASE("REST dex perf-live and procperf-live: a device error, an unreadable a
             const auto d = nlohmann::json::parse(res->body)["data"];
             CHECK(d["status"] == "no_history");
             CHECK(d["device_error"].is_null());
+            CHECK(dex_echo_count(h, r, "ok") == 1.0); // an answered read
+            CHECK(dex_echo_count(h, r, "device_error") == 0.0);
         }
         DYNAMIC_SECTION(r.name << " output of the wrong shape") {
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -12288,8 +12294,12 @@ TEST_CASE("REST dex perf-live and procperf-live: a device error, an unreadable a
             store_live_answer(h, "echo", {"__schema__|bogus|columns\n1|2\n"}, 1);
             auto res = h.sink.Post(dex_echo_path(r), "");
             REQUIRE(res);
-            CHECK(res->status == 200);
-            CHECK(nlohmann::json::parse(res->body)["data"]["status"] == "unreadable");
+            CHECK(res->status == 502);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "device_error");
+            CHECK(j["error"]["message"] == "the device returned no usable live data");
+            CHECK(dex_echo_count(h, r, "device_error") == 1.0);
+            CHECK(dex_echo_count(h, r, "ok") == 0.0);
         }
         DYNAMIC_SECTION(r.name << " a finished answer with no output at all") {
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -12297,8 +12307,8 @@ TEST_CASE("REST dex perf-live and procperf-live: a device error, an unreadable a
             store_live_answer(h, "echo", {}, 1); // a terminal row, no output
             auto res = h.sink.Post(dex_echo_path(r), "");
             REQUIRE(res);
-            CHECK(res->status == 200);
-            CHECK(nlohmann::json::parse(res->body)["data"]["status"] == "unreadable"); // never no_history
+            CHECK(res->status == 502); // never no_history
+            CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "device_error");
         }
         DYNAMIC_SECTION(r.name << " device-controlled bytes still render valid JSON") {
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};
