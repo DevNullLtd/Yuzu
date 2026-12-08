@@ -5359,10 +5359,11 @@ test('agent kv_store heartbeat tags wiring lexical gate',
   timeout: 30,
 )
 
-# The clock-offset heartbeat wiring (ADR-0076): the disable flag on both blocks, the flush on a
-# jump, the per-connection window, the send-time reads before the RPC and the sample under the
-# status.ok() guard. No unit seam in the heartbeat loop (#1492). Carries its own in-memory
-# mutation self-tests. No build required.
+# The clock-offset heartbeat wiring (ADR-0076): the disable flag on all three sites, the step
+# check (flush on any step) at the tag build and before and after the RPC, the per-connection
+# window and its interval-scaled age limit, the send-time reads before the RPC, the sample under
+# the status.ok() guard and the catch-path tag erase. No unit seam in the heartbeat loop (#1492).
+# Carries its own in-memory mutation self-tests. No build required.
 test('agent clock-offset heartbeat wiring lexical gate',
   _python3_test,
   args: [files('test_clock_offset_heartbeat_wiring_lexical.py')],

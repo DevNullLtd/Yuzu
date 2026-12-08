@@ -9,7 +9,8 @@
 /// the heartbeat: a gateway for an agent behind one, otherwise the server.
 ///
 ///     offset_ms      = t1_wall_ms + rtt_ms / 2 - ts_ms   (positive: agent clock AHEAD)
-///     uncertainty_ms = ceil(rtt_ms / 2) + 2               (+2 for millisecond truncation)
+///     uncertainty_ms = ceil(rtt_ms / 2) + hidden_sleep_ms + 2
+///                      (hidden_sleep_ms <= 100: sleep the steady clock missed; +2 ms truncation)
 ///
 /// The estimate is the usable sample with the shortest round trip among the
 /// last kClockWindowSize, which is the sample least affected by uneven network
@@ -29,6 +30,7 @@
 /// Design record: docs/adr/0076-endpoint-clock-offset-measurement.md.
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -43,7 +45,8 @@ namespace yuzu::agent::clockoff {
 // server use one copy (ADR-0076, Delivery).
 /// Estimated offset in ms, signed decimal; positive means the agent clock is ahead.
 inline constexpr const char* kClockTagOffsetMs = "yuzu.clock_offset_ms";
-/// Uncertainty of that estimate in ms (half the round trip rounded up, plus two).
+/// Uncertainty of that estimate in ms (half the round trip rounded up, plus any
+/// sleep during the call the steady clock missed, plus two).
 inline constexpr const char* kClockTagUncertMs = "yuzu.clock_uncert_ms";
 /// Number of wall-clock jumps detected since the agent started.
 inline constexpr const char* kClockTagJumps = "yuzu.clock_jumps";
@@ -67,18 +70,19 @@ inline constexpr std::int64_t kClockMaxSampleAgeMs = 10 * 60 * 1000;
 /// (ntpd steps above 128 ms), above GetTickCount64's resolution plus normal
 /// Windows slewing within a 30 s interval.
 inline constexpr std::int64_t kClockFlushThresholdMs = 100;
-/// Drift allowance added to kClockFlushThresholdMs, as a fraction of the time
-/// between the two readings: 1/kClockDriftAllowanceDivisor = 100 ppm. On
-/// Windows GetTickCount64 runs at the uncorrected hardware rate while the time
-/// service corrects the wall clock, so the two drift apart by the crystal
-/// error; without this, a long heartbeat interval would flush the window on
-/// every beat and never report an offset. 3 ms at 30 s, 360 ms at one hour.
+/// Drift allowance added to kClockFlushThresholdMs when the sleep-inclusive
+/// clock drifts from the wall clock (Windows only, kSuspendInclusiveClockDrifts),
+/// as a fraction of the time between the two readings:
+/// 1/kClockDriftAllowanceDivisor = 100 ppm. GetTickCount64 runs at the
+/// uncorrected hardware rate while the time service corrects the wall clock;
+/// without this, a long heartbeat interval would flush the window on every
+/// beat and never report an offset. 3 ms at 30 s, 360 ms at one hour.
 inline constexpr std::int64_t kClockDriftAllowanceDivisor = 10'000;
 /// A step larger than this is also counted and reported as a clock jump.
 inline constexpr std::int64_t kClockJumpThresholdMs = 1000;
 /// An exchange is discarded when the sleep-inclusive clock measured its round
 /// trip this much longer than the steady clock did: the system slept during
-/// the call, and the steady clock (which on Linux and macOS stops in sleep)
+/// the call, and the steady clock (which on Linux stops in sleep)
 /// would hide the delay. Well above GetTickCount64's 10-16 ms resolution.
 inline constexpr std::int64_t kClockMaxSuspendGapMs = 100;
 /// Millisecond rounding allowance in the uncertainty: the agent's send time,
@@ -128,9 +132,10 @@ namespace detail {
 /// The uncertainty bounds the offset's error at the time of the exchange when
 /// the network delay is the same in both directions: half the round trip,
 /// rounded up, plus kClockRoundingMs for the three readings truncated to whole
-/// milliseconds. The longer of the two round-trip readings is used, so a
-/// sleep shorter than kClockMaxSuspendGapMs that the steady clock hid is
-/// still inside it.
+/// milliseconds, plus the sleep the steady clock missed (`inclusive_rtt_ms -
+/// rtt_ms`, at most kClockMaxSuspendGapMs). The midpoint is placed on the steady
+/// round trip, so a sleep before the request left can move the responder's
+/// stamp by the whole sleep, not half of it.
 [[nodiscard]] inline std::optional<ClockSample> make_sample(std::int64_t t1_wall_ms,
                                                             std::int64_t rtt_ms,
                                                             std::int64_t inclusive_rtt_ms,
@@ -147,18 +152,23 @@ namespace detail {
     const auto offset = detail::checked_sub(*midpoint, ts_ms);
     if (!offset)
         return std::nullopt;
-    // inclusive_rtt_ms <= rtt_ms + kClockMaxSuspendGapMs here, so this cannot overflow.
-    const auto bound_rtt = std::max(rtt_ms, inclusive_rtt_ms);
-    return ClockSample{*offset, (bound_rtt + 1) / 2 + kClockRoundingMs, rtt_ms, now_mono_ms};
+    // *slept <= kClockMaxSuspendGapMs and rtt_ms <= kClockMaxRttMs here: no overflow.
+    const std::int64_t hidden_sleep = std::max<std::int64_t>(0, *slept);
+    return ClockSample{*offset, (rtt_ms + 1) / 2 + hidden_sleep + kClockRoundingMs, rtt_ms,
+                       now_mono_ms};
 }
 
 /// The sample age limit for a heartbeat interval: kClockMaxSampleAgeMs, or two
 /// intervals when that is longer, so the previous beat's sample is still
-/// usable when the next beat reports it.
-[[nodiscard]] inline std::int64_t max_sample_age_ms(std::int64_t heartbeat_interval_ms) noexcept {
-    if (heartbeat_interval_ms > std::numeric_limits<std::int64_t>::max() / 2)
+/// usable when the next beat reports it. A non-positive interval gets the
+/// default; one too large to double in milliseconds gets the maximum.
+[[nodiscard]] inline std::int64_t max_sample_age_ms(std::chrono::seconds heartbeat_interval) noexcept {
+    const auto s = static_cast<std::int64_t>(heartbeat_interval.count());
+    if (s <= 0)
+        return kClockMaxSampleAgeMs;
+    if (s > std::numeric_limits<std::int64_t>::max() / 2000)
         return std::numeric_limits<std::int64_t>::max();
-    return std::max(kClockMaxSampleAgeMs, 2 * heartbeat_interval_ms);
+    return std::max(kClockMaxSampleAgeMs, 2000 * s);
 }
 
 /// Whether a wall-versus-monotonic step reported by ClockJumpDetector is large
@@ -224,18 +234,24 @@ private:
 /// resume from sleep advances both together and is not reported. On Linux and
 /// macOS a time service's gradual slewing adjusts both clocks and cancels out.
 /// On Windows GetTickCount64 is not adjusted, so a slew accumulates in the
-/// wall clock only: above kClockFlushThresholdMs plus the drift allowance
-/// between two readings it flushes the window, above kClockJumpThresholdMs it
-/// also counts as a jump (neither is reached by normal slewing at the default
-/// 30 s interval). The drift allowance also means a step smaller than it is not
-/// seen over a long interval (36 ms per hour of interval, beyond the 100 ms). The
+/// wall clock only, so the detector is built with the drift allowance there:
+/// above kClockFlushThresholdMs plus the allowance between two readings a
+/// difference flushes the window, above kClockJumpThresholdMs it also counts
+/// as a jump. The allowance means a step smaller than it is not seen over a
+/// long interval (360 ms at a one-hour interval, on top of the 100 ms), which
+/// is why it is off on Linux and macOS. The
 /// detector lives with one connection: a step while disconnected is not
 /// counted.
 class ClockJumpDetector {
 public:
+    /// `drift_allowance`: add 100 ppm of the elapsed monotonic time to the step
+    /// threshold. Pass kSuspendInclusiveClockDrifts (clock_suspend_inclusive.hpp).
+    explicit ClockJumpDetector(bool drift_allowance = false) noexcept
+        : drift_allowance_(drift_allowance) {}
+
     /// Records a reading. Returns the step in ms (Δwall - Δmonotonic) when it
-    /// exceeds kClockFlushThresholdMs plus the drift allowance for the elapsed
-    /// monotonic time in either direction, else nullopt; the
+    /// exceeds kClockFlushThresholdMs (plus, when enabled, the drift allowance
+    /// for the elapsed monotonic time) in either direction, else nullopt; the
     /// caller flushes on any step and counts it when is_reported_jump(). The
     /// first reading only sets the baseline.
     [[nodiscard]] std::optional<std::int64_t> observe(std::int64_t wall_ms,
@@ -249,7 +265,8 @@ public:
                 // d_mono / divisor cannot overflow; a negative d_mono gets no allowance.
                 const std::int64_t limit =
                     kClockFlushThresholdMs +
-                    (*d_mono > 0 ? *d_mono / kClockDriftAllowanceDivisor : 0);
+                    (drift_allowance_ && *d_mono > 0 ? *d_mono / kClockDriftAllowanceDivisor
+                                                     : 0);
                 if (diff && (*diff > limit || *diff < -limit))
                     jump = *diff;
             }
@@ -261,6 +278,7 @@ public:
     }
 
 private:
+    bool drift_allowance_;
     bool have_prev_{false};
     std::int64_t prev_wall_ms_{0};
     std::int64_t prev_mono_ms_{0};

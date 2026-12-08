@@ -1306,8 +1306,9 @@ public:
         // start() result afterwards — that would clobber a false the callback wrote in
         // that window. The disable / not-armed branches clear it explicitly instead.
         if (cfg_.clock_offset_disable)
-            spdlog::info("clock offset: disabled by --clock-offset-disable — no clock-offset or "
-                         "clock-jump heartbeat tags");
+            spdlog::info("clock offset: disabled by --clock-offset-disable / "
+                         "YUZU_AGENT_CLOCK_OFFSET_DISABLE — no clock-offset or clock-jump "
+                         "heartbeat tags");
         dex_health_ = std::make_shared<std::atomic<bool>>(true);
         if (cfg_.dex_disable) {
             dex_health_->store(false, std::memory_order_relaxed);
@@ -3128,11 +3129,9 @@ public:
                         // The age limit grows with a long heartbeat interval, or the
                         // previous beat's sample would always have expired.
                         clockoff::ClockOffsetEstimator hb_clock_estimator{
-                            clockoff::max_sample_age_ms(
-                                std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    cfg_.heartbeat_interval)
-                                    .count())};
-                        clockoff::ClockJumpDetector hb_clock_jumps;
+                            clockoff::max_sample_age_ms(cfg_.heartbeat_interval)};
+                        clockoff::ClockJumpDetector hb_clock_jumps{
+                            clockoff::kSuspendInclusiveClockDrifts};
                         // Failures of the two contained clock-offset blocks below, one
                         // counter per block, warned on the 1st and every 100th (the
                         // Guardian pattern after this).
@@ -3253,7 +3252,8 @@ public:
                                               .count();
                             tags["yuzu.uptime_s"] = std::to_string(uptime);
                             // Clock offset against the heartbeat responder (clock_offset.hpp):
-                            // check for a wall-clock step since the last beat (a step flushes
+                            // check for a wall-clock step since the previous reading (taken
+                            // just after the last heartbeat call; a step flushes
                             // the window; one above 1 s is also counted as a jump), then report
                             // the window's estimate from earlier exchanges. Self-reported health
                             // data only. Contained: the heartbeat loop has no enclosing
@@ -3948,14 +3948,22 @@ public:
                             // which the steady clock hides on Linux and macOS, discards
                             // the sample). Read here rather than reusing `sent_at`, which
                             // was stamped before the tags above were built.
+                            // Step check first (it may log), so its time is not inside the
+                            // measured exchange: the send-time reads come after it.
+                            if (!cfg_.clock_offset_disable) {
+                                const auto pre_wall_ms =
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count();
+                                if (const auto pre_incl = clockoff::suspend_inclusive_now_ms())
+                                    (void)hb_clock_step(static_cast<std::int64_t>(pre_wall_ms),
+                                                        *pre_incl);
+                            }
                             const auto hb_t1_wall_ms =
                                 std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::system_clock::now().time_since_epoch())
                                     .count();
                             const auto hb_t1_incl = clockoff::suspend_inclusive_now_ms();
-                            if (!cfg_.clock_offset_disable && hb_t1_incl)
-                                (void)hb_clock_step(static_cast<std::int64_t>(hb_t1_wall_ms),
-                                                    *hb_t1_incl);
                             const auto hb_t1_steady = std::chrono::steady_clock::now();
                             auto status = hb_stub->Heartbeat(&ctx, req, &resp);
                             const auto hb_rtt_ms =

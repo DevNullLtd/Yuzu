@@ -16,16 +16,25 @@ agent.cpp, #1492). This gate pins the wiring those cases cannot see:
    it, where a step drops the sample. Two opposite steps around one call would otherwise cancel
    across the interval and leave a sample of a different clock in the window.
 3. The estimator and the detector are declared once, before the heartbeat RPC (inside the heartbeat
-   lambda, so a reconnect starts them empty), the estimator with the interval-scaled age limit
-   (`clockoff::max_sample_age_ms(`), and the jump count and last size are class members declared
-   after it (so they survive a reconnect).
-4. The send time and both round-trip clocks are read immediately before the RPC, in this order:
-   wall, sleep-inclusive, the step check on that pair, steady, then `hb_stub->Heartbeat(`. Reusing
-   `sent_at` (stamped before the tags are built) would bias the offset; dropping the
-   sleep-inclusive read would let a sleep during the call through.
+   lambda, so a reconnect starts them empty), the detector with the platform's drift allowance
+   (`clockoff::kSuspendInclusiveClockDrifts`: Windows only, since an allowance on Linux and macOS
+   would hide real steps), the estimator with the age limit scaled by the
+   configured interval (`clockoff::max_sample_age_ms(cfg_.heartbeat_interval)`, not a constant),
+   and the jump count and last size are class members declared after it (so they survive a
+   reconnect).
+4. Just before the RPC, in this order: the step check on its own fresh (wall, sleep-inclusive)
+   pair (it may log, so it runs before the exchange is timed), then the send time on the wall,
+   sleep-inclusive and steady clocks, then `hb_stub->Heartbeat(`. Reusing `sent_at` (stamped before
+   the tags are built) would bias the offset; dropping the sleep-inclusive read would let a sleep
+   during the call through.
 5. The sample is made only under the `status.ok()` guard, only when the step check after the call
    saw no step, and is passed the sleep-inclusive round trip.
-6. Each of the four tag constants is written exactly once.
+6. Each of the four tag constants is written exactly once, and the tag block's catch erases all
+   four (inside its own try) before warning, so a throw between two writes never sends an offset
+   without its uncertainty.
+
+The flag count in (1) is exact on purpose: a new read of `clock_offset_disable` is either a fourth
+site that must also be pinned here, or a mistake.
 
 `//` comments are stripped and whitespace is collapsed before matching, so line wrapping and comment
 text cannot satisfy or break the check. Lexical only: code disabled by `#if 0` or wrapped in
@@ -51,11 +60,14 @@ FLUSH = (r"const auto step = hb_clock_jumps\.observe\(wall_ms, mono_ms\); "
          r"if \( ?! ?step ?\) return false; hb_clock_estimator\.flush\(\);")
 TAG_STEP = "(void)hb_clock_step(static_cast<std::int64_t>(wall_ms), *mono);"
 POST_STEP = "!hb_clock_step(static_cast<std::int64_t>(wall_after), *mono)"
-T1_ORDER = (r"const auto hb_t1_wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>\( ?"
+T1_ORDER = (r"if \( ?! ?cfg_\.clock_offset_disable ?\) \{ const auto pre_wall_ms = "
+            r"std::chrono::duration_cast<std::chrono::milliseconds>\( ?"
+            r"std::chrono::system_clock::now\(\)\.time_since_epoch\(\) ?\) ?\.count\(\); "
+            r"if \( ?const auto pre_incl = clockoff::suspend_inclusive_now_ms\(\) ?\) "
+            r"\(void\)hb_clock_step\( ?static_cast<std::int64_t>\(pre_wall_ms\), \*pre_incl\); \} "
+            r"const auto hb_t1_wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>\( ?"
             r"std::chrono::system_clock::now\(\)\.time_since_epoch\(\) ?\) ?\.count\(\); "
             r"const auto hb_t1_incl = clockoff::suspend_inclusive_now_ms\(\); "
-            r"if \( ?! ?cfg_\.clock_offset_disable && hb_t1_incl ?\) \(void\)hb_clock_step\( ?"
-            r"static_cast<std::int64_t>\(hb_t1_wall_ms\), \*hb_t1_incl\); "
             r"const auto hb_t1_steady = std::chrono::steady_clock::now\(\); "
             r"auto status = hb_stub->Heartbeat\(")
 SAMPLE = (SAMPLE_GUARD + r" const auto mono = clockoff::suspend_inclusive_now_ms\(\); "
@@ -65,8 +77,13 @@ SAMPLE = (SAMPLE_GUARD + r" const auto mono = clockoff::suspend_inclusive_now_ms
           r"\*mono\) ?\) \{ if \( ?const auto sample = clockoff::make_sample\( ?"
           r"static_cast<std::int64_t>\(hb_t1_wall_ms\), "
           r"static_cast<std::int64_t>\(hb_rtt_ms\), \*mono - \*hb_t1_incl,")
-ESTIMATOR_DECL = "clockoff::ClockOffsetEstimator hb_clock_estimator{ clockoff::max_sample_age_ms("
-DETECTOR_DECL = "clockoff::ClockJumpDetector hb_clock_jumps;"
+ESTIMATOR_DECL = ("clockoff::ClockOffsetEstimator hb_clock_estimator{ "
+                  "clockoff::max_sample_age_ms(cfg_.heartbeat_interval)};")
+CATCH_ERASE = (r"catch \(\.\.\.\) \{ try \{ tags\.erase\(clockoff::kClockTagOffsetMs\); "
+               r"tags\.erase\(clockoff::kClockTagUncertMs\); tags\.erase\(clockoff::kClockTagJumps\); "
+               r"tags\.erase\(clockoff::kClockTagLastJumpMs\); \} catch \(\.\.\.\) \{ ?\} "
+               r"hb_clock_contain\(0,")
+DETECTOR_DECL = "clockoff::ClockJumpDetector hb_clock_jumps{ clockoff::kSuspendInclusiveClockDrifts};"
 MEMBERS = ("std::atomic<std::uint64_t> clock_jumps_{0};",
            "std::atomic<std::int64_t> clock_last_jump_ms_{0};")
 TAG_CONSTANTS = ("kClockTagOffsetMs", "kClockTagUncertMs", "kClockTagJumps", "kClockTagLastJumpMs")
@@ -104,14 +121,16 @@ def problems(src):
             out.append(f"`{member}` must be a class member declared once, after the heartbeat "
                        "loop (3)")
     if len(re.findall(T1_ORDER, t)) != 1:
-        out.append("the wall, sleep-inclusive and steady send times must be read immediately "
-                   "before hb_stub->Heartbeat(, in that order (4)")
+        out.append("the pre-call step check, then the wall, sleep-inclusive and steady send "
+                   "times, must come immediately before hb_stub->Heartbeat(, in that order (4)")
     if len(re.findall(SAMPLE, t)) != 1 or t.count("clockoff::make_sample(") != 1:
         out.append("the sample must be made once, under the status.ok() guard, with the "
                    "sleep-inclusive round trip (5)")
     for name in TAG_CONSTANTS:
         if len(re.findall(r"tags\[clockoff::" + name + r"\] =", t)) != 1:
             out.append(f"tags[clockoff::{name}] must be written exactly once (6)")
+    if len(re.findall(CATCH_ERASE, t)) != 1:
+        out.append("the tag block's catch must erase all four clock tags before warning (6)")
     return out
 
 
@@ -154,22 +173,30 @@ class ClockOffsetWiringLexical(unittest.TestCase):
     def test_startup_log_dropped(self):  # (1)
         self.mutation_is_caught(r"if \(cfg_\.clock_offset_disable\)\s*spdlog::info\(", "if (false) spdlog::info(")
 
+    def test_drift_allowance_everywhere(self):  # (3)
+        self.mutation_is_caught(r"hb_clock_jumps\{\s*clockoff::kSuspendInclusiveClockDrifts\}",
+                                "hb_clock_jumps{true}")
+
     def test_fixed_age_limit(self):  # (3)
-        self.mutation_is_caught(r"hb_clock_estimator\{\s*clockoff::max_sample_age_ms\(",
-                                "hb_clock_estimator{ (")
+        self.mutation_is_caught(r"max_sample_age_ms\(cfg_\.heartbeat_interval\)",
+                                "max_sample_age_ms(std::chrono::seconds{30})")
 
     def test_estimator_made_a_member(self):  # (3)
         mutated = self.raw.replace(ESTIMATOR_DECL, "", 1) + "\n" + ESTIMATOR_DECL + "\n"
         self.assertTrue(problems(mutated), "mutation was NOT detected by the gate")
 
     def test_jump_count_made_lambda_local(self):  # (3)
-        decl = "clockoff::ClockJumpDetector hb_clock_jumps;"
-        mutated = self.raw.replace(MEMBERS[0], "", 1).replace(decl, decl + " " + MEMBERS[0], 1)
+        decl = "clockoff::ClockJumpDetector hb_clock_jumps{"
+        self.assertEqual(self.raw.count(decl), 1)
+        mutated = self.raw.replace(MEMBERS[0], "", 1).replace(decl, MEMBERS[0] + " " + decl, 1)
         self.assertTrue(problems(mutated), "mutation was NOT detected by the gate")
 
     def test_pre_rpc_step_check_dropped(self):  # (2), (4)
-        self.mutation_is_caught(r"if \(!cfg_\.clock_offset_disable && hb_t1_incl\)\s*"
-                                r"\(void\)hb_clock_step\([^;]*;", "")
+        self.mutation_is_caught(r"\(void\)hb_clock_step\(static_cast<std::int64_t>\(pre_wall_ms\),"
+                                r"\s*\*pre_incl\);", "")
+
+    def test_catch_erase_dropped(self):  # (6)
+        self.mutation_is_caught(r"tags\.erase\(clockoff::kClockTagUncertMs\);", "")
 
     def test_post_rpc_step_check_dropped(self):  # (2), (5)
         self.mutation_is_caught(r"&&\s*!hb_clock_step\(static_cast<std::int64_t>\(wall_after\), "

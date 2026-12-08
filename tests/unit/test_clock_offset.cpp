@@ -8,6 +8,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <string_view>
@@ -70,12 +71,13 @@ TEST_CASE("make_sample: unusable exchanges are rejected", "[clock_offset]") {
 }
 
 TEST_CASE("make_sample: a sleep during the call discards the exchange", "[clock_offset]") {
-    // The steady clock stops in sleep on Linux and macOS, so a call that spanned
+    // The steady clock stops in sleep on Linux, so a call that spanned
     // a sleep shows a short steady round trip and a long sleep-inclusive one.
     const auto kept = make_sample(10'000, 20, 20 + kClockMaxSuspendGapMs, 9'990, 0); // the limit
     REQUIRE(kept);
-    // The hidden sleep it may contain is inside the uncertainty: the longer round trip counts.
-    CHECK(kept->uncertainty_ms == (20 + kClockMaxSuspendGapMs + 1) / 2 + kClockRoundingMs);
+    // The hidden sleep is added whole: a sleep before the request left moves the responder's
+    // stamp by all of it, not half.
+    CHECK(kept->uncertainty_ms == (20 + 1) / 2 + kClockMaxSuspendGapMs + kClockRoundingMs);
     CHECK(kept->rtt_ms == 20); // selection still uses the steady round trip
     CHECK_FALSE(make_sample(10'000, 20, 20 + kClockMaxSuspendGapMs + 1, 9'990, 0));
     CHECK_FALSE(make_sample(10'000, 20, 20 + 3'600'000, 9'990, 0)); // an hour asleep
@@ -141,13 +143,19 @@ TEST_CASE("estimator: samples expire by age", "[clock_offset]") {
 }
 
 TEST_CASE("estimator: the age limit follows a long heartbeat interval", "[clock_offset]") {
-    CHECK(max_sample_age_ms(30'000) == kClockMaxSampleAgeMs);
-    CHECK(max_sample_age_ms(kClockMaxSampleAgeMs / 2) == kClockMaxSampleAgeMs);
-    CHECK(max_sample_age_ms(3'600'000) == 7'200'000);
-    CHECK(max_sample_age_ms(kMax) == kMax); // no overflow
+    using std::chrono::seconds;
+    CHECK(max_sample_age_ms(seconds{30}) == kClockMaxSampleAgeMs);
+    CHECK(max_sample_age_ms(seconds{300}) == kClockMaxSampleAgeMs);
+    CHECK(max_sample_age_ms(seconds{3'600}) == 7'200'000);
+    // Nonsense intervals: no overflow either way.
+    CHECK(max_sample_age_ms(seconds{0}) == kClockMaxSampleAgeMs);
+    CHECK(max_sample_age_ms(seconds{-5}) == kClockMaxSampleAgeMs);
+    CHECK(max_sample_age_ms(seconds{std::numeric_limits<seconds::rep>::min()}) ==
+          kClockMaxSampleAgeMs);
+    CHECK(max_sample_age_ms(seconds{std::numeric_limits<seconds::rep>::max()}) == kMax);
 
     // At a one-hour interval the previous beat's sample is still reported.
-    ClockOffsetEstimator est{max_sample_age_ms(3'600'000)};
+    ClockOffsetEstimator est{max_sample_age_ms(seconds{3'600})};
     est.add(sample(42, 10, 0));
     const auto e = est.estimate(3'600'000 + 500);
     REQUIRE(e);
@@ -196,11 +204,9 @@ TEST_CASE("jump detector: a step below the jump threshold is still reported for 
     REQUIRE(step);
     CHECK(*step == 900);
     CHECK_FALSE(is_reported_jump(*step)); // flushed, not counted as a jump
-    // The flush threshold (plus 3 ms of drift allowance over 30 s) is not a step; one more
-    // millisecond is.
-    constexpr std::int64_t kLimit30s = kClockFlushThresholdMs + 30'000 / kClockDriftAllowanceDivisor;
-    CHECK_FALSE(d.observe(60'900 + kLimit30s, 60'000));
-    CHECK(d.observe(90'900 + kLimit30s + kLimit30s + 1, 90'000));
+    // The flush threshold is not a step; one more millisecond is.
+    CHECK_FALSE(d.observe(60'900 + kClockFlushThresholdMs, 60'000));
+    CHECK(d.observe(90'900 + 2 * kClockFlushThresholdMs + 1, 90'000));
 }
 
 TEST_CASE("jump detector: the drift allowance grows with the time between readings",
@@ -208,13 +214,30 @@ TEST_CASE("jump detector: the drift allowance grows with the time between readin
     // Windows: GetTickCount64 is not disciplined, so over an hour it drifts from a corrected
     // wall clock by the crystal error. 100 ppm of an hour is 360 ms on top of the 100 ms.
     constexpr std::int64_t kHour = 3'600'000;
-    ClockJumpDetector d;
+    ClockJumpDetector d{true}; // as built on Windows (kSuspendInclusiveClockDrifts)
     (void)d.observe(0, 0);
     CHECK_FALSE(d.observe(kHour + 300, kHour)); // 83 ppm of drift: not a step
     CHECK_FALSE(d.observe(2 * kHour + 300 + 460, 2 * kHour)); // at the limit
     const auto step = d.observe(3 * kHour + 760 + 461, 3 * kHour);
     REQUIRE(step);
     CHECK(*step == 461);
+}
+
+TEST_CASE("jump detector: without the drift allowance a sub-second step is seen at any interval",
+          "[clock_offset]") {
+    // Linux and macOS slew both clocks together, so they get no allowance: a 450 ms step over a
+    // one-hour interval must still flush, or the old offset would be reported for hours.
+    constexpr std::int64_t kHour = 3'600'000;
+    ClockJumpDetector d; // as built on Linux and macOS
+    (void)d.observe(0, 0);
+    const auto step = d.observe(kHour + 450, kHour);
+    REQUIRE(step);
+    CHECK(*step == 450);
+#if defined(_WIN32)
+    STATIC_CHECK(kSuspendInclusiveClockDrifts);
+#else
+    STATIC_CHECK_FALSE(kSuspendInclusiveClockDrifts);
+#endif
 }
 
 TEST_CASE("jump detector: opposite steps around one call are each seen", "[clock_offset]") {
@@ -252,11 +275,10 @@ TEST_CASE("jump detector: the reporting threshold in both directions", "[clock_o
 TEST_CASE("jump detector: the flush threshold backwards", "[clock_offset]") {
     ClockJumpDetector d;
     (void)d.observe(100'000, 0);
-    constexpr std::int64_t kLimit30s = kClockFlushThresholdMs + 30'000 / kClockDriftAllowanceDivisor;
-    CHECK_FALSE(d.observe(100'000 + 30'000 - kLimit30s, 30'000));
-    const auto back = d.observe(100'000 + 60'000 - 2 * kLimit30s - 1, 60'000);
+    CHECK_FALSE(d.observe(100'000 + 30'000 - kClockFlushThresholdMs, 30'000));
+    const auto back = d.observe(100'000 + 60'000 - 2 * kClockFlushThresholdMs - 1, 60'000);
     REQUIRE(back);
-    CHECK(*back == -kLimit30s - 1);
+    CHECK(*back == -kClockFlushThresholdMs - 1);
 }
 
 TEST_CASE("jump detector: sleep advances both clocks and is not a jump", "[clock_offset]") {

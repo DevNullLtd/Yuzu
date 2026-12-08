@@ -47,12 +47,13 @@ otherwise the server. It is not measured against true time. Composing the chain 
 gateway→server) waits for gateway self-measurement (D12); until then a gateway with a wrong clock makes
 every agent behind it look wrong by the same amount, which D10 exists to catch.
 
-The gateway's time is the Erlang runtime's `erlang:system_time`, which in the gateway's no-time-warp
-mode keeps a fixed offset from the host clock at start and does not follow a later step of it. A
-gateway started before its host synchronised, or whose host clock was stepped since, reports a wrong
-time while the host's NTP status looks correct. The user manual says to start the gateway after the
-host clock is synchronised and restart it after a step; D10's gateway check must measure the runtime's
-clock, not the host's.
+The gateway's time is the Erlang runtime's `erlang:system_time`. The gateway release sets no `+C`
+flag (`gateway/config/vm.args.src`) and ships on OTP 28, whose default time-warp mode is
+`multi_time_warp` (checked on OTP 28.5: `erlang:system_info(time_warp_mode)`), in which Erlang system
+time follows the host clock, steps included. Keeping the gateway host on NTP is therefore enough; a
+first draft of this ADR said the opposite, from an older comment in `yuzu_gw_registry.erl` that
+assumes `no_time_warp`. If the release ever pins `+C no_time_warp`, the gateway would keep the offset
+it started with, and this paragraph and the user manual must change.
 
 ### D3. The agent computes; the server stores and reads
 
@@ -65,33 +66,38 @@ per-agent state on the server or the gateway.
 From each successful heartbeat:
 
     offset_ms      = t1_wall_ms + rtt_ms / 2 - server_time_ms   (positive: agent clock ahead)
-    uncertainty_ms = ceil(rtt_ms / 2) + 2                       (+2: three readings truncated to ms)
+    uncertainty_ms = ceil(rtt_ms / 2) + hidden_sleep_ms + 2     (+2: three readings truncated to ms)
 
-The uncertainty is a bound on the error when the network delay is the same in both directions. The
-+2 covers the agent's send time, the round trip and the responder's time each being truncated to
+The uncertainty is a bound on the error at the time of the exchange when the network delay is the
+same in both directions. `hidden_sleep_ms` is the sleep during the call that the steady clock missed
+(sleep-inclusive round trip minus steady round trip, at most 100 ms, see below), added whole because a
+sleep before the request left moves the responder's stamp by all of it. The +2 covers the agent's send time, the round trip and the responder's time each being truncated to
 whole milliseconds; a first draft's +1 did not, and a simulation found it exceeded in about 1 in 600
 exchanges with responder processing time included (governance, 2026-12-08).
 
 - `t1_wall_ms` is read immediately before the RPC, not reused from `sent_at`, which is stamped before
-  the status tags are built and would bias the offset by the tag-building time.
+  the status tags are built and would bias the offset by the tag-building time. The pre-call step
+  check (D5) runs before it, on its own readings, because it may log and its time must not fall
+  between the send-time reads.
 - The round trip is timed on `steady_clock`, so a wall-clock step during the call cannot corrupt it.
 - The round trip is timed on the sleep-inclusive clock (D5) as well, and the sample is discarded when
   that reading exceeds the steady one by more than 100 ms. `steady_clock` stops during sleep on Linux
-  and macOS, so a call that spanned a sleep would otherwise show a short round trip while the
+  (on macOS libc++'s `steady_clock` is `CLOCK_MONOTONIC_RAW`, which counts sleep, so there the steady
+  round trip already includes it and the sample is dropped by the 2 s cap or carries the sleep in its
+  uncertainty), so a call that spanned a sleep would otherwise show a short round trip while the
   responder's time moved on by the sleep, giving an offset wrong by the sleep's length with a small
   uncertainty. The jump detector cannot see that case, because both of its clocks include the sleep.
 - A rolling window of 8 usable samples; the estimate is the sample with the shortest round trip
   (ties go to the newer one), the filter NTP uses because it is least affected by asymmetric delay.
 - A sample is unusable when the call failed, `server_time` is absent or not positive, the round trip
-  is negative or over 2,000 ms, or the arithmetic would overflow. A sample older than 10 minutes on
-  the monotonic clock is dropped.
+  is negative or over 2,000 ms, or the arithmetic would overflow. A sample past the age limit below
+  is dropped.
 - The window lives with the heartbeat thread's connection and starts empty on reconnect, because the
   new responder may be a different machine.
 - The sample age limit is 10 minutes or two heartbeat intervals, whichever is longer: the tags are
   built before each beat's call, so the newest sample is about one interval old when reported, and a
-  fixed 10 minutes would leave an agent with a long `--heartbeat` never reporting.
-- The uncertainty uses the longer of the steady and sleep-inclusive round trips, so the up to 100 ms
-  of sleep the next rule tolerates is inside it.
+  fixed 10 minutes would leave an agent with a long `--heartbeat` never reporting. A non-positive
+  interval gets the 10 minutes, and one too large to double gets no limit.
 - **Limit:** after a gradual correction (a slew, which on Linux and macOS moves the sleep-inclusive
   clock too and so cannot be detected), the reported offset can trail the correction until a newer
   exchange is the fastest or the old one ages out. The uncertainty describes each exchange when it was
@@ -106,16 +112,27 @@ single estimate but costs traffic and needs a trigger; it is planned as `clock.c
 
 The agent compares how far its wall clock moved with how far a **sleep-inclusive** monotonic clock
 moved, at three points per heartbeat: the tag build, just before the RPC and just after it. A
-difference above 100 ms, plus 100 ppm of the monotonic time between the two readings, is a step: the
+difference above 100 ms (on Windows, plus 100 ppm of the monotonic time between the two readings) is
+a step: the
 window is flushed (its samples describe the old clock), and a step seen just after the RPC also drops
 that exchange's sample. Checking around the call, not only once per beat, catches two opposite steps
 on either side of a call (VM guest tools and a time daemon fighting over the clock), which cancel over
 a whole interval and would otherwise leave a sample of a different clock in the window. The 100 ppm
-allowance exists for Windows, where `GetTickCount64` runs at the uncorrected hardware rate while the
+allowance exists only on Windows (`kSuspendInclusiveClockDrifts`), where `GetTickCount64` runs at the uncorrected hardware rate while the
 time service corrects the wall clock: without it a long heartbeat interval would flush on every beat
-and never report. Its cost is that a step smaller than the allowance goes unseen over a long interval
-(460 ms in total at a one-hour interval); at the default 30 s interval the limit is 103 ms. Above 1,000 ms it is also a jump: counted, with its signed size
-recorded. The 100 ms flush threshold catches the steps NTP daemons make (ntpd steps corrections above
+and never report. Its cost is that on Windows a step smaller than the allowance goes unseen over a
+long interval (460 ms in total at a one-hour interval), and the old offset can then be reported until
+newer exchanges replace it; at the default 30 s interval the limit is 103 ms. Linux and macOS get no
+allowance, because there the time service slews both clocks together (measured on macOS:
+`CLOCK_MONOTONIC` against `CLOCK_REALTIME`, 0.1 ppm), and an allowance would hide real steps: a draft
+that applied it everywhere reported a 450 ms step as the old offset for two hours at a one-hour
+interval (governance, 2026-12-08). 100 ppm is a typical crystal error, not the worst: on Windows
+hardware drifting faster, a long interval flushes the window every beat, so the offset stays absent
+(never wrong) for as long as that drift lasts, and at about two hours or more such drift can also be
+counted as jumps. Above 1,000 ms a step is also a jump: counted, with its signed size
+recorded. Because there are three check points per beat, `yuzu.clock_jumps` can rise by more than one
+in a beat (two opposite steps around a call count twice), and `yuzu.clock_last_jump_ms` keeps only
+the latest; PR 2 and PR 3 must read the count's increase, never assume one jump per beat. The 100 ms flush threshold catches the steps NTP daemons make (ntpd steps corrections above
 128 ms); a first draft flushed only above 1,000 ms, and a 900 ms step was then reported as the old
 offset for minutes (governance, 2026-12-08).
 
@@ -132,10 +149,12 @@ An unsupported platform reports no jumps and no offset rather than a wrong one.
 
 On Linux and macOS a time service's gradual correction (slewing) adjusts the sleep-inclusive clock as
 well, so it cancels out. On Windows `GetTickCount64` is not adjusted, so a slew accumulates in the wall
-clock only and counts as a jump when it exceeds 1 s within one heartbeat interval. It flushes the window above
-the step limit (a slew rate above about 0.34% at the default 30 s interval; ntpd slews at most 0.05%)
-and counts as a jump above 1 s; with a long non-default interval (`--heartbeat`) a real slew can do
-both. PR 3 must weigh this before alerting on `yuzu.clock_jumps`.
+clock only: it flushes the window above the step limit (a slew rate above about 0.34% at the default
+30 s interval) and counts as a jump above 1 s. The Windows Time service's slew rate depends on its
+configuration (`PhaseCorrectRate`, `MaxAllowedPhaseOffset`) and is not bounded here, so a large w32time
+correction can flush the window or count as a jump even at the default interval, and more readily with
+a long `--heartbeat`. That reports a real correction rather than a wrong offset, but PR 3 must weigh it
+before alerting on `yuzu.clock_jumps`.
 
 The detector lives with one connection, like the window, so a step while the agent is disconnected
 or reconnecting is not counted. The offset is still right: the new window starts empty.
@@ -200,7 +219,7 @@ normal approval and capability-catalogue process.
 |---|---|---|
 | `yuzu.clock_offset_ms` | Signed offset, ms | The window holds a usable sample |
 | `yuzu.clock_uncert_ms` | Uncertainty, ms | With the offset |
-| `yuzu.clock_jumps` | Jumps since agent start | At least one jump |
+| `yuzu.clock_jumps` | Jumps since agent start (can rise by more than one per beat, D5) | At least one jump |
 | `yuzu.clock_last_jump_ms` | Signed size of the latest jump, ms | With the count |
 
 **Absent, not zero:** no usable sample means no offset tag. `0` always means "measured as in step".

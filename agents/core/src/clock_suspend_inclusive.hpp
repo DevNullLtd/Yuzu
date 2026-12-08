@@ -28,4 +28,16 @@ namespace yuzu::agent::clockoff {
 /// origin. nullopt if the clock cannot be read on this platform.
 YUZU_EXPORT std::optional<std::int64_t> suspend_inclusive_now_ms() noexcept;
 
+/// Whether that clock runs at the uncorrected hardware rate while the time
+/// service corrects the wall clock, so the two drift apart between readings.
+/// True only for Windows (GetTickCount64). On Linux and macOS the time service
+/// slews both clocks together (measured on macOS: CLOCK_MONOTONIC vs
+/// CLOCK_REALTIME 0.1 ppm), so the jump detector needs no drift allowance and
+/// must not have one: it would hide real steps over long intervals.
+#if defined(_WIN32)
+inline constexpr bool kSuspendInclusiveClockDrifts = true;
+#else
+inline constexpr bool kSuspendInclusiveClockDrifts = false;
+#endif
+
 } // namespace yuzu::agent::clockoff
