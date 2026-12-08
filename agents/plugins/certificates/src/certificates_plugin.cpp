@@ -126,6 +126,7 @@ using namespace yuzu::certificates_linux;
 #include "certificates_discover.hpp"
 #include "protocols_action.hpp" // the `protocols` action (ADR-3010): its driver, over the three OS shells
 #include "certificates_scan.hpp" // the `scan` action: its candidate rule, readers and per-OS plan
+#include "certificates_ssh_openpgp.hpp" // the decode seam: one decoder per object kind
 #include <device_load_read.hpp> // agents/core/src: one device load reading
 #include <file_search_load.hpp> // judge_load: the limits the file search already holds
 #include <openssl/rand.h>
@@ -2343,9 +2344,7 @@ int run_slice_action(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, y
     env.key = discover_key(); // a draw that failed at init is tried again here
     env.device_busy = [] { return discover_device_busy(); };
     env.stop = platform.stop;
-    env.decode = [](std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
-        return yuzu::certificates_x509::decode_x509(der, as_of);
-    };
+    env.decode = yuzu::certificates_ssh_openpgp::decode_object;
     return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
 }
 
@@ -2464,17 +2463,22 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .action      = */ "discover",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
-         "bounded content read + ordered walker over the fixed trust roots, libcrypto + the in-tree DER walk",
+         "bounded content read + ordered walker over the fixed trust roots, the machine's SSH directory and the "
+         "system OpenPGP keyrings, libcrypto + the in-tree DER walk and the in-tree SSH and OpenPGP decoders",
          nullptr},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 2,
          "SecItem keychain pages + trust settings (in-process, bounded) + security find-certificate argv "
-         "via subprocess runner (login)",
+         "via subprocess runner (login) + bounded content read of the machine's SSH directory with the in-tree "
+         "SSH decoder",
          "other users' login keychains and the user trust domain need a user session and are reported "
-         "not_attempted"},
+         "not_attempted; no system OpenPGP keyring location is read"},
         /* .windows_leg = */
-        {YUZU_SUPPORT_CONSTRAINED, 1, "CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded)",
-         "the stores of a profile whose hive is not loaded are not read and are reported not_attempted"},
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded) + bounded content read of the "
+         "machine's SSH directory under ProgramData with the in-tree SSH decoder",
+         "the stores of a profile whose hive is not loaded are not read and are reported not_attempted; no "
+         "system OpenPGP keyring location is read"},
     },
     {
         /* .action      = */ "protocols",
@@ -2507,25 +2511,32 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "bounded content read + ordered walker over fixed locations and the local users' profiles, libcrypto, "
-         "the in-tree DER walk and an in-memory SQLite image",
-         "reads files named like a certificate or keystore (16 MiB each; a name with no such extension is read "
-         "only when its first 64 KiB hold a certificate or PKCS#7 PEM block at the start of a line, a DER sequence "
-         "or a keystore magic); keystore passwords tried on a machine root: the secret the dispatch names by "
+         "the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image",
+         "reads files named like a certificate, keystore or SSH key file (authorized_keys, known_hosts; 16 MiB each; a name with no such "
+         "extension, or a .pub, .gpg, .pgp, .asc or .kbx name, is read only when its first 64 KiB hold a "
+         "certificate, PKCS#7 or OpenPGP public key PEM block or an SSH public key line at the start of a line, a "
+         "binary OpenPGP public keyring or GnuPG keybox header, a DER sequence or a keystore magic); each user's "
+         ".ssh and .gnupg are read by file name when root or the user's own account owns the file with one link, "
+         "and every other root reads a directory with either name by the same file names, under the same rule with "
+         "the owner of the file's own directory, so a certificate file there is not opened; "
+         "keystore passwords tried on a machine root: the secret the dispatch names by "
          "reference (keystore_secret_ref) when one is delivered, then none, empty and the Java default, and on a "
          "per-user profile root only none, empty and the Java default; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported "
          "unsupported, never parsed"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
-         "bounded content read + ordered walker over fixed locations, libcrypto, the in-tree DER walk and an "
-         "in-memory SQLite image",
+         "bounded content read + ordered walker over fixed locations, libcrypto, the in-tree DER walk, the in-tree "
+         "SSH and OpenPGP decoders and an in-memory SQLite image",
          "per-user profile directories are not read (not_attempted, user_dir_unmeasured); files, keystore "
-         "passwords and unsupported formats as on Linux"},
+         "passwords and unsupported formats as on Linux, and a directory named .ssh or .gnupg under a root is read "
+         "by file name under the owner rule of its own directory"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "bounded content read + ordered walker over fixed locations resolved through known folders, libcrypto, "
-         "the in-tree DER walk and an in-memory SQLite image",
+         "the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image",
          "per-user profile directories are not read (not_attempted, user_dir_unmeasured); files, keystore "
-         "passwords and unsupported formats as on Linux"},
+         "passwords and unsupported formats as on Linux, and a file in a directory named .ssh or .gnupg under a "
+         "root is refused with owner_or_link_refused, as no directory owner is known there"},
     },
     {
         /* .action      = */ "delete",

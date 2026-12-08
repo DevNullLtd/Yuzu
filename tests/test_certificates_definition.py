@@ -30,6 +30,7 @@ PROTOCOLS_LEGS = PLUGIN_SRC / "protocols_legs.hpp"
 PROTOCOLS_ACTION = PLUGIN_SRC / "protocols_action.hpp"
 CERT_ROWS = SHARED / "cert_rows.hpp"
 CERT_FILTER = SHARED / "cert_filter.hpp"
+CERT_OBJECT = SHARED / "cert_object.hpp"
 DISCOVER = PLUGIN_SRC / "certificates_discover.hpp"
 BUNDLE_SERVICE = REPO_ROOT / "server" / "core" / "src" / "bundle_service.hpp"
 README = REPO_ROOT / "agents" / "plugins" / "certificates" / "README.md"
@@ -220,8 +221,10 @@ class CertificatesDiscoverParameters(unittest.TestCase):
         filt = _text(CERT_FILTER)
         self.assertEqual(props["ca"]["validation"]["enum"], ["true", "false"])
         self.assertEqual(props["self_signed"]["validation"]["enum"], ["true", "false"])
-        self.assertEqual(props["kind"]["validation"]["enum"], ["x509"])
-        self.assertIn('detail::lower(v) != "x509"', filt)
+        names = re.search(r"kKindNames\s*=\s*\{([^}]*)\}", _text(CERT_OBJECT))
+        self.assertTrue(names, "kKindNames not found in cert_object.hpp")
+        self.assertEqual(props["kind"]["validation"]["enum"], re.findall(r'"([^"]+)"', names.group(1)))
+        self.assertIn("kind_from_name(detail::lower(v))", filt)
         self.assertEqual(props["key_present"]["validation"]["enum"], ["true", "false", "present", "none", "unknown"])
         for spelling in ("true", "present", "false", "none", "unknown"):
             with self.subTest(spelling=spelling):
@@ -291,7 +294,8 @@ class CertificatesDiscoverContract(unittest.TestCase):
     def test_description_states_the_wording_that_must_not_drift(self):
         text = _words(_definition()["metadata"]["description"])
         for phrase in (
-            "no private key is opened", "no key material is returned", "read-only", "one call is one slice",
+            "no private key is parsed or returned", "a secret key packet in a public key block or a binary keyring means no object from that file",
+            "read-only", "one call is one slice",
             "a slice is not a snapshot", "coverage row", "join on id and occ_id", "on by default",
             "forensics:read", "personal data", "profile_hive_not_loaded",
         ):
@@ -299,7 +303,9 @@ class CertificatesDiscoverContract(unittest.TestCase):
                 self.assertIn(phrase, text)
         self.assertIn("profile_hive_not_loaded", _coverage_reasons())
         # What must not be claimed: a complete or exhaustive answer, and any export of a key.
-        for phrase in ("no entry is skipped", "exhaustive", "export the key", "snapshot of the device"):
+        # nor that no private key is opened: a keyring file that holds a secret packet is read and refused
+        for phrase in ("no entry is skipped", "exhaustive", "export the key", "snapshot of the device",
+                       "no private key is opened", "no key material is returned"):
             with self.subTest(forbidden=phrase):
                 self.assertNotIn(phrase, text)
 
@@ -634,12 +640,15 @@ class CertificatesScanDefinition(unittest.TestCase):
             "a slice is not a snapshot", "coverage row", "join on id and occ_id", "on by default", "forensics:read",
             "personal data", "user_dir_unmeasured", "format_unsupported", "legacy_cipher_unavailable",
             "keystore_locked", "kdf_over_bound", "store_changed_during_read", "ks.opened_with", "never the password",
-            "never opened",
+            "never opened", "owner_or_link_refused", "owns it and it has one link",
+            "a key comment, an option value and a known_hosts host name are never reported",
+            "a secret key packet in a public key block or a binary keyring means no object from that file",
+            "its x.509 blobs are format_unsupported", "that any other root of any os meets is read the same way",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
         for token in ("user_dir_unmeasured", "format_unsupported", "legacy_cipher_unavailable", "keystore_locked",
-                      "kdf_over_bound", "store_changed_during_read"):
+                      "kdf_over_bound", "store_changed_during_read", "owner_or_link_refused"):
             with self.subTest(reason=token):
                 self.assertIn(token, _coverage_reasons())
         # what the code does not do: it reads a key-bearing file into memory while it parses it, so it never "opens
@@ -663,7 +672,7 @@ class CertificatesScanDefinition(unittest.TestCase):
         listing = re.search(r"\(the extensions (.*?) and the names (.*?)\)", text)
         self.assertTrue(listing, "the sentence that lists the tier 1 extensions and names is gone")
         listed_extensions = re.findall(r"[a-z0-9]+", listing.group(1))
-        listed_names = re.findall(r"[a-z0-9.]+", listing.group(2))
+        listed_names = re.findall(r"[a-z0-9._]+", listing.group(2))
         for ext in _constant_list(SCAN, "kTier1Extensions"):
             self.assertIn(ext.lstrip("."), listed_extensions, ext)
         for name in _constant_list(SCAN, "kTier1Names"):
@@ -698,10 +707,10 @@ class CertificatesScanDefinition(unittest.TestCase):
             self.assertIn(f"`{name}`", scan, name)
         for path, depth in _root_specs("kLinuxRoots") + _root_specs("kMacosRoots"):
             self.assertIn(f"`{path}` {depth}", scan, path)
-        for path, depth in _root_specs("kLinuxUserRoots"):
+        for path, depth in _root_specs("kLinuxUserRoots") + _root_specs("kLinuxUserKeyRoots"):
             self.assertIn(f"`~/{path}` {depth}", scan, path)
         for reason in ("keystore_locked", "format_unsupported", "kdf_over_bound", "user_dir_unmeasured",
-                       "legacy_cipher_unavailable", "store_changed_during_read"):
+                       "legacy_cipher_unavailable", "store_changed_during_read", "owner_or_link_refused"):
             self.assertIn(reason, scan)
             self.assertIn(reason, _coverage_reasons())
         for fmt in ("NSS `cert8.db`", "BCFKS", "IBM KDB", "BouncyCastle UBER", "`.sst`"):

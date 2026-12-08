@@ -42,4 +42,21 @@ namespace yuzu::certificates_discover {
 
 } // namespace yuzu::certificates_discover
 
+#else // _WIN32
+
+#include "certificates_discover.hpp"
+
+#include <functional>
+#include <optional>
+#include <string>
+
+namespace yuzu::certificates_discover {
+
+/// The Windows file leg and the ProgramData known folder, defined in certificates_scan_win.cpp (the one file that holds the
+/// bounded content read and the known-folder lookups); the `discover` shell reads the machine's SSH directory through them.
+[[nodiscard]] FileLeg make_win_file_leg(std::function<bool()> stop);
+[[nodiscard]] std::optional<std::string> known_folder_program_data();
+
+} // namespace yuzu::certificates_discover
+
 #endif // !_WIN32
