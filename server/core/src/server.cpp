@@ -1695,10 +1695,11 @@ public:
             }
         }
         // #6062: the store-level counter's label is the ticket origin - a CLOSED set of
-        // the four writable surfaces (kUnspecified/kUnrecognised are never written and
+        // the five writable surfaces (kUnspecified/kUnrecognised are never written and
         // can never reach a precondition), so every combination is pre-seeded here.
         for (const auto origin : {ApprovalOrigin::kInstruction, ApprovalOrigin::kSchedule,
-                                  ApprovalOrigin::kMcp, ApprovalOrigin::kGuardianDeploy})
+                                  ApprovalOrigin::kMcp, ApprovalOrigin::kGuardianDeploy,
+                                  ApprovalOrigin::kFileSearchJob})
             metrics_.counter("yuzu_approval_precondition_denied_total",
                              {{"origin", to_string(origin)}});
         // #2437 handler-side bound denials. The label set is closed on BOTH
@@ -2803,13 +2804,15 @@ public:
         // the series exist before the first fault.
         metrics_.describe("yuzu_server_file_search_job_store_read_degrade_total",
                           "File search job store reads that could not answer (list_active, "
-                          "get_job_checked, list_devices, count_in_flight), by reason "
+                          "get_job_checked, get_job, list_devices, list_ready, "
+                          "list_trial_devices, all_devices_terminal, count_in_flight, "
+                          "count_active), by reason "
                           "(store_not_open/pool_acquire_timeout/query_error)",
                           "counter");
         metrics_.describe("yuzu_server_file_search_job_store_write_degrade_total",
                           "File search job store writes that could not run (create_job, "
-                          "claim_for_dispatch, revert_claim, advance_job, finish_job, "
-                          "record_answer, run_retention_prune), by reason "
+                          "claim_for_dispatch, revert_claim, advance_job, start_trial, "
+                          "finish_job, record_answer, run_retention_prune), by reason "
                           "(store_not_open/pool_acquire_timeout/"
                           "query_error); a guarded miss is not a degrade",
                           "counter");
@@ -15301,13 +15304,17 @@ private:
         return yuzu::server::schedule_arming_permitted(
             capability_registry_, rbac_store_.get(), principal, plugin, action, parameters,
             [this, &principal]() -> yuzu::server::ArmingResult {
-                if (!auth_db_ || principal.empty())
-                    return false;
-                auto user = auth_db_->get_user(principal);
-                if (user)
-                    return user->role == auth::Role::admin;
-                return yuzu::server::legacy_admin_lookup_failure(user.error());
+                return yuzu::server::stored_creator_is_admin(principal, stored_user_read(), false);
             });
+    }
+
+    /// The ONE auth-store read of a stored username (#9239): the arming check above, the dispatch
+    /// caller derivation below and the file search job tick all read the user through it. Empty
+    /// when no auth store is wired.
+    [[nodiscard]] yuzu::server::StoredUserRead stored_user_read() {
+        if (!auth_db_)
+            return {};
+        return [this](const std::string& username) { return auth_db_->get_user(username); };
     }
 
     yuzu::server::DispatchCaller derive_dispatch_caller_for_username(const std::string& username) {
@@ -15318,21 +15325,21 @@ private:
         // closed (stays false) on any resolution failure below, matching
         // principal_resolves's own fail-closed contract.
         bool principal_is_admin = false;
-        if (auth_db_ && !username.empty()) {
-            if (auto user = auth_db_->get_user(username)) {
+        if (const auto read_user = stored_user_read(); read_user && !username.empty()) {
+            if (auto user = read_user(username)) {
                 principal_resolves = true;
                 role_label = auth::role_to_string(user->role);
                 principal_is_admin = user->role == auth::Role::admin;
             } else {
-                spdlog::warn("schedule fire: creator '{}' no longer resolves ({}); denying "
-                             "fail-closed rather than firing on a stale identity",
+                spdlog::warn("stored creator '{}' does not resolve ({}); denying fail-closed "
+                             "rather than dispatching on a stale identity",
                              username,
                              user.error() == AuthDBError::UserNotFound ? "account deleted/unknown"
                                                                        : "auth store error");
             }
         } else if (!username.empty()) {
-            spdlog::warn("schedule fire: no auth store wired to verify creator '{}' exists; "
-                         "denying fail-closed",
+            spdlog::warn("no auth store wired to verify stored creator '{}' exists; denying "
+                         "fail-closed",
                          username);
         }
         if (!principal_resolves)
@@ -21260,24 +21267,45 @@ private:
                           "counter");
         metrics_.counter("yuzu_file_search_job_tick_errors_total");
         metrics_.describe("yuzu_file_search_job_creator_unavailable_total",
-                          "File search job ticks in which a creator's administrator role could "
-                          "not be read from the auth store; the job is held, not ended",
+                          "File search job creator administrator checks (a tick, or a create) in "
+                          "which the role could not be read from the auth store; a tick holds the "
+                          "job, a create is refused as unavailable",
                           "counter");
         metrics_.counter("yuzu_file_search_job_creator_unavailable_total");
+        // Active jobs as the last working tick counted them, and how long working ticks take.
+        // Pre-seeded so the series exist before the first job.
+        metrics_.describe("yuzu_file_search_job_active",
+                          "File search jobs in canary or running, as the leader's last tick that "
+                          "read the store counted them; 0 on a replica that is not the leader",
+                          "gauge");
+        metrics_.gauge("yuzu_file_search_job_active").set(0.0);
+        metrics_.describe("yuzu_file_search_job_tick_duration_seconds",
+                          "Wall time of a file search job tick that worked on at least one job, "
+                          "from the start of its budget to the end of its pass",
+                          "histogram");
+        metrics_.histogram("yuzu_file_search_job_tick_duration_seconds",
+                           yuzu::Histogram::seconds_buckets_60s());
+        metrics_.describe("yuzu_file_search_job_audit_failed_total",
+                          "File search job audit rows that did not persist (the requested row of "
+                          "a create or a cancel, which refuses the request, and the other rows "
+                          "written beside a refusal, a job end or a stored-row read, which are "
+                          "not retried)",
+                          "counter");
+        metrics_.counter("yuzu_file_search_job_audit_failed_total");
+        metrics_.describe("yuzu_file_search_job_approval_unavailable_total",
+                          "File search job approval cover checks (a tick, or a create) that the "
+                          "approval store could not answer; a tick holds the job, a create is "
+                          "refused as unavailable",
+                          "counter");
+        metrics_.counter("yuzu_file_search_job_approval_unavailable_total");
         // The creator's CURRENT legacy admin role, read fresh and never cached (the read
         // schedule_arming makes). One copy for the two bindings below.
         const auto creator_is_admin =
             [this](const std::string& username) -> yuzu::server::ArmingResult {
             // An unwired authority is indeterminate (the job is held), the same answer
             // the stored-visibility resolver gives; a definite `false` would end the job.
-            if (!auth_db_)
-                return std::unexpected(std::string("auth store not wired"));
-            if (username.empty())
-                return false;
-            auto creator = auth_db_->get_user(username);
-            if (creator)
-                return creator->role == auth::Role::admin;
-            return yuzu::server::legacy_admin_lookup_failure(creator.error());
+            return yuzu::server::stored_creator_is_admin(
+                username, stored_user_read(), std::unexpected(std::string("auth store not wired")));
         };
         file_search_job_runner_ =
             std::make_unique<FileSearchJobRunner>(FileSearchJobRunner::Deps{
@@ -21314,8 +21342,9 @@ private:
                             metrics_.counter("yuzu_file_search_job_creator_unavailable_total")
                                 .increment();
                             spdlog::warn("file_search_job_runner: creator '{}' could not be "
-                                         "verified ({}); its job is held this tick",
-                                         username, admin.error());
+                                         "verified ({}); a tick holds its job and a create is "
+                                         "refused as unavailable",
+                                         ::yuzu::log_token(username), admin.error());
                         }
                         return admin;
                     },
@@ -21346,6 +21375,67 @@ private:
                                       ::yuzu::log_token(job_id), ::yuzu::log_token(what));
                     },
                 .mono_ms = {},
+                // One line per end the runner decided: an applied end is the job's history, an end
+                // that did not apply is retried by the next tick.
+                .on_job_end =
+                    [](const FileSearchJobRunner::JobEnd& end) {
+                        if (end.applied) {
+                            spdlog::info("file_search_job_runner: job {} ended {} (reason {}), "
+                                         "created by {}",
+                                         ::yuzu::log_token(end.job_id),
+                                         ::yuzu::log_token(end.status),
+                                         end.reason.empty() ? "none" : ::yuzu::log_token(end.reason),
+                                         ::yuzu::log_token(end.created_by));
+                        } else {
+                            spdlog::warn("file_search_job_runner: job {} was not ended as {} "
+                                         "(reason {}): another writer ended it, or the store did "
+                                         "not answer; the next tick asks again",
+                                         ::yuzu::log_token(end.job_id),
+                                         ::yuzu::log_token(end.status),
+                                         end.reason.empty() ? "none" : ::yuzu::log_token(end.reason));
+                        }
+                    },
+                .on_tick =
+                    [this](const FileSearchJobRunner::TickReport& tick) {
+                        if (tick.active_jobs)
+                            metrics_.gauge("yuzu_file_search_job_active")
+                                .set(static_cast<double>(*tick.active_jobs));
+                        if (tick.duration_ms)
+                            metrics_.histogram("yuzu_file_search_job_tick_duration_seconds")
+                                .observe(static_cast<double>(*tick.duration_ms) / 1000.0);
+                    },
+                // The audit sink of every row the runner writes. A row that did not persist is
+                // counted and logged here; the runner decides what that means for the row.
+                .audit =
+                    [this](const AuditEvent& ev) {
+                        const bool persisted = audit_store_ && audit_store_->log(ev);
+                        if (!persisted) {
+                            metrics_.counter("yuzu_file_search_job_audit_failed_total").increment();
+                            spdlog::warn("file_search_job_runner: the audit row {} for job {} did "
+                                         "not persist",
+                                         ::yuzu::log_token(ev.action),
+                                         ::yuzu::log_token(ev.target_id));
+                        }
+                        return persisted;
+                    },
+                // A job under an approval runs while the approval store says its ticket still
+                // covers it. A store that cannot answer is counted and logged here; the runner holds
+                // the job (a tick) or refuses the create as unavailable.
+                .approval_covers =
+                    [this](const std::string& approval_id, const std::string& creator,
+                           const std::string& subject) {
+                        auto covered = yuzu::server::file_search_job_approval_covers(
+                            approval_manager_.get(), approval_id, creator, subject);
+                        if (!covered) {
+                            metrics_.counter("yuzu_file_search_job_approval_unavailable_total")
+                                .increment();
+                            spdlog::warn("file_search_job_runner: the approval cover for a job of "
+                                         "'{}' could not be checked ({}); a tick holds the job "
+                                         "and a create is refused as unavailable",
+                                         ::yuzu::log_token(creator), covered.error());
+                        }
+                        return covered;
+                    },
             });
         schedule_tick_thread_ = std::thread([this]() {
             spdlog::info("Schedule runner thread started (schedule eval 30s, outbox delivery 5s)");
@@ -21409,6 +21499,8 @@ private:
                         if (leader_gate_permits<background_job_class("file_search_job.tick")>(
                                 leader_elector_.get()))
                             file_search_job_runner_->tick();
+                        else // a demoted replica must not keep reporting the count it last saw
+                            metrics_.gauge("yuzu_file_search_job_active").set(0.0);
                     } catch (const std::exception& e) {
                         metrics_.counter("yuzu_file_search_job_tick_errors_total").increment();
                         spdlog::error(

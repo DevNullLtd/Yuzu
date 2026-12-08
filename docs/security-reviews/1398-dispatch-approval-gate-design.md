@@ -206,11 +206,11 @@ failure, fail-closed), `deployment_routes.cpp` `caller_from_session`,
 `rest_api_v1.cpp` `resolve_secondary_caller` (which delegates to the file's `caller_from_session`; `POST` and `DELETE /api/v1/quarantine` reach it through one shared helper, #6065 PR-Q), MCP `quarantine_device` inline
 mint.
 
-**`approval_provenance` stamped at exactly three production sites** (deliberately
+**`approval_provenance` stamped at exactly four production sites** (deliberately
 not at the workflow/governed-execute layer — see Decision 4). **This is a
 stated, closed contract**: `DispatchCaller`'s declaration comment must
-enumerate all three by name (mirroring how `DispatchCaller::system`'s comment
-states its own closed call-site set) so a fourth stamping site is a visible
+enumerate all four by name (mirroring how `DispatchCaller::system`'s comment
+states its own closed call-site set) so a fifth stamping site is a visible
 diff against a documented list, not a silent addition:
 1. `ScheduleRunner::dispatch_tracked` — `= Ticket` when firing on an approved
    ticket, `= None` on a direct `auto` fire (the only non-MCP ticket-redemption
@@ -234,6 +234,23 @@ diff against a documented list, not a silent addition:
    it. No other stamping site reads the new flag, and the list stays closed.
 3. `DeploymentEngine` / `DeploymentRoutes` content_dist dispatches — `=
    GovernedPipeline` (Decision 5).
+4. `FileSearchJobRunner::admit` (the file search job tick) — `= Ticket`, for a job
+   whose row holds an approval id and whose approval still covered it at that turn.
+   **Owner ruling, 2026-12-07:** the file search job's approval mirrors the MCP
+   cover above, and three things are decided together. (a) A new approval origin,
+   `file_search_job`, with an unbound ticket. (b) This fourth stamping site: the
+   ticket was spent by the surface in the request that created the job, and the tick
+   stamps `Ticket` after the claim and before the dispatch, consuming nothing. (c) A
+   second production caller of `ApprovalManager::covers_continuation`
+   (`file_search_job_approval_covers`, in `file_search_job_runner.cpp`; the source
+   tripwire pins both callers). The cover is asked for the creator who spent the
+   ticket, for a subject recomputed from the stored job row at every turn (the
+   search, the device count and the SHA-256 of the sorted device ids), for 24 hours
+   from first use and never past the approval's own lifetime. It covers the first
+   slice of every device of the job, not only continuation slices, and it carries no
+   use count and no per-slice approver re-check (#8501 stays open for the MCP cover).
+   A job with no approval id is never stamped: the chokepoint judges its creator's
+   administrator role.
 
 **F4 note (security) — the JIT-elevation asymmetry is intentional, stated
 here explicitly rather than left implicit.** `principal_is_admin` is JIT-aware

@@ -16,10 +16,12 @@
 ##  * server-2 (10.77.12.5): a second replica on the SAME Postgres and the SAME certs/CA/KEK volume
 ##    (a per-replica CA fails closed: the second replica cannot resolve the first's KEK), its own
 ##    data dir and REST port, the same management address as the first (the VIP, never one node).
-##  * the gateways dial ONE upstream endpoint, gw-srv.ha.test:50055, an L4 VIP over both replicas
-##    (haproxy-two-replica.cfg), with the shipped pool_size 1: each gateway has one holder replica.
-##  * the server certificate gains the SAN gw-srv.ha.test (fixed on the first boot of a FRESH certs
-##    volume, like every SAN in the spike rig).
+##  * by default (`up --upstream vip`) the gateways dial ONE upstream endpoint, gw-srv.ha.test:50055, an L4 VIP
+##    over both replicas (haproxy-two-replica.cfg), with the shipped pool_size 1: each gateway has one holder
+##    replica. With `up --upstream pair` (#5649) the runner gives the gateways a generated sys.config that lists
+##    BOTH replicas (server and server-2, port 50055) as two endpoints of one channel instead.
+##  * the server certificate gains the SANs gw-srv.ha.test (the VIP) and server-2 (the second replica, dialled by
+##    name in pair mode), fixed on the first boot of a FRESH certs volume, like every SAN in the spike rig.
 ##
 ## Not release-pinned (locally built yuzu-spike-* images), so it is deliberately NOT in
 ## scripts/check-compose-versions.sh FILES, like the spike rig it extends.
@@ -38,6 +40,7 @@ x-server-command: &server-command
   - "--cert-san=dns:gw-vip.ha.test"
   - "--cert-san=dns:gw-mgmt.ha.test"
   - "--cert-san=dns:gw-srv.ha.test"
+  - "--cert-san=dns:server-2"
   - "--cert-san=dns:gateway-1"
   - "--cert-san=dns:gateway-2"
   - "--cert-san=dns:gateway-3"

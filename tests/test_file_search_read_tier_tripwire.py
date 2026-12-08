@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tripwire: the stored rows of the file_search plugin stay in the EXISTING Forensics read tier.
+"""Tripwire: the stored rows of the file_search and interaction plugins stay in the EXISTING Forensics read tier.
 
 file_search is dispatched under FileRetrieval with AdminOrApproval (a Forensics row is single-target; a
 search must stay launchable at a group or the fleet), yet what it stores is withheld from every reader
@@ -9,10 +9,17 @@ failure-text sanitiser, the SQL exclusion, the tracker scrub, the result-set ref
 and the `response.forensics.read` audit row all apply with no edit: no second tier, no second permission
 check, no new audit verb. A unit test cannot see most of these rows go missing; this gate pins them.
 
+The interaction plugin is the second flagged plugin: it is dispatched under Infrastructure (a dialog or a
+survey must stay launchable at a group or the fleet), but every one of its seven rows carries the flag,
+because the tier is per plugin and what it stores (the text a user typed, the account that gave it) is
+personal data. Its fragment is pinned for the compile-time check that every row carries the flag, and for
+the two rows the owner ruled on: survey_result (a read) and survey_cancel (Infrastructure Write, no approval).
+
 Pinned over server/core/src (comments stripped): the enum and its ordinary default, the one derivation, the
 two catalogue defect rules and the four properties of EACH file_search row (the fragment holds exactly
-FILE_SEARCH_ROWS rows, and each states each property once); the tier flag named only in the
-enum, the derivation and the fragment; the plugin named by a string literal only in its fragment, the
+FILE_SEARCH_ROWS rows, and each states each property once), the row count and the two new rows of the
+interaction fragment; the tier flag named only in the enum, the derivation and the three
+fragments; the plugin named by a string literal only in its fragment, the
 enablement table and the action descriptions (a name-keyed special case, or a seed for the plugin in
 server.cpp, is a second path around the set); no second-tier or new-audit-verb spelling. The four
 `unrestricted_internal_consumer()` sites stay pinned, per site, by tests/test_response_store_read_tripwire.py.
@@ -37,11 +44,12 @@ SRC = os.path.join("server", "core", "src")
 CAP_HPP = os.path.join(SRC, "command_capability.hpp")
 SET_HPP = os.path.join(SRC, "forensics_plugin_set.hpp")
 FRAGMENT = os.path.join(SRC, "capability_decls", "plugin_action_catalogue_file_search.hpp")
+INTERACTION_FRAGMENT = os.path.join(SRC, "capability_decls", "plugin_action_catalogue_interaction.hpp")
 CERT_FRAGMENT = os.path.join(SRC, "capability_decls", "plugin_action_catalogue_certificates.hpp")
 FILTER_HPP = os.path.join(SRC, "response_tier_filter.hpp")
 ENABLEMENT = os.path.join(SRC, "enablement_units.hpp")
 DESCRIPTIONS = os.path.join(SRC, "agent_registry.cpp")
-HINT = (" (this gate pins where the file_search stored rows are read; if the rule was legitimately "
+HINT = (" (this gate pins where the file_search and interaction stored rows are read; if the rule was legitimately "
         "changed, update docs/authz-model.md section 4 and the routed-concerns Forensics-tier row first, "
         "then tests/test_file_search_read_tier_tripwire.py)")
 
@@ -77,6 +85,22 @@ REQUIRED: list[tuple[str, str, str, str]] = [
      "the dispatch securable stays FileRetrieval, so fleet and group targeting stay possible"),
     ("row-gate", FRAGMENT, ".execute_gate = ExecuteGate::AdminOrApproval,",
      "launching a search by a non-administrator needs an approval"),
+    ("interaction-rows", INTERACTION_FRAGMENT, "std::array<CommandCapability, 7> kPluginActionCatalogueInteraction",
+     "the interaction plugin has seven rows, all in this fragment: a new row is a deliberate change here"),
+    ("interaction-all-flagged", INTERACTION_FRAGMENT,
+     "static_assert(std::ranges::all_of(kPluginActionCatalogueInteraction, [](const CommandCapability& row) { "
+     "return row.stored_rows == StoredRowTier::ForensicsRead; }),",
+     "the tier is per plugin: one unflagged interaction row would put every other row's answers back at Response:Read"),
+    ("interaction-survey-result", INTERACTION_FRAGMENT,
+     '.action = "survey_result", .dispatch_class = DispatchClass::ReadOnly, .mutability = Mutability::None, '
+     '.securable = "Infrastructure", .operation = authz::Operation::Read, .risk_tier = authz::RiskTier::Medium, '
+     '.execute_gate = ExecuteGate::None, .stored_rows = StoredRowTier::ForensicsRead,',
+     "survey_result reads answers: a read on the dispatch securable, with the answers themselves behind Forensics:Read"),
+    ("interaction-survey-cancel", INTERACTION_FRAGMENT,
+     '.action = "survey_cancel", .dispatch_class = DispatchClass::Mutating, .mutability = Mutability::Irreversible, '
+     '.securable = "Infrastructure", .operation = authz::Operation::Write, .risk_tier = authz::RiskTier::Medium, '
+     '.execute_gate = ExecuteGate::None, .stored_rows = StoredRowTier::ForensicsRead,',
+     "owner ruling 2026-11-28: survey_cancel needs Infrastructure Write and no approval step"),
     ("cert-rule", CERT_FRAGMENT,
      "if (row.stored_rows != StoredRowTier::ForensicsRead) return false;",
      "the rule the assertion applies: every certificates row must carry the Forensics read flag"),
@@ -106,7 +130,7 @@ FORBIDDEN: list[tuple[str, str, str]] = [
 ]
 
 # The files that may name the tier flag, and the files that may name the plugin by a string literal.
-TIER_FLAG_FILES = frozenset({CAP_HPP, SET_HPP, FRAGMENT, CERT_FRAGMENT})
+TIER_FLAG_FILES = frozenset({CAP_HPP, SET_HPP, FRAGMENT, INTERACTION_FRAGMENT, CERT_FRAGMENT})
 PLUGIN_NAME_FILES = frozenset({FRAGMENT, ENABLEMENT, DESCRIPTIONS})
 TIER_FLAG = re.compile(r"\bStoredRowTier\b|\bstored_rows\b")
 # A quote, or the raw-string opener `"(`, then the name, in any case: a SQL literal ('file_search' inside a
@@ -122,7 +146,7 @@ _SRC_EXTS = (".cpp", ".hpp", ".h", ".cc")
 
 def load(root: str = REPO_ROOT) -> dict[str, str]:
     """{path relative to the repo: canonical text} for every file that matters to a check."""
-    wanted = {CAP_HPP, SET_HPP, FRAGMENT, CERT_FRAGMENT}
+    wanted = {CAP_HPP, SET_HPP, FRAGMENT, INTERACTION_FRAGMENT, CERT_FRAGMENT}
     out: dict[str, str] = {}
     for dirpath, _dirs, files in os.walk(os.path.join(root, SRC)):
         for name in files:
@@ -160,7 +184,7 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     for path, text in sorted(texts.items()):
         if path not in TIER_FLAG_FILES and TIER_FLAG.search(text):
             found.append(("tier-flag-outside", f"{path} names the stored-row tier flag; only the enum, the "
-                          f"derivation and the file_search and certificates fragments may{HINT}"))
+                          f"derivation and the file_search, interaction and certificates fragments may{HINT}"))
         if path not in PLUGIN_NAME_FILES and PLUGIN_NAME.search(text):
             found.append(("plugin-name-outside", f"{path} names the file_search plugin by a string literal; "
                           f"a name-keyed special case is a second path around the Forensics set{HINT}"))
@@ -181,7 +205,7 @@ def selftest() -> int:
 
     base = load()
     expect(problems(base) == [], "the real tree must pass the gate: " + "; ".join(m for _, m in problems(base)))
-    expect(len(REQUIRED) >= 11, "the required-statement list must not shrink silently")
+    expect(len(REQUIRED) >= 15, "the required-statement list must not shrink silently")
 
     for rid, path, snippet, _why in REQUIRED:
         text = base.get(path, "")

@@ -399,8 +399,9 @@ struct PosixFsOptions {
 }
 
 /// The stamp of an open descriptor, for fs_read::stamped_chunk: device, inode, size, modification time and
-/// status-change time (ctime), and the creation time where the OS reports one (information only: it is out of
-/// the stamp's equality). What the stamp cannot see is in fs_read.hpp. nullopt when fstat fails.
+/// status-change time (ctime), and the creation time where the OS reports one, the owner (uid) and the hard-link
+/// count of the open file, all from the one fstat (information only: they are out of the stamp's equality). What the
+/// stamp cannot see is in fs_read.hpp. nullopt when fstat fails.
 [[nodiscard]] inline std::optional<fs_read::FileStamp> content_stamp(int fd) {
     struct stat st {};
     if (::fstat(fd, &st) != 0)
@@ -410,7 +411,8 @@ struct PosixFsOptions {
     return fs_read::FileStamp{posix_detail::device_of(st), static_cast<std::uint64_t>(st.st_ino),
                               static_cast<std::uint64_t>(st.st_size), static_cast<std::int64_t>(mt.tv_sec),
                               static_cast<std::int64_t>(mt.tv_nsec), static_cast<std::int64_t>(ct.tv_sec),
-                              static_cast<std::int64_t>(ct.tv_nsec), birth_seconds(fd, st)};
+                              static_cast<std::int64_t>(ct.tv_nsec), birth_seconds(fd, st),
+                              static_cast<std::uint64_t>(st.st_uid), static_cast<std::uint64_t>(st.st_nlink)};
 }
 
 class PosixFs {
@@ -610,6 +612,7 @@ private:
         }
         out.dev = dev;
         out.file_id = static_cast<std::uint64_t>(st.st_ino);
+        out.owner = static_cast<std::uint64_t>(st.st_uid);
 
         const int fd = a.fd();
         bool untyped = false;
