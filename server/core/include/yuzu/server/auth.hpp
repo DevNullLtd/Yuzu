@@ -768,8 +768,8 @@ enum class RemoveUserOutcome : std::uint8_t {
                               ///< (#5214)
 };
 
-/// Outcome of `AuthManager::provision_sso_identity` (#5182). Only `kWriteFailed` changes what the
-/// OIDC callback does: it refuses the sign-in.
+/// Outcome of `AuthManager::provision_sso_identity` (#5182). The OIDC callback lets the sign-in
+/// proceed on `kOk` and `kInvalidPrincipal` only; every other outcome refuses it.
 enum class SsoProvisionOutcome : std::uint8_t {
     kOk,               ///< the row was written, or there is no durable store to write
     kInvalidPrincipal, ///< the store refused the principal id shape; no row can exist

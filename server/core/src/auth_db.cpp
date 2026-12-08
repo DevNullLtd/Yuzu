@@ -513,8 +513,8 @@ const std::vector<pg::PgMigration>& migrations() {
          "SET LOCAL lock_timeout = '3s'; "
          "ALTER TABLE users ADD COLUMN mfa_failed_count INTEGER NOT NULL DEFAULT 0, "
          "ADD COLUMN mfa_locked_until TIMESTAMPTZ, ADD COLUMN mfa_last_attempt_at TIMESTAMPTZ;"},
-        // v5 (#5182): the administrator-group fact of the principal's most recent OIDC
-        // sign-in. NULL on every existing row (NULL = no sign-in has attested admin); only
+        // v5 (#5182): the administrator-group fact written by each OIDC sign-in's identity
+        // write. NULL on every existing row (NULL = no sign-in has attested admin); only
         // upsert_sso_identity writes it. Additive, same lock_timeout shape as v4.
         {5,
          "SET LOCAL lock_timeout = '3s'; "
@@ -1054,16 +1054,20 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
                      ::yuzu::log_key_token(principal));
         return std::unexpected(AuthDBError::InvalidUsername);
     }
-    // ★ SECURITY (security-guardian LOW): reject an embedded NUL in any of
-    // the identity-matching/display fields before they ever reach
-    // exec_params — see has_embedded_nul's doc comment. `iss`/`sub` are the
-    // re-login match key; `display_name` is operator-facing but stored
-    // alongside them, so it is rejected too rather than silently truncated.
-    if (has_embedded_nul(iss) || has_embedded_nul(sub) || has_embedded_nul(display_name) ||
-        has_embedded_nul(principal) || has_embedded_nul(idp_admin_group)) {
+    // ★ SECURITY (security-guardian LOW): reject an embedded NUL in any of the
+    // identity-matching fields and in the group fact before they ever reach exec_params, see
+    // has_embedded_nul's doc comment. `iss`/`sub` are the re-login match key and the group
+    // fact is authority material, so none may be silently truncated.
+    if (has_embedded_nul(iss) || has_embedded_nul(sub) || has_embedded_nul(principal) ||
+        has_embedded_nul(idp_admin_group)) {
         spdlog::warn("upsert_sso_identity rejected embedded NUL in a text field");
         return std::unexpected(AuthDBError::WriteFailed);
     }
+    // `display_name` is an operator-facing label the IdP controls (an OIDC `name` claim may
+    // carry a NUL). It matches nothing and authorises nothing, so a NUL byte is dropped from a
+    // local copy and the sign-in proceeds: the group fact below must still be written.
+    std::string display = display_name;
+    std::erase(display, '\0');
 
     // password_hash/salt_hex are '' — never resolvable on the local login
     // path. role='user' on first insert only; the ON CONFLICT arm
@@ -1091,7 +1095,7 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
         "  idp_admin_group = excluded.idp_admin_group, "
         "  idp_admin_asserted_at = excluded.idp_admin_asserted_at "
         "RETURNING id",
-        std::vector<std::string>{principal, source, iss, sub, display_name, idp_admin_group});
+        std::vector<std::string>{principal, source, iss, sub, display, idp_admin_group});
     if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0) {
         spdlog::error("upsert_sso_identity failed for '{}'", ::yuzu::log_key_token(principal));
         return std::unexpected(AuthDBError::WriteFailed);

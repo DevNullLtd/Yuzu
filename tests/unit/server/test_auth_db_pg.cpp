@@ -4480,6 +4480,42 @@ TEST_CASE("AuthDB upsert_sso_identity refuses an embedded NUL in the group and l
     CHECK(idp_fact(h.conn.get(), p).group == "grp-admin");
 }
 
+TEST_CASE("AuthDB upsert_sso_identity drops an embedded NUL from the display name and still "
+          "writes the fact, while a NUL in the match key or the group is refused",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#nulname";
+    const std::string nul_name("Ev\0e", 4);
+    REQUIRE(nul_name.size() == 4);
+    // INSERT arm, then the conflict arm: both write the fact and the name with the NUL removed.
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "nulname", nul_name, "oidc",
+                                     "grp-admin")
+                .has_value());
+    const auto name = [&] {
+        return scalar(h.conn.get(), "SELECT display_name FROM auth.users WHERE username = $1",
+                      {p});
+    };
+    CHECK(name() == "Eve");
+    CHECK(idp_fact(h.conn.get(), p).group == "grp-admin");
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "nulname",
+                                     std::string("Ann\0a", 5), "oidc", "")
+                .has_value());
+    CHECK(name() == "Anna");
+    CHECK(idp_fact(h.conn.get(), p).group_null);
+
+    // The match key is never stripped: a NUL in `sub` or `iss` is refused and the row stays.
+    const std::string idp = "https://idp.example";
+    for (const auto& [iss, sub] : {std::pair<std::string, std::string>{idp, {"nul\0name", 8}},
+                                   std::pair<std::string, std::string>{{"https://idp\0x", 13},
+                                                                       "nulname"}}) {
+        auto bad = h.db.upsert_sso_identity(p, iss, sub, "Anna", "oidc", "grp-admin");
+        REQUIRE_FALSE(bad.has_value());
+        CHECK(bad.error() == AuthDBError::WriteFailed);
+    }
+    CHECK(idp_fact(h.conn.get(), p).group_null);
+}
+
 // The assertion time is authored in SQL from the DATABASE clock, never by the replica. The test
 // makes the two clocks disagree: a function public.now() placed ahead of pg_catalog on the
 // database's search path answers a fixed instant in 2001, so a statement that reads `now()` gets

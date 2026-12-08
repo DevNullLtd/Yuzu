@@ -41,7 +41,7 @@ the Windows event log shows one of these, and they mean different things:
 | `SecretCodec::init() failed` … `kek_orphaned: stored secret blobs reference KEK version(s) […] absent from kek_meta` | A stored secret blob (for example one account's TOTP secret) names a key-encryption-key version that is not registered in `secrets.kek_meta` | [Stored secret names an unregistered KEK version](#stored-secret-names-an-unregistered-kek-version) |
 | `AuthDB: the MFA factor-generation trigger (auth.users_mfa_factor_gen) is missing, not ENABLE ALWAYS, or altered - auth store disabled`, followed by `Failed to open the Postgres auth store (migration or MFA trigger check failed; see the preceding AuthDB log line)` | The trigger that binds an MFA proof to the account's factor generation is not in force | [MFA binding enforcement failed](#mfa-binding-enforcement-failed) |
 | `SessionStore: sessions_mfa_rebind_guard is missing, not ENABLE ALWAYS, or altered; refusing to open …`, followed by `[PG] Refusing to start: session store migration/open failed` | The session rebind guard trigger is not in force | [MFA binding enforcement failed](#mfa-binding-enforcement-failed) |
-| `PgMigrationRunner: migration v3 failed for auth: …`, `PgMigrationRunner: migration v4 failed for auth: …` or `PgMigrationRunner: migration v3 failed for session_store: …`, ending `canceling statement due to lock timeout` (SQLSTATE `55P03`), followed by the refusal line for that store; or the same line printed by the first `yuzu-server --mfa-reset` | The migration could not get its table lock within 3 seconds because another session holds a lock on `auth.users` or `session_store.sessions`; it rolled back whole and changed nothing | [Migration lock timeout](#migration-lock-timeout) |
+| `PgMigrationRunner: migration v3 failed for auth: …`, `PgMigrationRunner: migration v4 failed for auth: …`, `PgMigrationRunner: migration v5 failed for auth: …` or `PgMigrationRunner: migration v3 failed for session_store: …`, ending `canceling statement due to lock timeout` (SQLSTATE `55P03`), followed by the refusal line for that store; or the same line printed by the first `yuzu-server --mfa-reset` | The migration could not get its table lock within 3 seconds because another session holds a lock on `auth.users` or `session_store.sessions`; it rolled back whole and changed nothing | [Migration lock timeout](#migration-lock-timeout) |
 | `[auth] Refusing to start: the 'engine:' namespace …` | An `engine:`-prefixed principal collides with the reserved namespace | `docs/ops-runbooks/engine-principal-store-recovery.md` |
 
 A server that refuses to start serves no `/metrics`, so the two binding gauges below cannot report this
@@ -155,7 +155,7 @@ opened. Usual causes, in likelihood order:
 
 ### Migration lock timeout
 
-The `PgMigrationRunner` line above means another session held a lock on `auth.users` (the `auth` v3 or v4 migration) or
+The `PgMigrationRunner` line above means another session held a lock on `auth.users` (the `auth` v3, v4 or v5 migration) or
 `session_store.sessions` (the `session_store` v3 migration) for longer than the migration's 3 second wait. Nothing
 was applied. Find the holder:
 
@@ -664,8 +664,8 @@ as an auth-store outage (see the store sections above), not a wrong code.
 
 **Pinned worker pool with no `429`s.** If `/metrics`, `/livez` or `/readyz` time out while the process is alive and no `yuzu_auth_pbkdf2_budget_rejected_total` series moves, the HTTP worker pool may be saturated by requests the budget does not count (requests waiting on a stripe or a database connection, or a stalled store). Check: (1) the rate of `yuzu_http_requests_total{status="401",principal_class="none"}` against baseline, (2) `yuzu_auth_login_stripe_waiters` (an instantaneous 15 s sample: zero does not rule it out), (3) login failure audit rows per second by source, (4) Postgres pool lease waits; the pool size is `yuzu_http_worker_pool_size` and there is no worker-busy gauge yet. Mitigate at the edge with per-source or /64 rate limits and request-body limits.
 
-**v4 migration did not apply** ("Migration lock timeout" above): the `ALTER TABLE` uses a 3 s
-`lock_timeout` and the next boot retries it. Until it applies the auth store does not open and the server refuses to start (fail closed).
+**An auth migration (v3, v4 or v5) did not apply** ("Migration lock timeout" above): the
+migration's DDL uses a 3 s `lock_timeout` and the next boot retries it. Until it applies the auth store does not open and the server refuses to start (fail closed).
 
 ## Password reset
 

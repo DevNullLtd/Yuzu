@@ -2413,7 +2413,7 @@ fixed:
   `password_hash`/`salt_hex` are `''` (never resolvable on the local login
   path — see the constant-time-compare note at the top of this document),
   `role` defaults `'user'` on first insert only. The `ON CONFLICT` refresh
-  arm updates **only** `display_name`/`last_seen_at`/`is_active` and the
+  arm updates **only** `display_name`/`last_seen_at` and the
   two administrator-group columns (`idp_admin_group`, `idp_admin_asserted_at`,
   set from this sign-in's group decision, both cleared when it resolved user);
   it deliberately never touches `role` or `elevation_eligible`, so a standing
@@ -2423,7 +2423,8 @@ fixed:
   the callback audits `auth.oidc_login_failed` with
   `reason=identity_fact_write_failed`, because a demoting sign-in whose write
   failed would leave an earlier administrator record in place. An id the store
-  cannot hold (`kInvalidPrincipal`) has no row and still signs in. IdP-side deprovisioning has no push signal into Yuzu today
+  cannot hold (`kInvalidPrincipal`) has no row and still signs in.
+  IdP-side deprovisioning has no push signal into Yuzu today
   — a removed IdP account's row goes stale, aged by `last_seen_at`; a
   reaper/SCIM-driven sweep of long-unseen SSO rows is a tracked follow-up,
   not built in this slice.

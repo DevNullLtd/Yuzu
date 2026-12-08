@@ -4838,6 +4838,10 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         auto& claims = result.value();
         auto email = claims.email.empty() ? claims.preferred_username : claims.email;
         auto display = claims.name.empty() ? email : claims.name;
+        // The display name is an IdP-controlled label that matches and authorises nothing. A NUL
+        // byte in it cannot be bound to a Postgres text parameter (the durable session write and
+        // the identity write would both refuse the sign-in), so it is dropped here, once.
+        std::erase(display, '\0');
         // #1837 — the STABLE authorization principal, not the mutable
         // display name: `sub` is only guaranteed unique per-issuer (RFC
         // 7519), so it must be scoped by `iss`. Two SSO users who happen to
@@ -5071,8 +5075,11 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
 
         // The administrator-group fact this sign-in records (#5182): the configured group when
         // the groups claim resolves admin (the same function and inputs the session is minted
-        // from just below), else empty. An absent or over-limit groups claim reaches here with
-        // an empty list, so it resolves user and records nothing.
+        // from just below), else empty. An absent groups claim, or an overage pointer in place
+        // of the list, reaches here with an empty list, so it resolves user and records
+        // nothing. A list of more than `RbacStore::kMaxIdpGroupsPerLogin` groups is refused
+        // earlier when an `rbac_store_` exists; without one it reaches here and is compared
+        // in full.
         const std::string idp_admin_group =
             auth::resolve_role_from_groups(claims.groups, admin_gid) == auth::Role::admin
                 ? admin_gid
@@ -5158,9 +5165,12 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // token (never `invalidate_user_sessions`, which would end the user's unrelated
         // sessions) and no cookie is set. An id the store cannot hold has no row, so the
         // sign-in proceeds as before.
-        if (auth_mgr_.provision_sso_identity(username, claims.iss, claims.sub, display,
-                                             idp_admin_group) ==
-            auth::SsoProvisionOutcome::kWriteFailed) {
+        // Only the two outcomes below let the sign-in proceed; any other value refuses it, so
+        // an outcome added later fails closed.
+        const auto provisioned = auth_mgr_.provision_sso_identity(username, claims.iss, claims.sub,
+                                                                  display, idp_admin_group);
+        if (provisioned != auth::SsoProvisionOutcome::kOk &&
+            provisioned != auth::SsoProvisionOutcome::kInvalidPrincipal) {
             const bool persisted = auth_mgr_.invalidate_session(session_token);
             spdlog::warn("OIDC callback refused after the session was minted: the identity "
                          "fact for '{}' could not be written{}",

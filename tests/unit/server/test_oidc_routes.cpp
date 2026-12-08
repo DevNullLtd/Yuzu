@@ -954,7 +954,58 @@ struct FactRig {
         auto r = yuzu::server::pg::exec_params(lease.get(),
                                                "SELECT count(*) FROM session_store.sessions",
                                                std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
         return std::strtoll(PQgetvalue(r.get(), 0, 0), nullptr, 10);
+    }
+
+    /// Durable session rows minted for one principal.
+    long long session_rows_of(const std::string& principal) {
+        auto lease = rig.fix.audit_pool->acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(), "SELECT count(*) FROM session_store.sessions WHERE username = $1",
+            std::vector<std::string>{principal});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        return std::strtoll(PQgetvalue(r.get(), 0, 0), nullptr, 10);
+    }
+
+    /// One statement against the auth schema's database, which must succeed.
+    void run_auth(const char* sql) {
+        auto lease = authdb.pool().acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(lease.get(), sql, std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+
+    /// One statement against the session store's database, which must succeed.
+    void run_session(const char* sql) {
+        auto lease = rig.fix.audit_pool->acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(lease.get(), sql, std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+
+    /// Makes every UPDATE of an auth.users row fail, so the conflict arm of the identity
+    /// upsert (a re-login of an existing row) fails while the row and its columns stay readable.
+    void fail_user_updates() {
+        run_auth("CREATE FUNCTION auth.yuzu_test_refuse() RETURNS trigger LANGUAGE plpgsql AS "
+                 "$$ BEGIN RAISE EXCEPTION 'injected'; END $$");
+        run_auth("CREATE TRIGGER yuzu_test_refuse BEFORE UPDATE ON auth.users "
+                 "FOR EACH ROW EXECUTE FUNCTION auth.yuzu_test_refuse()");
+    }
+
+    /// The session token a callback response set as a cookie, or empty.
+    static std::string session_token(const httplib::Response& r) {
+        const std::string prefix = "yuzu_session=";
+        for (const auto& c : set_cookies(r))
+            if (c.starts_with(prefix))
+                return c.substr(prefix.size(), c.find(';') - prefix.size());
+        return {};
+    }
+
+    /// The session a callback response minted, as the manager validates it.
+    std::optional<auth::Session> minted_session(const httplib::Response& r) {
+        return rig.fix.auth_mgr.validate_session(session_token(r));
     }
 };
 
@@ -1013,6 +1064,8 @@ TEST_CASE("OIDC route: a sign-in records the administrator group it resolved and
     signs_in(groups_claim({"grp-admin"}));
     CHECK(f.group_of(p) == "<null>");
 
+    CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "asserted"}}) ==
+          4.0);
     CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "cleared"}}) ==
           4.0);
     CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "failed"}}) ==
@@ -1026,24 +1079,25 @@ TEST_CASE("OIDC route: a sign-in whose identity fact cannot be written is refuse
     const std::string sub = "dora-sub";
     const std::string p = f.principal(sub);
 
-    // Control: with the store intact the same flow signs in and leaves one durable session.
+    // Control: with the store intact the same flow signs in, leaves one durable session and
+    // records the administrator fact.
+    std::string control_token;
     {
         auto ok = f.sign_in(sub, groups_claim({"grp-admin"}));
         REQUIRE(ok->get_header_value("Location") == "/home");
         REQUIRE(has_cookie_named(*ok, "yuzu_session="));
         REQUIRE(f.session_rows() == 1);
         REQUIRE(f.group_of(p) == "grp-admin");
+        control_token = FactRig::session_token(*ok);
+        REQUIRE_FALSE(control_token.empty());
+        REQUIRE(f.rig.fix.auth_mgr.validate_session(control_token).has_value());
     }
+    const std::string asserted_before = f.asserted_of(p);
+    REQUIRE(asserted_before != "<null>");
 
-    // Fault: the write now fails (the column is gone), so a DEMOTING sign-in could not clear
-    // the earlier record. The sign-in must be refused, not completed with the record left.
-    {
-        auto lease = f.authdb.pool().acquire();
-        REQUIRE(lease);
-        yuzu::server::pg::exec_params(lease.get(),
-                                      "ALTER TABLE auth.users DROP COLUMN idp_admin_asserted_at",
-                                      std::vector<std::string>{});
-    }
+    // Fault: every update of the stored row fails, so a DEMOTING sign-in could not clear the
+    // earlier record. The sign-in must be refused, not completed with the record left.
+    f.fail_user_updates();
     Browser b;
     const auto flow = f.rig.start(b, sub, groups_claim({"some-other-group"}));
     auto r = f.rig.callback(b, flow);
@@ -1051,7 +1105,14 @@ TEST_CASE("OIDC route: a sign-in whose identity fact cannot be written is refuse
     CHECK(r->get_header_value("Location") == "/login?error=sso_failed");
     CHECK_FALSE(has_cookie_named(*r, "yuzu_session="));
     CHECK(binding_cookie_cleared(*r));
-    CHECK(f.session_rows() == 1); // the control's row only: the minted one was deleted
+    // The control's row is the only one left for this principal (the minted one was deleted by
+    // its own token), and the control's own session was not ended.
+    CHECK(f.session_rows() == 1);
+    CHECK(f.session_rows_of(p) == 1);
+    CHECK(f.rig.fix.auth_mgr.validate_session(control_token).has_value());
+    // The earlier administrator record is exactly as it was: the refused sign-in cleared nothing.
+    CHECK(f.group_of(p) == "grp-admin");
+    CHECK(f.asserted_of(p) == asserted_before);
 
     const auto events = f.rig.fix.audit_events(20);
     REQUIRE_FALSE(events.empty());
@@ -1063,8 +1124,41 @@ TEST_CASE("OIDC route: a sign-in whose identity fact cannot be written is refuse
           }) == 1); // the control login only
     CHECK(f.rig.fix.counter("yuzu_auth_oidc_login_total",
                             {{"result", "error"}, {"role", "none"}}) == 1.0);
+    CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "asserted"}}) ==
+          1.0);
+    CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "cleared"}}) ==
+          0.0);
     CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "failed"}}) ==
           1.0);
+}
+
+TEST_CASE("OIDC route: a refused sign-in whose minted session cannot be deleted says so in the "
+          "audit row",
+          "[pg][oidc][oidc_binding][auth_routes][idp_admin_fact]") {
+    FactRig f;
+    const std::string sub = "erin-sub";
+    const std::string p = f.principal(sub);
+    {
+        auto ok = f.sign_in(sub, groups_claim({"grp-admin"}));
+        REQUIRE(ok->get_header_value("Location") == "/home");
+    }
+    // Both writes fail: the identity update and the durable session delete.
+    f.fail_user_updates();
+    f.run_session("CREATE FUNCTION session_store.yuzu_test_refuse() RETURNS trigger LANGUAGE "
+                  "plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$");
+    f.run_session("CREATE TRIGGER yuzu_test_refuse BEFORE DELETE ON session_store.sessions "
+                  "FOR EACH ROW EXECUTE FUNCTION session_store.yuzu_test_refuse()");
+
+    Browser b;
+    const auto flow = f.rig.start(b, sub, groups_claim({"some-other-group"}));
+    auto r = f.rig.callback(b, flow);
+    CHECK(r->get_header_value("Location") == "/login?error=sso_failed");
+    CHECK_FALSE(has_cookie_named(*r, "yuzu_session="));
+    CHECK(f.session_rows_of(p) == 2); // the minted row survives durably; no cookie names it
+    const auto events = f.rig.fix.audit_events(20);
+    REQUIRE_FALSE(events.empty());
+    CHECK(events.front().action == "auth.oidc_login_failed");
+    CHECK(events.front().detail == "reason=identity_fact_write_failed;db_persisted=false");
 }
 
 TEST_CASE("OIDC route: a principal id the store cannot hold still signs in and has no row",
@@ -1077,8 +1171,108 @@ TEST_CASE("OIDC route: a principal id the store cannot hold still signs in and h
     CHECK(r->get_header_value("Location") == "/home");
     CHECK(has_cookie_named(*r, "yuzu_session="));
     CHECK(f.column(p, "SELECT count(*) FROM auth.users WHERE username = $1") == "0");
+    // Nothing was written, so nothing is counted: not asserted, not cleared, not failed.
+    for (const char* result : {"asserted", "cleared", "failed"})
+        CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", result}}) ==
+              0.0);
+    const auto events = f.rig.fix.audit_events(20);
+    CHECK(std::none_of(events.begin(), events.end(), [](const AuditEvent& e) {
+        return e.action == "auth.oidc_login_failed";
+    }));
+}
+
+TEST_CASE("OIDC route: an IdP display name carrying a NUL still signs in and records the "
+          "fact, with the NUL dropped from the stored name",
+          "[pg][oidc][oidc_binding][auth_routes][idp_admin_fact]") {
+    FactRig f;
+    const std::string sub = "nul-sub";
+    const std::string p = f.principal(sub);
+    auto claims = groups_claim({"grp-admin"});
+    claims["name"] = std::string("Mal\0lory", 8);
+    auto r = f.sign_in(sub, claims);
+    CHECK(r->get_header_value("Location") == "/home");
+    CHECK(has_cookie_named(*r, "yuzu_session="));
+    CHECK(f.group_of(p) == "grp-admin");
+    CHECK(f.asserted_of(p) != "<null>");
+    CHECK(f.column(p, "SELECT display_name FROM auth.users WHERE username = $1") == "Mallory");
+    const auto events = f.rig.fix.audit_events(20);
+    CHECK(std::none_of(events.begin(), events.end(), [](const AuditEvent& e) {
+        return e.action == "auth.oidc_login_failed";
+    }));
+    CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "asserted"}}) ==
+          1.0);
     CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "failed"}}) ==
           0.0);
+}
+
+// The fact is recorded from the same decision the session is minted with, so on every arm the
+// stored group is the configured group exactly when the minted session is an administrator.
+TEST_CASE("OIDC route: the recorded administrator fact equals the minted session's role on "
+          "every arm",
+          "[pg][oidc][oidc_binding][auth_routes][idp_admin_fact]") {
+    FactRig f;
+    const std::string sub = "pin-sub";
+    const std::string p = f.principal(sub);
+    const auto arm = [&](const char* what, const nlohmann::json& claims, bool admin) {
+        INFO(what);
+        auto r = f.sign_in(sub, claims);
+        REQUIRE(r->get_header_value("Location") == "/home");
+        const auto session = f.minted_session(*r);
+        REQUIRE(session.has_value());
+        CHECK(session->role == (admin ? auth::Role::admin : auth::Role::user));
+        CHECK(f.group_of(p) == (admin ? "grp-admin" : "<null>"));
+        CHECK((f.asserted_of(p) != "<null>") == admin);
+    };
+
+    arm("the configured group", groups_claim({"grp-admin"}), true);
+    arm("a group that does not match", groups_claim({"some-other-group"}), false);
+    arm("no groups claim", nlohmann::json::object(), false);
+    arm("an overage pointer in place of the list",
+        nlohmann::json{{"_claim_names", {{"groups", "src1"}}},
+                       {"_claim_sources", {{"src1", {{"endpoint", "https://graph.example"}}}}}},
+        false);
+    arm("a group differing only by case", groups_claim({"GRP-ADMIN"}), false);
+    arm("a group with a trailing space", groups_claim({"grp-admin "}), false);
+    arm("a group with a leading space", groups_claim({" grp-admin"}), false);
+    arm("the configured group among others", groups_claim({"a", "grp-admin", "b"}), true);
+    f.rig.fix.cfg.oidc_admin_group.clear();
+    arm("no admin group configured", groups_claim({"grp-admin"}), false);
+}
+
+// With no durable auth store (the legacy config-file deployment) there is nothing to write: the
+// outcome is ok and nothing is counted.
+TEST_CASE("AuthManager provision_sso_identity without a durable auth store is ok and writes "
+          "nothing",
+          "[pg][oidc][auth_routes][idp_admin_fact]") {
+    OidcRoutesFixture fix;
+    using Outcome = auth::SsoProvisionOutcome;
+    CHECK(fix.auth_mgr.provision_sso_identity("oidc:https://idp.example#x", "https://idp.example",
+                                              "x", "X", "grp-admin") == Outcome::kOk);
+    CHECK(fix.auth_mgr.provision_sso_identity("oidc:https://idp.example#x", "https://idp.example",
+                                              "x", "X", "") == Outcome::kOk);
+    for (const char* result : {"asserted", "cleared", "failed"})
+        CHECK(fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", result}}) == 0.0);
+}
+
+// Pins today's behaviour for a deactivated account: the sign-in still records the fact (the
+// write touches neither is_active nor role), so a reader of the fact must check the account
+// state itself.
+TEST_CASE("OIDC route: a sign-in to a deactivated account still records the fact and leaves "
+          "the account inactive",
+          "[pg][oidc][oidc_binding][auth_routes][idp_admin_fact]") {
+    FactRig f;
+    const std::string sub = "gone-sub";
+    const std::string p = f.principal(sub);
+    REQUIRE(f.sign_in(sub, groups_claim({"some-other-group"}))->get_header_value("Location") ==
+            "/home");
+    REQUIRE(f.group_of(p) == "<null>");
+    f.run_auth(("UPDATE auth.users SET is_active = FALSE WHERE username = '" + p + "'").c_str());
+
+    f.sign_in(sub, groups_claim({"grp-admin"}));
+    CHECK(f.group_of(p) == "grp-admin");
+    CHECK(f.asserted_of(p) != "<null>");
+    CHECK(f.column(p, "SELECT is_active::text FROM auth.users WHERE username = $1") == "false");
+    CHECK(f.role_of(p) == "user");
 }
 
 TEST_CASE("OIDC route: a provider swap does not wait for an in-flight sign-in start",
