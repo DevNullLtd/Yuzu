@@ -5,7 +5,9 @@
 /// comes into being; `tick` collects stored answers, moves each job on and
 /// dispatches the next slices. The server owns the thread that calls `tick`
 /// (leader only) and joins it before the stores. The rules are in
-/// file_search_job_rules.hpp and the state is in FileSearchJobStore.
+/// file_search_job_rules.hpp and the state is in FileSearchJobStore. The surface that calls
+/// `precheck`, `create`, `cancel` and `view` is the REST routes of file_search_job_routes.hpp
+/// (`/api/v1/file-search/jobs`); the runner, not a route, owns every authority decision.
 ///
 /// A tick gives each active job ONE TURN, oldest first: its authority, the collection of its
 /// answers, its verdict, its window and its admission, in that order. An error in one job's turn
