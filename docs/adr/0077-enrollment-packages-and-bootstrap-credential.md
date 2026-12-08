@@ -12,6 +12,8 @@
 
 ## Context
 
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08); every ML-DSA-65 key or certificate in this ADR is read as ECDSA. See "Update (2026-12-08): ML-DSA deferred; packages and leaves use the CA's classical algorithm" at the end; the text is kept as written.
+
 Today an agent's first connection carries no certificate. The gateway's agent listener (`:50051`) and the server's direct listener ask for a client certificate but do not require one, so an agent with nothing but an enrollment token can reach `Register`, send a CSR and be issued its leaf (`sign_agent_csr`). The token is a secret an operator mints, single-use or multi-use; the agent deletes its token file once a registration is accepted. An agent with no token lands in the approval queue.
 
 On 2026-12-06 Nathan Dornbrook made mutual TLS mandatory on every Yuzu gRPC hop, with ML-DSA-65 certificates and the hybrid ML-KEM group, and chose one agent port that requires and verifies a client certificate on every connection, enrollment included (ADR-0074, D2 and D8 updates). He also decided that an agent holds its certificate before its first connection. So an installer must carry a certificate and its key. This ADR decides what that certificate is, who mints it, what it can do and what it can never do.
@@ -21,6 +23,8 @@ Four forms were weighed (Alternatives considered). One credential baked into eve
 ## Decision
 
 ### 1. An enrollment package carries a bootstrap certificate
+
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08); every ML-DSA-65 key or certificate in this ADR is read as ECDSA. See "Update (2026-12-08): ML-DSA deferred; packages and leaves use the CA's classical algorithm" at the end; the text is kept as written.
 
 An **enrollment package** is an object an operator creates on the server. It holds:
 
@@ -54,6 +58,8 @@ The installer for that package embeds the certificate, the key, the trust root a
 
 ### 4. Lifetime, re-issue and revocation
 
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08); every ML-DSA-65 key or certificate in this ADR is read as ECDSA. See "Update (2026-12-08): ML-DSA deferred; packages and leaves use the CA's classical algorithm" at the end; the text is kept as written.
+
 - **About one year by default (decided by Nathan Dornbrook on 2026-12-06);** an operator may choose a shorter lifetime per package.
 - **Re-issue for golden images.** A machine imaged months after its package was minted may hold a certificate near or past its notAfter. Re-issuing gives the package a new certificate (new serial, new notAfter) under the same package id; the operator rebuilds the image or replaces the credential files. The old certificate stays valid until it expires or is revoked.
 - **Revocation per package, by serial,** through the revoked set and the CRL, which keeps it until one list after its notAfter (ADR-0074 D7). Revoking a package stops new enrollments under it at once; agents already enrolled hold their own leaves and are not affected.
@@ -73,6 +79,8 @@ The installer for that package embeds the certificate, the key, the trust root a
 - **An expiry warning** reaches the operator 30 days before a package expires (section 6) (governance review of 2026-12-06, to be confirmed at the wave 0 sign-off), because machines imaged with it stop enrolling on that day.
 
 ### 5. At the edge
+
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08); every ML-DSA-65 key or certificate in this ADR is read as ECDSA. See "Update (2026-12-08): ML-DSA deferred; packages and leaves use the CA's classical algorithm" at the end; the text is kept as written.
 
 - Every check of ADR-0074's updated D2 and D8 applies: TLS 1.3, the hybrid group, ML-DSA-65, the chain to the trust root through an allowed direct issuer, the CRL, the tenant.
 - A bootstrap certificate past its notAfter is refused. ADR-0074 D6's 30-day exception covers agent leaves only.
@@ -97,6 +105,8 @@ Every mutation below is an audit row naming the actor, written in the same reque
 Metrics (slice S6, in `docs/observability-conventions.md` form, closed label sets, no package label: per-package detail lives in the audit rows and the REST listing): bootstrap-class and renewal-class handshakes and refusals by `reason`; enrollments by proof type; refusals by a full package cap; kept-credential refreshes and their failures by `reason`; the earliest notAfter over active, unrevoked packages and the count expiring within 30 days. A gauge also counts retired packages that still hold live serials; it has no alert. Alerts: a ticket when any active package (neither retired nor revoked) is within 30 days of expiry (the count above is non-zero), and one rule, not two, that pages instead when the earliest notAfter is within 7 days; an operator retires a package no longer in use, which also ends its alert (retirement revokes nothing; a retired package's agents still count in the refresh metrics); a keytab rotation-due ticket; and a page when Kerberos proof verification fails at a sustained rate (a failed rotation or a key-version mismatch) (governance review of 2026-12-06, to be confirmed at the wave 0 sign-off).
 
 ### 7. Domain-joined Windows estates: Yuzu issues after a machine proof (route B now, route A later)
+
+> **→ 2026-12-08:** ML-DSA is deferred (decided by Nathan Dornbrook on 2026-12-08); every ML-DSA-65 key or certificate in this ADR is read as ECDSA. See "Update (2026-12-08): ML-DSA deferred; packages and leaves use the CA's classical algorithm" at the end; the text is kept as written.
 
 **Decided by Nathan Dornbrook on 2026-12-06.** Customers who are not crypto-aware are expected to be domain-joined Windows estates. Two routes were weighed. In route A the customer's AD CS issues the certificate the agent presents. AD CS issues ML-DSA-65 only from a newly installed Windows Server 2025 CA to Windows 11 24H2 or later clients, and its keys live in Windows key storage, which gRPC on OpenSSL cannot use except by exporting the key. Route A would also move issuance outside `sign_agent_csr`, put the fleet in WP01's uncovered row, and make revocation depend on the customer's CRL. In route B the agent makes its own ML-DSA-65 key and CSR with its own OpenSSL, proves the machine's identity to the server, and Yuzu issues the leaf as it does today. Route B works on every Windows version the agent supports and keeps the signer, the CRL publisher and `is_revoked()` unchanged.
 
@@ -146,7 +156,7 @@ Resolved on 2026-12-06 by Nathan Dornbrook: the domain-joined Windows route (sec
 
 On 2026-12-08 Nathan Dornbrook dropped ML-DSA from the mandate until Microsoft supports it more widely, and kept ML-KEM (ADR-0074, "Update (2026-12-08): ML-DSA deferred; classical certificates, ML-KEM key exchange"). The sections above are kept as written; read them as follows:
 
-- **Every "ML-DSA-65" key or certificate above is ECDSA:** the bootstrap certificate and its key (section 1), the agent's fresh key pair for the server-pushed refresh (section 4), and the leaf route B issues (section 7) are ECDSA P-256, issued under the ECDSA P-384 issuing intermediate (ADR-0053's update of 2026-12-08). Section 3's checks read "TLS 1.3, the hybrid group, an ECDSA leaf, the chain to the trust root through an allowed direct issuer, the CRL, the tenant".
+- **Every "ML-DSA-65" key or certificate above is ECDSA:** the bootstrap certificate and its key (section 1), the agent's fresh key pair for the server-pushed refresh (section 4), and the leaf route B issues (section 7) are ECDSA P-256, issued under the ECDSA P-384 issuing intermediate (P-384 as currently specified, pending ADR-0074's open point on its curve; ADR-0053's update of 2026-12-08). Section 3's checks read "TLS 1.3, the hybrid group, an ECDSA leaf, the chain to the trust root through an allowed direct issuer, the CRL, the tenant".
 - **Section 7's weighing of route A against route B.** Route A's ML-DSA constraint (AD CS issues ML-DSA-65 only from a new Windows Server 2025 CA to Windows 11 24H2 or later clients) no longer applies, but its other reasons stand: the key lives in Windows key storage, which gRPC on OpenSSL cannot use without exporting it, issuance would leave `sign_agent_csr`, and revocation would depend on the customer's CRL. Route B now, route A later, and W1 to W8 are unchanged. W7's precondition "an ML-DSA AD CS hierarchy" and "a customer CA is not ML-DSA today" in Alternatives considered are deferred with ML-DSA.
 - **The owed Windows lab spikes:** the ML-DSA ones (certificate template and GPO autoenrollment, PKINIT with ML-DSA, the TPM) are deferred; route B's Kerberos spikes (key export, the SID field, channel bindings with a non-Windows acceptor) remain owed before route B's slices.
 - **Crypto-agility.** The package path, the refresh path and the installers carry no assumption about the key type, so ML-DSA can return without changing this ADR's mechanism.
