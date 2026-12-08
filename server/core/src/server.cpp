@@ -42,6 +42,7 @@
 #include "store_errors.hpp"
 #include "analytics_event_store.hpp"
 #include "api_token_store.hpp"
+#include "token_issuance_gate.hpp" // decide_issuance: pre-lock principal-state gate
 #include <yuzu/audit_retention_rules.hpp> // audit_retention::Anomaly — the rotation sweep's
                                      // SweepResult::decline_anomaly type (the human-readable
                                      // decline REASON only — the metric split below routes on
@@ -2718,11 +2719,12 @@ public:
         metrics_.describe(std::string(crypto_layout_erasure::kMetric),
                           "Deprovision erasures of a /crypto dashboard layout row that did not "
                           "complete, by reason (store_not_open/pool_acquire_timeout/"
-                          "outcome_unknown/query_error, or link_read_failed: an already-inactive "
-                          "SCIM user's linked identities could not be read, so only the user "
-                          "name's row was erased). The deprovision itself succeeded; the row may "
-                          "remain and must be removed by hand (docs/user-manual/crypto.md, "
-                          "\"Deprovision erasure\")",
+                          "outcome_unknown/query_error, or link_read_failed: on an "
+                          "already-inactive SCIM user's PUT/PATCH replay the fresh read of its "
+                          "linked identities "
+                          "failed, so an identity linked since the sweep may keep its row). The "
+                          "deprovision itself succeeded; the row may remain and must be removed "
+                          "by hand (docs/user-manual/crypto.md, \"Deprovision erasure\")",
                           "counter");
         for (const auto reason : crypto_layout_erasure::kReasons)
             metrics_.counter(std::string(crypto_layout_erasure::kMetric),
@@ -3648,6 +3650,32 @@ public:
                           "reachable in normal operation; non-zero means inspect "
                           "api_tokens.rotation_initiator for out-of-band tampering or "
                           "corruption.",
+                          "counter");
+        // Token issuance hardening (ApiTokenStore::create_token_for/rotate_token_for): cumulative
+        // refusals, gauge-published from store accessors like the siblings above.
+        metrics_.describe("yuzu_server_token_issuance_caller_invalid_total",
+                          "Token issuances refused because the caller was not recognised, a bearer "
+                          "session lost its token id, or the bearer's own token failed the "
+                          "under-lock recheck (revoked, expired, deleted, other principal).",
+                          "counter");
+        metrics_.describe("yuzu_server_token_issuance_gate_refused_total",
+                          "Token issuances refused by the pre-lock principal-state gate (a "
+                          "deprovisioned or orphaned SCIM-linked SSO principal).",
+                          "counter");
+        metrics_.describe("yuzu_server_token_issuance_gate_unavailable_total",
+                          "Token issuances refused because the principal-state gate could not "
+                          "decide (SCIM read or pool lease failure). Retryable for the "
+                          "caller; non-zero means the SCIM store was degraded.",
+                          "counter");
+        metrics_.describe("yuzu_server_token_issuance_store_unavailable_total",
+                          "Token issuances or rotations that failed because the token store was "
+                          "unavailable (pool lease, transaction, principal lock, caller-row "
+                          "recheck read or INSERT). Retryable for the caller; non-zero means the "
+                          "api_token_store schema or its Postgres pool was degraded.",
+                          "counter");
+        metrics_.describe("yuzu_server_token_issuance_bearer_lifetime_refused_total",
+                          "Bearer-token rotations refused by the lifetime rule (a longer-lived "
+                          "bearer rotating a shorter-lived plain sibling).",
                           "counter");
         metrics_.describe("yuzu_server_token_cache_size",
                           "Distinct API tokens currently held in the validate_token cache",
@@ -6640,6 +6668,21 @@ public:
                     "external_id HAVING COUNT(*) > 1;");
                 startup_failed_ = true;
             }
+        }
+
+        // Token issuance gate: ApiTokenStore refuses to mint (or rotate into) a credential for a
+        // deprovisioned or orphaned SCIM-linked SSO principal. It applies only while SCIM is
+        // enabled: with SCIM off no deprovisioning feed exists, so the gate is handed a null
+        // store and admits. The store also admits when the gate is unset, so an unwired gate is
+        // invisible at the HTTP surface: run() asserts the wiring at the serve point (just
+        // before the web server starts), and tests/test_token_issuance_tripwire.py pins it
+        // lexically. The lambda captures `this` and reads scim_store_.get() at call time;
+        // stop() resets api_token_store_ BEFORE scim_store_, so no call outlives the store.
+        if (api_token_store_ && api_token_store_->is_open() && !startup_failed_) {
+            api_token_store_->set_issuance_gate([this](const std::string& principal_id) {
+                return decide_issuance(cfg_.scim_enable ? scim_store_.get() : nullptr,
+                                       principal_id);
+            });
         }
 
         // PR1.5c/1.6c (p14) — PluginConfigStore + UploadGrantStore (ADR-0031
@@ -10918,6 +10961,20 @@ public:
         // fail-closed deny-at-login) even though the feature is off.
         auth_routes_->set_scim_store(cfg_.scim_enable ? scim_store_.get() : nullptr);
 
+        // Serve-point assertion for the token issuance gate (wired in the constructor): an
+        // unwired gate admits every principal, which no HTTP surface can distinguish from a
+        // working one. Checked here, not beside the wiring, so a deleted wiring block cannot
+        // take its own assertion with it. The agent/management listeners are already up, so
+        // stop() them as the post-start_web_server() recheck below does.
+        if (api_token_store_ && api_token_store_->is_open() &&
+            !api_token_store_->issuance_gate_wired()) {
+            spdlog::error("run(): refusing to serve - the token issuance gate is not wired; "
+                          "stopping the already-started agent/management gRPC listeners.");
+            startup_failed_ = true;
+            stop();
+            return;
+        }
+
         // The route sink fails closed with `std::logic_error` on: (a) a registration on a server
         // with no post-read stage installed, (b) `PostReadStageRegistry::install` misuse (an empty
         // stage, a second install, or a route already recorded), (c) a registration after the
@@ -11684,6 +11741,18 @@ public:
                     metrics_.gauge("yuzu_server_rotation_initiator_disagreements_total")
                         .set(static_cast<double>(
                             api_token_store_->rotation_initiator_disagreements()));
+                    // Token issuance hardening - same accessor pattern.
+                    metrics_.gauge("yuzu_server_token_issuance_caller_invalid_total")
+                        .set(static_cast<double>(api_token_store_->issuance_caller_invalid()));
+                    metrics_.gauge("yuzu_server_token_issuance_gate_refused_total")
+                        .set(static_cast<double>(api_token_store_->issuance_gate_refused()));
+                    metrics_.gauge("yuzu_server_token_issuance_gate_unavailable_total")
+                        .set(static_cast<double>(api_token_store_->issuance_gate_unavailable()));
+                    metrics_.gauge("yuzu_server_token_issuance_store_unavailable_total")
+                        .set(static_cast<double>(api_token_store_->issuance_store_unavailable()));
+                    metrics_.gauge("yuzu_server_token_issuance_bearer_lifetime_refused_total")
+                        .set(static_cast<double>(
+                            api_token_store_->issuance_bearer_lifetime_refused()));
                 }
                 // #2367: the same observability for the engine-principal
                 // revalidation cache. Without these the cache is invisible —
@@ -14978,8 +15047,8 @@ private:
         }
     }
 
-    /// R2-1: an already-inactive SCIM user's erasure ran on the slug alone (its linked identities
-    /// could not be read), so a linked principal's row may remain. Counted under the same metric
+    /// R2-1: an already-inactive SCIM user's replay could not read its linked identities afresh,
+    /// so an identity linked since the sweep may keep its row. Counted under the same metric
     /// and alert; the warn line was written by the seam, without the principal.
     void note_layout_erasure_degraded(std::string_view reason) {
         metrics_
