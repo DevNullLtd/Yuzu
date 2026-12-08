@@ -1956,7 +1956,6 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                  // 200 (the console swaps fragments and a 4xx body would be dropped), so the
                  // page cannot tell a send from a refusal by status: its History list adds a row
                  // only when this header is present.
-                 res.set_header("X-Yuzu-Coverage-Key", auth::AuthManager::sha256_hex(command_id));
                  res.set_header("X-Yuzu-Dispatched", std::to_string(sent));
 
                  // Closes governance CP-2 / C-16: append definition_id when
@@ -1972,6 +1971,7 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                  detail += cid_token;
                  audit_or_flag(req, res, "command.dispatch", "success", "command", command_id,
                                detail);
+                 res.set_header("X-Yuzu-Coverage-Key", auth::AuthManager::sha256_hex(command_id));
 
                  res.set_content(html, "text/html; charset=utf-8");
              });
@@ -2103,16 +2103,12 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
 
                  // Success: return OOB swaps for the results area
                  std::string html;
-                 html += "<thead id=\"results-thead\" hx-swap-oob=\"innerHTML\">"
-                         "<tr><th class=\"col-agent\">Agent</th>"
-                         "<th>Waiting for schema...</th></tr></thead>";
                  // Dispatch already reset the live table via SSE. A late POST reply must
                  // preserve output and coverage that arrived while this request was pending.
                  html += "<span id=\"result-context\" hx-swap-oob=\"true\""
                          " class=\"result-context\">Echo SQL &rarr; " +
                          std::to_string(sent) + " agent" +
                          (sent != 1 ? "s" : "") + "</span>";
-                 html += "<strong id=\"row-count\" hx-swap-oob=\"true\">0</strong>";
                  html += "<nav id=\"result-pagination\" hx-swap-oob=\"true\"></nav>";
                  html += "<div id=\"result-summary\" hx-swap-oob=\"true\"></div>";
 
@@ -2121,9 +2117,9 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                      std::to_string(sent) +
                      " agent(s)\",\"level\":\"success\"}}");
 
-                 res.set_header("X-Yuzu-Coverage-Key", auth::AuthManager::sha256_hex(command_id));
                  audit_or_flag(req, res, "echo.sql", "success", "command", command_id,
                                "Echo SQL -> " + std::to_string(sent) + " agent(s)");
+                 res.set_header("X-Yuzu-Coverage-Key", auth::AuthManager::sha256_hex(command_id));
 
                  res.set_content(html, "text/html; charset=utf-8");
              });

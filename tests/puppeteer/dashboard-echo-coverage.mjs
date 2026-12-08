@@ -13,6 +13,7 @@ const scripts = new Map([['/htmx.js', htmx], ['/sse.js', sse],
                          ['/dashboard.js', asset('static/yuzu-operate-extras.js')]]);
 const streams = new Set();
 const key = 'a'.repeat(64);
+let loseReceipt = false;
 function emit(event, data) {
   for (const res of streams) res.write('event: ' + event + '\ndata: ' + data + '\n\n');
 }
@@ -24,7 +25,8 @@ const server = createServer((req, res) => {
     res.on('close', () => streams.delete(res));
   } else if (req.url === '/api/dashboard/echo-execute') {
     emit('echo-partial', key); // first endpoint finished before the submitter received the POST
-    res.writeHead(200, { 'X-Yuzu-Coverage-Key': key });
+    if (loseReceipt) res.writeHead(504);
+    else res.writeHead(200, { 'X-Yuzu-Coverage-Key': key });
     res.end();
   } else if (scripts.has(req.url)) {
     res.writeHead(200, { 'Content-Type': 'text/javascript' });
@@ -61,6 +63,9 @@ try {
   for (const page of [submitter, observer])
     await page.waitForFunction(() => document.querySelector('#echo-live-coverage').textContent === '');
   assert.match(await submitter.$eval('#echo-coverage', el => el.textContent), /partial/);
+  loseReceipt = true;
+  await submitter.click('#send');
+  await submitter.waitForFunction(() => document.querySelector('#echo-coverage').textContent.includes('could not be verified'));
   console.log('PASS: submitting and observing tabs retained partial coverage across a clean terminal and reset with the live table.');
 } finally {
   await browser.close();

@@ -895,7 +895,17 @@
         if (!p) return;
         pendingCoverage.delete(xhr);
         var key = xhr.getResponseHeader('X-Yuzu-Coverage-Key');
-        if (!key || p.run <= displayedRun) return;
+        if (p.run <= displayedRun) return;
+        if (!key) {
+          // A transport or server failure may follow dispatch. Its missing receipt cannot
+          // associate the previous command's coverage with the new submission.
+          if (xhr.status === 0 || xhr.status >= 500) {
+            activeCoverage = '';
+            displayedRun = p.run;
+            coverage.textContent = 'Echo coverage could not be verified.';
+          }
+          return;
+        }
         activeCoverage = key;
         displayedRun = p.run;
         coverage.textContent = p.overflow ? 'Echo coverage could not be verified.' : '';
