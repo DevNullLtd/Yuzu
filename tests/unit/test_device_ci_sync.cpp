@@ -11,6 +11,7 @@
 #include "sync_canonical.hpp" // yuzu::agent::sha256_hex
 #include "sync_scheduler.hpp"
 #include "sync_source_device_ci.hpp"
+#include "sync_source_installed_software.hpp" // installed_software_actions
 
 #include <yuzu/plugin.h>
 
@@ -24,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -1521,22 +1523,60 @@ TEST_CASE("device_ci collect(): a section whose worker could not start skips the
     CHECK(*again == *base_r);
 }
 
-TEST_CASE("device_ci collect(): the busy flag is per plugin and shared with other sources",
+TEST_CASE("device_ci collect(): the section flags are shared with installed software's key",
           "[sync][device_ci][v2][collect][workers]") {
+    // The plugin key of installed software's hardware.drivers_inventory call, from its table.
+    std::string_view drivers_key;
+    for (const auto& [plugin, action, limit] : yuzu::agent::installed_software_actions()) {
+        static_cast<void>(limit);
+        if (action == "drivers_inventory")
+            drivers_key = plugin;
+    }
+    REQUIRE_FALSE(drivers_key.empty());
+    // The device_ci hardware sections take their plugin's descriptor name as the key.
+    CHECK(drivers_key == std::string_view{kCiHw.name});
+
     reset_ci_fakes();
     const auto base_r = collect_ci();
     REQUIRE(base_r.has_value());
     reset_ci_fakes();
     auto workers = std::make_shared<CollectorWorkers>();
-    {
-        // What an installed_software hardware.drivers_inventory worker holds.
-        auto held = CollectorWorkers::admit(workers, "hardware");
+
+    SECTION("a worker installed software holds on the hardware key skips the cycle at chassis") {
+        auto held = CollectorWorkers::admit(workers, drivers_key);
         REQUIRE(static_cast<bool>(held));
         CHECK_FALSE(collect_ci(true, workers).has_value());
         CHECK(dispatched("manufacturer")); // the required hardware actions ran
-        CHECK_FALSE(dispatched("chassis"));
+        for (const char* k : kSectionActions) {
+            CAPTURE(k);
+            CHECK_FALSE(dispatched(k));
+        }
+        held = {};
+        const auto after = collect_ci(true, workers);
+        REQUIRE(after.has_value());
+        CHECK(*after == *base_r); // the flag ended with its ticket
     }
-    const auto after = collect_ci(true, workers);
-    REQUIRE(after.has_value());
-    CHECK(*after == *base_r); // the flag ended with its ticket
+
+    SECTION("a held disk_actions flag skips the cycle after the four hardware sections") {
+        auto held = CollectorWorkers::admit(workers, kCiDisk.name);
+        REQUIRE(static_cast<bool>(held));
+        CHECK_FALSE(collect_ci(true, workers).has_value());
+        for (const char* k : {"chassis", "baseboard", "swap", "machine_id"}) {
+            CAPTURE(k);
+            CHECK(dispatched(k));
+        }
+        for (const char* k : {"volumes", "partitions", "topology"}) {
+            CAPTURE(k);
+            CHECK_FALSE(dispatched(k));
+        }
+    }
+
+    SECTION("a parked device_ci hardware worker holds the key installed software admits on") {
+        CiHang hang;
+        CiRunner run;
+        run.hang = &hang;
+        run.arm_hang_next();
+        CHECK_FALSE(make_ci(&kCiHungHw, true, workers, run.runner()).collect().has_value());
+        CHECK_FALSE(static_cast<bool>(CollectorWorkers::admit(workers, drivers_key)));
+    }
 }
