@@ -9201,8 +9201,8 @@ Before upgrading any component:
   - **No agent-upgrade effect today.** An agent ships the six `yuzu.spark_file_*` tags only once its File mechanism has accepted a watch registration, and
     no released agent has the File mechanism on the live path, so upgrading agents changes nothing on the wire. The tags carry no user, process or path
     identity. No alert rule ships with them.
-  - **Mixed versions.** An older server ignores the unknown tags and an older agent ships none, so either way the fleet reads as not measured. Upgrade the
-    server first: the six-tag set is closed, and a later widening needs the server first. Rolling the server back only removes the eight families. With several
+  - **Mixed versions.** An older server ignores the unknown tags and an older agent ships none, so either way the fleet reads as not measured. Upgrading the
+    server first is advisable, but not required. Rolling the server back only removes the eight families. With several
     core replicas the gauges are per replica; sum them in a query, never in an alert.
   - See [Metrics](metrics.md#spark-file-verification-fleet-gauges-7658).
 - [ ] **Changed agent signal handling (Linux/macOS):** graceful shutdown now runs

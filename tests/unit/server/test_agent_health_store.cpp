@@ -5548,7 +5548,8 @@ TEST_CASE("REAL AgentHealthStore: file verify out-of-contract and partial sets a
     fault_beat(store, "ok", "windows", sfv_set({"1", "0", "0", "0", "0", "0"}));
     // A count above the ceiling on a sibling row: still measured (the presence row is valid), in
     // `rejected` once however many rows are bad, and the refused row does not count.
-    fault_beat(store, "bad_count", "windows", sfv_set({"1", "1000000001", "garbage", "1", "0", "0"}));
+    fault_beat(store, "bad_count", "windows",
+               sfv_set({"1", "1000000001", "garbage", "1", "0", "0"}));
     // The witness out of contract: the set is not measured and counts nowhere, even though its
     // other rows are valid and above 0.
     fault_beat(store, "bad_witness", "windows", sfv_set({"2", "5", "5", "5", "5", "5"}));

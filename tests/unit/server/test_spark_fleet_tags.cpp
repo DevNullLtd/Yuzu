@@ -155,7 +155,7 @@ TEST_CASE("agent emit keys bind exactly to the server tag constants", "[spark][f
         by_type[t] = ms;
     }
     // #7658: an ENGAGED File verification set with every row non-zero, so every key of the closed
-    // set is exercised by this bind as well (an unset optional is "not measured" and emits nothing).
+    // set is exercised by this bind as well (an unset optional is "not measured", emits nothing).
     by_type[SparkType::File].file_verify = yuzu::agent::SparkFileVerifyStats{
         .verify_launched_total = 1,
         .verify_unverifiable_total = 2,
@@ -732,7 +732,7 @@ TEST_CASE("count set: tally measured and rejected rules", "[spark][fleet][file_v
         CHECK_FALSE(t.measured(N));
         CHECK(t.rejected(N));
     }
-    SECTION("a sibling value refused: still measured AND rejected, the refused row is not counted") {
+    SECTION("a sibling value refused: measured AND rejected, the refused row is not counted") {
         auto tags = full;
         tags[keys[2]] = "1000000001";
         tags[keys[5]] = "3";

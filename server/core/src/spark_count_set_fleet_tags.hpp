@@ -145,9 +145,9 @@ struct SparkCountOsBucket {
 /// NOT scrape-atomic: the registry locks per operation and has no batch call, so a scrape (or a
 /// throw part-way) can land between two operations. The ORDER is what bounds the damage:
 /// `_reporting` is cleared first and set last, so a reader never sees `_reporting` above 0 without
-/// that os's count series. The only partial states are an absent os, or counts without
-/// `_reporting` (a ratio query then returns no data, never a clean reading). The next sweep heals
-/// every case.
+/// that os's count series. Any other subset of an os's families can be visible (an absent os,
+/// counts, or counts plus `_rejected`, each without `_reporting`); a ratio query on `_reporting`
+/// then returns no data, never a clean reading. The next sweep heals every case.
 template <typename Metrics, std::size_t N, typename Buckets>
 void publish_spark_count_set(Metrics& metrics, const SparkCountRow (&rows)[N],
                              const char* reporting_gauge, const char* rejected_gauge,

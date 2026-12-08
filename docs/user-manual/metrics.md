@@ -3531,8 +3531,8 @@ marker tag, **last**, so if the server sees a valid marker tag the other five we
 | none of the six tags | no change | no change | none (not measured, not rejected) |
 | all six, every value valid | +1 | no change | each value above 0 adds 1 to its count |
 | all six, a sibling value refused | +1 | +1 | the valid rows count, the refused row does not |
-| a tag absent, or the presence tag absent | no change | +1 | none |
-| the presence tag present but not exactly `0` or `1` | no change | +1 | none |
+| a tag absent, or the marker tag absent | no change | +1 | none |
+| the marker tag present but not exactly `0` or `1` | no change | +1 | none |
 
 The marker tag is a yes/no flag that becomes `1` the first time a timed check launches and stays `1`
 until the agent restarts: exactly the one-byte value `0` or `1`; anything else is refused. Every other tag is a count: a refused value is non-numeric, empty, negative, longer than 10
@@ -3604,7 +3604,7 @@ incident, and never page on it. If the counts are frozen while
 `yuzu_fleet_health_sweep_last_success_timestamp_seconds` stops advancing, the sweep is failing (check
 `yuzu_server_health_sweep_failures_total`) and the gauges are stale, not clean. Read `..._reporting`
 at 0 as "not measured": zeros in the counts are a clean reading only where `..._reporting` is above 0
-and `..._tag_rejected` is 0, and a `or vector(0)` fallback turns not measured into a false clean.
+and `..._tag_rejected` is 0, and an `or vector(0)` fallback turns not measured into a false clean.
 
 **Canary (rig only; no released agent can show it).** On a rig-patched binary, read `os="windows"`:
 `_reporting` is the number of agents whose File mechanism has committed at least one watch
