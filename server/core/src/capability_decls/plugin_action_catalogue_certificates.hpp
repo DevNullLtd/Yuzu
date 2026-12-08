@@ -16,9 +16,11 @@
 /// directory of the device (ADR-3010); `protocols` reads the protocol and certificate-binding configuration of
 /// the device (ADR-3010); `scan` reads the files and keystores at the places a certificate is
 /// likely to be left (ADR-3010), and is the one read here that is gated: it opens many files an operator never
-/// named, so a dispatch needs an administrator or an approval; `walk` reads every local disk after those
-/// places (ADR-3010 D12), gated the same way and the one row here that declares a continuation parameter, so one
-/// approval covers the slices of one walk; `delete` removes a certificate from a system/user store or keychain.
+/// named, so a dispatch needs an administrator or an approval; it takes one keystore password by reference
+/// (`keystore_secret_ref`, ADR-3011), and a dispatch that names the reference is judged under PluginSecret:Read;
+/// `walk` reads every local disk after those places (ADR-3010 D12), gated the same way, takes no secret, and is the
+/// one row here that declares a continuation parameter, so one approval covers the slices of one walk; `delete`
+/// removes a certificate from a system/user store or keychain.
 ///
 /// STORED-ROW read tier: EVERY row is `StoredRowTier::ForensicsRead`. A certificate's subject,
 /// issuer, thumbprint and store are device inventory a non-administrator has no need to read
@@ -27,8 +29,8 @@
 /// certificates action are withheld from a reader without a global `Forensics:Read`, exactly
 /// like the stored rows of a plugin on the `Forensics` securable (the same set, the same SQL
 /// exclusion, the same `response.forensics.read` audit row). The tier of a stored row is decided
-/// when it is read, by the plugin that wrote it. Dispatch stays on the row's own securable and gate, so none of this
-/// changes who can launch an action. There is no second read tier and no second permission
+/// when it is read, by the plugin that wrote it. Dispatch is judged on the row's own securable, parameter escalation
+/// and gate, so none of this changes who can launch an action. There is no second read tier and no second permission
 /// check; `tests/test_file_search_read_tier_tripwire.py` pins the flag to this fragment.
 namespace yuzu::server::capdecls {
 
@@ -96,12 +98,16 @@ inline constexpr std::array<CommandCapability, 7> kPluginActionCatalogueCertific
         .action = "scan",
         // Reads files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) at fixed locations
         // of the device that runs it, and reports the certificates in them with every decoded data point. It
-        // writes nothing, never parses or returns a private key and fetches no secret: the keystore passwords it tries are
-        // none, empty and Java's default. Gated AdminOrApproval because it opens files nobody named, unlike
-        // `discover`'s fixed OS stores. Like `discover` it declares NO continuation_param (the one row of this
-        // plugin that does is `walk`, below): its sealed `cursor` is agent-issued, the server never retains the
-        // `cursor` request parameter, and an approval ticket is spent by one dispatch (a resumed slice is a new
-        // dispatch).
+        // writes nothing and never parses or returns a private key. ADR-3011: the one keystore password a scan
+        // takes is a delivered secret, named by the parameter `keystore_secret_ref` (a reference, never a value) and
+        // tried first on every keystore file under a machine root (never under a per-user root), then none, empty
+        // and Java's default. The row declares `secret_param`, the approval gate and the PluginSecret escalation on
+        // that same parameter (`secret_row_well_formed`): a dispatch that names a secret is judged under PluginSecret:Read, one that does not stays Security:Read.
+        // Gated AdminOrApproval because it opens files nobody named, unlike `discover`'s fixed OS stores. Like
+        // `discover` it declares NO continuation_param (the one row of this plugin that does is `walk`, below): its
+        // sealed `cursor` is agent-issued, the server never
+        // retains the `cursor` request parameter, and an approval ticket is spent by one dispatch. A resumed slice
+        // is a new dispatch that names the reference again, is gated again and is delivered the secret again.
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Security",
@@ -109,6 +115,9 @@ inline constexpr std::array<CommandCapability, 7> kPluginActionCatalogueCertific
         .risk_tier = authz::RiskTier::Medium,
         .execute_gate = ExecuteGate::AdminOrApproval,
         .stored_rows = StoredRowTier::ForensicsRead,
+        .param_escalation_key = "keystore_secret_ref",
+        .param_escalation_securable = "PluginSecret",
+        .secret_param = "keystore_secret_ref",
     },
     {
         .plugin = "certificates",

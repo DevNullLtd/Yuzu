@@ -377,7 +377,7 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
     fr.kind = std::string(kDiskKind);
     fr.root = unit.walk_root;
     fr.store_id = unit.walk_root;
-    fr.parse = scan::scan_parser(leg.stop);
+    fr.parse = scan::scan_parser(leg.stop, nullptr); // the walk names no secret (only `scan` declares keystore_secret_ref)
     fr.depth = kWalkDiskDepth;
     fr.admit = scan::candidate;
     fr.sniff_hit = scan::sniff_hit;

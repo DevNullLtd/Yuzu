@@ -194,7 +194,7 @@ TEST_CASE("AgentDecommission reports a single store failure but does not abort t
 
 // The failure mode the void-returning interface structurally could NOT express
 // (and so had no test): a store whose delete_agent returns WITHOUT throwing but
-// reports that the delete did not commit — the real-world transient-PG case,
+// reports that the delete is not confirmed committed: the real-world transient-PG case,
 // where `with_txn_for` rolls back and returns false. It MUST record Failed, not
 // Deleted, so a DecommissionResult can never claim erasure that never happened.
 TEST_CASE("AgentDecommission records a non-throwing false return as Failed, not Deleted",
@@ -203,7 +203,7 @@ TEST_CASE("AgentDecommission records a non-throwing false return as Failed, not 
 
     AgentDecommission cascade;
     cascade.add_store("ok-before", [](std::string_view) { return true; });
-    // No throw — just a truthful "the delete did not commit" (e.g. a rolled-back
+    // No throw, just a truthful "the delete is not confirmed committed" (e.g. a rolled-back
     // transaction / a lease it never acquired). Under the old void interface this
     // returned normally and was unconditionally recorded Deleted.
     cascade.add_store("silent-fail", [](std::string_view) { return false; });
@@ -224,6 +224,9 @@ TEST_CASE("AgentDecommission records a non-throwing false return as Failed, not 
     REQUIRE(sf != nullptr);
     CHECK(sf->outcome == DecommissionOutcome::Failed); // NOT Deleted
     CHECK_FALSE(sf->error.empty());                    // a diagnostic is recorded
+    // The text says "not confirmed", never "did not commit": an unacknowledged COMMIT is a false
+    // return too, and its rows may be gone.
+    CHECK(sf->error == "delete_agent reported failure (delete not confirmed committed)");
 }
 
 TEST_CASE("AgentDecommission treats an empty agent_id as a no-op — nothing is invoked",
@@ -949,6 +952,65 @@ TEST_CASE("AgentDecommission reports a failing membership delete as Failed, othe
     const auto retry = cascade.decommission("agent-del");
     CHECK(retry.ok());
     CHECK(retry.deleted == 10);
+    CHECK(management_groups.get_agent_groups("agent-del").value().empty());
+    CHECK(sorted(management_groups.get_agent_groups("agent-bystander").value()) ==
+          sorted(groups.bystander_groups));
+}
+
+// #8703: a membership row held by another transaction ends the membership delete at its lock
+// bound, so the cascade records the store Failed with the "not confirmed" text, keeps the rows
+// (the whole delete rolled back), and the idempotent re-issue succeeds once the lock clears.
+TEST_CASE("AgentDecommission records a membership lock timeout as Failed and the re-issue succeeds",
+          "[pg][decommission][management_group]") {
+    using namespace std::chrono_literals;
+    YUZU_REQUIRE_PG_DB_TPL(db, decommission_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::MetricsRegistry metrics; // before the store, which holds a pointer to it
+    yuzu::server::ManagementGroupStore management_groups{pool};
+    REQUIRE(management_groups.is_open());
+    management_groups.set_metrics(&metrics);
+    management_groups.set_member_timeouts_for_test(300ms, 5000ms);
+    const MembershipSeed groups = seed_memberships(management_groups);
+
+    AgentDecommission cascade{
+        AgentDecommissionStores{.management_group_memberships = &management_groups}};
+
+    {
+        // Another transaction holds one of the device's membership rows.
+        auto lease = pool.try_acquire_for(2s);
+        REQUIRE(lease);
+        yuzu::server::pg::PgResult begin{PQexec(lease.get(), "BEGIN")};
+        REQUIRE(begin.ok());
+        yuzu::server::pg::PgResult hold{PQexec(
+            lease.get(), ("SELECT 1 FROM management_group_store.management_group_members "
+                          "WHERE group_id = '" +
+                          groups.only_del + "' AND agent_id = 'agent-del' FOR UPDATE")
+                             .c_str())};
+        REQUIRE(hold.ok());
+
+        const auto result = cascade.decommission("agent-del");
+        CHECK(result.failed == 1);
+        CHECK(result.deleted == 0);
+        const auto* mg = find_store(result, "management_group_memberships");
+        REQUIRE(mg != nullptr);
+        CHECK(mg->outcome == DecommissionOutcome::Failed);
+        CHECK(mg->detail.empty());
+        CHECK(mg->error == "delete_agent reported failure (delete not confirmed committed)");
+        CHECK(metrics
+                  .counter("yuzu_server_mgmt_group_member_write_fault_total",
+                           {{"method", "delete_agent"}, {"reason", "lock_timeout"}})
+                  .value() == 1.0);
+        yuzu::server::pg::PgResult end{PQexec(lease.get(), "ROLLBACK")};
+        CHECK(end.ok());
+    }
+    // The delete rolled back as a whole: every membership is still there.
+    CHECK(sorted(management_groups.get_agent_groups("agent-del").value()) ==
+          sorted({groups.root, groups.shared, groups.only_del, groups.dynamic_del}));
+
+    const auto retry = cascade.decommission("agent-del");
+    CHECK(retry.ok());
+    CHECK(retry.deleted == 1);
     CHECK(management_groups.get_agent_groups("agent-del").value().empty());
     CHECK(sorted(management_groups.get_agent_groups("agent-bystander").value()) ==
           sorted(groups.bystander_groups));

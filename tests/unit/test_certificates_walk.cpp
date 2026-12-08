@@ -253,8 +253,8 @@ std::vector<std::string> coverage_ids(const Answer& a) {
     return ids;
 }
 
-sc::ObjectRecord real_decode(std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
-    return yuzu::certificates_x509::decode_x509(der, as_of);
+sc::ObjectRecord real_decode(sc::Kind kind, std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
+    return yuzu::certificates_ssh_openpgp::decode_object(kind, der, as_of);
 }
 
 cd::SliceEnv walk_env(const cd::Request& req, std::vector<cd::Stage> stages, std::function<bool()> stop = {},
@@ -1485,7 +1485,7 @@ TEST_CASE("walk cursor: the deepest position seals under the walk's label within
         stamp.dev = stamp.id = stamp.size = UINT64_MAX;
         stamp.mtime_s = stamp.mtime_ns = stamp.ctime_s = stamp.ctime_ns = INT64_MAX;
         cd::CursorState c;
-        c.position = cd::detail::encode_file_pos({p, SIZE_MAX, stamp, 2});
+        c.position = cd::detail::encode_file_pos({p, SIZE_MAX, stamp, SIZE_MAX, 2});
         c.sequence = UINT64_MAX;
         c.generation = UINT32_MAX;
         c.prior_gaps = UINT32_MAX;
@@ -1737,7 +1737,7 @@ TEST_CASE("walk acceptance: the disk unit opens only the files scan's candidate 
     root.kind = "disk";
     root.root = "/r";
     root.store_id = "/r";
-    root.parse = scan::scan_parser({});
+    root.parse = scan::scan_parser({}, nullptr);
     const cd::ReadFn read_all = cd::file_reader(root, open.leg());
     for (std::string position;;) {
         const cd::Chunk c = read_all(position, 256, 1u << 24);
@@ -1760,7 +1760,7 @@ TEST_CASE("walk acceptance: a file reached by two stages is reported by each, as
         ctx, no_sources(),
         [&rig] {
             cd::FileLeg leg = rig.leg();
-            return std::vector<cd::Source>{scan::scan_source({"/r/s", 2}, leg)};
+            return std::vector<cd::Source>{scan::scan_source({"/r/s", 2}, leg, nullptr)};
         },
         [] {
             cw::WalkVolumes v;

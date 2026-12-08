@@ -20,6 +20,7 @@
 #include "agent_registry.hpp"
 #include "api_token_store.hpp"
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — PR 4.1 PG port
+#include "test_token_issuance_fault.hpp"
 #include "audit_store.hpp"
 #include "device_token_store.hpp"
 #include "event_bus.hpp"
@@ -110,6 +111,10 @@ struct RestTokensHarness {
     // session reflecting the current values.
     std::string session_user;
     auth::Role session_role{auth::Role::user};
+    // Token issuance hardening: a token-authenticated session carries its auth_source and the
+    // calling token's own id (auth::Session::api_token_id). Default is a cookie session.
+    std::string session_auth_source{"local"};
+    std::string session_api_token_id;
 
     std::vector<AuditRecord> audit_log;
     // UP-H1 fault injection knobs. The default audit_fn returns
@@ -173,6 +178,8 @@ struct RestTokensHarness {
             auth::Session s;
             s.username = session_user;
             s.role = session_role;
+            s.auth_source = session_auth_source;
+            s.api_token_id = session_api_token_id;
             return s;
         };
 
@@ -244,6 +251,193 @@ struct RestTokensHarness {
 };
 
 } // namespace
+
+TEST_CASE("REST POST /api/v1/tokens: issuance is checked against the calling token",
+          "[pg][rest][token][issuance]") {
+    RestTokensHarness h;
+    h.session_user = "alice";
+    h.session_role = auth::Role::user;
+    auto bearer_raw = h.token_store()->create_token("bearer", "alice",
+                                                    static_cast<int64_t>(std::time(nullptr)) + 3600);
+    REQUIRE(bearer_raw.has_value());
+    auto bearer = h.token_store()->validate_token(*bearer_raw);
+    REQUIRE(bearer.has_value());
+    h.session_auth_source = "api_token";
+    h.session_api_token_id = bearer->token_id;
+
+    SECTION("a live bearer mints (201)") {
+        auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+        REQUIRE(res);
+        CHECK(res->status == 201);
+    }
+    SECTION("a revoked bearer is refused: 403, denied audit, nothing minted") {
+        REQUIRE(h.token_store()->revoke_token(bearer->token_id).has_value());
+        auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("token issuance refused") != std::string::npos);
+        bool denied = false;
+        for (const auto& a : h.audit_log)
+            if (a.action == "api_token.create" && a.result == "denied" &&
+                a.detail.find("issuance_refused") != std::string::npos)
+                denied = true;
+        CHECK(denied);
+        auto rows = h.token_store()->list_tokens("alice");
+        REQUIRE(rows.has_value());
+        CHECK(rows->size() == 1); // only the bearer itself
+    }
+    SECTION("a token session with no token id fails closed (403)") {
+        h.session_api_token_id = "";
+        auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+    SECTION("an unrecognised session type fails closed (403)") {
+        h.session_auth_source = "scim";
+        auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+}
+
+namespace {
+// The audit row for `api_token.create`, or a null pointer when none was written.
+const AuditRecord* create_audit_row(const RestTokensHarness& h) {
+    const AuditRecord* found = nullptr;
+    for (const auto& a : h.audit_log)
+        if (a.action == "api_token.create")
+            found = &a;
+    return found;
+}
+} // namespace
+
+TEST_CASE("REST POST /api/v1/tokens: an issuance refusal is a 403 with the fixed message and the "
+          "exact denied audit row; a lost audit row is flagged, never thrown",
+          "[pg][rest][token][issuance][audit]") {
+    RestTokensHarness h;
+    h.session_user = "alice";
+    h.token_store()->set_issuance_gate(
+        [](const std::string&) { return IssuanceVerdict::kRefused; });
+    auto post = [&] { return h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})"); };
+
+    SECTION("audit persists") {
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+        CHECK(res->get_header_value("Retry-After").empty()); // terminal: not retryable
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK(body["error"]["message"] == kIssuanceRefusedMsg);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].action == "api_token.create");
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail == "issuance_refused");
+        CHECK(h.token_store()->issuance_gate_refused() == 1);
+        CHECK(h.token_store()->list_tokens("alice")->empty());
+    }
+    SECTION("the audit row does not persist: Sec-Audit-Failed on the 403") {
+        h.audit_should_fail = true;
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    SECTION("the audit pipeline throws: still a 403, flagged, nothing minted") {
+        h.audit_should_throw = true;
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(h.token_store()->list_tokens("alice")->empty());
+    }
+}
+
+TEST_CASE("REST POST /api/v1/tokens: a transient issuance fault is a retryable 503 with "
+          "Retry-After, retry_after_ms, a fixed message and a fixed audit detail",
+          "[pg][rest][token][issuance][audit]") {
+    RestTokensHarness h;
+    h.session_user = "alice";
+
+    SECTION("the issuance gate cannot decide") {
+        h.token_store()->set_issuance_gate(
+            [](const std::string&) { return IssuanceVerdict::kUnavailable; });
+        auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After") == "2");
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK(body["error"]["retry_after_ms"] == 2000);
+        CHECK(body["error"]["message"] == kIssuanceGateUnavailableMsg);
+        const AuditRecord* row = create_audit_row(h);
+        REQUIRE(row != nullptr);
+        CHECK(row->result == "failure");
+        CHECK(row->detail == "store_unavailable");
+        CHECK(h.token_store()->issuance_gate_unavailable() == 1);
+        CHECK(h.token_store()->issuance_store_unavailable() == 0);
+    }
+}
+
+TEST_CASE("REST POST /api/v1/tokens: a permanent database rejection of the INSERT is a "
+          "non-retryable 500 with a fixed message and a fixed audit detail",
+          "[pg][rest][token][issuance][audit]") {
+    RestTokensHarness h;
+    h.session_user = "alice";
+
+    // The renamed column makes the INSERT fail with SQLSTATE 42703 (undefined_column): the same
+    // statement fails the same way on every retry until an operator repairs the schema.
+    std::string rejected_body;
+    {
+        yuzu::test::IssuanceStoreFault fault{h.token_store_pg->dsn()};
+        auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        CHECK(res->get_header_value("Retry-After").empty()); // never a retry invitation
+        rejected_body = res->body;
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK_FALSE(body["error"].value("retry_after_ms", nlohmann::json{}).is_number());
+        CHECK(body["error"]["message"] == kIssuanceStoreRejectedMsg);
+    }
+    // No column, relation or SQLSTATE text from Postgres anywhere in the body.
+    CHECK(rejected_body.find("lifetime_origin_at") == std::string::npos);
+    CHECK(rejected_body.find("column") == std::string::npos);
+    const AuditRecord* row = create_audit_row(h);
+    REQUIRE(row != nullptr);
+    CHECK(row->result == "failure");
+    CHECK(row->detail == "store_rejected"); // exactly: no appended store text
+    CHECK(h.token_store()->issuance_store_unavailable() == 1);
+    CHECK(h.token_store()->list_tokens("alice")->empty());
+}
+
+TEST_CASE("REST POST /api/v1/tokens: a transient database fault on the INSERT is a retryable "
+          "503 with a retry hint and the fixed unavailable audit detail",
+          "[pg][rest][token][issuance][audit]") {
+    RestTokensHarness h;
+    h.session_user = "alice";
+
+    {
+        // SQLSTATE 40001 (serialization_failure): not in the permanent set, so a retry could
+        // clear it. The same request must therefore stay a 503, never become the 500 above.
+        yuzu::test::IssuanceTransientInsertFault fault{h.token_store_pg->dsn()};
+        auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After") == "2");
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK(body["error"]["retry_after_ms"] == 2000);
+        CHECK(body["error"]["message"] == kIssuanceStoreFailedMsg);
+        CHECK(res->body.find("yuzu_test") == std::string::npos); // no database text
+    }
+    const AuditRecord* row = create_audit_row(h);
+    REQUIRE(row != nullptr);
+    CHECK(row->result == "failure");
+    CHECK(row->detail == "store_unavailable"); // never the permanent token
+    CHECK(h.token_store()->issuance_store_unavailable() == 1);
+    CHECK(h.token_store()->list_tokens("alice")->empty());
+}
 
 TEST_CASE("REST DELETE /api/v1/tokens: owner can revoke own token", "[pg][rest][token][owner]") {
     RestTokensHarness h;

@@ -13,7 +13,7 @@
 
 namespace yuzu::certificates_scan {
 
-std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {
+std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password) {
     std::vector<cd::Source> plan;
     // A mount table that cannot be read refuses every root rather than read as "no network mounts".
     auto mounts = yuzu::shared::read_macos_network_mounts();
@@ -22,7 +22,7 @@ std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {
         cd::paced(cd::make_posix_file_leg(table_ok ? std::move(*mounts) : std::vector<std::string>{}, ctx.stop), ctx.pace);
     for (const RootSpec& spec : kMacosRoots) {
         const ScanRoot root{std::string(spec.path), spec.depth};
-        plan.push_back(table_ok ? scan_source(root, leg) : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
+        plan.push_back(table_ok ? scan_source(root, leg, operator_password) : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
     }
     plan.push_back(user_profiles_source());
     return plan;

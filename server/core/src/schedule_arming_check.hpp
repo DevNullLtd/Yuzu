@@ -93,6 +93,27 @@ using LegacyAdminFn = std::function<ArmingResult()>;
     return std::unexpected(std::string("auth store error"));
 }
 
+/// One auth-store read of a stored username. An EMPTY function means no auth store is wired.
+using StoredUserRead = std::function<std::expected<auth::UserEntry, AuthDBError>(const std::string&)>;
+
+/// The CURRENT administrator answer for a stored creator, from ONE auth-store read (#9239). The
+/// schedule arming check, the dispatch-caller derivation and the file search job tick all answer
+/// through it, so the three cannot drift. `unwired` is the answer when no auth store is wired
+/// (the arming check denies; the job tick holds); an empty name is a denial and reads nothing.
+/// Pure with respect to its inputs: the read is the caller's.
+[[nodiscard]] inline ArmingResult stored_creator_is_admin(const std::string& username,
+                                                          const StoredUserRead& read_user,
+                                                          const ArmingResult& unwired) {
+    if (!read_user)
+        return unwired;
+    if (username.empty())
+        return false;
+    const auto user = read_user(username);
+    if (user)
+        return user->role == auth::Role::admin;
+    return legacy_admin_lookup_failure(user.error());
+}
+
 /// Decide whether `principal` may still arm `plugin.action` with `parameters`. `rbac` may be
 /// null (UNAVAILABLE). The securable judged is `effective_securable(cap, &parameters)`, the SAME
 /// rule `classify_and_authorize_dispatch` applies on the send path: a scheduled / outbox dispatch

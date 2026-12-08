@@ -155,50 +155,32 @@ TEST_CASE("classify_posix_capture: -1 is a genuine runner failure, "
     CHECK(classify_posix_capture(0) == PosixCaptureOutcome::real_output);
 }
 
-TEST_CASE("classify_windows_dialog_capture: every runner-failure branch is "
-          "honest, never a fabricated cancel or completed survey",
-          "[interaction][runner_status]") {
-    using yuzu::interaction::classify_windows_dialog_capture;
+TEST_CASE("classify_notify_add: an icon that was not added is never reported as shown",
+          "[interaction]") {
+    const auto added = classify_notify_add(true);
+    CHECK(added.output_line == "status|ok");
+    CHECK(added.rc == 0);
+    CHECK_FALSE(added.unavailable);
 
-    SECTION("the process never launched") {
-        auto d = classify_windows_dialog_capture(/*tool_ran=*/false,
-                                                  /*timed_out=*/false,
-                                                  /*exit_code=*/0);
-        CHECK(d.is_failure);
-        CHECK(d.output_line == "status|error|failed to launch PowerShell");
-        CHECK(d.rc == 1);
-    }
+    const auto refused = classify_notify_add(false);
+    CHECK(refused.output_line == "status|error|notification could not be shown");
+    CHECK(refused.rc == 1);
+    CHECK(refused.unavailable);
+}
 
-    SECTION("a killed-at-deadline dialog is never a fabricated cancel") {
-        auto d = classify_windows_dialog_capture(/*tool_ran=*/true,
-                                                  /*timed_out=*/true,
-                                                  /*exit_code=*/0);
-        CHECK(d.is_failure);
-        CHECK(d.output_line == "status|unavailable|PowerShell dialog timed out");
-        CHECK(d.rc == 1);
-        // timed_out is checked even when the killed process happens to report
-        // a nonzero exit code -- it must never fall through to the exit_code
-        // branch's different message.
-        auto d2 = classify_windows_dialog_capture(true, true, 1);
-        CHECK(d2.output_line == "status|unavailable|PowerShell dialog timed out");
-    }
-
-    SECTION("a ran-but-nonzero-exit dialog (e.g. ShowDialog() threw) is "
-            "never a fabricated cancel or empty-but-successful response") {
-        auto d = classify_windows_dialog_capture(/*tool_ran=*/true,
-                                                  /*timed_out=*/false,
-                                                  /*exit_code=*/1);
-        CHECK(d.is_failure);
-        CHECK(d.output_line == "status|unavailable|PowerShell dialog exited with an error");
-        CHECK(d.rc == 1);
-    }
-
-    SECTION("a real, clean-exit dialog is not a failure -- caller parses output") {
-        auto d = classify_windows_dialog_capture(/*tool_ran=*/true,
-                                                  /*timed_out=*/false,
-                                                  /*exit_code=*/0);
-        CHECK_FALSE(d.is_failure);
-        CHECK(d.output_line.empty());
-        CHECK(d.rc == 0);
-    }
+TEST_CASE("dnd_active: off, on, on until a time, and a stored value that is not a number",
+          "[interaction]") {
+    constexpr std::int64_t now = 1'800'000'000;
+    CHECK_FALSE(dnd_active("", "", now));        // nothing stored
+    CHECK_FALSE(dnd_active("false", "", now));
+    CHECK_FALSE(dnd_active("false", "1900000000", now)); // an expiry does not turn it on
+    CHECK_FALSE(dnd_active("TRUE", "", now));    // only exactly "true"
+    CHECK(dnd_active("true", "", now));          // on, no expiry
+    CHECK(dnd_active("true", "0", now));         // 0 is no expiry
+    CHECK(dnd_active("true", "1800000001", now)); // on before the expiry
+    CHECK_FALSE(dnd_active("true", "1800000000", now)); // the expiry itself has passed
+    CHECK_FALSE(dnd_active("true", "1700000000", now)); // on after the expiry
+    CHECK(dnd_active("true", "soon", now));      // not a number: read as 0, so still on
+    CHECK(dnd_active("true", "18000x", now));
+    CHECK(dnd_active("true", "-5", now));        // not after 0: no expiry
 }

@@ -4,9 +4,10 @@
 // too doubtful to walk any drive. This file copies the facts over whole and filters nothing: the ProfileList read as
 // win_profiles.hpp made it (its three registry codes, the cap and truncated flags, the count of failed reads, every
 // record), and for each record with a path the root state of its profile directory, asked of the one Windows leg
-// (certificates_scan_win.cpp's make_win_file_leg: the no-reparse open of the directory, nothing listed). No privilege is
-// taken and no thread is started; a drive's type is the shared leg's own call (fsw::live_drive_class).
+// (certificates_scan_win.cpp's cd::make_win_file_leg: the no-reparse open of the directory, nothing listed). No
+// privilege is taken and no thread is started; a drive's type is the shared leg's own call (fsw::live_drive_class).
 
+#include "certificates_file_leg.hpp"
 #include "certificates_walk.hpp"
 
 #if defined(_WIN32)
@@ -75,7 +76,7 @@ WalkVolumes read_walk_volumes() {
     facts.at_cap = listing.records.size() >= yuzu::win::kMaxProfiles;
     facts.truncated = listing.truncated;
     facts.record_failures = listing.record_failures.size();
-    const cd::FileLeg leg = scan::make_win_file_leg({});
+    const cd::FileLeg leg = cd::make_win_file_leg({});
     for (const auto& rec : listing.records) {
         ProfileFact fact{rec.sid, rec.profile_image_path, rec.profile_image_path_unreadable, ProfileRoot::unknown};
         if (!rec.profile_image_path.empty())
@@ -86,7 +87,7 @@ WalkVolumes read_walk_volumes() {
 }
 
 cd::FileLeg make_walk_leg(const WalkUnit& /*unit*/, const std::function<bool()>& stop) {
-    return scan::make_win_file_leg(stop);
+    return cd::make_win_file_leg(stop);
 }
 
 } // namespace yuzu::certificates_walk

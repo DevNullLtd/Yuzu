@@ -321,7 +321,33 @@ def main() -> int:
                      "const bool owns_execution = exec && (execution_owner_key(*session).owns(*exec) ||"
                      " execution_owner_key(*session).owns(*exec));"), "CHECK 6")
 
+    # #9163/#9703: the record-owner stamp in `stamp_record_owner` is a frozen, inert use.
+    stamp = "record_owner_of(execution_owner_key(sess))"
+    must_fail("a second record-owner stamp in the frozen stamp_record_owner", t.check_guards,
+              mutate(files, "execution_scope_rules.hpp", stamp,
+                     stamp + " + record_owner_of(execution_owner_key(sess))"), "CHECK 6")
+    must_fail("the record-owner stamp bound to a variable instead of passed on", t.check_guards,
+              mutate(files, "execution_scope_rules.hpp", stamp,
+                     "std::string(record_owner_of(execution_owner_key(sess))) +"
+                     " (void(auto k = execution_owner_key(sess)), \"\")"),
+              "CHECK 6")
+    must_fail("a record-owner stamp reappearing in the server.cpp derivation", t.check_guards,
+              mutate(files, "server.cpp", "yuzu::server::stamp_record_owner(caller, sess);\n        return caller;\n    }\n\n    /// #9163/#9703",
+                     "(void)yuzu::server::record_owner_of(yuzu::server::execution_owner_key(sess));\n"
+                     "        return caller;\n    }\n\n    /// #9163/#9703"), "CHECK 6")
+
+    # #9163: the ONE owner-admits closure the poll surfaces share is built once in server.cpp.
+    admits = "return yuzu::server::execution_owner_key(sess).owns(rec);"
+    must_fail("a second inline owner-admits derivation in the frozen server.cpp handler", t.check_guards,
+              mutate(files, "server.cpp", admits, admits + " " + admits), "CHECK 6")
+    must_fail("the owner-admits closure's key bound to a variable instead of `.owns(`", t.check_guards,
+              mutate(files, "server.cpp", admits,
+                     "auto k = yuzu::server::execution_owner_key(sess); return k.owns(rec);"), "CHECK 6")
+
     # ---- CHECK 7: the key type ---------------------------------------------------------------
+    must_fail("the record_owner_of friend removed", t.check_owner_key_type,
+              mutate(files, "execution_scope_rules.hpp",
+                     "    friend std::string record_owner_of(const ExecutionOwnerKey&);\n", ""), "CHECK 7")
     must_fail("a second execution_owner_key definition", t.check_owner_key_type,
               {**files, S + "dashboard_routes.cpp": files[S + "dashboard_routes.cpp"] +
                "\nnamespace yuzu::server { inline ExecutionOwnerKey execution_owner_key(const auth::Session& s, int) { return {}; } }\n"},

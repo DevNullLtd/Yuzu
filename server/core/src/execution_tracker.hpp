@@ -818,13 +818,15 @@ public:
     /// registration). Both ingest paths resolve it through `lookup_command_record`; a response
     /// whose command id has no record is labelled `kUnverifiedProvenanceLabel`
     /// (response_provenance.hpp), never trusted from the id the agent echoes. The dashboard live
-    /// result poll is a third reader (it reads the plugin AND the action).
+    /// result polls are readers too: the Echo, hardware, DEX perf and device card polls bind the
+    /// record, its plugin and action, and (for an owner-bound poll) the dispatching operator.
     ///
     /// ONE upsert, never a DELETE. Semantics on a repeated `command_id` (an outbox re-drive reuses
-    /// the id of the same occurrence; a fan-out shares one id): the PLUGIN AND THE ACTION ARE
-    /// IMMUTABLE once recorded (first writer wins: a later write can never relabel responses
-    /// already in flight, and a later write with a different or empty action never replaces the
-    /// first one, nor fills in an action first recorded empty), a non-empty `execution_id`
+    /// the id of the same occurrence; a fan-out shares one id): the PLUGIN, THE ACTION AND THE
+    /// OWNER ARE IMMUTABLE once recorded (first writer wins: a later write can never relabel
+    /// responses already in flight, and a later write with a different or empty action never
+    /// replaces the first one, nor fills in an action first recorded empty; the same holds for the
+    /// owner, so an empty owner recorded first stays empty), a non-empty `execution_id`
     /// replaces the stored one, an empty `execution_id` KEEPS the stored one (so a re-drive that
     /// does not carry it cannot erase the correlation), and `created_at`
     /// is refreshed so a re-driven command is not reaped under a live dispatch.
@@ -852,10 +854,24 @@ public:
     /// ("unknown action", also what a record written before migration 12 reads back as) and
     /// `lookup_command_record` returns it as such, so a reader that binds a response to a named
     /// action must treat '' as not matching.
+    ///
+    /// `owner_key` (#9163, migration 13) is the opaque `execution_owner_key` string of the
+    /// operator session that dispatched the command; empty (the default) means "no owner" and is
+    /// what every dispatch that does not go through `derive_dispatch_caller` or
+    /// `derive_live_dispatch_caller` records (a system or scheduler dispatch, a hand-built
+    /// caller). An empty owner owns nothing: a reader that binds a poll to an owner must refuse a
+    /// record whose owner is empty. An incoming
+    /// empty owner never erases a stored one. OWNER CONFLICT: when the id is already recorded with
+    /// a NON-EMPTY owner and `owner_key` is non-empty and DIFFERENT, the write changes NOTHING (not
+    /// `created_at`, not `execution_id`) and the call returns false with `*owner_conflict` set (it
+    /// is false on every other outcome, including a degrade). The decision is made in the single
+    /// upsert statement, so it holds across replicas and racing writers. A caller that does not
+    /// care about the distinction passes no `owner_conflict` and gets the ordinary false.
     [[nodiscard]] bool record_command_dispatch(
         const std::string& command_id, const std::string& plugin, const std::string& action,
         const std::string& execution_id,
-        std::optional<std::chrono::milliseconds> lease_timeout = std::nullopt);
+        std::optional<std::chrono::milliseconds> lease_timeout = std::nullopt,
+        const std::string& owner_key = {}, bool* owner_conflict = nullptr);
 
     /// #3678: the two counters the WS-3 command outbox measures its redelivery horizon on
     /// (`dispatch_position.hpp`): the SHARED `dispatch_seq` (advanced once per recorded dispatch

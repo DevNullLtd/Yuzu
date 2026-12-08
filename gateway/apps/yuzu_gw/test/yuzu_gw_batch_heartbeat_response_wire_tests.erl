@@ -53,3 +53,15 @@ old_style_response_encodes_byte_identically_test() ->
                                            unknown_session_ids => [],
                                            unknown_session_ids_truncated => false},
                                          ?MSG))).
+
+
+round_trips_directory_unknown_session_count_test() ->
+    %% Field 5 must survive gateway_pb: a mis-numbered or dropped field would
+    %% silently read as 0 and the gateway would never replay after a real loss.
+    Msg = #{acknowledged_count => 2, directory_unknown_session_count => 7000},
+    Out = gateway_pb:decode_msg(gateway_pb:encode_msg(Msg, ?MSG), ?MSG),
+    ?assertEqual(7000, maps:get(directory_unknown_session_count, Out)).
+
+absent_directory_unknown_count_reads_as_zero_test() ->
+    Out = gateway_pb:decode_msg(<<8, 5>>, ?MSG),
+    ?assertEqual(0, maps:get(directory_unknown_session_count, Out, 0)).

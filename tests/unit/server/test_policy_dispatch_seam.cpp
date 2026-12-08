@@ -175,6 +175,17 @@ TEST_CASE("policy dispatch seam: real pairs are refused for the right reason",
     REQUIRE(discover->execute_gate == ExecuteGate::None);
     CHECK_FALSE(refusal(reg, "certificates", "discover").has_value());
 
+    // An irreversible mutation with no gate (the interaction plugin's survey_cancel) is refused as
+    // Destructive, ahead of the approval requirement; the read of the same survey is allowed.
+    const auto cancel = reg.classify("interaction", "survey_cancel");
+    REQUIRE(cancel.has_value());
+    REQUIRE(cancel->execute_gate == ExecuteGate::None);
+    REQUIRE(cancel->dispatch_class == DispatchClass::Mutating);
+    REQUIRE(cancel->mutability == Mutability::Irreversible);
+    CHECK(refusal(reg, "interaction", "survey_cancel") == Reason::Destructive);
+    CHECK(refusal(reg, "interaction", "survey_cancel", "always") == Reason::Destructive);
+    CHECK_FALSE(refusal(reg, "interaction", "survey_result").has_value());
+
     // A read-only pair with no gate is allowed.
     CHECK_FALSE(refusal(reg, "echo", "status").has_value());
     // Mutating with no gate and not reserved is allowed (the design's D1b).
@@ -250,8 +261,9 @@ TEST_CASE("policy dispatch seam: a registry with no sources classifies nothing",
 TEST_CASE("policy dispatch seam: sweep over every production capability row",
           "[policy][dispatch_seam][sweep]") {
     // A property, never a count: for every row the seam refuses exactly when the execute
-    // gate is not None, or the class is Destructive, or the row is reserved; it allows every
-    // other row. A row another change adds is covered without editing this test.
+    // gate is not None, or the class is Destructive, or the row is a mutation that cannot be
+    // undone, or the row is reserved; it allows every other row. A row another change adds is
+    // covered without editing this test.
     const auto& reg = full_registry();
     std::size_t rows = 0;
     std::size_t refused = 0;
@@ -268,6 +280,8 @@ TEST_CASE("policy dispatch seam: sweep over every production capability row",
 
         const bool should_refuse = cap.execute_gate != ExecuteGate::None ||
                                    cap.dispatch_class == DispatchClass::Destructive ||
+                                   (cap.dispatch_class != DispatchClass::ReadOnly &&
+                                    cap.mutability == Mutability::Irreversible) ||
                                    cap.system_reserved;
         const auto result = authorize_policy_dispatch(reg, cap.plugin, cap.action, "auto");
 
@@ -315,8 +329,9 @@ TEST_CASE("policy dispatch seam: the interactive chokepoint's refusals are a sub
     // system caller, which the interactive chokepoint admits before any gate). So for EVERY
     // production row, whatever `classify_and_authorize_dispatch` refuses an operator who holds
     // every permission, has no admin standing and no approval provenance, the seam refuses
-    // too; and the only rows the seam refuses beyond that are Destructive rows with no gate,
-    // which the interactive path leaves to the targeting rule. A row or a DispatchClass value
+    // too; and the only rows the seam refuses beyond that are Destructive rows and irreversible
+    // mutations with no gate, which the interactive path leaves to the targeting rule and the
+    // sender's own grant. A row or a DispatchClass value
     // added later is covered without editing this test.
     const auto& reg = full_registry();
     const auto allow_all = [](std::string_view, std::string_view, authz::Operation) { return true; };
@@ -349,10 +364,11 @@ TEST_CASE("policy dispatch seam: the interactive chokepoint's refusals are a sub
         // stands between the evaluator and a gated or reserved pair.
         if (cap.execute_gate != ExecuteGate::Unspecified)
             CHECK((system_allowed || !reg.classify(cap.plugin, cap.action).has_value()));
-        // Stricter only for an ungated Destructive row.
+        // Stricter only for an ungated Destructive row or irreversible mutation.
         if (operator_allowed && !seam_allows) {
             ++seam_only;
-            CHECK(cap.dispatch_class == DispatchClass::Destructive);
+            CHECK((cap.dispatch_class == DispatchClass::Destructive ||
+                   cap.mutability == Mutability::Irreversible));
             CHECK(cap.execute_gate == ExecuteGate::None);
             CHECK_FALSE(cap.system_reserved);
         }

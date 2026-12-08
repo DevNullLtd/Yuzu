@@ -38,10 +38,30 @@
 
 namespace yuzu::shared::cert {
 
-enum class Kind : std::uint8_t { x509 };
+enum class Kind : std::uint8_t { x509, ssh_cert, ssh_key, openpgp };
 
-[[nodiscard]] constexpr std::string_view kind_name(Kind) noexcept {
-    return "x509";
+/// The `kind` column's vocabulary, in enum order.
+inline constexpr std::array<std::string_view, 4> kKindNames = {"x509", "ssh_cert", "ssh_key", "openpgp"};
+
+[[nodiscard]] constexpr std::string_view kind_name(Kind k) noexcept {
+    return kKindNames[static_cast<std::size_t>(k)];
+}
+
+/// The kind a name spells (exact, lower case), nullopt for any other text.
+[[nodiscard]] constexpr std::optional<Kind> kind_from_name(std::string_view name) noexcept {
+    for (std::size_t i = 0; i < kKindNames.size(); ++i)
+        if (kKindNames[i] == name)
+            return static_cast<Kind>(i);
+    return std::nullopt;
+}
+
+/// RFC 3339 text of a time of an SSH certificate or an OpenPGP key, nullopt for a value past year 9999
+/// (the "forever" value 2^64-1 an SSH certificate carries included).
+[[nodiscard]] inline std::optional<std::string> year9999_rfc3339(std::uint64_t secs) {
+    constexpr std::uint64_t kLastSecondOfYear9999 = 253402300799ULL;
+    if (secs > kLastSecondOfYear9999)
+        return std::nullopt;
+    return der::rfc3339_from_epoch(static_cast<std::int64_t>(secs));
 }
 
 /// One decoded object: its identity, how far it decoded, the common columns and every record.
@@ -49,9 +69,10 @@ struct ObjectRecord {
     Kind kind{Kind::x509};
     std::string id; // object_id of the exact bytes
     DecodeStatus decode{DecodeStatus::failed};
-    /// The bytes read as a certificate (CertWalk::certificate_shaped, or libcrypto parsed them as X.509): a
-    /// malformed one is still a certificate and is delivered as a failed decode. false for anything else a label
-    /// framed (a key body, a request, a CRL): a driver delivers no row, and no bytes, of such an object.
+    /// The bytes read as an object of their kind (CertWalk::certificate_shaped, or libcrypto parsed them as X.509):
+    /// a malformed one is still a certificate and is delivered as a failed decode. false for anything else a label
+    /// framed (a key body, a request, a CRL), or an SSH or OpenPGP item its decoder refuses: a driver delivers no
+    /// row, and no bytes, of such an object.
     bool walked_as_certificate{false};
     // the common columns; "unknown" or empty when the object did not give them
     std::string subject, issuer, not_before, not_after, key_alg, sig_alg;

@@ -189,7 +189,7 @@ std::vector<std::string> driver_rows(const fs::path& root, std::size_t slice_byt
         k.fill(0x33);
         return k;
     }();
-    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
         return yuzu::certificates_x509::decode_x509(b, as_of);
     };
     env.slice_bytes = slice_bytes;
@@ -422,7 +422,7 @@ TEST_CASE("discover file leg: driven through a slice, the rows of a real certifi
         k.fill(0x33);
         return k;
     }();
-    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
         return yuzu::certificates_x509::decode_x509(b, as_of);
     };
     std::vector<std::string> rows;
@@ -961,7 +961,7 @@ TEST_CASE("discover windows mapping: a store the system says is not there is com
         k.fill(0x44);
         return k;
     }();
-    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
         return yuzu::certificates_x509::decode_x509(b, as_of);
     };
     std::vector<std::string> rows;
@@ -1014,7 +1014,7 @@ std::vector<std::string> plan_rows(const std::vector<win::ProfileStep>& steps) {
         k.fill(0x55);
         return k;
     }();
-    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
         return yuzu::certificates_x509::decode_x509(b, as_of);
     };
     std::vector<std::string> rows;
