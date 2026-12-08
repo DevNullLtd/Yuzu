@@ -201,6 +201,52 @@ FileSearchJobRunner::FileSearchJobRunner(Deps deps) : d_(std::move(deps)) {
     }
 }
 
+std::expected<FileSearchJobRunner::Judged, std::string>
+FileSearchJobRunner::judge(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
+                           const std::string& creator) const {
+    const auto refuse = [](std::string_view token) { return std::unexpected(std::string(token)); };
+    // The shape of the request first: a refusal asks no authority.
+    if (const fsj::SpecDecision shape = fsj::validate_spec(spec.root, spec.pattern, spec.kinds);
+        shape != fsj::SpecDecision::ok)
+        return refuse(fsj::to_token(shape));
+    std::vector<std::string> ids = fsj::normalize_targets(std::move(targets));
+    // Every target id reaches an audit row and a log line: one that cannot be written safely is
+    // refused here, whole, and none of the others is used.
+    if (!std::ranges::all_of(ids, [](const std::string& id) { return auth::agent_id_is_audit_safe(id); }))
+        return refuse("invalid_targets");
+    const fsj::CreateDecision decision = fsj::decide_create(ids.size(), confirm);
+    if (decision == fsj::CreateDecision::empty_targets)
+        return refuse(fsj::to_token(decision));
+    // Entitlement before confirmation: a creator who may not have the job is told
+    // so, not asked to confirm it.
+    if (!d_.forensics_for)
+        return refuse("unavailable");
+    const ForensicsVisibility visible = d_.forensics_for(creator);
+    if (!visible)
+        return refuse("unavailable");
+    if (visible->has_value()) // a present set is Denied; only nullopt is a global grant
+        return refuse("forensics_read_required");
+    if (decision == fsj::CreateDecision::confirmation_required)
+        return refuse(fsj::to_token(decision));
+    // The digest of the target ids is stored with every job and bound into an approved job's
+    // subject. The provider failing is a fault of the server.
+    std::optional<std::string> digest = sha256_hex(fsj::targets_digest_input(ids));
+    if (!digest)
+        return refuse("unavailable");
+    std::string subject =
+        fsj::approval_subject(spec.root, spec.pattern, spec.kinds, ids.size(), *digest);
+    return Judged{std::move(ids), std::move(*digest), std::move(subject)};
+}
+
+std::expected<std::string, std::string>
+FileSearchJobRunner::precheck(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
+                              const std::string& creator) const {
+    auto judged = judge(spec, std::move(targets), confirm, creator);
+    if (!judged)
+        return std::unexpected(std::move(judged.error()));
+    return std::move(judged->subject);
+}
+
 std::expected<std::string, std::string>
 FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
                             const std::string& creator, const std::string& approval_id,
@@ -221,34 +267,14 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
         static_cast<void>(d_.audit(row("denied", "", token)));
         return refuse(token);
     };
-    // The shape of the request first: a refusal stores nothing and asks no authority.
-    if (const fsj::SpecDecision shape = fsj::validate_spec(spec.root, spec.pattern, spec.kinds);
-        shape != fsj::SpecDecision::ok)
-        return deny(fsj::to_token(shape));
-    const std::vector<std::string> ids = fsj::normalize_targets(std::move(targets));
-    // Every target id reaches an audit row and a log line: one that cannot be written safely is
-    // refused here, whole, and none of the others is used.
-    if (!std::ranges::all_of(ids, [](const std::string& id) { return auth::agent_id_is_audit_safe(id); }))
-        return deny("invalid_targets");
-    const fsj::CreateDecision decision = fsj::decide_create(ids.size(), confirm);
-    if (decision == fsj::CreateDecision::empty_targets)
-        return deny(fsj::to_token(decision));
-    // Entitlement before confirmation: a creator who may not have the job is told
-    // so, not asked to confirm it.
-    if (!d_.forensics_for)
-        return refuse("unavailable");
-    const ForensicsVisibility visible = d_.forensics_for(creator);
-    if (!visible)
-        return refuse("unavailable");
-    if (visible->has_value()) // a present set is Denied; only nullopt is a global grant
-        return deny("forensics_read_required");
-    if (decision == fsj::CreateDecision::confirmation_required)
-        return deny(fsj::to_token(decision));
-    // The digest of the target ids is stored with every job and bound into an approved job's
-    // subject. The provider failing is a fault of the server.
-    const std::optional<std::string> digest = sha256_hex(fsj::targets_digest_input(ids));
-    if (!digest)
-        return refuse("unavailable");
+    // Everything that precedes the administrator or the approval, in the order `judge` runs it. A
+    // token that is a fault of the server (`unavailable`) writes no row; every other one is the
+    // caller's and is evidenced by one `denied` row.
+    auto judged = judge(spec, std::move(targets), confirm, creator);
+    if (!judged)
+        return judged.error() == "unavailable" ? refuse(judged.error()) : deny(judged.error());
+    const std::vector<std::string>& ids = judged->ids;
+    const std::string& digest = judged->digest;
     if (approval_id.empty()) {
         // The creator must be an administrator now, as the tick requires it at every turn: a job a
         // creator could not keep running is never stored. The same binding and the same
@@ -268,9 +294,7 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
             return deny("approval_refused");
         if (!d_.approval_covers)
             return refuse("unavailable");
-        const auto covered = d_.approval_covers(
-            approval_id, creator,
-            fsj::approval_subject(spec.root, spec.pattern, spec.kinds, ids.size(), *digest));
+        const auto covered = d_.approval_covers(approval_id, creator, judged->subject);
         if (!covered)
             return refuse("unavailable");
         if (!*covered)
@@ -293,7 +317,7 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
     job.created_at_ms = d_.now_ms();
     job.deadline_at_ms = job.created_at_ms + fsj::kJobWindowMs;
     job.approval_id = approval_id;
-    job.targets_sha256 = *digest;
+    job.targets_sha256 = digest;
     // Evidence first: no row, no write. A fault of the server, so no denied row.
     if (!d_.audit(row("requested", job.job_id, "")))
         return refuse("audit_unavailable");

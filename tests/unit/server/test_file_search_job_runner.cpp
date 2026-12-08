@@ -579,6 +579,93 @@ TEST_CASE("FileSearchJobRunner create asks the administrator after the entitleme
     CHECK(admin_calls == 3);
 }
 
+TEST_CASE("FileSearchJobRunner precheck answers the token create answers for each refusal that "
+          "precedes the administrator, and writes no row",
+          "[file_search_job]") {
+    int admin_calls = 0;
+    int cover_calls = 0;
+    int dispatches = 0;
+    ForensicsVisibility visibility = granted();
+    AuditLog audit_log;
+    FileSearchJobRunner runner{FileSearchJobRunner::Deps{
+        .dispatch =
+            [&](const std::string&, const std::string&, const std::vector<std::string>&,
+                const std::unordered_map<std::string, std::string>&, const std::string&,
+                const DispatchCaller&) {
+                ++dispatches;
+                return delivered();
+            },
+        .forensics_for = [&](const std::string&) { return visibility; },
+        .admin_for =
+            [&](const std::string&) {
+                ++admin_calls;
+                return AdminAnswer{true};
+            },
+        .audit = audit_log.sink(),
+        .approval_covers =
+            [&](const std::string&, const std::string&, const std::string&) -> AdminAnswer {
+            ++cover_calls;
+            return true;
+        },
+    }};
+
+    struct Case {
+        FileSearchJobRunner::JobSpec shape;
+        std::vector<std::string> ids;
+        bool confirm;
+        ForensicsVisibility visible;
+        std::string token;
+    };
+    const std::vector<Case> cases{
+        {{"", "*.log", "files"}, agents(3), true, granted(), "invalid_root"},
+        {{"/srv", "", "files"}, agents(3), true, granted(), "invalid_pattern"},
+        {{"/srv", "*.log", "nope"}, agents(3), true, granted(), "invalid_kinds"},
+        {spec(), {"agent-1", "agent-2\n"}, true, granted(), "invalid_targets"},
+        {spec(), {"", ""}, true, granted(), "empty_targets"},
+        {spec(), agents(3), true, denied(), "forensics_read_required"},
+        {spec(), agents(3), true, unknown(), "unavailable"},
+        {spec(), agents(101), false, granted(), "confirmation_required"},
+    };
+
+    // Every precheck first: none of them writes a row or asks the administrator, the approval
+    // store or the dispatch seam.
+    for (const auto& c : cases) {
+        visibility = c.visible;
+        const auto checked = runner.precheck(c.shape, c.ids, c.confirm, "alice");
+        INFO(c.token);
+        REQUIRE_FALSE(checked.has_value());
+        CHECK(checked.error() == c.token);
+    }
+    CHECK(audit_log.rows.empty());
+    CHECK(admin_calls == 0);
+    CHECK(cover_calls == 0);
+    CHECK(dispatches == 0);
+
+    // Then create: the same token for each.
+    for (const auto& c : cases) {
+        visibility = c.visible;
+        const auto made = runner.create(c.shape, c.ids, c.confirm, "alice");
+        INFO(c.token);
+        REQUIRE_FALSE(made.has_value());
+        CHECK(made.error() == c.token);
+    }
+
+    // A request that passes every check answers the approval subject, over the sorted distinct ids.
+    visibility = granted();
+    auto shuffled = agents(3);
+    std::ranges::reverse(shuffled);
+    shuffled.push_back(shuffled.front()); // a repeat is one id
+    const auto subject = runner.precheck(spec(), shuffled, false, "alice");
+    REQUIRE(subject.has_value());
+    CHECK(*subject == subject_of(agents(3)));
+
+    // An unwired entitlement resolver is a fault of the server, not a grant.
+    FileSearchJobRunner unwired{FileSearchJobRunner::Deps{.audit = audit_log.sink()}};
+    const auto none = unwired.precheck(spec(), agents(3), false, "alice");
+    REQUIRE_FALSE(none.has_value());
+    CHECK(none.error() == "unavailable");
+}
+
 TEST_CASE("read_slice_chunks reports an unreadable response store as nullopt",
           "[file_search_job]") {
     // A socket directory that does not exist: the connect fails at once, with no network.
@@ -673,6 +760,42 @@ TEST_CASE("FileSearchJobRunner create stores a job only with the confirmation it
 
     CHECK(fx.job(fx.create(runner, agents(3))).status == "running"); // too small for a trial
     CHECK(fx.sent.empty()); // create never dispatches
+}
+
+TEST_CASE("FileSearchJobRunner precheck stores nothing and asks only the entitlement",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+
+    const auto subject = runner.precheck(spec(), agents(5), false, "alice");
+    REQUIRE(subject.has_value());
+    CHECK(*subject == subject_of(agents(5)));
+    // The subject is the one create's approval question names.
+    fx.on_cover = [](const CoverAsk&) { return AdminAnswer{true}; };
+    fx.audit_log.rows.clear();
+    const auto made = runner.create(spec(), agents(5), false, "alice", "ticket-1");
+    REQUIRE(made.has_value());
+    REQUIRE(fx.cover_asked.size() == 1);
+    CHECK(fx.cover_asked.front().subject == *subject);
+
+    // A precheck of another request stores no job and writes no row.
+    fx.audit_log.rows.clear();
+    fx.admin_asked.clear();
+    fx.cover_asked.clear();
+    const auto before = fx.store->list_active().value().size();
+    REQUIRE(runner.precheck(spec(), agents(7), false, "alice").has_value());
+    CHECK(fx.store->list_active().value().size() == before);
+    CHECK(fx.audit_log.rows.empty());
+    CHECK(fx.admin_asked.empty());
+    CHECK(fx.cover_asked.empty());
+    CHECK(fx.sent.empty());
+
+    // An entitlement that cannot be determined is unavailable, and nothing else is asked.
+    fx.visibility.insert_or_assign("alice", unknown());
+    const auto held = runner.precheck(spec(), agents(5), false, "alice");
+    REQUIRE_FALSE(held.has_value());
+    CHECK(held.error() == "unavailable");
+    CHECK(fx.admin_asked.empty());
 }
 
 // ── dispatch ────────────────────────────────────────────────────────────────

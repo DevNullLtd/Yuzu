@@ -284,6 +284,17 @@ public:
            const std::string& creator, const std::string& approval_id = {},
            const Origin& origin = {});
 
+    /// Everything `create` decides before it asks for an administrator or an approval, in the same
+    /// order and with the same tokens: the shape of the request, the targets, the Forensics
+    /// entitlement, the confirmation and the digest. The answer is the approval subject of the
+    /// request (`file_search_job::approval_subject`), or the refusal token `create` would answer. It
+    /// asks no administrator or approval authority, stores nothing and writes no audit row. A
+    /// surface that mints or spends a ticket asks it first, so the subject it names is the one
+    /// `create` spells and a request `create` would refuse for a reason of its own uses no ticket.
+    [[nodiscard]] std::expected<std::string, std::string>
+    precheck(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
+             const std::string& creator) const;
+
     /// Ends a job `cancelled`, or answers the status it already has. `actor` may cancel a job it
     /// created, and an administrator (the stored role, `Deps::admin_for`) any job. A token on
     /// refusal: `not_found` (no such job, or a job of another creator and an actor who is not an
@@ -316,6 +327,19 @@ public:
     void tick();
 
 private:
+    /// What the shared pre-authority checks of a create settle: the sorted distinct target ids,
+    /// their digest and the approval subject.
+    struct Judged {
+        std::vector<std::string> ids;
+        std::string digest;
+        std::string subject;
+    };
+    /// The checks `create` and `precheck` share. The token is a refusal; `unavailable` is the only
+    /// one that is a fault of the server and not of the request.
+    [[nodiscard]] std::expected<Judged, std::string>
+    judge(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
+          const std::string& creator) const;
+
     /// What one tick carries from job to job; defined in the .cpp.
     struct Pass;
 
