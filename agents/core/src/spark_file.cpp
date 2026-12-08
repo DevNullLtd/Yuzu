@@ -1801,7 +1801,7 @@ public:
         if (c.verify_launch_hook)
             test_verify_launch_hook_ =
                 std::make_shared<const std::function<void()>>(std::move(c.verify_launch_hook));
-        else
+        else if (test_verify_launch_hook_) // a null-to-null reset would race run_off_lock's read
             test_verify_launch_hook_.reset();
         // Assigned on every control call (sticky until a later call clears it): the lane then
         // answers every verification launch LaunchFailed (#7658).
