@@ -34,11 +34,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -677,27 +680,59 @@ TEST_CASE("local_path: the open-time filesystem check refuses network, FUSE and 
 TEST_CASE("bounded_wait: a helper slot is released by the worker, completed or timed out",
           "[shared][bounded_wait]") {
     namespace sh = yuzu::shared;
-    const auto settled = [](int want) {
-        for (int i = 0; i < 400; ++i) {
-            if (sh::detail::g_outstanding_bounded_calls.load() == want)
-                return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        return false;
+    using namespace std::chrono_literals;
+    const auto outstanding = [] {
+        return sh::detail::g_outstanding_bounded_calls.load();
     };
-    const int base = sh::detail::g_outstanding_bounded_calls.load();
-    // Completed: the slot is released.
-    auto done = sh::bounded_call_ex(std::chrono::seconds(5), [] { return 7; });
+    // The counter is shared by every bounded_call_ex in this test image, and an earlier case can
+    // return while its abandoned worker still holds a slot: the file_search driver's
+    // blocked-leg-factory case opens its gate as it ends, and its worker retires some time later.
+    // Sampled as a baseline, that slot retired DURING this case, so the exact counts here were off
+    // by one (the nightly's `1 == 2`; reproduced on most runs where that case ran first). Wait for
+    // the image to have no call outstanding instead: from zero, only this case's own calls move the
+    // counter. The bound is liveness only (spin_until scales it on sanitizer legs). A failure here
+    // means a slot taken before this case was not released within it, which is reported as that
+    // rather than as a miscount further down.
+    REQUIRE(yuzu::test::spin_until([&] { return outstanding() == 0; }, 10s));
+
+    // Completed: the slot is released. The worker releases it just after handing the value over,
+    // so the caller can briefly still read 1; wait for the release rather than sampling once.
+    auto done = sh::bounded_call_ex(5s, [] { return 7; });
     CHECK(done.status == sh::BoundedCallStatus::Completed);
-    CHECK(settled(base));
+    CHECK(yuzu::test::spin_until([&] { return outstanding() == 0; }, 10s));
+
     // Timed out: the caller returns, the worker still holds the slot, and RELEASES it when it ends.
-    auto slow = sh::bounded_call_ex(std::chrono::milliseconds(30), [] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    // The worker parks on a gate this case opens, so it can neither finish inside the caller's wait
+    // nor end before the count is read, however late either thread is scheduled (a fixed 400 ms
+    // sleep left both to the scheduler). The worker shares ownership of the gate, and open_gate
+    // opens it on every exit path (a failed REQUIRE included), so the worker is never left parked.
+    struct Gate {
+        std::mutex m;
+        std::condition_variable cv;
+        bool open = false;
+        void wait() {
+            std::unique_lock lk{m};
+            cv.wait(lk, [&] { return open; });
+        }
+        void release() {
+            {
+                std::lock_guard lk{m};
+                open = true;
+            }
+            cv.notify_all();
+        }
+    };
+    auto gate = std::make_shared<Gate>();
+    yuzu::test::ScopeExit open_gate{[&] { gate->release(); }};
+    auto slow = sh::bounded_call_ex(30ms, [gate] {
+        gate->wait();
         return 1;
     });
     CHECK(slow.status == sh::BoundedCallStatus::TimedOut);
-    CHECK(sh::detail::g_outstanding_bounded_calls.load() == base + 1); // still held by the worker
-    CHECK(settled(base));                                               // released by the worker
+    CHECK(outstanding() == 1); // held by the parked worker, not released as the caller returned
+    gate->release();
+    // Released by the worker as it ends.
+    CHECK(yuzu::test::spin_until([&] { return outstanding() == 0; }, 10s));
 }
 
 TEST_CASE("local_path: a symlink loop fails closed", "[shared][local_path]") {
