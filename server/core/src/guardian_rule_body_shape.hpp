@@ -224,7 +224,7 @@ struct RuleBodyRefusal {
 
     /// The remediation text of the REST 400: names the field, never a caller byte.
     [[nodiscard]] std::string remediation() const {
-        if (field == "scope_expr" && kind == RuleBodyRefusalKind::Value)
+        if (field == "scope_expr" && message == kRuleScopeExprInvalidText)
             return "use only attributes discover_scope_kinds lists, or omit scope_expr (or send "
                    "an empty string) for every agent of the os_target";
         if (field == "scope" && kind == RuleBodyRefusalKind::Unused)

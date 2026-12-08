@@ -16414,16 +16414,6 @@ McpServer::HandlerFn McpServer::build_handler(
                 // known one - same input class, different outcome).
                 std::optional<std::string> new_name, new_description, new_parent_id,
                     new_membership_type, new_scope_expression;
-                // A description, membership_type or scope_expression that fails its check is held
-                // here, not answered yet: one equal to the value the group already holds is let
-                // through (as on the REST twin), and that needs the stored group. The answer for a
-                // value that IS refused is the same whether or not the group resolves.
-                struct DeferredRefusal {
-                    std::string_view field;
-                    std::string text;
-                    bool too_large;
-                };
-                std::vector<DeferredRefusal> deferred_refusals;
                 if (args.contains("name")) {
                     if (!args["name"].is_string()) {
                         res.set_content(a4_error(kInvalidParams, "name must be a string"),
@@ -16445,11 +16435,9 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     new_description = args["description"].get<std::string>();
                     if (new_description->size() > kMgmtGroupDescriptionMaxLen) {
-                        deferred_refusals.push_back(
-                            {"description",
-                             std::format("description must be at most {} bytes",
-                                         kMgmtGroupDescriptionMaxLen),
-                             true});
+                        reject_field_too_large(std::format(
+                            "description must be at most {} bytes", kMgmtGroupDescriptionMaxLen));
+                        return;
                     }
                 }
                 if (args.contains("parent_id")) {
@@ -16473,8 +16461,10 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     new_membership_type = args["membership_type"].get<std::string>();
                     if (!mgmt_group_membership_type_ok(*new_membership_type)) {
-                        deferred_refusals.push_back(
-                            {"membership_type", std::string(kMgmtGroupMembershipTypeText), false});
+                        res.set_content(
+                            a4_error(kInvalidParams, kMgmtGroupMembershipTypeText),
+                            "application/json");
+                        return;
                     }
                 }
                 if (args.contains("scope_expression")) {
@@ -16485,22 +16475,13 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     new_scope_expression = args["scope_expression"].get<std::string>();
                     if (new_scope_expression->size() > kMgmtGroupScopeExprMaxLen) {
-                        deferred_refusals.push_back(
-                            {"scope_expression",
-                             std::format("scope_expression must be at most {} bytes",
-                                         kMgmtGroupScopeExprMaxLen),
-                             true});
+                        reject_field_too_large(
+                            std::format("scope_expression must be at most {} bytes",
+                                        kMgmtGroupScopeExprMaxLen));
+                        return;
                     }
                 }
                 if (!mgmt_store) {
-                    if (!deferred_refusals.empty()) {
-                        const auto& d = deferred_refusals.front();
-                        if (d.too_large)
-                            reject_field_too_large(d.text);
-                        else
-                            res.set_content(a4_error(kInvalidParams, d.text), "application/json");
-                        return;
-                    }
                     res.set_content(a4_error(kInternalError, "Management group store unavailable",
                                              "retry the request", /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
                                     "application/json");
@@ -16516,32 +16497,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     // through get_group_checked and answers a failed read as
                     // a store fault (503), only an authoritative absence as
                     // 404.
-                    if (!deferred_refusals.empty()) {
-                        const auto& d = deferred_refusals.front();
-                        if (d.too_large)
-                            reject_field_too_large(d.text);
-                        else
-                            res.set_content(a4_error(kInvalidParams, d.text), "application/json");
-                        return;
-                    }
                     mcp_audit("denied", "group not found");
                     res.set_content(a4_error(kInvalidParams, "group not found"), "application/json");
-                    return;
-                }
-
-                for (const auto& d : deferred_refusals) {
-                    const bool unchanged =
-                        (d.field == "description" && new_description == existing->description) ||
-                        (d.field == "membership_type" &&
-                         new_membership_type == existing->membership_type) ||
-                        (d.field == "scope_expression" &&
-                         new_scope_expression == existing->scope_expression);
-                    if (unchanged)
-                        continue;
-                    if (d.too_large)
-                        reject_field_too_large(d.text);
-                    else
-                        res.set_content(a4_error(kInvalidParams, d.text), "application/json");
                     return;
                 }
 
@@ -21440,11 +21397,13 @@ McpServer::HandlerFn McpServer::build_handler(
                 // Same fleet-wide-catalogue confinement gap as list_guardian_rules —
                 // a single rule isn't owned by any one IT service either, so this is
                 // a blanket deny, not a per-target scope check.
+                const std::string audit_rule_id =
+                    audit_token(::yuzu::server::guardian::capped_audit_target(rule_id));
                 if (deny_fleet_wide_service_scoped(
                         "guaranteed_state.rule.read", "GuaranteedState",
                         "Guaranteed State rule read denied to a service-scoped token (MCP "
                         "get_guardian_rule)",
-                        "service-scoped tokens may not read Guaranteed State rules", rule_id))
+                        "service-scoped tokens may not read Guaranteed State rules", audit_rule_id))
                     return;
                 if (!perm_fn(req, res, "GuaranteedState", "Read"))
                     return;
@@ -21516,11 +21475,13 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "application/json");
                     return;
                 }
+                const std::string audit_rule_id =
+                    audit_token(::yuzu::server::guardian::capped_audit_target(rule_id));
                 if (deny_fleet_wide_service_scoped(
                         "guaranteed_state.rule.update", "GuaranteedState",
                         "Guaranteed State rule update denied to a service-scoped token (MCP "
                         "update_guardian_rule)",
-                        "service-scoped tokens may not update Guaranteed State rules", rule_id))
+                        "service-scoped tokens may not update Guaranteed State rules", audit_rule_id))
                     return;
                 if (!perm_fn(req, res, "GuaranteedState", "Write"))
                     return;
@@ -21557,7 +21518,7 @@ McpServer::HandlerFn McpServer::build_handler(
                          &stored_strings)) {
                     (void)yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.rule.update", "denied", "GuaranteedState",
-                        rule_id, refusal->audit_detail());
+                        audit_rule_id, refusal->audit_detail());
                     // retry-hint-exempt: caller-input rejection, not a store fault.
                     res.set_content(error_response(id, kInvalidParams, std::string(refusal->message)),
                                     "application/json");
@@ -21582,7 +21543,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     args["enforcement_mode"].get<std::string>() != existing_rule.enforcement_mode) {
                     (void)yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.rule.update", "denied",
-                        "GuaranteedState", rule_id, "attempt to change immutable enforcement_mode");
+                        "GuaranteedState", audit_rule_id, "attempt to change immutable enforcement_mode");
                     // retry-hint-exempt: immutable-field validation, not a store fault.
                     res.set_content(
                         error_response(id, kInvalidParams,
@@ -21616,7 +21577,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (spec.error) {
                     (void)yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.rule.update", "denied",
-                        "GuaranteedState", rule_id, spec.error->message);
+                        "GuaranteedState", audit_rule_id, spec.error->message);
                     // retry-hint-exempt: authoring validation failure, not a store fault.
                     res.set_content(error_response(id, kInvalidParams, spec.error->message),
                                     "application/json");
@@ -21638,7 +21599,7 @@ McpServer::HandlerFn McpServer::build_handler(
                             !why.empty()) {
                             (void)yuzu::server::detail::try_persist_audit(
                                 audit_fn, req, "guaranteed_state.rule.update", "denied",
-                                "GuaranteedState", rule_id, "enforce on denylisted target");
+                                "GuaranteedState", audit_rule_id, "enforce on denylisted target");
                             // retry-hint-exempt: policy-denylist validation, not a store fault.
                             res.set_content(
                                 error_response(
@@ -21663,7 +21624,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                      ::yuzu::log_key_token(result.error()));
                         const bool fault_audit_ok = yuzu::server::detail::try_persist_audit(
                             audit_fn, req, "guaranteed_state.rule.update", "failure",
-                            "GuaranteedState", rule_id, std::string(kGuardianTokenStoreError));
+                            "GuaranteedState", audit_rule_id, std::string(kGuardianTokenStoreError));
                         res.set_content(a4_error(kInternalError, "Guardian rule store unavailable",
                                                  "retry shortly", mcp::kMcpStoreFaultRetryMs, {},
                                                  fault_audit_ok),
@@ -21673,7 +21634,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     const bool update_conflict = is_conflict_error(result.error());
                     (void)yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.rule.update",
-                        update_conflict ? "failure" : "denied", "GuaranteedState", rule_id,
+                        update_conflict ? "failure" : "denied", "GuaranteedState", audit_rule_id,
                         update_conflict ? std::string(kGuardianTokenConflict) : result.error());
                     // retry-hint-exempt: a conflict (a duplicate name, or the rule changed since
                     // it was read) or a store-side validation error. Repeating the SAME call
@@ -21689,7 +21650,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 const bool audit_ok = yuzu::server::detail::try_persist_audit(
                     audit_fn, req, "guaranteed_state.rule.update", "success", "GuaranteedState",
-                    rule_id, updated.name);
+                    audit_rule_id, updated.name);
                 JObj payload;
                 payload.add("updated", true)
                     .add("rule_id", rule_id)
@@ -21718,11 +21679,13 @@ McpServer::HandlerFn McpServer::build_handler(
                 // PR2 Gate 4 consistency-B1 (rest_api_v1.cpp): Guardian rule DELETE
                 // is equally destructive to UPDATE — gating both the same way keeps
                 // a hijacked session from removing auto-remediation policy.
+                const std::string audit_rule_id =
+                    audit_token(::yuzu::server::guardian::capped_audit_target(rule_id));
                 if (deny_fleet_wide_service_scoped(
                         "guaranteed_state.rule.delete", "GuaranteedState",
                         "Guaranteed State rule delete denied to a service-scoped token (MCP "
                         "delete_guardian_rule)",
-                        "service-scoped tokens may not delete Guaranteed State rules", rule_id))
+                        "service-scoped tokens may not delete Guaranteed State rules", audit_rule_id))
                     return;
                 if (!perm_fn(req, res, "GuaranteedState", "Delete"))
                     return;
@@ -21768,7 +21731,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                      ::yuzu::log_key_token(result.error()));
                         const bool fault_audit_ok = yuzu::server::detail::try_persist_audit(
                             audit_fn, req, "guaranteed_state.rule.delete", "failure",
-                            "GuaranteedState", rule_id, std::string(kGuardianTokenStoreError));
+                            "GuaranteedState", audit_rule_id, std::string(kGuardianTokenStoreError));
                         res.set_content(a4_error(kInternalError, "Guardian rule store unavailable",
                                                  "retry shortly", mcp::kMcpStoreFaultRetryMs, {},
                                                  fault_audit_ok),
@@ -21777,7 +21740,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     (void)yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.rule.delete", "denied",
-                        "GuaranteedState", rule_id, result.error());
+                        "GuaranteedState", audit_rule_id, result.error());
                     // retry-hint-exempt: the only other answer is `not found` (the rule is not
                     // there), a client-input error; a store fault is answered above.
                     res.set_content(error_response(id, kInvalidParams, result.error()),
@@ -21786,7 +21749,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 const bool audit_ok = yuzu::server::detail::try_persist_audit(
                     audit_fn, req, "guaranteed_state.rule.delete", "success", "GuaranteedState",
-                    rule_id, "");
+                    audit_rule_id, "");
                 JObj payload;
                 payload.add("deleted", true).add("rule_id", rule_id);
                 if (!audit_ok)

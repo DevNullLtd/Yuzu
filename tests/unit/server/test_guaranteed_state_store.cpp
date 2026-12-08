@@ -1230,13 +1230,17 @@ TEST_CASE("GuaranteedStateStore: the SQL push-size probe agrees with rule_push_c
         return t;
     };
     auto edge = make_rule("edge-1", "edge-name-1");
-    std::size_t fit = 0;
-    for (std::size_t n = 1; n < 200000; ++n) {
-        edge.spec_json = text_of(n);
+    // The largest n whose cost still fits (the cost never decreases as n grows): binary search.
+    std::size_t lo = 0, hi = 200000;
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo + 1) / 2;
+        edge.spec_json = text_of(mid);
         if (rule_push_cost_bytes(edge) > room)
-            break;
-        fit = n;
+            hi = mid - 1;
+        else
+            lo = mid;
     }
+    const std::size_t fit = lo;
     REQUIRE(fit > 0);
     // One byte more of spec is over the limit: refused, and nothing stored.
     auto over = make_rule("edge-2", "edge-name-2"); // same id and name lengths as `edge`

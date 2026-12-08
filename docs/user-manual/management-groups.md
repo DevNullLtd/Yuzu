@@ -557,7 +557,7 @@ Two gauges are exposed on the `/metrics` endpoint, refreshed on every scrape:
 | Root group ID | `000000000000` -- auto-created on startup, cannot be deleted or re-parented |
 | Maximum hierarchy depth | A group's own chain is at most 5 groups (a top-level group and 4 levels below it), for create and for re-parenting; re-parenting does not check the moved group's subtree |
 | Cycle detection | Re-parenting a group under one of its own descendants is rejected |
-| Membership types | `static`, `dynamic`. A write that carries any other value, the empty string included, is refused with `400` on REST and `-32602` on MCP and in the Settings form; a group already holding another value is read as static and stays editable by a request that omits the field, or on REST and MCP sends the stored value back unchanged (the Settings form checks the value it sends) |
+| Membership types | `static`, `dynamic`. A write that carries any other value, the empty string included, is refused with `400` on REST and `-32602` on MCP and in the Settings form; a group already holding another value is read as static and stays editable by a request that omits the field, or, on REST only, sends the stored value back unchanged (an MCP group update is refused by the tool's input schema before the handler runs; the Settings form has no group update) |
 | Delegatable roles | Only `Operator` and `Viewer` can be delegated via the roles API |
 | Cascade delete | Deleting a group cascade-deletes all children, memberships, and role assignments, and writes one `management_group.role_cascade_removed` audit row per role assignment |
 | Dynamic scope syntax | Same as the scope engine (see `docs/yaml-dsl-spec.md` section on scope expressions) |

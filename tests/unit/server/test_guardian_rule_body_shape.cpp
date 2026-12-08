@@ -480,7 +480,8 @@ TEST_CASE("Guardian rule body: a member equal to the stored value skips the valu
     }
     // The type check is never skipped, and neither is the NUL check.
     CHECK(check_rule_body(nlohmann::json{{"severity", 5}}, RuleBodyMode::Update, {}, &stored));
-    const StoredRuleStrings nul_stored{std::string("a\0b", 3), "", "", "", ""};
+    const std::string nul_name("a\0b", 3); // named, so the stored view below does not dangle
+    const StoredRuleStrings nul_stored{nul_name, "", "", "", ""};
     CHECK(check_rule_body(nlohmann::json{{"name", std::string("a\0b", 3)}}, RuleBodyMode::Update,
                           {}, &nul_stored));
 }
