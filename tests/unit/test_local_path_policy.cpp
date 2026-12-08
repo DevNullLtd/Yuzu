@@ -685,10 +685,10 @@ TEST_CASE("bounded_wait: a helper slot is released by the worker, completed or t
         return sh::detail::g_outstanding_bounded_calls.load();
     };
     // The counter is shared by every bounded_call_ex in this test image, and an earlier case can
-    // return while its abandoned worker still holds a slot: the file_search driver's
-    // blocked-leg-factory case opens its gate as it ends, and its worker retires some time later.
-    // Sampled as a baseline, that slot retired DURING this case, so the exact counts here were off
-    // by one (the nightly's `1 == 2`; reproduced on most runs where that case ran first). Wait for
+    // return while its abandoned worker still holds a slot (the file_search driver's
+    // blocked-leg-factory case did, until it learned to wait for its worker: #9979). Sampled as a
+    // baseline, such a slot retired DURING this case, so the exact counts here were off by one
+    // (the nightly's `1 == 2`; reproduced on most runs where that case ran first). Wait for
     // the image to have no call outstanding instead: from zero, only this case's own calls move the
     // counter. The bound is liveness only (spin_until scales it on sanitizer legs). A failure here
     // means a slot taken before this case was not released within it, which is reported as that
