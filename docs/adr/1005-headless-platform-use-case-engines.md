@@ -2665,16 +2665,23 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      job on that role; anyone else asks for an approval, a different person
      approves it, and the creator spends it in the request that creates the job.
      The routed invariant is "REST and MCP, or a recorded ledger exception", so
-     the absent tools are recorded rather than left implicit. The owner ruled the
-     exception and its revisit date on 2026-12-08.
-     - **A dated exception, tracked by #8532.** The three v1-keyed rows
+     the absent tools are recorded rather than left implicit. The exception and
+     its revisit date were ruled for this change on 2026-12-08, and this entry
+     records that ruling.
+     - **A dated exception.** The three v1-keyed rows
        `post.api-v1-file-search-jobs`, `get.api-v1-file-search-jobs-param` and
        `post.api-v1-file-search-jobs-param-cancel` in
        `scripts/ci/api-parity/executions.json` read
        `exception:#8532 revisit:2027-01-31`, are pinned in
        `STRICT_EXCEPTION_PINS`, and count untwinned, which is why
-       `BASELINE_UNTWINNED` rose by three (196 to 199). The rows are retired, and
-       the baseline lowered, when the tools land. A tool reuses the same
+       `BASELINE_UNTWINNED` rose by three (196 to 199). The gate's strict row
+       shape needs an issue number and no issue tracks these tools yet:
+       #8532 (the MCP `list_pending_approvals` continuation marker) is named only
+       to satisfy that shape and does not track them. The tracker is filed once
+       this change is on dev; the three rows, their three pins, the baseline
+       comment in `check-api-parity.py`, this entry and the parity ledger
+       paragraph then take its number in one docs-only change. The rows are
+       retired, and the baseline lowered, when the tools land. A tool reuses the same
        `FileSearchJobRunner` entry points (`create`, `precheck`, `cancel` and
        `view`), so the gate, the approval flow and the audit rows are specified
        once, and it refuses an engine principal before it starts a job.
