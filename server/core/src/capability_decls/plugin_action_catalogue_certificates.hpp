@@ -15,7 +15,7 @@
 /// `list` and `details` read one store or keychain; `discover` reads every store, keychain and trust
 /// directory of the device (ADR-3010); `protocols` reads the protocol and certificate-binding configuration of
 /// the device (ADR-3010); `scan` reads the files and keystores at the places a certificate is
-/// likely to be left (ADR-3010), and is the one read here that is gated: it opens many files an operator never
+/// likely to be left (ADR-3010), and is gated, as `walk` below is: it opens many files an operator never
 /// named, so a dispatch needs an administrator or an approval; it takes one keystore password by reference
 /// (`keystore_secret_ref`, ADR-3011), and a dispatch that names the reference is judged under PluginSecret:Read;
 /// `walk` reads every local disk after those places (ADR-3010 D12), gated the same way, takes no secret, and is the

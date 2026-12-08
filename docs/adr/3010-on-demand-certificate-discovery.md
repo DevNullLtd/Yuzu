@@ -90,7 +90,7 @@ certificate's own bytes, which the `bytes` rows return whole. **Never stored:** 
 option value, and a known_hosts host name, salt or hash (a known_hosts line gives a hashed-or-plain flag and a host
 count only, and an `authorized_keys` line gives option names only); GnuPG's ownertrust, validity, user id flags and
 keyring-use timestamps (a keybox is read for its keyblocks only, so its privacy is that of an OpenPGP keyring: the
-user ids come from the keyblock's user id packets). Per-user SSH and OpenPGP files are read only by `scan`: the dedicated
+user ids come from the keyblock's user id packets). Per-user SSH and OpenPGP files are read only by `scan` and by `walk` (D12): the dedicated
 roots of a Linux user's home read them, and every root of every OS reads a `.ssh` or `.gnupg` directory it meets under the
 owner rule below (D10a); `discover` reads the machine's SSH directory and the system keyrings (D5).
 
