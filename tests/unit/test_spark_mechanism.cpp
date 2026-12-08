@@ -30,6 +30,7 @@
 #include <cstdio> // std::fputs - the T6 child process reports its own deadlock detection
 #include <deque>  // ScriptedNameHook (Registry R2): the per-subkey answer FIFO
 #include <functional>
+#include <future>
 #include <iterator> // std::istreambuf_iterator - the T6 parent reads its child's captured output
 #include <limits>   // numeric_limits - the clamp helper bounds (#7836)
 #include <map>
@@ -22462,6 +22463,70 @@ TEST_CASE("File spark (real mechanism): the confirming check after an arm stages
     CHECK(rig.fired() == fired0); // no change from the settled baseline
     CHECK(d.sentinel_verify_launched == 1);
     CHECK(rig.faulted() == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a verification launch that fails to start is counted as "
+          "launch_failed and not as refused (#7658)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Rig rig("launch_failed", f2_controls());
+    rig.settle();
+    const auto before = file_verify_stats(*rig.raw);
+    REQUIRE(before.verify_launch_failed_total == 0);
+    // The verification lane now answers every launch LaunchFailed (a worker thread that could
+    // not start), and the periodic check is due every 20 ms, so a launch is attempted at once.
+    auto ctl = f2_controls();
+    ctl.path_verify_interval = 20ms;
+    ctl.verify_lane_fail_launch = true;
+    REQUIRE(set_file_test_controls_for_test(*rig.raw, std::move(ctl)));
+    REQUIRE(eventually([&] { return rig.d().verify_launch_failed >= 1; }, kDeafBound));
+    const auto after = file_verify_stats(*rig.raw);
+    CHECK(after.verify_launch_failed_total >= 1);
+    // The failed launch is not the lane's cap refusal, and no launch started, so the periodic
+    // witness did not move either.
+    CHECK(after.verify_refused_total == before.verify_refused_total);
+    CHECK(after.verify_launched_total == before.verify_launched_total);
+    // A later control call clears the sticky failure, so the rig tears down on a healthy lane.
+    auto clear = f2_controls();
+    REQUIRE(set_file_test_controls_for_test(*rig.raw, std::move(clear)));
+}
+
+TEST_CASE("File spark (real mechanism): a confirming check whose watch is removed before its "
+          "reconcile is still counted in the class it was staged for (#7658)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // The launch returns, then the watch is removed while the pass is held off-lock, then the
+    // pass reconciles. The class counted is the one recorded at staging (a sentinel-debt check),
+    // so the periodic witness stays 0. Counting by the live watch would see no watch and book
+    // the launch as periodic.
+    F2Tree tree("stale_class");
+    Collector got;
+    SparkEngine engine;
+    auto gate = std::make_shared<F2Gate>();
+    gate->park.store(true, std::memory_order_release);
+    F2GateRelease release_at_exit{gate};
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    auto ctl = f2_controls();
+    ctl.verify_launch_hook = [gate] { gate->wait_if_parking(); };
+    REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    auto consumer = engine.register_consumer("c", got.handler());
+    REQUIRE(consumer.has_value());
+    auto sub = engine.arm(*consumer, file_spec(tree.file.string()));
+    REQUIRE(sub.has_value());
+    engine.start();
+    // The establishment's confirming check launched and the pass is held before it reconciles.
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    // Remove the watch from another thread (the run thread is parked off-lock), bounded so a
+    // blocked disarm fails the case instead of hanging it.
+    auto removed = std::async(std::launch::async, [&] { engine.disarm(*sub); });
+    const bool disarmed = removed.wait_for(kDeafBound) == std::future_status::ready;
+    gate->release();
+    REQUIRE(disarmed);
+    REQUIRE(eventually(
+        [&] { return f2_counters(*raw).sentinel_verify_launched >= 1; }, kDeafBound));
+    CHECK(f2_counters(*raw).verify_launched == 0);
+    CHECK(file_verify_stats(*raw).verify_launched_total == 0);
+    engine.stop();
 }
 
 TEST_CASE("File spark (real mechanism): with the periodic check off an armed parent watch runs "

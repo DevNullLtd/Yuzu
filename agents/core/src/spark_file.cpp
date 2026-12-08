@@ -1798,6 +1798,14 @@ public:
                 std::make_shared<const std::function<void()>>(std::move(c.emit_bookkeeping_hook));
         else
             test_emit_bookkeeping_hook_.reset();
+        if (c.verify_launch_hook)
+            test_verify_launch_hook_ =
+                std::make_shared<const std::function<void()>>(std::move(c.verify_launch_hook));
+        else
+            test_verify_launch_hook_.reset();
+        // Assigned on every control call (sticky until a later call clears it): the lane then
+        // answers every verification launch LaunchFailed (#7658).
+        verify_lane_.set_fail_launch_for_test(c.verify_lane_fail_launch);
         // Both of the following are read only under mu_ (route_noop_rearm /
         // process_completion_locked run exclusively on run()'s owner thread,
         // which always holds mu_) and only ever written here, also under
@@ -4959,15 +4967,21 @@ private:
     /// Off-lock half of a pass: launches, then dispatch in recorded order.
     void run_off_lock(FilePassWork& work) {
         bool had_probe_launches = false; // discovery probes only: the test hook below models a probe
+        bool had_verify_launches = false;
         for (auto& pl : work.probe_launches) {
             if (!pl.verify && !pl.rearm)
                 had_probe_launches = true;
+            if (pl.verify)
+                had_verify_launches = true;
             auto lr = (pl.rearm ? rearm_lane_ : pl.verify ? verify_lane_ : probe_lane_)
                           .launch(std::move(*pl.job));
             pl.job.reset();
             pl.status = lr.status;
             pl.call = std::move(lr.call);
         }
+        if (had_verify_launches && test_verify_launch_hook_ && *test_verify_launch_hook_)
+            (*test_verify_launch_hook_)(); // test seam (#7658): holds a launched verification
+                                           // before its reconcile
         if (had_probe_launches && test_emit_bookkeeping_hook_ && *test_emit_bookkeeping_hook_)
             (*test_emit_bookkeeping_hook_)(); // test seam (mirrors PR #4225's fix): models an
                                               // allocation failure landing right after a probe in
@@ -6112,6 +6126,7 @@ private:
 
     std::shared_ptr<const std::function<void(std::wstring_view)>> probe_hook_; ///< test seam
     std::shared_ptr<const std::function<void()>> test_emit_bookkeeping_hook_;  ///< test seam
+    std::shared_ptr<const std::function<void()>> test_verify_launch_hook_;     ///< test seam (#7658)
     /// test seam; read/written only under mu_ (see apply_test_controls's comment).
     std::function<bool(std::wstring_view)> ancestor_rearm_fail_hook_;
     std::function<void(std::wstring_view)> completion_hook_; ///< test seam; only under mu_

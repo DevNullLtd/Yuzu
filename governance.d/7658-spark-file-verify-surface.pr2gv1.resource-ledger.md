@@ -29,7 +29,7 @@ Every row runs inside the existing `AgentHealthStore::recompute_metrics` pass un
 ## Rulings and decisions (owner Dave)
 
 - Shape A (one PR) replaced the earlier two-PR split; the Registry set and its chain counters are PR 3. Provenance: Dave, QW answer "One PR, Shape A (Recommended)", 2026-12-08.
-- W9 and W8b (the two Windows cases that would show launch-class attribution) are SKIPPED. Provenance: Dave, QW answer "Skip both for 2a (Recommended)", 2026-12-08. The attribution fix in commit 3 therefore has no behaviour test.
+- W9 and W8b (the two Windows cases that would show launch-class attribution) were SKIPPED at first (Dave, QW answer "Skip both for 2a (Recommended)", 2026-12-08). After the external adversarial review Dave said "yes, fix these" (2026-12-08) and an equivalent case was added, with two test-only controls; it is uncompiled.
 - The shared helper uses neutral names (`SparkCountRow`, `classify_spark_witness`, `tally_spark_count_rows`, `SparkCountOsBucket<N>`, `publish_spark_count_set`) instead of plan v3's names, so PR 3 can add a Registry set. SPARK CHAOS accepted this.
 - Gate 7 fixed the publisher order (up-1 / sre6-2) in this PR; the Guardian trio keeps its order.
 - `docs/spark-flip-gate.md` is deliberately not edited; its stale passages go in the PR body.
@@ -37,7 +37,7 @@ Every row runs inside the existing `AgentHealthStore::recompute_metrics` pass un
 ## Not verified
 
 - `agents/core/src/spark_file.cpp` and the edited cases in `tests/unit/test_spark_mechanism.cpp` are Windows-only and have NEVER been compiled. Windows CI is the first compile.
-- No test drives a non-zero `verify_launch_failed`.
+- Two Windows cases added after the external adversarial review (a non-zero `verify_launch_failed`, and a launch whose watch is removed before its reconcile counted in the class it was staged for) use two new test-only controls on `FileMechanismTestControls` (`verify_lane_fail_launch`, `verify_launch_hook`); they and the cases are Windows-only and have never been compiled or run.
 - The gateway `heartbeat_tags.eterm` fixture edit is not parsed by any CI job.
 - No `/test`, no rig, no full meson suite. Linux checks run: `yuzu_server_tests "[spark],[file_verify]"` (37 cases), the 30-test lexical gate, the HELP-ASCII check, `test_issue_docs.py` and the changelog lint.
 - Windows-only P0 checklist for the PR body: build of both Windows files; latch at the first committed registration and six zeros, `nullopt` before; latch then all watches removed then `stop()`, counters persist and `stats()` takes no lock; a stalled worker ships frozen counters; a staged-then-removed parent-folder launch counts in the sentinel class; launch failure and rejection accounting; the 1e9 saturation boundary.
@@ -46,6 +46,6 @@ Every row runs inside the existing `AgentHealthStore::recompute_metrics` pass un
 
 No CRITICAL or HIGH from any agent. Fixed in the Gate 7 commits unless noted.
 
-- MEDIUM: qe-1 (emitter rows not value-distinguished) fixed; up-1 / sre6-2 (publisher not scrape-atomic, `_reporting` could appear without counts) fixed by reorder, comment and a throw-injection test; cpps-3 (launch-class attribution untested) accepted residual by the W9/W8b ruling; bci-1 (drift gate not on a docs-only CI path) NOT fixed here, needs a `docs-lint.yml` edit, follow-up.
+- MEDIUM: qe-1 (emitter rows not value-distinguished) fixed; up-1 / sre6-2 (publisher not scrape-atomic, `_reporting` could appear without counts) fixed by reorder, comment and a throw-injection test; cpps-3 (launch-class attribution untested) fixed after the external review with an uncompiled Windows case; bci-1 (drift gate not on a docs-only CI path) fixed after the external review: the three Spark lexical gates now run in `docs-lint-wiring-tripwires`.
 - LOW and INFO wording and truth fixes: doc-1/cppx-1, doc-2/cppx-2, ca-1, ca-2, ca-3, sre-1, sec-2, er-1, er-2, er-3, er-4, co-1, doc-3/qe-5/ca-7, doc-4/cppx-3/arch-5, cpps-1, ca-5, qe-3, hp-2, cppx-4, cppx-5, and the two 101-column lines. co-2 (name the reachability reproducer) goes in the PR body: `grep -n 'prefer_spark=\*/' agents/core/src/agent.cpp` plus the single production `arm` caller.
-- Follow-ups, none filed (needs Dave's go): an atomic batch API on `MetricsRegistry` and aligning the Guardian trio; alert `YuzuFleetHealthSweepStalled`; PR 3 friction (arch-1..3); gateway 512-tag headroom (gw-2); wiring the three sibling lexical gates into a `docs-lint.yml` shard.
+- Follow-ups, none filed (needs Dave's go): an atomic batch API on `MetricsRegistry` and aligning the Guardian trio; alert `YuzuFleetHealthSweepStalled`; PR 3 friction (arch-1..3); gateway 512-tag headroom (gw-2); 

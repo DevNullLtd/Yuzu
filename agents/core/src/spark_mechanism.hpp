@@ -646,6 +646,18 @@ struct FileMechanismTestControls {
     /// only when a launch was actually staged, so a test can arm it once, up
     /// front, with no timing race against run()'s own cadence. Null clears it.
     std::function<void()> emit_bookkeeping_hook;
+    /// Runs on run()'s own worker thread inside run_off_lock(), off-lock, on any pass that
+    /// launched at least one identity VERIFICATION, right after the launch loop and before the
+    /// pass is published (#7658). Parking here holds a launched verification between its launch
+    /// and its reconcile, so a test can remove or restage the watch in that window and observe
+    /// which launch class the reconcile counts. Set it with the FIRST control call, before
+    /// engine.start(), like the other run-thread hooks. Null clears it.
+    std::function<void()> verify_launch_hook;
+    /// Every launch on the VERIFICATION lane answers LaunchFailed (a deterministic worker-thread
+    /// start failure, counted in `verify_launch_failed`; the lane's cap rejection, counted in
+    /// `verify_refused`, is the separate `verify_lane_cap` control). Assigned (not "leave
+    /// unchanged") on every control call, so a later call clears it (#7658).
+    bool verify_lane_fail_launch{false};
     /// Runs on run()'s own worker thread, under mu_, at the very top of
     /// route_noop_rearm() (an ancestor watch's fire -> reissue path) - BEFORE
     /// the real ReadDirectoryChangesW reissue - with the ancestor's own `dir`
