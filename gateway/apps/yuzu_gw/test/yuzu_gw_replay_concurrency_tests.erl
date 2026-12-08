@@ -13,8 +13,10 @@
 %%%     at most the replay cap of the register pool);
 %%%   - the upstream process walks the agents table in chunks of small pairs and
 %%%     never copies every stored RegisterRequest into its own heap (the workers
-%%%     read each request when they run); its reductions are printed for N and 4N
-%%%     agents as a linearity check.
+%%%     read each request when they run): the heap words it uses, sampled just
+%%%     after forced collections, stay under a bound well below one walk chunk
+%%%     of full requests. Its reductions are printed for N and 4N agents as a
+%%%     rough linearity check; they include those forced collections.
 %%%
 %%% Real: yuzu_gw_registry (its agents table is what is walked). Mocked:
 %%% yuzu_grpc_client:unary/5 (latency and an in-flight count kept in an ETS
