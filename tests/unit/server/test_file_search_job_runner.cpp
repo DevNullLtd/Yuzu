@@ -479,6 +479,7 @@ TEST_CASE("FileSearchJobRunner create refuses in order: targets, entitlement, co
                 return visibility;
             },
         .audit = audit_log.sink(),
+        .arming_check = permits,
     }};
     const auto refusal = [&](std::vector<std::string> ids, bool confirm) {
         const auto made = runner.create(spec(), std::move(ids), confirm, "alice");
