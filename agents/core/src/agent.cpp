@@ -3760,7 +3760,9 @@ public:
                             // silent zero-reporting. Counters ship SPARSELY (only when >0):
                             // fleet-scale, and every counter is 0 at rung 1 (no consumer
                             // armed), so a quiescent agent ships just the two always-present
-                            // capability keys.
+                            // capability keys, except the closed verification sets (#7658),
+                            // which ship every row including 0 while their mechanism is
+                            // engaged.
                             //
                             // The FOUR postures are DISTINGUISHABLE on the wire (see
                             // spark_heartbeat.hpp): RUNNING reports spark_running=1; FAILED and
@@ -3814,9 +3816,12 @@ public:
                                     emit_spark_absent_tags(tags, /*disabled=*/false);
                                 }
                             } catch (...) {
-                                // Best-effort telemetry: drop this beat's spark tags rather
-                                // than kill the agent. The server reads the absence as
-                                // "did not report", never as 0.
+                                // Best-effort telemetry: do not kill the agent over it. Tags
+                                // written before the throw stay in the map for this beat (there
+                                // is no rollback), so a beat can carry a partial set, which the
+                                // server counts as rejected rather than as a report; a beat
+                                // that threw before writing anything reads as "did not report",
+                                // never as 0.
                             }
 
                             // PR 10: attach pushed fleet snapshot if the

@@ -3498,6 +3498,101 @@ The shipped rule is `YuzuRbacReadDegraded` in `docs/prometheus/yuzu-alerts.yml`.
 
 A1's enforcement-state changes are covered by the separate, threshold-free `YuzuRbacEnforcementChanged` rule (same file) — see `docs/user-manual/rbac.md` "Enabling RBAC" for the audit-row cross-reference it points at. A direction-aware companion, `YuzuRbacEnforcementDisabled` (warning severity), fires specifically when the gauge transitions to disabled — RBAC ships off by default, so a disable is the security-regression direction and gets louder treatment than a bare "something changed."
 
+### Spark File verification fleet gauges (#7658)
+
+Six heartbeat tags export the File mechanism's directory-identity verification counters: how many
+times the agent launched a periodic check, could not decide one, had a launch refused or fail to
+start, found a lost path whose read would not drain, or left a due check unlaunched. The server
+publishes each as a **count of agents** (those with a value above 0), not a fleet sum, in the same
+shape as the Guardian Spark fault counts above: the question an operator asks, "how many
+endpoints?", is the number published.
+
+**This is a diagnostic. Do not cite it as control evidence.** It does not show that a watch is
+armed, that a directory is checked, or that an endpoint is healthy, and nothing here is current:
+every count is "at least once since the agent process last started". The agent's own report is the
+only input and one agent can report any value. **No released agent sends these tags**: the File
+mechanism is not on the live path in any release, so on today's fleets every `os` shows the two
+meta gauges at `0` and no count series.
+
+**Who ships the tags.** An agent ships all six, **including `0`**, once its File mechanism has
+**accepted at least one watch registration since the agent process started**. That stays true after
+every File watch has been removed, and after a registration that was accepted and then failed
+later. An agent whose File mechanism has never accepted a registration ships none of them, and so
+does a legacy-path agent, a Spark path that failed to start, and an agent that predates the tags.
+Each of those is *not measured*, never a clean `0`.
+
+**What each agent contributes in a sweep.** The agent writes `yuzu.spark_file_verify_launched`, the
+presence tag, **last**, so a valid presence tag means the other five were written before it:
+
+| The agent's latest heartbeat carries | `..._spark_file_verify_reporting{os}` | `..._spark_file_verify_tag_rejected{os}` | Counts |
+|---|---|---|---|
+| none of the six tags | no change | no change | none (not measured, not rejected) |
+| all six, every value valid | +1 | no change | each value above 0 adds 1 to its count |
+| all six, a sibling value refused | +1 | +1 | the valid rows count, the refused row does not |
+| a tag absent, or the presence tag absent | no change | +1 | none |
+| the presence tag present but not exactly `0` or `1` | no change | +1 | none |
+
+The presence tag is a **latched witness**, exactly the one-byte value `0` or `1`; anything else is
+refused. Every other tag is a count: a refused value is non-numeric, empty, negative, longer than 10
+digits or above 1,000,000,000, dropped and never clamped. (The agent itself saturates a count at
+1,000,000,000, so a real agent never sends a refused value.) A count never exceeds
+`..._spark_file_verify_reporting` for the same `os`.
+
+**What a witness of `0` means.** `yuzu_fleet_agents_spark_file_verify_launched{os}` counts agents
+that have launched at least one **periodic** identity check since they started. It is a historical
+latch, not a health state, and it says nothing about now. A healthy agent can read `0` indefinitely
+and that is not a fault, for example because the periodic check is switched off, no watch is
+established yet, the first interval has not elapsed, or parent-directory-driven checks keep resetting
+the periodic timer. Parent-directory-driven checks are not counted in it. So the witness is at most
+`_reporting`, equality is not expected, and a gap between them is not a finding by itself.
+
+**What the counts do not see.** A `0` in `..._verify_refused`, `..._verify_launch_failed`,
+`..._path_lost_stuck` or `..._verify_starved` does not mean no watch is waiting for a check: a check
+that is running and hung is counted nowhere, and a parent-directory-driven check that is owed and not
+launched is counted nowhere. `..._verify_unverifiable` can precede a fault but a watch can fault
+while it stays 0, because parent-directory-driven undecided results share the same streak without
+being counted.
+
+| Metric | Type | Description |
+|---|---|---|
+| `yuzu_fleet_agents_spark_file_verify_launched{os}` | gauge | Agents that have launched at least one periodic File directory-identity check since the agent process started (`yuzu.spark_file_verify_launched` is `1`). A historical latch: not a health state, and `0` is not a fault. Counts only agents in `..._spark_file_verify_reporting` for the same `os`. Published every sweep, `0` included, for an `os` whose `_reporting` is above 0, and **absent** elsewhere. Per core replica (sum across replicas for a fleet total, never for an alert). No per-agent axis. No alert |
+| `yuzu_fleet_agents_spark_file_verify_unverifiable{os}` | gauge | Agents that had a periodic File directory-identity check fail to decide at least once, since that agent's last restart, not currently. Can precede a fault. Same population, publication and caveats as the row above. No alert |
+| `yuzu_fleet_agents_spark_file_verify_refused{os}` | gauge | Agents that had a File verification launch (periodic or parent-directory-driven) refused by a full verification lane at least once, since that agent's last restart. Expected `0`. Same population and publication. No alert |
+| `yuzu_fleet_agents_spark_file_verify_launch_failed{os}` | gauge | Agents that had a File verification launch fail to start a worker thread at least once, since that agent's last restart. The launch is retried. Same population and publication. No alert |
+| `yuzu_fleet_agents_spark_file_path_lost_stuck{os}` | gauge | Agents that had a watched directory lost whose cancelled read had not drained after 30 s at least once, since that agent's last restart. The watch stays faulted until the read drains. Same population and publication. No alert |
+| `yuzu_fleet_agents_spark_file_verify_starved{os}` | gauge | Agents that had a due periodic File directory-identity check not launched for three intervals at least once, since that agent's last restart. Same population and publication. No alert |
+| `yuzu_fleet_agents_spark_file_verify_reporting{os}` | gauge | Agents **of that OS** with a heartbeat in the last 90 s whose latest heartbeat carried a valid `yuzu.spark_file_verify_launched` tag (`0` or `1`) and the five other `yuzu.spark_file_*` verification tags: agents whose File mechanism has accepted at least one watch registration since the agent process started. Not the agents watching now and not the agents being checked. Published every sweep, `0` included, for each `os` with at least one agent heard from in the last 90 s, and absent for an `os` with none |
+| `yuzu_fleet_agents_spark_file_verify_tag_rejected{os}` | gauge | Agents **of that OS** whose latest heartbeat carried at least one of the six tags but not a valid complete set, or a value the server refused. Invalid, incomplete or out-of-contract telemetry, not proof of forgery. Zeros in the counts are a clean reading only where this is `0`, and `0` does not show that every expected agent reported. Published every sweep, `0` included, for each `os` seen |
+
+**Population and aging.** The per-`os` buckets are built from the current sweep only. An `os` with
+at least one agent heard from in the last 90 s publishes both meta gauges (`0` included) whether or
+not any of its agents carries the set; its six counts exist only while its `_reporting` is above
+`0`; and when the last fresh agent of an `os` ages out, **all eight series for that `os` disappear**
+at the next sweep, with no stale label and no trailing `0`. The `os` label is normalised from an
+agent-controlled tag and bounded to five values; it is not an authenticated OS identity. A sweep that
+throws part-way leaves these families half-published, which is why
+`yuzu_fleet_health_sweep_last_success_timestamp_seconds` is the "rollup is current" signal.
+
+**Versions.** The tags travel in the whole-tag-map heartbeat, so the set is complete or absent per
+beat. A server older than this change ignores the tags; an agent older than this change sends none,
+so either way the fleet reads as not measured. There is no agent-upgrade effect today because no
+released agent has a File mechanism on the live path.
+
+**No alert reads these, and why.** A count latches since each agent's last restart and never
+resolves on its own, one agent can self-report it, and the family is unreachable on a released fleet.
+`YuzuSparkFileMechanismInert` already covers a File mechanism that cannot serve. In particular
+"witness below reporting" is not an alert candidate, and a rule on `_tag_rejected > 0` stays a graph
+because one agent can forge it.
+
+**Canary (rig only; no released agent can show it).** On a rig-patched binary, read `os="windows"`:
+`_reporting` is the number of agents whose File mechanism has committed at least one watch
+registration since their process started (compare it with agents handed a File rule at any time
+since their last restart, not agents with File rules now); `_tag_rejected` is `0` in a clean reading,
+which is necessary and not sufficient; `..._verify_launched` is at most `_reporting`; the counts in
+`..._verify_refused`, `..._verify_launch_failed`, `..._path_lost_stuck` and `..._verify_starved` are
+`0` in a clean reading, and `..._verify_unverifiable` above `0` needs an explanation. Counts latch
+until the agent restarts, so claim no fleet evidence from a rig run.
+
 ## Useful PromQL queries
 
 ### Fleet overview
@@ -3634,6 +3729,12 @@ two rows are new in rung 9c PR-3, and the rows after them were added by #5403, #
 | `yuzu.guardian_tombstones_released_by_reaper` | Retained tombstones (dead, never-started Arm claims that still hold their rule-to-key index entry) the expiry reaper released and popped (#5404). **Sparse**; cumulative. | Expected permanently 0 in production (a tombstone needs a failed index release, which cannot happen outside a test seam). A nonzero value would record a release that failed earlier and was recovered. |
 | `yuzu.guardian_claim_index_release_failures` | Claim index releases that threw and were contained, counted per attempt (#5404). **Sparse**; cumulative. | Defence-in-depth containment: expected permanently 0 in production (the release cannot fail; only a test seam can make it throw). A nonzero value would mean a release failed; the claim keeps its mapping for the next attempt. |
 | `yuzu.guardian_claim_drain_failures` | Claim bookkeeping steps that threw and were contained (#5404). **Sparse**; cumulative. | Nonzero means inspect the agent log. |
+| `yuzu.spark_file_verify_launched` | A **latched witness**, exactly `0` or `1` (#7658): `1` once the agent has launched at least one periodic File directory-identity check since the process started. **Presence-gated**: all six `yuzu.spark_file_*` verification tags ship together, **including `0`**, once the File mechanism has accepted at least one watch registration since the agent started, and none ship before. This is the **presence tag**: the agent writes it last, and the server counts an agent only if all six are present and this one is exactly `0` or `1`. | The server counts agents with `1` (`yuzu_fleet_agents_spark_file_verify_launched{os}`, see "Spark File verification fleet gauges"). `0` is not a fault and can last indefinitely on a healthy agent. A diagnostic, not control evidence. |
+| `yuzu.spark_file_verify_unverifiable` | Periodic File identity checks that failed to decide (open refused, identity unavailable, or the worker threw). Cumulative for the agent process, saturated at 1,000,000,000, shipped with the set above. | Counted as agents above 0 (`yuzu_fleet_agents_spark_file_verify_unverifiable{os}`). Three undecided results in a row on one watch fault it. |
+| `yuzu.spark_file_verify_refused` | File verification launches refused by a full verification lane. Cumulative, saturated, shipped with the set. | Counted as agents above 0. Expected 0. |
+| `yuzu.spark_file_verify_launch_failed` | File verification launches that failed to start a worker thread. Cumulative, saturated, shipped with the set. | Counted as agents above 0. The launch is retried. |
+| `yuzu.spark_file_path_lost_stuck` | Watched directories lost whose cancelled read had not drained after 30 s. Cumulative, saturated, shipped with the set. | Counted as agents above 0. The watch stays faulted until the read drains. |
+| `yuzu.spark_file_verify_starved` | Due periodic File identity checks not launched for three intervals. Cumulative, saturated, shipped with the set. | Counted as agents above 0. |
 | `yuzu.guardian_retained_tombstones` | Dead Queued Arm claims that still hold their rule-to-key index entry, a **current** count (#5404). **Sparse**: omitted at 0. | Expected permanently 0 in production (it needs a failed index release, which cannot happen outside a test seam). Computed by an O(claims) scan once per heartbeat. |
 | `yuzu.guardian_detach_sweep_left_residue` | Detaches whose last-on-key sweep left the claim queue non-empty and took the synchronous residue fallback (#5404). **Sparse**; cumulative. | An accepted, counted outcome that runs the backend disarm under the runtime's registry lock (a hang there also stalls the heartbeat thread, so the agent goes stale); also counted in `yuzu.guardian_detach_claim_failures`. |
 | `yuzu.guardian_detach_claim_failures` | Detaches that could not hand the subscription to a Disarm claim and took the counted rollback or last resort (#5404). **Sparse**; cumulative. | Nonzero means inspect. |
