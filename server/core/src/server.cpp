@@ -303,6 +303,7 @@
 #include "clock_drift_monitor.hpp" // HA WS-1/1a — backward wall-clock drift detector (ADR-2002 §4)
 #include "session_store.hpp"       // HA WS-1/1a — durable operator sessions (ADR-2002 §4)
 #include "preflight_runner.hpp"
+#include "file_search_job_routes.hpp" // POST/GET /api/v1/file-search/jobs: create (approval mint and spend), status, cancel
 #include "file_search_job_runner.hpp"
 #include "file_search_job_store.hpp"
 #include "forensics_visibility_stored.hpp" // the file search job tick's creator check
@@ -26517,6 +26518,44 @@ private:
                     .metrics = &metrics_,
                     // The legacy /api/command's command.dispatched event.
                     .emit_event_fn = emit_event_fn,
+                });
+        }
+
+        // The file search job routes (POST /api/v1/file-search/jobs, GET .../jobs/{id}, POST
+        // .../jobs/{id}/cancel). The runner owns every authority; the routes ask it through the
+        // ports `make_ports` binds, the one place that mints and spends an approval. The runner is
+        // built above, before this registration, and `web_server_->stop()` runs before the runner
+        // and the approval manager are reset (the stop sequence), so no handler outlives either.
+        {
+            HttplibRouteSink file_search_job_sink{*web_server_};
+            yuzu::server::file_search_job_routes::register_file_search_job_routes(
+                file_search_job_sink,
+                yuzu::server::file_search_job_routes::Deps{
+                    .auth_fn = [this](const httplib::Request& req, httplib::Response& res)
+                        -> std::optional<auth::Session> { return require_auth(req, res); },
+                    .perm_fn = [this](const httplib::Request& req, httplib::Response& res,
+                                      const std::string& type, const std::string& op) -> bool {
+                        return require_permission(req, res, type, op);
+                    },
+                    .audit_fn = [this](const httplib::Request& req, const std::string& action,
+                                       const std::string& result, const std::string& target_type,
+                                       const std::string& target_id,
+                                       const std::string& detail) -> bool {
+                        return audit_log(req, action, result, target_type, target_id, detail);
+                    },
+                    .event_for_session = auth_routes_->audit_event_for_session_fn(),
+                    .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
+                    .service_scope_denied_fn =
+                        [this](const std::string& permission) {
+                            metrics_
+                                .counter("yuzu_auth_service_scope_default_denied_total",
+                                         {{"permission", permission}, {"path_class", "rest"}})
+                                .increment();
+                        },
+                    .metrics = &metrics_,
+                    .ports = yuzu::server::file_search_job_routes::make_ports(
+                        file_search_job_runner_.get(), file_search_job_store_.get(),
+                        approval_manager_.get()),
                 });
         }
 
