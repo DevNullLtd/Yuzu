@@ -122,6 +122,7 @@ upstream_holds_no_fleet_copy() ->
     %% are printed only: they include the collections the sampler forces, which
     %% add about a tenth at 4,000 agents.
     _ = SmallHeap,
+    ?assert(LargeHeap > 0),      % at least one sample landed: 0 would pass vacuously
     ?assert(LargeHeap < 500000).
 
 %%--------------------------------------------------------------------
