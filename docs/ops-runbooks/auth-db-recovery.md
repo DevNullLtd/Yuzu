@@ -2390,10 +2390,14 @@ left alone) and no cookie is set.
    rather than an outage; keep the audit rows for that principal and its
    `auth.users` row as they are and escalate with them. A refusal can also be a lock wait: the write waits at
    most 2 seconds for the principal's `auth.users` row, so a long transaction holding that row (a deactivation or
-   role change in progress) refuses that principal's sign-in until it ends.
+   role change in progress) refuses that principal's sign-in until it ends. To tell the two apart, read the server
+   log line `upsert_sso_identity failed for '<principal>' (sqlstate <code|none>)`. `55P03` means the 2 second row
+   wait expired (the Postgres server log then says `canceling statement due to lock timeout`): another transaction
+   holds that principal's `auth.users` row, so find the holder in `pg_stat_activity` and `pg_locks`; the refusal
+   clears once it ends, with no repair. Any other code, or `none`, points to the row or the store.
 3. Do not edit `auth.users` by hand to clear the alert. Nothing needs repairing afterwards.
 
-**Recovery.** There is no `auth.users` state to repair, and a refused sign-in may already have applied the group memberships the identity provider sent (they match the provider). Sign-ins succeed again as soon as the write can land, and each refused user
+**Recovery.** There is no `auth.users` state to repair. When group provisioning applied, the refused sign-in has already synced this user's identity-provider group memberships (additions and removals), which is correct and needs no repair. Sign-ins succeed again as soon as the write can land, and each refused user
 only needs to sign in again. The alert clears once no refusal has occurred for 10 minutes.
 
 ## The last-Administrator guard counts a departed SSO administrator

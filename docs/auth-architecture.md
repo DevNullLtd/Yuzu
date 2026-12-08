@@ -2424,8 +2424,9 @@ fixed:
   `reason=identity_fact_write_failed`, because a demoting sign-in whose write
   failed would leave an earlier administrator record in place. An id the store
   cannot hold (`kInvalidPrincipal`) has no row and still signs in. The callback runs
-  `reconcile_idp_memberships` (its own committed transaction) before the session mint and
-  this write, so a refusal here leaves the IdP-synced memberships already applied, with no
+  `reconcile_idp_memberships` (when group provisioning applies; its own committed transaction)
+  before the session mint and this write, so a refusal here leaves the IdP-synced
+  memberships already applied, with no
   session, SCIM link or login observation written.
   IdP-side deprovisioning has no push signal into Yuzu today
   — a removed IdP account's row goes stale, aged by `last_seen_at`; a

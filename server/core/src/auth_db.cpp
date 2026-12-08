@@ -137,6 +137,12 @@ bool to_bool(const char* s) {
     return s != nullptr && (s[0] == 't' || s[0] == 'T' || s[0] == '1');
 }
 
+/// SQLSTATE of a failed result ("" when none): a 5-character code, safe to log.
+std::string sqlstate_of(const pg::PgResult& res) {
+    const char* p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
+    return p ? std::string(p) : std::string{};
+}
+
 std::string col_str(PGresult* res, int row, int c) { return std::string(col(res, row, c)); }
 
 /// True if `s` contains an embedded NUL byte. PostgreSQL `text` columns
@@ -1088,12 +1094,15 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
     // write refuses the sign-in so the user retries. A lock_timeout expiry (SQLSTATE 55P03) is
     // an ordinary failed statement: the txn rolls back and the caller counts WriteFailed. A
     // lost COMMIT acknowledgement is indeterminate and also reads WriteFailed.
+    std::string sqlstate; // of the failed statement; empty when none (zero rows, BEGIN, COMMIT)
     const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
         pg::PgResult set_lt = pg::exec_params(
             conn, "SELECT set_config('lock_timeout', $1, true)",
             std::vector<std::string>{std::to_string(kWriteTimeout.count()) + "ms"});
-        if (set_lt.status() != PGRES_TUPLES_OK)
+        if (set_lt.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(set_lt);
             return false;
+        }
         pg::PgResult res = pg::exec_params(
             conn,
             "INSERT INTO auth.users(username, password_hash, salt_hex, role, identity_source, "
@@ -1107,10 +1116,16 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
             "  idp_admin_asserted_at = excluded.idp_admin_asserted_at "
             "RETURNING id",
             std::vector<std::string>{principal, source, iss, sub, display, idp_admin_group});
-        return res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) != 0;
+        if (res.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(res);
+            return false;
+        }
+        return PQntuples(res.get()) != 0;
     });
     if (!committed) {
-        spdlog::error("upsert_sso_identity failed for '{}'", ::yuzu::log_key_token(principal));
+        spdlog::error("upsert_sso_identity failed for '{}' (sqlstate {})",
+                      ::yuzu::log_key_token(principal),
+                      sqlstate.empty() ? std::string_view{"none"} : std::string_view{sqlstate});
         return std::unexpected(AuthDBError::WriteFailed);
     }
     return {};
@@ -2809,12 +2824,6 @@ namespace {
 
 bool text_ok(std::string_view s, std::size_t max_len) {
     return s.size() <= max_len && !has_embedded_nul(s);
-}
-
-/// SQLSTATE of a failed result ("" when none). Used only to recognise 23505.
-std::string sqlstate_of(const pg::PgResult& res) {
-    const char* p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
-    return p ? std::string(p) : std::string{};
 }
 
 int to_int(const char* s) { return static_cast<int>(to_i64(s)); }

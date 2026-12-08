@@ -4590,6 +4590,8 @@ TEST_CASE("AuthDB upsert_sso_identity bounds its lock wait and fails closed on a
     REQUIRE(res.has_value());
     REQUIRE_FALSE(res->has_value());
     CHECK(res->error() == AuthDBError::WriteFailed);
+    // Lower bound pins "waited the 2 s budget, then expired", not an instant refusal.
+    CHECK(waited >= std::chrono::milliseconds{1500});
     CHECK(waited < std::chrono::seconds(5)); // below the pool's 10 s lock_timeout
     CHECK(before() == "Old|true");            // rolled back: no half-written fact
 
