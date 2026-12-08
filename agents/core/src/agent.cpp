@@ -1305,6 +1305,9 @@ public:
         // EvtSubscribe arms, before start() returns), so we must NOT blind-store the
         // start() result afterwards — that would clobber a false the callback wrote in
         // that window. The disable / not-armed branches clear it explicitly instead.
+        if (cfg_.clock_offset_disable)
+            spdlog::info("clock offset: disabled by --clock-offset-disable — no clock-offset or "
+                         "clock-jump heartbeat tags");
         dex_health_ = std::make_shared<std::atomic<bool>>(true);
         if (cfg_.dex_disable) {
             dex_health_->store(false, std::memory_order_relaxed);
@@ -3122,13 +3125,21 @@ public:
                         // Clock-offset window and jump baseline. Lambda-local so a new
                         // session starts empty: its responder may be a different
                         // gateway or server, whose clock the old samples do not describe.
-                        clockoff::ClockOffsetEstimator hb_clock_estimator;
+                        // The age limit grows with a long heartbeat interval, or the
+                        // previous beat's sample would always have expired.
+                        clockoff::ClockOffsetEstimator hb_clock_estimator{
+                            clockoff::max_sample_age_ms(
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    cfg_.heartbeat_interval)
+                                    .count())};
                         clockoff::ClockJumpDetector hb_clock_jumps;
-                        // Failures of the two contained clock-offset blocks below, warned
-                        // on the 1st and every 100th (the Guardian pattern after this).
-                        std::uint64_t hb_clock_failures = 0;
-                        auto hb_clock_contain = [&hb_clock_failures](const char* message) noexcept {
-                            const auto n = ++hb_clock_failures;
+                        // Failures of the two contained clock-offset blocks below, one
+                        // counter per block, warned on the 1st and every 100th (the
+                        // Guardian pattern after this).
+                        std::array<std::uint64_t, 2> hb_clock_failures{};
+                        auto hb_clock_contain = [&hb_clock_failures](std::size_t block,
+                                                                     const char* message) noexcept {
+                            const auto n = ++hb_clock_failures[block];
                             if (n != 1 && n % 100 != 0)
                                 return;
                             try {
@@ -3211,8 +3222,9 @@ public:
                                               .count();
                             tags["yuzu.uptime_s"] = std::to_string(uptime);
                             // Clock offset against the heartbeat responder (clock_offset.hpp):
-                            // check for a wall-clock jump since the last beat, then report the
-                            // window's estimate from earlier exchanges. Self-reported health
+                            // check for a wall-clock step since the last beat (a step flushes
+                            // the window; one above 1 s is also counted as a jump), then report
+                            // the window's estimate from earlier exchanges. Self-reported health
                             // data only. Contained: the heartbeat loop has no enclosing
                             // try/catch, and a throw here must not end the heartbeat thread.
                             if (!cfg_.clock_offset_disable) try {
@@ -3221,15 +3233,21 @@ public:
                                         std::chrono::duration_cast<std::chrono::milliseconds>(
                                             std::chrono::system_clock::now().time_since_epoch())
                                             .count();
-                                    if (const auto jump = hb_clock_jumps.observe(
+                                    if (const auto step = hb_clock_jumps.observe(
                                             static_cast<std::int64_t>(wall_ms), *mono)) {
                                         hb_clock_estimator.flush();
-                                        clock_jumps_.fetch_add(1, std::memory_order_relaxed);
-                                        clock_last_jump_ms_.store(*jump,
-                                                                  std::memory_order_relaxed);
-                                        spdlog::info("Wall clock jumped by {} ms; clock-offset "
-                                                     "samples discarded",
-                                                     *jump);
+                                        if (clockoff::is_reported_jump(*step)) {
+                                            clock_jumps_.fetch_add(1, std::memory_order_relaxed);
+                                            clock_last_jump_ms_.store(*step,
+                                                                      std::memory_order_relaxed);
+                                            spdlog::info("Wall clock jumped by {} ms; "
+                                                         "clock-offset samples discarded",
+                                                         *step);
+                                        } else {
+                                            spdlog::debug("Wall clock stepped by {} ms; "
+                                                          "clock-offset samples discarded",
+                                                          *step);
+                                        }
                                     }
                                     if (const auto est = hb_clock_estimator.estimate(*mono)) {
                                         tags[clockoff::kClockTagOffsetMs] =
@@ -3255,7 +3273,7 @@ public:
                                     tags.erase(clockoff::kClockTagLastJumpMs);
                                 } catch (...) {
                                 }
-                                hb_clock_contain("Clock-offset heartbeat tags omitted this cycle");
+                                hb_clock_contain(0, "Clock-offset heartbeat tags omitted this cycle");
                             }
                             tags["yuzu.commands_executed"] = std::to_string(static_cast<int64_t>(
                                 metrics_.counter("yuzu_agent_commands_executed_total").value()));
@@ -3936,7 +3954,7 @@ public:
                                         hb_clock_estimator.add(*sample);
                                 }
                             } catch (...) {
-                                hb_clock_contain("Clock-offset sample dropped this cycle");
+                                hb_clock_contain(1, "Clock-offset sample dropped this cycle");
                             }
                             if (!status.ok()) {
                                 spdlog::warn("Heartbeat failed: {}", status.error_message());

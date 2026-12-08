@@ -72,7 +72,11 @@ TEST_CASE("make_sample: unusable exchanges are rejected", "[clock_offset]") {
 TEST_CASE("make_sample: a sleep during the call discards the exchange", "[clock_offset]") {
     // The steady clock stops in sleep on Linux and macOS, so a call that spanned
     // a sleep shows a short steady round trip and a long sleep-inclusive one.
-    CHECK(make_sample(10'000, 20, 20 + kClockMaxSuspendGapMs, 9'990, 0)); // at the limit: kept
+    const auto kept = make_sample(10'000, 20, 20 + kClockMaxSuspendGapMs, 9'990, 0); // the limit
+    REQUIRE(kept);
+    // The hidden sleep it may contain is inside the uncertainty: the longer round trip counts.
+    CHECK(kept->uncertainty_ms == (20 + kClockMaxSuspendGapMs + 1) / 2 + kClockRoundingMs);
+    CHECK(kept->rtt_ms == 20); // selection still uses the steady round trip
     CHECK_FALSE(make_sample(10'000, 20, 20 + kClockMaxSuspendGapMs + 1, 9'990, 0));
     CHECK_FALSE(make_sample(10'000, 20, 20 + 3'600'000, 9'990, 0)); // an hour asleep
     // The sleep-inclusive clock's coarser tick can read a little shorter: kept.
@@ -136,6 +140,24 @@ TEST_CASE("estimator: samples expire by age", "[clock_offset]") {
     CHECK(est.size() == 0);
 }
 
+TEST_CASE("estimator: the age limit follows a long heartbeat interval", "[clock_offset]") {
+    CHECK(max_sample_age_ms(30'000) == kClockMaxSampleAgeMs);
+    CHECK(max_sample_age_ms(kClockMaxSampleAgeMs / 2) == kClockMaxSampleAgeMs);
+    CHECK(max_sample_age_ms(3'600'000) == 7'200'000);
+    CHECK(max_sample_age_ms(kMax) == kMax); // no overflow
+
+    // At a one-hour interval the previous beat's sample is still reported.
+    ClockOffsetEstimator est{max_sample_age_ms(3'600'000)};
+    est.add(sample(42, 10, 0));
+    const auto e = est.estimate(3'600'000 + 500);
+    REQUIRE(e);
+    CHECK(e->offset_ms == 42);
+    // The default limit would have expired it.
+    ClockOffsetEstimator fixed;
+    fixed.add(sample(42, 10, 0));
+    CHECK_FALSE(fixed.estimate(3'600'000 + 500));
+}
+
 TEST_CASE("estimator: a sample stamped after 'now' is dropped", "[clock_offset]") {
     ClockOffsetEstimator est;
     est.add(sample(1, 5, 1'000));
@@ -162,7 +184,21 @@ TEST_CASE("jump detector: steady clocks report nothing", "[clock_offset]") {
     ClockJumpDetector d;
     CHECK_FALSE(d.observe(1'000'000, 0)); // baseline only
     CHECK_FALSE(d.observe(1'030'000, 30'000));
-    CHECK_FALSE(d.observe(1'060'005, 60'000)); // a few ms of slewing is not a jump
+    CHECK_FALSE(d.observe(1'060'005, 60'000)); // a few ms of slewing is not a step
+}
+
+TEST_CASE("jump detector: a step below the jump threshold is still reported for a flush",
+          "[clock_offset]") {
+    // ntpd steps corrections above 128 ms: the window must not keep the old clock's samples.
+    ClockJumpDetector d;
+    (void)d.observe(0, 0);
+    const auto step = d.observe(30'000 + 900, 30'000);
+    REQUIRE(step);
+    CHECK(*step == 900);
+    CHECK_FALSE(is_reported_jump(*step)); // flushed, not counted as a jump
+    // The flush threshold itself is not a step, one more millisecond is.
+    CHECK_FALSE(d.observe(60'900 + kClockFlushThresholdMs, 60'000));
+    CHECK(d.observe(91'000 + kClockFlushThresholdMs + 1, 90'000));
 }
 
 TEST_CASE("jump detector: forward and backward steps", "[clock_offset]") {
@@ -176,22 +212,21 @@ TEST_CASE("jump detector: forward and backward steps", "[clock_offset]") {
     CHECK(*back == -120'000);
 }
 
-TEST_CASE("jump detector: the threshold itself is not a jump", "[clock_offset]") {
-    ClockJumpDetector d;
-    (void)d.observe(0, 0);
-    CHECK_FALSE(d.observe(30'000 + kClockJumpThresholdMs, 30'000));
-    CHECK(d.observe(60'000 + kClockJumpThresholdMs + kClockJumpThresholdMs + 1, 60'000));
+TEST_CASE("jump detector: the reporting threshold in both directions", "[clock_offset]") {
+    CHECK_FALSE(is_reported_jump(kClockJumpThresholdMs));
+    CHECK(is_reported_jump(kClockJumpThresholdMs + 1));
+    CHECK_FALSE(is_reported_jump(-kClockJumpThresholdMs));
+    CHECK(is_reported_jump(-kClockJumpThresholdMs - 1));
+    CHECK_FALSE(is_reported_jump(0));
 }
 
-TEST_CASE("jump detector: the threshold backwards is not a jump either", "[clock_offset]") {
+TEST_CASE("jump detector: the flush threshold backwards", "[clock_offset]") {
     ClockJumpDetector d;
     (void)d.observe(100'000, 0);
-    CHECK_FALSE(d.observe(100'000 + 30'000 - kClockJumpThresholdMs, 30'000));
-    const auto back = d.observe(100'000 + 30'000 - kClockJumpThresholdMs + 30'000 -
-                                    kClockJumpThresholdMs - 1,
-                                60'000);
+    CHECK_FALSE(d.observe(100'000 + 30'000 - kClockFlushThresholdMs, 30'000));
+    const auto back = d.observe(100'000 + 60'000 - 2 * kClockFlushThresholdMs - 1, 60'000);
     REQUIRE(back);
-    CHECK(*back == -kClockJumpThresholdMs - 1);
+    CHECK(*back == -kClockFlushThresholdMs - 1);
 }
 
 TEST_CASE("jump detector: sleep advances both clocks and is not a jump", "[clock_offset]") {

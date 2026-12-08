@@ -1,7 +1,7 @@
 # ADR-0076: Endpoint clock offset, measured on the heartbeat and reported, never corrected
 
-- **Status:** Proposed. Accepted when the PR that adds it merges (`docs/agents/domain.md`, ADR
-  Acceptance Convention); no further acceptance gate.
+- **Status:** Accepted (by merge of the PR that adds it, per `docs/agents/domain.md`, ADR Acceptance
+  Convention; no further acceptance gate).
 - **Date:** 2026-12-08
 - **Authors:** Mendon (platform block `0xxx`; see `docs/adr/README.md`)
 - **Deciders:** Mendon. The decisions below were made in a design review on 2026-12-07, plus one
@@ -87,6 +87,17 @@ exchanges with responder processing time included (governance, 2026-12-08).
   the monotonic clock is dropped.
 - The window lives with the heartbeat thread's connection and starts empty on reconnect, because the
   new responder may be a different machine.
+- The sample age limit is 10 minutes or two heartbeat intervals, whichever is longer: the tags are
+  built before each beat's call, so the newest sample is about one interval old when reported, and a
+  fixed 10 minutes would leave an agent with a long `--heartbeat` never reporting.
+- The uncertainty uses the longer of the steady and sleep-inclusive round trips, so the up to 100 ms
+  of sleep the next rule tolerates is inside it.
+- **Limit:** after a gradual correction (a slew, which on Linux and macOS moves the sleep-inclusive
+  clock too and so cannot be detected), the reported offset can trail the correction until a newer
+  exchange is the fastest or the old one ages out. The uncertainty describes each exchange when it was
+  taken. NTP handles this by growing each sample's error bound with its age; that is not done here,
+  because a time service's maximum slew rate (chrony up to 8.3%) would make every bound uselessly wide.
+  The user manual states the limit.
 
 A per-beat window was chosen over an on-demand burst of several exchanges. A burst gives a better
 single estimate but costs traffic and needs a trigger; it is planned as `clock.check` (D12).
@@ -94,8 +105,11 @@ single estimate but costs traffic and needs a trigger; it is planned as `clock.c
 ### D5. Jump detection: detect, flush, report
 
 Between two heartbeats the agent compares how far its wall clock moved with how far a
-**sleep-inclusive** monotonic clock moved. A difference above 1,000 ms is a jump: the window is
-flushed (its samples describe the old clock), the jump is counted and its signed size recorded.
+**sleep-inclusive** monotonic clock moved. A difference above 100 ms is a step: the window is flushed
+(its samples describe the old clock). Above 1,000 ms it is also a jump: counted, with its signed size
+recorded. The 100 ms flush threshold catches the steps NTP daemons make (ntpd steps corrections above
+128 ms); a first draft flushed only above 1,000 ms, and a 900 ms step was then reported as the old
+offset for minutes (governance, 2026-12-08).
 
 The monotonic clock must keep counting through suspend, or waking a laptop would read as a forward
 jump. Per OS, each confirmed against the platform documentation:
@@ -110,9 +124,10 @@ An unsupported platform reports no jumps and no offset rather than a wrong one.
 
 On Linux and macOS a time service's gradual correction (slewing) adjusts the sleep-inclusive clock as
 well, so it cancels out. On Windows `GetTickCount64` is not adjusted, so a slew accumulates in the wall
-clock only and counts as a jump when it exceeds 1 s within one heartbeat interval. At the default 30 s
-interval that needs a slew rate above 3%, which no time service uses; with a long non-default interval
-(`--heartbeat`) a real slew can count. PR 3 must weigh this before alerting on `yuzu.clock_jumps`.
+clock only and counts as a jump when it exceeds 1 s within one heartbeat interval. It flushes the window above
+100 ms per interval (a slew rate above 0.33% at the default 30 s interval; ntpd slews at most 0.05%)
+and counts as a jump above 1 s; with a long non-default interval (`--heartbeat`) a real slew can do
+both. PR 3 must weigh this before alerting on `yuzu.clock_jumps`.
 
 The detector lives with one connection, like the window, so a step while the agent is disconnected
 or reconnecting is not counted. The offset is still right: the new window starts empty.
@@ -146,7 +161,10 @@ The label is derived by the server, never taken from the agent: a direct heartbe
 server's own path, and a relayed one carries `BatchHeartbeatRequest.gateway_node`. Because the window
 resets per connection and a session's heartbeats go through the gateway holding it, every estimate
 describes the node that relays it. PR 1 therefore needs no responder tag. Under ADR-0073's opaque
-relay the gateway must not add one either.
+relay the gateway must not add one either. One exception PR 2 must handle: agents connected directly
+to a server pool behind a per-request load balancer may be answered by different replicas within one
+connection, so their window mixes replica clocks and the per-request label does not describe the
+estimate.
 
 ### D11. On by default, with an off switch
 

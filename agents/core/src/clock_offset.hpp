@@ -28,6 +28,7 @@
 ///
 /// Design record: docs/adr/0076-endpoint-clock-offset-measurement.md.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -37,8 +38,9 @@
 namespace yuzu::agent::clockoff {
 
 // ── Heartbeat tag keys ───────────────────────────────────────────────────────
-// Wire names, stable from first release. No server code reads them yet; when it
-// does (ADR-0076 PR 2) its copies must be pinned to these constants.
+// Wire names, stable from first release. No server code reads them yet; PR 2
+// moves them to a shared header under common/include/ so the agent and the
+// server use one copy (ADR-0076, Delivery).
 /// Estimated offset in ms, signed decimal; positive means the agent clock is ahead.
 inline constexpr const char* kClockTagOffsetMs = "yuzu.clock_offset_ms";
 /// Uncertainty of that estimate in ms (half the round trip rounded up, plus two).
@@ -55,9 +57,17 @@ inline constexpr std::size_t kClockWindowSize = 8;
 /// be too wide to be worth reporting.
 inline constexpr std::int64_t kClockMaxRttMs = 2000;
 /// A sample older than this (monotonic) is dropped, so one fast sample cannot
-/// outlive the network conditions it was taken under.
+/// outlive the network conditions it was taken under. The agent raises it to
+/// two heartbeat intervals when the interval is longer, or every sample would
+/// expire before it is reported (see max_sample_age_ms).
 inline constexpr std::int64_t kClockMaxSampleAgeMs = 10 * 60 * 1000;
-/// Wall-versus-monotonic disagreement above this between two readings is a jump.
+/// Wall-versus-monotonic disagreement above this between two readings means
+/// the wall clock was stepped: the window is flushed, since its samples
+/// describe the old clock. Low enough to catch the steps NTP daemons make
+/// (ntpd steps above 128 ms), above GetTickCount64's resolution plus normal
+/// Windows slewing within a 30 s interval.
+inline constexpr std::int64_t kClockFlushThresholdMs = 100;
+/// A step larger than this is also counted and reported as a clock jump.
 inline constexpr std::int64_t kClockJumpThresholdMs = 1000;
 /// An exchange is discarded when the sleep-inclusive clock measured its round
 /// trip this much longer than the steady clock did: the system slept during
@@ -108,9 +118,12 @@ namespace detail {
 /// exceeds `rtt_ms` by more than kClockMaxSuspendGapMs), or the arithmetic
 /// would overflow. The caller passes only exchanges whose RPC returned OK.
 ///
-/// The uncertainty is a bound on the offset's error when the network delay is
-/// the same in both directions: half the round trip, rounded up, plus
-/// kClockRoundingMs for the three readings truncated to whole milliseconds.
+/// The uncertainty bounds the offset's error at the time of the exchange when
+/// the network delay is the same in both directions: half the round trip,
+/// rounded up, plus kClockRoundingMs for the three readings truncated to whole
+/// milliseconds. The longer of the two round-trip readings is used, so a
+/// sleep shorter than kClockMaxSuspendGapMs that the steady clock hid is
+/// still inside it.
 [[nodiscard]] inline std::optional<ClockSample> make_sample(std::int64_t t1_wall_ms,
                                                             std::int64_t rtt_ms,
                                                             std::int64_t inclusive_rtt_ms,
@@ -127,12 +140,38 @@ namespace detail {
     const auto offset = detail::checked_sub(*midpoint, ts_ms);
     if (!offset)
         return std::nullopt;
-    return ClockSample{*offset, (rtt_ms + 1) / 2 + kClockRoundingMs, rtt_ms, now_mono_ms};
+    // inclusive_rtt_ms <= rtt_ms + kClockMaxSuspendGapMs here, so this cannot overflow.
+    const auto bound_rtt = std::max(rtt_ms, inclusive_rtt_ms);
+    return ClockSample{*offset, (bound_rtt + 1) / 2 + kClockRoundingMs, rtt_ms, now_mono_ms};
+}
+
+/// The sample age limit for a heartbeat interval: kClockMaxSampleAgeMs, or two
+/// intervals when that is longer, so the previous beat's sample is still
+/// usable when the next beat reports it.
+[[nodiscard]] inline std::int64_t max_sample_age_ms(std::int64_t heartbeat_interval_ms) noexcept {
+    if (heartbeat_interval_ms > std::numeric_limits<std::int64_t>::max() / 2)
+        return std::numeric_limits<std::int64_t>::max();
+    return std::max(kClockMaxSampleAgeMs, 2 * heartbeat_interval_ms);
+}
+
+/// Whether a wall-versus-monotonic step reported by ClockJumpDetector is large
+/// enough to count and report as a clock jump (every step it reports flushes).
+[[nodiscard]] inline bool is_reported_jump(std::int64_t step_ms) noexcept {
+    return step_ms > kClockJumpThresholdMs || step_ms < -kClockJumpThresholdMs;
 }
 
 /// Rolling window of usable samples. Used by one thread only.
+///
+/// LIMIT: the estimate is the fastest recent exchange, so after the clock is
+/// corrected gradually (slewed by a time service, which on Linux and macOS
+/// moves the sleep-inclusive clock too and so is invisible to the jump
+/// detector), the reported offset can trail the correction until a newer
+/// exchange becomes the fastest or the old one ages out. Steps are flushed.
 class ClockOffsetEstimator {
 public:
+    explicit ClockOffsetEstimator(std::int64_t max_age_ms = kClockMaxSampleAgeMs) noexcept
+        : max_age_ms_(max_age_ms) {}
+
     /// Adds a sample; the oldest is evicted once the window is full.
     void add(const ClockSample& s) {
         samples_.push_back(s);
@@ -144,14 +183,14 @@ public:
     /// responder may differ).
     void flush() noexcept { samples_.clear(); }
 
-    /// The sample with the shortest round trip among those no older than
-    /// kClockMaxSampleAgeMs at `now_mono_ms`; ties go to the newest. Expired
-    /// samples are removed. nullopt when no usable sample remains, which the
-    /// caller reports as absent tags, never as zero.
+    /// The sample with the shortest round trip among those no older than the
+    /// age limit at `now_mono_ms`; ties go to the newest. Expired samples are
+    /// removed. nullopt when no usable sample remains, which the caller
+    /// reports as absent tags, never as zero.
     [[nodiscard]] std::optional<ClockEstimate> estimate(std::int64_t now_mono_ms) {
-        std::erase_if(samples_, [now_mono_ms](const ClockSample& s) {
+        std::erase_if(samples_, [now_mono_ms, this](const ClockSample& s) {
             const auto age = detail::checked_sub(now_mono_ms, s.taken_mono_ms);
-            return !age || *age > kClockMaxSampleAgeMs || *age < 0;
+            return !age || *age > max_age_ms_ || *age < 0;
         });
         const ClockSample* best = nullptr;
         for (const auto& s : samples_) {
@@ -166,6 +205,7 @@ public:
     [[nodiscard]] std::size_t size() const noexcept { return samples_.size(); }
 
 private:
+    std::int64_t max_age_ms_;
     std::vector<ClockSample> samples_; // oldest first
 };
 
@@ -175,14 +215,16 @@ private:
 /// resume from sleep advances both together and is not reported. On Linux and
 /// macOS a time service's gradual slewing adjusts both clocks and cancels out.
 /// On Windows GetTickCount64 is not adjusted, so a slew accumulates in the
-/// wall clock only and counts as a jump if it exceeds the threshold within one
-/// heartbeat interval (far above any slew rate at the default 30 s interval).
-/// The detector lives with one connection: a step while disconnected is not
+/// wall clock only: above kClockFlushThresholdMs within one heartbeat interval
+/// it flushes the window, above kClockJumpThresholdMs it also counts as a jump
+/// (neither is reached by normal slewing at the default 30 s interval). The
+/// detector lives with one connection: a step while disconnected is not
 /// counted.
 class ClockJumpDetector {
 public:
-    /// Records a reading. Returns the jump size in ms (Δwall - Δmonotonic) when
-    /// it exceeds kClockJumpThresholdMs in either direction, else nullopt. The
+    /// Records a reading. Returns the step in ms (Δwall - Δmonotonic) when it
+    /// exceeds kClockFlushThresholdMs in either direction, else nullopt; the
+    /// caller flushes on any step and counts it when is_reported_jump(). The
     /// first reading only sets the baseline.
     [[nodiscard]] std::optional<std::int64_t> observe(std::int64_t wall_ms,
                                                       std::int64_t mono_ms) noexcept {
@@ -192,7 +234,7 @@ public:
             const auto d_mono = detail::checked_sub(mono_ms, prev_mono_ms_);
             if (d_wall && d_mono) {
                 const auto diff = detail::checked_sub(*d_wall, *d_mono);
-                if (diff && (*diff > kClockJumpThresholdMs || *diff < -kClockJumpThresholdMs))
+                if (diff && (*diff > kClockFlushThresholdMs || *diff < -kClockFlushThresholdMs))
                     jump = *diff;
             }
         }
