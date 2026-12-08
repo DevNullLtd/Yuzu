@@ -25,6 +25,8 @@
 /// readings in, so the arithmetic is deterministic and testable. The one clock
 /// that needs a platform choice is `suspend_inclusive_now_ms()`, declared in
 /// clock_suspend_inclusive.hpp.
+///
+/// Design record: docs/adr/0076-endpoint-clock-offset-measurement.md.
 
 #include <cstddef>
 #include <cstdint>
@@ -35,7 +37,8 @@
 namespace yuzu::agent::clockoff {
 
 // ── Heartbeat tag keys ───────────────────────────────────────────────────────
-// The server reads these names; its copies are pinned to these constants.
+// Wire names, stable from first release. No server code reads them yet; when it
+// does (ADR-0076 PR 2) its copies must be pinned to these constants.
 /// Estimated offset in ms, signed decimal; positive means the agent clock is ahead.
 inline constexpr const char* kClockTagOffsetMs = "yuzu.clock_offset_ms";
 /// Uncertainty of that estimate in ms (half the round trip, plus one).
