@@ -14721,7 +14721,7 @@ uniqueness against existing definitions.
 **Response (400):** Validation error (missing required field, invalid
 `approval_mode`, malformed JSON, a request/`parameter_schema`/`visualization_spec`/
 `response_templates_spec` body nesting deeper than 32 levels (`kMcpMaxJsonDepth`),
-an `id` of `.` or `..` or under the reserved `mcp.` or `guardian.` prefix, or a `plugin` or `action`
+an `id` of `.` or `..` or under the reserved `mcp.`, `guardian.` or `file_search_job.` prefix, or a `plugin` or `action`
 that is longer than 128 characters or holds a character outside `A-Za-z0-9._-` (the rule the v1
 twins apply; an empty `plugin` on a create is still the store's `plugin is required`, on a `PUT`
 that would blank a stored `plugin` it is the same `plugin must be 1 to 128 characters` refusal the v1 and MCP updates give,
