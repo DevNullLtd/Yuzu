@@ -541,25 +541,47 @@ HelperExit run_session_helper(HelperChannel& channel, const HelperTimes& times) 
     return std::make_shared<detail::HelperLoop>(channel, times)->run();
 }
 
+namespace {
+// A counted row, given back unless it was sent.
+struct RowCharge {
+    YuzuStreamContext& stream;
+    std::size_t bytes;
+    bool sent{false};
+    ~RowCharge() {
+        if (sent)
+            return;
+        const std::lock_guard lock(stream.mu);
+        --stream.rows;
+        stream.bytes -= bytes;
+    }
+};
+} // namespace
+
 // The yuzu_stream_* half of the plugin ABI (plugin.h), implemented by the host that runs a collector.
 extern "C" {
 
 YUZU_EXPORT int yuzu_stream_emit(YuzuStreamContext* stream, const char* row) {
     if (stream == nullptr || row == nullptr)
         return 1;
-    const std::string_view text{row};
-    if (text.size() > YUZU_STREAM_MAX_ROW_BYTES)
-        return 1;
-    {
-        const std::lock_guard lock(stream->mu);
-        if (stream->cancelled || stream->rows >= YUZU_STREAM_MAX_ROWS ||
-            stream->bytes + text.size() > YUZU_STREAM_MAX_BYTES)
+    try { // C ABI boundary: nothing unwinds into the plugin; the call is refused instead
+        const std::string_view text{row};
+        if (text.size() > YUZU_STREAM_MAX_ROW_BYTES)
             return 1;
-        ++stream->rows;
-        stream->bytes += text.size();
+        {
+            const std::lock_guard lock(stream->mu);
+            if (stream->cancelled || stream->rows >= YUZU_STREAM_MAX_ROWS ||
+                stream->bytes + text.size() > YUZU_STREAM_MAX_BYTES)
+                return 1;
+            ++stream->rows;
+            stream->bytes += text.size();
+        }
+        // The daemon enforces the same budgets again; these only tell the plugin first.
+        RowCharge charge{*stream, text.size()};
+        charge.sent = stream->loop->send_row(stream->id, text);
+        return charge.sent ? 0 : 1;
+    } catch (...) {
+        return 1;
     }
-    // The daemon enforces the same budgets again; these only tell the plugin first.
-    return stream->loop->send_row(stream->id, text) ? 0 : 1;
 }
 
 YUZU_EXPORT int64_t yuzu_stream_expires_at(YuzuStreamContext* stream) {
@@ -570,14 +592,18 @@ YUZU_EXPORT int yuzu_stream_on_cancel(YuzuStreamContext* stream, void (*fn)(void
                                       void* user) {
     if (stream == nullptr)
         return 1;
-    const std::lock_guard lock(stream->mu); // clearing waits for a call of fn in progress
-    if (fn != nullptr && stream->cancelled) {
-        fn(user); // already cancelled: at once
+    try { // C ABI boundary: nothing unwinds into the plugin; the call is refused instead
+        const std::lock_guard lock(stream->mu); // clearing waits for a call of fn in progress
+        if (fn != nullptr && stream->cancelled) {
+            fn(user); // already cancelled: at once
+            return 0;
+        }
+        stream->on_cancel = fn;
+        stream->user = fn != nullptr ? user : nullptr;
         return 0;
+    } catch (...) {
+        return 1;
     }
-    stream->on_cancel = fn;
-    stream->user = fn != nullptr ? user : nullptr;
-    return 0;
 }
 
 } // extern "C"
