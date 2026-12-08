@@ -124,7 +124,8 @@ and never report. Its cost is that on Windows a step smaller than the allowance 
 long interval (460 ms in total at a one-hour interval), and the old offset can then be reported until
 newer exchanges replace it; at the default 30 s interval the limit is 103 ms. Linux and macOS get no
 allowance, because there the time service slews both clocks together (measured on macOS:
-`CLOCK_MONOTONIC` against `CLOCK_REALTIME`, 0.1 ppm), and an allowance would hide real steps: a draft
+under an active kernel frequency correction of -2.7 ppm, `CLOCK_MONOTONIC` tracked `CLOCK_REALTIME`
+to 0.000 ppm while the uncorrected `CLOCK_MONOTONIC_RAW` drifted -2.74 ppm), and an allowance would hide real steps: a draft
 that applied it everywhere reported a 450 ms step as the old offset for two hours at a one-hour
 interval (governance, 2026-12-08). 100 ppm is a typical crystal error, not the worst: on Windows
 hardware drifting faster, a long interval flushes the window every beat, so the offset stays absent
@@ -132,7 +133,10 @@ hardware drifting faster, a long interval flushes the window every beat, so the 
 counted as jumps. Above 1,000 ms a step is also a jump: counted, with its signed size
 recorded. Because there are three check points per beat, `yuzu.clock_jumps` can rise by more than one
 in a beat (two opposite steps around a call count twice), and `yuzu.clock_last_jump_ms` keeps only
-the latest; PR 2 and PR 3 must read the count's increase, never assume one jump per beat. The 100 ms flush threshold catches the steps NTP daemons make (ntpd steps corrections above
+the latest; PR 2 and PR 3 must read the count's increase, never assume one jump per beat. A
+leap second inserted by a host that does not smear it is a real step of about 1 s: it flushes the
+window, and whether it counts as a jump depends on rounding at the strict 1,000 ms threshold; PR 3's
+alerting should expect it. The 100 ms flush threshold catches the steps NTP daemons make (ntpd steps corrections above
 128 ms); a first draft flushed only above 1,000 ms, and a 900 ms step was then reported as the old
 offset for minutes (governance, 2026-12-08).
 

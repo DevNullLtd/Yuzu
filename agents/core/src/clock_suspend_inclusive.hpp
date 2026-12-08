@@ -31,9 +31,11 @@ YUZU_EXPORT std::optional<std::int64_t> suspend_inclusive_now_ms() noexcept;
 /// Whether that clock runs at the uncorrected hardware rate while the time
 /// service corrects the wall clock, so the two drift apart between readings.
 /// True only for Windows (GetTickCount64). On Linux and macOS the time service
-/// slews both clocks together (measured on macOS: CLOCK_MONOTONIC vs
-/// CLOCK_REALTIME 0.1 ppm), so the jump detector needs no drift allowance and
-/// must not have one: it would hide real steps over long intervals.
+/// slews both clocks together (measured on macOS under an active kernel
+/// frequency correction of -2.7 ppm: CLOCK_MONOTONIC tracked CLOCK_REALTIME to
+/// 0.000 ppm while CLOCK_MONOTONIC_RAW drifted -2.74 ppm), so the jump
+/// detector needs no drift allowance and must not have one: it would hide
+/// real steps over long intervals.
 #if defined(_WIN32)
 inline constexpr bool kSuspendInclusiveClockDrifts = true;
 #else

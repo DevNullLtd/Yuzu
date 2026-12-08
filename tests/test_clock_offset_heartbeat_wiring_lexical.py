@@ -33,8 +33,8 @@ agent.cpp, #1492). This gate pins the wiring those cases cannot see:
    four (inside its own try) before warning, so a throw between two writes never sends an offset
    without its uncertainty.
 
-The flag count in (1) is exact on purpose: a new read of `clock_offset_disable` is either a fourth
-site that must also be pinned here, or a mistake.
+The flag count in (1) is exact on purpose: a new read of `clock_offset_disable` (a fifth
+occurrence) is either a fourth guarded site that must also be pinned here, or a mistake.
 
 `//` comments are stripped and whitespace is collapsed before matching, so line wrapping and comment
 text cannot satisfy or break the check. Lexical only: code disabled by `#if 0` or wrapped in

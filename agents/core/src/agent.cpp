@@ -3945,7 +3945,7 @@ public:
                             // Clock-offset timing: wall clock at send, round trip on the
                             // steady clock (a wall-clock step mid-call cannot corrupt it)
                             // and again on the sleep-inclusive clock (a sleep mid-call,
-                            // which the steady clock hides on Linux and macOS, discards
+                            // which the steady clock hides on Linux, discards
                             // the sample). Read here rather than reusing `sent_at`, which
                             // was stamped before the tags above were built.
                             // Step check first (it may log), so its time is not inside the
