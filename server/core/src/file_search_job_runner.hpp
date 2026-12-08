@@ -322,6 +322,23 @@ public:
     [[nodiscard]] std::expected<CancelResult, std::string>
     cancel(const std::string& job_id, const std::string& actor, const Origin& origin = {});
 
+    /// A job's state and its device counts, as `actor` may read them. `find_for` (the lookup
+    /// `cancel` runs) decides who may read, and nothing else of its row is used; the answer is then
+    /// the one statement of `FileSearchJobStore::get_job_view`, returned as the store gave it, so
+    /// the status and the counts are one snapshot. A token on refusal: `not_found` (no such job, a
+    /// job of another creator and an actor who is not an administrator, or a job gone between the
+    /// lookup and the read: the same answer for all three) or `unavailable` (the store, the
+    /// administrator check or the view read could not answer, or is not wired). A read writes no
+    /// audit row.
+    ///
+    /// The reading rule: `status` is the job's state and the counts are progress, so a client
+    /// decides on `status`. A job reads `running` with no device `pending` or `in_flight` from the
+    /// moment its last device settles until a tick turn ends it `complete`. That turn comes at the
+    /// leader's next scheduler cycle, and a turn that is held (an authority or a store read could not
+    /// answer) or cut by the tick budget leaves the job so for longer.
+    [[nodiscard]] std::expected<FileSearchJobStore::JobView, std::string>
+    view(const std::string& job_id, const std::string& actor) const;
+
     /// One scheduler cycle: a page of the active jobs from the resume point, one turn each,
     /// within the budget.
     void tick();

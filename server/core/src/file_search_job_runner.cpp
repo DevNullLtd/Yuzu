@@ -442,6 +442,28 @@ FileSearchJobRunner::cancel(const std::string& job_id, const std::string& actor,
     return refuse("unavailable");
 }
 
+std::expected<FileSearchJobStore::JobView, std::string>
+FileSearchJobRunner::view(const std::string& job_id, const std::string& actor) const {
+    const auto refuse = [](std::string_view token) { return std::unexpected(std::string(token)); };
+    const Lookup found = find_for(job_id, actor);
+    switch (found.kind) {
+    case Lookup::Kind::unavailable:
+        return refuse("unavailable");
+    case Lookup::Kind::hidden:
+    case Lookup::Kind::absent:
+        return refuse("not_found"); // a read refuses nothing and changes nothing: no row
+    case Lookup::Kind::found:
+        break;
+    }
+    // The lookup said who may read. The row and the counts are read together, once.
+    auto read = d_.store->get_job_view(job_id);
+    if (!read)
+        return refuse("unavailable");
+    if (!*read)
+        return refuse("not_found"); // the job was removed between the lookup and the read
+    return std::move(**read);
+}
+
 bool FileSearchJobRunner::spent(const Pass& pass) const {
     return pass.halted || d_.should_stop() ||
            fsj::tick_budget_spent(pass.started_mono, d_.mono_ms());

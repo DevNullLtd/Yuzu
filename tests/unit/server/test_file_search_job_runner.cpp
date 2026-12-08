@@ -2730,6 +2730,98 @@ TEST_CASE("FileSearchJobRunner cancel answers not_found alike for an unknown id 
     CHECK(fx.audit_log.rows.empty());
 }
 
+TEST_CASE("FileSearchJobRunner view: the creator and an administrator read a job, anyone else reads "
+          "not_found, and no row is written",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3), "alice");
+    fx.admin.insert_or_assign("bob", not_admin());
+    fx.audit_log.rows.clear();
+    fx.admin_asked.clear();
+
+    const auto own = runner.view(job, "alice");
+    REQUIRE(own.has_value());
+    CHECK(own->job.job_id == job);
+    CHECK(own->job.created_by == "alice");
+    CHECK(own->devices.pending == 3);
+    CHECK(fx.admin_asked.empty()); // the creator is not asked for a role
+
+    const auto admin = runner.view(job, "root"); // an administrator reads another creator's job
+    REQUIRE(admin.has_value());
+    CHECK(admin->job.created_by == "alice");
+    CHECK(fx.admin_asked == std::vector<std::string>{"root"});
+
+    // Another creator who is not an administrator, and an unknown id, read the same answer.
+    const auto stranger = runner.view(job, "bob");
+    REQUIRE_FALSE(stranger.has_value());
+    CHECK(stranger.error() == "not_found");
+    const auto unknown_to_bob = runner.view("no-such-job", "bob");
+    REQUIRE_FALSE(unknown_to_bob.has_value());
+    CHECK(unknown_to_bob.error() == "not_found");
+    const auto unknown_to_root = runner.view("no-such-job", "root");
+    REQUIRE_FALSE(unknown_to_root.has_value());
+    CHECK(unknown_to_root.error() == "not_found");
+    CHECK(fx.audit_log.rows.empty()); // a read writes no row, a refused one included
+}
+
+TEST_CASE("FileSearchJobRunner view: an administrator check or a view read that cannot answer is "
+          "unavailable",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3), "alice");
+
+    fx.admin.insert_or_assign("bob", admin_unavailable());
+    const auto held = runner.view(job, "bob");
+    REQUIRE_FALSE(held.has_value());
+    CHECK(held.error() == "unavailable");
+
+    // The lookup of the job row answers; the one statement that also counts the devices cannot.
+    // The answer is a refusal, never zero counts.
+    fx.exec("ALTER TABLE file_search_job_store.job_device RENAME TO job_device_moved");
+    const auto unreadable = runner.view(job, "alice");
+    REQUIRE_FALSE(unreadable.has_value());
+    CHECK(unreadable.error() == "unavailable");
+
+    // A runner with no store reads nothing.
+    FileSearchJobRunner unwired{FileSearchJobRunner::Deps{}};
+    const auto none = unwired.view(job, "alice");
+    REQUIRE_FALSE(none.has_value());
+    CHECK(none.error() == "unavailable");
+}
+
+TEST_CASE("FileSearchJobRunner view: a job whose devices have all settled reads running until a tick "
+          "turn ends it",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3), "alice"); // too small for a trial: running
+    runner.tick();
+    REQUIRE(fx.sent.size() == 3);
+    for (const auto& id : agents(3)) {
+        const auto d = fx.device(job, id);
+        REQUIRE(fx.store
+                    ->record_answer(job, id, d.execution_id, {"done", "", 0, 0, "complete", "", 0},
+                                    {}, fx.now)
+                    .applied);
+    }
+
+    // Every device settled, no tick turn since: the documented reading, decided on status.
+    const auto settled = runner.view(job, "alice");
+    REQUIRE(settled.has_value());
+    CHECK(settled->job.status == "running");
+    CHECK(settled->devices.pending == 0);
+    CHECK(settled->devices.in_flight == 0);
+    CHECK(settled->devices.done == 3);
+
+    runner.tick(); // the turn that ends it
+    const auto ended = runner.view(job, "alice");
+    REQUIRE(ended.has_value());
+    CHECK(ended->job.status == "complete");
+    CHECK(ended->devices.done == 3);
+}
+
 TEST_CASE("FileSearchJobRunner cancel of an ended job answers its status, changes nothing and writes "
           "no row",
           "[pg][file_search_job]") {
