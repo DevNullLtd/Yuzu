@@ -382,9 +382,10 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
     fr.parse = scan::scan_parser(leg.stop, nullptr); // the walk names no secret (only `scan` declares keystore_secret_ref)
     fr.depth = kWalkDiskDepth;
     fr.admit = scan::candidate;
-    // a `.ssh` or `.gnupg` directory on a disk is read by file name only, under the owner and one-link rule (ADR-3010
-    // D4), the rule a `scan` root applies: no owner of its own, so the owner is that of the file's own directory
-    fr.key_dir = scan::general_key_dir();
+    // a `.ssh` or `.gnupg` directory on a disk, the unit's root included (a disk mounted in or below one), is read by
+    // file name only, under the owner and one-link rule (ADR-3010 D4), the rule a `scan` root applies: no owner of its
+    // own, so the owner is that of the file's own directory
+    fr.key_dir = scan::general_key_dir(unit.walk_root);
     fr.sniff_hit = scan::sniff_hit;
     fr.verify_multi_chunk = true;
     fr.paged_dirs = true;

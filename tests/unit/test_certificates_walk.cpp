@@ -905,15 +905,17 @@ TEST_CASE("walk pace: the hook runs before every source read of the discover and
 
 namespace {
 
-/// A disk unit over /r with one key directory, /r/home/u/.ssh, whose listing names `dir_owner` as its owner (none:
-/// the leg reports no owner), and the stamp each read reports for a file (owner, links).
+/// A disk unit over `unit_root` (/r, or the key directory itself) of a tree with one key directory, /r/home/u/.ssh,
+/// whose listing names `dir_owner` as its owner (none: the leg reports no owner), and the stamp each read reports for a
+/// file (owner, links).
 struct KeyDirRun {
     std::vector<cd::Item> items;
     std::vector<cd::SourceStatus> gaps;
     std::vector<std::string> touched;
 };
 
-KeyDirRun walk_key_dir(std::optional<std::uint64_t> dir_owner, std::uint64_t file_owner, std::uint64_t links) {
+KeyDirRun walk_key_dir(std::optional<std::uint64_t> dir_owner, std::uint64_t file_owner, std::uint64_t links,
+                       const std::string& unit_root = "/r") {
     Rig rig;
     const std::string line = std::string(yuzu::test::ssh_openpgp_fixtures::kSshKeys[0].line) + "\n";
     rig.add("/r/home/u/.ssh/authorized_keys", line);
@@ -934,7 +936,7 @@ KeyDirRun walk_key_dir(std::optional<std::uint64_t> dir_owner, std::uint64_t fil
         c.stamp.links = links;
         return c;
     };
-    const cd::Source source = cw::disk_source({"/r", "/r", {}}, leg, false);
+    const cd::Source source = cw::disk_source({unit_root, unit_root, {}}, leg, false);
     KeyDirRun out;
     std::string position;
     for (int guard = 0; guard < 50; ++guard) {
@@ -995,6 +997,15 @@ TEST_CASE("walk key directories: a .ssh directory on a disk is read by file name
     }
     SECTION("the control: the same file outside a key directory is read by the candidate rule, with no owner rule") {
         CHECK(items_at(walk_key_dir(1000, 2000, 2), "/r/etc/authorized_keys") == 1);
+    }
+    SECTION("a unit whose root is the key directory (a disk mounted there) takes the same rule") {
+        const KeyDirRun own = walk_key_dir(1000, 1000, 1, "/r/home/u/.ssh");
+        CHECK(items_at(own, "/r/home/u/.ssh/authorized_keys") == 1);
+        CHECK_FALSE(refused(own));
+        CHECK(std::ranges::count(own.touched, "/r/home/u/.ssh/leaf.pem") == 0);
+        const KeyDirRun foreign = walk_key_dir(1000, 2000, 1, "/r/home/u/.ssh");
+        CHECK(items_at(foreign, "/r/home/u/.ssh/authorized_keys") == 0);
+        CHECK(refused(foreign));
     }
 }
 

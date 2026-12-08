@@ -663,15 +663,18 @@ struct LocalUsers {
 }
 
 /// FileRoot::key_dir of a root that reads files by the general candidate rule (a `scan` root with no `admit` rule and
-/// every `walk` disk unit): a directory named `.ssh` or `.gnupg` below it, or a directory inside one, is read as the
-/// dedicated roots read theirs, by file name only, never by the candidate rule or the sniff, and under the owner and
-/// one-link rule with the owner of the file's own directory (ADR-3010 D4). The one definition of that rule for both
-/// actions.
-[[nodiscard]] inline std::function<const cd::KeyDirRule*(std::string_view)> general_key_dir() {
-    return [rules = std::array<cd::KeyDirRule, 2>{{{ssh::ssh_user_dir_admit, ssh::key_dir_parser(), ssh::ssh_key_sibling},
+/// every `walk` disk unit): a directory named `.ssh` or `.gnupg` (compared in ASCII lower case) at or below it, or a
+/// directory inside one, is read as the dedicated roots read theirs, by file name only, never by the candidate rule or
+/// the sniff, and under the owner and one-link rule with the owner of the file's own directory (ADR-3010 D4). The
+/// root's own path counts: a root that is itself in or below such a directory (a disk mounted there) reads every
+/// directory under that directory's rule, since its components are the outermost. The one definition of that rule for
+/// both actions.
+[[nodiscard]] inline std::function<const cd::KeyDirRule*(std::string_view)> general_key_dir(std::string_view root) {
+    return [at_root = user_key_dir_of(root),
+            rules = std::array<cd::KeyDirRule, 2>{{{ssh::ssh_user_dir_admit, ssh::key_dir_parser(), ssh::ssh_key_sibling},
                                                   {ssh::gnupg_dir_admit, ssh::key_dir_parser(), {}}}}](
                std::string_view below) -> const cd::KeyDirRule* {
-        const auto i = user_key_dir_of(below);
+        const auto i = at_root ? at_root : user_key_dir_of(below);
         return i ? &rules[*i] : nullptr;
     };
 }
@@ -705,7 +708,7 @@ struct LocalUsers {
                 return std::ranges::any_of(left, [&](const std::string& k) { return at_or_below(dir, k); });
             };
         // any other key directory below it is read as the dedicated roots read theirs (general_key_dir)
-        fr.key_dir = general_key_dir();
+        fr.key_dir = general_key_dir(root.path);
     }
     fr.owner = root.owner;
     if (root.key_sibling)

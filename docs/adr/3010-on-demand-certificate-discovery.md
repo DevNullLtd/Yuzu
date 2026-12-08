@@ -579,7 +579,8 @@ volume) with the reason `network_mount`, `fstype_not_allowed`, `private_namespac
 `firmlinks_only`; a walk from `/` therefore reads `partial` wherever a mount is refused. On Windows a fixed drive is a unit
 `X:/`, a drive that is not fixed a note, and a reparse point the walk skips is `partial` with `reparse_point_not_read`. A volume
 reached by two drive letters is walked twice. A disk unit opens the files `scan`'s candidate rule admits (D10b) and no others, except in a directory named `.ssh` or
-`.gnupg` or a directory inside one, where it opens only the names D4 admits there, by file name and never by the candidate rule
+`.gnupg`, compared without regard to case, or a directory inside one, the unit's root included when it is or lies in such a
+directory, where it opens only the names D4 admits there, by file name and never by the candidate rule
 or the sniff, and parses a file only when the stamp of the read that delivered its bytes says root or the owner of the file's
 own directory and one hard link; a directory whose owner is not known refuses its files before any read, and a refused file is
 `partial` with `owner_or_link_refused`. This is the rule a `scan` root applies (D4), through the one helper both actions use
