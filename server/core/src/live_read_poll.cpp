@@ -30,6 +30,26 @@ std::string detail_of(std::string_view text) {
     return std::string(utf8_clamp_prefix(text, kLiveDetailMaxBytes));
 }
 
+/// The text after the first `error|` at the start of a line of `text`, cut at the end of that line
+/// (a trailing '\r' dropped). Empty when no line starts with `error|`.
+std::string_view first_error_line_text(std::string_view text) {
+    constexpr std::string_view kPrefix = "error|";
+    while (!text.empty()) {
+        const auto nl = text.find('\n');
+        std::string_view line = text.substr(0, nl);
+        if (line.starts_with(kPrefix)) {
+            line.remove_prefix(kPrefix.size());
+            if (!line.empty() && line.back() == '\r')
+                line.remove_suffix(1);
+            return line;
+        }
+        if (nl == std::string_view::npos)
+            break;
+        text.remove_prefix(nl + 1);
+    }
+    return {};
+}
+
 } // namespace
 
 LiveRowsVerdict reduce_rows(std::span<const StoredResponse> rows, std::string_view agent_id,
@@ -74,6 +94,22 @@ LiveRowsVerdict reduce_rows(std::span<const StoredResponse> rows, std::string_vi
     // before any joining work is spent on output that will be discarded.
     if (failed) {
         v.outcome = LiveOutcome::kDeviceFailed;
+        // The agent reports a plugin failure by writing `error|<text>` to the output and returning
+        // non-zero, which the frame mapping makes a FAILURE frame with no `error` field. With no
+        // failure text, the device's own words are the first `error|` line of the output (rows in
+        // ingest order, then the head chunk the store's cut may have dropped), so the answer does
+        // not read as an empty reason. A failure that has text keeps it; nothing else changes.
+        if (failure_text.empty()) {
+            for (const auto* r : mine) {
+                const auto text = first_error_line_text(r->output);
+                if (!text.empty()) {
+                    failure_text.assign(text);
+                    break;
+                }
+            }
+            if (failure_text.empty() && facts != nullptr)
+                failure_text.assign(first_error_line_text(facts->head_output));
+        }
         v.detail = detail_of(failure_text);
         return v;
     }

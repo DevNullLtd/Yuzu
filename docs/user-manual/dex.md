@@ -769,9 +769,14 @@ does (agentic-first parity):
   sampling settings. `unavailable` (a `200`) is returned only when the plugin
   itself reports `constrained`, `unavailable` or `permission_denied` with no
   row, so an empty list proves nothing; the shipped action does not report one,
-  so it is rare. `device_error` is a `502` (an MCP tool error): the agent
-  answered an error line anywhere in its output, even after rows, or the output
-  was not the expected shape. The perf answer has no `generated_at` and its
+  so it is rare. Two device errors are a `502` (an MCP tool error). When the
+  device's `echo` query itself fails, the agent reports a failure whose reason
+  is its own `error|` line, so the message reads `device query failed: <device
+  text>` (reason `device_failed`; bad SQL, an offline store and an
+  uninitialised database differ in that text). `device_error` (message `device
+  reported an error: <text>`) is the agent answering an error line anywhere in a
+  successful output, even after rows, or an output that was not the expected
+  shape. The perf answer has no `generated_at` and its
   query has no time bound, so a device that stopped collecting still answers its
   last rollups: check the newest `hour_ts`. The apps answer has no timestamp at
   all, and a device whose clock is skewed from the server's can read

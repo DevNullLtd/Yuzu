@@ -68049,6 +68049,22 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: a device error and an u
             CHECK(mcp_dex_count(f.metrics, t, "ok") == 0.0);
             CHECK(dex_domain_rows(f.ts) == std::vector<std::string>{dex_requested(t)});
         }
+        // The shape the agent really sends: a RUNNING frame carrying `error|<text>` and a terminal
+        // FAILURE frame with NO error field. The device's own text must reach the message.
+        SECTION(std::string(t.read) + ": a failure frame with no error text carries the device's error| line") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 0, "error|bad sql\n", {}, 100);
+            f.put_row("live-cmd-1", "WS-1", 2, "", {}, 101);
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(err["message"] == "device query failed (device text): bad sql");
+            CHECK(err["data"]["reason"] == "device_failed");
+            CHECK(err["data"]["retry_after_ms"].is_null());
+            CHECK(mcp_dex_count(f.metrics, t, "device_failed") == 1.0);
+            CHECK(mcp_dex_count(f.metrics, t, "ok") == 0.0);
+            CHECK(dex_domain_rows(f.ts) == std::vector<std::string>{dex_requested(t)});
+        }
         // The poll catches an error line only at the head of the output; every other shape is the
         // builder's verdict, and it must be the same tool error carrying the same device text.
         struct Shaped {

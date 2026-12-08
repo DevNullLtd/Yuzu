@@ -12316,6 +12316,34 @@ TEST_CASE("REST dex perf-live and procperf-live: a device error and an unreadabl
                 CHECK(lease_returned(h));
             }
         }
+        // The shape the agent really sends: a RUNNING frame carrying `error|<text>` and a terminal
+        // FAILURE frame with NO error field (status 2, empty error_detail). The device's own text
+        // must reach the reason, so bad SQL and an offline store read differently.
+        DYNAMIC_SECTION(r.name << " a failure frame with no error text carries the device's error| line") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse chunk;
+            chunk.instruction_id = "echo-live";
+            chunk.agent_id = "WS-1";
+            chunk.status = 0;
+            chunk.output = "error|bad sql\n";
+            h.resp_store->store(chunk);
+            StoredResponse fin;
+            fin.instruction_id = "echo-live";
+            fin.agent_id = "WS-1";
+            fin.status = 2;
+            h.resp_store->store(fin);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 502);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK_FALSE(j.contains("data"));
+            CHECK(j["error"]["reason"] == "device_failed");
+            CHECK(j["error"]["message"] == "device query failed: bad sql");
+            CHECK(dex_echo_count(h, r, "device_failed") == 1.0);
+            CHECK(dex_echo_count(h, r, "ok") == 0.0);
+            REQUIRE(h.audit_log.size() == 1); // the requested row alone
+        }
         DYNAMIC_SECTION(r.name << " device error text carries no control or direction characters") {
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};
             RestGsHarness h(true, true, true, true, &pool);

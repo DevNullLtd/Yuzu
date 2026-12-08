@@ -176,6 +176,49 @@ TEST_CASE("reduce_rows: a failure row wins at once, with or without partial outp
     }
 }
 
+TEST_CASE("reduce_rows: a failure frame with no error text carries the device's error| line", "[live][poll]") {
+    // The agent reports a plugin failure as `error|<text>` output plus a non-zero return, which
+    // arrives as a status-2 frame with an EMPTY error_detail.
+    SECTION("empty error_detail, error| output: the output line is the detail") {
+        const std::vector<StoredResponse> rows{row(1, 100, 2, "error|bad sql\nignored second line\n")};
+        const auto v = live::reduce_rows(rows, "agent-1");
+        CHECK(v.outcome == live::LiveOutcome::kDeviceFailed);
+        CHECK(v.detail == "bad sql");
+        CHECK(v.output.empty());
+    }
+    SECTION("the first error| line of a later chunk, and a CRLF line ending") {
+        const std::vector<StoredResponse> rows{row(1, 100, 0, "partial\n"),
+                                               row(2, 101, 2, "x|y\r\nerror|store offline\r\n")};
+        CHECK(live::reduce_rows(rows, "agent-1").detail == "store offline");
+    }
+    SECTION("a non-empty error_detail still wins over the output") {
+        const std::vector<StoredResponse> rows{row(1, 100, 2, "error|from output", "agent-1", "from frame")};
+        const auto v = live::reduce_rows(rows, "agent-1");
+        CHECK(v.outcome == live::LiveOutcome::kDeviceFailed);
+        CHECK(v.detail == "from frame");
+    }
+    SECTION("no error| line: the detail stays empty") {
+        const std::vector<StoredResponse> rows{row(1, 100, 2, "not an error line\n")};
+        const auto v = live::reduce_rows(rows, "agent-1");
+        CHECK(v.outcome == live::LiveOutcome::kDeviceFailed);
+        CHECK(v.detail.empty());
+    }
+    SECTION("the text is bounded to the detail cap") {
+        const std::vector<StoredResponse> rows{row(1, 100, 2, "error|" + std::string(5000, 'x'))};
+        CHECK(live::reduce_rows(rows, "agent-1").detail.size() == live::kLiveDetailMaxBytes);
+    }
+    SECTION("a failure the store's facts report, whose head chunk the cut dropped") {
+        BoundedFacts f;
+        f.any_failed = true;
+        f.any_terminal = true;
+        f.head_output = "error|head text";
+        const std::vector<StoredResponse> rows{row(2, 101, 2, "")};
+        const auto v = live::reduce_rows(rows, "agent-1", &f, true);
+        CHECK(v.outcome == live::LiveOutcome::kDeviceFailed);
+        CHECK(v.detail == "head text");
+    }
+}
+
 TEST_CASE("reduce_rows: failure detail is bounded to 200 bytes", "[live][poll]") {
     const std::vector<StoredResponse> rows{row(1, 100, 3, "", "agent-1", std::string(5000, 'x'))};
     const auto v = live::reduce_rows(rows, "agent-1");

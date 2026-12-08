@@ -120,7 +120,10 @@ way, because the shipped Echo `sql` action reports no plugin status) or
 `unavailable` (no row, and the agent's plugin status is constrained,
 unavailable or permission denied, so an empty list proves nothing). An agent
 error line anywhere in the output, even after rows, and an answer of the wrong
-shape are errors (`device_error`), never a successful answer. The answer has no
+shape are errors (`device_error`), never a successful answer. A query the device
+failed outright is `device_failed`, whose message carries the device's own
+`error|` text (bad SQL, an offline store and an uninitialised database read
+differently). The answer has no
 `generated_at` and the query has no time bound, so a device that stopped
 collecting still answers its last rollups: check the newest `hour_ts`. It is a
 live probe, not a free read: it dispatches one canned Echo query to the device,
