@@ -5,6 +5,7 @@
 #include "audit_store.hpp"
 #include "capability_decls/plugin_action_catalogue_file_search.hpp"
 #include "forensics_read_audit.hpp"
+#include "reserved_definition_id.hpp"
 #include "response_store.hpp"
 #include "secure_random.hpp"
 #include "sha256_hex.hpp"
@@ -33,6 +34,10 @@ static_assert(kSliceCapability.action == "search", "a slice runs the search acti
 // what the approval subject names: the two windows are one number.
 static_assert(fsj::kJobWindowMs == approval_continuation::kCoverSeconds * 1000,
               "the approval cover window and the job window must be the same");
+// The job's approval definition id sits in the reserved namespace, so no instruction definition can be
+// authored under it.
+static_assert(fsj::kApprovalDefinitionId.starts_with(kFileSearchJobDefinitionPrefix),
+              "the file search job approval definition id must sit under its reserved prefix");
 
 constexpr std::string_view kCreateVerb = "file_search_job.create";
 constexpr std::string_view kCancelVerb = "file_search_job.cancel";
