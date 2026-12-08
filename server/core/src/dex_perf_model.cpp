@@ -389,12 +389,12 @@ std::vector<DexPerfDeviceRow> dex_perf_device_list(const DexPerfSnapshot& snap, 
 
 namespace {
 
-std::vector<std::string> split_pipe(const std::string& line) {
-    std::vector<std::string> out;
+std::vector<std::string_view> split_pipe(std::string_view line) {
+    std::vector<std::string_view> out;
     std::size_t pos = 0;
     while (true) {
         const auto bar = line.find('|', pos);
-        if (bar == std::string::npos) {
+        if (bar == std::string_view::npos) {
             out.push_back(line.substr(pos));
             return out;
         }
@@ -418,11 +418,12 @@ std::vector<std::string> split_pipe(const std::string& line) {
 // comma-decimal-locale mis-parse of "42.5" into a rejection instead of a
 // silent value distortion (G3 cpp-expert). libc++ on Apple Clang has no FP
 // from_chars, so stod+pos is the portable form.
-std::optional<double> cell_double(const std::string& s) {
+std::optional<double> cell_double(std::string_view cell) {
     constexpr double kMaxSaneCell = 1.0e15;
-    if (s.empty() || s.size() > 32)
+    if (cell.empty() || cell.size() > 32)
         return std::nullopt;
     try {
+        const std::string s(cell);
         std::size_t pos = 0;
         const double v = std::stod(s, &pos);
         if (pos == s.size() && std::isfinite(v) && v >= 0.0 && v <= kMaxSaneCell)
@@ -433,34 +434,112 @@ std::optional<double> cell_double(const std::string& s) {
 
 // A trailer line the echo.sql output ends with (`__total__|N`; older fixtures use `total|N`):
 // expected, not a skipped row.
-bool is_trailer_line(const std::string& line) {
+bool is_trailer_line(std::string_view line) {
     return line.starts_with("__total__|") || line.starts_with("total|");
 }
 
+// The next line of `output` from `pos` (advanced past it), without its CR. A view, so a line of
+// any length is never copied.
+std::string_view next_line(const std::string& output, std::size_t& pos) {
+    const auto nl = output.find('\n', pos);
+    const std::size_t end = (nl == std::string::npos) ? output.size() : nl;
+    std::string_view line(output.data() + pos, end - pos);
+    pos = (nl == std::string::npos) ? output.size() : nl + 1;
+    if (!line.empty() && line.back() == '\r')
+        line.remove_suffix(1);
+    return line;
+}
+
 // True when `output` holds a non-blank, non-trailer line at or after `pos`: the parser stopped
-// at its row cap with data still unread.
+// early (its row cap or its skipped-line cap) with data still unread.
 bool remainder_has_data(const std::string& output, std::size_t pos) {
     while (pos < output.size()) {
-        const auto nl = output.find('\n', pos);
-        std::string line = output.substr(pos, (nl == std::string::npos ? output.size() : nl) - pos);
-        pos = (nl == std::string::npos) ? output.size() : nl + 1;
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
+        const auto line = next_line(output, pos);
         if (!line.empty() && !is_trailer_line(line))
             return true;
     }
     return false;
 }
 
+// A data line longer than this is never a row of either read (the widest row is a 256-byte name and
+// a handful of 32-byte cells), so it is counted and skipped before it is split into cells: a device
+// cannot make the server build millions of cells out of one line of `|`.
+constexpr std::size_t kMaxLineBytes = 4096;
+
+// The parsers stop once this many lines have been skipped: past it the rest of the output is
+// junk or forged, and reading it all would only cost time.
+constexpr std::int64_t kMaxSkippedLines = 10000;
+
 // Bytes of agent `error|` text kept in the parse outcome.
 constexpr std::size_t kDeviceErrorMaxBytes = 200;
 
-std::string device_error_text(const std::string& line) {
+std::string device_error_text(std::string_view line) {
     // line starts with "error|"; keep the text after it, cut on a UTF-8 boundary.
-    return std::string(utf8_clamp_prefix(std::string_view(line).substr(6), kDeviceErrorMaxBytes));
+    return std::string(utf8_clamp_prefix(line.substr(6), kDeviceErrorMaxBytes));
 }
 
 } // namespace
+
+std::string dex_clean_device_text(std::string_view s, std::size_t max_bytes) {
+    // Invalid UTF-8 first (so the byte patterns below are matched on whole characters), then drop
+    // what a reader of the text could be steered by, then cut on a character boundary.
+    const std::string clean = sanitize_utf8_strict(s);
+    std::string kept;
+    kept.reserve(clean.size());
+    const auto at = [&clean](std::size_t i) -> unsigned char {
+        return i < clean.size() ? static_cast<unsigned char>(clean[i]) : 0;
+    };
+    std::size_t i = 0;
+    while (i < clean.size()) {
+        const unsigned char c = at(i);
+        std::size_t len = 1;
+        bool drop = false;
+        if (c < 0x20 || c == 0x7f) {
+            drop = true; // C0 controls and DEL
+        } else if (c == 0xC2 && at(i + 1) >= 0x80 && at(i + 1) <= 0x9F) {
+            len = 2;
+            drop = true; // U+0080..U+009F, the C1 controls
+        } else if (c == 0xD8 && at(i + 1) == 0x9C) {
+            len = 2;
+            drop = true; // U+061C ARABIC LETTER MARK
+        } else if (c == 0xE2 && at(i + 1) == 0x80 &&
+                   (at(i + 2) == 0x8E || at(i + 2) == 0x8F ||
+                    (at(i + 2) >= 0xAA && at(i + 2) <= 0xAE))) {
+            len = 3;
+            drop = true; // U+200E, U+200F, U+202A..U+202E
+        } else if (c == 0xE2 && at(i + 1) == 0x81 && at(i + 2) >= 0xA6 && at(i + 2) <= 0xA9) {
+            len = 3;
+            drop = true; // U+2066..U+2069
+        } else if (c >= 0xC0) {
+            // any other multi-byte character is kept whole
+            len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+        }
+        if (!drop)
+            kept.append(clean, i, len);
+        i += len;
+    }
+    return std::string(utf8_clamp_prefix(kept, max_bytes));
+}
+
+DexEchoReadVerdict dex_echo_read_verdict(const nlohmann::json& body) {
+    DexEchoReadVerdict v;
+    if (!body.is_object())
+        return v;
+    const auto it = body.find("status");
+    if (it == body.end() || !it->is_string())
+        return v;
+    const auto& status = it->get_ref<const std::string&>();
+    if (status == "device_error") {
+        v.failed = true;
+        v.device_error = true;
+        const auto text = body.find("device_error");
+        if (text != body.end() && text->is_string())
+            v.device_text = text->get<std::string>();
+    } else if (status == "unreadable") {
+        v.failed = true;
+    }
+    return v;
+}
 
 std::string dex_procperf_sql_at(std::int64_t now_epoch_s) {
     const auto cutoff = now_epoch_s - 86400;
@@ -493,15 +572,13 @@ DexPerfParse parse_dex_perf_output_ex(const std::string& output) {
     // (schema cell i names data cell i-1 — the "__schema__" marker is cell 0).
     int col_ts = -1, col_cpu = -1, col_mem = -1, col_rlat = -1, col_wlat = -1;
     bool have_schema = false;
+    bool stopped_on_skips = false;
     std::size_t pos = 0;
     int rows = 0;
-    while (pos < output.size() && rows < 200) {
-        const auto nl = output.find('\n', pos);
-        std::string line =
-            output.substr(pos, (nl == std::string::npos ? output.size() : nl) - pos);
-        pos = (nl == std::string::npos) ? output.size() : nl + 1;
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
+    // Counts one dropped line and reports whether the skipped-line cap was reached.
+    const auto skip_line = [&info]() { return ++info.skipped_rows >= kMaxSkippedLines; };
+    while (pos < output.size() && rows < kDexPerfRowCap) {
+        const auto line = next_line(output, pos);
         if (line.empty())
             continue;
         if (!have_schema) {
@@ -511,31 +588,61 @@ DexPerfParse parse_dex_perf_output_ex(const std::string& output) {
                 info.device_error = device_error_text(line);
                 return res;
             }
-            if (!line.starts_with("__schema__|"))
+            if (line.size() <= kMaxLineBytes && line.starts_with("__schema__|")) {
+                const auto cols = split_pipe(line);
+                for (int i = 1; i < static_cast<int>(cols.size()); ++i) {
+                    if (cols[i] == "hour_ts") col_ts = i - 1;
+                    else if (cols[i] == "cpu_avg") col_cpu = i - 1;
+                    else if (cols[i] == "mem_avg") col_mem = i - 1;
+                    else if (cols[i] == "read_lat_us_avg") col_rlat = i - 1;
+                    else if (cols[i] == "write_lat_us_avg") col_wlat = i - 1;
+                }
+                if (col_ts < 0 || col_cpu < 0 || col_mem < 0 || col_rlat < 0 || col_wlat < 0) {
+                    // wrong shape: refuse rather than guess
+                    info.state = DexEchoParseState::kBadShape;
+                    return res;
+                }
+                have_schema = true;
+                info.state = DexEchoParseState::kOk;
                 continue;
-            const auto cols = split_pipe(line);
-            for (int i = 1; i < static_cast<int>(cols.size()); ++i) {
-                if (cols[i] == "hour_ts") col_ts = i - 1;
-                else if (cols[i] == "cpu_avg") col_cpu = i - 1;
-                else if (cols[i] == "mem_avg") col_mem = i - 1;
-                else if (cols[i] == "read_lat_us_avg") col_rlat = i - 1;
-                else if (cols[i] == "write_lat_us_avg") col_wlat = i - 1;
             }
-            if (col_ts < 0 || col_cpu < 0 || col_mem < 0 || col_rlat < 0 || col_wlat < 0) {
-                // wrong shape: refuse rather than guess
-                info.state = DexEchoParseState::kBadShape;
+            // Output before the schema line that is neither: dropped, and counted.
+            if (skip_line()) {
+                stopped_on_skips = remainder_has_data(output, pos);
+                break;
+            }
+            continue;
+        }
+        if (line.size() > kMaxLineBytes) {
+            if (line.starts_with("error|")) {
+                // a late error line: never a row, whatever its length
+                info.state = DexEchoParseState::kDeviceError;
+                info.device_error = device_error_text(line);
+                out.clear();
                 return res;
             }
-            have_schema = true;
-            info.state = DexEchoParseState::kOk;
+            if (skip_line()) {
+                stopped_on_skips = remainder_has_data(output, pos);
+                break;
+            }
             continue;
         }
         const auto cells = split_pipe(line);
         const int need = (std::max)({col_ts, col_cpu, col_mem, col_rlat, col_wlat});
         if (static_cast<int>(cells.size()) <= need) {
+            if (line.starts_with("error|")) {
+                // an `error|<text>` line after the schema is too short to be a row: the device
+                // failed part-way. (A full-width row whose first cell is `error` is a row.)
+                info.state = DexEchoParseState::kDeviceError;
+                info.device_error = device_error_text(line);
+                out.clear();
+                return res;
+            }
             // trailer ("__total__|N") or a torn row
-            if (!is_trailer_line(line))
-                ++info.skipped_rows;
+            if (!is_trailer_line(line) && skip_line()) {
+                stopped_on_skips = remainder_has_data(output, pos);
+                break;
+            }
             continue;
         }
         const auto ts = cell_double(cells[static_cast<std::size_t>(col_ts)]);
@@ -544,7 +651,10 @@ DexPerfParse parse_dex_perf_output_ex(const std::string& output) {
         const auto rl = cell_double(cells[static_cast<std::size_t>(col_rlat)]);
         const auto wl = cell_double(cells[static_cast<std::size_t>(col_wlat)]);
         if (!ts || !cpu || !mem || !rl || !wl) {
-            ++info.skipped_rows;
+            if (skip_line()) {
+                stopped_on_skips = remainder_has_data(output, pos);
+                break;
+            }
             continue;
         }
         ++rows;
@@ -560,9 +670,10 @@ DexPerfParse parse_dex_perf_output_ex(const std::string& output) {
         p.disk_lat_ms = std::clamp((std::max)(*rl, *wl) / 1000.0, 0.0, 1000.0);
         out.push_back(p);
     }
-    info.row_cap_hit = rows >= 200 && remainder_has_data(output, pos);
-    std::sort(out.begin(), out.end(),
-              [](const DexPerfPoint& a, const DexPerfPoint& b) { return a.hour_ts < b.hour_ts; });
+    info.row_cap_hit = stopped_on_skips || (rows >= kDexPerfRowCap && remainder_has_data(output, pos));
+    // Stable: two rows of one hour keep the order the device sent them in.
+    std::stable_sort(out.begin(), out.end(),
+                     [](const DexPerfPoint& a, const DexPerfPoint& b) { return a.hour_ts < b.hour_ts; });
     return res;
 }
 
@@ -581,16 +692,13 @@ DexProcPerfParse parse_dex_procperf_output_ex(const std::string& output) {
     int col_name = -1, col_samples = -1, col_inst = -1, col_cpu_avg = -1, col_cpu_max = -1,
         col_ws_avg = -1, col_ws_max = -1, col_hours = -1;
     bool have_schema = false;
+    bool stopped_on_skips = false;
     std::size_t pos = 0;
     int rows = 0;
     constexpr double kMaxSaneWsBytes = 1.125899906842624e15; // 1 PiB — beyond absurd
-    while (pos < output.size() && rows < 100) {
-        const auto nl = output.find('\n', pos);
-        std::string line =
-            output.substr(pos, (nl == std::string::npos ? output.size() : nl) - pos);
-        pos = (nl == std::string::npos) ? output.size() : nl + 1;
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
+    const auto skip_line = [&info]() { return ++info.skipped_rows >= kMaxSkippedLines; };
+    while (pos < output.size() && rows < kDexProcPerfRowCap) {
+        const auto line = next_line(output, pos);
         if (line.empty())
             continue;
         if (!have_schema) {
@@ -600,63 +708,93 @@ DexProcPerfParse parse_dex_procperf_output_ex(const std::string& output) {
                 info.device_error = device_error_text(line);
                 return res;
             }
-            if (!line.starts_with("__schema__|"))
+            if (line.size() <= kMaxLineBytes && line.starts_with("__schema__|")) {
+                const auto cols = split_pipe(line);
+                for (int i = 1; i < static_cast<int>(cols.size()); ++i) {
+                    if (cols[i] == "name") col_name = i - 1;
+                    else if (cols[i] == "samples") col_samples = i - 1;
+                    else if (cols[i] == "instances_max") col_inst = i - 1;
+                    else if (cols[i] == "cpu_avg") col_cpu_avg = i - 1;
+                    else if (cols[i] == "cpu_max") col_cpu_max = i - 1;
+                    else if (cols[i] == "ws_avg") col_ws_avg = i - 1;
+                    else if (cols[i] == "ws_max") col_ws_max = i - 1;
+                    else if (cols[i] == "hours") col_hours = i - 1;
+                }
+                if (col_name < 0 || col_samples < 0 || col_inst < 0 || col_cpu_avg < 0 ||
+                    col_cpu_max < 0 || col_ws_avg < 0 || col_ws_max < 0 || col_hours < 0) {
+                    // wrong shape: refuse rather than guess
+                    info.state = DexEchoParseState::kBadShape;
+                    return res;
+                }
+                have_schema = true;
+                info.state = DexEchoParseState::kOk;
                 continue;
-            const auto cols = split_pipe(line);
-            for (int i = 1; i < static_cast<int>(cols.size()); ++i) {
-                if (cols[i] == "name") col_name = i - 1;
-                else if (cols[i] == "samples") col_samples = i - 1;
-                else if (cols[i] == "instances_max") col_inst = i - 1;
-                else if (cols[i] == "cpu_avg") col_cpu_avg = i - 1;
-                else if (cols[i] == "cpu_max") col_cpu_max = i - 1;
-                else if (cols[i] == "ws_avg") col_ws_avg = i - 1;
-                else if (cols[i] == "ws_max") col_ws_max = i - 1;
-                else if (cols[i] == "hours") col_hours = i - 1;
             }
-            if (col_name < 0 || col_samples < 0 || col_inst < 0 || col_cpu_avg < 0 ||
-                col_cpu_max < 0 || col_ws_avg < 0 || col_ws_max < 0 || col_hours < 0) {
-                // wrong shape: refuse rather than guess
-                info.state = DexEchoParseState::kBadShape;
+            // Output before the schema line that is neither: dropped, and counted.
+            if (skip_line()) {
+                stopped_on_skips = remainder_has_data(output, pos);
+                break;
+            }
+            continue;
+        }
+        if (line.size() > kMaxLineBytes) {
+            if (line.starts_with("error|")) {
+                // a late error line: never a row, whatever its length
+                info.state = DexEchoParseState::kDeviceError;
+                info.device_error = device_error_text(line);
+                out.clear();
                 return res;
             }
-            have_schema = true;
-            info.state = DexEchoParseState::kOk;
+            if (skip_line()) {
+                stopped_on_skips = remainder_has_data(output, pos);
+                break;
+            }
             continue;
         }
         const auto cells = split_pipe(line);
         const int need = (std::max)({col_name, col_samples, col_inst, col_cpu_avg, col_cpu_max,
                                      col_ws_avg, col_ws_max, col_hours});
         if (static_cast<int>(cells.size()) <= need) {
+            if (line.starts_with("error|")) {
+                // an `error|<text>` line after the schema is too short to be a row: the device
+                // failed part-way. (A full-width row whose first cell is `error` is a row.)
+                info.state = DexEchoParseState::kDeviceError;
+                info.device_error = device_error_text(line);
+                out.clear();
+                return res;
+            }
             // trailer ("__total__|N") or a torn row
-            if (!is_trailer_line(line))
-                ++info.skipped_rows;
+            if (!is_trailer_line(line) && skip_line()) {
+                stopped_on_skips = remainder_has_data(output, pos);
+                break;
+            }
             continue;
         }
-        const auto& name = cells[static_cast<std::size_t>(col_name)];
-        if (name.empty() || name.size() > 256) {
-            // a forged/torn name cell must not render
-            ++info.skipped_rows;
-            continue;
+        const auto name = cells[static_cast<std::size_t>(col_name)];
+        bool keep = !(name.empty() || name.size() > 256); // a forged/torn name cell must not render
+        std::optional<double> samples, inst, cpu_avg, cpu_max, ws_avg, ws_max, hours;
+        if (keep) {
+            samples = cell_double(cells[static_cast<std::size_t>(col_samples)]);
+            inst = cell_double(cells[static_cast<std::size_t>(col_inst)]);
+            cpu_avg = cell_double(cells[static_cast<std::size_t>(col_cpu_avg)]);
+            cpu_max = cell_double(cells[static_cast<std::size_t>(col_cpu_max)]);
+            ws_avg = cell_double(cells[static_cast<std::size_t>(col_ws_avg)]);
+            ws_max = cell_double(cells[static_cast<std::size_t>(col_ws_max)]);
+            hours = cell_double(cells[static_cast<std::size_t>(col_hours)]);
+            keep = samples && inst && cpu_avg && cpu_max && ws_avg && ws_max && hours &&
+                   // a forged working-set claim rejects the row
+                   *ws_avg <= kMaxSaneWsBytes && *ws_max <= kMaxSaneWsBytes;
         }
-        const auto samples = cell_double(cells[static_cast<std::size_t>(col_samples)]);
-        const auto inst = cell_double(cells[static_cast<std::size_t>(col_inst)]);
-        const auto cpu_avg = cell_double(cells[static_cast<std::size_t>(col_cpu_avg)]);
-        const auto cpu_max = cell_double(cells[static_cast<std::size_t>(col_cpu_max)]);
-        const auto ws_avg = cell_double(cells[static_cast<std::size_t>(col_ws_avg)]);
-        const auto ws_max = cell_double(cells[static_cast<std::size_t>(col_ws_max)]);
-        const auto hours = cell_double(cells[static_cast<std::size_t>(col_hours)]);
-        if (!samples || !inst || !cpu_avg || !cpu_max || !ws_avg || !ws_max || !hours) {
-            ++info.skipped_rows;
-            continue;
-        }
-        if (*ws_avg > kMaxSaneWsBytes || *ws_max > kMaxSaneWsBytes) {
-            // forged working-set claim: reject the row
-            ++info.skipped_rows;
+        if (!keep) {
+            if (skip_line()) {
+                stopped_on_skips = remainder_has_data(output, pos);
+                break;
+            }
             continue;
         }
         ++rows;
         DexProcPerfRow r;
-        r.name = name;
+        r.name = std::string(name);
         r.samples = static_cast<std::int64_t>(*samples);
         r.instances_max = static_cast<std::int64_t>(*inst);
         r.cpu_avg = std::clamp(*cpu_avg, 0.0, 100.0); // a >100% share is a lie
@@ -666,7 +804,8 @@ DexProcPerfParse parse_dex_procperf_output_ex(const std::string& output) {
         r.hours = static_cast<std::int64_t>(*hours);
         out.push_back(std::move(r));
     }
-    info.row_cap_hit = rows >= 100 && remainder_has_data(output, pos);
+    info.row_cap_hit =
+        stopped_on_skips || (rows >= kDexProcPerfRowCap && remainder_has_data(output, pos));
     return res;
 }
 
@@ -679,6 +818,7 @@ std::vector<DexProcPerfRow> parse_dex_procperf_output(const std::string& output)
 namespace {
 
 constexpr std::size_t kAppNameJsonMaxBytes = 256;
+constexpr std::size_t kDeviceErrorJsonMaxBytes = 200;
 
 std::string_view plugin_status_token(std::string_view s) {
     for (const std::string_view known :
@@ -689,21 +829,29 @@ std::string_view plugin_status_token(std::string_view s) {
     return "undeclared";
 }
 
+bool plugin_status_is_degraded(std::string_view plugin_status) {
+    return plugin_status == "constrained" || plugin_status == "unavailable" ||
+           plugin_status == "permission_denied";
+}
+
 const char* read_status_token(const DexEchoParseInfo& info, bool have_rows,
                               std::string_view plugin_status) {
     switch (info.state) {
     case DexEchoParseState::kDeviceError:
         return "device_error";
     case DexEchoParseState::kBadShape:
-    case DexEchoParseState::kNoSchema:
         return "unreadable";
+    case DexEchoParseState::kNoSchema:
+        // No schema line at all. Under a degraded plugin status (the agent graded the read
+        // constrained, unavailable or permission_denied) the empty answer is that grading, not a
+        // malformed one, so it reads `unavailable`; under ok or undeclared it is foreign output.
+        return plugin_status_is_degraded(plugin_status) ? "unavailable" : "unreadable";
     case DexEchoParseState::kOk:
         break;
     }
     if (have_rows)
         return "ok";
-    if (plugin_status == "constrained" || plugin_status == "unavailable" ||
-        plugin_status == "permission_denied")
+    if (plugin_status_is_degraded(plugin_status))
         return "unavailable";
     return "no_history";
 }
@@ -738,7 +886,7 @@ void read_trailer(nlohmann::json& j, const DexEchoParseInfo& info, const DexEcho
     j["truncated"] = info.row_cap_hit || facts.output_truncated;
     j["skipped_rows"] = info.skipped_rows;
     if (info.state == DexEchoParseState::kDeviceError)
-        j["device_error"] = utf8_clean_clamp(info.device_error, 200);
+        j["device_error"] = dex_clean_device_text(info.device_error, kDeviceErrorJsonMaxBytes);
     else
         j["device_error"] = nullptr;
 }
@@ -765,23 +913,33 @@ nlohmann::json dex_device_perf_json(const DexPerfParse& parsed, const DexEchoRea
 
 nlohmann::json dex_device_procperf_json(const DexProcPerfParse& parsed,
                                         const DexEchoReadFacts& facts) {
-    const auto info = effective_info(parsed.info, facts);
+    auto info = effective_info(parsed.info, facts);
     const bool failed = info.state == DexEchoParseState::kDeviceError;
-    const auto rows = failed ? std::vector<DexProcPerfRow>{} : parsed.rows;
-    auto j = read_envelope("procperf", info, !rows.empty(), facts);
+    // The name is device text on its way to a reader (an LLM-driven client reads it): control and
+    // direction-steering characters are dropped, and a row left with no name is dropped and counted
+    // like any other forged row.
     auto apps = nlohmann::json::array();
-    for (const auto& r : rows) {
-        apps.push_back({{"name", utf8_clean_clamp(r.name, kAppNameJsonMaxBytes)},
-                        {"samples", r.samples},
-                        {"instances_max", r.instances_max},
-                        {"cpu_avg_pct", r.cpu_avg},
-                        {"cpu_max_pct", r.cpu_max},
-                        {"working_set_avg_bytes", r.ws_avg_bytes},
-                        {"working_set_max_bytes", r.ws_max_bytes},
-                        {"hours", r.hours}});
+    if (!failed) {
+        for (const auto& r : parsed.rows) {
+            auto name = dex_clean_device_text(r.name, kAppNameJsonMaxBytes);
+            if (name.empty()) {
+                ++info.skipped_rows;
+                continue;
+            }
+            apps.push_back({{"name", std::move(name)},
+                            {"samples", r.samples},
+                            {"instances_max", r.instances_max},
+                            {"cpu_avg_pct", r.cpu_avg},
+                            {"cpu_max_pct", r.cpu_max},
+                            {"working_set_avg_bytes", r.ws_avg_bytes},
+                            {"working_set_max_bytes", r.ws_max_bytes},
+                            {"hours", r.hours}});
+        }
     }
+    const std::size_t count = apps.size();
+    auto j = read_envelope("procperf", info, count != 0, facts);
     j["apps"] = std::move(apps);
-    j["count"] = rows.size();
+    j["count"] = count;
     read_trailer(j, info, facts, kDexProcPerfQueryLimit, kDexProcPerfRowCap);
     return j;
 }

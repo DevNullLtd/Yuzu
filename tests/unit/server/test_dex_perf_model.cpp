@@ -1901,3 +1901,289 @@ TEST_CASE("dex perf canned SQL: the wall-clock wrapper embeds now minus 24 h", "
     CHECK(cutoff >= before - 86400);
     CHECK(cutoff <= after - 86400);
 }
+
+// ── Governance fix round: an `error|` line anywhere, the bounded parsers, the shared verdict ──
+
+namespace {
+// What the two reads have in common, so every case below runs for both.
+struct ErrorLineRead {
+    const char* name;
+    const std::string& header;
+    const char* row; // one full-width data row
+    DexEchoParseInfo (*parse)(const std::string&);
+    nlohmann::json (*build)(const std::string&);
+    const char* array;
+};
+
+DexEchoParseInfo perf_info(const std::string& o) { return parse_dex_perf_output_ex(o).info; }
+DexEchoParseInfo proc_info(const std::string& o) { return parse_dex_procperf_output_ex(o).info; }
+nlohmann::json perf_body(const std::string& o) {
+    return dex_device_perf_json(parse_dex_perf_output_ex(o), {});
+}
+nlohmann::json proc_body(const std::string& o) {
+    return dex_device_procperf_json(parse_dex_procperf_output_ex(o), {});
+}
+
+const std::vector<ErrorLineRead>& error_line_reads() {
+    static const std::vector<ErrorLineRead> reads = {
+        {"perf", kPerfHdr, "3600|1|2|3|4\n", perf_info, perf_body, "points"},
+        {"procperf", kProcHdr, "a.exe|10|1|5|5|100|100|1\n", proc_info, proc_body, "apps"},
+    };
+    return reads;
+}
+} // namespace
+
+TEST_CASE("parsers: an error| line is a device error before or after the schema line, never a skipped row",
+          "[dex][perf][procperf][parse][error]") {
+    for (const auto& r : error_line_reads()) {
+        DYNAMIC_SECTION(r.name << ": behind other output") {
+            const auto info = r.parse("x\nerror|y");
+            CHECK(info.state == DexEchoParseState::kDeviceError);
+            CHECK(info.device_error == "y");
+            const auto j = r.build("x\nerror|y");
+            CHECK(j.at("status") == "device_error");
+            CHECK(j.at("device_error") == "y");
+            CHECK(j.at(r.array).empty());
+            CHECK(j.at("count") == 0);
+        }
+        DYNAMIC_SECTION(r.name << ": after blank lines") {
+            const auto info = r.parse("\n\nerror|y");
+            CHECK(info.state == DexEchoParseState::kDeviceError);
+            CHECK(info.device_error == "y");
+        }
+        DYNAMIC_SECTION(r.name << ": after the schema line") {
+            const auto info = r.parse(r.header + "error|late");
+            CHECK(info.state == DexEchoParseState::kDeviceError);
+            CHECK(info.device_error == "late");
+            const auto j = r.build(r.header + "error|late");
+            CHECK(j.at("status") == "device_error");
+            CHECK(j.at("device_error") == "late");
+        }
+        DYNAMIC_SECTION(r.name << ": after rows already parsed, which are then withheld") {
+            const std::string out = r.header + r.row + "error|late\n";
+            CHECK(r.parse(out).state == DexEchoParseState::kDeviceError);
+            const auto j = r.build(out);
+            CHECK(j.at("status") == "device_error");
+            CHECK(j.at(r.array).empty());
+            CHECK(j.at("count") == 0);
+        }
+        DYNAMIC_SECTION(r.name << ": the same lines split over two chunks and joined") {
+            // The poll joins stored chunks with nothing between them, so this is what the parser reads.
+            const std::string joined = std::string("x\n") + "error|y";
+            CHECK(r.parse(joined).state == DexEchoParseState::kDeviceError);
+            CHECK(r.parse(joined).device_error == "y");
+        }
+        DYNAMIC_SECTION(r.name << ": a long error line after the schema is still a device error, clamped") {
+            const auto info = r.parse(r.header + "error|" + std::string(10000, 'e') + "\n");
+            CHECK(info.state == DexEchoParseState::kDeviceError);
+            CHECK(info.device_error.size() == 200);
+        }
+        DYNAMIC_SECTION(r.name << ": the plain parser returns no rows for it") {
+            const std::string out = r.header + r.row + "error|late\n";
+            if (std::string_view(r.name) == "perf")
+                CHECK(parse_dex_perf_output(out).empty());
+            else
+                CHECK(parse_dex_procperf_output(out).empty());
+        }
+    }
+}
+
+TEST_CASE("procperf parser: a full-width row whose first cell is error is a row, not a device error",
+          "[dex][procperf][parse][error]") {
+    const auto parsed = parse_dex_procperf_output_ex(kProcHdr + "error|10|1|5|5|100|100|1\n");
+    CHECK(parsed.info.state == DexEchoParseState::kOk);
+    REQUIRE(parsed.rows.size() == 1);
+    CHECK(parsed.rows[0].name == "error");
+    const auto j = dex_device_procperf_json(parsed, {});
+    CHECK(j.at("status") == "ok");
+    CHECK(j.at("apps")[0].at("name") == "error");
+}
+
+TEST_CASE("parsers: output before the schema line is counted in skipped_rows",
+          "[dex][perf][procperf][parse]") {
+    for (const auto& r : error_line_reads()) {
+        DYNAMIC_SECTION(r.name) {
+            const std::string out = std::string("junk one\nanother|junk\n") + r.header + r.row;
+            const auto info = r.parse(out);
+            CHECK(info.state == DexEchoParseState::kOk);
+            CHECK(info.skipped_rows == 2);
+            CHECK(r.build(out).at("skipped_rows") == 2);
+            // Blank lines are not output; the trailer after the schema is expected.
+            CHECK(r.parse(std::string("\n\n") + r.header + r.row + "__total__|1\n").skipped_rows == 0);
+        }
+    }
+}
+
+TEST_CASE("parsers: a line over 4096 bytes is skipped and counted without being split, and the work is bounded",
+          "[dex][perf][procperf][parse][bound]") {
+    using clock = std::chrono::steady_clock;
+    for (const auto& r : error_line_reads()) {
+        DYNAMIC_SECTION(r.name << ": one 5 MiB line of pipes after the schema") {
+            const std::string out = r.header + std::string(5u * 1024u * 1024u, '|') + "\n" + r.row;
+            const auto t0 = clock::now();
+            const auto info = r.parse(out);
+            const auto elapsed = clock::now() - t0;
+            CHECK(info.state == DexEchoParseState::kOk);
+            CHECK(info.skipped_rows == 1); // the long line, counted once
+            CHECK(r.build(out).at("count") == 1); // the row after it is still read
+            CHECK(elapsed < std::chrono::seconds(2));
+        }
+        DYNAMIC_SECTION(r.name << ": one 5 MiB line of pipes before the schema") {
+            const std::string out = std::string(5u * 1024u * 1024u, '|') + "\n" + r.header + r.row;
+            const auto t0 = clock::now();
+            const auto info = r.parse(out);
+            CHECK(clock::now() - t0 < std::chrono::seconds(2));
+            CHECK(info.state == DexEchoParseState::kOk);
+            CHECK(info.skipped_rows == 1);
+        }
+        DYNAMIC_SECTION(r.name << ": 2 MiB of tiny lines stops at the skipped-line cap") {
+            std::string out = r.header;
+            for (int i = 0; i < 1024 * 1024; ++i)
+                out += "|\n";
+            REQUIRE(out.size() > 2u * 1024u * 1024u);
+            const auto t0 = clock::now();
+            const auto info = r.parse(out);
+            CHECK(clock::now() - t0 < std::chrono::seconds(2));
+            CHECK(info.state == DexEchoParseState::kOk);
+            CHECK(info.skipped_rows == 10000);
+            CHECK(info.row_cap_hit); // data was left unread
+            CHECK(r.build(out).at("truncated") == true);
+        }
+        DYNAMIC_SECTION(r.name << ": exactly the cap of skipped lines and nothing after is not truncated") {
+            std::string out = r.header;
+            for (int i = 0; i < 10000; ++i)
+                out += "|\n";
+            const auto info = r.parse(out);
+            CHECK(info.skipped_rows == 10000);
+            CHECK_FALSE(info.row_cap_hit);
+        }
+        DYNAMIC_SECTION(r.name << ": 2 MiB of tiny lines before the schema stops at the cap too") {
+            std::string out;
+            for (int i = 0; i < 1024 * 1024; ++i)
+                out += "|\n";
+            const auto info = r.parse(out);
+            CHECK(info.state == DexEchoParseState::kNoSchema);
+            CHECK(info.skipped_rows == 10000);
+            CHECK(info.row_cap_hit);
+        }
+    }
+}
+
+TEST_CASE("perf parser: rows of one hour keep the order the device sent them in (stable sort)",
+          "[dex][perf][parse]") {
+    const auto rows = parse_dex_perf_output_ex(kPerfHdr + "7200|1|0|0|0\n3600|10|0|0|0\n3600|20|0|0|0\n"
+                                                          "3600|30|0|0|0\n")
+                          .rows;
+    REQUIRE(rows.size() == 4);
+    CHECK(rows[0].hour_ts == 3600);
+    CHECK(rows[0].cpu_avg == 10);
+    CHECK(rows[1].cpu_avg == 20);
+    CHECK(rows[2].cpu_avg == 30);
+    CHECK(rows[3].hour_ts == 7200);
+}
+
+TEST_CASE("dex_clean_device_text drops controls, DEL, C1 and direction-steering characters",
+          "[dex][perf][procperf][parse][sanitise]") {
+    CHECK(dex_clean_device_text("plain.exe", 256) == "plain.exe");
+    CHECK(dex_clean_device_text("a\x1b[31mb", 256) == "a[31mb");          // ESC
+    CHECK(dex_clean_device_text(std::string("a\0b", 3), 256) == "ab");     // NUL
+    CHECK(dex_clean_device_text("a\r\n\tb\x7f", 256) == "ab");            // CR, LF, TAB, DEL
+    CHECK(dex_clean_device_text("a\xc2\x85z\xc2\x9f", 256) == "az");      // U+0085, U+009F
+    CHECK(dex_clean_device_text("a\xc2\xa0z", 256) == "a\xc2\xa0z");      // U+00A0 is kept
+    CHECK(dex_clean_device_text("a\xe2\x80\xaez", 256) == "az");          // U+202E
+    CHECK(dex_clean_device_text("a\xe2\x80\x8e\xe2\x80\x8f\xe2\x80\xaa\xe2\x80\xabz", 256) == "az");
+    CHECK(dex_clean_device_text("a\xe2\x81\xa6\xe2\x81\xa9z", 256) == "az"); // U+2066, U+2069
+    CHECK(dex_clean_device_text("a\xd8\x9cz", 256) == "az");              // U+061C
+    CHECK(dex_clean_device_text("a\xe2\x80\x8bz", 256) == "a\xe2\x80\x8bz"); // U+200B is not on the list
+    CHECK(dex_clean_device_text("caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80", 256) ==
+          "caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80");
+    CHECK(dex_clean_device_text("bad\xff\xfe", 256) == "bad\xef\xbf\xbd\xef\xbf\xbd"); // invalid UTF-8
+    // Cut on a character boundary, after the drops.
+    CHECK(dex_clean_device_text(std::string("\x1b") + "ab\xc3\xa9", 3) == "ab");
+    CHECK(dex_clean_device_text("", 10).empty());
+}
+
+TEST_CASE("procperf JSON: app names are cleaned, and a row cleaned to nothing is dropped and counted",
+          "[dex][procperf][json][sanitise]") {
+    const std::string out = kProcHdr + "ev\x1b[2Jil\xe2\x80\xae" "gpj.exe|10|1|5|5|100|100|1\n"
+                                       "\x1b\xe2\x80\xae|10|1|5|5|100|100|1\n"
+                                       "ok.exe|10|1|5|5|100|100|1\n";
+    const auto j = dex_device_procperf_json(parse_dex_procperf_output_ex(out), {});
+    REQUIRE(j.at("apps").size() == 2);
+    CHECK(j.at("apps")[0].at("name") == "ev[2Jilgpj.exe");
+    CHECK(j.at("apps")[1].at("name") == "ok.exe");
+    CHECK(j.at("count") == 2);
+    CHECK(j.at("skipped_rows") == 1);
+    CHECK(j.at("status") == "ok");
+    // Every row cleaned to nothing is "no history", not rows.
+    const auto none = dex_device_procperf_json(
+        parse_dex_procperf_output_ex(kProcHdr + "\x1b|10|1|5|5|100|100|1\n"), {});
+    CHECK(none.at("count") == 0);
+    CHECK(none.at("skipped_rows") == 1);
+    CHECK(none.at("status") == "no_history");
+}
+
+TEST_CASE("JSON builders: the device error text is cleaned the same way", "[dex][perf][procperf][json][sanitise]") {
+    const auto j = dex_device_perf_json(
+        parse_dex_perf_output_ex(std::string("error|bad\x1b[0m \xe2\x80\xae" "text")), {});
+    CHECK(j.at("device_error") == "bad[0m text");
+    DexEchoReadFacts f;
+    f.device_error = true;
+    f.device_error_text = "a\x1b" "b";
+    CHECK(dex_device_perf_json(DexPerfParse{}, f).at("device_error") == "ab");
+}
+
+TEST_CASE("status token: no schema line under a degraded plugin status is unavailable; a bad shape never is",
+          "[dex][perf][procperf][json][status]") {
+    for (const char* degraded : {"constrained", "unavailable", "permission_denied"}) {
+        DYNAMIC_SECTION(degraded) {
+            DexEchoReadFacts f;
+            f.plugin_result_status = degraded;
+            CHECK(dex_device_perf_json(parse_dex_perf_output_ex(""), f).at("status") == "unavailable");
+            CHECK(dex_device_procperf_json(parse_dex_procperf_output_ex("not a schema\n"), f)
+                      .at("status") == "unavailable");
+            // A wrong schema is a shape the parser refused, whatever the plugin said.
+            CHECK(dex_device_perf_json(parse_dex_perf_output_ex("__schema__|bogus|cols\n"), f)
+                      .at("status") == "unreadable");
+            CHECK(dex_device_procperf_json(parse_dex_procperf_output_ex("__schema__|bogus\n"), f)
+                      .at("status") == "unreadable");
+        }
+    }
+    for (const char* fine : {"ok", "undeclared"}) {
+        DYNAMIC_SECTION(fine) {
+            DexEchoReadFacts f;
+            f.plugin_result_status = fine;
+            CHECK(dex_device_perf_json(parse_dex_perf_output_ex(""), f).at("status") == "unreadable");
+            CHECK(dex_device_procperf_json(parse_dex_procperf_output_ex(""), f).at("status") ==
+                  "unreadable");
+        }
+    }
+}
+
+TEST_CASE("dex_echo_read_verdict: device_error and unreadable are failures, every answer is not",
+          "[dex][perf][procperf][json][verdict]") {
+    for (const auto& r : error_line_reads()) {
+        DYNAMIC_SECTION(r.name) {
+            const auto err = dex_echo_read_verdict(r.build("x\nerror|why"));
+            CHECK(err.failed);
+            CHECK(err.device_error);
+            CHECK(err.device_text == "why");
+            const auto empty_text = dex_echo_read_verdict(r.build(std::string("error|")));
+            CHECK(empty_text.failed);
+            CHECK(empty_text.device_error);
+            CHECK(empty_text.device_text.empty());
+            const auto unreadable = dex_echo_read_verdict(r.build("__schema__|bogus\n"));
+            CHECK(unreadable.failed);
+            CHECK_FALSE(unreadable.device_error);
+            CHECK(unreadable.device_text.empty());
+            CHECK_FALSE(dex_echo_read_verdict(r.build(r.header + r.row)).failed);   // ok
+            CHECK_FALSE(dex_echo_read_verdict(r.build(r.header)).failed);           // no_history
+        }
+    }
+    DexEchoReadFacts constrained;
+    constrained.plugin_result_status = "constrained";
+    CHECK_FALSE(dex_echo_read_verdict(dex_device_perf_json(parse_dex_perf_output_ex(""), constrained)).failed);
+    CHECK_FALSE(dex_echo_read_verdict(nlohmann::json::array()).failed);
+    CHECK_FALSE(dex_echo_read_verdict(nlohmann::json::object()).failed);
+    CHECK_FALSE(dex_echo_read_verdict(nlohmann::json{{"status", 3}}).failed);
+}

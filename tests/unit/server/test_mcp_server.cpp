@@ -68049,6 +68049,65 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: a device error and an u
             CHECK(mcp_dex_count(f.metrics, t, "ok") == 0.0);
             CHECK(dex_domain_rows(f.ts) == std::vector<std::string>{dex_requested(t)});
         }
+        // The poll catches an error line only at the head of the output; every other shape is the
+        // builder's verdict, and it must be the same tool error carrying the same device text.
+        struct Shaped {
+            const char* name;
+            std::vector<std::pair<int, std::string>> rows; // (status, output), stored in order
+            const char* text;
+        };
+        const std::vector<Shaped> shapes = {
+            {"an error line behind other output", {{1, "x\nerror|y"}}, "y"},
+            {"an error line behind blank lines", {{1, "\n\nerror|y"}}, "y"},
+            {"an error line in a second chunk", {{0, "x\n"}, {0, "error|y"}, {1, ""}}, "y"},
+            {"an error line after the schema", {{1, std::string(t.no_rows) + "error|late"}}, "late"},
+        };
+        for (const auto& shape : shapes) {
+            SECTION(std::string(t.read) + ": " + shape.name) {
+                LiveMcpFixture f{db.dsn()};
+                int ts_s = 100;
+                for (const auto& [status, output] : shape.rows)
+                    f.put_row("live-cmd-1", "WS-1", status, output, {}, ts_s++);
+                f.start();
+                const auto err = live_error(dex_call(f, t));
+                CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+                CHECK(err["message"] ==
+                      std::string("device reported an error (device text): ") + shape.text);
+                CHECK(err["data"]["reason"] == "device_error");
+                CHECK(err["data"]["retry_after_ms"].is_null());
+                CHECK(mcp_dex_count(f.metrics, t, "device_error") == 1.0);
+                CHECK(mcp_dex_count(f.metrics, t, "ok") == 0.0);
+                // No success row: the requested row alone.
+                CHECK(dex_domain_rows(f.ts) == std::vector<std::string>{dex_requested(t)});
+                CHECK(f.ts.audit_log == std::vector<std::string>{dex_requested(t)});
+                CHECK(mcp_lease_returned(f));
+            }
+        }
+        SECTION(std::string(t.read) + ": device text carries no control or direction characters") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, "x\nerror|bad\x1b[0m \xe2\x80\xae" "text");
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["message"] == "device reported an error (device text): bad[0m text");
+        }
+        SECTION(std::string(t.read) + ": a degraded plugin status with no output is unavailable, an answer") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, "", {}, 0, /*plugin_result_status=constrained*/ 4);
+            f.start();
+            const auto p = live_payload(dex_call(f, t));
+            CHECK(p["status"] == "unavailable");
+            CHECK(p["plugin_result_status"] == "constrained");
+            CHECK(p["count"] == 0);
+            CHECK(mcp_dex_count(f.metrics, t, "ok") == 1.0);
+        }
+        SECTION(std::string(t.read) + ": a degraded plugin status over a wrong schema is still unreadable") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, "__schema__|foo|bar\n", {}, 0, 4);
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["message"] == "the device returned no usable live data");
+            CHECK(err["data"]["reason"] == "device_error");
+        }
         for (const char* shaped : {"__schema__|foo|bar\n", "garbage with no schema line", ""}) {
             SECTION(std::string(t.read) + ": unreadable output <" + shaped + ">") {
                 LiveMcpFixture f{db.dsn()};
@@ -68327,6 +68386,73 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: a service-scoped token 
             CHECK(f.ceiling_calls.empty());
             CHECK(mcp_lease_returned(f));
             CHECK(mcp_dex_count(f.metrics, t, "gate_refused") == 1.0);
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: a service-scoped token is refused before the "
+          "lease even when the held-open budget has no room",
+          "[pg][mcp][integration][live][perfread][scope][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    using yuzu::server::detail::SseSurface;
+    using SB = yuzu::server::detail::StreamBudget;
+    for (const auto& t : dex_echo_tools()) {
+        DYNAMIC_SECTION(t.read) {
+            LiveMcpFixture f{db.dsn()};
+            f.ts.mock_token_scope_service = "printers";
+            f.start();
+            std::vector<SB::Lease> held;
+            for (const char* who : {"u1", "u2", "u3", "u4"}) {
+                auto l = f.budget.try_acquire(SseSurface::kLiveRead, who, 2);
+                REQUIRE(l.lease);
+                held.push_back(std::move(l.lease));
+            }
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["code"] == yuzu::server::mcp::kPermissionDenied); // not a 429 cap error
+            CHECK(err["data"]["reason"] == "service_scoped_refused");
+            CHECK(f.probe.calls == 0);
+            CHECK(mcp_dex_count(f.metrics, t, "gate_refused") == 1.0);
+            CHECK(mcp_dex_count(f.metrics, t, "over_budget_surface") == 0.0);
+            CHECK(f.budget.active() == held.size());
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: a non-admin caller is dispatched as itself, with "
+          "its own visible set, never as an administrator and never with the stamped approval ticket",
+          "[pg][mcp][integration][live][perfread][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& t : dex_echo_tools()) {
+        DYNAMIC_SECTION(t.read) {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            f.ts.caller_fn_for_test = [](const auth::Session& s) -> yuzu::server::DispatchCaller {
+                yuzu::server::DispatchCaller c;
+                c.principal = s.username;
+                c.principal_role = "operator";
+                c.principal_is_admin = false;
+                c.exec_visible = yuzu::server::authz::VisibleSet{std::unordered_set<std::string>{"WS-1"}};
+                c.approval_provenance = yuzu::server::ApprovalProvenance::Ticket; // must not survive
+                return c;
+            };
+            f.start();
+            const auto p = live_payload(dex_call(f, t));
+            CHECK(p["status"] == "ok");
+            CHECK(f.probe.calls == 1);
+            CHECK(f.probe.agent_ids == std::vector<std::string>{"WS-1"});
+            CHECK(f.probe.caller.principal == "test-user");
+            CHECK_FALSE(f.probe.caller.principal_is_admin);
+            CHECK(f.probe.caller.approval_provenance == yuzu::server::ApprovalProvenance::None);
+            REQUIRE(f.probe.caller.exec_visible.has_value());
+            CHECK(f.probe.caller.exec_visible->size() == 1);
+            CHECK(f.probe.caller.exec_visible->count("WS-1") == 1);
+        }
+        DYNAMIC_SECTION(t.read << " control: the administrator fixture keeps its unfiltered set") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            f.start();
+            (void)live_payload(dex_call(f, t));
+            CHECK(f.probe.caller.exec_visible == yuzu::server::authz::VisibleSet{});
         }
     }
 }

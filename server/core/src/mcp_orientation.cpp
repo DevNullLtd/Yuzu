@@ -405,7 +405,10 @@ constexpr std::array<ToolFamily, 43> kFamilies{{
      "supervised-tier writes, reset also approval-gated), and fleet application usage "
      "(get_dex_apps_usage: Forensics:Read as well, audited before the read)",
      kDexSignals},
-    {"DEX performance", "fleet, cohort, device, and per-app performance over time", kDexPerf},
+    {"DEX performance",
+     "fleet, cohort, device, and per-app performance over time; two members "
+     "(get_dex_device_perf_live, get_dex_device_procperf_live) dispatch a command to one device and wait for its answer",
+     kDexPerf},
     {"Network quality", "fleet and per-device network-quality posture, and hosts found by "
                       "discovery scans",
      kNetwork},

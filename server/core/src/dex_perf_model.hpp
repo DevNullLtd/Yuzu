@@ -259,7 +259,7 @@ std::vector<DexPerfDeviceRow> dex_perf_device_list(const DexPerfSnapshot& snap, 
 /// uses the `_ex` parsers, which keep this state beside the rows.
 enum class DexEchoParseState {
     kOk,          ///< the `__schema__|...` line was found and had every column the read needs
-    kDeviceError, ///< the agent answered `error|<text>` before any schema line
+    kDeviceError, ///< the agent answered `error|<text>`, before or after the schema line
     kBadShape,    ///< a schema line without every needed column: refused, never guessed at
     kNoSchema,    ///< neither an `error|` line nor a schema line (empty or foreign output)
 };
@@ -268,10 +268,10 @@ enum class DexEchoParseState {
 /// 200 bytes on a UTF-8 boundary (raw agent bytes: JSON output must clean it again).
 struct DexEchoParseInfo {
     DexEchoParseState state{DexEchoParseState::kNoSchema};
-    /// The parser stopped at its row cap with non-trailer data still unread.
+    /// The parser stopped at its row cap or its skipped-line cap with non-trailer data still unread.
     bool row_cap_hit{false};
-    /// Lines the parser dropped: a torn row, or a row with a rejected or forged cell. The
-    /// `__total__|N` trailer is not counted.
+    /// Lines the parser dropped: a torn row, a row with a rejected or forged cell, an over-long line,
+    /// or any output before the schema line. The `__total__|N` trailer is not counted.
     std::int64_t skipped_rows{0};
     std::string device_error; ///< kDeviceError only
 };
@@ -315,7 +315,11 @@ std::string dex_procperf_sql();
 std::vector<DexPerfPoint> parse_dex_perf_output(const std::string& output);
 
 /// parse_dex_perf_output() plus the parse facts. Same rows, same order, same caps: the plain
-/// function is `.rows` of this one.
+/// function is `.rows` of this one. Rows with one `hour_ts` keep the order the device sent them in.
+/// Bounded work on any input: a line over 4096 bytes is counted and skipped without being split, and
+/// the parser stops once 10000 lines have been skipped (`row_cap_hit` says data was left unread).
+/// An `error|<text>` line is a device error wherever it sits, except a full-width row whose first
+/// cell happens to be `error`; a device error leaves `rows` empty.
 struct DexPerfParse {
     std::vector<DexPerfPoint> rows;
     DexEchoParseInfo info;
@@ -394,9 +398,11 @@ inline constexpr int kDexProcPerfRowCap = 100;
 ///                   collected nothing yet, or whose rollup tier is empty, reads this way
 ///   "device_error"  the agent answered `error|<text>`; `device_error` carries the text. Rows are
 ///                   empty and this is NOT "no history"
-///   "unreadable"    output the parser refused (wrong schema, or no schema line): not "no history"
+///   "unreadable"    output the parser refused (wrong schema, or no schema line under an ok or
+///                   undeclared plugin status): not "no history"
 ///   "unavailable"   no row, and the agent's typed plugin status is constrained, unavailable or
-///                   permission_denied, so an empty list is not evidence of anything
+///                   permission_denied, so an empty list is not evidence of anything. This includes
+///                   an answer with no schema line at all, which is how a degraded read looks
 /// `skipped_rows` counts rows dropped as torn or forged, whatever the status.
 
 /// The perf read body (`data` of both surfaces). Shape (nlohmann::json dumps keys sorted; the
@@ -416,17 +422,41 @@ inline constexpr int kDexProcPerfRowCap = 100;
 ///   truncated             bool: the parser hit its row cap with data left, or the surface cut the
 ///                         output (`DexEchoReadFacts::output_truncated`)
 ///   skipped_rows          integer, lines dropped as torn or forged
-///   device_error          string (agent text, UTF-8 cleaned, at most 200 bytes) or null
+///   device_error          string (agent text, cleaned by dex_clean_device_text, at most 200 bytes) or null
 /// Always a JSON object, never throws on agent bytes.
 [[nodiscard]] nlohmann::json dex_device_perf_json(const DexPerfParse& parsed,
                                                   const DexEchoReadFacts& facts);
+
+/// Device-supplied text made safe for a reader of an API answer (an app name, a device error): invalid
+/// UTF-8 is replaced with U+FFFD, then these are DROPPED: the C0 controls (so also CR, LF and TAB),
+/// DEL, the C1 controls (U+0080..U+009F), and the direction-steering characters U+061C, U+200E,
+/// U+200F, U+202A..U+202E and U+2066..U+2069. The result is cut to at most `max_bytes` on a character
+/// boundary. Pure; `dex_device_perf_json` and `dex_device_procperf_json` apply it to every device
+/// string they emit, and the REST and MCP surfaces apply it to the device text in an error message.
+[[nodiscard]] std::string dex_clean_device_text(std::string_view s, std::size_t max_bytes);
+
+/// The verdict on a body built by `dex_device_perf_json` or `dex_device_procperf_json`, shared by the
+/// REST and MCP surfaces so a failed read is answered as a failure on both and never as a 200 or a
+/// tool success. `failed` is true for status `device_error` (the agent answered an `error|` line,
+/// wherever it sat in the output) and `unreadable` (a wrong schema, or no schema line).
+/// `device_error` is true only for the first of those, and `device_text` is then the cleaned agent
+/// text (at most 200 bytes, possibly empty); for `unreadable` it stays empty. Any other status, or a
+/// value that is not a body of this shape, is not a failure.
+struct DexEchoReadVerdict {
+    bool failed{false};
+    bool device_error{false};
+    std::string device_text;
+};
+[[nodiscard]] DexEchoReadVerdict dex_echo_read_verdict(const nlohmann::json& body);
 
 /// The procperf read body. Same envelope as perf, covering the fixed last 24 hours with no window
 /// field, with these differences:
 ///   read                  "procperf"
 ///   apps                  array in the device's order (CPU average descending), each object:
-///                           name                    string, image name (agent bytes, UTF-8
-///                                                   cleaned, at most 256 bytes); never a command line
+///                           name                    string, image name (agent bytes, cleaned by
+///                                                   dex_clean_device_text, at most 256 bytes); never
+///                                                   a command line. A row whose cleaned name is empty
+///                                                   is dropped and counted in `skipped_rows`
 ///                           samples                 integer, rollup samples behind the row
 ///                           instances_max           integer, most concurrent instances seen
 ///                           cpu_avg_pct             number 0..100, sample-weighted CPU share of

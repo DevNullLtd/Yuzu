@@ -20,6 +20,7 @@
  */
 
 #include "agent_decommission.hpp"
+#include "agent_registry.hpp" // classify_and_authorize_dispatch: the real chokepoint over the real registry
 #include "auth_routes.hpp"
 #include "baseline_store.hpp"
 #include "dex_app_perf_model.hpp" // the app-perf read types (slice-2)
@@ -50,6 +51,7 @@
 #include "test_guardian_api_double.hpp" // ADR-0031 WS-A4 (ninth family): FnGuardianApi
 #include "test_network_api_double.hpp"
 #include "test_principal_lock_gate.hpp" // yuzu::test::SqlFault: a REAL store fault for the live read degrade
+#include "test_real_capability_registry.hpp" // the production capability registry, for the echo/sql row
 #include "test_route_sink.hpp"
 #include "../test_log_capture.hpp" // LogCapture: the secondary-dispatch WARN line
 #include "live_service_ceiling.hpp" // CeilingWrite: the harness's service-ceiling seam
@@ -220,6 +222,7 @@ struct RestGsHarness {
         yuzu::server::ApprovalProvenance provenance{yuzu::server::ApprovalProvenance::None};
         yuzu::server::authz::VisibleSet exec_visible;
         int leases_held{0}; ///< the live-read leases held at the moment of the dispatch
+        std::vector<std::string> ids; ///< the exact send set the dispatch named
     };
     std::vector<LiveCall> live_calls;
     std::map<std::string, yuzu::server::detail::DispatchDenial> live_denied_by_plugin;
@@ -382,6 +385,8 @@ struct RestGsHarness {
     // handed the scoped check (proves the route scopes by the right device).
     std::string scoped_deny_agent;
     std::string last_scoped_agent_id;
+    /// Every scoped-gate decision the stub made, in order, as `securable:operation:agent_id`.
+    std::vector<std::string> scoped_gate_log;
 
     // When true, a "GuaranteedState" scoped_perm_fn call delegates to the real
     // AuthRoutes::require_scoped_permission instead of the local stand-in above —
@@ -644,7 +649,7 @@ struct RestGsHarness {
             last_live_exec_visible = caller.exec_visible;
             live_calls.push_back({plugin, action, caller.principal, caller.principal_is_admin,
                                   caller.approval_provenance, caller.exec_visible,
-                                  static_cast<int>(live_budget.active())});
+                                  static_cast<int>(live_budget.active()), ids});
             if (live_throw_plugins.contains(plugin))
                 throw std::runtime_error("dispatch threw");
             if (const auto it = live_denied_by_plugin.find(plugin); it != live_denied_by_plugin.end())
@@ -737,6 +742,7 @@ struct RestGsHarness {
                                      const std::string& operation,
                                      const std::string& agent_id) -> bool {
             last_scoped_agent_id = agent_id;
+            scoped_gate_log.push_back(securable_type + ":" + operation + ":" + agent_id);
             if (wire_real_gs_scoped_perm_ && securable_type == "GuaranteedState")
                 return auth_routes_->require_scoped_permission(req, res, securable_type, operation,
                                                                 agent_id);
@@ -12137,8 +12143,14 @@ TEST_CASE("REST dex perf-live and procperf-live: a served read dispatches echo/s
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};
             RestGsHarness h(true, true, true, true, &pool);
             h.exec_visible_override = std::unordered_set<std::string>{"WS-1"};
+            const auto before = std::chrono::duration_cast<std::chrono::seconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
             store_live_answer(h, "echo", {r.good}, /*terminal_wire_status=*/1);
             auto res = h.sink.Post(dex_echo_path(r), "");
+            const auto after = std::chrono::duration_cast<std::chrono::seconds>(
+                                   std::chrono::system_clock::now().time_since_epoch())
+                                   .count();
             REQUIRE(res);
             CHECK(res->status == 200);
             CHECK_FALSE(res->get_header_value("X-Correlation-Id").empty());
@@ -12148,13 +12160,29 @@ TEST_CASE("REST dex perf-live and procperf-live: a served read dispatches echo/s
             CHECK(h.last_live_action == "sql");
             REQUIRE(h.last_live_params.size() == 1);
             REQUIRE(h.last_live_params.contains("sql"));
+            const std::string& sent_sql = h.last_live_params.at("sql");
             if (std::string_view(r.name) == "perf") {
-                CHECK(h.last_live_params.at("sql") == yuzu::server::kDexPerfSql);
+                CHECK(sent_sql == yuzu::server::kDexPerfSql);
             } else {
-                CHECK(h.last_live_params.at("sql").find("$ProcPerf_Hourly") != std::string::npos);
+                // The exact canned text for the cutoff the server embedded: its clock reading is
+                // the only thing that varies, so recover it and compare the whole string.
+                const std::string key = "hour_ts >= ";
+                const auto at = sent_sql.find(key);
+                REQUIRE(at != std::string::npos);
+                const auto cutoff = std::stoll(sent_sql.substr(at + key.size()));
+                CHECK(cutoff >= before - 86400);
+                CHECK(cutoff <= after - 86400);
+                CHECK(sent_sql == yuzu::server::dex_procperf_sql_at(cutoff + 86400));
             }
-            // AS THE CALLER: the caller's own name and confined set, never a system caller.
+            // The exact send set: this device and no other, never an empty or broadcast list.
             REQUIRE(h.live_calls.size() == 1);
+            CHECK(h.live_calls[0].ids == std::vector<std::string>{"WS-1"});
+            // The scoped decisions, in order, over the one device: Read then Execute at the first
+            // decision, and the same two again at the re-decision after the requested row.
+            CHECK(h.scoped_gate_log ==
+                  std::vector<std::string>{"GuaranteedState:Read:WS-1", "Execution:Execute:WS-1",
+                                           "GuaranteedState:Read:WS-1", "Execution:Execute:WS-1"});
+            // AS THE CALLER: the caller's own name and confined set, never a system caller.
             CHECK(h.live_calls[0].principal == "alice");
             REQUIRE(h.live_calls[0].exec_visible.has_value());
             CHECK(h.live_calls[0].exec_visible->count("WS-1") == 1);
@@ -12262,6 +12290,54 @@ TEST_CASE("REST dex perf-live and procperf-live: a device error and an unreadabl
             CHECK(dex_echo_count(h, r, "ok") == 0.0);
             REQUIRE(h.audit_log.size() == 1); // the requested row alone
         }
+        for (const auto& shape : std::vector<std::pair<std::string, std::vector<std::string>>>{
+                 {"an error line behind other output", {"x\nerror|y"}},
+                 {"an error line behind blank lines", {"\n\nerror|y"}},
+                 {"an error line in a second chunk", {"x\n", "error|y"}},
+                 {"an error line after the schema", {std::string(r.no_rows) + "error|y"}},
+             }) {
+            DYNAMIC_SECTION(r.name << " device error: " << shape.first) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                store_live_answer(h, "echo", shape.second, 1);
+                auto res = h.sink.Post(dex_echo_path(r), "");
+                REQUIRE(res);
+                // The poll catches an error line only at the head of the output; the rest is the
+                // builder's verdict, and it must be a 502 too, never a 200 carrying device_error.
+                CHECK(res->status == 502);
+                const auto j = nlohmann::json::parse(res->body);
+                CHECK_FALSE(j.contains("data"));
+                CHECK(j["error"]["reason"] == "device_error");
+                CHECK(j["error"]["message"] == "device reported an error: y");
+                CHECK(dex_echo_count(h, r, "device_error") == 1.0);
+                CHECK(dex_echo_count(h, r, "ok") == 0.0);
+                REQUIRE(h.audit_log.size() == 1); // the requested row alone
+                CHECK(h.audit_log[0].result == "requested");
+                CHECK(lease_returned(h));
+            }
+        }
+        DYNAMIC_SECTION(r.name << " device error text carries no control or direction characters") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            store_live_answer(h, "echo", {"x\nerror|bad\x1b[0m \xe2\x80\xae" "text"}, 1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            REQUIRE(res->status == 502);
+            CHECK(nlohmann::json::parse(res->body)["error"]["message"] ==
+                  "device reported an error: bad[0m text");
+        }
+        DYNAMIC_SECTION(r.name << " a degraded plugin status with no output reads unavailable, a 200") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            store_live_answer(h, "echo", {}, /*terminal_wire_status=*/4); // constrained, no output
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            const auto d = nlohmann::json::parse(res->body)["data"];
+            CHECK(d["status"] == "unavailable");
+            CHECK(d["plugin_result_status"] == "constrained");
+            CHECK(dex_echo_count(h, r, "ok") == 1.0);
+        }
         DYNAMIC_SECTION(r.name << " device error text cut inside a multi-byte character") {
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};
             RestGsHarness h(true, true, true, true, &pool);
@@ -12334,15 +12410,19 @@ TEST_CASE("REST dex perf-live and procperf-live: refusals before any gate, and P
         DYNAMIC_SECTION(r.name) {
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};
             RestGsHarness h(true, true, true, true, &pool);
-            for (const std::string& id : {std::string("dev\nA"), std::string(257, 'a')}) {
+            // The control byte and the over-long id are refused by the audit floor; the literal
+            // `__all__` and a DEL byte by the one-device rule the MCP twins apply the same way.
+            for (const std::string& id : {std::string("dev\nA"), std::string(257, 'a'),
+                                          std::string("__all__"), std::string("dev\x7f" "A")}) {
                 auto res = h.sink.Post(dex_echo_path(r, id), "");
                 REQUIRE(res);
                 CHECK(res->status == 400);
             }
             CHECK(h.last_scoped_agent_id.empty()); // the scoped gate was never asked
+            CHECK(h.scoped_gate_log.empty());
             CHECK(h.live_dispatches == 0);
             CHECK(h.audit_log.empty());
-            CHECK(dex_echo_count(h, r, "bad_device_id") == 2.0);
+            CHECK(dex_echo_count(h, r, "bad_device_id") == 4.0);
             CHECK(dex_echo_count(h, r, "internal") == 0.0);
             // POST only: the read dispatches a command, so a GET is not routed.
             CHECK(h.sink.Get(dex_echo_path(r)) == nullptr);
@@ -12971,17 +13051,127 @@ TEST_CASE("REST dex perf-live and procperf-live: the poll's outcomes are 502 / 5
             CHECK(d["status"] == "ok");
             CHECK(d["count"].get<std::size_t>() == r.row_count);
         }
-        DYNAMIC_SECTION(r.name << " an exception out of the dispatch is counted internal") {
+        DYNAMIC_SECTION(r.name << " an exception out of the dispatch is a 500 with one failure row, "
+                                  "counted internal, and everything is released") {
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};
             RestGsHarness h(true, true, true, true, &pool);
             h.live_zero_reach = [](yuzu::server::ConfinedDispatchOutcome&) {
                 throw std::runtime_error("dispatch failed (test)");
             };
-            CHECK_THROWS_AS(h.sink.Post(dex_echo_path(r), ""), std::runtime_error);
-            REQUIRE(h.audit_log.size() == 1); // the requested row is the only row
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res); // answered, not an unhandled throw
+            CHECK(res->status == 500);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "internal");
+            CHECK(j["error"]["message"] == "device read failed");
+            CHECK(j["error"]["retry_after_ms"].is_null()); // whether anything was sent is not known
+            CHECK_FALSE(res->get_header_value("X-Correlation-Id").empty());
+            CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+            REQUIRE(h.audit_log.size() == 2); // the requested row, then exactly one failure row
+            CHECK(h.audit_log[0].result == "requested");
+            CHECK(h.audit_log[1].action == r.verb);
+            CHECK(h.audit_log[1].result == "failure");
+            CHECK(h.audit_log[1].target_id == "WS-1");
+            CHECK(h.audit_log[1].detail.find("reason=exception cid=") == 0);
             CHECK(dex_echo_count(h, r, "internal") == 1.0);
+            CHECK(dex_echo_count(h, r, "ok") == 0.0);
             CHECK(lease_returned(h));
+            CHECK(h.metrics.gauge("yuzu_server_live_in_flight").value() == 0.0);
         }
+        DYNAMIC_SECTION(r.name << " a lost failure row after an exception is flagged on the answer") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.live_zero_reach = [](yuzu::server::ConfinedDispatchOutcome&) {
+                throw std::runtime_error("dispatch failed (test)");
+            };
+            h.on_audit = [&](const std::string& result) {
+                if (result == "failure")
+                    h.audit_succeeds = false;
+            };
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 500);
+            CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        }
+    }
+}
+
+TEST_CASE("REST dex perf-live and procperf-live: a non-admin caller is dispatched as itself, never as an "
+          "administrator and never with approval provenance",
+          "[pg][rest][dex][device][live][perfread]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& r : dex_echo_reads()) {
+        DYNAMIC_SECTION(r.name) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.session_role = auth::Role::user;
+            h.exec_visible_override = std::unordered_set<std::string>{"WS-1"};
+            store_live_answer(h, "echo", {r.good}, 1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            REQUIRE(h.live_calls.size() == 1);
+            CHECK(h.live_calls[0].principal == "alice");
+            CHECK_FALSE(h.live_calls[0].principal_is_admin);
+            CHECK(h.live_calls[0].provenance == yuzu::server::ApprovalProvenance::None);
+            REQUIRE(h.live_calls[0].exec_visible.has_value());
+            CHECK(h.live_calls[0].exec_visible->count("WS-1") == 1);
+            CHECK(h.live_calls[0].ids == std::vector<std::string>{"WS-1"});
+        }
+        DYNAMIC_SECTION(r.name << " control: an administrator session is dispatched as one") {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            store_live_answer(h, "echo", {r.good}, 1);
+            auto res = h.sink.Post(dex_echo_path(r), "");
+            REQUIRE(res);
+            REQUIRE(h.live_calls.size() == 1);
+            CHECK(h.live_calls[0].principal_is_admin);
+            CHECK(h.live_calls[0].provenance == yuzu::server::ApprovalProvenance::None);
+        }
+    }
+}
+
+TEST_CASE("the echo/sql pair both device reads dispatch is classified Infrastructure Read with no gate, no "
+          "stored-row tier, and the real chokepoint refuses a caller without that grant",
+          "[rest][dex][device][live][perfread][capability]") {
+    using yuzu::server::DispatchCaller;
+    using yuzu::server::detail::DispatchDenialReason;
+    using yuzu::server::ExecuteGate;
+    using yuzu::server::StoredRowTier;
+    const auto& registry = yuzu::test::real_capability_registry();
+    const auto row = registry.classify("echo", "sql");
+    REQUIRE(row.has_value());
+    CHECK(row->securable == "Infrastructure");
+    CHECK(row->operation == yuzu::server::authz::Operation::Read);
+    CHECK(row->execute_gate == ExecuteGate::None);
+    CHECK(row->stored_rows == StoredRowTier::Ordinary); // not in the Forensics read tier
+    CHECK_FALSE(row->system_reserved);
+
+    DispatchCaller caller{.principal = "alice", .principal_role = "operator"};
+    std::vector<std::string> asked;
+    SECTION("a caller without Infrastructure:Read is refused Forbidden under that securable") {
+        const auto refused = yuzu::server::detail::classify_and_authorize_dispatch(
+            registry, caller, "echo", "sql",
+            [&](std::string_view principal, std::string_view securable, yuzu::server::authz::Operation op) {
+                asked.push_back(std::string(principal) + ":" + std::string(securable) + ":" +
+                                (op == yuzu::server::authz::Operation::Read ? "Read" : "other"));
+                return false;
+            },
+            nullptr);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().reason == DispatchDenialReason::Forbidden);
+        CHECK(refused.error().securable == "Infrastructure");
+        CHECK(asked == std::vector<std::string>{"alice:Infrastructure:Read"});
+    }
+    SECTION("a caller holding it is admitted with no approval step") {
+        const auto admitted = yuzu::server::detail::classify_and_authorize_dispatch(
+            registry, caller, "echo", "sql",
+            [](std::string_view, std::string_view securable, yuzu::server::authz::Operation) {
+                return securable == "Infrastructure";
+            },
+            nullptr);
+        REQUIRE(admitted.has_value());
+        CHECK(admitted->execute_gate == ExecuteGate::None);
     }
 }
 
