@@ -3448,7 +3448,7 @@ def workflow_packages_write(text):
     default token permissions, which this text cannot show); else whether that block grants
     `packages: write`."""
     head = "\n".join(ln for ln in text.split("\njobs:")[0].splitlines() if not ln.lstrip().startswith("#"))
-    m = re.search(r"""^["']?permissions["']?:[ \t]*(.*?)[ \t]*(?:#.*)?$\n?((?:[ \t]+\S.*\n?)*)""", head, re.M)
+    m = re.search(r"""^["']?permissions["']?:[ \t]*(.*?)[ \t]*(?:#.*)?$\n?((?:(?:[ \t]*\n)*[ \t]+\S.*\n?)*)""", head, re.M)
     if not m:
         return None
     return _grants_packages_write(m.group(1), m.group(2))
@@ -3461,7 +3461,7 @@ def job_packages_write(body, workflow_grant):
     if not lines:
         return bool(workflow_grant)
     ind = min(len(ln) - len(ln.lstrip(" ")) for ln in lines)
-    m = re.search(rf"""^ {{{ind}}}["']?permissions["']?:[ \t]*(.*?)[ \t]*(?:#.*)?$\n?((?: {{{ind + 1},}}\S.*\n?)*)""",
+    m = re.search(rf"""^ {{{ind}}}["']?permissions["']?:[ \t]*(.*?)[ \t]*(?:#.*)?$\n?((?:(?:[ \t]*\n)*[ ]{{{ind + 1},}}\S.*\n?)*)""",
                   body, re.M)
     if not m:
         return bool(workflow_grant)
@@ -4291,6 +4291,10 @@ class WorkflowWiring(unittest.TestCase):
         self.assertTrue(job_packages_write("    permissions: \"write-all\"\n    runs-on: x", False))
         self.assertFalse(job_packages_write("    permissions:\n      subpackages: write\n    runs-on: x", False))
         self.assertTrue(workflow_packages_write("'permissions':\n  'packages': write\njobs:\n"))
+        # A blank line inside the block does not end it (GitHub still reads the grant).
+        self.assertTrue(workflow_packages_write("permissions:\n  contents: read\n\n  packages: write\njobs:\n"))
+        self.assertTrue(job_packages_write("    permissions:\n      contents: read\n\n      packages: write\n"
+                                           "    runs-on: x", False))
 
     def test_job_needs_reads_each_yaml_form(self):
         self.assertEqual(job_needs("    runs-on: x\n    needs: [a, 'b']\n"), {"a", "b"})

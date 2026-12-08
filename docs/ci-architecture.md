@@ -1755,7 +1755,7 @@ unless the job is a gated release job or listed as not a release image. It also 
 gate-before-push order, `--release`, the evidence upload and its status function, `--error-on=any`
 and the refresh argument.
 
-Three further rules hold whatever the lists say. A job whose own text names a registry retag tool
+Four further rules hold whatever the lists say. A job whose own text names a registry retag tool
 (crane, skopeo, oras, regctl, `imagetools` other than `inspect`, or `cosign copy`) fails even if it
 is a gated release job or is listed as not a release image, and a gated job's own text may push only
 once (a script or action it runs is not counted): release tags move only through
