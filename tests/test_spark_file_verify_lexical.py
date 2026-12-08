@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""#7658 drift guard for the File mechanism's verification stats surface.
+"""#7658 drift guard for the File mechanism's verification stats surface and its fleet export.
 
 The File mechanism (agents/core/src/spark_file.cpp, Windows-only) surfaces six cumulative
 directory-identity verification values on `SparkMechanismStats::file_verify`
-(`SparkFileVerifyStats`, agents/core/src/spark_mechanism.hpp). This gate pins the File
-mechanism's `stats()` fill, its engagement latch and its launch-class counting; it says nothing
-about any wire or server surface.
+(`SparkFileVerifyStats`, agents/core/src/spark_mechanism.hpp), and the agent heartbeat
+(agents/core/src/spark_heartbeat.hpp) exports them as a closed set of six tags that the server
+(server/core/src/spark_file_verify_fleet_tags.hpp, spark_count_set_fleet_tags.hpp,
+agent_registry.cpp, server.cpp) rolls up as a count of agents per os. This gate pins the
+mechanism side (the `stats()` fill, the engagement latch, the launch-class counting) and the
+export side (names, containment, publication, docs, ASCII).
 
 Neither spark_file.cpp nor the tests that drive it compile on Linux or macOS, so none of the
 things below is checked by a build there. By source text only (no build) it enforces, on
@@ -23,6 +26,22 @@ comment-stripped code (tests/cpp_lex_helper.py, `code_only`):
   L9a  `file_engaged_.store(true` appears exactly once, textually AFTER the closing braces of the
        `fresh` / not-`fresh` registration block and BEFORE `if (!fresh) {`.
   L9b  The latch is never reset: no `file_engaged_.store(false`, no `.exchange(`, no assignment.
+  L1   The six tag constants in spark_heartbeat.hpp equal the table's tags, in the same order.
+  L5   agent_registry.cpp builds its keys from `kSparkFileVerifyRows`, reads through the shared
+       tally with the presence index, and publishes through `publish_spark_count_set` with the
+       table and both meta gauge names; the helper judges the presence row by the witness
+       validator and gates a count on `reporting > 0` while publishing both meta gauges
+       unconditionally; server.cpp describes by looping the table and describes both meta gauges.
+  L6   docs/user-manual/metrics.md has a table row per gauge and per tag.
+  L7   No alert in docs/prometheus/yuzu-alerts.yml reads any gauge of the family (an EMPTY
+       allowlist: each future entry would need a reason).
+  L8   Vacuity: exactly six rows and six constants are found.
+  L9c  `emit_spark_file_verify_tags` is called once in `emit_spark_heartbeat_tags`, inside
+       `spark_emit_set_contained`, after the legacy per-mechanism loop.
+  L9d  In the emitter the presence-row assignment is the LAST tag assignment.
+  L10  Both new server headers are 7-bit ASCII and the table header is in the HELP ASCII gate's
+       `help_tables` list.
+  L11  spark_heartbeat.hpp has no bare `std::min(` / `std::max(` (windows.h without NOMINMAX).
 
 Stated limits: text matching only. A rename defeats a check until the check is updated. It proves
 no compile and no behaviour. L2 shows the SHAPE of the `verify_launch_failed` mapping; it does not
@@ -43,6 +62,22 @@ import cpp_lex_helper as lexh  # noqa: E402
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FILE_CPP = ROOT / "agents" / "core" / "src" / "spark_file.cpp"
 MECH_HPP = ROOT / "agents" / "core" / "src" / "spark_mechanism.hpp"
+HB_HPP = ROOT / "agents" / "core" / "src" / "spark_heartbeat.hpp"
+TABLE_HPP = ROOT / "server" / "core" / "src" / "spark_file_verify_fleet_tags.hpp"
+HELPER_HPP = ROOT / "server" / "core" / "src" / "spark_count_set_fleet_tags.hpp"
+REGISTRY_CPP = ROOT / "server" / "core" / "src" / "agent_registry.cpp"
+SERVER_CPP = ROOT / "server" / "core" / "src" / "server.cpp"
+METRICS_MD = ROOT / "docs" / "user-manual" / "metrics.md"
+ALERTS_YML = ROOT / "docs" / "prometheus" / "yuzu-alerts.yml"
+ASCII_SH = ROOT / "scripts" / "ci" / "check-metrics-help-ascii.sh"
+CONSTANTS = (
+    "kSparkFileVerifyLaunchedTag",
+    "kSparkFileVerifyUnverifiableTag",
+    "kSparkFileVerifyRefusedTag",
+    "kSparkFileVerifyLaunchFailedTag",
+    "kSparkFilePathLostStuckTag",
+    "kSparkFileVerifyStarvedTag",
+)
 
 FIELDS = (
     "verify_launched",
@@ -93,8 +128,123 @@ def fill_block(body: str) -> str:
     return block_after(body, i) if i >= 0 else ""
 
 
-def problems() -> list:
+def table_rows() -> list:
+    """(tag, gauge) pairs of the server table, in order."""
+    src = read(TABLE_HPP)
+    m = re.search(r"kSparkFileVerifyRows\[\]\s*=\s*\{(.*?)\n\};", src, re.S)
+    if not m:
+        return []
+    return re.findall(r'\{\s*"(yuzu\.spark_file_[a-z_]+)"\s*,\s*"(yuzu_fleet_agents_[a-z_]+)"', m.group(1))
+
+
+def agent_constants() -> list:
+    src = lexh.live_text(read(HB_HPP))
     out = []
+    for name in CONSTANTS:
+        m = re.search(r"\b" + name + r'\[\]\s*=\s*"([^"]+)"', src)
+        out.append(m.group(1) if m else None)
+    return out
+
+
+def export_problems() -> list:
+    out = []
+    rows = table_rows()
+    consts = agent_constants()
+    # L8 vacuity
+    if len(rows) != 6:
+        out.append(f"L8: found {len(rows)} table rows, expected exactly 6")
+    if any(c is None for c in consts):
+        out.append(f"L8: not every one of the six tag constants was found in spark_heartbeat.hpp: {consts}")
+    # L1
+    if rows and [t for t, _ in rows] != consts:
+        out.append(f"L1: the agent tag constants {consts} differ from the table tags "
+                   f"{[t for t, _ in rows]} (set or order)")
+    for tag, gauge in rows:
+        if gauge != "yuzu_fleet_agents_" + tag[len("yuzu."):]:
+            out.append(f"L1: gauge {gauge} does not follow the name rule for tag {tag}")
+
+    # L5: the rollup, publisher and describe
+    reg = lexh.code_only(read(REGISTRY_CPP))
+    if not re.search(r"keys\[i\]\s*=\s*kSparkFileVerifyRows\[i\]\.tag", reg):
+        out.append("L5: agent_registry.cpp does not build its keys from kSparkFileVerifyRows")
+    if not re.search(r"tally_spark_count_rows\(\s*snap\.status_tags\s*,\s*sfv_keys\s*,\s*"
+                     r"kSparkFileVerifyPresenceIndex\b", reg):
+        out.append("L5: agent_registry.cpp does not read the set through tally_spark_count_rows with "
+                   "the presence index")
+    if not re.search(r"publish_spark_count_set\(\s*metrics\s*,\s*kSparkFileVerifyRows\s*,\s*"
+                     r"kSparkFileVerifyReportingGauge\s*,\s*kSparkFileVerifyTagRejectedGauge\s*,"
+                     r"\s*sfv_os\s*\)", reg):
+        out.append("L5: agent_registry.cpp does not publish the table with both meta gauges")
+    helper = lexh.code_only(read(HELPER_HPP))
+    if not re.search(r"is_presence\s*\?\s*classify_spark_witness\(", helper):
+        out.append("L5: the tally does not judge the presence row with classify_spark_witness")
+    pub = re.search(r"void\s+publish_spark_count_set\(.*", helper, re.S)
+    body = pub.group(0) if pub else ""
+    guard = body.find("if (bucket.reporting > 0)")
+    meta_rep = body.find(".set(static_cast<double>(bucket.reporting))")
+    meta_rej = body.find(".set(static_cast<double>(bucket.rejected))")
+    count = body.find(".set(static_cast<double>(bucket.counts[i]))")
+    if not (0 <= meta_rep < meta_rej < guard < count):
+        out.append("L5: the publisher must set both meta gauges unconditionally and gate each count "
+                   "on `bucket.reporting > 0`")
+    srv = lexh.code_only(read(SERVER_CPP))
+    if not re.search(r"for\s*\(const auto&\s*m\s*:\s*detail::kSparkFileVerifyRows\)\s*"
+                     r"metrics_\.describe\(m\.gauge,\s*m\.help,", srv):
+        out.append("L5: server.cpp does not describe by looping kSparkFileVerifyRows")
+    for g in ("kSparkFileVerifyReportingGauge", "kSparkFileVerifyTagRejectedGauge"):
+        if not re.search(r"metrics_\.describe\(\s*detail::" + g + r"\b", srv):
+            out.append(f"L5: server.cpp does not describe {g}")
+
+    # L6: docs
+    md = read(METRICS_MD)
+    gauges = [g for _, g in rows] + ["yuzu_fleet_agents_spark_file_verify_reporting",
+                                     "yuzu_fleet_agents_spark_file_verify_tag_rejected"]
+    for g in gauges:
+        if not re.search(r"^\| `" + re.escape(g) + r"\{os\}` \|", md, re.M):
+            out.append(f"L6: metrics.md has no table row for gauge {g}")
+    for t, _ in rows:
+        if not re.search(r"^\| `" + re.escape(t) + r"` \|", md, re.M):
+            out.append(f"L6: metrics.md has no table row for tag {t}")
+
+    # L7: no alert reads the family
+    if re.search(r"yuzu_fleet_agents_spark_file_", read(ALERTS_YML)):
+        out.append("L7: an alert in docs/prometheus/yuzu-alerts.yml reads a File verification gauge "
+                   "(the allowlist is empty: add a reasoned entry here first)")
+
+    # L9c / L9d / L11: the emitter
+    hb = lexh.code_only(read(HB_HPP))
+    calls = [m.start() for m in re.finditer(r"\bemit_spark_file_verify_tags\s*\(\s*tags\s*,", hb)]
+    contained = [m.start() for m in re.finditer(r"spark_emit_set_contained\s*\(\s*\[&\]", hb)]
+    loop_end = hb.find("if (ms.watch_rejected_total == 0 && ms.quarantined_total == 0")
+    if loop_end < 0:
+        out.append("L9c: the legacy per-mechanism loop was not found in spark_heartbeat.hpp")
+    if len(calls) != 1 or len(contained) != 1:
+        out.append(f"L9c: emit_spark_file_verify_tags is called {len(calls)} times inside "
+                   f"{len(contained)} spark_emit_set_contained wrappers (exactly one of each expected)")
+    elif not (loop_end < contained[0] < calls[0]):
+        out.append("L9c: the contained File call is not after the legacy per-mechanism loop, "
+                   "inside the wrapper")
+    em = hb.find("void emit_spark_file_verify_tags")
+    assigns = re.findall(r"tags\[(\w+)\]\s*=", block_after(hb, em)) if em >= 0 else []
+    if not assigns or assigns[-1] != "kSparkFileVerifyLaunchedTag" or \
+            assigns.count("kSparkFileVerifyLaunchedTag") != 1:
+        out.append(f"L9d: the presence row must be assigned once and LAST in the emitter, got {assigns}")
+    if re.search(r"\bstd::(min|max)\s*\(", hb):
+        out.append("L11: spark_heartbeat.hpp contains a bare std::min( or std::max( "
+                   "(parenthesise: windows.h without NOMINMAX)")
+
+    # L10: ASCII and the HELP gate's list
+    for path in (TABLE_HPP, HELPER_HPP):
+        bad = [c for c in read(path) if ord(c) > 127]
+        if bad:
+            out.append(f"L10: {path.name} holds non-ASCII characters")
+    if "server/core/src/spark_file_verify_fleet_tags.hpp" not in read(ASCII_SH):
+        out.append("L10: the table header is not in check-metrics-help-ascii.sh's help_tables list")
+    return out
+
+
+def problems() -> list:
+    out = export_problems()
     code = lexh.code_only(read(FILE_CPP))
 
     # ---- L2 / L3: the stats() fill ---------------------------------------------------------
@@ -266,6 +416,89 @@ class SparkFileVerifyLexical(unittest.TestCase):
                                   "        stop_.store(true, std::memory_order_release);\n"
                                   "        file_engaged_.store(true, std::memory_order_relaxed);\n"),
                      "L9a", "2 times")
+
+    # ---- export side ----
+    def test_export_vacuity_finds_six_rows_and_constants(self):
+        self.assertEqual(len(table_rows()), 6)
+        self.assertEqual(agent_constants(), [t for t, _ in table_rows()])
+
+    def test_mutation_constant_renamed_on_one_side_only(self):
+        self._expect(self._mutate('"yuzu.spark_file_verify_refused"', '"yuzu.spark_file_verify_refusedX"',
+                                  path=HB_HPP), "L1")
+
+    def test_mutation_tags_reordered_in_the_table(self):
+        def f(s):
+            a = '{"yuzu.spark_file_verify_refused",'
+            b = '{"yuzu.spark_file_verify_launch_failed",'
+            self.assertEqual(s.count(a), 1)
+            self.assertEqual(s.count(b), 1)
+            return s.replace(a, "@@", 1).replace(b, a, 1).replace("@@", b, 1)
+        self._expect({TABLE_HPP: f}, "L1")
+
+    def test_mutation_containment_removed_from_the_call(self):
+        self._expect(self._mutate("spark_emit_set_contained([&] {\n        if (const auto it",
+                                  "([&] {\n        if (const auto it", path=HB_HPP), "L9c")
+
+    def test_mutation_file_call_moved_before_the_legacy_loop(self):
+        def f(s):
+            blk = ("    spark_emit_set_contained([&] {\n        if (const auto it = by_type.find"
+                   "(SparkType::File); it != by_type.end())\n            emit_spark_file_verify_tags"
+                   "(tags, it->second.file_verify);\n    });\n")
+            self.assertEqual(s.count(blk), 1)
+            s = s.replace(blk, "", 1)
+            anchor = ("    for (const auto& [type, ms] : by_type) {\n"
+                      "        if (ms.watch_rejected_total == 0")
+            self.assertEqual(s.count(anchor), 1)
+            return s.replace(anchor, blk + anchor, 1)
+        self._expect({HB_HPP: f}, "L9c", "after the legacy")
+
+    def test_mutation_presence_row_no_longer_last(self):
+        def f(s):
+            last = "    tags[kSparkFileVerifyLaunchedTag] = std::move(launched); // row 0, last\n"
+            self.assertEqual(s.count(last), 1)
+            s = s.replace(last, "", 1)
+            first = "    tags[kSparkFileVerifyUnverifiableTag] = std::move(unverifiable);\n"
+            return s.replace(first, last + first, 1)
+        self._expect({HB_HPP: f}, "L9d")
+
+    def test_mutation_count_publication_guard_loosened(self):
+        self._expect(self._mutate("if (bucket.reporting > 0)", "if (bucket.reporting >= 0)",
+                                  path=HELPER_HPP), "L5", "unconditionally")
+
+    def test_mutation_count_publication_guard_removed(self):
+        self._expect(self._mutate("        if (bucket.reporting > 0)\n            for",
+                                  "        for", path=HELPER_HPP), "L5", "unconditionally")
+
+    def test_mutation_presence_row_judged_by_the_count_classifier(self):
+        self._expect(self._mutate("is_presence ? classify_spark_witness(it->second)\n"
+                                  "                                         : classify_spark_count(it->second).verdict",
+                                  "classify_spark_count(it->second).verdict", path=HELPER_HPP),
+                     "L5", "witness")
+
+    def test_mutation_describe_loop_replaced_by_a_hand_list(self):
+        self._expect(self._mutate("for (const auto& m : detail::kSparkFileVerifyRows)\n"
+                                  "            metrics_.describe(m.gauge, m.help, \"gauge\");",
+                                  "metrics_.describe(\"x\", \"y\", \"gauge\");", path=SERVER_CPP),
+                     "L5", "looping")
+
+    def test_mutation_a_metrics_row_is_missing(self):
+        self._expect(self._mutate("| `yuzu_fleet_agents_spark_file_verify_starved{os}` |",
+                                  "| `gone{os}` |", path=METRICS_MD), "L6")
+
+    def test_mutation_an_alert_reads_a_gauge(self):
+        self._expect({ALERTS_YML: lambda s: s + "\n      - alert: X\n        expr: "
+                      "yuzu_fleet_agents_spark_file_verify_refused{os=\"windows\"} > 0\n"}, "L7")
+
+    def test_mutation_table_header_dropped_from_the_help_gate(self):
+        self._expect(self._mutate('        "server/core/src/spark_file_verify_fleet_tags.hpp",\n', "",
+                                  path=ASCII_SH), "L10", "help_tables")
+
+    def test_mutation_non_ascii_in_the_table(self):
+        self._expect({TABLE_HPP: lambda s: s + "\n// caf\u00e9\n"}, "L10", "non-ASCII")
+
+    def test_mutation_bare_std_min_in_the_emitter(self):
+        self._expect(self._mutate("(std::min)(v, kSparkVerifyWireCeiling)",
+                                  "std::min(v, kSparkVerifyWireCeiling)", path=HB_HPP), "L11")
 
     def test_mutation_a_field_is_added_to_the_struct(self):
         self._expect(self._mutate("    std::uint64_t verify_starved_total{0};\n",
