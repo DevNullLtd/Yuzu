@@ -37,6 +37,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -364,6 +365,62 @@ TEST_CASE("CommandOutboxDelivery[pg]: repeated unavailable arming answers hold t
     loop.tick();
     CHECK(asked == kRows);
     CHECK(probe.calls == kRows);
+}
+
+TEST_CASE("CommandOutboxDelivery[pg]: a flaky arming read that alternates available and "
+          "unavailable still delivers every healthy row, once, and fails none (#8778)",
+          "[command_outbox][pg][delivery]") {
+    DeliveryPg fx;
+    constexpr int kRows = 8;
+    for (int i = 0; i < kRows; ++i) {
+        REQUIRE(fx.store().claim_and_enqueue(
+                    fx.req("occ-flaky-" + std::to_string(i), "cmd-flaky-" + std::to_string(i)),
+                    fx.lock(), fx.epoch()) == OutboxEnqueueOutcome::Enqueued);
+    }
+
+    // Every other ask is UNAVAILABLE, so the cap counts them cumulatively across the tick: the
+    // (kMaxArmingUnavailablePerTick)th unavailable answer holds the rest of THAT tick even though
+    // available answers are interleaved. The cap is per tick, not per streak.
+    int asked = 0;
+    std::vector<std::string> sent_ids;
+    DispatchProbe probe;
+    probe.next.sent = 1;
+    probe.on_call = [&] { sent_ids.push_back(probe.last_command_id); };
+    auto loop = fx.make_delivery(
+        probe, /*arming_allow=*/true, nullptr, yuzu::kMaxOutboxRedeliveryHorizonCommands, nullptr,
+        [&asked](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&)
+            -> std::expected<bool, std::string> {
+            if (asked++ % 2 == 0)
+                return std::unexpected(std::string("auth store unreadable"));
+            return true;
+        });
+
+    // First tick: asks stop at the 3rd unavailable answer (asks 1, 3, 5), i.e. after 5 asks.
+    loop.tick();
+    CHECK(asked == 2 * yuzu::server::kMaxArmingUnavailablePerTick - 1);
+    CHECK(static_cast<int>(sent_ids.size()) == yuzu::server::kMaxArmingUnavailablePerTick - 1);
+
+    // Bounded convergence: unavailable rows are rescheduled (they rotate behind the rest), held
+    // rows stay due, so every row is delivered within kRows ticks. Make every pending row due
+    // each tick to model the back-off having lapsed.
+    int ticks = 1;
+    while (static_cast<int>(sent_ids.size()) < kRows && ticks < kRows) {
+        for (int i = 0; i < kRows; ++i) {
+            const std::string occ = "occ-flaky-" + std::to_string(i);
+            if (fx.raw_state(occ) == "pending")
+                fx.make_due(occ);
+        }
+        loop.tick();
+        ++ticks;
+    }
+
+    CHECK(static_cast<int>(sent_ids.size()) == kRows);
+    CHECK(probe.calls == kRows); // each row dispatched exactly once
+    std::set<std::string> unique(sent_ids.begin(), sent_ids.end());
+    CHECK(unique.size() == sent_ids.size()); // no command_id dispatched twice
+    for (int i = 0; i < kRows; ++i)
+        CHECK(fx.raw_state("occ-flaky-" + std::to_string(i)) == "sent"); // none failed
 }
 
 TEST_CASE("CommandOutboxDelivery[pg]: containment_unreadable reschedules, never marks sent",

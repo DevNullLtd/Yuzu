@@ -1,0 +1,1 @@
+- The command-outbox delivery loop now has a test pinning how a flaky arming read behaves when its answers alternate between available and unavailable: every healthy row is still delivered once within a bounded number of ticks and none is failed. The per-tick (not per-streak) meaning of `kMaxArmingUnavailablePerTick` is stated beside the constant. No behaviour change. (#8778)
