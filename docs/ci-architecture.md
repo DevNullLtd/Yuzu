@@ -1769,12 +1769,13 @@ command read from a file) or inside a remote action; a tag call or retag tool re
 variable, a wrapper script or an action (an unlisted job that pushes through a local script or
 action is still caught by the push markers); a flag value containing a space (a `$(...)` one
 included) or a line continuation before `push`; a `packages: write` grant spelled through a YAML
-alias; an ordinary push of a release tag from a job listed as not a release image (that listing's
-rationale is the review point); and a raw registry API write (curl or `gh api` to a manifests URL)
-or a marketplace action's push, which with the workflow token needs `packages: write` and so must be
-listed, but with another credential, such as a personal access token, is not seen. This applies the
-owner ruling on #9273, made for the metadata-action flavor lint: lexical checks like these target
-accidental edits, not disguised scripts.
+alias, tag or folded scalar; an ordinary push of a release tag from a job listed as not a release
+image (that listing's rationale is the review point); and a raw registry API write (curl or `gh api`
+to a manifests URL) or a marketplace action's push, which with the workflow token needs
+`packages: write` and so must be listed, but with another credential, such as a personal access
+token, a registry login by OIDC or a GitHub App token, is not seen. This applies the owner ruling on
+#9273, made for the metadata-action flavor lint: lexical checks like these target accidental edits,
+not disguised scripts.
 
 **Trivy.** The script downloads Trivy `0.70.0` and checks it against a sha256 pinned in the
 script (the release's checksums file and tarball were verified with `cosign verify-blob` when

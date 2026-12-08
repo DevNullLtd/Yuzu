@@ -3281,8 +3281,9 @@ def job_block(text, job):
 # What pushes an image to a registry, wherever it appears in a job's steps:
 # build-push-action's `push:` input set to anything but false; a docker,
 # podman, buildah or nerdctl push (manifest or compose push included, with
-# any global flags before the subcommand such as `--config d`, `-H h` or
-# `--context=c`, and one reached through a variable named for the tool:
+# global flags before the subcommand such as `--config d`, `-H h` or
+# `--context=c`, though not a flag value containing a space, and one reached
+# through a variable named for the tool:
 # $DOCKER, ${CONTAINER_ENGINE}); a docker-compose or podman-compose push; a
 # buildx/bundle-script `--push` (or `--push=true`); an `--output`/`-o`/`outputs:`
 # of type=registry or with push=true; a registry-side copy or retag
@@ -3351,7 +3352,10 @@ def pushes(body, seen=None):
 
 # Every job that pushes an image. release.yml's publish jobs must gate before
 # the push; anything else must be listed here with why it is not a release
-# image. A job matching a push marker in neither list fails the test.
+# image. A job matching a push marker in neither list fails the test. A job
+# whose token gets packages: write must be in one of the lists too; a job that
+# gets it but pushes nothing (a package cleanup or signing job) goes in
+# NOT_RELEASE_IMAGES (stale_push_listings, publish_job_list_errors).
 GATED_PUSH_JOBS = {
     ("release.yml", "docker-publish"),
     ("release.yml", "docker-publish-postgres"),
@@ -3436,9 +3440,10 @@ def job_needs(body):
 
 def _grants_packages_write(value, block):
     """Whether a `permissions:` value (the text after the colon) or its indented block grants
-    `packages: write` (`write-all` grants everything), quoted or not. A YAML alias (`*p`) is not
-    followed."""
-    if re.match(r"""["']?write-all\b""", value):
+    `packages: write` (`write-all` grants everything, on the key's line or the next), quoted or
+    not. Other YAML spellings (an alias such as `*p`, a tag such as `!!str`, a folded scalar) are
+    not read."""
+    if re.match(r"""["']?write-all\b""", value or block.strip()):
         return True
     text = "\n".join(re.sub(r"(?:^|\s)#.*$", "", ln) for ln in (value + "\n" + block).splitlines())
     return bool(re.search(r"""(?<![\w-])["']?packages["']?\s*:\s*["']?write\b""", text))
@@ -4318,6 +4323,7 @@ class WorkflowWiring(unittest.TestCase):
         self.assertTrue(job_packages_write("    permissions: \"write-all\"\n    runs-on: x", False))
         self.assertFalse(job_packages_write("    permissions:\n      subpackages: write\n    runs-on: x", False))
         self.assertTrue(workflow_packages_write("'permissions':\n  'packages': write\njobs:\n"))
+        self.assertTrue(job_packages_write("    permissions:\n      write-all\n    runs-on: x", False))
         # A comment naming the grant is not a grant.
         self.assertFalse(workflow_packages_write("permissions:\n  packages: read  # was packages: write\njobs:\n"))
         self.assertFalse(job_packages_write("    permissions:\n      contents: read  # not packages: write\n"
