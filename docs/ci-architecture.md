@@ -876,7 +876,7 @@ runner.
 ### Required "CHANGELOG order" check and its shards (`docs-lint.yml`, #8380)
 
 "CHANGELOG order", one of the required checks in both rulesets, is the `changelog-order` aggregator
-job in `docs-lint.yml`. It runs no gate itself: the build-free gates run in four parallel shards
+job in `docs-lint.yml`. It runs no gate itself: its gates run in four parallel shards
 (`docs-lint-changelog-docs`, `docs-lint-wiring-tripwires`, `docs-lint-wiring-selftests`,
 `docs-lint-release-packaging`), and the aggregator (`if: always()`) goes green only when the exact
 set of four shards it expects all finished `success`. A failed, skipped or cancelled shard, including
