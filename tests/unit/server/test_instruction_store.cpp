@@ -319,6 +319,16 @@ TEST_CASE("InstructionStore: the file_search_job. definition-id namespace is res
         REQUIRE(!result.has_value());
         CHECK(result.error() == std::string(yuzu::server::kReservedFileSearchJobDefinitionIdError));
     }
+    SECTION("an import of an envelope under the prefix is rejected with the same token") {
+        // Import reaches the same chokepoint (validate_and_prepare) as create.
+        store.set_require_signed_definitions(false);
+        const std::string envelope =
+            R"({"id":"file_search_job.create","name":"File Search Job Import Probe","type":"question",)"
+            R"("plugin":"os_info","action":"os_name","version":"1.0"})";
+        const auto result = store.import_definition_json(envelope);
+        REQUIRE(!result.has_value());
+        CHECK(result.error() == std::string(yuzu::server::kReservedFileSearchJobDefinitionIdError));
+    }
     SECTION("no dot boundary, other case or non-leading: not reserved") {
         for (const char* id : {"file_search_jobx.thing", "File_search_job.x", "my.file_search_job.x"}) {
             def.id = id;
