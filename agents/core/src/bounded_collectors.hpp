@@ -3,11 +3,11 @@
 /// @file bounded_collectors.hpp
 /// The per-PLUGIN single-flight for plugin captures that the sync thread starts on a detached
 /// worker under a time limit: one agent-lifetime CollectorWorkers (AgentImpl::collector_workers_)
-/// shared by every sync source that dispatches a plugin capture, and the teardown barrier that
-/// waits for its workers.
+/// shared by the installed_software and device_ci sources, and the teardown barrier that waits for
+/// its workers.
 ///
 /// This is NOT include/yuzu/agent/bounded_single_flight.hpp, the ADR-3008 slot-per-OS-call driver
-/// for agent-core OS reads. This file never includes, instantiates or copies it.
+/// for agent-core OS reads.
 
 #include "local_dispatcher.hpp"
 
@@ -34,9 +34,11 @@ namespace yuzu::agent {
 /// single-flight flags and the outstanding count must outlive any one source. There is ONE flag
 /// per PLUGIN (every action of `pkg_inventory` or `runtimes` shares one): a plugin is one object
 /// with shared state, so a worker of any of its actions that is still inside it keeps every
-/// other action of that plugin from starting a second thread there. A flag is held from the
-/// moment a plugin's bounded call is admitted until the worker physically returns (not until
-/// its caller stops waiting); outstanding() is the number of plugins with a worker in flight.
+/// other bounded collector call into that plugin from starting a second thread there. The required
+/// device_ci actions, called on the sync thread, and an operator-triggered dispatch do not take the
+/// flag. A flag is held from the moment a plugin's bounded call is admitted until the worker
+/// physically returns (not until its caller stops waiting); outstanding() is the number of plugins
+/// with a worker in flight.
 class YUZU_EXPORT CollectorWorkers {
 public:
     /// One plugin's admission, RAII. The flag is held from `admit` until the LAST copy of the
@@ -97,12 +99,12 @@ struct CollectorCall {
     std::int64_t duration_ms{0};    ///< real-clock telemetry
 };
 
-/// The ONE bounded call every sync source makes into a plugin: admit `plugin` on `workers`
-/// (single-flight per plugin: a worker of any action of it that outlived its limit is still inside
-/// it), run `action` on a detached worker under `limit`, and report how the call ended.
-/// `desc == nullptr` is `not_loaded`. `params` are copied into the worker's closure, which owns
-/// the key and value storage the dispatcher's C-string pairs point into. `runner`, when set,
-/// replaces the real bounded call (a test seam).
+/// The ONE bounded call the installed_software and device_ci sources make into a plugin: admit
+/// `plugin` on `workers` (single-flight per plugin: a worker of any action of it that outlived its
+/// limit is still inside it), run `action` on a detached worker under `limit`, and report how the
+/// call ended. `desc == nullptr` is `not_loaded`. `params` are copied into the worker's closure,
+/// which owns the key and value storage the dispatcher's C-string pairs point into. `runner`, when
+/// set, replaces the real bounded call (a test seam).
 [[nodiscard]] CollectorCall
 bounded_collector_call(std::shared_ptr<CollectorWorkers> workers, std::string_view plugin,
                        const YuzuPluginDescriptor* desc, std::string_view action,

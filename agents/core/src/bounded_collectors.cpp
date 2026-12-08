@@ -67,8 +67,9 @@ CollectorCall bounded_collector_call(std::shared_ptr<CollectorWorkers> workers,
     const std::string source = std::string(plugin) + '.' + std::string(action);
     // Single-flight per PLUGIN, not per action: a worker of ANY action of this plugin that
     // outlived its time limit is still inside it, and a plugin is one shared object with
-    // shared state. A second dispatch, of the same action or a sibling, would pile another
-    // thread into the same wedged plugin. Every action of a busy plugin reports `busy`.
+    // shared state. A second bounded call, of the same action or a sibling, would pile another
+    // thread into the same wedged plugin. Every bounded call into a busy plugin reports `busy`;
+    // the required device_ci actions and an operator-triggered dispatch do not take the flag.
     CollectorWorkers::Ticket ticket = CollectorWorkers::admit(std::move(workers), plugin);
     if (!ticket) {
         spdlog::warn("sync: plugin {} still has a worker running from an earlier pass — {} "
