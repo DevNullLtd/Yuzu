@@ -5,6 +5,8 @@
 %% with representative healthy-agent values. Not every agent sends every one
 %% (the Guardian, DEX, perf and network groups are gated on what is running),
 %% so this is the upper end of the core set; no per-plugin yuzu.plugin.* tags.
+%% Five Guardian keys were added for #7658 (the three Spark runtime catch counters and
+%% yuzu.guardian_rules_skipped / yuzu.guardian_rules_rebuilt_unhealthy), in sorted position.
 {tags, [
     {<<"yuzu.agent_version">>, <<"0.14.0">>},
     {<<"yuzu.arch">>, <<"x86_64">>},
@@ -36,6 +38,7 @@
     {<<"yuzu.guardian_disarm_pending_age_seconds">>, <<"0">>},
     {<<"yuzu.guardian_drain_exceptions">>, <<"0">>},
     {<<"yuzu.guardian_generation">>, <<"3">>},
+    {<<"yuzu.guardian_health_probe_failures">>, <<"0">>},
     {<<"yuzu.guardian_io_arm_disarm_rejected_ceiling">>, <<"0">>},
     {<<"yuzu.guardian_journal_backpressure_drops">>, <<"0">>},
     {<<"yuzu.guardian_journal_batch_count">>, <<"0">>},
@@ -74,11 +77,15 @@
     {<<"yuzu.guardian_outbox_backpressure_drops">>, <<"0">>},
     {<<"yuzu.guardian_priority_demoted">>, <<"0">>},
     {<<"yuzu.guardian_retained_tombstones">>, <<"0">>},
+    {<<"yuzu.guardian_rules_rebuilt_unhealthy">>, <<"0">>},
+    {<<"yuzu.guardian_rules_skipped">>, <<"0">>},
     {<<"yuzu.guardian_send_exceptions">>, <<"0">>},
     {<<"yuzu.guardian_send_order_hold_releases">>, <<"0">>},
     {<<"yuzu.guardian_send_orphan_exceptions">>, <<"0">>},
     {<<"yuzu.guardian_send_stalls">>, <<"0">>},
     {<<"yuzu.guardian_sweep_exceptions">>, <<"0">>},
+    {<<"yuzu.guardian_sweep_health_query_failures">>, <<"0">>},
+    {<<"yuzu.guardian_sweep_snapshot_failures">>, <<"0">>},
     {<<"yuzu.guardian_tombstones_released_by_reaper">>, <<"0">>},
     {<<"yuzu.guardian_unhealthy_refreshed">>, <<"0">>},
     {<<"yuzu.guardian_unhealthy_suppressed">>, <<"0">>},

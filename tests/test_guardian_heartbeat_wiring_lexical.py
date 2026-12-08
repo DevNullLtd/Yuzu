@@ -16,6 +16,14 @@ Invariants on agents/core/src/agent.cpp (heartbeat "Group B"):
      an ack the tick produces is visible on the same heartbeat.
   e. guardian_health_heartbeat.hpp's emitter inserts the companion tag key BEFORE
      `yuzu.guardian_generation` (a failure between the two must never ship (0, companion absent)).
+     Same discipline for the #7658 trio: `emit_guardian_spark_fault_tags` inserts the PRESENCE tag
+     (`kGuardianHealthProbeFailuresTag`, the one the fleet reader counts an agent on) LAST, after both
+     siblings, so a failure between inserts never ships the presence tag without its siblings. The
+     unit test in test_guardian_health_heartbeat.cpp observes the order through a recording sink.
+  f. (#7658) The Spark fault trio: `emit_guardian_spark_fault_tags(tags, guardian_->spark_fault_stats())`
+     is called exactly once, in its own `try` whose `catch (...)` calls
+     `hb_guardian_contain(kHbGuardianSparkFaults, ...`, and `kHbGuardianSparkFaults` is a slot of the
+     containment enum (so a throw there can neither drop an older tag nor be dropped by one).
 
 Robustness: /* */ and // comments are stripped and whitespace collapsed before matching, so a
 commented-out call, line wrapping or comment text mentioning a token cannot satisfy or break a check.
@@ -77,6 +85,24 @@ def problems(agent_src, header_src):
     if c < 0 or g < 0 or c > g:
         out.append("guardian_health_heartbeat.hpp no longer inserts the companion tag BEFORE "
                    "yuzu.guardian_generation (e)")
+    sb = re.search(r"void emit_guardian_spark_fault_tags\(.*?\n\}", header_src, re.S)
+    sh = normalise(sb.group(0)) if sb else ""
+    pres = sh.find("tags[kGuardianHealthProbeFailuresTag] =")
+    sibs = [sh.find("tags[kGuardianSweepSnapshotFailuresTag] ="),
+            sh.find("tags[kGuardianSweepHealthQueryFailuresTag] =")]
+    if pres < 0 or min(sibs) < 0 or pres < max(sibs):
+        out.append("guardian_health_heartbeat.hpp's emit_guardian_spark_fault_tags no longer inserts the "
+                   "presence tag (kGuardianHealthProbeFailuresTag) AFTER both sibling tags (e)")
+    # (f) #7658: the Spark fault trio call site.
+    fault = "emit_guardian_spark_fault_tags("
+    if len(re.findall(re.escape(fault), t)) != 1:
+        out.append(f"expected exactly one {fault} call in agent.cpp (f)")
+    if not re.search(r"try \{ (yuzu::agent::)?" + re.escape(fault) + r" ?tags, ?guardian_->spark_fault_stats\(\) ?\); ?\} "
+                     r"catch \(\.\.\.\) ?\{ ?hb_guardian_contain\( ?kHbGuardianSparkFaults,", t):
+        out.append("the spark_fault_stats()/emitter call is no longer in its own try whose catch(...) calls "
+                   "hb_guardian_contain(kHbGuardianSparkFaults, ...) (f)")
+    if not re.search(r"enum HbGuardianGroup[^{]*\{[^}]*\bkHbGuardianSparkFaults,", t):
+        out.append("kHbGuardianSparkFaults is no longer a slot of the heartbeat containment enum (f)")
     return out
 
 
@@ -106,6 +132,22 @@ MUTATIONS = [
     ("emit moved before the tick", "agent",
      lambda s: s.replace(TICK, "(void)0;", 1).replace(
          "gen_report.boot_rearm_unresolved);", "gen_report.boot_rearm_unresolved);\n" + TICK, 1), "(d)"),
+    ("fault emit call deleted", "agent",
+     _sub(r"yuzu::agent::emit_guardian_spark_fault_tags\(\s*tags, guardian_->spark_fault_stats\(\)\);",
+          "(void)0;"), "(f)"),
+    ("fault emit call block-commented out", "agent",
+     _sub(r"(yuzu::agent::emit_guardian_spark_fault_tags\(\s*tags, guardian_->spark_fault_stats\(\)\);)",
+          r"/* \1 */"), "(f)"),
+    ("fault emit fed a defaulted value", "agent",
+     _sub(r"tags, guardian_->spark_fault_stats\(\)\);", "tags, GuardianSparkFaultStats{});"), "(f)"),
+    ("fault catch contains the wrong group", "agent",
+     _sub(r"hb_guardian_contain\(kHbGuardianSparkFaults,", "hb_guardian_contain(kHbGuardianSparkHealth,"), "(f)"),
+    ("fault slot dropped from the enum", "agent",
+     _sub(r"kHbGuardianSparkFaults,\n(\s*kHbGuardianBaseline,)", r"\1"), "(f)"),
+    ("header: fault presence tag inserted before its siblings", "hdr",
+     lambda s: re.sub(r"( *tags\[kGuardianSweepSnapshotFailuresTag\] = [^\n]*\n)"
+                      r"( *tags\[kGuardianSweepHealthQueryFailuresTag\] = [^\n]*\n)"
+                      r"( *tags\[kGuardianHealthProbeFailuresTag\] = [^\n]*\n)", r"\3\1\2", s), "(e)"),
     ("header: companion/generation order swapped", "hdr",
      _sub(r'( *if \(boot_rearm_unresolved\)\n\s*tags\[kGuardianBootRearmUnresolvedTag\] = "1";\n)'
           r'( *tags\["yuzu\.guardian_generation"\] = std::to_string\(reported\);\n)', r"\2\1"), "(e)"),

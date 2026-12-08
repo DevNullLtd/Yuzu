@@ -127,7 +127,8 @@ void audit_service_scoped_refusal(const AuditWriter& audit, const httplib::Reque
 
 constexpr const char* kServiceScopedRunRefusal =
     "Service-scoped API tokens cannot run this tool, because its results can only be read by the "
-    "operator who ran it and a service-scoped token has no such identity.";
+    "operator who ran it and a service-scoped token has no such identity. Use an operator "
+    "session.";
 
 // The capture-sources push reads no result, so the run arms' reason (its results could not be read
 // back) does not apply to it. A service-scoped token is refused there by owner ruling (#9163): a

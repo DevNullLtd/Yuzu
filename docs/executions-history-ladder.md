@@ -25,13 +25,18 @@ The record also carries the OWNER (#9163, migration 13, `owner_key TEXT NOT NULL
 opaque `execution_owner_key` of the operator session that dispatched the command. For a normal
 session that key is the session's username; it is empty for a service-scoped session and for an
 empty username. Like the plugin and the action, the owner is first-writer-wins (it is left out of the
-upsert's `DO UPDATE SET`), and an incoming empty owner never erases a stored one. One derivation stamps
-it: `ServerImpl::derive_dispatch_caller` sets `DispatchCaller::record_owner` through
-`record_owner_of(execution_owner_key(session))`, so a dispatch made through that function (for example
-`/api/command`) records its operator. Every hand-built caller records `''`: the scheduler and the
-other stored-username callers (`caller_for_stored_username`), the outbox replay, deployments, the
-bundle steps, the REST v1 operator-session caller (`caller_from_session` in `rest_api_v1.cpp`), and
-the system callers behind the device live cards and the DEX polls. A record whose
+upsert's `DO UPDATE SET`), and an incoming empty owner never erases a stored one. One helper writes
+it, `stamp_record_owner` (`execution_scope_rules.hpp`, through `record_owner_of(execution_owner_key(session))`),
+and it is called from two sanctioned derivations in `server.cpp`. `ServerImpl::derive_dispatch_caller`
+(a dispatch made through it, for example `/api/command`, records its operator) and
+`ServerImpl::derive_live_dispatch_caller` (#9703: the caller of the DEX perf and process-perf panels and
+the device live cards, which stays system-authorized exactly as the shared `command_dispatch_fn` is and
+takes only the owner from the session, so the dispatch authorization identity is system while the record
+names the operator; the operator-named evidence rows, `dex.device.perf.query`, `dex.device.procperf.query`
+and `device.live.<kind>`, name the session account). Every other caller records `''`: the shared `command_dispatch_fn` (the policy evaluator,
+preflight and REST), the scheduler and the other stored-username
+callers (`caller_for_stored_username`), the outbox replay, deployments, the bundle steps, and the REST
+v1 operator-session caller (`caller_from_session` in `rest_api_v1.cpp`). A record whose
 owner is `''` owns nothing: `ExecutionOwnerKey::owns(const CommandRecord&)` is false for it, so it never
 renders to a poll that binds an owner. `record_owner` is read at one place, the record call in
 `build_classified_command`, and is never an authorization input.
@@ -58,10 +63,16 @@ Hardware Actions poll (`/fragments/hardware/ci/result`) binds the plugin its com
 owner (no fixed action: the operator chose it). Both decide through the one `decide_poll_record_bind`
 (`response_provenance.hpp`). A miss, a mismatch and an owner refusal render exactly as a command with
 no rows yet and are never counted; a lookup degrade is counted in
-`yuzu_server_poll_record_lookup_degraded_total{surface,reason}`. The device live cards still bind the
-plugin and the action only, and the DEX perf and process-perf polls bind nothing; the owner check on
-those follows in a later change. The Hardware Actions `__sync__-` poll is a fixed system command and
-stays unbound.
+`yuzu_server_poll_record_lookup_degraded_total{surface,reason}`. The DEX perf and process-perf polls
+(`/fragments/dex/device/perf`, `/fragments/dex/device/procperf`) bind plugin `echo`, action `sql` and the
+owner through the same helper, closure and counter, on the surface `dex_perf`. The device live cards
+(`/fragments/device/live/result`, for the primary and the second, connections, command id) bind the
+kind's plugin and action and the owner through the same helper and closure, and count a degrade on the
+existing `yuzu_server_live_result_record_lookup_degraded_total{reason}`, not on the poll counter. The
+Hardware Actions `__sync__-` poll is a fixed system command and stays unbound. The run steps of the DEX
+perf and process-perf panels and of the device live cards refuse a service-scoped session before
+dispatching (it has an empty key, so it could never read the result back), with a note and one `failure`
+audit row, `detail` `service_scoped_refused`.
 
 What the binding is not. It is a display bind on those polls and cards, applied whether RBAC is on or
 off (the key is the plain session username, stamped independent of RBAC; a service-scoped session has
@@ -73,10 +84,11 @@ visibility and audit and not by the owner. A poll now depends on the record writ
 record was not written, or was dispatched by an older build with an empty owner, never renders for
 anyone and its card ends in the timeout note. Diagnose in this order:
 `yuzu_exec_correlation_write_degrade_total`, then
-`yuzu_server_poll_record_lookup_degraded_total{surface,reason}`, then PostgreSQL pool health. On
+`yuzu_server_poll_record_lookup_degraded_total{surface,reason}` (for the device live cards,
+`yuzu_server_live_result_record_lookup_degraded_total{reason}`), then PostgreSQL pool health. On
 Hardware Actions an unbound poll reaches the timeout and the existing `hardware.action.result`
-`phase=4` row is written, indistinguishable from a slow action; on Echo a refused or unbound poll
-writes no audit row.
+`phase=4` row is written, indistinguishable from a slow action; on Echo, the DEX polls and the device
+cards a refused or unbound poll writes no audit row.
 
 `ExecutionTracker::record_command_dispatch` /
 `::lookup_command_record` are the store's write/read entry points;

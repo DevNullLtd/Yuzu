@@ -3840,8 +3840,10 @@ class WorkflowWiring(unittest.TestCase):
         # pin < gate < open < push-started < push < verified < SBOM/attest/sign
         # < signed-attested < tag re-check < tag < upload of the reports.
         text = RELEASE.read_text(encoding="utf-8")
-        for job in ("docker-publish", "docker-publish-postgres", "docker-publish-chisel",
-                    "docker-publish-agent-bundle"):
+        # Every gated push job, so a job added to GATED_PUSH_JOBS is held to the order too.
+        for wf, job in sorted(GATED_PUSH_JOBS):
+            self.assertEqual(wf, "release.yml", f"{job}: this order chain reads release.yml only; a gated "
+                                                f"push job in another workflow needs a chain check there")
             body = job_block(text, job)
             pos = {
                 "pin": body.find("scripts/ci/image-identity.sh pin"),
