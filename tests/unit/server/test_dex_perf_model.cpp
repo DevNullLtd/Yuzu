@@ -19,6 +19,7 @@
 #include "dex_routes.hpp"
 #include "execution_scope_rules.hpp" // execution_owner_key: the owner-admits closure server.cpp builds
 #include "guaranteed_state_store.hpp"
+#include "live_outcome.hpp" // kAllLiveResultStatuses: the builders' status token set
 #include "pg/pg_pool.hpp"
 #include "rest_api_v1.hpp"
 #include "runtime_config_store.hpp"
@@ -721,6 +722,355 @@ TEST_CASE("procperf parse: schema-by-name, validation, clamps", "[dex][perf][pro
         for (int i = 0; i < 120; ++i)
             many += "app" + std::to_string(i) + ".exe|10|1|5|5|100|100|1\n";
         CHECK(parse_dex_procperf_output(many).size() == 100);
+    }
+}
+
+// ── JSON builders and parse outcome (the REST and MCP twins' shared body) ───────
+
+namespace {
+
+const std::string kPerfHdr =
+    "__schema__|hour_ts|cpu_avg|mem_avg|read_lat_us_avg|write_lat_us_avg\n";
+const std::string kProcHdr =
+    "__schema__|name|samples|instances_max|cpu_avg|cpu_max|ws_avg|ws_max|hours\n";
+
+} // namespace
+
+TEST_CASE("perf parse outcome: the plain parser is the _ex rows, state tells error from empty",
+          "[dex][perf][json]") {
+    SECTION("rows: _ex and the plain parser agree and state is ok") {
+        const std::string out = kPerfHdr + "7200|20|40|1000|2000\n3600|10|30|500|400\n__total__|2\n";
+        const auto ex = parse_dex_perf_output_ex(out);
+        CHECK(ex.info.state == DexEchoParseState::kOk);
+        CHECK(ex.info.skipped_rows == 0); // the __total__ trailer is not a skipped row
+        CHECK_FALSE(ex.info.row_cap_hit);
+        const auto plain = parse_dex_perf_output(out);
+        REQUIRE(plain.size() == ex.rows.size());
+        REQUIRE(plain.size() == 2);
+        CHECK(plain[0].hour_ts == 3600); // chronological
+        CHECK(ex.rows[0].hour_ts == plain[0].hour_ts);
+    }
+    SECTION("error| is kDeviceError with the text; the plain parser still returns empty") {
+        const auto ex = parse_dex_perf_output_ex("error|no such table: $Perf_Hourly");
+        CHECK(ex.info.state == DexEchoParseState::kDeviceError);
+        CHECK(ex.info.device_error == "no such table: $Perf_Hourly");
+        CHECK(ex.rows.empty());
+        CHECK(parse_dex_perf_output("error|x").empty());
+    }
+    SECTION("valid schema, no rows is kOk (no history), not an error") {
+        const auto ex = parse_dex_perf_output_ex(kPerfHdr + "__total__|0\n");
+        CHECK(ex.info.state == DexEchoParseState::kOk);
+        CHECK(ex.rows.empty());
+    }
+    SECTION("wrong schema and no schema are distinct non-ok states") {
+        CHECK(parse_dex_perf_output_ex("__schema__|hour_ts|bogus\n1|2\n").info.state ==
+              DexEchoParseState::kBadShape);
+        CHECK(parse_dex_perf_output_ex("").info.state == DexEchoParseState::kNoSchema);
+        CHECK(parse_dex_perf_output_ex("garbage\nmore\n").info.state == DexEchoParseState::kNoSchema);
+    }
+    SECTION("a malformed row is skipped and counted; a good row survives") {
+        const std::string out = kPerfHdr + "3600|nan|30|500|400\n"   // non-finite
+                                           "oops\n"                    // torn row
+                                           "7200|10|30|500|400\n";
+        const auto ex = parse_dex_perf_output_ex(out);
+        REQUIRE(ex.rows.size() == 1);
+        CHECK(ex.info.skipped_rows == 2);
+    }
+    SECTION("row cap: 200 kept, cap_hit only when data remains; the trailer alone is not a hit") {
+        std::string many = kPerfHdr;
+        for (int i = 0; i < 200; ++i)
+            many += std::to_string(3600 * (i + 1)) + "|1|2|3|4\n";
+        const auto exact = parse_dex_perf_output_ex(many + "__total__|200\n");
+        CHECK(exact.rows.size() == 200);
+        CHECK_FALSE(exact.info.row_cap_hit);
+        const auto over = parse_dex_perf_output_ex(many + "999999|1|2|3|4\n");
+        CHECK(over.rows.size() == 200);
+        CHECK(over.info.row_cap_hit);
+    }
+    SECTION("a long device error is cut to 200 bytes") {
+        const auto ex = parse_dex_perf_output_ex("error|" + std::string(500, 'e'));
+        CHECK(ex.info.device_error.size() == 200);
+    }
+}
+
+TEST_CASE("procperf parse outcome: error, empty, malformed and cap", "[dex][perf][procperf][json]") {
+    SECTION("error| is kDeviceError") {
+        const auto ex = parse_dex_procperf_output_ex("error|echo disabled");
+        CHECK(ex.info.state == DexEchoParseState::kDeviceError);
+        CHECK(ex.info.device_error == "echo disabled");
+        CHECK(ex.rows.empty());
+    }
+    SECTION("empty result is kOk with no rows") {
+        const auto ex = parse_dex_procperf_output_ex(kProcHdr + "__total__|0\n");
+        CHECK(ex.info.state == DexEchoParseState::kOk);
+        CHECK(ex.rows.empty());
+    }
+    SECTION("forged rows are counted, the plain parser agrees on the rows") {
+        const std::string out = kProcHdr + "inf.exe|10|1|inf|5|100|100|1\n"
+                                           "pb.exe|10|1|5|5|9e15|9e15|1\n"
+                                           "|10|1|5|5|100|100|1\n"
+                                           "ok.exe|10|1|5|5|100|100|1\n";
+        const auto ex = parse_dex_procperf_output_ex(out);
+        REQUIRE(ex.rows.size() == 1);
+        CHECK(ex.info.skipped_rows == 3);
+        CHECK(parse_dex_procperf_output(out).size() == 1);
+    }
+    SECTION("row cap: 100 kept and cap_hit when more data follows") {
+        std::string many = kProcHdr;
+        for (int i = 0; i < 100; ++i)
+            many += "app" + std::to_string(i) + ".exe|10|1|5|5|100|100|1\n";
+        CHECK_FALSE(parse_dex_procperf_output_ex(many + "__total__|100\n").info.row_cap_hit);
+        const auto over = parse_dex_procperf_output_ex(many + "extra.exe|10|1|5|5|100|100|1\n");
+        CHECK(over.rows.size() == 100);
+        CHECK(over.info.row_cap_hit);
+    }
+}
+
+TEST_CASE("perf JSON: field names, units and statuses are pinned", "[dex][perf][json]") {
+    const std::string out = kPerfHdr + "7200|20.5|40|1000|2000\n3600|10|30|500|400\n__total__|2\n";
+    const auto j = dex_device_perf_json(parse_dex_perf_output_ex(out), {});
+
+    CHECK(j.at("read") == "perf");
+    CHECK(j.at("status") == "ok");
+    CHECK(j.at("plugin_result_status") == "undeclared");
+    CHECK(j.at("count") == 2);
+    CHECK(j.at("query_limit") == 48);
+    CHECK(j.at("row_cap") == 200);
+    CHECK(j.at("truncated") == false);
+    CHECK(j.at("skipped_rows") == 0);
+    CHECK(j.at("device_error").is_null());
+    CHECK_FALSE(j.contains("window"));
+    CHECK_FALSE(j.contains("window_hours"));
+
+    // The exact key set, so a new field is a conscious change to the contract.
+    std::vector<std::string> top;
+    for (auto it = j.begin(); it != j.end(); ++it)
+        top.push_back(it.key());
+    CHECK(top == std::vector<std::string>{"count", "device_error", "plugin_result_status", "points",
+                                          "query_limit", "read", "row_cap", "skipped_rows",
+                                          "status", "truncated"});
+
+    const auto& pts = j.at("points");
+    REQUIRE(pts.size() == 2);
+    CHECK(pts[0].at("hour_ts") == 3600); // ascending
+    CHECK(pts[0].at("hour_ts").is_number_integer());
+    CHECK(pts[1].at("hour_ts") == 7200);
+    CHECK(pts[1].at("cpu_avg_pct") == 20.5);
+    CHECK(pts[1].at("mem_avg_pct") == 40.0);
+    // worse of read/write per-IO time, microseconds -> milliseconds
+    CHECK(pts[1].at("disk_latency_ms") == 2.0);
+    CHECK(pts[0].at("disk_latency_ms") == 0.5);
+    std::vector<std::string> pkeys;
+    for (auto it = pts[0].begin(); it != pts[0].end(); ++it)
+        pkeys.push_back(it.key());
+    CHECK(pkeys == std::vector<std::string>{"cpu_avg_pct", "disk_latency_ms", "hour_ts",
+                                            "mem_avg_pct"});
+    CHECK_NOTHROW(j.dump());
+}
+
+TEST_CASE("perf JSON: device error, no history, unreadable and unavailable are distinct",
+          "[dex][perf][json]") {
+    SECTION("device error carries its text and empty points, status is not no_history") {
+        const auto j = dex_device_perf_json(parse_dex_perf_output_ex("error|echo db closed"), {});
+        CHECK(j.at("status") == "device_error");
+        CHECK(j.at("device_error") == "echo db closed");
+        CHECK(j.at("points").empty());
+        CHECK(j.at("count") == 0);
+    }
+    SECTION("valid schema and no rows is no_history with a null device_error") {
+        const auto j = dex_device_perf_json(parse_dex_perf_output_ex(kPerfHdr + "__total__|0\n"), {});
+        CHECK(j.at("status") == "no_history");
+        CHECK(j.at("device_error").is_null());
+    }
+    SECTION("wrong shape and missing schema are unreadable") {
+        CHECK(dex_device_perf_json(parse_dex_perf_output_ex("__schema__|a|b\n"), {}).at("status") ==
+              "unreadable");
+        CHECK(dex_device_perf_json(parse_dex_perf_output_ex(""), {}).at("status") == "unreadable");
+    }
+    SECTION("an empty answer under a degraded plugin status is unavailable, not no_history") {
+        for (const char* st : {"constrained", "unavailable", "permission_denied"}) {
+            DexEchoReadFacts f;
+            f.plugin_result_status = st;
+            const auto j = dex_device_perf_json(parse_dex_perf_output_ex(kPerfHdr), f);
+            CHECK(j.at("status") == "unavailable");
+            CHECK(j.at("plugin_result_status") == st);
+        }
+        DexEchoReadFacts ok;
+        ok.plugin_result_status = "ok";
+        CHECK(dex_device_perf_json(parse_dex_perf_output_ex(kPerfHdr), ok).at("status") ==
+              "no_history");
+    }
+    SECTION("rows win over a degraded plugin status") {
+        DexEchoReadFacts f;
+        f.plugin_result_status = "constrained";
+        const auto j =
+            dex_device_perf_json(parse_dex_perf_output_ex(kPerfHdr + "3600|1|2|3|4\n"), f);
+        CHECK(j.at("status") == "ok");
+        CHECK(j.at("plugin_result_status") == "constrained");
+    }
+    SECTION("an unknown plugin status token is reported as undeclared") {
+        DexEchoReadFacts f;
+        f.plugin_result_status = "<script>";
+        CHECK(dex_device_perf_json(parse_dex_perf_output_ex(kPerfHdr), f).at("plugin_result_status") ==
+              "undeclared");
+    }
+    SECTION("device error text is UTF-8 cleaned so dump() cannot throw") {
+        const auto j = dex_device_perf_json(parse_dex_perf_output_ex(std::string("error|bad \xff\xfe byte")), {});
+        CHECK_NOTHROW(j.dump());
+        CHECK(j.at("status") == "device_error");
+    }
+}
+
+TEST_CASE("JSON builders: a device error the caller already knows, and the status token set",
+          "[dex][perf][procperf][json]") {
+    SECTION("caller-supplied device error wins over any parsed rows, perf and procperf") {
+        DexEchoReadFacts f;
+        f.device_error = true;
+        f.device_error_text = "echo is disabled";
+        const auto p = dex_device_perf_json(parse_dex_perf_output_ex(kPerfHdr + "3600|1|2|3|4\n"), f);
+        CHECK(p.at("status") == "device_error");
+        CHECK(p.at("device_error") == "echo is disabled");
+        CHECK(p.at("points").empty());
+        CHECK(p.at("count") == 0);
+        const auto a = dex_device_procperf_json(parse_dex_procperf_output_ex(""), f);
+        CHECK(a.at("status") == "device_error");
+        CHECK(a.at("device_error") == "echo is disabled");
+        CHECK(a.at("apps").empty());
+    }
+    SECTION("a caller device error text is cleaned and cut to 200 bytes") {
+        DexEchoReadFacts f;
+        f.device_error = true;
+        const std::string hostile = std::string(250, 'x') + "\xff";
+        f.device_error_text = hostile;
+        const auto j = dex_device_perf_json(DexPerfParse{}, f);
+        CHECK_NOTHROW(j.dump());
+        CHECK(j.at("device_error").get<std::string>().size() == 200);
+    }
+    SECTION("every LiveResultStatus token round-trips through the builders") {
+        for (const auto st : yuzu::server::live::kAllLiveResultStatuses) {
+            DexEchoReadFacts f;
+            f.plugin_result_status = yuzu::server::live::to_token(st);
+            CHECK(dex_device_perf_json(parse_dex_perf_output_ex(kPerfHdr), f)
+                      .at("plugin_result_status") == std::string(f.plugin_result_status));
+            CHECK(dex_device_procperf_json(parse_dex_procperf_output_ex(kProcHdr), f)
+                      .at("plugin_result_status") == std::string(f.plugin_result_status));
+        }
+    }
+}
+
+TEST_CASE("perf JSON: truncated reflects the row cap and the surface cut", "[dex][perf][json]") {
+    std::string many = kPerfHdr;
+    for (int i = 0; i < 200; ++i)
+        many += std::to_string(3600 * (i + 1)) + "|1|2|3|4\n";
+    SECTION("row cap hit") {
+        const auto j = dex_device_perf_json(parse_dex_perf_output_ex(many + "1|1|2|3|4\n"), {});
+        CHECK(j.at("truncated") == true);
+        CHECK(j.at("count") == 200);
+    }
+    SECTION("surface cut") {
+        DexEchoReadFacts f;
+        f.output_truncated = true;
+        const auto j = dex_device_perf_json(parse_dex_perf_output_ex(kPerfHdr + "3600|1|2|3|4\n"), f);
+        CHECK(j.at("truncated") == true);
+        CHECK(j.at("status") == "ok");
+    }
+    SECTION("neither") {
+        CHECK(dex_device_perf_json(parse_dex_perf_output_ex(many + "__total__|200\n"), {})
+                  .at("truncated") == false);
+    }
+}
+
+TEST_CASE("perf JSON: a malformed row is skipped and counted, never emitted", "[dex][perf][json]") {
+    const std::string out = kPerfHdr + "3600|inf|30|500|400\n7200|10|30|500|400\n";
+    const auto j = dex_device_perf_json(parse_dex_perf_output_ex(out), {});
+    CHECK(j.at("count") == 1);
+    CHECK(j.at("skipped_rows") == 1);
+    CHECK(j.at("points")[0].at("hour_ts") == 7200);
+}
+
+TEST_CASE("procperf JSON: field names, units, fixed 24 h window and statuses are pinned",
+          "[dex][perf][procperf][json]") {
+    const std::string out = kProcHdr + "Teams.exe|2880|6|8.4|41.2|2040109465|3328599654|24\n"
+                                       "chrome.exe|2880|14|5.3|36.7|2576980377|4294967296|23\n"
+                                       "__total__|2\n";
+    const auto j = dex_device_procperf_json(parse_dex_procperf_output_ex(out), {});
+
+    CHECK(j.at("read") == "procperf");
+    CHECK(j.at("status") == "ok");
+    CHECK(j.at("count") == 2);
+    CHECK(j.at("query_limit") == 25);
+    CHECK(j.at("row_cap") == 100);
+    CHECK(j.at("truncated") == false);
+    CHECK_FALSE(j.contains("window"));
+    CHECK_FALSE(j.contains("window_hours")); // fixed last 24 h, stated in the header, not a field
+    std::vector<std::string> top;
+    for (auto it = j.begin(); it != j.end(); ++it)
+        top.push_back(it.key());
+    CHECK(top == std::vector<std::string>{"apps", "count", "device_error", "plugin_result_status",
+                                          "query_limit", "read", "row_cap", "skipped_rows",
+                                          "status", "truncated"});
+
+    const auto& apps = j.at("apps");
+    REQUIRE(apps.size() == 2);
+    CHECK(apps[0].at("name") == "Teams.exe"); // device order (CPU descending) is kept
+    CHECK(apps[0].at("samples") == 2880);
+    CHECK(apps[0].at("instances_max") == 6);
+    CHECK(apps[0].at("cpu_avg_pct") == 8.4);
+    CHECK(apps[0].at("cpu_max_pct") == 41.2);
+    CHECK(apps[0].at("working_set_avg_bytes") == 2040109465.0);
+    CHECK(apps[0].at("working_set_max_bytes") == 3328599654.0);
+    CHECK(apps[0].at("hours") == 24);
+    CHECK(apps[1].at("hours") == 23);
+    std::vector<std::string> akeys;
+    for (auto it = apps[0].begin(); it != apps[0].end(); ++it)
+        akeys.push_back(it.key());
+    CHECK(akeys == std::vector<std::string>{"cpu_avg_pct", "cpu_max_pct", "hours", "instances_max",
+                                            "name", "samples", "working_set_avg_bytes",
+                                            "working_set_max_bytes"});
+}
+
+TEST_CASE("procperf JSON: device error, no history, row cap, forged rows and hostile names",
+          "[dex][perf][procperf][json]") {
+    SECTION("device error is not no_history") {
+        const auto j = dex_device_procperf_json(parse_dex_procperf_output_ex("error|procperf off"), {});
+        CHECK(j.at("status") == "device_error");
+        CHECK(j.at("device_error") == "procperf off");
+        CHECK(j.at("apps").empty());
+    }
+    SECTION("empty tier is no_history") {
+        const auto j =
+            dex_device_procperf_json(parse_dex_procperf_output_ex(kProcHdr + "__total__|0\n"), {});
+        CHECK(j.at("status") == "no_history");
+        CHECK(j.at("device_error").is_null());
+    }
+    SECTION("row cap and surface cut set truncated") {
+        std::string many = kProcHdr;
+        for (int i = 0; i < 100; ++i)
+            many += "app" + std::to_string(i) + ".exe|10|1|5|5|100|100|1\n";
+        CHECK(dex_device_procperf_json(
+                  parse_dex_procperf_output_ex(many + "x.exe|10|1|5|5|100|100|1\n"), {})
+                  .at("truncated") == true);
+        DexEchoReadFacts f;
+        f.output_truncated = true;
+        CHECK(dex_device_procperf_json(parse_dex_procperf_output_ex(many), f).at("truncated") == true);
+        CHECK(dex_device_procperf_json(parse_dex_procperf_output_ex(many), {}).at("truncated") ==
+              false);
+    }
+    SECTION("forged rows are counted and not emitted") {
+        const auto j = dex_device_procperf_json(
+            parse_dex_procperf_output_ex(kProcHdr + "pb.exe|10|1|5|5|9e15|9e15|1\n"
+                                                    "ok.exe|10|1|5|5|100|100|1\n"),
+            {});
+        CHECK(j.at("count") == 1);
+        CHECK(j.at("skipped_rows") == 1);
+        CHECK(j.at("apps")[0].at("name") == "ok.exe");
+    }
+    SECTION("an invalid UTF-8 image name is cleaned so dump() cannot throw") {
+        const auto j = dex_device_procperf_json(
+            parse_dex_procperf_output_ex(kProcHdr + "bad\xff\xfe.exe|10|1|5|5|100|100|1\n"), {});
+        REQUIRE(j.at("apps").size() == 1);
+        CHECK_NOTHROW(j.dump());
+        CHECK(j.at("apps")[0].at("name").get<std::string>().find('\xff') == std::string::npos);
     }
 }
 
