@@ -83,7 +83,7 @@ namespace fsw = ::yuzu::shared::fs_walk;
 
 } // namespace
 
-std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {
+std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password) {
     std::vector<cd::Source> plan;
     const auto program_data = known_folder(FOLDERID_ProgramData);
     const auto program_files = known_folder(FOLDERID_ProgramFilesX64);
@@ -93,7 +93,7 @@ std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {
         system_drive = windows->substr(0, 2);
     const cd::FileLeg leg = make_win_file_leg(ctx.stop);
     for (const ScanRoot& root : windows_roots(program_data, program_files, program_files_x86, system_drive))
-        plan.push_back(scan_source(root, leg));
+        plan.push_back(scan_source(root, leg, operator_password));
     // a lookup that failed walks nothing and says so, once, never as "no certificates there"
     if (!program_data || !program_files || !program_files_x86 || !system_drive)
         plan.push_back(status_source("scan:known_folders", {"inaccessible", "read_failed"}));

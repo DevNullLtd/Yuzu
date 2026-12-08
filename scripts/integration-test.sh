@@ -1040,6 +1040,20 @@ poll_metric_at_least() {
     return 1
 }
 
+# The keystores phase 5d seeds under the run account's home (a certificates.scan end-to-end test): every file and
+# every directory the run created, removed at the end of the block and again on any exit.
+KS_SEEDED_FILES=()
+KS_CREATED_DIRS=()
+remove_ks_seed() {
+    local item
+    for item in ${KS_SEEDED_FILES[@]+"${KS_SEEDED_FILES[@]}"}; do rm -f -- "$item"; done
+    KS_SEEDED_FILES=()
+    # newest first: a directory this run created is removed only when it is empty again
+    local idx
+    for ((idx = ${#KS_CREATED_DIRS[@]} - 1; idx >= 0; idx--)); do rmdir -- "${KS_CREATED_DIRS[$idx]}" 2>/dev/null || true; done
+    KS_CREATED_DIRS=()
+}
+
 # ── Cleanup on exit ──────────────────────────────────────────────────
 cleanup() {
     local rc=$?
@@ -1050,6 +1064,7 @@ cleanup() {
     # the parent is still running (#7538 K19). BASHPID is the current process; $$ stays the
     # script's.
     [[ "$BASHPID" == "$$" ]] || return 0
+    remove_ks_seed
     # A second signal must not cut the teardown short (it would skip the KILL stage and the
     # DROP DATABASE): ignore them from here, the exit is already under way (#7538 G8-N20).
     trap '' TERM INT HUP
@@ -2510,10 +2525,14 @@ if $USE_TLS && ! $REUSE_STACK; then
 #   secret_driver.py <web-port> <user> <password> put <plugin> <key> <value>
 #   secret_driver.py <web-port> <user> <password> delete <plugin> <key>
 #   secret_driver.py <web-port> <user> <password> wait-agent <agent-id> <seconds>
-#   secret_driver.py <web-port> <user> <password> dispatch <agent-id> <plugin> <action> [<secret_ref>]
+#   secret_driver.py <web-port> <user> <password> dispatch <agent-id> <plugin> <action> [<secret_ref> | <k>=<v>]...
+#   secret_driver.py <web-port> <user> <password> scan <agent-id> <fingerprint> [<keystore_secret_ref>]
+# `scan` runs certificates.scan with a fingerprint filter and follows its cursor to the end (or to the deadline in
+# YUZU_IT_SCAN_DEADLINE seconds, default 600), then prints SLICES, STATUS, DONE, BUSY_ONLY, one OCC line per occurrence
+# (tab separated: place, container.format, ks.opened_with, joined per occ_id) and one COV line per coverage row.
 # Prints KEY=value lines (STATUS, REASON, MESSAGE, OUTPUT, AGENTS_REACHED); exits 0 whenever it
 # got an HTTP answer, 1 when it could not (login, connect).
-import http.client, json, sys, time, urllib.parse
+import http.client, json, os, sys, time, urllib.parse
 
 port, user, password, cmd = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 args = sys.argv[5:]
@@ -2581,7 +2600,8 @@ elif cmd == "dispatch":
     agent, plugin, action = args[0], args[1], args[2]
     body = {"plugin": plugin, "action": action, "agent_ids": [agent]}
     if len(args) > 3:
-        body["params"] = {"secret_ref": args[3]}
+        # a bare word is the secret_ref of example.secret_check; k=v is any other parameter
+        body["params"] = dict(a.split("=", 1) if "=" in a else ("secret_ref", a) for a in args[3:])
     status, resp, raw = call("POST", "/api/command", json.dumps(body))
     print("STATUS=%d" % status)
     err = resp.get("error", {}) if isinstance(resp, dict) else {}
@@ -2601,6 +2621,70 @@ elif cmd == "dispatch":
             if not output:
                 time.sleep(0.2)
     print("OUTPUT=%s" % flat(output)[:300])
+elif cmd == "scan":
+    agent, fingerprint = args[0], args[1]
+    reference = args[2] if len(args) > 2 else ""
+    deadline = time.time() + int(os.environ.get("YUZU_IT_SCAN_DEADLINE", "600"))
+
+    def slice_rows(cid):
+        """Every stored row of one slice (one stored response per flushed frame), once its discover row is in."""
+        end = time.time() + 120
+        while True:
+            st, rj, _ = call("GET", "/api/responses/%s?limit=1000" % cid)
+            rows = []
+            for x in rj.get("responses", []) if isinstance(rj, dict) else []:
+                rows.extend(str(x.get("output", "")).splitlines())
+            if any(r.startswith("discover|") for r in rows) or time.time() >= end:
+                return rows
+            time.sleep(0.5)
+
+    cursor, slices, rows, status, done, busy_only = "", 0, [], "no slice", False, True
+    while time.time() < deadline:
+        params = {"fingerprint": fingerprint}
+        if reference:
+            params["keystore_secret_ref"] = reference
+        if cursor:
+            params["cursor"] = cursor
+        code, resp, _ = call("POST", "/api/command", json.dumps(
+            {"plugin": "certificates", "action": "scan", "agent_ids": [agent], "params": params}))
+        cid = resp.get("command_id") if isinstance(resp, dict) else None
+        if code != 200 or not cid:
+            status = "http %d" % code
+            break
+        got = slice_rows(cid)
+        slices += 1
+        trailer = next((r for r in reversed(got) if r.startswith("discover|")), "")
+        columns = trailer.split("|")
+        status = "|".join(columns[1:3]) if len(columns) > 2 else "no trailer"
+        if len(columns) > 1 and columns[1] == "busy":
+            time.sleep(5)
+            continue
+        busy_only = False
+        if len(columns) < 3 or columns[1] != "ok":
+            break
+        rows.extend(got)
+        cursor = next((r.split("|")[1] for r in got if r.startswith("cursor|") and len(r.split("|")) > 1), "")
+        if not cursor:
+            done = True
+            break
+    path, props = {}, {}
+    for r in rows:
+        c = r.split("|")
+        if c[0] == "occ" and len(c) > 6:
+            path[c[2]] = c[6]
+        elif c[0] == "prop" and len(c) > 5:
+            props.setdefault(c[2], {})[c[3]] = c[5]
+    print("SLICES=%d" % slices)
+    print("STATUS=%s" % flat(status))
+    print("DONE=%s" % ("yes" if done else "no"))
+    print("BUSY_ONLY=%s" % ("yes" if busy_only and slices > 0 else "no"))
+    for occ_id, where in path.items():
+        p = props.get(occ_id, {})
+        print("OCC\t%s\t%s\t%s" % (flat(where), flat(p.get("container.format", "-")), flat(p.get("ks.opened_with", "-"))))
+    for r in rows:
+        c = r.split("|")
+        if c[0] == "coverage" and len(c) > 4:
+            print("COV\t%s\t%s" % (flat(c[3]), flat(c[4])))
 SECRETPY
 
     sd() { python3 "$SECRET_DRIVER" "$SERVER_WEB_PORT" admin adminpassword1 "$@" 2>&1 || true; }
@@ -2793,11 +2877,159 @@ SECRETPY
     sleep 2
     signal_own KILL "$CERTLESS_PID" "$CERTLESS_STAMP" || true
 
+    # ── certificates.scan with a keystore password delivered by reference (ADR-3010 D10c, ADR-3011) ──
+    # Two secrets under the certificates plugin: it_ks (the password of the seeded keystores) and it_ks_other (a
+    # different value). A PKCS#12 (and a JKS when a real keytool exists) is seeded under the run account's NSS
+    # directory, a per-user root, with a random non-default password and a throwaway certificate; no private key is
+    # written under the home. A per-user root is never given the delivered password (ADR-3010 D10c), so the file
+    # there stays locked in every scan, provided the run account's home is not itself below a machine root (a home
+    # under /srv, /opt, /usr/local/etc or /etc is also walked as that root, ADR-3010 D10c). When the run account is root, a second PKCS#12 is seeded under /opt, a
+    # machine root, where the delivered password opens it. Three scans, each followed to its end and judged per
+    # occurrence: A names it_ks, B names nothing, C names it_ks_other.
+    KS_PW="$(openssl rand -hex 12)"
+    KS_PW_OTHER="$(openssl rand -hex 12)"
+    KS_A=not-asserted
+    KS_B=not-asserted
+    KS_C=not-asserted
+    KS_SCANS_RAN=no
+    KS_UID="$(id -u)"
+    KS_HOME=""
+    if [[ "$KS_UID" == "0" || "$KS_UID" -ge 1000 ]]; then
+        KS_HOME="$(awk -F: -v u="$KS_UID" '$3 == u { print $6; exit }' /etc/passwd 2>/dev/null || true)"
+    fi
+    if [[ ! "$KS_HOME" =~ ^/[A-Za-z0-9._/-]+$ || "$KS_HOME" == "/nonexistent" || "$KS_HOME" == */ || ! -d "$KS_HOME" ]]; then
+        log "  certificates operator password: the run account's home ('${KS_HOME}') is not a scanned local user home: not asserted"
+    else
+        KS_SALT="$(openssl rand -hex 4)"
+        KS_DIR="$KS_HOME/.pki/nssdb"
+        KS_P12_NAME="yuzu_test_${KS_SALT}.p12"
+        KS_JKS_NAME="yuzu_test_${KS_SALT}.jks"
+        KS_PEM="$WORK_DIR/ks_seed.pem"
+        KS_KEY="$WORK_DIR/ks_seed.key"
+        if openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$KS_KEY" -out "$KS_PEM" \
+               -subj "/CN=yuzu-ks-seed-$KS_SALT" -days 2 > /dev/null 2>&1; then
+            KS_FP="$(openssl x509 -in "$KS_PEM" -noout -fingerprint -sha256 | sed 's/.*=//; s/://g' | tr 'A-F' 'a-f')"
+        else
+            KS_FP=""
+        fi
+        [[ -d "$KS_HOME/.pki" ]] || { mkdir -p "$KS_HOME/.pki" && KS_CREATED_DIRS+=("$KS_HOME/.pki"); }
+        [[ -d "$KS_DIR" ]] || { mkdir -p "$KS_DIR" && KS_CREATED_DIRS+=("$KS_DIR"); }
+        KS_SEEDED=0
+        KS_JKS_SEEDED=0
+        if [[ ${#KS_FP} -eq 64 && -d "$KS_DIR" ]]; then
+            # the certificate only: -nokeys, so no private key is ever written under the home
+            if KS_SEED_PW="$KS_PW" openssl pkcs12 -export -nokeys -in "$KS_PEM" -out "$KS_DIR/$KS_P12_NAME" \
+                   -passout env:KS_SEED_PW > /dev/null 2>&1; then
+                KS_SEEDED_FILES+=("$KS_DIR/$KS_P12_NAME")
+                KS_SEEDED=1
+            fi
+            if command -v keytool > /dev/null 2>&1 && keytool -help > /dev/null 2>&1; then
+                if KS_SEED_PW="$KS_PW" keytool -importcert -noprompt -alias yuzu-ks-seed -file "$KS_PEM" \
+                       -keystore "$KS_DIR/$KS_JKS_NAME" -storetype JKS -storepass:env KS_SEED_PW > /dev/null 2>&1; then
+                    KS_SEEDED_FILES+=("$KS_DIR/$KS_JKS_NAME")
+                    KS_JKS_SEEDED=1
+                fi
+            else
+                log "  No working keytool on this runner: only the PKCS#12 is seeded and asserted (the JKS is covered by the unit cases)"
+            fi
+        fi
+        KS_MACHINE_SEEDED=0
+        KS_MACHINE_DIR="/opt/yuzu_test_${KS_SALT}"
+        KS_P12_MACHINE_NAME="yuzu_test_${KS_SALT}_machine.p12"
+        if [[ "$KS_SEEDED" -eq 1 && "$KS_UID" == "0" ]]; then
+            if mkdir -p "$KS_MACHINE_DIR" 2> /dev/null; then
+                KS_CREATED_DIRS+=("$KS_MACHINE_DIR")
+                if KS_SEED_PW="$KS_PW" openssl pkcs12 -export -nokeys -in "$KS_PEM" -out "$KS_MACHINE_DIR/$KS_P12_MACHINE_NAME" \
+                       -passout env:KS_SEED_PW > /dev/null 2>&1; then
+                    KS_SEEDED_FILES+=("$KS_MACHINE_DIR/$KS_P12_MACHINE_NAME")
+                    KS_MACHINE_SEEDED=1
+                fi
+            fi
+        fi
+        [[ "$KS_MACHINE_SEEDED" -eq 1 ]] || log "  No machine-root PKCS#12 seeded (it needs a run account that is root and a writable /opt): the delivered password is asserted refused on the per-user root only"
+        if [[ "$KS_SEEDED" -ne 1 ]]; then
+            log "  certificates operator password: the seeded PKCS#12 could not be written under $KS_DIR: not asserted"
+            remove_ks_seed
+        else
+            assert_eq "PUT secret certificates/it_ks answers 200" "200" "$(sd_field STATUS "$(sd put certificates it_ks "$KS_PW")")"
+            assert_eq "PUT secret certificates/it_ks_other answers 200" "200" \
+                "$(sd_field STATUS "$(sd put certificates it_ks_other "$KS_PW_OTHER")")"
+            KS_SCANS_RAN=yes
+            # The tab-separated OCC line of the seeded file whose place ends with $1 (name, format, ks.opened_with).
+            ks_occ() { awk -F'\t' -v n="$1" '$1 == "OCC" && substr($2, length($2) - length(n) + 1) == n { print $3 " " $4; exit }' <<< "$2"; }
+            ks_done() {   # ks_done <label> <result>: 0 when the scan reached its end with an answer; fails the block otherwise
+                local label="$1" result="$2"
+                if [[ "$(sd_field DONE "$result")" == "yes" ]]; then return 0; fi
+                if [[ "$(sd_field BUSY_ONLY "$result")" == "yes" ]]; then
+                    log "  certificates operator password scan $label answered only busy until its deadline: not asserted"
+                    return 1
+                fi
+                TESTS=$((TESTS + 1))
+                fail "certificates operator password scan $label did not reach the end of its answer (status '$(sd_field STATUS "$result")', slices $(sd_field SLICES "$result"))"
+                return 1
+            }
+            RESULT_A="$(sd scan "$SECRET_AGENT_ID" "$KS_FP" it_ks)"
+            RESULT_B="$(sd scan "$SECRET_AGENT_ID" "$KS_FP")"
+            RESULT_C="$(sd scan "$SECRET_AGENT_ID" "$KS_FP" it_ks_other)"
+            for scan_label in A B C; do
+                scan_result="RESULT_$scan_label"
+                log "  scan $scan_label: slices $(sd_field SLICES "${!scan_result}"), status $(sd_field STATUS "${!scan_result}"), done $(sd_field DONE "${!scan_result}")"
+                grep -aE '^COV' <<< "${!scan_result}" | sort | uniq -c | while read -r cov_line; do log "    coverage $cov_line"; done || true
+            done
+            # The seeded file under the per-user root stays locked in every scan, judged by two signals: no occurrence
+            # of it (a locked PKCS#12 yields no certificate) and a keystore_locked coverage line. A JKS there reads
+            # not_verified. The machine-root file, when seeded, opens with the delivered password in A only.
+            for scan_label in A B C; do
+                scan_result="RESULT_$scan_label"
+                ks_done "$scan_label" "${!scan_result}" || { [[ "$(sd_field BUSY_ONLY "${!scan_result}")" == "yes" ]] || eval "KS_$scan_label=fail"; continue; }
+                P12_X="$(ks_occ "$KS_P12_NAME" "${!scan_result}")"
+                TESTS=$((TESTS + 1))
+                if [[ -z "$P12_X" ]] && grep -qaF keystore_locked <<< "${!scan_result}"; then
+                    eval "KS_$scan_label=pass"
+                    pass "scan $scan_label: the per-user PKCS#12 stays locked (keystore_locked, no occurrence), the delivered password is not used there"
+                else
+                    eval "KS_$scan_label=fail"
+                    fail "scan $scan_label: the per-user PKCS#12 reads '${P12_X:-no occurrence}' or no keystore_locked coverage line is present"
+                fi
+                if [[ "$KS_JKS_SEEDED" -eq 1 ]]; then
+                    JKS_X="$(ks_occ "$KS_JKS_NAME" "${!scan_result}")"
+                    TESTS=$((TESTS + 1))
+                    if [[ "$JKS_X" == "jks not_verified" ]]; then
+                        pass "scan $scan_label: the per-user JKS is read and not verified (a JKS gives its certificates without a password)"
+                    else
+                        eval "KS_$scan_label=fail"
+                        fail "scan $scan_label: the per-user JKS reads '${JKS_X:-no occurrence}', not 'jks not_verified'"
+                    fi
+                fi
+                if [[ "$KS_MACHINE_SEEDED" -eq 1 ]]; then
+                    P12_M="$(ks_occ "$KS_P12_MACHINE_NAME" "${!scan_result}")"
+                    TESTS=$((TESTS + 1))
+                    if [[ "$scan_label" == "A" ]]; then
+                        if [[ "$P12_M" == "pkcs12 operator_password" ]]; then
+                            pass "scan A: the machine-root PKCS#12 is opened with the delivered password (ks.opened_with=operator_password)"
+                        else
+                            eval "KS_$scan_label=fail"
+                            fail "scan A: the machine-root PKCS#12 reads '${P12_M:-no occurrence}', not 'pkcs12 operator_password'"
+                        fi
+                    elif [[ -z "$P12_M" ]]; then
+                        pass "scan $scan_label: the machine-root PKCS#12 stays locked"
+                    else
+                        eval "KS_$scan_label=fail"
+                        fail "scan $scan_label: the machine-root PKCS#12 reads '$P12_M', not locked"
+                    fi
+                fi
+            done
+            remove_ks_seed
+            [[ -e "$KS_DIR/$KS_P12_NAME" ]] && fail "the seeded PKCS#12 is still under $KS_DIR after removal"
+        fi
+    fi
+    log "certificates operator password: A=$KS_A B=$KS_B C=$KS_C"
+
     # Non-disclosure: no value in any log, none in a data-only dump of the run database; the
     # audit table holds a plugin_secret.deliver row that names the key.
     stop_secret_agent
     LEAKS=0
-    for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2"; do
+    for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2" "$KS_PW" "$KS_PW_OTHER"; do
         if grep -rqF -- "$v" "$WORK_DIR"/*.log 2>/dev/null; then LEAKS=$((LEAKS + 1)); fi
     done
     assert_eq "No secret value appears in the server, agent or gateway logs" "0" "$LEAKS"
@@ -2820,7 +3052,7 @@ SECRETPY
         fail "COPY of the run database table(s) failed:$DUMP_FAILED (the data-only non-disclosure check is incomplete)"
     else
         DB_LEAKS=0
-        for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2"; do
+        for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2" "$KS_PW" "$KS_PW_OTHER"; do
             if grep -qF -- "$v" "$DUMP"; then DB_LEAKS=$((DB_LEAKS + 1)); fi
         done
         if [[ "$DB_LEAKS" -eq 0 && -s "$DUMP" ]]; then
@@ -2834,6 +3066,11 @@ SECRETPY
     AUDIT_ROWS="$(PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}" psql "$IT_DSN" -qtAc \
         "SELECT count(*) FROM ${AUDIT_SCHEMA:-public}.audit_events WHERE action = 'plugin_secret.deliver' AND detail LIKE '%key=it_a%'" 2>/dev/null || echo 0)"
     assert_ge "The audit table holds plugin_secret.deliver rows naming the key (not the value)" 1 "${AUDIT_ROWS:-0}"
+    if [[ "$KS_SCANS_RAN" == "yes" ]]; then
+        KS_AUDIT_ROWS="$(PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}" psql "$IT_DSN" -qtAc \
+            "SELECT count(*) FROM ${AUDIT_SCHEMA:-public}.audit_events WHERE action = 'plugin_secret.deliver' AND detail LIKE '%key=it_ks%'" 2>/dev/null || echo 0)"
+        assert_ge "The audit table holds a plugin_secret.deliver row naming the certificates key it_ks (not the value)" 1 "${KS_AUDIT_ROWS:-0}"
+    fi
     # GOV-B4: a refused route is audited as well as counted: ONE aggregate command.dispatch_withheld
     # row per dispatch (reason=secret_route_refused agents=N), one for the gateway-routed dispatch
     # above and one more when the certificate-less agent was refused.
