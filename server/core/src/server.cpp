@@ -2804,7 +2804,8 @@ public:
         // the series exist before the first fault.
         metrics_.describe("yuzu_server_file_search_job_store_read_degrade_total",
                           "File search job store reads that could not answer (list_active, "
-                          "get_job_checked, get_job, list_devices, list_ready, "
+                          "get_job_checked, get_job_by_approval, get_job_view, get_job, "
+                          "list_devices, list_ready, "
                           "list_trial_devices, all_devices_terminal, count_in_flight, "
                           "count_active), by reason "
                           "(store_not_open/pool_acquire_timeout/query_error)",
