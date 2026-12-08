@@ -25,6 +25,9 @@ collapsed, so wrapping and comment text can neither satisfy nor break a check):
   * GetNamedPipeClientProcessId appears nowhere under agents/ (R4: the pipe client is identified
     by its session id and the pipe's access list, never by a process id, which can be reused).
 
+A backslash at the end of a line joins it to the next (translation phase 2), so line splices are
+undone before anything is matched: a name split across two lines is one name.
+
 GREP LIMIT: lexical. It cannot see a call made through a function pointer or a macro, a statement
 that is present but sits in a branch that never runs, or a name built at run time (review-enforced).
 `--selftest` mutates the real sources in memory, one rule at a time, and requires the gate to name
@@ -88,6 +91,20 @@ REQUIRED_AGENT: list[tuple[str, str, str]] = [
 ]
 
 
+def splice(raw: str) -> str:
+    """Undo backslash-newline (and backslash CR-LF) line splices, as C++ translation phase 2 does."""
+    return raw.replace("\\\r\n", "").replace("\\\n", "")
+
+
+def scan_text(rel: str, raw: str) -> str | None:
+    """The canonical text the gate checks for one file, or None when the gate does not read it:
+    a file under agents/core/src, or any file whose spliced text spells the pipe process-id call."""
+    spliced = splice(raw)
+    if rel.startswith(CORE_SRC + "/") or PIPE_PID in spliced:
+        return canonical(spliced)
+    return None
+
+
 def load(root: str = REPO_ROOT) -> dict[str, str]:
     """{path relative to the repo: canonical text}: every source under agents/core/src, and any
     other file under agents/ whose raw text spells the pipe process-id call."""
@@ -100,8 +117,9 @@ def load(root: str = REPO_ROOT) -> dict[str, str]:
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             with open(full, encoding="utf-8", errors="replace") as fh:
                 raw = fh.read()
-            if rel.startswith(CORE_SRC + "/") or PIPE_PID in raw:
-                out[rel] = canonical(raw)
+            text = scan_text(rel, raw)
+            if text is not None:
+                out[rel] = text
     return out
 
 
@@ -273,6 +291,15 @@ def selftest() -> int:
            "no-pipe-pid: the pipe process-id call in agent core was NOT detected")
     expect("no-pipe-pid" not in ids(dict(base, **{plugin: canonical("// GetNamedPipeClientProcessId\nvoid q(){GetNamedPipeClientSessionId(h,&s);}")})),
            "no-pipe-pid: a comment, or the session-id call, must not count")
+
+    split_pid = scan_text(plugin, "void p(){GetNamedPipeClientProce\\\nssId(h,&pid);}")
+    expect(split_pid is not None and "no-pipe-pid" in ids(dict(base, **{plugin: split_pid})),
+           "no-pipe-pid: a pipe process-id call split by a backslash-newline was NOT detected")
+    split_runex = scan_text(core_other, "void r(){t->Run\\\r\nEx(0);}")
+    expect(split_runex is not None and "runex-only" in ids(dict(base, **{core_other: base[core_other] + split_runex})),
+           "runex-only: RunEx split by a backslash CR-LF in a core file was NOT detected")
+    expect(scan_text(plugin, "int GetNamedPipeClientProce;\nint ssId;") is None,
+           "splice: a plain newline must join nothing")
 
     print(f"selftest: {len(failures)} failure(s)")
     return 1 if failures else 0
