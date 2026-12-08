@@ -182,6 +182,8 @@ const char* to_string(ApprovalOrigin origin) {
         return "mcp";
     case ApprovalOrigin::kGuardianDeploy:
         return "guardian_deploy";
+    case ApprovalOrigin::kFileSearchJob:
+        return "file_search_job";
     case ApprovalOrigin::kUnspecified:
     case ApprovalOrigin::kUnrecognised:
         // Neither is written as a surface. kUnrecognised only ever comes OUT of
@@ -207,6 +209,8 @@ ApprovalOrigin approval_origin_from_string(std::string_view text) {
         return ApprovalOrigin::kMcp;
     if (text == "guardian_deploy")
         return ApprovalOrigin::kGuardianDeploy;
+    if (text == "file_search_job")
+        return ApprovalOrigin::kFileSearchJob;
     // Empty is an UNDECLARED MINT. Since #2442's closing half, no production
     // caller writes it any more — the MCP mint now declares kMcp, and
     // `submit()`'s `origin` parameter is no longer defaulted — so this arm now
@@ -272,6 +276,7 @@ static bool names_concrete_surface(ApprovalOrigin origin) {
     case ApprovalOrigin::kSchedule:
     case ApprovalOrigin::kMcp:
     case ApprovalOrigin::kGuardianDeploy:
+    case ApprovalOrigin::kFileSearchJob:
         return true;
     case ApprovalOrigin::kUnrecognised:
     case ApprovalOrigin::kUnspecified:
@@ -308,6 +313,7 @@ bool requires_bound_request(ApprovalOrigin origin) {
     case ApprovalOrigin::kInstruction:
     case ApprovalOrigin::kSchedule:
     case ApprovalOrigin::kMcp:
+    case ApprovalOrigin::kFileSearchJob:
     case ApprovalOrigin::kUnspecified:
     case ApprovalOrigin::kUnrecognised:
         return false;

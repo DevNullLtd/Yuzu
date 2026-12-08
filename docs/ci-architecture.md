@@ -2204,6 +2204,11 @@ than the tag under test (#5150). The other jobs check the following:
 - **install-windows**: two install/uninstall passes. With `/NOTLS` the service
   must start and stay Running. With the default TLS posture the agent must
   fail closed because no CA is pinned. The uninstall wait is bounded (#5145).
+  The job also requires `yuzu-session-helper.exe` to be installed and the
+  scheduled task `YuzuSessionHelper` to be registered with no triggers and the
+  helper as its action (the installer ignores the exit code of
+  `--register-session-task`, so this is the only place a failed registration
+  shows).
 - **install-macos**: the `.pkg` is present and installs, `--version` runs, the
   launchd plist is in place, and at least 5 plugins are installed.
 - **artifact-verify**: checks the archive contents and ELF hardening (a

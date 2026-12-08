@@ -319,6 +319,50 @@ TEST_CASE("arming_check composition: a creator the auth store can never resolve 
     CHECK_FALSE(legacy_admin_lookup_failure(AuthDBError::QueryFailed).has_value());
 }
 
+TEST_CASE("stored_creator_is_admin: one answer for the arming check, the dispatch caller and the "
+          "file search job tick (#9239)",
+          "[server][routes][mcp]") {
+    using yuzu::server::ArmingResult;
+    using yuzu::server::AuthDBError;
+    using yuzu::server::StoredUserRead;
+    using yuzu::server::stored_creator_is_admin;
+    const auto reads = [](yuzu::server::auth::Role role) -> StoredUserRead {
+        return [role](const std::string& name) -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+            yuzu::server::auth::UserEntry user;
+            user.username = name;
+            user.role = role;
+            return user;
+        };
+    };
+    const auto fails = [](AuthDBError e) -> StoredUserRead {
+        return [e](const std::string&) -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+            return std::unexpected(e);
+        };
+    };
+    const ArmingResult denied{false};
+    const ArmingResult held{std::unexpected(std::string("auth store not wired"))};
+
+    // The role decides: an administrator is true, any other role is false.
+    CHECK(stored_creator_is_admin("alice", reads(yuzu::server::auth::Role::admin), denied).value());
+    CHECK_FALSE(stored_creator_is_admin("alice", reads(yuzu::server::auth::Role::user), denied).value());
+    // An account the store will never resolve is a definite denial; any other fault is unavailable.
+    CHECK_FALSE(stored_creator_is_admin("ghost", fails(AuthDBError::UserNotFound), held).value());
+    CHECK_FALSE(stored_creator_is_admin("bad name", fails(AuthDBError::InvalidUsername), held).value());
+    CHECK_FALSE(stored_creator_is_admin("alice", fails(AuthDBError::QueryFailed), denied).has_value());
+    // No auth store wired answers whatever the caller supplied: denial for arming, unavailable for the tick.
+    CHECK_FALSE(stored_creator_is_admin("alice", {}, denied).value());
+    CHECK_FALSE(stored_creator_is_admin("alice", {}, held).has_value());
+    // An empty name is a denial and reads nothing.
+    bool read_called = false;
+    const StoredUserRead spy = [&read_called](const std::string&)
+        -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+        read_called = true;
+        return std::unexpected(AuthDBError::QueryFailed);
+    };
+    CHECK_FALSE(stored_creator_is_admin("", spy, held).value());
+    CHECK_FALSE(read_called);
+}
+
 TEST_CASE("arming_check composition: RBAC legacy-open (disabled) admits regardless of grant",
           "[server][routes][mcp][pg]") {
     CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};

@@ -567,3 +567,97 @@ TEST_CASE("an answered device is told from the stored columns and never forgotte
     capped.state = DeviceState::capped; // the store's decision, from rows the device returned
     CHECK(has_answered(capped));
 }
+
+TEST_CASE("validate_spec accepts the plugin's kinds tokens and an empty kinds, and refuses any other",
+          "[file_search_job]") {
+    for (const std::string_view kinds : {"", "files", "directories", "both"})
+        CHECK(validate_spec("/srv", "*.log", kinds) == SpecDecision::ok);
+    for (const std::string_view kinds : {"file", "Files", "all", " files", "files ", "directories,files"})
+        CHECK(validate_spec("/srv", "*.log", kinds) == SpecDecision::invalid_kinds);
+}
+
+TEST_CASE("validate_spec bounds the root: non-empty, at most 4,096 bytes, plain text",
+          "[file_search_job]") {
+    CHECK(kMaxRootBytes == 4096);
+    CHECK(validate_spec("", "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec(std::string(4096, 'a'), "*.log", "") == SpecDecision::ok);
+    CHECK(validate_spec(std::string(4097, 'a'), "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec(std::string("/sr\0v", 5), "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec("/sr\x1f" "v", "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec("/sr\x7f" "v", "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec("/sr\nv", "*.log", "") == SpecDecision::invalid_root);
+    // UTF-8 bytes (all above 0x7F) are plain text; the byte count is what the cap measures.
+    CHECK(validate_spec("/srv/caf\xc3\xa9", "*.log", "") == SpecDecision::ok);
+    CHECK(validate_spec(std::string(2049, '\xc3') + std::string(2048, 'a'), "*.log", "") ==
+          SpecDecision::invalid_root);
+}
+
+TEST_CASE("validate_spec bounds the pattern: non-empty, at most 128 bytes, plain text",
+          "[file_search_job]") {
+    CHECK(kMaxPatternBytes == 128);
+    CHECK(validate_spec("/srv", "", "") == SpecDecision::invalid_pattern);
+    CHECK(validate_spec("/srv", std::string(128, 'a'), "") == SpecDecision::ok);
+    CHECK(validate_spec("/srv", std::string(129, 'a'), "") == SpecDecision::invalid_pattern);
+    CHECK(validate_spec("/srv", std::string("*.l\0g", 5), "") == SpecDecision::invalid_pattern);
+    CHECK(validate_spec("/srv", "*.l\x01g", "") == SpecDecision::invalid_pattern);
+}
+
+TEST_CASE("validate_spec names the first defect in the order root, pattern, kinds",
+          "[file_search_job]") {
+    CHECK(validate_spec("", "", "nope") == SpecDecision::invalid_root);
+    CHECK(validate_spec("/srv", "", "nope") == SpecDecision::invalid_pattern);
+    CHECK(validate_spec("/srv", "*.log", "nope") == SpecDecision::invalid_kinds);
+    CHECK(to_token(SpecDecision::invalid_root) == "invalid_root");
+    CHECK(to_token(SpecDecision::invalid_pattern) == "invalid_pattern");
+    CHECK(to_token(SpecDecision::invalid_kinds) == "invalid_kinds");
+}
+
+TEST_CASE("approval_subject is equal for equal inputs and differs when any input differs",
+          "[file_search_job]") {
+    const std::string digest(64, 'a');
+    const std::string base = approval_subject("/srv", "*.log", "files", 3, digest);
+    CHECK(base == approval_subject("/srv", "*.log", "files", 3, digest));
+    CHECK(base != approval_subject("/srv2", "*.log", "files", 3, digest));
+    CHECK(base != approval_subject("/srv", "*.txt", "files", 3, digest));
+    CHECK(base != approval_subject("/srv", "*.log", "both", 3, digest));
+    CHECK(base != approval_subject("/srv", "*.log", "files", 4, digest));
+    CHECK(base != approval_subject("/srv", "*.log", "files", 3, std::string(64, 'b')));
+}
+
+TEST_CASE("approval_subject length prefixes keep one text split two ways distinct",
+          "[file_search_job]") {
+    const std::string digest(64, 'c');
+    CHECK(approval_subject("a", "bc", "files", 1, digest) !=
+          approval_subject("ab", "c", "files", 1, digest));
+    CHECK(approval_subject("/s", "p", "", 1, digest) != approval_subject("/s", "", "p", 1, digest));
+    // A value that holds the format's own separators cannot pass for the next field.
+    CHECK(approval_subject("/s\npattern=1:p", "x", "files", 1, digest) !=
+          approval_subject("/s", "p", "files", 1, digest));
+}
+
+TEST_CASE("the approval subject's window marker is the job window", "[file_search_job]") {
+    const std::string subject = approval_subject("/srv", "*.log", "files", 3, std::string(64, 'a'));
+    CHECK(subject.starts_with("file_search_job window_s=" + std::to_string(kJobWindowMs / 1000) + "\n"));
+    CHECK(kJobWindowMs / 1000 == 86'400);
+}
+
+TEST_CASE("an approval id is a bounded token and its definition id is fixed", "[file_search_job]") {
+    CHECK(kApprovalDefinitionId == "file_search_job.create");
+    CHECK(kMaxApprovalIdBytes == 128);
+    CHECK(is_valid_approval_id("a"));
+    CHECK(is_valid_approval_id(std::string(128, 'x')));
+    CHECK(is_valid_approval_id("~!ticket-1_ABC"));
+    CHECK_FALSE(is_valid_approval_id(""));
+    CHECK_FALSE(is_valid_approval_id(std::string(129, 'x')));
+    CHECK_FALSE(is_valid_approval_id("with space"));
+    CHECK_FALSE(is_valid_approval_id("tab\tid"));
+    CHECK_FALSE(is_valid_approval_id(std::string("nul\0id", 6)));
+    CHECK_FALSE(is_valid_approval_id("del\x7f"));
+    CHECK_FALSE(is_valid_approval_id("caf\xc3\xa9"));
+}
+
+TEST_CASE("targets_digest_input ends every id with a newline", "[file_search_job]") {
+    CHECK(targets_digest_input(std::vector<std::string>{}) == "");
+    CHECK(targets_digest_input(std::vector<std::string>{"a"}) == "a\n");
+    CHECK(targets_digest_input(std::vector<std::string>{"a", "bc"}) == "a\nbc\n");
+}

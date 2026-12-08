@@ -26,7 +26,7 @@ Required statements (each is one requirement id below):
   * the file search job tick, which has no request, asks the stored-principal resolver with the
     RBAC store and the metrics registry, and reads stored rows only through read_slice_chunks with
     the plugin set and the resolver's own answer; the legacy-admin read is one fail-closed lambda
-    shared with the administrator check;
+    shared with the administrator check, answered through the shared creator-admin helper;
   * the withheld-read counter family is pre-seeded (seed_forensics_tier_metrics);
   * the drawer's Response:Read probe is the QUIET draw-time fleet-read probe, and the drawer's
     audit row is persisted through a real audit sink;
@@ -229,13 +229,17 @@ REQUIRED: list[tuple[str, str, str]] = [
     ("file-search-job-admin-read",
      r"(?P<k>const auto creator_is_admin=\[this\]\(const std::string&username\)->"
      r"yuzu::server::ArmingResult\{"
-     r"if\(!auth_db_\)return std::unexpected\(std::string\(\"auth store not wired\"\)\);"
-     r"if\(username\.empty\(\)\)return false;"
-     r"auto creator=auth_db_->get_user\(username\);"
-     r"if\(creator\)return creator->role==auth::Role::admin;"
-     r"return yuzu::server::legacy_admin_lookup_failure\(creator\.error\(\)\);\};)",
-     "the file search job tick must read the creator's CURRENT legacy admin role fresh, in one "
-     "fail-closed lambda shared by the visibility and the administrator checks"),
+     r"return yuzu::server::stored_creator_is_admin\(username,stored_user_read\(\),"
+     r"std::unexpected\(std::string\(\"auth store not wired\"\)\)\);\};)",
+     "the file search job tick must read the creator's CURRENT legacy admin role fresh, through the "
+     "one shared creator-admin helper (an unwired auth store is unavailable, never a definite "
+     "answer), in one lambda shared by the visibility and the administrator checks"),
+    ("stored-user-read",
+     r"(?P<k>yuzu::server::StoredUserRead stored_user_read\(\)\{if\(!auth_db_\)return\{\};"
+     r"return\[this\]\(const std::string&username\)\{return auth_db_->get_user\(username\);\};\})",
+     "the ONE auth-store read of a stored username: the arming check, the dispatch caller derivation "
+     "and the file search job tick all read the user through it (an unwired store is an empty "
+     "function, never a stub user)"),
     ("file-search-job-visibility",
      r"FileSearchJobRunner::Deps\{.{0,900}?(?P<k>\.forensics_for=\[this,creator_is_admin\]"
      r"\(const std::string&username\)\{"
@@ -243,6 +247,20 @@ REQUIRED: list[tuple[str, str, str]] = [
      r"\[&creator_is_admin,&username\]\{return creator_is_admin\(username\);\}\);\})",
      "the file search job tick must ask the stored-principal resolver for the job's creator, with "
      "the RBAC store, the metrics registry and the creator's CURRENT legacy admin role"),
+    ("file-search-job-audit",
+     r"FileSearchJobRunner::Deps\{.{0,6000}?\.audit=\[this\]\(const AuditEvent&ev\)\{"
+     r"(?P<k>const bool persisted=audit_store_&&audit_store_->log\(ev\);)",
+     "the audit sink of the file search job runner's rows (create, end, and the tick's "
+     "response.forensics.read) must persist through the audit store, and report whether it did "
+     "(an unwired sink or a literal true would leave a compliance row unwritten and unseen)"),
+    ("file-search-job-approval-covers",
+     r"FileSearchJobRunner::Deps\{.{0,8000}?\.approval_covers=\[this\]\(const std::string&approval_id,"
+     r"const std::string&creator,const std::string&subject\)\{"
+     r"(?P<k>auto covered=yuzu::server::file_search_job_approval_covers\(approval_manager_\.get\(\),"
+     r"approval_id,creator,subject\);)",
+     "the file search job's approval cover must ask the production adapter with the server's own "
+     "approval manager, the ticket id, the creator and the subject (an unwired manager reads as "
+     "unavailable and holds the job; a literal true would run a job whose approval has ended)"),
     ("file-search-job-read",
      r"FileSearchJobRunner::Deps\{.{0,2000}?\.read_chunks=\[this\].{0,300}?"
      r"(?P<k>return yuzu::server::read_slice_chunks\(\*response_store_," + _FP +
