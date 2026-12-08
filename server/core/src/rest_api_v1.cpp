@@ -477,6 +477,12 @@ static int engine_store_error_status(const std::string& err) {
         // #3015: reachable only after the caller cleared every other
         // admission gate — 403, distinct from the 400/409/503 above.
         return 403;
+    case yuzu::server::detail::EngineStoreErrorClass::IssuanceRefused:
+        // Token issuance hardening: refused by the principal-state gate or the caller recheck.
+        return 403;
+    case yuzu::server::detail::EngineStoreErrorClass::PermanentStoreFault:
+        // The database rejected the issuance statement with a permanent SQLSTATE: not retryable.
+        return 500;
     }
     return 503; // unreachable — all enum cases return above
 }
@@ -2118,13 +2124,13 @@ const std::string& openapi_spec() {
         R"json(,
     "/tokens": {
       "get": {"operationId": "getTokens", "summary": "List API tokens for current user", "tags": ["API Tokens"], "description": "Owner-scoped to the caller. An item includes rotation_group/supersedes_token_id/overlap_expires_at/confirmed_at only while a rotation is (or was) in flight for that token.", "responses": {"200": {"description": "List of API tokens", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/ApiTokenListItem"}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}}}}}}, "503": {"description": "Token store unavailable (service unavailable)"}}},
-      "post": {"operationId": "postTokens", "summary": "Create a new API token", "tags": ["API Tokens"], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"name": {"type": "string"}, "expires_at": {"type": "integer", "description": "Unix epoch seconds in the future, or 0/omitted for never expires. A string, float, bool, null, negative or past value, or one above INT64_MAX, is 400"}, "scope_service": {"type": "string"}}}}}}, "responses": {"201": {"description": "Token created, includes plaintext token (shown once; Cache-Control: no-store)", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/ApiTokenCreated"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Body is not a JSON object, or a field has the wrong type, or expires_at is not 0 or a future epoch integer"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "503": {"description": "Token store unavailable (service unavailable)"}}}
+      "post": {"operationId": "postTokens", "summary": "Create a new API token", "tags": ["API Tokens"], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"name": {"type": "string"}, "expires_at": {"type": "integer", "description": "Unix epoch seconds in the future, or 0/omitted for never expires. A string, float, bool, null, negative or past value, or one above INT64_MAX, is 400"}, "scope_service": {"type": "string"}}}}}}, "responses": {"201": {"description": "Token created, includes plaintext token (shown once; Cache-Control: no-store)", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/ApiTokenCreated"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Body is not a JSON object, or a field has the wrong type, or expires_at is not 0 or a future epoch integer"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Forbidden. One cause is a token issuance refusal (message begins 'token issuance refused'): the calling token is revoked or expired, or the caller is an SSO account whose SCIM resource is deactivated or missing. Other 403 causes (permission, service-scope authority) carry their own message"}, "503": {"description": "Token store unavailable, or the issuance check could not complete (retryable)"}}}
     },
     "/tokens/{token_id}": {
       "delete": {"operationId": "deleteTokensByTokenId", "summary": "Revoke an API token", "tags": ["API Tokens"], "parameters": [{"name": "token_id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Token revoked", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"revoked": {"type": "boolean"}}, "required": ["revoked"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "503": {"description": "Token store unavailable (service unavailable)"}}}
     },
     "/tokens/{token_id}/rotate": {
-      "post": {"operationId": "postTokensByTokenIdRotate", "summary": "Self-service overlap-pair rotation of a human-owned API token", "tags": ["API Tokens"], "description": "Mints a successor token alongside the still-valid predecessor for the overlap window; requires ApiToken:Rotate and step-up on EVERY call (including an idempotent re-serve within the grace window). Self-service only — the caller must own the token; no admin override. Reachable by any non-admin owner under the default RBAC-off config (legacy self-service allowlist) — ownership, not role, is the actual gate. A caller holding NO standing mcp_tier/scope_service (a plain cookie session) may rotate ANY of its own tokens regardless of that token's own tier/scope; any other caller's tier/scope must equal the predecessor's exactly. The successor always inherits the predecessor's expires_at AND mcp_tier/scope_service verbatim (rotation is lifetime-neutral and never mints broader authority) — a token within 24h of its own expiry cannot be rotated (see 400).", "parameters": [{"name": "token_id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "The token_id of the token being rotated (the predecessor)"}], "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "properties": {"overlap_secs": {"type": "integer", "description": "24h floor, 10-year ceiling; default 7 days. A non-empty body must be a JSON object and overlap_secs a JSON integer (400 otherwise)"}}}}}}, "responses": {"200": {"description": "{token, token_id, expires_at, overlap_expires_at} — token/token_id/expires_at describe the successor (found structurally, scoped to THIS predecessor's token_id); overlap_expires_at describes the PREDECESSOR (echoed for convenience: the epoch from which the sweep may revoke it, and only if the successor has been used at least once). token is the raw successor secret (Cache-Control: no-store)", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/ApiTokenRotated"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "overlap_secs present but not an integer, overlap_secs outside the 24h-10y bounds, more than 2 active credentials in an unrecognized shape, the overlap window would exceed the predecessor's (or successor's) expiry — by design, a token within 24h of expiry cannot be rotated; mint a new one instead — or the caller's tier/scope does not match the predecessor's and the caller holds some standing tier/scope of its own (a caller holding no standing tier/scope at all is instead admitted; folded into the same store-level 'no such token to rotate' wording as absent/not-owned so this is not an authority-probing oracle)"}, "401": {"description": "MFA step-up required (re-validated on every call, including an idempotent re-serve)"}, "403": {"description": "Requires ApiToken:Rotate"}, "404": {"description": "No such token, or the caller does not own it (identical body — not an enumeration oracle)"}, "409": {"description": "Rotation grace window elapsed, or in progress by a different operator"}, "503": {"description": "Store unavailable, rotation lock could not be acquired, no active credential to rotate (ambiguous with a transient store read failure — retry, or mint a new token if genuinely absent), or the rotation succeeded but the successor could not be read back for the response (fails closed rather than return an uncorrelatable secret)"}}}
+      "post": {"operationId": "postTokensByTokenIdRotate", "summary": "Self-service overlap-pair rotation of a human-owned API token", "tags": ["API Tokens"], "description": "Mints a successor token alongside the still-valid predecessor for the overlap window; requires ApiToken:Rotate and step-up on EVERY call (including an idempotent re-serve within the grace window). Self-service only — the caller must own the token; no admin override. Reachable by any non-admin owner under the default RBAC-off config (legacy self-service allowlist) — ownership, not role, is the actual gate. A caller holding NO standing mcp_tier/scope_service (a plain cookie session) may rotate ANY of its own tokens regardless of that token's own tier/scope; any other caller's tier/scope must equal the predecessor's exactly. The successor always inherits the predecessor's expires_at AND mcp_tier/scope_service verbatim (rotation is lineage-neutral, not holder-neutral: the successor never outlives its predecessor's lineage, and never mints broader tier/scope authority). A BEARER-token caller may rotate itself, or a plain (untiered, unscoped) sibling whose lineage is at least as long-lived as the caller's own, and then holds that sibling's lineage; a shorter-lived sibling answers 400 no such token to rotate, the same wording the authority-inheritance guard uses. Tiered or service-scoped predecessors and cookie-session callers are exempt from that sibling rule. A token within 24h of its own expiry cannot be rotated (see 400).", "parameters": [{"name": "token_id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "The token_id of the token being rotated (the predecessor)"}], "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "properties": {"overlap_secs": {"type": "integer", "description": "24h floor, 10-year ceiling; default 7 days. A non-empty body must be a JSON object and overlap_secs a JSON integer (400 otherwise)"}}}}}}, "responses": {"200": {"description": "{token, token_id, expires_at, overlap_expires_at} — token/token_id/expires_at describe the successor (found structurally, scoped to THIS predecessor's token_id); overlap_expires_at describes the PREDECESSOR (echoed for convenience: the epoch from which the sweep may revoke it, and only if the successor has been used at least once). token is the raw successor secret (Cache-Control: no-store)", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/ApiTokenRotated"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "overlap_secs present but not an integer, overlap_secs outside the 24h-10y bounds, more than 2 active credentials in an unrecognized shape, the overlap window would exceed the predecessor's (or successor's) expiry — by design, a token within 24h of expiry cannot be rotated; mint a new one instead — or the caller's tier/scope does not match the predecessor's and the caller holds some standing tier/scope of its own (a caller holding no standing tier/scope at all is instead admitted; folded into the same store-level 'no such token to rotate' wording as absent/not-owned so this is not an authority-probing oracle; a token caller rotating a plain sibling with a shorter lineage lifetime than its own gets the same wording)"}, "401": {"description": "MFA step-up required (re-validated on every call, including an idempotent re-serve)"}, "403": {"description": "Requires ApiToken:Rotate; also token issuance refused when the calling token is revoked or expired or the caller is an SSO account whose SCIM resource is deactivated or missing"}, "404": {"description": "No such token, or the caller does not own it (identical body — not an enumeration oracle)"}, "409": {"description": "Rotation grace window elapsed, or in progress by a different operator"}, "503": {"description": "Store unavailable, rotation lock could not be acquired, no active credential to rotate (ambiguous with a transient store read failure — retry, or mint a new token if genuinely absent), or the rotation succeeded but the successor could not be read back for the response (fails closed rather than return an uncorrelatable secret)"}}}
     },
     "/tokens/{token_id}/confirm": {
       "post": {"operationId": "postTokensByTokenIdConfirm", "summary": "Confirm receipt of a rotated API token's successor secret", "tags": ["API Tokens"], "description": "token_id in the path is the SUCCESSOR token_id the rotate response returned. The request body MUST carry the raw successor secret (proof of possession), verified against the stored hash before the predecessor is revoked. Requires ApiToken:Rotate and step-up. Self-service only; reachable by any non-admin owner under the default RBAC-off config. Any caller who OWNS the token and presents the raw successor secret may confirm — not necessarily the same session that called rotate — provided the caller's CURRENT mcp_tier/scope_service equals the successor's own (or the caller holds no standing tier/scope at all), or the mismatch check below refuses it. Ownership + the proof-of-possession secret are the actual gates on who may confirm; the tier/scope re-check is defense in depth, not a same-session pin.", "parameters": [{"name": "token_id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "The successor token_id returned by the rotate call"}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["secret"], "properties": {"secret": {"type": "string", "minLength": 1, "maxLength": 512, "description": "The raw successor secret the rotate call returned — proof of possession, verified constant-time against the stored hash; checked only after ownership/step-up. Missing/empty is 400; wrong is 403"}}}}}}, "responses": {"200": {"description": "Confirmed; predecessor token revoked", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"confirmed": {"type": "boolean"}}, "required": ["confirmed"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Missing or empty secret; or terminal client-state conditions: the caller's (mcp_tier, scope_service) does not equal the predecessor's (unless the caller holds no standing tier/scope at all), more than two active credentials share the rotation_group, or the token is not a human-owned credential"}, "401": {"description": "MFA step-up required"}, "403": {"description": "Requires ApiToken:Rotate, or the presented secret does not verify"}, "404": {"description": "No such token, or the caller does not own it (identical body — not an enumeration oracle)"}, "409": {"description": "Replay or resolved-rotation conflict (do not blindly retry)"}, "503": {"description": "Retryable: store unavailable, advisory-lock contention, or the deliberately-ambiguous no-in-flight-rotation read (a swallowed query failure and a genuinely empty active set are indistinguishable, so it stays retryable). A MALFORMED pair found after a positive two-row read is terminal 409, not this."}}}
@@ -6865,8 +6871,66 @@ void RestApiV1::register_routes(
             }
         }
 
-        auto result =
-            token_store->create_token(name, session->username, expires_at, scope_service, mcp_tier);
+        // Token issuance hardening: the caller is derived from the authenticated session (a
+        // bearer is rechecked under the principal lock), never from a username.
+        auto result = token_store->create_token_for(
+            IssuanceCaller::from_session_fields(session->auth_source, session->api_token_id), name,
+            session->username, expires_at, scope_service, mcp_tier);
+        if (!result && result.error().find("CSPRNG") == std::string::npos) {
+            // Not an entropy failure: a store refusal (principal-state gate, bearer recheck) or a
+            // retryable store fault. Classified by the shared classifier so REST and MCP agree;
+            // never reported as a CSPRNG failure (no yuzu_secure_random_failure_total, no false
+            // csprng_unavailable audit row).
+            const int status = engine_store_error_status(result.error());
+            // Audit never throws out of the handler; a row that did not persist is flagged on
+            // the response, like the CSPRNG arm below.
+            const auto audit_refusal = [&](const char* audit_result, const char* audit_detail) {
+                try {
+                    return audit_fn(req, "api_token.create", audit_result, "ApiToken", name,
+                                    audit_detail);
+                } catch (const std::exception& ex) {
+                    spdlog::error("api_token.create audit emission threw: {}", ex.what());
+                } catch (...) {
+                    spdlog::error("api_token.create audit emission threw unknown");
+                }
+                return false;
+            };
+            if (status == 403) {
+                const bool audit_ok = audit_refusal("denied", "issuance_refused");
+                res.status = 403;
+                if (!audit_ok)
+                    res.set_header("Sec-Audit-Failed", "true");
+                res.set_content(detail::a4_error(res, kIssuanceRefusedMsg), "application/json");
+                return;
+            }
+            if (status == 503) {
+                // Fixed audit detail: the store's own text never reaches the audit trail.
+                const bool audit_ok = audit_refusal("failure", "store_unavailable");
+                res.status = 503;
+                if (!audit_ok)
+                    res.set_header("Sec-Audit-Failed", "true");
+                res.set_content(
+                    detail::a4_error(res, result.error(),
+                                     {.retry_after_ms = engine_store_retry_hint(res, status)}),
+                    "application/json");
+                return;
+            }
+            if (status == 500) {
+                // A permanent database rejection of the issuance statement: not retryable, so no
+                // Retry-After and no retry hint. Fixed audit detail, like the 503 arm.
+                const bool audit_ok = audit_refusal("failure", "store_rejected");
+                res.status = 500;
+                if (!audit_ok)
+                    res.set_header("Sec-Audit-Failed", "true");
+                res.set_content(detail::a4_error(res, result.error()), "application/json");
+                return;
+            }
+            // 400/409: input the pre-validation above did not catch; terminal, not audited
+            // (same posture as the other validation 400s on this route).
+            res.status = status;
+            res.set_content(detail::a4_error(res, result.error()), "application/json");
+            return;
+        }
         if (!result) {
             // sre-1 (gov Gate 6): Prometheus signal for CSPRNG failure so
             // on-call has a paging surface short of grepping audit logs.
@@ -7131,14 +7195,45 @@ void RestApiV1::register_routes(
             // mint authority the caller does not already hold (governance
             // Gate 7 CRITICAL fix; REQUIRED params since Gate 8 — see
             // `rotate_token`'s own doc comment).
-            auto result = token_store->rotate_token(token_id, overlap_secs, now,
-                                                     session->username, session->mcp_tier,
-                                                     session->token_scope_service);
+            bool lifetime_refused = false;
+            auto result = token_store->rotate_token_for(
+                IssuanceCaller::from_session_fields(session->auth_source, session->api_token_id),
+                token_id, overlap_secs, now, session->username, session->mcp_tier,
+                session->token_scope_service, std::nullopt, &lifetime_refused);
             if (!result) {
                 res.status = engine_store_error_status(result.error());
-                res.set_content(detail::a4_error(res, result.error()), "application/json");
-                (void)audit_fn(req, "api_token.rotate", "failure", "ApiToken", token_id,
-                               result.error());
+                // Issuance refusals audit `denied`/`issuance_refused` and store faults
+                // `failure`/`store_unavailable` (the same two rows as create); every other
+                // failure keeps its own text. A row that did not persist is flagged on the
+                // response.
+                const bool refused =
+                    yuzu::server::detail::classify_engine_store_error(result.error()) ==
+                    yuzu::server::detail::EngineStoreErrorClass::IssuanceRefused;
+                const bool store_fault = !refused && res.status == 503;
+                // A permanent database rejection (500): fixed token, never the store's text.
+                const bool store_rejected = !refused && res.status == 500;
+                const std::string audit_result = refused ? "denied" : "failure";
+                // The bearer-lifetime refusal answers the folded 400 but audits its own token.
+                const std::string audit_detail = refused            ? "issuance_refused"
+                                                 : store_fault      ? "store_unavailable"
+                                                 : store_rejected   ? "store_rejected"
+                                                 : lifetime_refused ? kAuditDetailBearerLifetime
+                                                                    : result.error();
+                bool audit_ok = false;
+                try {
+                    audit_ok = audit_fn(req, "api_token.rotate", audit_result, "ApiToken",
+                                        token_id, audit_detail);
+                } catch (const std::exception& ex) {
+                    spdlog::error("api_token.rotate audit emission threw: {}", ex.what());
+                } catch (...) {
+                    spdlog::error("api_token.rotate audit emission threw unknown");
+                }
+                if (!audit_ok && (refused || store_fault || store_rejected))
+                    res.set_header("Sec-Audit-Failed", "true");
+                res.set_content(
+                    detail::a4_error(res, result.error(),
+                                     {.retry_after_ms = engine_store_retry_hint(res, res.status)}),
+                    "application/json");
                 return;
             }
 
@@ -7912,6 +8007,9 @@ void RestApiV1::register_routes(
             const int64_t now = static_cast<int64_t>(std::time(nullptr));
             const int64_t expires_at = now + ttl_days * 24 * 3600;
 
+            // Token issuance hardening: engine mint/rotate is deliberately NOT covered (the
+            // admin names a principal; no bearer-caller recheck or lifetime rule applies here).
+            // Follow-up tracked separately; do not move this onto create_token_for by accident.
             auto result = token_store->create_token(principal_id, principal_id, expires_at,
                                                     /*scope_service=*/"", /*mcp_tier=*/"readonly",
                                                     /*principal_kind=*/"engine");
@@ -20966,10 +21064,11 @@ void RestApiV1::register_routes(
             "counter");
         metrics_registry->describe(
             live::kPollRecordLookupDegradedMetric,
-            "Result polls of the Echo tree and hardware CI surfaces whose server dispatch-record "
-            "read degraded and so read no stored row, by surface (echo_tree, hardware_ci or "
-            "other) and reason (pool_exhausted, query_failed, tracker_unavailable or other); a "
-            "miss, a mismatch or an owner refusal is never counted",
+            "Result polls of the Echo tree, hardware CI and DEX performance panel surfaces whose "
+            "server dispatch-record read degraded and so read no stored row, by surface "
+            "(echo_tree, hardware_ci, dex_perf or other) and reason (pool_exhausted, "
+            "query_failed, tracker_unavailable or other); a miss, a mismatch or an owner refusal "
+            "is never counted",
             "counter");
         // Pre-seed every series of the closed label set to 0 (observability-conventions.md:
         // bounded-label counters exist from boot), so an increase() or absent() rule sees the

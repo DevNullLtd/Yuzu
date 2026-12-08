@@ -531,7 +531,26 @@ its own, so leaving it, and the Scoring **Reload** button, still return to 7d.
   therefore needs the device online, the Echo perf sampler enabled, and (beyond
   `GuaranteedState:Read`) the **`Execution:Execute`** permission — without it
   the panel shows a note instead. Each query is audit-logged
-  (`dex.device.perf.query`).
+  (`dex.device.perf.query`). The result is shown only to the operator who
+  clicked **Load performance**: the server records that operator with the
+  command and the panel's result poll reads rows only for a command recorded
+  for the operator asking, so another operator who opens the same result URL
+  sees the waiting note and then the timeout note ("No result is shown for this
+  command. It may belong to another operator, or the device may not have
+  answered. Reload to retry."), with no audit row. An administrator is not
+  exempt from the owner bind. The poll answers `400` for a command id that holds
+  any character other than a letter, a digit, `_` or `-`. If a result never
+  renders for the operator who ran the panel, read
+  `yuzu_exec_correlation_write_degrade_total` first (the dispatch record was not
+  written), then `yuzu_server_poll_record_lookup_degraded_total{surface="dex_perf"}`
+  (the record could not be read). A
+  service-scoped API token cannot run the panel: it gets the note "Service-scoped
+  API tokens cannot run this tool, because its results can only be read by the
+  operator who ran it and a service-scoped token has no such identity. Use an
+  operator session." and nothing is dispatched (one `failure` audit row, `detail`
+  `service_scoped_refused`; see the Audit log reference). This binds the poll
+  only, and is not an authorization control: the stored rows stay readable by
+  command id through the generic response readers.
 
   Below the panel, **vs fleet & cohort strips** place the device's *current*
   heartbeat values against the current fleet p50–p90 band (the marker turns
@@ -551,7 +570,10 @@ its own, so leaving it, and the Scoring **Reload** button, still return to 7d.
   rollup has completed yet — the device's
   read-only query surface deliberately hides plugin config, so the server
   does not guess which. App rows cross-link to the per-application
-  reliability drill.
+  reliability drill. The Top applications result is bound to the operator who
+  clicked **Load applications** in the same way as the performance panel above
+  (the same note and `service_scoped_refused` audit row, under
+  `dex.device.procperf.query`).
 
   A third **Application performance over time** panel (behind its own "Load
   history" click) is the *retained* companion to the live Top-applications query:

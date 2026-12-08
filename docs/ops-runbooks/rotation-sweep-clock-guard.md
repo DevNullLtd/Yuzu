@@ -40,7 +40,7 @@ worth knowing before you triage:
 
 - **Single-writer by construction, not just by convention.** Before
   classifying anything, the sweep takes a store-wide **session** advisory
-  lock (its own key namespace — never `hashtext(principal_id)`) so only one
+  lock (its own key namespace - never the per-principal key) so only one
   replica classifies and mutates per tick. `audit_store` has no equivalent —
   it is not (yet) a multi-replica-safe pass in the same sense.
 - **A missing anchor DECLINES**, same answer as `audit_store`'s bootstrap
