@@ -13,8 +13,10 @@
 %%%     at most the replay cap of the register pool);
 %%%   - the upstream process walks the agents table in chunks of small pairs and
 %%%     never copies every stored RegisterRequest into its own heap (the workers
-%%%     read each request when they run); its reductions are printed for N and 4N
-%%%     agents as a linearity check.
+%%%     read each request when they run): the heap words it uses, as its forced
+%%%     full collections measure them, stay under a bound well below one walk chunk
+%%%     of full requests. Its reductions are printed for N and 4N agents as a
+%%%     rough linearity check; they include those forced collections.
 %%%
 %%% Real: yuzu_gw_registry (its agents table is what is walked). Mocked:
 %%% yuzu_grpc_client:unary/5 (latency and an in-flight count kept in an ETS
@@ -157,21 +159,28 @@ upstream_holds_no_fleet_copy() ->
     Pad = lists:seq(1, 1000),
     {Small, SmallHeap} = replay_footprint(1000, Pad),
     {Large, LargeHeap} = replay_footprint(4000, Pad),
-    ?debugFmt("upstream: reductions 1000 agents ~b, 4000 agents ~b (ratio ~.2f); peak heap "
-              "1000 agents ~b words, 4000 agents ~b words",
+    ?debugFmt("upstream: reductions 1000 agents ~b, 4000 agents ~b (ratio ~.2f); "
+              "peak heap words in use 1000 agents ~b words, 4000 agents ~b words",
               [Small, Large, Large / max(1, Small), SmallHeap, LargeHeap]),
-    %% A quarter of what a copy of the 4,000 requests alone would take. (The
-    %% heap does grow a little with the fleet: the guard stamps of the replayed
-    %% sessions and the workers' results in the mailbox, a few words each.)
+    %% About a sixteenth of what a copy of the 4,000 requests alone would take,
+    %% and under a copy of one walk chunk of full rows (about a million words).
+    %% The words in use have read up to about 46,000 at 4,000 agents; they grow
+    %% a little with the fleet (the guard stamps of the replayed sessions and
+    %% the workers' results in the mailbox, a few words each). The reductions
+    %% are printed only: they include the collections the sampler forces, which
+    %% add a few percent at 4,000 agents.
     _ = SmallHeap,
-    ?assert(LargeHeap < 2000000).
+    %% At least one sample landed: a reading of 0 would pass the bound vacuously.
+    ?assert(LargeHeap > 0),
+    ?assert(LargeHeap < 500000).
 
 %%--------------------------------------------------------------------
 %% Plumbing
 %%--------------------------------------------------------------------
 
 %% Replay N agents (each stored request carrying Pad) and return the upstream's
-%% reductions over the replay and the peak of its heap, sampled every 2 ms.
+%% reductions over the replay and the peak of the heap words it still uses, as
+%% measured by its full collections (forced at least 5 ms apart).
 replay_footprint(N, Pad) ->
     register_agents(N, Pad),
     reset_counters(),
@@ -191,14 +200,54 @@ replay_footprint(N, Pad) ->
     ok = wait_until(fun() -> yuzu_gw_registry:agent_count() =:= 0 end, 10000),
     {R1 - R0, Peak}.
 
+%% The sampler traces the upstream's garbage collections and forces a full
+%% collection after each 5 ms with no trace event (the upstream's own minor
+%% collections restart that wait, so in practice one every 15-25 ms during a
+%% replay, plus one at the end). Each `gc_major_end' event carries the words the
+%% collection itself found still in use (young plus old heap; heap fragments
+%% are merged by a full collection), so the reading is what the process holds
+%% at that instant: a copy of the stored requests would be live data, and so
+%% would the messages queued on its heap. Two cheaper readings were tried and
+%% measure something else (#9979):
+%%   - total_heap_size between collections measures how far the heap grew
+%%     since the last one: the same code read 75,112 and 1,023,477 words at
+%%     1,000 agents, and 2,540,858 at 4,000 on a loaded runner;
+%%   - garbage_collect/1 followed by a separate process_info/2 read counts
+%%     whatever the upstream allocates in between, and each walk chunk's
+%%     ets:select leaves about a million words of short-lived heap fragments
+%%     (the match spec copies whole rows): under load 10 of 60 runs read about
+%%     1,050,000 words on correct code, while the trace reading stayed under
+%%     46,000 in all 60.
 sample_heap(Up, Test, Peak) ->
-    receive stop -> Test ! {peak, self(), Peak}
-    after 2 ->
-        case process_info(Up, total_heap_size) of
-            {total_heap_size, H} -> sample_heap(Up, Test, max(H, Peak));
-            undefined -> sample_heap(Up, Test, Peak)
-        end
+    _ = erlang:trace(Up, true, [garbage_collection, {tracer, self()}]),
+    sample_loop(Up, Test, Peak).
+
+sample_loop(Up, Test, Peak) ->
+    receive
+        {trace, Up, gc_major_end, Info} ->
+            sample_loop(Up, Test, max(words_in_use(Info), Peak));
+        {trace, Up, _, _} ->
+            sample_loop(Up, Test, Peak);
+        stop ->
+            _ = erlang:garbage_collect(Up),
+            catch erlang:trace(Up, false, [garbage_collection]),
+            Test ! {peak, self(), drain_gc(Up, Peak)}
+    after 5 ->
+        _ = erlang:garbage_collect(Up),
+        sample_loop(Up, Test, Peak)
     end.
+
+%% The events still queued when the replay ended (the last forced collection's
+%% included).
+drain_gc(Up, Peak) ->
+    receive
+        {trace, Up, gc_major_end, Info} -> drain_gc(Up, max(words_in_use(Info), Peak));
+        {trace, Up, _, _} -> drain_gc(Up, Peak)
+    after 50 -> Peak
+    end.
+
+words_in_use(Info) ->
+    proplists:get_value(heap_size, Info) + proplists:get_value(old_heap_size, Info).
 
 register_agents(N) ->
     register_agents(N, []).
