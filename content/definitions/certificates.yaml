@@ -18,8 +18,9 @@
 ## `security.certificates.discover` (plugin action `discover`) is the on-demand, filterable discovery
 ## of every certificate in the stores of one device, with every data point the certificate holds, the
 ## places it was found and the exact bytes (ADR-3010): Windows system stores of every location, Linux
-## trust directories and p11-kit source files, macOS keychains and trust settings. It is read-only,
-## opens no private key and returns no key material; one call is one slice, continued by the cursor row.
+## trust directories and p11-kit source files, macOS keychains and trust settings, and SSH and OpenPGP
+## public keys. It is read-only, parses and returns no private key; one call is one slice, continued by
+## the cursor row.
 ## Every row any certificates action stores is readable only with a global Forensics:Read (the plugin's
 ## catalogue rows all carry StoredRowTier::ForensicsRead), so no definition or set under content/ may
 ## seed a result set from this plugin (tests/test_certificates_definition.py pins that).
@@ -380,20 +381,29 @@ metadata:
     extension, every name and subject alternative name, and the exact encoded bytes), where it was
     found (store, path or keychain, user) and what the device itself says about it (store
     properties, labels, trust settings, and whether a private key is associated, from the store's
-    own metadata). No private key is opened and no key material is returned. Read-only: nothing is
-    changed. Bounds: an object over 4 MiB is reported skipped with the note over_object_bound and
+    own metadata). It also reports SSH public keys and SSH certificates (kinds ssh_key and ssh_cert)
+    and OpenPGP public keys (kind openpgp) from the machine's SSH directory and, on Linux, the
+    system keyring directories: the kind column says which, and a where filter on ssh.principal or
+    openpgp.user_id returns only the matching objects. A key comment, an option value and a known_hosts
+    host name are never reported, and a secret key packet in a public key block or a binary keyring means no
+    object from that file. No private key is parsed or returned: the public key of an SSH or OpenPGP object is
+    in its bytes rows. Read-only:
+    nothing is changed. Bounds: an object over 4 MiB is reported skipped with the note over_object_bound and
     its bytes are not returned, a Linux file is read in a window of at most 16 MiB, and a file
     that is neither PEM with a certificate block nor exactly one DER certificate is skipped as not
-    a certificate, without a gap; the
+    a certificate, without a gap, except that a file of the machine's SSH directory or of a system
+    keyring directory, opened by its name, that holds no key is reported unsupported with format_unsupported (a
+    GnuPG keybox that frames whole with no key blob, the file gpg writes on its first use, says nothing); the
     coverage rows and the answer's coverage field say when a source was not read completely, so a
     complete answer is evidence only of what each coverage row states. Stores read: Windows, the system stores of every location (machine, group policy,
     enterprise, services, users, current user); no store of a user profile whose registry hive is
     not loaded is read (no hive is mounted and no file of the profile is opened), and each such
     profile is named in one coverage row, not_attempted with the reason profile_hive_not_loaded;
     Linux, the distribution trust directories and
-    p11-kit source files; macOS, the System and root keychains, the keychains of the system and common domain
+    p11-kit source files, /etc/ssh and the system OpenPGP keyring directories; macOS, the System and root keychains, the keychains of the system and common domain
     search lists and of /Library/Keychains, the console user's login keychain, and the trust settings of the
-    system and admin domains. Filters run on the device (source_kinds, where and sixteen convenience
+    system and admin domains, and /private/etc/ssh; Windows also reads the SSH directory under
+    ProgramData. Filters run on the device (source_kinds, where and sixteen convenience
     parameters, all of which must hold); a filter only narrows what is reported and never what is
     read. One call is one slice of the discovery: repeat the call with the token of the cursor row
     of the previous slice until a slice answers without one. Every answer ends with one discover
@@ -403,8 +413,8 @@ metadata:
     found in several places is one cert row with several occ rows (join on id and occ_id). On by
     default on every OS, dispatched under Security:Read with no approval; what it stores is
     readable only with a global Forensics:Read, as is every certificates action's stored result.
-    Certificate subjects and store paths can name people and machines; the answer is personal data
-    to the extent they do.
+    Certificate subjects, SSH principals and OpenPGP user ids (names and e-mail addresses) and store
+    paths can name people and machines; the answer is personal data to the extent they do.
   tags: [security, certificates, inventory, compliance, forensics]
 
 spec:
@@ -440,7 +450,8 @@ spec:
           property keys the rows carry (README key table), ext.<oid>, ext.<oid>.critical,
           name.subject.<oid> or name.issuer.<oid>, x509.ext.aia.<oid>, x509.ext.sia.<oid> and
           win.prop.<id>; any other key is refused, so a mistyped key never reads as an empty
-          answer (the OID or id inside a family is checked for form, not for existence). A key that repeats on a certificate matches when any value matches. At most 16
+          answer (the OID or id inside a family is checked for form, not for existence). A key that repeats on a certificate matches when any value matches
+          (ssh.principal eq alice returns the SSH certificates valid for alice; openpgp.user_id contains @example.org returns the OpenPGP keys with a matching user id). At most 16
           predicates in all, counting the convenience parameters. A refused filter answers invalid
           with its own token (too_many_predicates, unknown_operator, unknown_key, bad_predicate,
           bad_escape, bad_value, operator_not_for_type, where_too_long).
@@ -565,9 +576,9 @@ spec:
       kind:
         type: string
         displayName: Object Kind
-        description: Keep objects of this kind; x509 is the only kind this version reads and the others are reserved.
+        description: Keep objects of this kind (x509, ssh_cert, ssh_key or openpgp).
         validation:
-          enum: ["x509"]
+          enum: ["x509", "ssh_cert", "ssh_key", "openpgp"]
       key_present:
         type: string
         displayName: Key Associated
@@ -593,7 +604,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust or file). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key or openpgp). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust or file). discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
@@ -603,22 +614,22 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'cert: the subject name, or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the closed reason, or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
+        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the closed reason, or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'cert: the issuer name, or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
+        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'cert: not_before as RFC 3339 UTC, or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does).'
+        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does).'
         example: "2024-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_7
         type: string
-        description: 'cert: not_after as RFC 3339 UTC, or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-".'
+        description: 'cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, "-" for one past year 9999; for an OpenPGP key its expiry, "-" for one that never expires), or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-".'
         example: "2034-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_8
@@ -865,7 +876,7 @@ metadata:
     parsed or returned: a key entry of a keystore is skipped unparsed and is reported only as a key
     answer from the keystore's own metadata. The buffer a read returns and each decrypted safe are wiped
     when the parse ends; the file reader's own copies of the bytes, what it held when a read failed and
-    OpenSSL's copy of a decoded PKCS#12 are freed, not wiped. A keystore password is read only by
+    OpenSSL's copy of a decoded PKCS#12 and the decode temporary of one de-armored OpenPGP line are freed, not wiped. A keystore password is read only by
     reference: keystore_secret_ref names a secret configured for the certificates plugin, a reference
     and never a value, and the passwords tried on a keystore file under a machine root are that secret
     first when one is delivered, then none, the empty password and the Java default, each against the
@@ -878,17 +889,33 @@ metadata:
     nothing is changed. Where it looks: Linux, /etc to four levels, /etc/pki/ca-trust/extracted/java,
     /opt, /srv, /usr/local/etc to three levels, /usr/lib/jvm, /usr/java and, for each local user (uid 0
     and from 1000, at most 64), the NSS database, Firefox, Thunderbird and snap Firefox profile
-    directories; macOS, /private/etc, /opt, /usr/local/etc, the Java virtual machines and
+    directories and the .ssh and .gnupg directories (each read by file name only, and a file there is
+    parsed only when root or the user's own account owns it and it has one link: otherwise its directory is
+    partial with owner_or_link_refused). A directory named .ssh or .gnupg that any other root of any OS
+    meets is read the same way, by file name only, and a file there is parsed only when root or the owner
+    of its own directory owns it and it has one link (a directory whose owner is not known, as on
+    Windows, refuses its files before any read), and a certificate file or any other file in such a
+    directory is not opened; macOS, /private/etc, /opt, /usr/local/etc, the Java virtual machines and
     /Library/Application Support; Windows, ProgramData, the Java, Eclipse Adoptium, Amazon Corretto, Zulu, OpenJDK,
     Apache Software Foundation, OpenVPN and PostgreSQL directories under Program Files and Program Files (x86), and the nginx, Apache and XAMPP configuration
     directories of the system drive. The per-user profile directories of Windows and macOS are not read
     and are named in one coverage row, not_attempted with the reason user_dir_unmeasured. Which files
     are read: a file named like a certificate or keystore (the extensions pem, crt, cer, der, p7b, p7c,
-    spc, p12, pfx, jks, jceks, keystore, truststore, bks and ks, and the names cacerts, jssecacerts
-    and cert9.db) is read in full, at most 16 MiB; a file with no extension or a configuration, text,
-    json, xml, yaml or similar extension is read only when its first 64 KiB hold a certificate or
-    PKCS#7 PEM block at the start of a line, a DER sequence or a keystore magic; every other file, and every file with the extension .key, is never opened. Formats read: PEM and
-    DER certificates, PKCS#7, PKCS#12, JKS, JCEKS, BKS and NSS cert9. Reported unsupported with the
+    spc, p12, pfx, jks, jceks, keystore, truststore, bks and ks, and the names cacerts, jssecacerts,
+    cert9.db, authorized_keys, authorized_keys2, administrators_authorized_keys, known_hosts and
+    ssh_known_hosts) is read in full, at most 16 MiB; a file with no extension, the extension pub, gpg, pgp, asc or kbx, or a configuration,
+    text, json, xml, yaml or similar extension is read only when its first 64 KiB hold a certificate,
+    PKCS#7 or OpenPGP public key PEM block or an SSH public key line at the start of a line, a binary
+    OpenPGP public keyring header, a GnuPG keybox header, a DER sequence or a keystore magic; every
+    other file, the file secring.gpg and every file with the extension .key, is never opened. Formats read: PEM and
+    DER certificates, PKCS#7, PKCS#12, JKS, JCEKS, BKS and NSS cert9, SSH public keys and SSH
+    certificates (authorized_keys, known_hosts and public key lines), OpenPGP public keyrings (binary
+    or armored) and the OpenPGP keys of GnuPG keyboxes (a .kbx keybox is read, its X.509 blobs are
+    format_unsupported). A key comment, an option value and a known_hosts host name are never
+    reported, and a secret key packet in a public key block or a binary keyring means no object from that
+    file. A file of a key directory, opened by its name, that holds no key is reported unsupported with
+    format_unsupported, except a GnuPG keybox that frames whole with no key blob (the file gpg writes on its
+    first use), which says nothing. Reported unsupported with the
     reason format_unsupported and never parsed: NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and the
     Windows serialized store (sst). A PKCS#12 safe that needs a legacy cipher is reported partial with
     legacy_cipher_unavailable on every OS, and a keystore no candidate password opens is partial with
@@ -906,7 +933,8 @@ metadata:
     occ rows (join on id and occ_id). On by default on every OS; dispatched under Security:Read, or under PluginSecret:Read
     when keystore_secret_ref is named, and gated to an administrator or an approval; what it stores is readable only with a global
     Forensics:Read, as is every certificates action's stored result. File paths, aliases and
-    certificate subjects can name people and machines; the answer is personal data to the extent they do.
+    certificate subjects, SSH principals and OpenPGP user ids can name people and machines; the
+    answer is personal data to the extent they do.
   tags: [security, certificates, inventory, compliance, forensics]
 
 spec:
@@ -942,7 +970,8 @@ spec:
           property keys the rows carry (README key table), ext.<oid>, ext.<oid>.critical,
           name.subject.<oid> or name.issuer.<oid>, x509.ext.aia.<oid>, x509.ext.sia.<oid> and
           win.prop.<id>; any other key is refused, so a mistyped key never reads as an empty
-          answer (the OID or id inside a family is checked for form, not for existence). A key that repeats on a certificate matches when any value matches. At most 16
+          answer (the OID or id inside a family is checked for form, not for existence). A key that repeats on a certificate matches when any value matches
+          (ssh.principal eq alice returns the SSH certificates valid for alice; openpgp.user_id contains @example.org returns the OpenPGP keys with a matching user id). At most 16
           predicates in all, counting the convenience parameters. A refused filter answers invalid
           with its own token (too_many_predicates, unknown_operator, unknown_key, bad_predicate,
           bad_escape, bad_value, operator_not_for_type, where_too_long).
@@ -1089,9 +1118,9 @@ spec:
       kind:
         type: string
         displayName: Object Kind
-        description: Keep objects of this kind; x509 is the only kind this version reads and the others are reserved.
+        description: Keep objects of this kind (x509, ssh_cert, ssh_key or openpgp).
         validation:
-          enum: ["x509"]
+          enum: ["x509", "ssh_cert", "ssh_key", "openpgp"]
       key_present:
         type: string
         displayName: Key Associated
@@ -1117,7 +1146,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust or file). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key or openpgp). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust or file). discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
@@ -1127,22 +1156,22 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'cert: the subject name, or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the closed reason, or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
+        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the closed reason, or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'cert: the issuer name, or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
+        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'cert: not_before as RFC 3339 UTC, or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does).'
+        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does).'
         example: "2024-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_7
         type: string
-        description: 'cert: not_after as RFC 3339 UTC, or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-".'
+        description: 'cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, "-" for one past year 9999; for an OpenPGP key its expiry, "-" for one that never expires), or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-".'
         example: "2034-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_8

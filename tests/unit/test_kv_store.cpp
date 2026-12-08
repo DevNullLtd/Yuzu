@@ -2202,6 +2202,17 @@ TEST_CASE("KvStore: moved_aside_at_open is false for an ordinary open and travel
     CHECK_FALSE(reopened->moved_aside_at_open());
 }
 
+TEST_CASE("KvStore: an in-memory store opens on every OS and makes no file", "[kv_store][in_memory]") {
+    auto mem = KvStore::open(":memory:");
+    REQUIRE(mem.has_value());
+    CHECK_FALSE(mem->moved_aside_at_open());
+    REQUIRE(mem->set("p", "k", "v"));
+    CHECK(mem->get("p", "k").value_or("") == "v");
+    std::error_code ec;
+    for (const char* name : {":memory:", ":memory:-wal", ":memory:-shm", ":memory:-journal"})
+        CHECK_FALSE(fs::exists(name, ec)); // in the current directory, where such a file would land
+}
+
 #ifdef _WIN32
 // ═══════════════════════════════════════════════════════════════════════════════
 // Windows: protected owner-only DACL on kv_store.db and its recovery. The directory carries an
