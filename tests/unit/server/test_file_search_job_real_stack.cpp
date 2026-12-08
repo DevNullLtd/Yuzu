@@ -653,6 +653,12 @@ struct Api {
             ev.source_ip = "127.0.0.1";
             return ev;
         };
+        // The write gate reads the auth source from its own resolver; with none it treats the
+        // request as a browser write with no origin and refuses every POST.
+        deps.write_gate.resolve_session =
+            [this](const httplib::Request&) -> std::optional<yuzu::server::auth::Session> {
+            return session;
+        };
         deps.metrics = &fx.metrics;
         deps.ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
         routes::register_file_search_job_routes(sink, std::move(deps));
