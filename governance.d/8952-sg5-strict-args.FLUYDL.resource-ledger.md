@@ -60,3 +60,17 @@ existing RAII guard.
 | `serialize_push_bounded` call sites in `server.cpp` and the reconcile flow | `std::optional<std::string>` payload, a `size_t` counter | the payload is an owned value moved into the command; `oversize_skipped` is a local counter |
 | dashboard, REST and MCP handler edits (audit rows, 503 answers, delete classification) | branches over existing request/response objects | no new resource |
 | new test cases (`test_guaranteed_state_store.cpp`, `test_guardian_routes.cpp`) and `yuzu-alerts.test.yml` cases | Catch2 cases over a per-case template-clone database and `PgPool`; promtool input series | the fixture database is dropped at case end; no temp path or file is created |
+
+## Triage fix batch (commit 3f3826d8f7)
+
+Still no fd, HANDLE, SOCKET, `FILE*`, SQLite object, OpenSSL object, BCrypt handle, allocated C string, mapped library,
+temp path, subprocess, thread, detached work, raw cast or manual cleanup.
+
+| Item | Kind | Ownership and lifetime |
+|---|---|---|
+| `guardian::StoredRuleStrings` (`guardian_rule_body_shape.hpp`) and its use in `check_rule_body` | aggregate of five `std::string_view` members, passed by const pointer | borrows the strings of the `GuaranteedStateRuleRow` the REST and MCP update handlers already hold (`existing_rule`); declared in the same scope as the call and not stored past it |
+| `guardian::capped_audit_target` | function returning an owned `std::string` | copies at most 256 bytes of the borrowed `string_view` argument, for the call |
+| `RuleBodyRefusal::remediation()` | member function returning an owned `std::string` | built from the literal `field` view and string literals; nothing retained |
+| `DeferredRefusal` and `deferred_refusals` in the MCP `update_management_group` handler | local struct (a literal `string_view`, an owned `std::string`, a `bool`) in a local `std::vector` | lives for the one handler call; the `string_view` members point at string literals |
+| REST group PUT: `existing` comparisons in three bound checks | comparisons of `std::string` values already in scope | no new object |
+| new test cases (`test_guardian_rule_body_shape.cpp`, `test_guaranteed_state_store.cpp`, `test_guardian_push_builder.cpp`, `test_rest_guaranteed_state.cpp`, `test_rest_mgmt_group_audit_first.cpp`) and the promtool cases | Catch2 cases over a per-case template-clone database and `PgPool`, local strings; promtool input series | the fixture database is dropped at case end; no temp path of their own |
