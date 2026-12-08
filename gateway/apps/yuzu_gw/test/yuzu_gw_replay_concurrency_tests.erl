@@ -93,8 +93,12 @@ replay_is_parallel_and_capped() ->
     T0 = erlang:monotonic_time(millisecond),
     trigger_recovery(),
     Full = wait_until(fun() -> ets:lookup_element(?TAB, inflight, 2) >= Cap end, 60000),
+    InFlightAtGate = ets:lookup_element(?TAB, inflight, 2),
     true = ets:insert(?TAB, {gate, open}),
-    ?assertEqual(ok, Full),
+    %% Full is asserted after the replay has drained (below), so a replay that
+    %% never reached the cap still finishes here instead of leaving its queued
+    %% calls running into the next test, and the failure shows how many were
+    %% in flight when the gate opened.
     %% Only a bound on a replay that has stopped: on an oversubscribed host the
     %% whole replay took up to 56 s (about 1 s unloaded), too close to the 60 s
     %% this wait was.
@@ -103,6 +107,7 @@ replay_is_parallel_and_capped() ->
     Peak = ets:lookup_element(?TAB, peak, 2),
     ?debugFmt("replay: ~b agents, ~b replayed, peak ~b in flight, ~b ms",
               [N, replays(), Peak, Elapsed]),
+    ?assertEqual({ok, Cap}, {Full, InFlightAtGate}),
     ?assertEqual(ok, Done),
     ?assertEqual(Cap, Peak).
 
