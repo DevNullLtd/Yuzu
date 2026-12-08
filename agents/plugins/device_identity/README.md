@@ -94,7 +94,7 @@ Only the Windows `domain` action sets a typed result status, and only when its j
 ### Where the data goes
 
 - **Instruction result.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore, rendered as `Agent · Key · Value` (`device_identity` is in `kKeyValuePlugins`, `server/core/src/result_parsing.hpp:63`) for SSE, ResponseStore facet extraction, and dashboard fragments.
-- **Daily sync.** The `device_ci` source runs `device_name`, `domain` and `ou` as required actions (`agents/core/src/sync_source_device_ci.cpp:712-713`); a non-zero return from any of them skips that cycle.
+- **Daily sync.** The `device_ci` source runs `device_name`, `domain` and `ou` as required actions (`agents/core/src/sync_source_device_ci.cpp:694-695`); a non-zero return from any of them skips that cycle.
 - **Not consumed by** the Echo warehouse, DEX, or metrics.
 - **Sensitivity.** `device_name` is the host's own hostname, and `domain`/`ou` report its AD domain membership and organizational-unit placement — all three directly identify the specific device (and, via the OU, the org unit it belongs to); nothing here names a person or installed software.
 - **Siblings:** `os_info`, `hardware`, `status` — other inventory/system plugins declared alongside `device_identity` in the same ABI4 capability pass (`changelog.d/2204-declarations-group-b.added.md`).
