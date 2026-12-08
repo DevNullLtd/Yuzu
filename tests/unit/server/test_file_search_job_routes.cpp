@@ -1130,17 +1130,46 @@ TEST_CASE("file search job routes: the four approval-mint tokens are the shared 
         CHECK(api::refusal_for(reason).token == reason);
 }
 
-TEST_CASE("file search job routes: the route source asks no role, builds no caller and intersects "
-          "no visibility",
-          "[file_search_job][routes]") {
+namespace {
+
+/// The text of a file of the server's own source directory.
+std::string server_source(const char* file) {
 #ifndef YUZU_SERVER_SRC_DIR
 #error "YUZU_SERVER_SRC_DIR must be injected by tests/meson.build."
 #endif
-    std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "file_search_job_routes.cpp",
-                     std::ios::binary);
+    std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / file, std::ios::binary);
     REQUIRE(in.is_open());
-    const std::string source{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    std::string source{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
     REQUIRE(source.size() > 1000);
+    return source;
+}
+
+} // namespace
+
+TEST_CASE("file search job routes: the route source asks no role, builds no caller and intersects "
+          "no visibility",
+          "[file_search_job][routes]") {
+    const std::string source = server_source("file_search_job_routes.cpp");
     for (const char* forbidden : {"Role::admin", "admin_for", "DispatchCaller{", "filter_to_scope"})
         CHECK(source.find(forbidden) == std::string::npos);
+}
+
+// The status route says its job row and device counts are one snapshot. That holds by the SHAPE of
+// `get_job_view`: one statement, so one snapshot, which no sequential case can show (a read of two
+// statements passes it too). This pins the shape and proves nothing about concurrency.
+TEST_CASE("file search job store: get_job_view reads its row and its counts in one statement",
+          "[file_search_job][routes]") {
+    const std::string source = server_source("file_search_job_store.cpp");
+    const std::string head = "FileSearchJobStore::get_job_view(";
+    const auto start = source.find(head);
+    REQUIRE(start != std::string::npos);
+    REQUIRE(source.find(head, start + head.size()) == std::string::npos); // one definition
+    const auto end = source.find("\n}\n", start); // a function ends at the first column-0 brace
+    REQUIRE(end != std::string::npos);
+    const std::string body = source.substr(start, end - start);
+    std::size_t statements = 0;
+    for (auto at = body.find("pg::exec_params("); at != std::string::npos;
+         at = body.find("pg::exec_params(", at + 1))
+        ++statements;
+    CHECK(statements == 1);
 }
