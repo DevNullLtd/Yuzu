@@ -294,6 +294,8 @@ constexpr DefaultAllow kDefaultIsCorrectFor[] = {
     {"DELETE", R"body_cap_path(/api/v1/upload-grants/([a-f0-9]+))body_cap_path", "Revoke carries no body at all; the default cap is irrelevant to a bodyless DELETE and a dedicated row would publish a class no code path can meaningfully reach."},
     {"POST", R"body_cap_path(/api/v1/guaranteed-state/push)body_cap_path", "REST management/config JSON body: ids, flags, small structured payloads (management groups, engine principals, tokens, tags, access reviews, inventory queries, result-set derivation, device tokens, software packages/deployments, license, guaranteed-state push, DEX live-snapshot trigger)."},
     {"POST", R"body_cap_path(/api/v1/dex/devices/([^/]+)/live)body_cap_path", "REST management/config JSON body: ids, flags, small structured payloads (management groups, engine principals, tokens, tags, access reviews, inventory queries, result-set derivation, device tokens, software packages/deployments, license, guaranteed-state push, DEX live-snapshot trigger)."},
+    {"POST", R"body_cap_path(/api/v1/dex/devices/([^/]+)/perf-live)body_cap_path", "Read trigger for the device performance query: no request body is read, the only input is the device id in the path."},
+    {"POST", R"body_cap_path(/api/v1/dex/devices/([^/]+)/procperf-live)body_cap_path", "Read trigger for the device per-application query: no request body is read, the only input is the device id in the path."},
 
     // settings_routes.cpp (29)
     {"POST", R"body_cap_path(/api/settings/dex-alerts/routing)body_cap_path", "Admin settings JSON/form body: config toggles, ids, small structured payloads."},

@@ -38,6 +38,7 @@
 #include "device_routes.hpp" // device_agent_row_json/device_agent_detail_json — #4033 shared builders
 #include "group_agent_count_preview.hpp" // #4033 — create-group agent-count preview shared model
 #include "engine_principal_store.hpp" // PR 4.3 — /api/v1/engine-principals
+#include "dex_perf_model.hpp" // the perf and procperf canned SQL, parsers and JSON builders
 #include "live_admission.hpp" // admit_live_read: the ONE kLiveRead admission step (REST, MCP, quarantine wait)
 #include "live_model.hpp" // the ONE live-read kind table + wire-format parsers (pure; #2146)
 #include "live_outcome.hpp" // LiveOutcome / LiveSurface / kind_label: the closed metric label vocabulary
@@ -2645,6 +2646,11 @@ const std::string& openapi_spec() {
         // starts a fresh literal at a JSON-value boundary.
         R"json("responses": {"200": {"description": "Live result object (data.kind plus the fields of that kind)", "content": {"application/json": {"schema": {"type": "object", "properties": {"data": {"$ref": "#/components/schemas/DexLiveResult"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}, "required": ["data", "meta"]}}}}, "400": {"description": "device id (the path id) over 256 bytes or carrying a byte below 0x20 (refused before the permission check; no audit row, counted bad_device_id), or unknown kind"}, "401": {"description": "Not authenticated, or the caller no longer resolves after the requested audit row was written (the resolver's own refusal, or a credential that now resolves to a different principal; audit detail caller_unresolved; nothing dispatched)"}, "403": {"description": "outside the caller's management scope, missing Execute, a scoped gate withdrawn after the requested audit row was written, the dispatch chokepoint refused the pair (message dispatch denied: reason=<token>), or the action is switched off for the device's OS (reason kill_switched_os), or a service-scoped token whose ITServiceOwner ceiling lacks a pair the kind dispatches (reason dispatch_denied, no permission named)"}, "409": {"description": "the device is withheld by quarantine containment (reason quarantined); nothing was sent and retrying alone will not help"}, "422": {"description": "the device does not report the plugin the read needs (reason plugin_not_found), or is no longer one the caller may dispatch to at the moment of the send (reason no_targets), or, for services, reports an operating system outside windows, linux and darwin (reason os_unsupported); nothing was sent and retrying alone will not help"}, "429": {"description": "too many concurrent live reads: per caller, across callers, or server-wide (reason per_principal_stream_cap, surface_stream_cap or global_stream_cap); retry after the Retry-After header and retry_after_ms; no audit row is written and nothing was dispatched"}, "500": {"description": "scope gate, authenticator or service-token ceiling not configured, or a server catalogue fault: the chokepoint reported the server-named pair as unclassified or ambiguous"}, "502": {"description": "the device reported an error or the query failed, finished with nothing usable (reason device_error; for a kind where an empty answer is normal, a device that wrote no output line at all, except users, netconfig, arp, listening and connections, whose plugins write no line on a device with nothing to report), or produced more than 4 MiB of output, 20000 data rows or 64 stored rows (reason output_too_large, unless a stored failure or an error| first chunk decides it as device_failed or device_error)"}, "503": {"description": "device offline or live query unavailable; for services, the operating system read that it needs before it sends anything failed (reason unavailable, retry_after_ms, failure audit row reason=os_lookup_failed), or the device is not connected (no_agents_reached, failure audit row reason=os_offline); the audit row could not be written (Sec-Audit-Failed: true, nothing dispatched); the response store could not be read (reason store_degraded); the permission store could not be read at the second decision (reason gate_unreadable, with retry_after_ms, except when the gate itself answered 503, whose body is the gate's own); the server is shutting down (reason shutting_down, no retry_after_ms); or a retryable zero-reach cause. target_resolution_failed is answered the same way, but a read of one named device resolves no target list, so it is not expected here. The error carries a reason (containment_unreadable, route_unreadable, os_gate_unreadable or no_agents_reached) and retry_after_ms when the cause is known"}, "504": {"description": "device did not respond in time (reason timeout), or began to answer and did not finish (reason incomplete); retryable with retry_after_ms"}}}
     },
+    )json"
+        // Fresh literal split (MSVC C2026 16,380-byte cap; the segment ceiling is 15,000): the live read
+        // and the two DEX Echo reads each start their own segment.
+        R"json("/dex/devices/{id}/perf-live": {"post": {"operationId": "postDexDevicesByIdPerfLive", "summary": "Live per-device performance history (last 48 hourly rollups)", "tags": ["DEX"], "description": "Live per-device performance history: the device's last 48 hourly CPU, memory and disk-latency rollups, read from its own Echo store. Requires GuaranteedState:Read AND Execution:Execute, each scoped to the device's management group, and the global Infrastructure:Read grant of the echo/sql pair the read dispatches, because the query runs as the caller. A service-scoped token is refused (403, reason service_scoped_refused) before any slot is taken or row requested, and one failure audit row is written. There is no request body and no window parameter. The request is SYNCHRONOUS: it dispatches one canned read-only Echo query to the device and holds up to about 20 seconds for the answer (never past the 25 second poll deadline), under the same held-open budget as the live read, so a slow or offline device answers 504 or 503 with retry_after_ms. Individual-identifying behavioral data, so the call is audited before it is dispatched (result requested) and FAILS CLOSED, 503 with Sec-Audit-Failed: true and nothing sent, if that row cannot persist; a refusal after the row is stored writes a failure row. Audited as dex.device.perf.query (machine-health class), the same verb the dashboard card writes. The rows are ascending by hour_ts, each CPU and memory value is a percentage clamped to 0..100.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string", "maxLength": 256}, "description": "The device's agent id."}], "responses": {"200": {"description": "Performance read object (data.status says whether it is rows, no history, a device error, unreadable output or unavailable)", "content": {"application/json": {"schema": {"type": "object", "properties": {"data": {"type": "object", "properties": {"read": {"type": "string", "enum": ["perf"]}, "status": {"type": "string", "enum": ["ok", "no_history", "device_error", "unreadable", "unavailable"], "description": "ok: at least one row. no_history: the device answered with a valid schema and no usable row. device_error: the agent answered an error line (device_error carries its text); NOT an empty history. unreadable: the output was not the expected shape (wrong schema, or no schema line); NOT an empty history. unavailable: no row, and the agent's typed plugin status is constrained, unavailable or permission_denied, so an empty list proves nothing."}, "plugin_result_status": {"type": "string", "enum": ["undeclared", "ok", "constrained", "unavailable", "permission_denied"], "description": "The worst typed plugin result status over the stored rows of the answer."}, "points": {"type": "array", "maxItems": 200, "items": {"type": "object", "properties": {"hour_ts": {"type": "integer", "format": "int64", "description": "Epoch seconds of the hour bucket."}, "cpu_avg_pct": {"type": "number", "minimum": 0, "maximum": 100}, "mem_avg_pct": {"type": "number", "minimum": 0, "maximum": 100}, "disk_latency_ms": {"type": "number", "minimum": 0, "maximum": 1000, "description": "The worse of the read and write average per-IO service time, in milliseconds."}}, "required": ["hour_ts", "cpu_avg_pct", "mem_avg_pct", "disk_latency_ms"]}, "description": "Ascending by hour_ts."}, "count": {"type": "integer", "description": "Length of points."}, "query_limit": {"type": "integer", "description": "Rows the canned SQL asks for (48)."}, "row_cap": {"type": "integer", "description": "Rows the parser keeps (200)."}, "truncated": {"type": "boolean", "description": "The parser reached its row cap with data left over."}, "skipped_rows": {"type": "integer", "description": "Lines dropped as torn or forged."}, "device_error": {"type": ["string", "null"], "description": "The agent's error text (at most 200 bytes, UTF-8 cleaned) when status is device_error, else null."}}, "required": ["read", "status", "plugin_result_status", "points", "count", "query_limit", "row_cap", "truncated", "skipped_rows", "device_error"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}, "required": ["data", "meta"]}}}}, "400": {"description": "device id (the path id) over 256 bytes or carrying a byte below 0x20 (refused before the permission check; no audit row, counted bad_device_id)"}, "401": {"description": "Not authenticated, or the caller no longer resolves after the requested audit row was written (audit detail caller_unresolved; nothing dispatched)"}, "403": {"description": "outside the caller's management scope, missing Execute, a scoped gate withdrawn after the requested audit row was written, the dispatch chokepoint refused the pair (message dispatch denied: reason=<token>; the caller lacks Infrastructure:Read), a service-scoped token (reason service_scoped_refused), or the action is switched off for the device's OS (reason kill_switched_os)"}, "409": {"description": "the device is withheld by quarantine containment (reason quarantined); nothing was sent and retrying alone will not help"}, "422": {"description": "the device does not report the plugin the read needs (reason plugin_not_found), or is no longer one the caller may dispatch to at the moment of the send (reason no_targets); nothing was sent and retrying alone will not help"}, "429": {"description": "too many concurrent device reads: per caller, across callers, or server-wide (reason per_principal_stream_cap, surface_stream_cap or global_stream_cap); retry after the Retry-After header and retry_after_ms; no audit row is written and nothing was dispatched"}, "500": {"description": "scope gate or authenticator not configured, or a server catalogue fault: the chokepoint reported the server-named pair as unclassified or ambiguous"}, "502": {"description": "the device's query finished with a stored failure (reason device_failed), or produced more than 4 MiB of output (reason output_too_large). An agent error line is NOT this: it is a 200 with status device_error"}, "503": {"description": "device offline or the read unavailable; the audit row could not be written (Sec-Audit-Failed: true, nothing dispatched); the response store could not be read (reason store_degraded); the permission store could not be read at the second decision (reason gate_unreadable, with retry_after_ms, except when the gate itself answered 503, whose body is the gate's own); the server is shutting down (reason shutting_down, no retry_after_ms); or a retryable zero-reach cause. The error carries a reason (containment_unreadable, route_unreadable, os_gate_unreadable or no_agents_reached) and retry_after_ms when the cause is known"}, "504": {"description": "device did not respond in time (reason timeout), or began to answer and did not finish (reason incomplete); retryable with retry_after_ms"}}}},
+    "/dex/devices/{id}/procperf-live": {"post": {"operationId": "postDexDevicesByIdProcperfLive", "summary": "Live per-device application performance (fixed last 24 hours, top 25 by CPU)", "tags": ["DEX"], "description": "Live per-device application performance: the device's applications over the FIXED last 24 hours, aggregated per application and cut to the top 25 by CPU, read from its own Echo store. Image names only, never command lines. Requires GuaranteedState:Read AND Execution:Execute, each scoped to the device's management group, and the global Infrastructure:Read grant of the echo/sql pair the read dispatches, because the query runs as the caller. A service-scoped token is refused (403, reason service_scoped_refused) before any slot is taken or row requested, and one failure audit row is written. There is no request body and no window parameter. The request is SYNCHRONOUS: it dispatches one canned read-only Echo query to the device and holds up to about 20 seconds for the answer (never past the 25 second poll deadline), under the same held-open budget as the live read, so a slow or offline device answers 504 or 503 with retry_after_ms. Individual-identifying behavioral data, so the call is audited before it is dispatched (result requested) and FAILS CLOSED, 503 with Sec-Audit-Failed: true and nothing sent, if that row cannot persist; a refusal after the row is stored writes a failure row. Audited as dex.device.procperf.query (usage class, counted apart from machine-health reads for works-council reporting), the same verb the dashboard card writes. The apps array is in the device's order, CPU average descending.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string", "maxLength": 256}, "description": "The device's agent id."}], "responses": {"200": {"description": "Application performance read object (data.status says whether it is rows, no history, a device error, unreadable output or unavailable)", "content": {"application/json": {"schema": {"type": "object", "properties": {"data": {"type": "object", "properties": {"read": {"type": "string", "enum": ["procperf"]}, "status": {"type": "string", "enum": ["ok", "no_history", "device_error", "unreadable", "unavailable"], "description": "ok: at least one row. no_history: the device answered with a valid schema and no usable row. device_error: the agent answered an error line (device_error carries its text); NOT an empty history. unreadable: the output was not the expected shape (wrong schema, or no schema line); NOT an empty history. unavailable: no row, and the agent's typed plugin status is constrained, unavailable or permission_denied, so an empty list proves nothing."}, "plugin_result_status": {"type": "string", "enum": ["undeclared", "ok", "constrained", "unavailable", "permission_denied"], "description": "The worst typed plugin result status over the stored rows of the answer."}, "apps": {"type": "array", "maxItems": 100, "items": {"type": "object", "properties": {"name": {"type": "string", "maxLength": 256, "description": "Image name only, never a command line."}, "samples": {"type": "integer"}, "instances_max": {"type": "integer"}, "cpu_avg_pct": {"type": "number", "minimum": 0, "maximum": 100}, "cpu_max_pct": {"type": "number", "minimum": 0, "maximum": 100}, "working_set_avg_bytes": {"type": "number"}, "working_set_max_bytes": {"type": "number"}, "hours": {"type": "integer", "description": "Distinct hourly rollups the application appeared in."}}, "required": ["name", "samples", "instances_max", "cpu_avg_pct", "cpu_max_pct", "working_set_avg_bytes", "working_set_max_bytes", "hours"]}, "description": "Device order, CPU average descending."}, "count": {"type": "integer", "description": "Length of apps."}, "query_limit": {"type": "integer", "description": "Rows the canned SQL asks for (25)."}, "row_cap": {"type": "integer", "description": "Rows the parser keeps (100)."}, "truncated": {"type": "boolean", "description": "The parser reached its row cap with data left over."}, "skipped_rows": {"type": "integer", "description": "Lines dropped as torn or forged."}, "device_error": {"type": ["string", "null"], "description": "The agent's error text (at most 200 bytes, UTF-8 cleaned) when status is device_error, else null."}}, "required": ["read", "status", "plugin_result_status", "apps", "count", "query_limit", "row_cap", "truncated", "skipped_rows", "device_error"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}, "required": ["data", "meta"]}}}}, "400": {"description": "device id (the path id) over 256 bytes or carrying a byte below 0x20 (refused before the permission check; no audit row, counted bad_device_id)"}, "401": {"description": "Not authenticated, or the caller no longer resolves after the requested audit row was written (audit detail caller_unresolved; nothing dispatched)"}, "403": {"description": "outside the caller's management scope, missing Execute, a scoped gate withdrawn after the requested audit row was written, the dispatch chokepoint refused the pair (message dispatch denied: reason=<token>; the caller lacks Infrastructure:Read), a service-scoped token (reason service_scoped_refused), or the action is switched off for the device's OS (reason kill_switched_os)"}, "409": {"description": "the device is withheld by quarantine containment (reason quarantined); nothing was sent and retrying alone will not help"}, "422": {"description": "the device does not report the plugin the read needs (reason plugin_not_found), or is no longer one the caller may dispatch to at the moment of the send (reason no_targets); nothing was sent and retrying alone will not help"}, "429": {"description": "too many concurrent device reads: per caller, across callers, or server-wide (reason per_principal_stream_cap, surface_stream_cap or global_stream_cap); retry after the Retry-After header and retry_after_ms; no audit row is written and nothing was dispatched"}, "500": {"description": "scope gate or authenticator not configured, or a server catalogue fault: the chokepoint reported the server-named pair as unclassified or ambiguous"}, "502": {"description": "the device's query finished with a stored failure (reason device_failed), or produced more than 4 MiB of output (reason output_too_large). An agent error line is NOT this: it is a 200 with status device_error"}, "503": {"description": "device offline or the read unavailable; the audit row could not be written (Sec-Audit-Failed: true, nothing dispatched); the response store could not be read (reason store_degraded); the permission store could not be read at the second decision (reason gate_unreadable, with retry_after_ms, except when the gate itself answered 503, whose body is the gate's own); the server is shutting down (reason shutting_down, no retry_after_ms); or a retryable zero-reach cause. The error carries a reason (containment_unreadable, route_unreadable, os_gate_unreadable or no_agents_reached) and retry_after_ms when the cause is known"}, "504": {"description": "device did not respond in time (reason timeout), or began to answer and did not finish (reason incomplete); retryable with retry_after_ms"}}}},
     )json"
         // Split (MSVC C2026 ~16 KB per-literal cap): the live read's description grew past the
         // margin this segment had; the per-device app-perf path starts a fresh literal.
@@ -21048,8 +21054,15 @@ void RestApiV1::register_routes(
         metrics_registry->describe(
             live::kLiveInFlightMetric,
             "Current held per-device live reads (the live_read surface of the shared held-open "
-            "budget), across the REST route, the MCP tool and the quarantine release wait",
+            "budget), across the REST routes, the MCP tools and the quarantine release wait; the "
+            "DEX performance and per-application reads hold the same lease",
             "gauge");
+        metrics_registry->describe(
+            live::kDexEchoReadRequestsMetric,
+            "Per-device DEX performance and per-application reads (the canned Echo queries) by "
+            "surface (rest or mcp), read (perf or procperf) and outcome (the same closed token set "
+            "as the live reads); a separate counter, so the live kind vocabulary does not move",
+            "counter");
         metrics_registry->describe(
             live::kLiveCeilingNoVerdictMetric,
             "Per-device live reads refused because the service-token ceiling reached no verdict "
@@ -21099,6 +21112,14 @@ void RestApiV1::register_routes(
                     }
                 }
             }
+            for (const auto surface : live::kAllLiveSurfaces)
+                for (const auto read : live::kAllDexEchoReads)
+                    for (const auto o : live::kAllLiveOutcomes)
+                        (void)metrics_registry->counter(
+                            live::kDexEchoReadRequestsMetric,
+                            {{"surface", std::string(live::to_token(surface))},
+                             {"read", std::string(read)},
+                             {"outcome", std::string(live::to_token(o))}});
             metrics_registry->gauge(live::kLiveInFlightMetric).set(0);
         } catch (...) { // NOLINT(bugprone-empty-catch) observability must not fail the route set
         }
@@ -21764,6 +21785,402 @@ void RestApiV1::register_routes(
                 return;
             }
         });
+
+    // POST /dex/devices/{id}/perf-live and /dex/devices/{id}/procperf-live: the machine-readable
+    // twins of the dashboard device perf and per-application cards. Each runs ONE canned, read-only
+    // Echo query on the device (`echo`/`sql`, the SQL a server constant, the only parameter) and
+    // answers the parsed rows as JSON. SYNCHRONOUS like /live: the same bounded poll, the same
+    // held-open lease, the same fail-closed `requested` audit row, so the handler order below is
+    // /live's, minus everything that is specific to a live kind (the kind table, the device-OS
+    // read, the second command, the service-token ceiling).
+    //
+    // Two differences from the dashboard cards, both deliberate. The dispatch is AS THE CALLER, so
+    // the chokepoint also requires the global Infrastructure:Read that `echo`/`sql` is classified
+    // under (the card dispatches as the server's own system caller and does not); and a
+    // service-scoped token is REFUSED outright (403 `service_scoped_refused`, one failure row), as
+    // the card refuses it, so the live ceiling is never consulted here and its kind table has no
+    // row for these reads. Neither read takes a window: perf is the last 48 hourly rollups and
+    // procperf the fixed last 24 hours.
+    //
+    // Sharing: one registration lambda, instantiated twice, so the two routes cannot drift. The
+    // audit verbs are the dashboard's own (`dex.device.perf.query` machine-health,
+    // `dex.device.procperf.query` usage-class), so an auditor keys on (verb, result) and the
+    // `requested` result marks these surfaces.
+    struct DexEchoReadSpec {
+        std::string read;        ///< the `read` metric label and the JSON `read` field
+        std::string audit_verb;  ///< the dashboard's own verb for this read
+        std::string audit_label; ///< what the `requested` row names, ahead of the cid
+        /// The canned SQL, built at request time (procperf embeds a wall-clock cutoff).
+        std::function<std::string()> make_sql;
+        /// The one JSON builder of the read, over the device output and what the surface knows.
+        std::function<std::string(const std::string& output, const yuzu::server::DexEchoReadFacts&)>
+            make_json;
+    };
+    // Returns the handler; the two registrations below name their route as a literal at the
+    // `sink.Post` call, which is what the route inventories (body cap, step-up) scan for.
+    const auto make_dex_echo_read_handler = [&](DexEchoReadSpec spec) {
+        return
+            [spec, auth_fn, exec_visible_fn, scoped_perm_fn, scoped_gate_fn, response_store,
+             command_dispatch_fn, audit_fn, metrics_registry, resolve_secondary_caller,
+             forensics_plugins, stream_budget, draining_fn = draining_fn_,
+             audit_as_session = audit_as_session_fn_](const httplib::Request& req,
+                                                      httplib::Response& res) {
+                const std::string agent_id = req.matches[1].str();
+                const auto cid = detail::make_correlation_id();
+                res.set_header("X-Correlation-Id", cid);
+                // Counted at handler exit by RAII, as /live is: every label value is a member of a
+                // closed set (`read` is the spec's own constant, `outcome` a LiveOutcome token),
+                // and the default is `internal` so a path that never set one is still counted.
+                live::LiveOutcome outcome = live::LiveOutcome::kInternal;
+                struct OutcomeRecorder {
+                    yuzu::MetricsRegistry* reg;
+                    const std::string& read;
+                    const live::LiveOutcome& outcome;
+                    ~OutcomeRecorder() {
+                        if (reg == nullptr)
+                            return;
+                        try {
+                            reg->counter(
+                                   live::kDexEchoReadRequestsMetric,
+                                   {{"surface", std::string(live::to_token(live::LiveSurface::kRest))},
+                                    {"read", read},
+                                    {"outcome", std::string(live::to_token(outcome))}})
+                                .increment();
+                        } catch (...) { // NOLINT(bugprone-empty-catch) observability must not fail a request
+                        }
+                    }
+                } recorder{metrics_registry, spec.read, outcome};
+                // Before the scoped gate and any audit row: the id reaches target_id on both.
+                if (detail::refuse_unsafe_device_id_a4(res, agent_id)) {
+                    outcome = live::LiveOutcome::kBadDeviceId;
+                    return;
+                }
+                // Per-device scope is mandatory: fail CLOSED if unwired, never widen to the
+                // global gate. Scoped Read floor, then the Execute floor, before any dispatch.
+                if (!scoped_perm_fn) {
+                    outcome = live::LiveOutcome::kNotConfigured;
+                    res.status = 500;
+                    res.set_content(detail::error_json_a4(500, "scope gate not configured", cid),
+                                    "application/json");
+                    return;
+                }
+                if (!scoped_perm_fn(req, res, "GuaranteedState", "Read", agent_id)) {
+                    outcome = live::LiveOutcome::kGateRefused;
+                    return;
+                }
+                if (!scoped_perm_fn(req, res, "Execution", "Execute", agent_id)) {
+                    outcome = live::LiveOutcome::kGateRefused;
+                    return;
+                }
+                // The poll reads under the fixed-plugin tier filter, which refuses every row when
+                // the Forensics plugin set was never wired: refuse up front rather than wait out
+                // the poll budget for rows that cannot be shown.
+                if (!command_dispatch_fn || !response_store || forensics_plugins == nullptr) {
+                    outcome = live::LiveOutcome::kNotConfigured;
+                    res.status = 503;
+                    res.set_content(detail::error_json_a4(503, "device query unavailable", cid, 5000, ""),
+                                    "application/json");
+                    return;
+                }
+                // Without an authenticator whether the caller is service-scoped cannot be known:
+                // fail CLOSED, never skip the refusal below.
+                if (!auth_fn) {
+                    outcome = live::LiveOutcome::kNotConfigured;
+                    res.status = 500;
+                    res.set_content(detail::error_json_a4(500, "authenticator not configured", cid),
+                                    "application/json");
+                    return;
+                }
+                const auto first_session = auth_fn(req, res);
+                std::optional<yuzu::server::DispatchCaller> first_caller;
+                if (first_session)
+                    first_caller = caller_from_session(*first_session, exec_visible_fn);
+                if (!first_caller) {
+                    outcome = live::LiveOutcome::kCallerUnresolved;
+                    return; // the resolver wrote the refusal body
+                }
+                // The writer of every audit row of this call: session-bound when the deployment
+                // wired the session writer (production always does), else the re-resolving
+                // `audit_fn`.
+                const RestApiV1::AuditFn live_audit = audit_as_session
+                                                          ? audit_as(audit_as_session, *first_session)
+                                                          : audit_fn;
+                // A service-scoped token is refused, as the dashboard card refuses it. It sits
+                // AFTER the scoped gates (a caller outside the device's scope is a plain 403) and
+                // BEFORE the lease and the `requested` row, so a refusal takes no slot and sends
+                // nothing. One `failure` row records the refusal, set-and-proceed. There is no
+                // ceiling decision here: this route has no kind in the live table.
+                if (!first_session->token_scope_service.empty()) {
+                    outcome = live::LiveOutcome::kGateRefused;
+                    (void)detail::emit_behavioral_audit(live_audit, req, res, spec.audit_verb,
+                                                        "failure", "Agent", agent_id,
+                                                        "service_scoped_refused cid=" + cid);
+                    res.status = 403;
+                    detail::A4ErrorOpts opts;
+                    opts.remediation = "use a session or token that is not service-scoped; "
+                                       "nothing was sent";
+                    opts.reason = "service_scoped_refused";
+                    res.set_content(
+                        detail::error_json_a4(403,
+                                              "a service-scoped token cannot run this device read; "
+                                              "nothing was sent",
+                                              cid, opts),
+                        "application/json");
+                    return;
+                }
+                // Admission against the one held-open budget, after every refusal that needs no
+                // slot and BEFORE the `requested` row: an over-budget or draining refusal leaves
+                // no audit row and dispatches nothing. The mirror is declared before the lease so
+                // the gauge is published after the lease is returned, on every exit path.
+                detail::LiveGaugeMirror gauge_mirror{
+                    stream_budget,
+                    metrics_registry ? &metrics_registry->gauge(live::kLiveInFlightMetric) : nullptr};
+                auto admission = live::admit_live_read(stream_budget, draining_fn, first_caller->principal);
+                if (admission.refused) {
+                    outcome = *admission.refused;
+                    detail::A4ErrorOpts opts;
+                    if (outcome == live::LiveOutcome::kShuttingDown) {
+                        res.status = 503;
+                        opts.remediation = "retry after the server restarts, or against another "
+                                           "replica; nothing was sent";
+                        opts.reason = live::to_token(live::LiveOutcome::kShuttingDown);
+                        res.set_content(detail::error_json_a4(
+                                            503, "the server is shutting down and is not starting new "
+                                                 "device reads",
+                                            cid, opts),
+                                        "application/json");
+                        return;
+                    }
+                    res.status = 429;
+                    res.set_header("Retry-After", "2");
+                    opts.retry_after_ms = 2000;
+                    opts.remediation = "retry the request";
+                    opts.reason = admission.reject_reason;
+                    res.set_content(detail::error_json_a4(
+                                        429, "too many concurrent device reads; retry shortly", cid, opts),
+                                    "application/json");
+                    return;
+                }
+                gauge_mirror.publish();
+                // Audit the REQUEST BEFORE the side-effect (audit-on-open): the works-council
+                // relevant event is "the operator asked this device for its data", known before
+                // dispatch. FAIL-CLOSED: a row KNOWN to have failed to persist dispatches nothing.
+                // A null audit_fn is test / audit-off, not a persistence failure.
+                if (!detail::emit_behavioral_audit(live_audit, req, res, spec.audit_verb, "requested",
+                                                   "Agent", agent_id,
+                                                   "REST " + spec.audit_label + " cid=" + cid)) {
+                    outcome = live::LiveOutcome::kAuditFailed;
+                    res.status = 503;
+                    res.set_content(
+                        detail::error_json_a4(503, "audit subsystem unavailable; refusing to dispatch "
+                                                   "without durable evidence",
+                                              cid, 5000, "retry the request"),
+                        "application/json");
+                    spdlog::warn("{} audit fail-closed (503, no dispatch) cid={} agent_id={}",
+                                 log_token(spec.audit_verb), cid, log_token(agent_id));
+                    return;
+                }
+                // The `requested` row is stored, so decide both scoped gates AGAIN and re-derive the
+                // caller (the one dispatched): a grant or elevation withdrawn, or a visible set
+                // shrunk, while the row was being written dispatches nothing. The typed gate tells
+                // a withdrawn permission from a gate that could not read its authority (retryable
+                // `gate_unreadable`, never reported as a revocation); an unwired typed gate is the
+                // same `gate_unreadable`, never a bool fallback. The row that exists gets its
+                // outcome, and a lost one is flagged on the answer (`Sec-Audit-Failed`).
+                const auto fail = [&](const std::string& why) {
+                    (void)detail::emit_behavioral_audit(live_audit, req, res, spec.audit_verb,
+                                                        "failure", "Agent", agent_id, why + " cid=" + cid);
+                };
+                ScopedGateOutcome regate = ScopedGateOutcome::Admitted;
+                if (scoped_gate_fn) {
+                    regate = scoped_gate_fn(req, res, "GuaranteedState", "Read", agent_id);
+                    if (regate == ScopedGateOutcome::Admitted)
+                        regate = scoped_gate_fn(req, res, "Execution", "Execute", agent_id);
+                } else {
+                    regate = ScopedGateOutcome::Unavailable;
+                    res.status = 503;
+                    detail::A4ErrorOpts opts;
+                    opts.retry_after_ms = 5000;
+                    opts.remediation = "retry the request";
+                    opts.reason = live::to_token(live::LiveOutcome::kGateUnreadable);
+                    res.set_content(
+                        detail::error_json_a4(503, "authorization store unavailable", cid, opts),
+                        "application/json");
+                }
+                if (regate != ScopedGateOutcome::Admitted) {
+                    outcome = live::live_outcome_for(regate);
+                    if (outcome == live::LiveOutcome::kGateUnreadable &&
+                        regate != ScopedGateOutcome::Unavailable) {
+                        // The gate's fail-closed answer for a failed authorization read is a 403
+                        // (ADR-0041); this call's refusal is a retryable outage, not a denial.
+                        res.status = 503;
+                        detail::A4ErrorOpts opts;
+                        opts.retry_after_ms = 5000;
+                        opts.remediation = "retry the request";
+                        opts.reason = live::to_token(live::LiveOutcome::kGateUnreadable);
+                        res.set_content(
+                            detail::error_json_a4(503, "authorization store unavailable", cid, opts),
+                            "application/json");
+                    }
+                    fail(std::string(live::to_token(outcome)));
+                    return;
+                }
+                const auto caller = resolve_secondary_caller(req, res);
+                if (!caller) {
+                    outcome = live::LiveOutcome::kCallerUnresolved; // the resolver wrote the body
+                    fail("caller_unresolved");
+                    return;
+                }
+                // Every audit row above is bound to the FIRST session and the dispatch runs as THIS
+                // resolution, which re-authenticates independently: dispatch only as the principal
+                // the rows name.
+                if (caller->principal != first_session->username) {
+                    outcome = live::LiveOutcome::kCallerUnresolved;
+                    fail("caller_unresolved now=" + audit_token(caller->principal));
+                    res.status = 401;
+                    res.set_content(detail::error_json_a4(401, "authentication required", cid),
+                                    "application/json");
+                    return;
+                }
+                // Dispatched AS THE CALLER: the chokepoint decides the pair's own grant
+                // (Infrastructure:Read). The canned SQL is the only parameter.
+                const auto dispatch_outcome =
+                    command_dispatch_fn("echo", "sql", {agent_id}, "", {{"sql", spec.make_sql()}},
+                                        /*execution_id=*/"", *caller);
+                const auto& command_id = dispatch_outcome.command_id;
+                // A chokepoint refusal is reported as such, never as a retryable "offline", and it
+                // is read BEFORE the zero-reach classifier.
+                if (dispatch_outcome.denied) {
+                    outcome = live::LiveOutcome::kDispatchDenied;
+                    const auto token =
+                        reply_dispatch_denied(res, cid, *dispatch_outcome.denied, "echo", "sql");
+                    fail("dispatch_denied reason=" + token);
+                    return;
+                }
+                if (dispatch_outcome.sent == 0) {
+                    const auto cause = classify_zero_reach(
+                        dispatch_outcome, yuzu::protective::is_protective_action("echo", "sql"));
+                    const auto reply = command_v1::zero_reach_reply(
+                        cause, dispatch_outcome.scope_parse_error.value_or(std::string{}),
+                        dispatch_outcome.denied ? &*dispatch_outcome.denied : nullptr, "echo", "sql");
+                    outcome = live::live_outcome_for(cause);
+                    fail("reason=" + std::string(reply.reason));
+                    res.status = reply.status;
+                    detail::A4ErrorOpts opts;
+                    opts.retry_after_ms = reply.retry_after_ms;
+                    opts.remediation = reply.remediation;
+                    opts.reason = reply.reason;
+                    res.set_content(detail::error_json_a4(reply.status, reply.message, cid, opts),
+                                    "application/json");
+                    return;
+                }
+                // Bounded synchronous poll (the test seams are /live's). Device output over 4 MiB
+                // is refused, not cut; the rows these two queries return are far smaller.
+                live::LivePollLimits limits;
+                limits.max_polls = detail::live_poll_max_polls().load(std::memory_order_relaxed);
+                limits.interval = std::chrono::milliseconds(
+                    detail::live_poll_interval_ms().load(std::memory_order_relaxed));
+                limits.max_output_bytes = 4u * 1024u * 1024u;
+                limits.over_cap = live::OverCapPolicy::kRefuse;
+                const live::LiveStopFn should_stop = [stream_budget] {
+                    return stream_budget != nullptr && stream_budget->closing();
+                };
+                const auto polled = live::poll_live_output(*response_store, command_id, agent_id,
+                                                           forensics_plugins, limits, {}, should_stop);
+                // One refusal body for every non-answer: the closed `reason` set is the outcome
+                // token, the live reads' own.
+                const auto answer = [&](int status, std::string_view message,
+                                        std::optional<std::int64_t> retry_after_ms,
+                                        std::string_view remediation) {
+                    res.status = status;
+                    detail::A4ErrorOpts opts;
+                    opts.retry_after_ms = retry_after_ms;
+                    opts.remediation = remediation;
+                    opts.reason = live::to_token(outcome);
+                    res.set_content(detail::error_json_a4(status, message, cid, opts),
+                                    "application/json");
+                };
+                // `ok` is recorded only once the body has rendered (the answers below set it last):
+                // an exception while rendering is counted `internal`.
+                outcome = (polled.outcome == live::LiveOutcome::kOk ||
+                           polled.outcome == live::LiveOutcome::kDeviceError)
+                              ? live::LiveOutcome::kInternal
+                              : polled.outcome;
+                switch (polled.outcome) {
+                case live::LiveOutcome::kOk: {
+                    // Empty output with a terminal row is an answer too: the builder reads it as a
+                    // missing schema line (`unreadable`), never as "no history".
+                    yuzu::server::DexEchoReadFacts facts;
+                    facts.plugin_result_status = live::to_token(polled.result_status);
+                    res.set_content(ok_json(spec.make_json(polled.output, facts)), "application/json");
+                    outcome = live::LiveOutcome::kOk;
+                    return;
+                }
+                case live::LiveOutcome::kDeviceError: {
+                    // The agent answered `error|<text>`: a typed answer that is NOT empty history,
+                    // so it is a 200 whose status says `device_error` (the poll has already
+                    // stripped the prefix and bounded the text).
+                    yuzu::server::DexEchoReadFacts facts;
+                    facts.plugin_result_status = live::to_token(polled.result_status);
+                    facts.device_error = true;
+                    facts.device_error_text = polled.detail;
+                    res.set_content(ok_json(spec.make_json(std::string{}, facts)), "application/json");
+                    outcome = live::LiveOutcome::kDeviceError;
+                    return;
+                }
+                case live::LiveOutcome::kDeviceFailed:
+                    answer(502,
+                           "device query failed: " +
+                               utf8_clean_clamp(polled.detail, live::kLiveDetailMaxBytes),
+                           std::nullopt, "");
+                    return;
+                case live::LiveOutcome::kOutputTooLarge:
+                    answer(502, "device output too large", std::nullopt, "");
+                    return;
+                case live::LiveOutcome::kStoreDegraded:
+                    answer(503, "response store read degraded",
+                           mcp::live_read_store_degraded_retry_ms(spec.read), "retry the request");
+                    return;
+                case live::LiveOutcome::kShuttingDown:
+                    answer(503, "the server began shutting down before the device answered",
+                           std::nullopt,
+                           "retry after the server restarts, or against another replica; the "
+                           "command may have been sent");
+                    return;
+                case live::LiveOutcome::kIncomplete:
+                    // Output arrived and no terminal row followed: retryable, but the partial
+                    // output is discarded, never returned.
+                    answer(504, polled.detail, mcp::live_read_incomplete_retry_ms(spec.read),
+                           "retry the request");
+                    return;
+                default: // kTimeout (the only other value the poll returns)
+                    outcome = live::LiveOutcome::kTimeout;
+                    answer(504, "device did not respond in time",
+                           mcp::live_read_timeout_retry_ms(spec.read), "retry the request");
+                    return;
+                }
+            };
+    };
+    sink.Post(R"(/api/v1/dex/devices/([^/]+)/perf-live)", make_dex_echo_read_handler(DexEchoReadSpec{
+        .read = "perf",
+        .audit_verb = "dex.device.perf.query",
+        .audit_label = "perf-live echo/sql $Perf_Hourly",
+        .make_sql = [] { return std::string(kDexPerfSql); },
+        .make_json = [](const std::string& output, const yuzu::server::DexEchoReadFacts& facts) {
+            return yuzu::server::dex_device_perf_json(yuzu::server::parse_dex_perf_output_ex(output),
+                                                      facts)
+                .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        }}));
+    sink.Post(R"(/api/v1/dex/devices/([^/]+)/procperf-live)", make_dex_echo_read_handler(DexEchoReadSpec{
+        .read = "procperf",
+        .audit_verb = "dex.device.procperf.query",
+        .audit_label = "procperf-live echo/sql $ProcPerf_Hourly (usage-class)",
+        .make_sql = [] { return dex_procperf_sql(); },
+        .make_json = [](const std::string& output, const yuzu::server::DexEchoReadFacts& facts) {
+            return yuzu::server::dex_device_procperf_json(
+                       yuzu::server::parse_dex_procperf_output_ex(output), facts)
+                .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        }}));
 
     // GET /dex/scope — per-OS signal coverage (how many distinct obs_types each
     // platform reports, and total events). Aggregate; not audited.
