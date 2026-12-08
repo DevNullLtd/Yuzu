@@ -52,6 +52,7 @@ enum class ForensicsSurface : std::uint8_t {
     kExecutionsPage, ///< the Operate Executions page detail (`view=page`)
     kHardware,       ///< the hardware result poll
     kBundle,         ///< bundle collation (REST GET /bundles/{id}, MCP get_bundle_result)
+    kJob,            ///< the file search job tick's read of a slice's stored rows (no caller)
 };
 
 [[nodiscard]] constexpr std::string_view to_string(ForensicsSurface s) noexcept {
@@ -72,6 +73,8 @@ enum class ForensicsSurface : std::uint8_t {
         return "hardware";
     case ForensicsSurface::kBundle:
         return "bundle";
+    case ForensicsSurface::kJob:
+        return "job";
     }
     return "unknown"; // out-of-range value: a fixed token, never an unbounded one
 }

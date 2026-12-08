@@ -18,11 +18,13 @@
  * YUZU_TEST_POSTGRES_DSN is unset and FAILs when it is set but broken.
  */
 
+#include "collection_settings_orphan_owner.hpp"
 #include "management_group_store.hpp"
 #include "mgmt_group_body_shape.hpp" // the fixed body-shape refusal text
 #include "mgmt_group_cascade_rows.hpp"
 #include "mgmt_group_error.hpp"
 #include "rest_api_v1.hpp"
+#include "software_collection_settings_store.hpp"
 #include "test_auth_db_pg_helper.hpp" // AuthDbPg: a real AuthDB for the agent-known flag
 #include "test_mgmt_group_pg_helper.hpp"
 #include "test_route_sink.hpp"
@@ -30,6 +32,8 @@
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp"
 
+#include "pg/pg_exec.hpp"
+#include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 
 #include <yuzu/metrics.hpp>
@@ -67,6 +71,11 @@ struct AuditFirstHarness {
     /// A real AuthDB (its own database), wired as `auth_db` only when the harness is built with
     /// `with_auth_db`; otherwise `auth_db` is null (the "no lookup source" case).
     std::optional<yuzu::test::AuthDbPg> auth_db_pg;
+    /// #7274: the settings store and the orphan owner, on a second pool over the SAME database
+    /// (built only with `with_orphan_owner`). Declared before `api`, which holds the owner.
+    std::optional<yuzu::server::pg::PgPool> orphan_pool;
+    std::optional<SoftwareCollectionSettingsStore> orphan_settings;
+    std::optional<CollectionSettingsOrphanOwner> orphan_owner;
     RestApiV1 api;
     yuzu::server::test::TestRouteSink sink;
 
@@ -159,10 +168,19 @@ struct AuditFirstHarness {
         return false;
     }
 
-    explicit AuditFirstHarness(bool with_auth_db = false) {
+    explicit AuditFirstHarness(bool with_auth_db = false, bool with_orphan_owner = false) {
         mgmt_bundle->set_metrics(&metrics);
         if (with_auth_db)
             auth_db_pg.emplace();
+        if (with_orphan_owner) {
+            orphan_pool.emplace(yuzu::server::pg::PgPool::Options{
+                .conninfo = mgmt_bundle.dsn(), .size = 2});
+            REQUIRE(orphan_pool->valid());
+            orphan_settings.emplace(*orphan_pool); // migrates the settings schema in this database
+            REQUIRE(orphan_settings->is_open());
+            orphan_owner.emplace(*orphan_pool, &metrics);
+            api.set_collection_settings_orphan_owner(&*orphan_owner);
+        }
 
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response& res) -> std::optional<auth::Session> {
@@ -3423,4 +3441,221 @@ TEST_CASE("PUT /management-groups/{id}: a caller without ManagementGroup:Write s
         CHECK(res->status == 403);
     }
     CHECK(h.audits.empty());
+}
+
+// -- #7274: a confirmed group delete reaps the group's collection settings and history ------------
+
+namespace {
+
+// One statement on its own connection against the harness database.
+void exec_on(AuditFirstHarness& h, const std::string& sql) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(h.mgmt_bundle.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult r{PQexec(conn.get(), sql.c_str())};
+    INFO(sql << " -> " << PQerrorMessage(conn.get()));
+    REQUIRE((r.status() == PGRES_COMMAND_OK || r.status() == PGRES_TUPLES_OK));
+}
+
+std::string scalar_on(AuditFirstHarness& h, const std::string& sql) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(h.mgmt_bundle.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult r{PQexec(conn.get(), sql.c_str())};
+    REQUIRE(r.status() == PGRES_TUPLES_OK);
+    REQUIRE(PQntuples(r.get()) == 1);
+    return PQgetvalue(r.get(), 0, 0);
+}
+
+void seed_settings(AuditFirstHarness& h, const std::string& gid) {
+    exec_on(h, "INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+               "plugins_json, version, updated_at) VALUES ('" + gid +
+                   "', 86400, '{}', repeat('a', 64), 1)");
+    exec_on(h, "INSERT INTO software_collection_settings_store.settings_history (group_id, "
+               "after_json, actor, at) VALUES ('" + gid + "', '{}', 'someone', 1)");
+}
+
+std::string settings_rows_of(AuditFirstHarness& h, const std::string& gid) {
+    return scalar_on(h, "SELECT (SELECT count(*) FROM software_collection_settings_store.settings "
+                        "WHERE group_id = '" + gid + "') || '/' || (SELECT count(*) FROM "
+                        "software_collection_settings_store.settings_history WHERE group_id = '" +
+                            gid + "')");
+}
+
+void make_root_group(AuditFirstHarness& h) {
+    ManagementGroup g;
+    g.id = ManagementGroupStore::kRootGroupId;
+    g.name = "All Devices";
+    g.membership_type = "dynamic";
+    g.scope_expression = "*";
+    g.created_by = "system";
+    REQUIRE(h.mgmt_bundle->create_group(g).has_value());
+}
+
+} // namespace
+
+TEST_CASE("DELETE /management-groups/{id}: the group's collection settings and history are reaped "
+          "after the audit rows, and a group that is not deleted keeps its own (#7274)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][7274]") {
+    AuditFirstHarness h{/*with_auth_db=*/false, /*with_orphan_owner=*/true};
+    make_root_group(h);
+    const std::string parent = make_group(h, "reap parent");
+    const std::string child = make_group(h, "reap-child", parent);
+    const std::string keeper = make_group(h, "reap-keeper");
+    for (const auto& g : {parent, child, keeper})
+        seed_settings(h, g);
+
+    auto res = h.delete_group(parent);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    CHECK(settings_rows_of(h, parent) == "0/0");
+    CHECK(settings_rows_of(h, child) == "0/0");
+    CHECK(settings_rows_of(h, keeper) == "1/1");
+    // The audit rows are exactly the ones a delete writes without the owner: attempted, success.
+    const auto rows = h.rows_of(kDelete);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "success");
+}
+
+TEST_CASE("DELETE /management-groups/{id}: an owner pass that fails leaves the 200 and the audit "
+          "rows as they are (#7274)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][7274]") {
+    AuditFirstHarness h{/*with_auth_db=*/false, /*with_orphan_owner=*/true};
+    make_root_group(h);
+    const std::string gid = make_group(h, "reap-fails");
+    seed_settings(h, gid);
+    exec_on(h, "ALTER TABLE software_collection_settings_store.settings RENAME TO settings_gone");
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    CHECK(nlohmann::json::parse(res->body).at("data") == nlohmann::json{{"deleted", true}});
+    CHECK_FALSE(h.group_id_exists(gid));
+    const auto rows = h.rows_of(kDelete);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[1].result == "success");
+    CHECK(h.metrics
+              .counter("yuzu_server_collection_settings_orphan_sweep_total",
+                       {{"trigger", "group_delete"}, {"result", "failed"}})
+              .value() == 1.0);
+}
+
+TEST_CASE("DELETE /management-groups/{id}: a delete that did not happen reaps nothing beyond the "
+          "one group it named (#7274)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][7274]") {
+    AuditFirstHarness h{/*with_auth_db=*/false, /*with_orphan_owner=*/true};
+    make_root_group(h);
+    seed_settings(h, "dead00000001"); // an orphan that a GENERAL pass would reap
+
+    auto res = h.delete_group("ffffffffffff"); // no such group: 404
+    REQUIRE(res);
+    CHECK(res->status == 404);
+    CHECK(settings_rows_of(h, "dead00000001") == "1/1"); // never the general pass
+    CHECK(h.metrics
+              .counter("yuzu_server_collection_settings_orphan_sweep_total",
+                       {{"trigger", "group_delete"}, {"result", "ok"}})
+              .value() == 0.0);
+}
+
+TEST_CASE("DELETE /management-groups/{id}: a retried delete (404, the group already gone) reaps "
+          "that one group's settings and history and changes nothing else (#7274)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][7274]") {
+    AuditFirstHarness h{/*with_auth_db=*/false, /*with_orphan_owner=*/true};
+    make_root_group(h);
+    const std::string gone = "dead00000002";
+    seed_settings(h, gone);
+    seed_settings(h, "dead00000003"); // another group's orphan: not this request's business
+    const std::string live = make_group(h, "retry-live");
+    seed_settings(h, live);
+
+    SECTION("pre-read 404: the reply is the plain 404, no audit row, the named group is reaped") {
+        auto res = h.delete_group(gone);
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(res->body.find("group not found") != std::string::npos);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+        CHECK(h.rows_of(kDelete).empty()); // the first 404 sits before the audit-first row
+        CHECK(settings_rows_of(h, gone) == "0/0");
+        CHECK(settings_rows_of(h, "dead00000003") == "1/1");
+        CHECK(settings_rows_of(h, live) == "1/1");
+        CHECK(h.metrics
+                  .counter("yuzu_server_collection_settings_orphan_sweep_total",
+                           {{"trigger", "delete_retry"}, {"result", "ok"}})
+                  .value() == 1.0);
+    }
+    SECTION("race 404: the group vanishes after the attempted row; the failure row and the 404 "
+            "stand and the group's rows are reaped") {
+        const std::string raced = make_group(h, "retry-raced");
+        seed_settings(h, raced);
+        h.after_attempted_hook = [&h, raced] {
+            CHECK(h.mgmt_bundle->delete_group(raced).has_value());
+        };
+        auto res = h.delete_group(raced);
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        const auto rows = h.rows_of(kDelete);
+        REQUIRE(rows.size() == 2);
+        CHECK(rows[0].result == "attempted");
+        CHECK(rows[1].result == "failure");
+        CHECK(rows[1].detail == "group_not_found members=0 descendants=0 name=retry-raced");
+        CHECK(settings_rows_of(h, raced) == "0/0");
+        CHECK(settings_rows_of(h, "dead00000003") == "1/1");
+        CHECK(h.metrics
+                  .counter("yuzu_server_collection_settings_orphan_sweep_total",
+                           {{"trigger", "delete_retry"}, {"result", "ok"}})
+                  .value() == 1.0);
+    }
+    SECTION("a failing reap leaves the 404 and the audit rows as they are") {
+        exec_on(h, "ALTER TABLE software_collection_settings_store.settings RENAME TO "
+                   "settings_gone");
+        auto res = h.delete_group(gone);
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(res->body.find("group not found") != std::string::npos);
+        CHECK(h.rows_of(kDelete).empty());
+        CHECK(h.metrics
+                  .counter("yuzu_server_collection_settings_orphan_sweep_total",
+                           {{"trigger", "delete_retry"}, {"result", "failed"}})
+                  .value() == 1.0);
+    }
+}
+
+TEST_CASE("DELETE /management-groups/{id}: an unconfirmed delete answers outcome_unknown as before "
+          "and runs the single-group reap, which takes the rows only if the group is gone (#7274)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][7274]") {
+    AuditFirstHarness h{/*with_auth_db=*/false, /*with_orphan_owner=*/true};
+    make_root_group(h);
+    const std::string gid = make_group(h, "unknown-reap");
+    seed_settings(h, gid);
+    seed_settings(h, "dead00000003");
+
+    bool group_gone = false;
+    SECTION("the group did commit (the acknowledgement was lost): its rows are reaped") {
+        h.mgmt_bundle->set_commit_fault_for_test(
+            ManagementGroupStore::CommitFaultForTest::kReportUnconfirmedAfterCommit, {},
+            ManagementGroupStore::XactStatusFaultForTest::kSkip);
+        group_gone = true;
+    }
+    SECTION("the group is still there (the delete rolled back): its rows are kept") {
+        h.mgmt_bundle->set_commit_fault_for_test(
+            ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete, {},
+            ManagementGroupStore::XactStatusFaultForTest::kSkip);
+    }
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body["error"]["reason"] == "outcome_unknown");
+    const auto rows = h.rows_of(kDelete);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].detail == "outcome_unknown members=0 descendants=0 name=unknown-reap");
+    CHECK(settings_rows_of(h, gid) == (group_gone ? "0/0" : "1/1"));
+    CHECK(settings_rows_of(h, "dead00000003") == "1/1"); // one group, never the general pass
+    CHECK(h.metrics
+              .counter("yuzu_server_collection_settings_orphan_sweep_total",
+                       {{"trigger", "delete_retry"}, {"result", "ok"}})
+              .value() == 1.0);
 }

@@ -126,6 +126,7 @@ using namespace yuzu::certificates_linux;
 #include "certificates_discover.hpp"
 #include "protocols_action.hpp" // the `protocols` action (ADR-3010): its driver, over the three OS shells
 #include "certificates_scan.hpp" // the `scan` action: its candidate rule, readers and per-OS plan
+#include "certificates_ssh_openpgp.hpp" // the decode seam: one decoder per object kind
 #include <device_load_read.hpp> // agents/core/src: one device load reading
 #include <file_search_load.hpp> // judge_load: the limits the file search already holds
 #include <openssl/rand.h>
@@ -2276,14 +2277,25 @@ bool discover_device_busy() {
     return yuzu::shared::file_search::judge_load(0, read.reading, yuzu::shared::file_search::LoadLimits{}).busy != 0;
 }
 
-/// One slice of `discover` or of `scan`: the same driver, cursor key, load check, decode and rows, with the plan and
-/// the `source_kinds` vocabulary as the only differences. A cursor of one action is refused by the other (its query
-/// and its plan differ).
-int run_slice_action(yuzu::CommandContext& ctx, yuzu::Params params, bool scan) {
+/// One slice of `discover` or of `scan`: the same driver, cursor key, load check, decode and rows, with the plan, the
+/// `source_kinds` vocabulary and, for `scan`, the keystore password as the only differences. A cursor of one action is
+/// refused by the other (its query and its plan differ). `plugin_ctx` is the C context `init` kept: the one place a
+/// secret is read from.
+int run_slice_action(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, yuzu::Params params, bool scan) {
     namespace cd = yuzu::certificates_discover;
-    const cd::Request req = cd::parse_request([&](std::string_view name) { return std::string(params.get(name)); },
-                                              scan ? std::span<const std::string_view>(cd::kScanSourceKinds)
-                                                   : std::span<const std::string_view>(cd::kSourceKinds));
+    cd::Request req = cd::parse_request([&](std::string_view name) { return std::string(params.get(name)); },
+                                        scan ? std::span<const std::string_view>(cd::kScanSourceKinds)
+                                             : std::span<const std::string_view>(cd::kSourceKinds));
+    // The ONE keystore password of a scan: the parameter names a secret (a reference, never a value) the operator
+    // configured for this plugin, and the server delivered it with this command (ADR-3011) when the row's escalation
+    // admitted it. The pointer is agent memory, valid until execute returns and on this thread only: it is handed down
+    // as a `const char*` to the keystore readers by the plan below, never copied, stored, logged or put in a row.
+    const char* operator_password = nullptr;
+    if (scan) {
+        const std::string ref(params.get(yuzu::certificates_scan::kKeystoreSecretParam));
+        operator_password = yuzu::certificates_scan::apply_secret_ref(
+            req, ref, ref.empty() ? nullptr : yuzu_ctx_get_secret(plugin_ctx, ref.c_str()));
+    }
     const auto deadline = std::chrono::steady_clock::now() + kDiscoverActionBudget;
 
     cd::PlatformCtx platform;
@@ -2325,15 +2337,14 @@ int run_slice_action(yuzu::CommandContext& ctx, yuzu::Params params, bool scan) 
 
     cd::SliceEnv env;
     env.request = &req;
-    env.make_plan = [platform, scan] {
-        return scan ? yuzu::certificates_scan::build_scan_plan(platform) : cd::build_platform_plan(platform);
+    env.make_plan = [platform, scan, operator_password] {
+        return scan ? yuzu::certificates_scan::build_scan_plan(platform, operator_password)
+                    : cd::build_platform_plan(platform);
     };
     env.key = discover_key(); // a draw that failed at init is tried again here
     env.device_busy = [] { return discover_device_busy(); };
     env.stop = platform.stop;
-    env.decode = [](std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
-        return yuzu::certificates_x509::decode_x509(der, as_of);
-    };
+    env.decode = yuzu::certificates_ssh_openpgp::decode_object;
     return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
 }
 
@@ -2377,43 +2388,23 @@ int run_protocols_contained(yuzu::CommandContext& ctx, yuzu::Params params) noex
         "protocols");
 }
 
-/// The ONE containment of `discover` and of `scan` at the plugin ABI seam: nothing leaves `execute` through the C
-/// boundary. `run_slice_action` parses the request before the slice's own catch and `run_slice` writes its
-/// coverage, cursor and trailer rows outside the source loop's catch, so an allocation failure or a throwing
-/// output callback could otherwise cross. The recovery is itself no-throw, each step on its own: the trailer
-/// (`internal_error`, reason `action_failed`), the typed result status and a log line. If even the trailer
-/// cannot be written the call ends with exit code 1 and no row, which reads as a failure, never as an empty
-/// sweep. Exit code 1 here (as for `invalid`) means the call did not produce an answer.
-int run_slice_contained(yuzu::CommandContext& ctx, yuzu::Params params, bool scan) noexcept {
-    // `what` is e.what() of a std::exception caught by the caller (valid for the call), or null for any other throw
-    const auto recover = [&](const char* what) noexcept {
-        const auto quietly = [](auto&& step) noexcept {
-            try {
-                step();
-            } catch (...) { // NOLINT(bugprone-empty-catch): a failed recovery step leaves the exit code alone
-            }
-        };
-        quietly([&] {
+/// The containment of `discover` and of `scan` at the plugin ABI seam, under the one template all three paged
+/// actions share (certificates_contained.hpp): the trailer is `internal_error`, reason `action_failed`, and the
+/// typed result status `certificates:<action>:internal_error`. `run_slice_action` parses the request before the
+/// slice's own catch and `run_slice` writes its coverage, cursor and trailer rows outside the source loop's catch,
+/// so an allocation failure or a throwing output callback could otherwise cross the C boundary.
+int run_slice_contained(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, yuzu::Params params, bool scan) noexcept {
+    return yuzu::certificates::run_contained(
+        [&] { return run_slice_action(plugin_ctx, ctx, params, scan); },
+        [&] {
             ctx.write_output(::yuzu::shared::cert::trailer_row("internal_error", "action_failed", 0, "00000000",
                                                                 std::nullopt, false));
-        });
-        quietly([&] {
+        },
+        [&] {
             ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
                                   scan ? "certificates:scan:internal_error" : "certificates:discover:internal_error");
-        });
-        quietly([&] { // the cause of the failure, with no path and no file name in it
-            spdlog::warn("certificates: {} ended with an escaping exception (internal_error){}{}", scan ? "scan" : "discover",
-                         what != nullptr ? ": " : "", what != nullptr ? what : "");
-        });
-        return 1;
-    };
-    try {
-        return run_slice_action(ctx, params, scan);
-    } catch (const std::exception& e) {
-        return recover(e.what());
-    } catch (...) {
-        return recover(nullptr);
-    }
+        },
+        scan ? "scan" : "discover");
 }
 
 
@@ -2472,17 +2463,22 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .action      = */ "discover",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
-         "bounded content read + ordered walker over the fixed trust roots, libcrypto + the in-tree DER walk",
+         "bounded content read + ordered walker over the fixed trust roots, the machine's SSH directory and the "
+         "system OpenPGP keyrings, libcrypto + the in-tree DER walk and the in-tree SSH and OpenPGP decoders",
          nullptr},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 2,
          "SecItem keychain pages + trust settings (in-process, bounded) + security find-certificate argv "
-         "via subprocess runner (login)",
+         "via subprocess runner (login) + bounded content read of the machine's SSH directory with the in-tree "
+         "SSH decoder",
          "other users' login keychains and the user trust domain need a user session and are reported "
-         "not_attempted"},
+         "not_attempted; no system OpenPGP keyring location is read"},
         /* .windows_leg = */
-        {YUZU_SUPPORT_CONSTRAINED, 1, "CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded)",
-         "the stores of a profile whose hive is not loaded are not read and are reported not_attempted"},
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded) + bounded content read of the "
+         "machine's SSH directory under ProgramData with the in-tree SSH decoder",
+         "the stores of a profile whose hive is not loaded are not read and are reported not_attempted; no "
+         "system OpenPGP keyring location is read"},
     },
     {
         /* .action      = */ "protocols",
@@ -2515,24 +2511,32 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "bounded content read + ordered walker over fixed locations and the local users' profiles, libcrypto, "
-         "the in-tree DER walk and an in-memory SQLite image",
-         "reads files named like a certificate or keystore (16 MiB each; a name with no such extension is read "
-         "only when its first 64 KiB hold a certificate or PKCS#7 PEM block at the start of a line, a DER sequence "
-         "or a keystore magic); keystore passwords tried: none, "
-         "empty and the Java default; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported "
+         "the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image",
+         "reads files named like a certificate, keystore or SSH key file (authorized_keys, known_hosts; 16 MiB each; a name with no such "
+         "extension, or a .pub, .gpg, .pgp, .asc or .kbx name, is read only when its first 64 KiB hold a "
+         "certificate, PKCS#7 or OpenPGP public key PEM block or an SSH public key line at the start of a line, a "
+         "binary OpenPGP public keyring or GnuPG keybox header, a DER sequence or a keystore magic); each user's "
+         ".ssh and .gnupg are read by file name when root or the user's own account owns the file with one link, "
+         "and every other root reads a directory with either name by the same file names, under the same rule with "
+         "the owner of the file's own directory, so a certificate file there is not opened; "
+         "keystore passwords tried on a machine root: the secret the dispatch names by "
+         "reference (keystore_secret_ref) when one is delivered, then none, empty and the Java default, and on a "
+         "per-user profile root only none, empty and the Java default; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported "
          "unsupported, never parsed"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
-         "bounded content read + ordered walker over fixed locations, libcrypto, the in-tree DER walk and an "
-         "in-memory SQLite image",
+         "bounded content read + ordered walker over fixed locations, libcrypto, the in-tree DER walk, the in-tree "
+         "SSH and OpenPGP decoders and an in-memory SQLite image",
          "per-user profile directories are not read (not_attempted, user_dir_unmeasured); files, keystore "
-         "passwords and unsupported formats as on Linux"},
+         "passwords and unsupported formats as on Linux, and a directory named .ssh or .gnupg under a root is read "
+         "by file name under the owner rule of its own directory"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "bounded content read + ordered walker over fixed locations resolved through known folders, libcrypto, "
-         "the in-tree DER walk and an in-memory SQLite image",
+         "the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image",
          "per-user profile directories are not read (not_attempted, user_dir_unmeasured); files, keystore "
-         "passwords and unsupported formats as on Linux"},
+         "passwords and unsupported formats as on Linux, and a file in a directory named .ssh or .gnupg under a "
+         "root is refused with owner_or_link_refused, as no directory owner is known there"},
     },
     {
         /* .action      = */ "delete",
@@ -2577,12 +2581,15 @@ public:
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
     }
 
-    yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override {
+    yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
+        // Keep the C context: a secret is read through it, and `execute` is handed only a CommandContext.
+        ctx_ = ctx.raw();
         // A failed draw does not fail the plugin: list, details and delete need no key. `discover`, `scan` and `protocols`
         // retry the draw on each call and answer internal_error/key_unavailable while there is none.
         (void)discover_key();
         return {};
     }
+    // `ctx_` is left alone: a write here would race an `execute` still running on a pool thread.
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
@@ -2674,7 +2681,7 @@ public:
         }
 
         if (action == "discover" || action == "scan")
-            return run_slice_contained(ctx, params, action == "scan");
+            return run_slice_contained(ctx_, ctx, params, action == "scan");
 
         if (action == "protocols")
             return run_protocols_contained(ctx, params);
@@ -2682,6 +2689,9 @@ public:
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;
     }
+
+private:
+    YuzuPluginContext* ctx_ = nullptr; ///< the C context `init` kept, for the one secret read of `scan`
 };
 
 YUZU_PLUGIN_EXPORT(CertificatesPlugin)

@@ -142,6 +142,15 @@ struct TableFault {
 };
 
 // Real authority stack + both real stores, routes registered on an in-process sink.
+//
+// NOT covered here (#7274, plan test 9, deliberately lexical-only at this layer): the reap of a
+// deleted group's rows after a PUT through the ROUTES. This rig keeps the groups and the settings
+// in two separate databases, but the reap reads both stores' schemas in ONE database (production:
+// one pool), so an owner cannot be wired here without rebuilding the rig around a shared database.
+// The put-then-reap flow over the real stores in one database, including the unconfirmed COMMIT
+// arm, is `test_collection_settings_orphan_owner.cpp` ("a settings PUT whose group is deleted
+// before the write is cleaned up"); the routes' `deps.orphan_owner` forwarding into `api::Stores`
+// is pinned by `tests/test_collection_settings_wiring_lexical.py` (R10).
 struct RoutesRig {
     yuzu::test::RbacStorePg rbac_bundle;
     RbacStore& rbac = *rbac_bundle;

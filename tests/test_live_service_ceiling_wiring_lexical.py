@@ -21,13 +21,27 @@ TRIPWIRE, not proof. Pinned, on comment-stripped text with string contents blank
      ONE call, inside the shared `live_ceiling` lambda, which the dashboard run route calls before
      `dispatch_fn_(` and the result route calls before `responses_fn_(`;
   4. (#9219) the dashboard result route reads a stored row only for a command id whose SERVER
-     dispatch record binds the kind's plugin and action: `command_record_fn_(` (inside the
-     `record_binds` lambda) sits after the ceiling decision and before the first
-     `responses_fn_(command_id`; the primary read is gated on `primary_bound`, computed from
+     dispatch record binds the kind's plugin and action: the `decide_poll_record_bind(` call
+     (inside the `record_binds` lambda, over `command_record_fn_`) sits after the ceiling decision
+     and before the first `responses_fn_(command_id`; the primary read is gated on `primary_bound`, computed from
      `record_binds(command_id, lk->plugin, lk->action)`; the secondary read is gated on
      `record_binds(command_id2, lk->plugin2, lk->action2)`; and server.cpp wires
      `device_routes_->set_command_record_fn(` to `execution_tracker_->lookup_command_record(`
-     before `device_routes_->register_routes(`.
+     before `device_routes_->register_routes(`;
+  5. (#9163) the verdict itself is the ONE shared `decide_poll_record_bind` in
+     response_provenance.hpp (it moved there from the lambda; every clause the lambda pinned is
+     pinned there now): an unwired lookup, an empty id, a missing or empty expected plugin and an
+     empty expected action refuse; a degrade refuses and is the only thing reported; a miss, a
+     plugin mismatch, an action mismatch and a false owner predicate refuse; and `bound` is set
+     only after the last of those. The device lambda passes the owner policy
+     `RequireOwner{std::move(admits)}` (never `NoOwnerCheck`), whose predicate calls the injected
+     `record_owner_admits_fn_(*session, rec)`; it counts a degrade only when the verdict carries a
+     `degrade_reason`, and returns `verdict.bound`;
+  6. (#9163 PR 2) the result route takes the polling session after the ceiling decision and before
+     the record bind; the run route refuses a service-scoped session (`token_scope_service`
+     non-empty) before its first `dispatch_fn_(`; and server.cpp wires
+     `device_routes_->set_record_owner_admits_fn(record_owner_admits_fn)` before
+     `device_routes_->register_routes(`.
 
 The self-test mutates the real sources: a removed or commented wiring or decision, a setter moved
 after its `register_routes(`, and a dispatch inserted ahead of the first or the second decision.
@@ -46,6 +60,7 @@ SERVER = ROOT / "server/core/src/server.cpp"
 REST = ROOT / "server/core/src/rest_api_v1.cpp"
 MCP = ROOT / "server/core/src/mcp_server.cpp"
 DEVICE = ROOT / "server/core/src/device_routes.cpp"
+PROV = ROOT / "server/core/src/response_provenance.hpp"
 
 SET_CALL = r"{recv}->set_service_ceiling_fn\(\s*service_ceiling_fn\s*\)\s*;"
 
@@ -111,6 +126,16 @@ def record_wiring_problems(t: str) -> list[str]:
         return ["device_routes_->set_command_record_fn must precede device_routes_->register_routes("]
     if "execution_tracker_->lookup_command_record(" not in t[calls[0].end():reg]:
         return ["device_routes_->set_command_record_fn must be bound to execution_tracker_->lookup_command_record("]
+    # (#9163 PR 2) the ONE owner-admits closure is injected before the routes are registered: an
+    # unwired closure refuses every poll (fail closed), so a dropped line is an outage, not a leak,
+    # but a different closure would fork the owner decision.
+    owner = list(re.finditer(r"device_routes_->set_record_owner_admits_fn\(\s*record_owner_admits_fn\s*\)\s*;", t))
+    if len(owner) != 1:
+        return ["expected exactly one device_routes_->set_record_owner_admits_fn(record_owner_admits_fn); "
+                f"in server.cpp, found {len(owner)}"]
+    owner_reg = t.find("device_routes_->register_routes(", owner[0].end())
+    if owner_reg < 0 or t.find("device_routes_->register_routes(", calls[0].end()) < owner[0].start():
+        return ["device_routes_->set_record_owner_admits_fn must precede device_routes_->register_routes("]
     return []
 
 
@@ -177,10 +202,17 @@ def device_problems(src: str) -> list[str]:
                 "both the dashboard run and result routes in device_routes.cpp"]
     out: list[str] = []
     use = re.compile(r"\blive_ceiling\(\s*req,\s*res,\s*kind,\s*ceiling\s*\)")
-    dispatch = re.search(r"dispatch_fn_\(\s*lk->plugin", t[run:result])
+    dispatch = re.search(r"dispatch_fn_\(\s*\*session,\s*lk->plugin", t[run:result])
     first = use.search(t, run, result)
     if not dispatch or not first or not (first.start() < run + dispatch.start()):
         out.append("dashboard: the run route must decide the ceiling (live_ceiling) before it dispatches")
+    # (#9163 PR 2) a service-scoped session is refused, with its audit row, before the first dispatch.
+    refusal = re.search(r"if\s*\(\s*!?\s*session->token_scope_service\.empty\(\)\s*\)\s*\{[^{}]*?"
+                        r"\"service_scoped_refused\"[^{}]*?\breturn\s*;\s*\}", t[run:result], re.S)
+    if (not refusal or not dispatch or "!session->token_scope_service.empty()" not in refusal.group(0)
+            or not (refusal.start() < dispatch.start())):
+        out.append("dashboard: the run route must refuse a service-scoped session (audited "
+                   "service_scoped_refused) before it dispatches")
     read = t.find("responses_fn_(command_id", result)
     second = use.search(t, result)
     if read < 0 or not second or not (second.start() < read):
@@ -194,10 +226,10 @@ def record_problems(t: str, ceiling_at: int, read: int) -> list[str]:
     """#9219: the server's dispatch record must bind the kind's plugin AND action before any stored
     row of the id is read, and the verdict must actually gate the read."""
     out: list[str] = []
-    lookup = t.find("command_record_fn_(", max(ceiling_at, 0))
+    lookup = t.find("decide_poll_record_bind(", max(ceiling_at, 0))
     if ceiling_at < 0 or read < 0 or lookup < 0 or not (ceiling_at < lookup < read):
-        out.append("dashboard: the result route must look the command's server record up "
-                   "(command_record_fn_) after the ceiling decision and before its first stored read")
+        out.append("dashboard: the result route must decide the command's server record bind "
+                   "(decide_poll_record_bind) after the ceiling decision and before its first stored read")
     primary = re.search(r"\bprimary_bound\s*=\s*record_binds\(\s*command_id\s*,\s*lk->plugin\s*,"
                         r"\s*lk->action\s*\)", t)
     # The FIRST stored read of the route (`read`) must be the one this ternary guards.
@@ -205,12 +237,28 @@ def record_problems(t: str, ceiling_at: int, read: int) -> list[str]:
     if not primary or not gated or not (ceiling_at < primary.start() < gated.start(1) == read):
         out.append("dashboard: the primary stored read must be gated on primary_bound = "
                    "record_binds(command_id, lk->plugin, lk->action)")
-    # The verdict: a record counts only when it exists, the read did not degrade, and BOTH the plugin
-    # and the action equal the kind's.
-    if not re.search(r"return\s+rec\s*&&\s*degrade\.empty\(\)\s*&&\s*rec->plugin\s*==\s*plugin\s*&&\s*"
-                     r"rec->action\s*==\s*action\s*;", t):
-        out.append("dashboard: record_binds must require a record, a non-degraded read and BOTH the "
-                   "plugin and the action to match")
+    # The verdict is the shared helper, over the record seam, with the plugin and the action of the
+    # kind and the injected owner predicate (the helper's own clauses are pinned by helper_problems);
+    # the lambda returns its `bound` and counts a degrade only when the verdict carries one.
+    if not re.search(r"decide_poll_record_bind\(\s*command_record_fn_\s*,\s*cid\s*,\s*plugin\s*,\s*"
+                     r"action\s*,\s*yuzu::server::RequireOwner\{\s*std::move\(\s*admits\s*\)\s*\}\s*\)", t):
+        out.append("dashboard: record_binds must decide through decide_poll_record_bind("
+                   "command_record_fn_, cid, plugin, action, RequireOwner{std::move(admits)})")
+    if "NoOwnerCheck" in t:
+        out.append("dashboard: the record bind must never use NoOwnerCheck (the owner is required)")
+    if not re.search(r"admits\s*=\s*\[[^\]]*\]\s*\(\s*const\s+yuzu::server::CommandRecord&\s+rec\s*\)\s*\{\s*"
+                     r"return\s+record_owner_admits_fn_\(\s*\*session\s*,\s*rec\s*\)\s*;", t):
+        out.append("dashboard: the owner predicate must be record_owner_admits_fn_(*session, rec)")
+    # The polling session is taken after the ceiling decision and before the record bind.
+    sess = re.search(r"const\s+auto\s+session\s*=\s*auth_fn_\(\s*req\s*,\s*res\s*\)\s*;",
+                     t[max(ceiling_at, 0):])
+    if ceiling_at < 0 or not sess or ceiling_at + sess.start() > lookup:
+        out.append("dashboard: the result route must take the polling session (auth_fn_) after the "
+                   "ceiling decision and before the record bind")
+    if not re.search(r"if\s*\(\s*!\s*verdict\.degrade_reason\.empty\(\)\s*\)\s*count_live_signal\(", t):
+        out.append("dashboard: record_binds must count only a verdict that carries a degrade_reason")
+    if not re.search(r"return\s+verdict\.bound\s*;", t):
+        out.append("dashboard: record_binds must return the verdict's bound")
     secondary = re.search(r"secondary_allowed\s*&&\s*record_binds\(\s*command_id2\s*,\s*lk->plugin2\s*,"
                           r"\s*lk->action2\s*\)\s*\)\s*\{\s*rows2\s*=\s*responses_fn_\(\s*command_id2", t)
     if not secondary:
@@ -219,14 +267,70 @@ def record_problems(t: str, ceiling_at: int, read: int) -> list[str]:
     return out
 
 
-def self_test(server: str, rest: str, mcp: str, device: str) -> list[str]:
+# The clauses of the shared verdict, each a (description, pattern) over the comment-stripped helper
+# body. Every one is a fail-closed refusal or the single place `bound` is set.
+HELPER_CLAUSES = (
+    ("an empty id, a malformed id or an unwired lookup refuses",
+     r"if\s*\(\s*command_id\.empty\(\)\s*\|\|\s*!command_id_chars_ok\(\s*command_id\s*\)\s*\|\|"
+     r"\s*!lookup\s*\)\s*return\s+out\s*;"),
+    ("a RequireOwner policy with an unwired predicate refuses",
+     r"if\s*\(\s*require\s*!=\s*nullptr\s*&&\s*!require->fn\s*\)\s*return\s+out\s*;"),
+    ("a missing or empty expected plugin refuses",
+     r"if\s*\(\s*!expected_plugin\s*\|\|\s*expected_plugin->empty\(\)\s*\)\s*return\s+out\s*;"),
+    ("an empty expected action refuses",
+     r"if\s*\(\s*expected_action\s*&&\s*expected_action->empty\(\)\s*\)\s*return\s+out\s*;"),
+    ("a degrade reports its reason and refuses, even with a record returned",
+     r"if\s*\(\s*!degrade\.empty\(\)\s*\)\s*\{\s*out\.degrade_reason\s*=\s*std::move\(degrade\)\s*;"
+     r"\s*return\s+out\s*;\s*\}"),
+    ("a miss refuses", r"if\s*\(\s*!rec\s*\)\s*return\s+out\s*;"),
+    ("a plugin mismatch refuses",
+     r"if\s*\(\s*rec->plugin\s*!=\s*\*expected_plugin\s*\)\s*return\s+out\s*;"),
+    ("an action mismatch refuses",
+     r"if\s*\(\s*expected_action\s*&&\s*rec->action\s*!=\s*\*expected_action\s*\)\s*return\s+out\s*;"),
+    ("a RequireOwner predicate that returns false refuses",
+     r"if\s*\(\s*require\s*!=\s*nullptr\s*&&\s*!require->fn\(\s*\*rec\s*\)\s*\)\s*return\s+out\s*;"),
+    ("bound is set only after the owner check",
+     r"require->fn\(\s*\*rec\s*\)\s*\)\s*return\s+out\s*;\s*out\.bound\s*=\s*true\s*;\s*return\s+out\s*;"),
+)
+
+
+def helper_problems(src: str) -> list[str]:
+    """#9163: decide_poll_record_bind in response_provenance.hpp is the ONE verdict; every refusal
+    clause the dashboard lambda used to carry must still be in it, in order, with `bound` set once."""
+    t = lexh.live_text(src)
+    start = t.find("decide_poll_record_bind(")
+    if start < 0:
+        return ["response_provenance.hpp must define decide_poll_record_bind("]
+    brace = t.find("{", t.find("OwnerPolicy& owner)", start))
+    if brace < 0:
+        return ["response_provenance.hpp: cannot find the body of decide_poll_record_bind"]
+    body = _brace_body(t, brace)
+    out: list[str] = []
+    last = -1
+    for what, pat in HELPER_CLAUSES:
+        m = re.search(pat, body)
+        if not m:
+            out.append(f"decide_poll_record_bind: {what} (clause missing or changed)")
+            continue
+        if m.start() < last:
+            out.append(f"decide_poll_record_bind: {what} (clause out of order)")
+        last = max(last, m.start())
+    if len(re.findall(r"out\.bound\s*=\s*true", body)) != 1:
+        out.append("decide_poll_record_bind: `bound` must be set to true in exactly one place")
+    if re.search(r"out\.bound\s*=\s*(?!true\b)\S", body):
+        out.append("decide_poll_record_bind: `bound` must never be assigned anything but true")
+    return out
+
+
+def self_test(server: str, rest: str, mcp: str, device: str, prov: str) -> list[str]:
     errs: list[str] = []
 
     def expect_fail(name: str, fn, text: str) -> None:
         if not fn(text):
             errs.append(f"self-test: {name} was not reported")
 
-    if server_problems(server) or rest_problems(rest) or mcp_problems(mcp) or device_problems(device):
+    if (server_problems(server) or rest_problems(rest) or mcp_problems(mcp) or device_problems(device) or
+            helper_problems(prov)):
         errs.append("self-test: the real sources were already reported")
     for recv in ("rest_api_v1_", "mcp_server_", "device_routes_"):
         needle = f"{recv}->set_service_ceiling_fn(service_ceiling_fn)"
@@ -287,14 +391,14 @@ def self_test(server: str, rest: str, mcp: str, device: str) -> list[str]:
     expect_fail("a dashboard result route without the decision", device_problems,
                 replace_nth(device, call, "(void)0;", 1))
     expect_fail("a dashboard dispatch ahead of the run decision", device_problems,
-                replace_nth(device, call, "dispatch_fn_(lk->plugin, lk->action, {}, \"\", {}); " + call, 0))
+                replace_nth(device, call, "dispatch_fn_(*session, lk->plugin, lk->action, {}, \"\", {}); " + call, 0))
     expect_fail("a dashboard stored read ahead of the result decision", device_problems,
                 replace_nth(device, call, "responses_fn_(command_id, id); " + call, 1))
     # #9219: the dispatch-record check on the result route.
     primary = "record_binds(command_id, lk->plugin, lk->action)"
     secondary = "record_binds(command_id2, lk->plugin2, lk->action2)"
-    for needle in (primary, secondary, "command_record_fn_(cid, &degrade)", "rec->action == action",
-                   "rec->plugin == plugin", "rec && degrade.empty()"):
+    for needle in (primary, secondary, "decide_poll_record_bind(\n                command_record_fn_, cid, plugin, action,\n                yuzu::server::RequireOwner{std::move(admits)})",
+                   "if (!verdict.degrade_reason.empty())", "return verdict.bound;"):
         if needle not in device:
             errs.append(f"self-test: {needle} is not in the dashboard source")
             return errs
@@ -303,13 +407,65 @@ def self_test(server: str, rest: str, mcp: str, device: str) -> list[str]:
     expect_fail("a dashboard record check removed from the secondary read", device_problems,
                 device.replace(secondary, "true", 1))
     expect_fail("a dashboard record lookup removed", device_problems,
-                device.replace("command_record_fn_(cid, &degrade)", "std::optional<CommandRecord>{}", 1))
-    expect_fail("a dashboard record verdict that ignores the action", device_problems,
-                device.replace("rec->action == action", "true", 1))
-    expect_fail("a dashboard record verdict that ignores the plugin", device_problems,
-                device.replace("rec->plugin == plugin", "true", 1))
-    expect_fail("a dashboard record verdict that ignores a degraded read", device_problems,
-                device.replace("rec && degrade.empty()", "rec && true", 1))
+                device.replace("decide_poll_record_bind(", "decide_other_bind(", 1))
+    expect_fail("a dashboard record verdict that is always bound", device_problems,
+                device.replace("return verdict.bound;", "return true;", 1))
+    expect_fail("a dashboard record bind that stops checking the owner",
+                device_problems,
+                device.replace("yuzu::server::RequireOwner{std::move(admits)})",
+                               "yuzu::server::NoOwnerCheck{})", 1))
+    # The ban on NoOwnerCheck is independent of the RequireOwner clause: keep the real bind and add
+    # the weaker policy beside it (QE-P2 observation).
+    expect_fail("a NoOwnerCheck named beside the real owner bind", device_problems,
+                device.replace("yuzu::server::RequireOwner{std::move(admits)})",
+                               "yuzu::server::RequireOwner{std::move(admits)}); "
+                               "(void)yuzu::server::NoOwnerCheck{}", 1))
+    expect_fail("a dashboard owner predicate that admits everyone", device_problems,
+                device.replace("return record_owner_admits_fn_(*session, rec);", "return true;", 1))
+    expect_fail("a dashboard owner predicate that reads no session", device_problems,
+                device.replace("return record_owner_admits_fn_(*session, rec);",
+                               "return record_owner_admits_fn_({}, rec);", 1))
+    sess_stmt = "const auto session = auth_fn_(req, res);\n        if (!session) return;\n"
+    if sess_stmt not in device:
+        errs.append("self-test: the result route's session statement is not in the dashboard source")
+    else:
+        expect_fail("a dashboard result route that takes no session", device_problems,
+                    device.replace(sess_stmt, "", 1))
+    expect_fail("a dashboard run route that no longer refuses a service-scoped session",
+                device_problems,
+                device.replace("if (!session->token_scope_service.empty()) {\n"
+                               "            (void)detail::emit_behavioral_audit(audit_fn_, req, res, lk->audit_action",
+                               "if (false) {\n"
+                               "            (void)detail::emit_behavioral_audit(audit_fn_, req, res, lk->audit_action", 1))
+    expect_fail("a dashboard run refusal that no longer audits", device_problems,
+                device.replace('"service_scoped_refused"', '"refused"', 1))
+    expect_fail("a dashboard record bind that counts every verdict", device_problems,
+                device.replace("if (!verdict.degrade_reason.empty())", "if (true)", 1))
+    # The shared verdict: each clause is mutated away (a refusal turned into a no-op), the real
+    # helper is clean, and `bound` assigned unconditionally is caught.
+    if helper_problems(prov):
+        errs.append("self-test: the real response_provenance.hpp was already reported")
+    for what, pat in HELPER_CLAUSES[:-1]:
+        m = re.search(pat, lexh.live_text(prov))
+        if not m:
+            errs.append(f"self-test: helper clause not found in the real source: {what}")
+            continue
+        # Mutate on the raw text: find the first line-tail return of that clause by re-matching the
+        # clause on the raw source, then turn its `return out;` into a no-op.
+        raw = re.search(pat, prov)
+        if not raw:
+            errs.append(f"self-test: helper clause not found in the raw source: {what}")
+            continue
+        clause = raw.group(0)
+        mutated = clause.replace("return out;", "(void)0;", 1)
+        expect_fail(f"a helper clause removed ({what})", helper_problems,
+                    prov[:raw.start()] + mutated + prov[raw.end():])
+    expect_fail("a helper whose owner policy gained a default argument", helper_problems,
+                prov.replace("const OwnerPolicy& owner)", "const OwnerPolicy& owner = {})", 1))
+    expect_fail("a helper that sets bound without the owner check", helper_problems,
+                prov.replace("out.bound = true;", "out.bound = true; out.bound = true;", 1))
+    expect_fail("a helper that binds by default", helper_problems,
+                prov.replace("PollBindVerdict out;\n", "PollBindVerdict out; out.bound = true;\n", 1))
     ignored = re.sub(r"primary_bound\s*\?\s*(responses_fn_\(command_id, id\))\s*:\s*"
                      r"std::vector<DexAgentResponse>\{\}", r"\1", device, count=1)
     if ignored == device:
@@ -333,16 +489,34 @@ def self_test(server: str, rest: str, mcp: str, device: str) -> list[str]:
     else:
         expect_fail("a removed record wiring", server_problems,
                     server.replace(setter, "(void)(", 1))
-        expect_fail("a record wiring bound to another lookup", server_problems,
-                    server.replace("execution_tracker_->lookup_command_record(",
-                                   "execution_tracker_->other_lookup(", 1))
         at = server.find(setter)
+        # The tracker read the DEVICE setter calls (the shared Echo/hardware lookup is declared
+        # earlier in server.cpp, so mutate the first occurrence AFTER this setter, not the first).
+        lk_at = server.find("execution_tracker_->lookup_command_record(", at)
+        expect_fail("a record wiring bound to another lookup", server_problems,
+                    server[:lk_at] + "execution_tracker_->other_lookup(" +
+                    server[lk_at + len("execution_tracker_->lookup_command_record("):])
         reg_at = server.find("device_routes_->register_routes(", at)
         reg_end = server.find(";", reg_at)
         # Move the whole setter statement (it ends at the first `});` after it) after register_routes.
         stmt_end = server.find("});", at) + 3
         moved = server[:at] + server[stmt_end:reg_end + 1] + " " + server[at:stmt_end] + server[reg_end + 1:]
         expect_fail("a record wiring moved after register_routes", server_problems, moved)
+    owner_setter = "device_routes_->set_record_owner_admits_fn(record_owner_admits_fn);"
+    if owner_setter not in server:
+        errs.append("self-test: the owner-admits wiring is not in server.cpp")
+    else:
+        expect_fail("a removed owner-admits wiring", server_problems,
+                    server.replace(owner_setter, "(void)0;", 1))
+        expect_fail("an owner-admits wiring bound to another closure", server_problems,
+                    server.replace(owner_setter,
+                                   "device_routes_->set_record_owner_admits_fn(other_fn);", 1))
+        o_at = server.find(owner_setter)
+        o_reg = server.find("device_routes_->register_routes(", o_at)
+        o_reg_end = server.find(";", o_reg)
+        expect_fail("an owner-admits wiring moved after register_routes", server_problems,
+                    server[:o_at] + server[o_at + len(owner_setter):o_reg_end + 1] + " " + owner_setter +
+                    server[o_reg_end + 1:])
     metrics_setter = "device_routes_->set_metrics(&metrics_)"
     if metrics_setter not in server:
         errs.append("self-test: the dashboard metrics wiring is not in server.cpp")
@@ -364,8 +538,9 @@ def main() -> int:
     rest = REST.read_text(encoding="utf-8")
     mcp = MCP.read_text(encoding="utf-8")
     device = DEVICE.read_text(encoding="utf-8")
-    errs = (self_test(server, rest, mcp, device) + server_problems(server) + rest_problems(rest) +
-            mcp_problems(mcp) + device_problems(device))
+    prov = PROV.read_text(encoding="utf-8")
+    errs = (self_test(server, rest, mcp, device, prov) + server_problems(server) + rest_problems(rest) +
+            mcp_problems(mcp) + device_problems(device) + helper_problems(prov))
     for e in errs:
         print(f"FAIL: {e}", file=sys.stderr)
     if not errs:

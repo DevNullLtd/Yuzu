@@ -40,6 +40,7 @@
 #include "certificate_inventory_store.hpp"
 #include "enrollment_token_rejection.hpp"
 #include "event_bus.hpp"
+#include "execution_scope_rules.hpp" // #9163: the record owner stamp and ExecutionOwnerKey::owns
 #include "execution_tracker.hpp"
 #include "gateway_mgmt_stub_pool.hpp" // #4672: build_gateway_forward_terminal_failure
 #include "gateway_service_impl.hpp"
@@ -268,6 +269,71 @@ TEST_CASE("record_command_dispatch: an empty execution_id never erases a recorde
     REQUIRE(by_exec->size() == 1);
     CHECK((*by_exec)[0].execution_id == "exec-42");
     CHECK((*by_exec)[0].plugin == "echo");
+}
+
+// #9163: the wrapper threads the dispatch owner to the record, the owner stamped the way
+// `ServerImpl::derive_dispatch_caller` stamps it (`stamp_record_owner`, #9703)
+// binds a poll only for the session that dispatched, and a different owner on the same id changes
+// nothing.
+TEST_CASE("record_command_dispatch: the owner is recorded, binds only its own session, and a "
+          "conflicting owner leaves the record unchanged (#9163)",
+          "[pg][agent_service][executions][owner_key]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+
+    yuzu::server::auth::Session mina;
+    mina.username = "mina";
+    yuzu::server::auth::Session carol;
+    carol.username = "carol";
+    yuzu::server::auth::Session svc_token; // a service-scoped token minted by mina
+    svc_token.username = "mina";
+    svc_token.token_scope_service = "A";
+    const auto stamp = [](const yuzu::server::auth::Session& s) {
+        yuzu::server::DispatchCaller c;
+        yuzu::server::stamp_record_owner(c, s);
+        return c.record_owner;
+    };
+
+    SECTION("an operator dispatch records the owner and only that operator owns the record") {
+        h.svc.record_command_dispatch("echo-own-1", "echo", "sql", "exec-1", nullptr, stamp(mina));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-1");
+        REQUIRE(rec.has_value());
+        CHECK(rec->plugin == "echo");
+        CHECK(rec->action == "sql");
+        CHECK(rec->execution_id == "exec-1");
+        CHECK(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(carol).owns(*rec));
+        // The minting account's service-scoped token owns nothing, even for its minter's record.
+        CHECK_FALSE(yuzu::server::execution_owner_key(svc_token).owns(*rec));
+    }
+    SECTION("a service-scoped session stamps an empty owner: the record is owned by nobody") {
+        CHECK(stamp(svc_token).empty());
+        h.svc.record_command_dispatch("echo-own-2", "echo", "sql", "exec-1", nullptr,
+                                      stamp(svc_token));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-2");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key.empty());
+        CHECK_FALSE(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(svc_token).owns(*rec));
+    }
+    SECTION("a dispatch with no owner argument records an empty owner") {
+        h.svc.record_command_dispatch("echo-own-3", "echo", "sql", "exec-1");
+        const auto rec = ts.tracker->lookup_command_record("echo-own-3");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key.empty());
+        CHECK_FALSE(yuzu::server::execution_owner_key(mina).owns(*rec));
+    }
+    SECTION("a second dispatch of the same id by another operator changes nothing") {
+        h.svc.record_command_dispatch("echo-own-4", "echo", "sql", "exec-1", nullptr, stamp(mina));
+        h.svc.record_command_dispatch("echo-own-4", "echo", "sql", "exec-2", nullptr, stamp(carol));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-4");
+        REQUIRE(rec.has_value());
+        CHECK(rec->execution_id == "exec-1");
+        CHECK(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(carol).owns(*rec));
+    }
 }
 
 // ── process_gateway_response: per-status branches ──────────────────────────

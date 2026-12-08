@@ -4,8 +4,9 @@
  * interaction_parsers.hpp — pure parse helpers for the interaction plugin:
  * decoding the sentinel-wrapped `osascript` output of a try/on-error
  * `display dialog` (macOS message_box) into a structured dialog outcome,
- * plus the POSIX zenity and Windows PowerShell dialog-capture exit-code/
- * runner-state classification used by the input/survey legs on every OS.
+ * the POSIX zenity dialog-capture exit-code/runner-state classification used
+ * by the input/survey legs, the Windows notification's answer, and the
+ * do-not-disturb rule every OS shares.
  *
  * Header-only and OS-free so the parsing is unit-tested on every host
  * (test_interaction_parsers.cpp — the licensing_parsers.hpp pattern); the
@@ -21,9 +22,12 @@
  * "user canceled", decodes to `cancel`; every other error is not_reachable.
  */
 
+#include <charconv>
+#include <cstdint>
 #include <format>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace yuzu::interaction {
@@ -141,32 +145,34 @@ enum class PosixCaptureOutcome { runner_failure, cancelled, real_output };
     return PosixCaptureOutcome::real_output;
 }
 
-/// The (output line, return code, is_failure) decision for the Windows
-/// input/survey PowerShell dialog legs, extracted here so it is
-/// unit-testable without a subprocess (the classify_input_capture pattern).
-/// Consolidates the three checks these sites must run, in order, before ever
-/// parsing PowerShell's stdout as a real dialog outcome: did the process
-/// launch at all (tool_ran), did it hit the deadline (timed_out), and --
-/// the gap this closes -- did it exit non-zero (a ShowDialog()/InputBox()
-/// exception under a non-interactive session, whose error text never
-/// reaches output since merge_stderr defaults false). Any of the three is a
-/// genuine runner/tool failure, never a fabricated cancel or an
-/// empty-but-"successful" response.
-struct WindowsDialogDecision {
+/// What the Windows notification leg answers, from whether the shell accepted the icon: an icon
+/// that was never added shows nothing, so it is never reported as shown.
+struct NotifyDecision {
     std::string output_line;
     int rc = 0;
-    bool is_failure = false;
+    bool unavailable = false; ///< also report the typed status UNAVAILABLE
 };
 
-[[nodiscard]] inline WindowsDialogDecision classify_windows_dialog_capture(
-    bool tool_ran, bool timed_out, int exit_code) {
-    if (!tool_ran)
-        return {"status|error|failed to launch PowerShell", 1, true};
-    if (timed_out)
-        return {"status|unavailable|PowerShell dialog timed out", 1, true};
-    if (exit_code != 0)
-        return {"status|unavailable|PowerShell dialog exited with an error", 1, true};
-    return {{}, 0, false};
+[[nodiscard]] inline NotifyDecision classify_notify_add(bool added) {
+    if (added)
+        return {"status|ok", 0, false};
+    return {"status|error|notification could not be shown", 1, true};
+}
+
+/// Whether do-not-disturb is on, from the two stored values and the time in seconds since the
+/// epoch. Read from storage on every call, so a toggle made in the daemon reaches a running helper.
+/// `enabled` is on only when it is exactly "true". `expires_at` empty or 0 means no expiry; a
+/// value that is not a number is read as 0, as the plugin always has (it stays on).
+[[nodiscard]] inline bool dnd_active(std::string_view enabled, std::string_view expires_at,
+                                     std::int64_t now) {
+    if (enabled != "true")
+        return false;
+    std::int64_t expires = 0;
+    const auto [end, ec] = std::from_chars(expires_at.data(), expires_at.data() + expires_at.size(),
+                                           expires);
+    if (ec != std::errc{} || end != expires_at.data() + expires_at.size())
+        expires = 0;
+    return expires <= 0 || now < expires;
 }
 
 } // namespace yuzu::interaction

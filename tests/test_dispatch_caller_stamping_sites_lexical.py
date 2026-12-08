@@ -158,6 +158,9 @@ EXPECTED: list[Row] = [
         "background engines and legacy callers dispatch as SYSTEM (command_dispatch_fn): .system = true, no operator session exists"),
     Row(SRC + "server.cpp", "start_web_server/guardian_push_fn_", "system", U, 1,
         "__guard__.push_rules guardian push (system_reserved): .system = true, no operator session exists"),
+    Row(SRC + "server.cpp", "derive_live_dispatch_caller", "system", U, 1,
+        "DEX perf + device live cards (#9703): the SAME .system = true authorization as command_dispatch_fn, plus the record owner only; "
+        "authorization unchanged from command_dispatch_fn (no principal, no ceiling field), the owner added; a service-scoped session stamps an EMPTY owner, so its polls bind to nothing"),
 ]
 
 

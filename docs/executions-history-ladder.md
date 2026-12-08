@@ -19,7 +19,78 @@ action are first-writer-wins: a repeated write for the same command id never
 changes either, and an empty action is stored as `''` (unknown; also what a row
 written before migration 12 reads back as), which can never satisfy a binding to
 a named action. `resolve_response_provenance` still decides the stored label
-from the plugin alone. `ExecutionTracker::record_command_dispatch` /
+from the plugin alone.
+
+The record also carries the OWNER (#9163, migration 13, `owner_key TEXT NOT NULL DEFAULT ''`): the
+opaque `execution_owner_key` of the operator session that dispatched the command. For a normal
+session that key is the session's username; it is empty for a service-scoped session and for an
+empty username. Like the plugin and the action, the owner is first-writer-wins (it is left out of the
+upsert's `DO UPDATE SET`), and an incoming empty owner never erases a stored one. One helper writes
+it, `stamp_record_owner` (`execution_scope_rules.hpp`, through `record_owner_of(execution_owner_key(session))`),
+and it is called from two sanctioned derivations in `server.cpp`. `ServerImpl::derive_dispatch_caller`
+(a dispatch made through it, for example `/api/command`, records its operator) and
+`ServerImpl::derive_live_dispatch_caller` (#9703: the caller of the DEX perf and process-perf panels and
+the device live cards, which stays system-authorized exactly as the shared `command_dispatch_fn` is and
+takes only the owner from the session, so the dispatch authorization identity is system while the record
+names the operator; the operator-named evidence rows, `dex.device.perf.query`, `dex.device.procperf.query`
+and `device.live.<kind>`, name the session account). Every other caller records `''`: the shared `command_dispatch_fn` (the policy evaluator,
+preflight and REST), the scheduler and the other stored-username
+callers (`caller_for_stored_username`), the outbox replay, deployments, the bundle steps, and the REST
+v1 operator-session caller (`caller_from_session` in `rest_api_v1.cpp`). A record whose
+owner is `''` owns nothing: `ExecutionOwnerKey::owns(const CommandRecord&)` is false for it, so it never
+renders to a poll that binds an owner. `record_owner` is read at one place, the record call in
+`build_classified_command`, and is never an authorization input.
+
+Owner conflict. When the id is already recorded with a non-empty owner and the incoming owner is
+non-empty and different, the upsert changes nothing (not `created_at`, not `execution_id`) and the
+call returns false with `owner_conflict` set. That is not a store degrade:
+`AgentServiceImpl::record_command_dispatch` does not trip the per-loop `DispatchRecordLatch`, does not
+count it in `yuzu_exec_correlation_write_degrade_total`, and "check PostgreSQL health first" does not
+apply to it. It still marks the NEW execution id's correlation lost and counts the unrecorded dispatch.
+Its replies are NOT stored `~unverified`: the FIRST record still exists, so a reply attaches to the
+first record's plugin and execution id. Only the new execution's silent targets read `unknown`
+(`mark_correlation_lost`), and the unrecorded count widens the outbox redelivery horizon. The tracker
+logs it at ERROR, throttled, naming the command id and never the owner. There is no new metric. The conflict is
+unreachable today (ids are server-minted 128-bit random values, and the only latched fan-out, the
+Guardian rule push, records an empty owner); the guard is defence in depth. The dispatch itself is not
+stopped. A same-owner re-record refreshes `created_at` and `lookup_command_record` has no age
+predicate, so the 24 hour reap window is the intended minimum retention of the row, not an expiry of
+the ownership it names (the reap is also capped per pass, so a row can outlive 24 hours).
+
+Which polls bind the record. The Echo tree result polls (`/result`, `/device-net`,
+`/capture-sources/load`) bind plugin `echo`, the action their own card dispatched and the owner; the
+Hardware Actions poll (`/fragments/hardware/ci/result`) binds the plugin its command id derives and the
+owner (no fixed action: the operator chose it). Both decide through the one `decide_poll_record_bind`
+(`response_provenance.hpp`). A miss, a mismatch and an owner refusal render exactly as a command with
+no rows yet and are never counted; a lookup degrade is counted in
+`yuzu_server_poll_record_lookup_degraded_total{surface,reason}`. The DEX perf and process-perf polls
+(`/fragments/dex/device/perf`, `/fragments/dex/device/procperf`) bind plugin `echo`, action `sql` and the
+owner through the same helper, closure and counter, on the surface `dex_perf`. The device live cards
+(`/fragments/device/live/result`, for the primary and the second, connections, command id) bind the
+kind's plugin and action and the owner through the same helper and closure, and count a degrade on the
+existing `yuzu_server_live_result_record_lookup_degraded_total{reason}`, not on the poll counter. The
+Hardware Actions `__sync__-` poll is a fixed system command and stays unbound. The run steps of the DEX
+perf and process-perf panels and of the device live cards refuse a service-scoped session before
+dispatching (it has an empty key, so it could never read the result back), with a note and one `failure`
+audit row, `detail` `service_scoped_refused`.
+
+What the binding is not. It is a display bind on those polls and cards, applied whether RBAC is on or
+off (the key is the plain session username, stamped independent of RBAC; a service-scoped session has
+an empty key and sees nothing). It is not an authorization control and not row confidentiality: the
+same stored rows remain readable by command id through the generic response readers
+(`GET /api/v1/responses/{id}[/aggregate|/export]`, the legacy `/api/responses/*` routes,
+`/fragments/results` and the MCP `query_responses` tool), which are gated by `Response:Read`, agent
+visibility and audit and not by the owner. A poll now depends on the record write: a command whose
+record was not written, or was dispatched by an older build with an empty owner, never renders for
+anyone and its card ends in the timeout note. Diagnose in this order:
+`yuzu_exec_correlation_write_degrade_total`, then
+`yuzu_server_poll_record_lookup_degraded_total{surface,reason}` (for the device live cards,
+`yuzu_server_live_result_record_lookup_degraded_total{reason}`), then PostgreSQL pool health. On
+Hardware Actions an unbound poll reaches the timeout and the existing `hardware.action.result`
+`phase=4` row is written, indistinguishable from a slow action; on Echo, the DEX polls and the device
+cards a refused or unbound poll writes no audit row.
+
+`ExecutionTracker::record_command_dispatch` /
 `::lookup_command_record` are the store's write/read entry points;
 `AgentServiceImpl::record_command_dispatch` / `::resolve_response_provenance`
 are the corresponding `AgentServiceImpl`-side wrappers, with
@@ -99,10 +170,12 @@ A failed write has its own counter, `yuzu_exec_correlation_write_degrade_total`,
 reap counters above, and the alert `YuzuDispatchRecordWriteFailing` fires on a sustained rate. A write
 skipped by a tripped per-loop latch (next paragraph) counts there too, so one real write attempt in an
 outage push yields one degrade per target.
+A refusal because the id is already recorded for a different operator is not counted there (see the owner
+conflict paragraph above).
 
 The dispatch-time write also advances `execution_tracker.dispatch_seq` (#3678), the sequence the WS-3
 command outbox measures its redelivery horizon on (`common/include/yuzu/command_replay_horizon.hpp`).
-A dispatch whose record is NOT written (a failed write, a latch skip) is still sent and still takes an
+A dispatch whose record is NOT written (a failed write, a latch skip, an owner-conflict refusal) is still sent and still takes an
 agent dedup-ring slot, so `AgentServiceImpl::record_command_dispatch` counts it into the process-local
 `ExecutionTracker::note_unrecorded_dispatch`. `current_dispatch_position()` returns that count beside the
 shared value, never summed into it (they are on different scales). Only the process that fails to write
@@ -293,7 +366,7 @@ notice, and
 `yuzu_server_forensics_tier_withheld_total{reason}` counts it (see `docs/observability-conventions.md`).
 The plugin set comes from the capability catalogue
 (`forensics_plugin_set.hpp`: every plugin with a row on the `Forensics` securable, plus every plugin whose row carries the
-stored-row flag, today `file_search` and `certificates`), never a hand-kept list, and boot refuses an empty set; it also carries the
+stored-row flag, today `file_search`, `interaction` and `certificates`), never a hand-kept list, and boot refuses an empty set; it also carries the
 `~unverified` provenance sentinel (below). Only a global `Forensics:Read` admits a row: there is no scoped
 (management-group) read tier on the stored-response reads, and a hand-authored scoped grant reads nothing from
 them (the per-device application-usage read is a separate data set with its own scoped gate). Only `plugin` is

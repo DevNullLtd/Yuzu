@@ -98,7 +98,7 @@ inline constexpr std::array<std::string_view, 1> kScanSourceKinds = {"file"};
 /// is a defect (tests/unit/test_certificates_discover*.cpp pin each shell's reasons to the table).
 inline constexpr std::array<std::string_view, 5> kCoverageStates = {"complete", "partial", "inaccessible",
                                                                     "unsupported", "not_attempted"};
-inline constexpr std::array<std::string_view, 30> kCoverageReasons = {
+inline constexpr std::array<std::string_view, 31> kCoverageReasons = {
     "absent",
     "permission_denied",
     "root_is_link",
@@ -129,6 +129,7 @@ inline constexpr std::array<std::string_view, 30> kCoverageReasons = {
     "kdf_over_bound",
     "user_dir_unmeasured",
     "legacy_cipher_unavailable",
+    "owner_or_link_refused",
 };
 
 [[nodiscard]] constexpr bool known_reason(std::string_view r) noexcept {
@@ -152,6 +153,7 @@ struct SourceStatus {
 /// sits, and the position from which a re-read yields it first.
 struct Item {
     std::string id;
+    sc::Kind kind{sc::Kind::x509}; ///< the decoder of the object's bytes
     std::vector<unsigned char> bytes;
     std::uint64_t der_len = 0;
     bool over_object_bound = false;
@@ -521,8 +523,9 @@ inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optio
 //
 // The unit of one read is ONE FILE: the walk resumes from `position`, stops at the first file that yields an
 // object, and the chunk is that file's objects. The position the driver stores is `<fs1 walker token>|<blocks
-// already delivered>|<file stamp>`: a resume inside a file re-reads it, drops the delivered blocks, and
-// restarts from block 0 (restarted) when the file's stamp moved. A directory is listed whole, at most the
+// already delivered>|<file stamp>|<objects the file gave>`: a resume inside a file re-reads it, drops the delivered
+// blocks, and restarts from block 0 (restarted) when the file's stamp moved or when the file gives another number
+// of objects than the delivered blocks came from. A directory is listed whole, at most the
 // walker's default (WalkLimits::max_dir_entries): one over it is skipped whole and reported `partial` with
 // `walk_budget`, and its entries are not read. Paged listing (fs_walk.hpp, PAGED DIRECTORIES) is not used until
 // #9314 lands. Between two slices the walk resumes above the last file it delivered, by name: an entry created
@@ -545,6 +548,7 @@ inline constexpr std::size_t kMaxCertsPerContainer = 4096;
 /// One certificate found in a file: its exact bytes, where its block starts, and its properties.
 struct FileObject {
     std::vector<unsigned char> der;
+    sc::Kind kind{sc::Kind::x509}; ///< which decoder reads `der`
     /// Where the object's bytes start in its file: 0 unless a reader knows better. Empty: the object has no offset
     /// in the file (it came out of a decrypted safe or a database image), and its row shows `-`.
     std::optional<std::uint64_t> offset{0};
@@ -555,6 +559,9 @@ struct FileObject {
     std::vector<sc::Prop> props;
     std::string alias{};                      ///< the container's own name for it (a keystore alias); empty for a file
     std::string key_association = "unknown";  ///< `present`, `none` or `unknown`: the container's own answer, no key is opened
+    /// The object is delivered only from a read that covered the file to its end: a decoder that proves a file holds
+    /// no secret packet can prove it only over the bytes it was given, so a cut read delivers none of these.
+    bool needs_whole_file{false};
 };
 
 struct ParsedFile {
@@ -609,6 +616,16 @@ enum class Admit {
     unsupported, ///< a format recognised by name and never read: one `unsupported|format_unsupported` gap
 };
 
+/// What a root reads in a per-user key directory (`.ssh`, `.gnupg`) that it meets below itself: the file names it opens, how
+/// it parses them, and which file's presence says a key is associated with an object. Such a file is opened by NAME only
+/// (never by the root's own candidate rule and never sniffed) and is parsed only when the stamp of the read that delivered
+/// its bytes says root or the owner of the file's CONTAINING directory, and one hard link (ADR-0070 D8).
+struct KeyDirRule {
+    std::function<Admit(const std::string& name)> admit;
+    FileParser parse;
+    std::function<std::string(const std::string& name)> key_sibling{};
+};
+
 struct FileRoot {
     std::string id;
     std::string kind;
@@ -625,6 +642,26 @@ struct FileRoot {
     /// every chunk call opens the file again by path, so only the bytes of one call rest on a single handle.
     /// Keyed on how the bytes were assembled, never on size. Off for discover, whose behaviour is unchanged.
     bool verify_multi_chunk = false;
+    /// ADR-0070 D8, for the per-user key directories: a file of this root is parsed only when the stamp of the read that
+    /// delivered its bytes says root (uid 0) or this owner, AND one hard link; an absent owner or link count refuses.
+    /// Empty: no rule. The check gates the PARSE, not the read: the bytes of a refused file's read sit in a buffer the
+    /// wipe guard zeroes and are never parsed, and nothing of the file reaches a row.
+    std::optional<std::uint64_t> owner{};
+    /// Names the file whose presence beside a file's objects says a key is associated with them (`X.pub` names `X`), or
+    /// empty for none. Answered from ONE directory listing: no open, no stat and no read of the named file.
+    std::function<std::string(const std::string& name)> key_sibling{};
+    /// OPTIONAL: true for a directory below the root that another root of the plan reads, so this root never opens its
+    /// files (a file is read by ONE source). Asked with the directory's path from the root (`/` separated, empty for the
+    /// root itself) before `admit` judges a file's name, so a skipped directory's files are neither opened, sniffed nor
+    /// read. Empty: none.
+    std::function<bool(std::string_view dir_below_root)> skip_dir{};
+    /// OPTIONAL, for a root with no `admit` rule of its own: the rule of a per-user key directory below it. Asked with a
+    /// file's directory (as for skip_dir) after skip_dir; a non-null answer means the directory is a key directory or sits
+    /// in one, and the file is admitted by that rule's names, parsed by its parser and held to the owner and link rule with
+    /// the owner of its containing directory, which one listing of that directory answers: an unknown owner (a failed
+    /// listing, a leg that reports none) refuses the file BEFORE any read. Null: `admit` decides, and the file is under no
+    /// owner rule of its own. The answer is valid while this root is.
+    std::function<const KeyDirRule*(std::string_view dir_below_root)> key_dir{};
 };
 
 namespace detail {
@@ -633,6 +670,7 @@ struct FilePos {
     fsr::Position pos;
     std::size_t skip = 0;
     std::optional<rd::FileStamp> stamp;
+    std::size_t count = 0; ///< the objects the file gave when its blocks were delivered; set exactly when `stamp` is
 };
 
 inline constexpr fsr::QueryHash kZeroQuery{};
@@ -666,7 +704,8 @@ inline constexpr fsr::QueryHash kZeroQuery{};
     fsr::Cursor c;
     c.query_hash = kZeroQuery;
     c.position = p.pos;
-    return fsr::encode_cursor(c) + "|" + std::to_string(p.skip) + "|" + (p.stamp ? stamp_text(*p.stamp) : std::string{});
+    return fsr::encode_cursor(c) + "|" + std::to_string(p.skip) + "|" +
+           (p.stamp ? stamp_text(*p.stamp) + "|" + std::to_string(p.count) : std::string{});
 }
 
 [[nodiscard]] inline std::optional<FilePos> decode_file_pos(std::string_view t) {
@@ -683,10 +722,15 @@ inline constexpr fsr::QueryHash kZeroQuery{};
         return std::nullopt;
     out.pos = cursor->position;
     out.skip = static_cast<std::size_t>(*skip);
-    if (const auto text = t.substr(b + 1); !text.empty()) {
-        out.stamp = parse_stamp(text);
-        if (!out.stamp)
+    if (const auto text = t.substr(b + 1); !text.empty()) { // `<file stamp>|<objects the file gave>`, both or neither
+        const std::size_t bar = text.find('|');
+        if (bar == std::string_view::npos)
             return std::nullopt;
+        const auto count = sc::detail::parse_i64(text.substr(bar + 1));
+        out.stamp = parse_stamp(text.substr(0, bar));
+        if (!out.stamp || !count || *count < 0)
+            return std::nullopt;
+        out.count = static_cast<std::size_t>(*count);
     }
     return out;
 }
@@ -779,7 +823,34 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         // exit after the read returned (a return, a refusal, a throw from the parser) skips the wipe; what the reader
         // held when a read failed or threw is not wiped (fs_read.hpp). True: the walk stops at this file (it yields
         // objects or a gap).
-        const auto process = [&](const std::string& name, const std::string& path, Admit admit) -> bool {
+        const auto process = [&](const std::string& name, const std::string& path, Admit admit,
+                                 const KeyDirRule* rule) -> bool {
+            // ONE listing of the file's directory: it answers the directory's owner below and the presence of a key file
+            // after the parse, so the directory is listed once for both.
+            std::optional<fsw::ListResult> dir_listing;
+            const auto listed = [&]() -> const fsw::ListResult& {
+                if (!dir_listing)
+                    dir_listing = leg.fs.list(path.substr(0, path.size() - name.size() - 1), 4096);
+                return *dir_listing;
+            };
+            // ADR-0070 D8: the owner a file's stamp may say besides root: the dedicated root's account, or for a file of a
+            // key directory under a general root the owner of its containing directory. An unknown directory owner refuses
+            // BEFORE any read, so a key file in a directory whose owner cannot be told is never opened.
+            const bool owner_rule = rule != nullptr || root.owner.has_value();
+            std::optional<std::uint64_t> expected_owner = root.owner;
+            if (rule != nullptr) {
+                const fsw::ListResult& dir = listed();
+                expected_owner = dir.error ? std::nullopt : dir.owner;
+                if (!expected_owner)
+                    return emit_gap(path, {"partial", "owner_or_link_refused"});
+            }
+            // The stamp of the read that delivered the bytes must say root (uid 0) or the expected owner, and one link. An
+            // absent stamp, owner or link count refuses (an unknown is never an accepted).
+            const auto stamp_refused = [&](const std::optional<rd::FileStamp>& stamp) {
+                return owner_rule && !(expected_owner && stamp && stamp->owner &&
+                                       (*stamp->owner == 0 || *stamp->owner == *expected_owner) && stamp->links &&
+                                       *stamp->links == 1);
+            };
             if (admit == Admit::sniff) {
                 rd::ReadResult sniff = rd::read_bounded(
                     [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0,
@@ -793,6 +864,8 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 // out of time or stopped before the window was read: the file is neither read nor skipped for good
                 if (sniff.stop == rd::ReadStop::budget_time || sniff.stop == rd::ReadStop::stopped)
                     return emit_gap(path, {"partial", "deadline_exceeded"});
+                if (stamp_refused(sniff.stamp))
+                    return emit_gap(path, {"partial", "owner_or_link_refused"});
                 if (!(root.sniff_hit && root.sniff_hit(sniff.bytes)))
                     return false;
             }
@@ -835,10 +908,15 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 if (const auto gap = detail::read_gap(read.status))
                     f.parsed.gaps.push_back(*gap); // what a failed read left is not parsed
             } else {
+                if (stamp_refused(f.stamp)) // the parser is never called: nothing of the file reaches a row
+                    return emit_gap(path, {"partial", "owner_or_link_refused"});
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
                     f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
                 f.parsed = [&] {
-                    ParsedFile parsed = parse_and_wipe(root.parse, name, read.bytes);
+                    ParsedFile parsed = parse_and_wipe(rule != nullptr ? rule->parse : root.parse, name, read.bytes);
+                    // the gap of the cut (walk_budget or deadline_exceeded) is already in f.parsed.gaps below
+                    if (read.stop != rd::ReadStop::complete)
+                        std::erase_if(parsed.objects, [](const FileObject& o) { return o.needs_whole_file; });
                     for (auto& g : f.parsed.gaps)
                         parsed.gaps.push_back(std::move(g));
                     return parsed;
@@ -846,13 +924,32 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             }
             if (f.parsed.objects.empty() && f.parsed.gaps.empty())
                 return false; // not a certificate file: nothing to report
+            const auto& key_sibling = rule != nullptr ? rule->key_sibling : root.key_sibling;
+            if (key_sibling && !f.parsed.objects.empty()) {
+                // presence from ONE listing of the directory, never an open of the named file: a listing that failed or
+                // was cut says nothing, and the answer stays `unknown` (it is never `none`)
+                const std::string sibling = key_sibling(name);
+                if (!sibling.empty()) {
+                    const fsw::ListResult& listing = listed();
+                    if (!listing.error && !listing.truncated &&
+                        std::ranges::any_of(listing.entries, [&](const fsw::DirEntry& e) {
+                            return e.name == sibling && e.type == fsw::DirEntry::Type::file;
+                        }))
+                        for (FileObject& o : f.parsed.objects)
+                            o.key_association = "present";
+                }
+            }
             found = std::move(f);
             return true;
         };
         const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
             if (entry.type != fsw::DirEntry::Type::file)
                 return false;
-            const Admit admit = root.admit ? root.admit(entry.name) : Admit::read;
+            const std::string_view below = std::string_view(dir).substr(std::min(dir.size(), root.root.size()));
+            if (root.skip_dir && root.skip_dir(below))
+                return false;
+            const KeyDirRule* rule = root.key_dir ? root.key_dir(below) : nullptr;
+            const Admit admit = rule != nullptr ? rule->admit(entry.name) : root.admit ? root.admit(entry.name) : Admit::read;
             if (admit == Admit::skip)
                 return false;
             const std::string path = fsw::walk_detail::join(dir, entry.name);
@@ -861,7 +958,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             // ONE file's failure is that file's gap: a throw from the reader or the parser must not end the slice with
             // the cursor it was given (every retry would fail the same way and spend an approval)
             try {
-                return process(entry.name, path, admit);
+                return process(entry.name, path, admit, rule);
             } catch (const std::exception& e) {
                 spdlog::warn("certificates: a file's read or parse threw: {}", e.what()); // no path, no file name
             } catch (...) {
@@ -886,14 +983,16 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         for (auto& g : found->parsed.gaps)
             detail::push_unique(chunk.gaps, std::move(g));
         std::size_t skip = resume->skip;
-        if (skip != 0 && (!resume->stamp || !found->stamp || *resume->stamp != *found->stamp)) {
-            chunk.restarted = true; // the file changed since a block of it was delivered: from its start
+        if (skip != 0 && (!resume->stamp || !found->stamp || *resume->stamp != *found->stamp ||
+                          resume->count != found->parsed.objects.size())) {
+            chunk.restarted = true; // the file, or what it gives, changed since a block of it was delivered: from its start
             skip = 0;
         }
         for (std::size_t k = skip; k < found->parsed.objects.size(); ++k) {
             FileObject& o = found->parsed.objects[k];
             Item item;
             item.id = sc::object_id({o.der.data(), o.der.size()});
+            item.kind = o.kind;
             item.der_len = o.der.size();
             item.over_object_bound = o.der.size() > sc::kMaxObjectBytes;
             if (!item.over_object_bound)
@@ -921,7 +1020,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             for (auto& p : key_answer(o.key_association)) // a file says nothing about a key unless its container does
                 item.occ.props.push_back(std::move(p));
             item.position_before = k == 0 ? detail::encode_file_pos({resume->pos, 0, std::nullopt})
-                                          : detail::encode_file_pos({resume->pos, k, found->stamp});
+                                          : detail::encode_file_pos({resume->pos, k, found->stamp, found->parsed.objects.size()});
             chunk.items.push_back(std::move(item));
         }
         return chunk;
@@ -1108,7 +1207,8 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
 
 // ---- one slice ----
 
-using DecodeFn = std::function<sc::ObjectRecord(std::span<const unsigned char>, std::optional<std::int64_t>)>;
+using DecodeFn =
+    std::function<sc::ObjectRecord(sc::Kind, std::span<const unsigned char>, std::optional<std::int64_t>)>;
 using RowWriter = std::function<void(std::string_view)>;
 
 struct SliceEnv {
@@ -1117,7 +1217,7 @@ struct SliceEnv {
     st::Key key{};
     std::function<bool()> device_busy; ///< empty: never busy
     std::function<bool()> stop;        ///< empty: never; true ends the slice between two objects (a deadline)
-    DecodeFn decode;                   ///< decode_x509 in production
+    DecodeFn decode;                   ///< decode_object (certificates_ssh_openpgp.hpp) in production: one decoder per kind
     std::size_t slice_bytes = sc::kSliceBytes;
     std::size_t tail_reserve = sc::kTailReserve;
     std::size_t chunk_items = kChunkItems;
@@ -1292,13 +1392,14 @@ struct SourceRun {
                         sc::ObjectRecord rec;
                         if (item.over_object_bound) {
                             rec.id = item.id;
+                            rec.kind = item.kind;
                             rec.decode = sc::DecodeStatus::skipped;
                             rec.notes.push_back("over_object_bound");
                             if (run.status.state == "complete")
                                 run.status = {"partial", "over_object_bound"};
                             ++gaps;
                         } else {
-                            rec = env.decode({item.bytes.data(), item.bytes.size()}, req.as_of);
+                            rec = env.decode(item.kind, {item.bytes.data(), item.bytes.size()}, req.as_of);
                             if (!rec.walked_as_certificate) {
                                 // framed as a certificate by a label or a store, but neither reader reads it as one
                                 // through its validity period (a PKCS#8 body, a foreign DER): no row of it and none

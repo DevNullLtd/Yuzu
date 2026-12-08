@@ -309,10 +309,14 @@
 %%%   (unknown_session_ids, typically right after a server restart), and those
 %%%   are replayed (the targeted replay below). A full replay of every agent this
 %%%   node holds runs only on evidence that the server lost its state:
-%%%     - a heartbeat verdict that lists at least half of its batch as unknown,
-%%%       and at least the evidence floor (verdict_floor/1: one session per 64
-%%%       this node holds, at least 1, at most 16), or that the server marked
-%%%       truncated (more than 4096 unknown);
+%%%     - a heartbeat verdict whose directory_unknown_session_count (the listed
+%%%       sessions the server's route directory does not know) is at least half
+%%%       of its batch and at least the evidence floor (verdict_floor/1: one
+%%%       session per 64 this node holds, at least 1, at most 16), or that the
+%%%       server marked truncated while naming at least one such session. A
+%%%       listed session the directory DOES know (the answering replica lacks a
+%%%       local entry or delivery path for it, routine with several upstream
+%%%       servers, #9214) is replayed on its own and is no evidence;
 %%%     - and no full replay ended in the last ?FULL_REPLAY_COOLDOWN_MS (60 s),
 %%%       so a server that keeps answering "unknown" costs at most one full
 %%%       replay a minute on top of the targeted replays;
@@ -348,9 +352,10 @@
 %%%   dropped and counted (a later heartbeat lists the sessions again); one
 %%%   that arrives half_open is queued, and its first replay RPC is the probe.
 %%%   After a server restart every agent is listed within one heartbeat
-%%%   interval (each agent's next heartbeat), and the first verdict already
-%%%   shows the evidence that starts a full replay, so everyone is replayed
-%%%   within about a second of the first flush that reaches the new server.
+%%%   interval (each agent's next heartbeat). A full replay starts only when
+%%%   the server's route directory has lost the sessions (the verdict's
+%%%   directory-unknown count); with the directory intact the listed sessions
+%%%   are replayed one by one, up to 4096 per verdict.
 %%%
 %%% Configuration (sys.config / application env):
 %%%   circuit_breaker_failure_threshold   - consecutive failures to trip
@@ -946,10 +951,12 @@ replay_sessions(SessionIds) ->
 
 %% @doc As replay_sessions/1, with what the verdict was an answer to: `batch',
 %% the number of heartbeats in the BatchHeartbeat request, and `truncated', the
-%% server's unknown_session_ids_truncated. They are the evidence that decides
+%% server's unknown_session_ids_truncated, and `unknown', its
+%% directory_unknown_session_count (#9214). They are the evidence that decides
 %% whether the server lost its state and every agent is replayed (see the
 %% module doc); without them only the listed sessions are.
--spec replay_sessions([binary()], #{batch => non_neg_integer(), truncated => boolean()}) -> ok.
+-spec replay_sessions([binary()], #{batch => non_neg_integer(), truncated => boolean(),
+                              unknown => non_neg_integer()}) -> ok.
 replay_sessions(SessionIds, Verdict) when is_map(Verdict) ->
     gen_server:cast(?SERVER, {replay_sessions, SessionIds, Verdict}).
 
@@ -3470,7 +3477,7 @@ replay_verdict(SessionIds, Facts, State) ->
     %% RPC is the probe that decides whether the breaker closes. The listed
     %% sessions go first; a full walk started here skips them (they are stamped
     %% replayed when their workers start).
-    maybe_full_replay(length(SessionIds), Facts, enqueue_sessions(SessionIds, State)).
+    maybe_full_replay(maps:get(unknown, Facts), Facts, enqueue_sessions(SessionIds, State)).
 
 %% @doc The verdict facts replay_sessions/2 passes, read with defaults: a batch
 %% size that is not a non-negative integer is unknown (no ratio evidence), and
@@ -3480,32 +3487,42 @@ verdict_facts(Verdict) when is_map(Verdict) ->
                    B when is_integer(B), B >= 0 -> B;
                    _ -> undefined
                end,
-      truncated => maps:get(truncated, Verdict, false) =:= true};
+      truncated => maps:get(truncated, Verdict, false) =:= true,
+      unknown => case maps:get(unknown, Verdict, undefined) of
+                     U when is_integer(U), U >= 0 -> U;
+                     _ -> undefined
+                 end};
 verdict_facts(_) ->
-    #{batch => undefined, truncated => false}.
+    #{batch => undefined, truncated => false, unknown => undefined}.
 
 %% @doc Start a full replay when the verdict is evidence that the server lost
-%% its state (see the module doc): the server truncated its list, or it listed
-%% at least half of the batch and at least verdict_floor/1 sessions; and no full
+%% its state (see the module doc): the server counted at least one
+%% directory-unknown session and truncated its list, or it counted at least half
+%% of the batch and at least verdict_floor/1 sessions; and no full
 %% replay ended within ?FULL_REPLAY_COOLDOWN_MS. In a large fleet one unknown
 %% session says that agent is unknown, not that the server forgot everyone, so
 %% the evidence needed grows with the fleet; in a small one a full replay costs
 %% little more than the targeted one, and it spares the rest of the fleet a wait
 %% of up to one heartbeat interval for their own heartbeats to be listed.
-maybe_full_replay(Unknown, #{batch := Batch, truncated := Truncated}, State) ->
+maybe_full_replay(Unknown, #{batch := Batch, truncated := Truncated}, State)
+  when is_integer(Unknown), Unknown > 0 ->
     Evidence = Truncated orelse
         (is_integer(Batch) andalso Batch > 0 andalso Unknown * 2 >= Batch
          andalso Unknown >= verdict_floor(agents_held())),
     case Evidence andalso cooled_down(State) of
         true ->
-            logger:info("Registration replay: the server does not know ~b of the ~s "
+            logger:info("Registration replay: the route directory does not know ~b of the ~s "
                         "session(s) of a heartbeat batch~s; replaying every agent",
                         [Unknown, case Batch of undefined -> "?"; _ -> integer_to_list(Batch) end,
                          case Truncated of true -> " (list truncated)"; false -> "" end]),
             start_full_replay(server_lost_state, State);
         false ->
             State
-    end.
+    end;
+%% No directory-unknown session in the verdict (every listed id is replay-only,
+%% #9214), or the server did not say: no evidence the server lost its state.
+maybe_full_replay(_Unknown, _Facts, State) ->
+    State.
 
 %% @doc The fewest unknown sessions in one verdict that count as evidence the
 %% server lost its state: one per 64 agents this node holds, at least 1 and at

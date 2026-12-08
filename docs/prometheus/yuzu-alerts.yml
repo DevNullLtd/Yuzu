@@ -7268,9 +7268,10 @@ groups:
             with it fixed); pool_acquire_timeout and query_error correlate with
             yuzu_pg_* saturation or outage; outcome_unknown means the connection was
             lost after the DELETE was sent (the row may or may not be gone - check);
-            link_read_failed means an already-inactive SCIM user's linked oidc:/saml:
-            identities could not be read, so only the user name's row was erased (a
-            linked principal's row may remain - check).
+            link_read_failed means a second read of an already-inactive SCIM user's linked
+            oidc:/saml: identities failed on a PUT/PATCH active:false replay after the
+            sweep's own read succeeded, so only the identities the sweep resolved were
+            erased (an identity linked since may keep its row - check).
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/crypto.md#deprovision-erasure"
       - alert: YuzuMgmtGroupReadDegraded
         # A CONFINEMENT-feeding management-group read (ancestors / descendants /
@@ -7343,6 +7344,75 @@ groups:
             an audit row with action auth.scoped_permission_required whose
             detail ends "(read degraded: mgmt_group_store)".
           runbook_url: "https://docs.yuzu.io/runbooks/management-groups"
+      - alert: YuzuCollectionSettingsBootSweepFailed
+        # The collection-settings orphan sweep (#7274) ran at boot and either failed or
+        # REFUSED. result="failed": the pass did not complete, so the settings and history
+        # rows of deleted groups stay until a later pass succeeds (nothing is lost).
+        # result="would_wipe": a boot pass declined to reap a suspiciously large
+        # orphan set (a restore of the groups table from an old backup, or a partial loss,
+        # looks exactly like that), so nothing was reaped on purpose.
+        # RAW value, deliberately NOT increase(): the boot pass runs BEFORE the listener
+        # opens, so the first scrape already reads the series at 1 and an increase() over a
+        # window never sees a step (the same blind spot YuzuEchoDbCorruptionDetected case 5
+        # records). A restart zeroes the counter, so the alert clears once a boot pass
+        # succeeds; a failing boot keeps it firing. The two results are SUMMED, so a silenced
+        # would_wipe also hides a later boot failed on the same instance: read the log line.
+        expr: |
+          sum by (instance) (yuzu_server_collection_settings_orphan_sweep_total{trigger="boot",result=~"failed|would_wipe"}) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Collection-settings boot sweep failed or declined on {{ $labels.instance }}"
+          description: >-
+            The boot pass of the collection-settings orphan sweep ended failed or
+            would_wipe on {{ $labels.instance }}. failed means the settings and
+            history rows of deleted management groups stay until a later pass
+            succeeds; nothing is lost. would_wipe means the pass REFUSED to reap a
+            suspiciously large orphan set: confirm the management groups are intact
+            (GET /api/v1/management-groups) and do not restart repeatedly, and do
+            not delete groups until the groups are verified. Follow the runbook
+            before restarting or deleting any group. The two results are summed, so a
+            silenced would_wipe also hides a later start-up failed: read the start-up
+            log lines, not only the alert.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/management-groups.md#when-the-collection-settings-cleanup-fails"
+      - alert: YuzuCollectionSettingsSweepFailing
+        # The request-path collection-settings orphan sweep (#7274) keeps failing or keeps
+        # REFUSING: after a group delete (group_delete), after a settings write (put_recheck)
+        # or on a delete retry (delete_retry). result="failed" loses nothing (the rows stay for
+        # a later pass). result="would_wipe" is the pass after a group delete declining to
+        # reap a suspiciously large orphan set (a partial loss or an older per-schema restore
+        # of the groups table looks exactly like that, as does a legitimate delete of a very
+        # large subtree); nothing was deleted, and only group_delete can report it (the
+        # put_recheck and delete_retry statements name one group and carry no would-wipe
+        # verdict, so would_wipe is matched for group_delete ONLY). Failed and would_wipe
+        # passes of one trigger count together; the alert needs three in a day. Boot is a
+        # separate rule because its counter cannot be read with increase(). ok, capped and
+        # guard_declined never match.
+        expr: |
+          sum by (instance, trigger) (increase(yuzu_server_collection_settings_orphan_sweep_total{trigger=~"group_delete|put_recheck|delete_retry",result="failed"}[1d]) or increase(yuzu_server_collection_settings_orphan_sweep_total{trigger="group_delete",result="would_wipe"}[1d])) >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Collection-settings cleanup failing after {{ $labels.trigger }} on {{ $labels.instance }}"
+          description: >-
+            At least three collection-settings orphan sweeps with trigger
+            {{ $labels.trigger }} failed (or, for group_delete, declined as would_wipe)
+            in the last day on {{ $labels.instance }}; the two results are summed. After
+            a failure the settings and history rows of deleted groups stay until a later
+            pass succeeds; nothing is lost. Read the log line
+            "CollectionSettingsOrphanOwner: ... pass failed: reason=... sqlstate=..."
+            and check the Postgres pool first. A would_wipe on group_delete means the
+            pass REFUSED to reap a suspiciously large orphan set and deleted nothing:
+            the set is retained for as long as the rule holds, not queued, and every
+            later group delete is declined too. This alert resolves itself a day after
+            the last decline while the set may still be retained, and the rule can stop
+            holding with the passage of time alone, after which the next pass removes
+            the set irreversibly. Confirm the management groups are intact
+            (GET /api/v1/management-groups) and do not delete groups until they are
+            verified. Follow the runbook.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/management-groups.md#when-the-collection-settings-cleanup-fails"
       - alert: YuzuAnalyticsStoreNotOpen
         # AnalyticsEventStore (ADR-0049) failed to open at boot and is
         # DEGRADED FOR THE ENTIRE PROCESS UPTIME — is_open() is latched
@@ -9769,6 +9839,41 @@ groups:
             yuzu_server_revocation_source_resolver_in_flight: a value of 16 means every slot is
             in use.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/server-admin.md#registering-a-crl-source"
+  - name: yuzu-token-issuance
+    # Creating or rotating an API token for an oidc: or saml: principal first asks the SCIM
+    # principal-state gate whether the account is still active. When the gate cannot decide (a
+    # SCIM read or pool lease failure, or the gate threw) the issuance is refused with a retryable
+    # 503 and yuzu_server_token_issuance_gate_unavailable_total is incremented once per refusal.
+    # While it keeps rising, token creation and rotation answer 503 for every SSO principal,
+    # so rotation stops and bearer-only automation lapses at its expiry.
+    #
+    # The counter is the server's cumulative count, published about every 15 seconds. The rule
+    # reads the increase over 5 minutes and holds it for 10: the increase must stay above zero
+    # for 10 minutes, so refusals must keep arriving. One refusal, or a burst shorter than about
+    # 8 minutes, clears first and never pages; a longer run of refusals does.
+    #
+    # Known blind spots: a degraded gate while nobody creates or rotates a token raises nothing
+    # (that is not an outage anyone feels); the series is published from the first maintenance
+    # tick, so a counter born above 0 contributes no increase; the count is per replica.
+    rules:
+      - alert: YuzuTokenIssuanceGateUnavailable
+        expr: |
+          sum by (instance) (
+            increase(yuzu_server_token_issuance_gate_unavailable_total[5m])
+          ) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API token creation and rotation are failing for SSO accounts"
+          description: >-
+            yuzu_server_token_issuance_gate_unavailable_total has been increasing on
+            {{ $labels.instance }} for 10 minutes: token creation and rotation for oidc: and
+            saml: principals are answered 503 because the principal-state check could not read
+            the SCIM store or lease a connection. Nothing was issued and nothing was admitted
+            unchecked. Check /readyz and the SCIM schema, then pool exhaustion on this server.
+            Callers retry; rotation and bearer-only automation resume once the check can decide.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#api-token-issuance-hardening-metrics"
   - name: yuzu-metrics-scrape
     # /metrics requires authentication from every peer unless the server runs with
     # --metrics-no-auth or the opt-in --metrics-trust-loopback. A scrape job that sends no
