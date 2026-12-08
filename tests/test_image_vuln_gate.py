@@ -3280,16 +3280,21 @@ def job_block(text, job):
 
 # What pushes an image to a registry, wherever it appears in a job's steps:
 # build-push-action's `push:` input set to anything but false; a docker,
-# podman, buildah or nerdctl push (manifest push included, and one reached
-# through a variable named for it: $DOCKER, ${CONTAINER_ENGINE}); a buildx/bundle-script `--push` (or
-# `--push=true`); an `--output`/`-o`/`outputs:` of type=registry or with
-# push=true; a registry-side copy or retag (imagetools create, crane, skopeo,
-# oras, regctl, cosign copy).
+# podman, buildah or nerdctl push (manifest or compose push included, with
+# any global flags before the subcommand such as `--config d`, `-H h` or
+# `--context=c`, and one reached through a variable named for the tool:
+# $DOCKER, ${CONTAINER_ENGINE}); a docker-compose or podman-compose push; a
+# buildx/bundle-script `--push` (or `--push=true`); an `--output`/`-o`/`outputs:`
+# of type=registry or with push=true; a registry-side copy or retag
+# (imagetools create, crane, skopeo, oras, regctl, cosign copy).
+_FLAGS = r"(?:\s+-{1,2}[A-Za-z][\w-]*(?:[ =](?!-)\S+)?)*"
+_PUSH_SUB = rf"(?:image\s+|manifest\s+|compose{_FLAGS}\s+)?push\b"
 PUSH_MARKERS = re.compile(
     r"^\s*push:\s*(?!false\b)\S"
-    r"|\b(?:docker|podman|buildah|nerdctl)\s+(?:image\s+|manifest\s+)?push\b"
+    rf"|\b(?:docker|podman|buildah|nerdctl){_FLAGS}\s+{_PUSH_SUB}"
+    rf"|\b(?:docker|podman)-compose{_FLAGS}\s+push\b"
     r"|\$\{?(?i:[A-Za-z0-9_]*(?:docker|podman|buildah|nerdctl|engine|container)[A-Za-z0-9_]*)\}?\"?"
-    r"\s+(?:image\s+|manifest\s+)?push\b"
+    rf"{_FLAGS}\s+{_PUSH_SUB}"
     r"|(?:^|\s)--push(?:=(?!false\b)\S*)?(?=\s|$)"
     r"|(?:(?:^|\s)-o|--output|\boutputs:)[=\s]*[^\n#]*\b(?:type=registry|push=true)\b"
     r"|\bimagetools\s+create\b"
@@ -4212,11 +4217,20 @@ class WorkflowWiring(unittest.TestCase):
                       "  podman push a:1", "  buildah push a:1", "  cosign copy a b",
                       '  "$DOCKER" push a:1', "  ${DOCKER} push a:1", "  $docker image push a:1",
                       "  $CONTAINER_ENGINE push a:1",
-                      "  nerdctl push a:1", "  regctl image copy a b"):
+                      "  nerdctl push a:1", "  regctl image copy a b",
+                      # #9726 governance (up8-U1): global flags before the subcommand, and compose.
+                      '  docker --config "$D" push a:1', "  docker -H tcp://h:2375 push a:1",
+                      "  docker --context=c push a:1", "  docker --debug push a:1",
+                      "  docker --config d --log-level debug image push a:1", "  docker -c ctx manifest push a:1",
+                      "  docker compose push", "  docker compose -f c.yml push web", "  docker-compose push",
+                      "  podman-compose --file c.yml push", '  "$DOCKER" --config d push a:1',
+                      "  sudo docker --config d push a:1"):
             self.assertTrue(PUSH_MARKERS.search(shape), shape)
         for shape in ("          push: false", "  # nothing pushed", "  git push origin x",
                       "  docker buildx build --push=false .", "  cache-to: type=registry,ref=a",
-                      "  docker buildx build --load ."):
+                      "  docker buildx build --load .", "  docker --config d pull a:1",
+                      "  docker compose -f c.yml up -d", "  docker run --rm a push",
+                      "  docker --context c tag a b"):
             self.assertFalse(PUSH_MARKERS.search(shape), shape)
 
     def test_job_discovery_ignores_indentation_and_trailing_comments(self):
