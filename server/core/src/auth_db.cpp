@@ -1080,23 +1080,36 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
     // the database clock, an empty one stores NULL (a sign-in that did not resolve admin, for
     // any reason, leaves nothing attested). The ON CONFLICT arm takes the new value as is, so a
     // demoting sign-in clears an earlier assertion.
-    auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
-    if (!lease)
-        return std::unexpected(AuthDBError::WriteFailed);
-    pg::PgResult res = pg::exec_params(
-        lease.get(),
-        "INSERT INTO auth.users(username, password_hash, salt_hex, role, identity_source, "
-        "                       external_iss, external_sub, display_name, last_seen_at, "
-        "                       idp_admin_group, idp_admin_asserted_at) "
-        "VALUES ($1, '', '', 'user', $2, $3, $4, $5, now(), NULLIF($6::text, ''), "
-        "        CASE WHEN $6::text <> '' THEN now() END) "
-        "ON CONFLICT (username) DO UPDATE SET "
-        "  display_name = excluded.display_name, last_seen_at = now(), "
-        "  idp_admin_group = excluded.idp_admin_group, "
-        "  idp_admin_asserted_at = excluded.idp_admin_asserted_at "
-        "RETURNING id",
-        std::vector<std::string>{principal, source, iss, sub, display, idp_admin_group});
-    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0) {
+    //
+    // The upsert runs in one short transaction whose lock wait is bounded by `SET LOCAL
+    // lock_timeout` (set_config(..., true), a bound parameter, as recheck_role_locked does) at
+    // kWriteTimeout. Without it the wait on a contended auth.users row falls to the pool's
+    // per-connection lock_timeout and statement_timeout, pinning an httplib worker, and a failed
+    // write refuses the sign-in so the user retries. A lock_timeout expiry (SQLSTATE 55P03) is
+    // an ordinary failed statement: the txn rolls back and the caller counts WriteFailed. A
+    // lost COMMIT acknowledgement is indeterminate and also reads WriteFailed.
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        pg::PgResult set_lt = pg::exec_params(
+            conn, "SELECT set_config('lock_timeout', $1, true)",
+            std::vector<std::string>{std::to_string(kWriteTimeout.count()) + "ms"});
+        if (set_lt.status() != PGRES_TUPLES_OK)
+            return false;
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "INSERT INTO auth.users(username, password_hash, salt_hex, role, identity_source, "
+            "                       external_iss, external_sub, display_name, last_seen_at, "
+            "                       idp_admin_group, idp_admin_asserted_at) "
+            "VALUES ($1, '', '', 'user', $2, $3, $4, $5, now(), NULLIF($6::text, ''), "
+            "        CASE WHEN $6::text <> '' THEN now() END) "
+            "ON CONFLICT (username) DO UPDATE SET "
+            "  display_name = excluded.display_name, last_seen_at = now(), "
+            "  idp_admin_group = excluded.idp_admin_group, "
+            "  idp_admin_asserted_at = excluded.idp_admin_asserted_at "
+            "RETURNING id",
+            std::vector<std::string>{principal, source, iss, sub, display, idp_admin_group});
+        return res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) != 0;
+    });
+    if (!committed) {
         spdlog::error("upsert_sso_identity failed for '{}'", ::yuzu::log_key_token(principal));
         return std::unexpected(AuthDBError::WriteFailed);
     }

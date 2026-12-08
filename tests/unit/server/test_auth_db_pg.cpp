@@ -4552,3 +4552,51 @@ TEST_CASE("AuthDB upsert_sso_identity authors idp_admin_asserted_at from the dat
                 .has_value());
     CHECK(asserted() == "2001-02-03 04:05:06"); // conflict arm
 }
+
+// The upsert's wait on a contended users row is bounded by a transaction-scoped lock_timeout at
+// the write budget (kAuthRecheckLockTimeout, 2 s), not by the pool's longer per-connection
+// lock_timeout and statement_timeout. The expiry reads WriteFailed, leaves the row unchanged and
+// leaks no transaction, so a retry after the lock is released succeeds on the same pool.
+TEST_CASE("AuthDB upsert_sso_identity bounds its lock wait and fails closed on a held row",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#locked";
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "locked", "Old", "oidc", "")
+                .has_value());
+    const auto before = [&] {
+        return scalar(h.conn.get(),
+                      "SELECT display_name || '|' || (idp_admin_group IS NULL)::text "
+                      "FROM auth.users WHERE username = $1",
+                      {p});
+    };
+    REQUIRE(before() == "Old|true");
+
+    PgConn locker = connect(db.dsn());
+    run_sql(locker.get(), "BEGIN");
+    run_sql(locker.get(), "SELECT 1 FROM auth.users WHERE username = '" + p + "' FOR UPDATE");
+    std::optional<std::expected<void, AuthDBError>> res;
+    std::chrono::steady_clock::duration waited{};
+    {
+        std::jthread t([&] {
+            const auto start = std::chrono::steady_clock::now();
+            res = h.db.upsert_sso_identity(p, "https://idp.example", "locked", "New", "oidc",
+                                           "grp-admin");
+            waited = std::chrono::steady_clock::now() - start;
+        });
+        CHECK(yuzu::test::wait_for_pg_lock_waiter(db.dsn(), "%INSERT INTO auth.users%"));
+    } // joins once the bounded lock wait expires, with the row lock still held
+    run_sql(locker.get(), "ROLLBACK");
+    REQUIRE(res.has_value());
+    REQUIRE_FALSE(res->has_value());
+    CHECK(res->error() == AuthDBError::WriteFailed);
+    CHECK(waited < std::chrono::seconds(5)); // below the pool's 10 s lock_timeout
+    CHECK(before() == "Old|true");            // rolled back: no half-written fact
+
+    // The pool is intact: the retry after the release lands both columns.
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "locked", "New", "oidc",
+                                     "grp-admin")
+                .has_value());
+    CHECK(before() == "New|false");
+    CHECK(idp_fact(h.conn.get(), p).group == "grp-admin");
+}
