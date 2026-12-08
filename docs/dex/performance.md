@@ -114,14 +114,24 @@ takes the device as `agent_id`. Neither takes a window: the read is always the
 device's last 48 hourly rollups, answered as `points[]` ascending by `hour_ts`
 with `cpu_avg_pct`, `mem_avg_pct` and `disk_latency_ms` (the worse of the read
 and write average per-IO service time). The `status` is `ok`, `no_history` (the
-device answered and has no usable row yet) or `unavailable` (no row, and the
-agent's plugin status says the read did not cover the question, so an empty
-list proves nothing); an agent error or an unreadable answer is an error, never
-an empty success. It is a live probe, not a free read: it dispatches one canned
-Echo query to the device, so it is synchronous, takes one of the 2 per caller
-and 4 in all live-read slots shared with `get_device_live` and the other live
-reads, and the tool is served as not read-only and not idempotent. The retained
-per-device history is covered in [app performance](app-performance.md).
+device answered and has no usable row: a disabled collector, a disabled perf
+source, a quarantined Echo database and an empty rollup table all read this
+way, because the shipped Echo `sql` action reports no plugin status) or
+`unavailable` (no row, and the agent's plugin status is constrained,
+unavailable or permission denied, so an empty list proves nothing). An agent
+error line anywhere in the output, even after rows, and an answer of the wrong
+shape are errors (`device_error`), never a successful answer. The answer has no
+`generated_at` and the query has no time bound, so a device that stopped
+collecting still answers its last rollups: check the newest `hour_ts`. It is a
+live probe, not a free read: it dispatches one canned Echo query to the device,
+so it is synchronous, takes one of the 2 per caller and 4 in all live-read
+slots shared with `get_device_live` and the other live reads (held until the
+read ends, up to about 25 seconds, even if the caller disconnects), and the
+tool is served as not read-only and not idempotent. For a passive read that
+sends nothing to the device, use `get_dex_device_app_perf` (REST
+`GET /api/v1/dex/devices/{id}/app-perf`): it reads the retained per-application
+daily summaries (up to 31 days) and is a different data set from these hourly
+rollups. It is covered in [app performance](app-performance.md).
 
 ## Permissions and audit
 
@@ -129,14 +139,22 @@ per-device history is covered in [app performance](app-performance.md).
 |---|---|---|
 | Fleet, cohorts, cohort comparison | `GuaranteedState:Read` | Not audited. They are machine-health aggregates. |
 | Device lists | `GuaranteedState:Read` | `dex.perf.device.view`. REST refuses to answer if the row cannot be stored. |
-| Per-device performance panel, `perf-live` and `get_dex_device_perf_live` | `GuaranteedState:Read` and `Execution:Execute`, both scoped to the device; REST and MCP also need the global `Infrastructure:Read` of the `echo`/`sql` pair, because they dispatch as the caller | `dex.device.perf.query`; REST and MCP write `result=requested` before the dispatch and fail closed if the row cannot be stored |
+| Per-device performance panel, `perf-live` and `get_dex_device_perf_live` | `GuaranteedState:Read` and `Execution:Execute`, both scoped to the device; REST and MCP also need the global `Infrastructure:Read` of the `echo`/`sql` pair, because they dispatch as the caller (with RBAC off they are admin-only; see below) | `dex.device.perf.query`; REST and MCP write `result=requested` before the dispatch and fail closed if the row cannot be stored |
 
 A grant scoped to one management group does not pass the aggregate reads. A
 service-scoped token is refused on the fleet, cohort, cohort comparison and
 device-list reads. The per-device performance panel and its REST and MCP twins
 also refuse a service-scoped token (REST `403` and MCP `-32003`, with the reason
 `service_scoped_refused`), after the per-device gates and before anything is
-sent. See [surfaces](surfaces.md#the-rest-api).
+sent; with RBAC off the generic gate refuses it first, with no reason.
+
+With RBAC on, the twins need the global `Infrastructure:Read` grant that the
+dashboard panel does not: the seeded `Administrator` and `ITServiceOwner` roles
+hold it, `Viewer` and `Operator` do not, and a principal confined to a
+management group cannot pass, so a role that can load the panel can be refused
+`403` on the twin. With RBAC off, the twins are admin-only: the scoped Read
+passes for any authenticated user and the scoped Execute needs the admin role.
+See [surfaces](surfaces.md#the-rest-api).
 
 ## Limits and privacy
 
