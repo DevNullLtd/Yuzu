@@ -96,13 +96,15 @@ static_assert(cd::kListDeadline + cd::kFileReadDeadline <= kWalkActionBudget,
 /// A mount point, and so a source id `walk:<mount point>`, over this is not walked or named: one note says so.
 inline constexpr std::size_t kMaxWalkPathBytes = 240;
 
-/// The sealed token of the deepest position of `depth` directories of the longest names: the file position (the walker
-/// token, the delivered-block count, a full stamp, the try count) inside the cursor body, sealed and encoded. Mirrors
-/// the layouts in file_search_cursor.hpp and certificates_discover.hpp; the walk tests seal the real thing.
+/// The sealed token of the deepest position of `depth` directories of the longest names: the file position
+/// `<walker token>|<skip>|<stamp>|<count>|<tries>` (skip and count at most 20 digits, a stamp of seven 64-bit fields at
+/// most 20 characters each and six colons, tries one digit below kMaxReadTries) inside the cursor body, sealed and
+/// encoded. Mirrors the layouts in file_search_cursor.hpp and certificates_discover.hpp; the walk tests seal the real
+/// thing.
 [[nodiscard]] constexpr std::size_t sealed_bytes_of_deepest_position(std::size_t depth) noexcept {
     const std::size_t walker_token =
         4 + 4 * ((50 + depth * (2 + fsr::kMaxNameBytes + 16) + 2 + fsr::kMaxNameBytes + 2) / 3);
-    const std::size_t position = walker_token + 1 + 20 + 1 + (7 * 20 + 6) + 1 + 1;
+    const std::size_t position = walker_token + 1 + 20 + 1 + (7 * 20 + 6) + 1 + 20 + 1 + 1;
     const std::size_t body = 3 + 16 + 8 + 8 + 4 + 4 + 4 + 2 + position + 16 + 4;
     return 4 + 4 * ((body + 2) / 3) + 1 + 32;
 }
