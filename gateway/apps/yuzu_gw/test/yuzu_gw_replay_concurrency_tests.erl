@@ -109,7 +109,7 @@ upstream_holds_no_fleet_copy() ->
     Pad = lists:seq(1, 1000),
     {Small, SmallHeap} = replay_footprint(1000, Pad),
     {Large, LargeHeap} = replay_footprint(4000, Pad),
-    ?debugFmt("upstream: reductions 1000 agents ~b, 4000 agents ~b (ratio ~.2f); peak heap "
+    ?debugFmt("upstream: reductions 1000 agents ~b, 4000 agents ~b (ratio ~.2f); peak live heap "
               "1000 agents ~b words, 4000 agents ~b words",
               [Small, Large, Large / max(1, Small), SmallHeap, LargeHeap]),
     %% A quarter of what a copy of the 4,000 requests alone would take. (The
@@ -123,7 +123,7 @@ upstream_holds_no_fleet_copy() ->
 %%--------------------------------------------------------------------
 
 %% Replay N agents (each stored request carrying Pad) and return the upstream's
-%% reductions over the replay and the peak of its heap, sampled every 2 ms.
+%% reductions over the replay and the peak of its LIVE heap, sampled every 5 ms.
 replay_footprint(N, Pad) ->
     register_agents(N, Pad),
     reset_counters(),
@@ -143,13 +143,29 @@ replay_footprint(N, Pad) ->
     ok = wait_until(fun() -> yuzu_gw_registry:agent_count() =:= 0 end, 10000),
     {R1 - R0, Peak}.
 
+%% Each sample collects the upstream's garbage first, so it measures what the
+%% process still holds (a copy of the stored requests would be live data),
+%% not how far its heap happened to grow between two collections. Sampling the
+%% raw total_heap_size made the bound a measure of GC timing (#9979): the same
+%% code measured 75,112 and 1,023,477 words at 1,000 agents, and 2,540,858 at
+%% 4,000 on a loaded runner.
 sample_heap(Up, Test, Peak) ->
     receive stop -> Test ! {peak, self(), Peak}
-    after 2 ->
-        case process_info(Up, total_heap_size) of
-            {total_heap_size, H} -> sample_heap(Up, Test, max(H, Peak));
+    after 5 ->
+        case live_heap(Up) of
+            {ok, H} -> sample_heap(Up, Test, max(H, Peak));
             undefined -> sample_heap(Up, Test, Peak)
         end
+    end.
+
+live_heap(Pid) ->
+    case erlang:garbage_collect(Pid) of
+        true ->
+            case process_info(Pid, total_heap_size) of
+                {total_heap_size, H} -> {ok, H};
+                undefined -> undefined
+            end;
+        false -> undefined
     end.
 
 register_agents(N) ->
