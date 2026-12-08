@@ -3145,7 +3145,7 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
     }
 }
 
-TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs the exception text and never the password",
+TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs a fixed line, never the exception text or the password",
           "[certificates_scan][nondisclosure][passwords]") {
     FakeTree tree;
     tree.files["/r/a_open.p12"] = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
@@ -3179,14 +3179,15 @@ TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs the exce
         [&] { ++statuses; }, "scan");
     log.stop();
     const std::string logged = log.text();
-    // positive controls, all required: the recovery ran, the secret was live and used, the capture is live and the
-    // exception text does reach the log
+    // positive controls, all required: the recovery ran, the secret was live and used, and the capture is live (the
+    // fixed line is in it); the exception text is not, since what() can carry a path or a certificate subject
     CHECK(code == 1);
     REQUIRE(recovery.size() == 1);
     CHECK(recovery[0].starts_with("discover|internal_error|action_failed|"));
     CHECK(statuses == 1);
     CHECK(any_row_has(Slice{rows, {}, 0}, "operator_password"));
-    CHECK(logged.find(std::string("ended with an escaping exception (internal_error): ") + kMarker) != std::string::npos);
+    CHECK(logged.find("certificates: scan ended with an escaping exception (internal_error)") != std::string::npos);
+    CHECK(logged.find(kMarker) == std::string::npos);
     // the password, its UTF-16BE bytes and its hex are in no emitted row, not in the recovery trailer, not in the log
     for (const std::string& form : password_forms(op::kPassword)) {
         INFO("form of length " << form.size());

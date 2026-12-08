@@ -165,7 +165,7 @@ PRIVATE_KEY_IDENT = re.compile(r"\b\w*[Pp]rivate_?[Kk]ey\w*\b")
 PRIVATE_KEY_IDENT_ALLOWED = {"private_key_hashes"}
 
 # The ABI-seam containment of `discover` and `scan` is the shared template (certificates_contained.hpp): a test
-# captures the template's log line (the exception text), so the recovery lives there and nowhere else.
+# captures the template's log line (a fixed line with no exception text), so the recovery lives there and nowhere else.
 PLUGIN_FILE = "certificates_plugin.cpp"
 SLICE_CONTAINED = re.compile(r"\bint\s+run_slice_contained\s*\([^)]*\)\s*noexcept\s*\{")
 
@@ -365,7 +365,7 @@ def asn1_item_findings(name: str, ident: str) -> list[str]:
 
 def containment_findings(name: str, ident: str) -> list[str]:
     """`run_slice_contained` hands the slice to the shared `run_contained` template: no catch of its own and
-    exactly one call (the recovery that logs exception text is the header template a test can capture)."""
+    exactly one call (the recovery that logs a fixed line is the header template a test can capture)."""
     body = _function_body(ident, SLICE_CONTAINED)
     if not body:
         return [f"{name}: run_slice_contained not found (the containment of discover and scan: update this gate)"]
