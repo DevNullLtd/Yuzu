@@ -2360,6 +2360,40 @@ COMMIT;
 SQL
 ```
 
+## OIDC sign-ins refused: auth store write failed
+
+**Symptom.** OIDC users finish the identity provider's steps and land on `/login?error=sso_failed`. The identity
+provider is healthy and the same users' earlier sign-ins worked. Local-password sign-in and sessions already open are
+unaffected. The server log carries `OIDC callback refused after the session was minted: the identity fact for '<user>'
+could not be written`.
+
+**What it is.** Every OIDC sign-in writes the administrator-group record on the principal's `auth.users` row. If that
+write fails, the sign-in is refused: the session just minted is ended by its own token (the user's other sessions are
+left alone) and no cookie is set.
+
+**Where to look.**
+
+- Audit: `auth.oidc_login_failed` rows with `detail=reason=identity_fact_write_failed` (`;db_persisted=false` is
+  appended when the delete of the session just minted also failed).
+- Metric: `yuzu_auth_sso_admin_fact_write_total{result="failed"}` rising (also counted under `result="error"` in
+  `yuzu_auth_oidc_login_total`).
+- Alert: `YuzuOidcSignInAuthStoreWriteFailed` (warning). A single refused sign-in fires it after its 2 minute hold.
+
+**Triage.**
+
+1. Check that the auth database is reachable and that the connection pool is not exhausted: see "Postgres substrate
+   unreachable" above, and `yuzu_auth_session_store_degrade_total` in `/metrics` (it rises when a durable session
+   operation finds the store degraded).
+2. Tell one principal from the whole fleet. In the audit rows, count the distinct principals on the refused rows. Many
+   different principals refused over the same minutes point to an outage of the auth store: recover it through the
+   sections above. One principal refused every time while others sign in points to that principal's own row
+   rather than an outage; keep the audit rows for that principal and its
+   `auth.users` row as they are and escalate with them.
+3. Do not edit `auth.users` by hand to clear the alert. Nothing needs repairing afterwards.
+
+**Recovery.** There is no state to repair. Sign-ins succeed again as soon as the write can land, and each refused user
+only needs to sign in again. The alert clears once no refusal has occurred for 10 minutes.
+
 ## The last-Administrator guard counts a departed SSO administrator
 
 **Symptom.** An `Administrator` grant held by a signed-in-through-OIDC principal (`oidc:...`) is counted by the

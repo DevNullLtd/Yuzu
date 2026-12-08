@@ -8678,7 +8678,7 @@ groups:
             with reason=identity_fact_write_failed, and
             yuzu_auth_session_store_degrade_total. Sign-ins succeed again as soon as
             the write can land.
-          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/ops-runbooks/auth-db-recovery.md"
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/ops-runbooks/auth-db-recovery.md#oidc-sign-ins-refused-auth-store-write-failed"
       # MFA step-up chokepoint (docs/auth-architecture.md "MFA step-up
       # chokepoint"). `unavailable` is a 503 on a step-up route: the auth store
       # could not be read, an enrolled account's second factor could not be

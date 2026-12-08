@@ -31,7 +31,10 @@ assembled from fragments at runtime, a stored procedure or trigger, an `INSERT .
 column list is built elsewhere, a table name built from a `{}` format argument, a write from a
 file outside server/ or with an extension this scan does not list, a second writer inside
 `auth_db.cpp` itself (only the file as a whole is checked for the two arms), and a call through a
-wrapper that renames `upsert_sso_identity`. Run `--selftest` to run only the fixtures. Wired
+wrapper that renames `upsert_sso_identity`. The caller scan also misses a non-direct reference to
+the method (`(db->upsert_sso_identity)(...)`, `std::invoke(&AuthDB::upsert_sso_identity, ...)`,
+`std::bind`), and the argument check counts arguments only: a literal `""` sixth argument passes
+and clears the fact. Run `--selftest` to run only the fixtures. Wired
 into tests/meson.build (suite 'docs') and docs-lint.yml.
 """
 import re
