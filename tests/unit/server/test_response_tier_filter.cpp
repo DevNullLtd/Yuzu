@@ -567,6 +567,7 @@ TEST_CASE("response.forensics.read detail: rows, plugins and a closed surface to
         {ForensicsSurface::kExecutionsPage, "executions_page"},
         {ForensicsSurface::kHardware, "hardware"},
         {ForensicsSurface::kBundle, "bundle"},
+        {ForensicsSurface::kJob, "job"},
     };
     for (const auto& [surface, spelling] : all) {
         INFO(spelling);
