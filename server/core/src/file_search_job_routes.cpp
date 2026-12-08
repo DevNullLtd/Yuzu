@@ -84,8 +84,7 @@ void send_unconfigured(httplib::Response& res) {
 /// same principal on a second resolution; and, for a POST, the same-site write gate.
 [[nodiscard]] std::optional<auth::Session> admit(const Deps& d, const httplib::Request& req,
                                                  httplib::Response& res, const char* verb,
-                                                 bool is_post, const char* endpoint,
-                                                 const std::string& target_id) {
+                                                 bool is_post, const std::string& target_id) {
     const auto first = d.auth_fn(req, res);
     if (!first)
         return std::nullopt;
@@ -119,7 +118,8 @@ void send_unconfigured(httplib::Response& res) {
                         "application/json");
         return std::nullopt;
     }
-    if (is_post && d.write_gate.refuse_cross_site(d.audit_fn, req, res, endpoint))
+    // The same-site refusal is labelled by the route's own verb.
+    if (is_post && d.write_gate.refuse_cross_site(d.audit_fn, req, res, verb))
         return std::nullopt;
     return *second;
 }
@@ -262,7 +262,7 @@ void handle_create(const Deps& d, const httplib::Request& req, httplib::Response
     if (!d.auth_fn || !d.perm_fn || !d.event_for_session || !p.precheck || !p.create ||
         !p.find_started || !p.spend || !p.pending_count_for || !p.mint)
         return send_unconfigured(res);
-    const auto session = admit(d, req, res, kCreateVerb, true, "file_search.job_create", "");
+    const auto session = admit(d, req, res, kCreateVerb, true, "");
     if (!session)
         return;
     // allow_exceptions=false: a body that is not JSON is the one fixed refusal below, never the
@@ -298,7 +298,7 @@ void handle_status(const Deps& d, const httplib::Request& req, httplib::Response
     if (!d.auth_fn || !d.perm_fn || !d.event_for_session || !d.ports.view)
         return send_unconfigured(res);
     const std::string id = req.matches[1].str();
-    const auto session = admit(d, req, res, kViewVerb, false, "", id);
+    const auto session = admit(d, req, res, kViewVerb, false, id);
     if (!session)
         return;
     // A read writes no row. The reader's own lookup decides who may see the job.
@@ -313,7 +313,7 @@ void handle_cancel(const Deps& d, const httplib::Request& req, httplib::Response
     if (!d.auth_fn || !d.perm_fn || !d.event_for_session || !d.ports.cancel)
         return send_unconfigured(res);
     const std::string id = req.matches[1].str();
-    const auto session = admit(d, req, res, kCancelVerb, true, "file_search.job_cancel", id);
+    const auto session = admit(d, req, res, kCancelVerb, true, id);
     if (!session)
         return;
     const auto cancelled = d.ports.cancel(id, session->username, make_origin(d, req, *session));

@@ -705,8 +705,8 @@ TEST_CASE("file search job routes: a cookie POST must name this site; a token PO
         const char* path;
         json body;
     };
-    for (const auto& post : {Post{"file_search.job_create", kCreatePath, create_body()},
-                             Post{"file_search.job_cancel", kCancelPath, json::object()}}) {
+    for (const auto& post : {Post{"file_search_job.create", kCreatePath, create_body()},
+                             Post{"file_search_job.cancel", kCancelPath, json::object()}}) {
         INFO(post.endpoint);
         Rig rig;
         rig.session.auth_source = "local"; // a cookie session
