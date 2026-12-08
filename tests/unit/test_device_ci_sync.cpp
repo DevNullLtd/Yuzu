@@ -9,20 +9,33 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "sync_canonical.hpp" // yuzu::agent::sha256_hex
+#include "sync_scheduler.hpp"
 #include "sync_source_device_ci.hpp"
 
 #include <yuzu/plugin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <functional>
+#include <future>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
 using yuzu::agent::CiActionResult;
+using yuzu::agent::CollectorCallResult;
+using yuzu::agent::CollectorRunner;
+using yuzu::agent::CollectorWorkers;
+using yuzu::agent::DeviceCiTuning;
+using yuzu::agent::drain_collector_workers;
+using yuzu::agent::SyncScheduler;
+using yuzu::agent::SyncSource;
 using yuzu::agent::CiRecord;
 using yuzu::agent::CiSectionInputs;
 using yuzu::agent::device_ci_canonical_blob_v2;
@@ -888,10 +901,18 @@ void reset_ci_fakes() {
                    {"topology", in.topology.captured}};
 }
 
-std::optional<std::pair<std::string, std::string>> collect_ci(bool with_disk_actions = true) {
-    auto src = make_device_ci_source(&kCiHw, &kCiId, &kCiOs, &kCiNet,
-                                     with_disk_actions ? &kCiDisk : nullptr);
-    return src.collect();
+SyncSource make_ci(const YuzuPluginDescriptor* hw, bool with_disk_actions,
+                   std::shared_ptr<CollectorWorkers> workers, DeviceCiTuning tuning = {}) {
+    return make_device_ci_source(hw, &kCiId, &kCiOs, &kCiNet,
+                                 with_disk_actions ? &kCiDisk : nullptr, std::move(workers),
+                                 std::move(tuning));
+}
+
+std::optional<std::pair<std::string, std::string>>
+collect_ci(bool with_disk_actions = true,
+           std::shared_ptr<CollectorWorkers> workers = std::make_shared<CollectorWorkers>(),
+           DeviceCiTuning tuning = {}) {
+    return make_ci(&kCiHw, with_disk_actions, std::move(workers), std::move(tuning)).collect();
 }
 
 bool dispatched(const std::string& action) {
@@ -1217,9 +1238,353 @@ TEST_CASE("build_device_ci_record parses + aggregates plugin outputs", "[sync][d
 
 TEST_CASE("device_ci source idles when a required plugin is missing", "[sync][device_ci]") {
     SECTION("all descriptors null → collect returns nullopt (no partial CI record)") {
-        auto src = make_device_ci_source(nullptr, nullptr, nullptr, nullptr, nullptr);
+        auto src = make_device_ci_source(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                         std::make_shared<CollectorWorkers>());
         CHECK(src.name == "device_ci");
         CHECK(src.interval == std::chrono::hours{24});
         CHECK(!src.collect().has_value());
     }
+}
+
+// ── bounded section workers ─────────────────────────────────────────────────
+
+namespace {
+using yuzu::shared::BoundedCallStatus;
+using Dispatch = yuzu::agent::LocalDispatcher::Result;
+
+// The hung hardware fake: while the hang flag is armed its `chassis` action bumps a counter,
+// tells the test the worker is inside the action, blocks until released and returns 0, touching
+// nothing else (no g_dispatched, no g_ci). Every other call delegates to ci_fake_execute<0>.
+struct CiHang;
+std::atomic<bool> g_ci_hang{false};
+std::atomic<int> g_ci_hang_entries{0};
+CiHang* g_ci_hang_fixture = nullptr;
+
+struct CiHang {
+    std::promise<void> entered_p;
+    std::promise<void> release_p;
+    std::shared_future<void> entered = entered_p.get_future().share();
+    std::shared_future<void> release = release_p.get_future().share();
+    std::thread worker;
+    bool released = false;
+
+    CiHang() {
+        g_ci_hang_entries = 0;
+        g_ci_hang_fixture = this;
+    }
+    // Release the parked worker, clear the flag and join: runs on every exit.
+    void finish() {
+        if (!released) {
+            released = true;
+            g_ci_hang = false;
+            release_p.set_value();
+        }
+        if (worker.joinable())
+            worker.join();
+    }
+    ~CiHang() {
+        finish();
+        g_ci_hang_fixture = nullptr;
+    }
+    CiHang(const CiHang&) = delete;
+    CiHang& operator=(const CiHang&) = delete;
+};
+
+int ci_hung_hw_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam* params,
+                       std::size_t param_count) {
+    if (g_ci_hang.load() && std::string_view(action) == "chassis") {
+        ++g_ci_hang_entries;
+        g_ci_hang_fixture->entered_p.set_value();
+        g_ci_hang_fixture->release.wait();
+        return 0;
+    }
+    return ci_fake_execute<0>(ctx, action, params, param_count);
+}
+const YuzuPluginDescriptor kCiHungHw = {YUZU_PLUGIN_ABI_VERSION, "hardware", "1.0.0", "test fake",
+                                        kCiHwActions,            nullptr,    nullptr,
+                                        ci_hung_hw_execute,      nullptr};
+
+// The injected runner (called only on the test thread). It records every limit. A call the test
+// marks (the next one) moves the work onto the fixture's thread and reports TimedOut only after the
+// worker is inside the action, so the hang counter and every later busy result are deterministic.
+// `reject` answers Rejected without invoking the work. Every other call completes inline.
+struct CiRunner {
+    CiHang* hang = nullptr;
+    bool hang_next = false;
+    bool reject = false;
+    std::vector<std::chrono::milliseconds> limits;
+
+    void arm_hang_next() {
+        hang_next = true;
+        g_ci_hang = true;
+    }
+    CollectorRunner runner() {
+        return [this](std::chrono::milliseconds limit,
+                      std::function<Dispatch()> fn) -> CollectorCallResult {
+            limits.push_back(limit);
+            if (reject)
+                return {std::nullopt, BoundedCallStatus::Rejected};
+            if (hang_next) {
+                hang_next = false;
+                hang->worker = std::thread([f = std::move(fn)]() mutable { (void)f(); });
+                // A failure bound, not a timing assumption.
+                REQUIRE(hang->entered.wait_for(std::chrono::seconds{30}) ==
+                        std::future_status::ready);
+                return {std::nullopt, BoundedCallStatus::TimedOut};
+            }
+            return {fn(), BoundedCallStatus::Completed};
+        };
+    }
+    DeviceCiTuning tuning() {
+        DeviceCiTuning t;
+        t.runner = runner();
+        return t;
+    }
+};
+
+constexpr const char* kRoutedSections[] = {"chassis", "baseboard", "swap",      "machine_id",
+                                           "volume",  "partition", "topology"};
+const Rec kUnanswered(const char* token) { return Rec{"unavailable", token}; }
+} // namespace
+
+TEST_CASE("device_ci collect(): the section actions go through the shared bounded call at 60 s",
+          "[sync][device_ci][v2][collect][workers]") {
+    static_assert(yuzu::agent::kDeviceCiSectionLimit == std::chrono::seconds{60});
+    reset_ci_fakes();
+    const auto base = collect_ci();
+    REQUIRE(base.has_value());
+    reset_ci_fakes();
+    CiRunner run;
+    const auto r = collect_ci(true, std::make_shared<CollectorWorkers>(), run.tuning());
+    REQUIRE(r.has_value());
+#ifdef _WIN32
+    CHECK(run.limits.size() == 6); // volumes is not run on Windows
+#else
+    CHECK(run.limits.size() == 7); // the 15 required actions never reach the runner
+#endif
+    for (const auto& l : run.limits)
+        CHECK(l == std::chrono::milliseconds{60000});
+    CHECK(*r == *base);
+}
+
+TEST_CASE("device_ci collect(): a hung section times out and its plugin's other sections read busy",
+          "[sync][device_ci][v2][collect][workers]") {
+    reset_ci_fakes();
+    const auto base_r = collect_ci();
+    REQUIRE(base_r.has_value());
+    const auto base = parse_blob(base_r->first);
+
+    reset_ci_fakes();
+    CiHang hang;
+    CiRunner run;
+    run.hang = &hang;
+    run.arm_hang_next();
+    auto workers = std::make_shared<CollectorWorkers>();
+    const auto r = make_ci(&kCiHungHw, true, workers, run.tuning()).collect();
+    REQUIRE(r.has_value());
+    const auto p = parse_blob(r->first);
+    CHECK(p.status.at("chassis") == kUnanswered("agent:timeout"));
+    for (const char* k : {"baseboard", "swap", "machine_id"}) {
+        CAPTURE(k);
+        CHECK(p.status.at(k) == kUnanswered("agent:busy"));
+        CHECK(p.rows.count(k) == 0);
+        CHECK_FALSE(dispatched(k));
+    }
+    // The other plugin's sections, the 22 base fields and the other hardware sections are intact.
+    for (const char* k : {"volume", "partition", "topology", "cpu", "dimm", "disk"}) {
+        CAPTURE(k);
+        CHECK(p.status.at(k) == base.status.at(k));
+        if (base.rows.count(k))
+            CHECK(p.rows.at(k) == base.rows.at(k));
+    }
+    CHECK(Rec(p.scalar.begin(), p.scalar.begin() + 22) ==
+          Rec(base.scalar.begin(), base.scalar.begin() + 22));
+    for (std::size_t i = 22; i < p.scalar.size(); ++i)
+        CHECK(p.scalar[i].empty()); // chassis, baseboard and machine-id positions are blank
+    CHECK(r->second == sha256_hex(r->first));
+    CHECK(r->second != base_r->second);
+    CHECK(workers->outstanding() == 1);
+    CHECK(g_ci_hang_entries.load() == 1);
+}
+
+TEST_CASE("device_ci collect(): a rebuilt source shares the parked worker's flag",
+          "[sync][device_ci][v2][collect][workers]") {
+    reset_ci_fakes();
+    CiHang hang;
+    CiRunner run;
+    run.hang = &hang;
+    run.arm_hang_next();
+    auto workers = std::make_shared<CollectorWorkers>();
+    REQUIRE(make_ci(&kCiHungHw, true, workers, run.tuning()).collect().has_value());
+
+    // A reconnect builds a new source over the same agent-lifetime workers.
+    CiRunner plain;
+    g_dispatched.clear();
+    const auto again = make_ci(&kCiHungHw, true, workers, plain.tuning()).collect();
+    REQUIRE(again.has_value());
+    CHECK(parse_blob(again->first).status.at("chassis") == kUnanswered("agent:busy"));
+    CHECK(g_ci_hang_entries.load() == 1);
+    CHECK(dispatched("manufacturer")); // the required hardware actions still ran
+}
+
+TEST_CASE("device_ci collect(): the teardown barrier waits for a parked section worker",
+          "[sync][device_ci][v2][collect][workers]") {
+    reset_ci_fakes();
+    const auto base = collect_ci();
+    REQUIRE(base.has_value());
+    reset_ci_fakes();
+    CiHang hang;
+    CiRunner run;
+    run.hang = &hang;
+    run.arm_hang_next();
+    auto workers = std::make_shared<CollectorWorkers>();
+    REQUIRE(make_ci(&kCiHungHw, true, workers, run.tuning()).collect().has_value());
+
+    std::size_t seen = 0;
+    // Real-clock grace is the contract under test (as for installed_software); bounded at 60 ms.
+    CHECK_FALSE(drain_collector_workers(*workers, std::chrono::milliseconds{60},
+                                        [&](std::size_t n) { seen = n; }));
+    CHECK(seen == 1);
+
+    hang.finish();
+    CHECK(workers->outstanding() == 0);
+    CHECK(drain_collector_workers(*workers, std::chrono::milliseconds{60}, {}));
+    const auto after = make_ci(&kCiHungHw, true, workers).collect();
+    REQUIRE(after.has_value());
+    CHECK(*after == *base); // byte-identical to the healthy cycle
+}
+
+TEST_CASE("device_ci sync: a recovered section is sent in full again and then hash-skips",
+          "[sync][device_ci][v2][collect][workers]") {
+    reset_ci_fakes();
+    CiHang hang;
+    CiRunner run;
+    run.hang = &hang;
+    auto workers = std::make_shared<CollectorWorkers>();
+
+    struct Rpc {
+        std::string hash;
+        std::string blob; // empty when only the hash was sent
+    };
+    std::vector<Rpc> rpcs;
+    std::map<std::string, std::string> kv;
+    SyncScheduler sched(
+        "agent-1",
+        [&](const std::string& k) {
+            auto it = kv.find(k);
+            return it == kv.end() ? std::string{} : it->second;
+        },
+        [&](const std::string& k, const std::string& v) { kv[k] = v; },
+        [&](const std::vector<std::pair<std::string, std::string>>& hashes,
+            const std::vector<std::pair<std::string, std::string>>& blobs)
+            -> std::optional<std::vector<std::string>> {
+            Rpc rpc;
+            for (const auto& [name, h] : hashes)
+                if (name == "device_ci")
+                    rpc.hash = h;
+            for (const auto& [name, b] : blobs)
+                if (name == "device_ci")
+                    rpc.blob = b;
+            rpcs.push_back(std::move(rpc));
+            return std::vector<std::string>{}; // acknowledged, nothing needed
+        });
+    sched.add_source(make_ci(&kCiHungHw, true, workers, run.tuning()));
+
+    // A live agent wakes at least every kMaxTickSeconds; a single far tick is a resume from sleep.
+    const auto walk = [&](std::int64_t from, std::int64_t to, std::size_t want_rpcs) {
+        std::int64_t t = from;
+        while (t < to && rpcs.size() < want_rpcs) {
+            t = std::min(t + SyncScheduler::kMaxTickSeconds.count(), to);
+            sched.tick(t);
+        }
+        return t;
+    };
+    constexpr std::int64_t kStart = 1000;
+    constexpr std::int64_t kTwoDays = 2 * 86400;
+    sched.tick(kStart);
+    std::int64_t t = walk(kStart, kStart + kTwoDays, 1);
+    REQUIRE(rpcs.size() == 1); // cycle 1, healthy: sent in full
+    REQUIRE_FALSE(rpcs[0].blob.empty());
+    const std::string h0 = rpcs[0].hash;
+
+    run.arm_hang_next(); // cycle 2: the chassis worker hangs
+    t = walk(t, t + kTwoDays, 2);
+    REQUIRE(rpcs.size() == 2);
+    REQUIRE_FALSE(rpcs[1].blob.empty());
+    CHECK(rpcs[1].hash != h0);
+    CHECK(parse_blob(rpcs[1].blob).status.at("chassis") == kUnanswered("agent:timeout"));
+
+    hang.finish(); // the worker returns
+    t = walk(t, t + kTwoDays, 3);
+    REQUIRE(rpcs.size() == 3); // cycle 3: differs from the acknowledged hash, so sent in full
+    CHECK_FALSE(rpcs[2].blob.empty());
+    CHECK(rpcs[2].hash == h0);
+    CHECK(rpcs[2].blob == rpcs[0].blob);
+
+    t = walk(t, t + kTwoDays, 4);
+    REQUIRE(rpcs.size() == 4); // cycle 4, unchanged: hash only
+    CHECK(rpcs[3].hash == h0);
+    CHECK(rpcs[3].blob.empty());
+    CHECK(t - kStart < SyncScheduler::kFullFloor.count()); // the weekly floor explains no full send
+}
+
+TEST_CASE("device_ci collect(): a section whose worker could not start reads rejected",
+          "[sync][device_ci][v2][collect][workers]") {
+    reset_ci_fakes();
+    const auto base_r = collect_ci();
+    REQUIRE(base_r.has_value());
+    reset_ci_fakes();
+    CiRunner run;
+    run.reject = true;
+    auto workers = std::make_shared<CollectorWorkers>();
+    auto src = make_ci(&kCiHw, true, workers, run.tuning());
+    const auto r = src.collect();
+    REQUIRE(r.has_value()); // the 22 base fields still land
+    const auto p = parse_blob(r->first);
+    for (const char* k : kRoutedSections) {
+        CAPTURE(k);
+#ifdef _WIN32
+        if (std::string(k) == "volume") {
+            CHECK(p.status.at(k) == kUnanswered("agent:windows_volumes_unbounded"));
+            continue;
+        }
+#endif
+        CHECK(p.status.at(k) == kUnanswered("agent:rejected"));
+    }
+    CHECK(workers->outstanding() == 0); // the ticket died with the never-run closure
+
+    run.reject = false; // the next cycle is not busy
+    const auto again = src.collect();
+    REQUIRE(again.has_value());
+    CHECK(*again == *base_r);
+}
+
+TEST_CASE("device_ci collect(): the busy flag is per plugin and shared with other sources",
+          "[sync][device_ci][v2][collect][workers]") {
+    reset_ci_fakes();
+    const auto base_r = collect_ci();
+    REQUIRE(base_r.has_value());
+    const auto base = parse_blob(base_r->first);
+    reset_ci_fakes();
+    auto workers = std::make_shared<CollectorWorkers>();
+    {
+        // What an installed_software hardware.drivers_inventory worker holds.
+        auto held = CollectorWorkers::admit(workers, "hardware");
+        REQUIRE(static_cast<bool>(held));
+        const auto r = collect_ci(true, workers);
+        REQUIRE(r.has_value());
+        const auto p = parse_blob(r->first);
+        for (const char* k : {"chassis", "baseboard", "swap", "machine_id"}) {
+            CAPTURE(k);
+            CHECK(p.status.at(k) == kUnanswered("agent:busy"));
+        }
+        for (const char* k : {"volume", "partition", "topology"}) {
+            CAPTURE(k);
+            CHECK(p.status.at(k) == base.status.at(k)); // disk_actions is a different plugin
+        }
+        CHECK(dispatched("manufacturer")); // the required hardware actions ran
+    }
+    const auto after = collect_ci(true, workers);
+    REQUIRE(after.has_value());
+    CHECK(*after == *base_r); // the flag ended with its ticket
 }

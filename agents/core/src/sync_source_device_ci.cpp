@@ -171,6 +171,9 @@ constexpr std::size_t kBaseReasonMax = kMaxFieldLen - kCiAgentCapReserve;
 // Reasons the agent authors beyond the typed ones (the contract is in the header).
 constexpr std::string_view kReasonWindowsVolumesUnbounded = "agent:windows_volumes_unbounded";
 constexpr std::string_view kReasonMountPointsRedacted = "agent:mount_points_redacted";
+constexpr std::string_view kReasonTimeout = "agent:timeout";
+constexpr std::string_view kReasonBusy = "agent:busy";
+constexpr std::string_view kReasonRejected = "agent:rejected";
 
 #ifdef _WIN32
 constexpr bool kWindowsHost = true;
@@ -614,16 +617,35 @@ CiRecord build_device_ci_record(const CiPluginOutputs& out) {
     return rec;
 }
 
+namespace {
+// A section action that was not answered: status only, no capture (the shape of
+// windows_volumes_deferred_result).
+CiActionResult section_unanswered(std::string_view token) {
+    CiActionResult r;
+    r.status = YUZU_RESULT_STATUS_UNAVAILABLE;
+    r.provenance = std::string(token);
+    return r;
+}
+} // namespace
+
 SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
                                  const YuzuPluginDescriptor* device_identity,
                                  const YuzuPluginDescriptor* os_info,
                                  const YuzuPluginDescriptor* network_config,
-                                 const YuzuPluginDescriptor* disk_actions) {
+                                 const YuzuPluginDescriptor* disk_actions,
+                                 std::shared_ptr<CollectorWorkers> workers,
+                                 DeviceCiTuning tuning) {
     SyncSource src;
     src.name = "device_ci";
     src.interval = std::chrono::hours{24};
-    src.collect = [hardware, device_identity, os_info, network_config,
-                   disk_actions]() -> std::optional<std::pair<std::string, std::string>> {
+    const auto limit = tuning.time_limit.count() > 0
+                           ? tuning.time_limit
+                           : std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 kDeviceCiSectionLimit);
+    src.collect = [hardware, device_identity, os_info, network_config, disk_actions,
+                   workers = std::move(workers), limit,
+                   runner = std::move(tuning.runner)]() -> std::optional<std::pair<std::string,
+                                                                                 std::string>> {
         if (hardware == nullptr || device_identity == nullptr || os_info == nullptr ||
             network_config == nullptr) {
             spdlog::debug("sync: a device_ci source plugin is not loaded — source idle "
@@ -708,12 +730,32 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
             return std::nullopt;
         }
 
-        // The section actions added with v2 never abort the cycle: a failure, truncation or an
-        // absent plugin becomes a typed section status in the blob. A planned leg is the norm
-        // until the legs land, so a degraded section is only a debug line.
+        // The section actions added with v2 never abort the cycle: a failure, truncation, an
+        // absent plugin or a worker that did not answer becomes a typed section status in the
+        // blob. Each runs on a detached worker under `limit` (single-flight per plugin, shared
+        // with installed_software). A planned leg is the norm until the legs land, so a degraded
+        // section is only a debug line.
         auto run_section = [&](const YuzuPluginDescriptor* d, const char* action,
                                CiActionResult& dst) {
-            dst = to_action_result(dispatcher.run(d, action));
+            CollectorCall call = bounded_collector_call(workers, d->name, d, action, {}, limit,
+                                                        LocalDispatcher::kCaptureMaxBytes, runner);
+            switch (call.outcome) {
+            case CollectorCall::Outcome::completed:
+                dst = to_action_result(std::move(call.result));
+                break;
+            case CollectorCall::Outcome::timed_out:
+                dst = section_unanswered(kReasonTimeout);
+                break;
+            case CollectorCall::Outcome::busy:
+                dst = section_unanswered(kReasonBusy);
+                break;
+            case CollectorCall::Outcome::rejected:
+                dst = section_unanswered(kReasonRejected);
+                break;
+            case CollectorCall::Outcome::not_loaded:
+                dst = section_unanswered("agent:plugin_not_loaded");
+                break;
+            }
             if (dst.rc != 0 || dst.truncated || dst.status == YUZU_RESULT_STATUS_UNAVAILABLE ||
                 dst.status == YUZU_RESULT_STATUS_PERMISSION_DENIED)
                 spdlog::debug("sync: device_ci section action '{}' degraded (rc={}, truncated={})",
@@ -726,9 +768,9 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
         inputs.disk_actions_loaded = disk_actions != nullptr;
         if (disk_actions != nullptr) {
             // The Windows volumes leg has no deadline on its DeviceIoControl calls (see
-            // windows_volumes_deferred_result). Windows partitions runs bounded WMI queries
-            // (agents/shared/wmi_bounded.hpp) and is dispatched like every other OS; only
-            // Windows topology is still status-only.
+            // windows_volumes_deferred_result): a worker would bound the wait, not the call, so
+            // it is not run. Windows partitions runs bounded WMI queries
+            // (agents/shared/wmi_bounded.hpp) and is dispatched like every other OS.
             if constexpr (kWindowsHost)
                 inputs.volumes = windows_volumes_deferred_result();
             else
