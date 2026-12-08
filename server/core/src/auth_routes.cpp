@@ -5069,6 +5069,15 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             mfa_at = (asserted > now) ? now : asserted; // clamp a future iat to "now"
         }
 
+        // The administrator-group fact this sign-in records (#5182): the configured group when
+        // the groups claim resolves admin (the same function and inputs the session is minted
+        // from just below), else empty. An absent or over-limit groups claim reaches here with
+        // an empty list, so it resolves user and records nothing.
+        const std::string idp_admin_group =
+            auth::resolve_role_from_groups(claims.groups, admin_gid) == auth::Role::admin
+                ? admin_gid
+                : std::string{};
+
         auto session_token = auth_mgr_.create_oidc_session(display, email, claims.sub, claims.iss,
                                                            claims.groups, admin_gid, mfa_at);
 
@@ -5141,10 +5150,36 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // called HERE, outside `create_oidc_session` — that method holds
         // `mu_` for the in-memory session map, and this performs
         // independent auth.db I/O that must not serialize behind it.
-        // Fail-soft: a provisioning error is logged and swallowed by
-        // `provision_sso_identity` itself; the session minted above is
-        // never un-minted because of it (a login must not fail here).
-        auth_mgr_.provision_sso_identity(username, claims.iss, claims.sub, display);
+        //
+        // #5182: the same write records the administrator-group fact of THIS sign-in
+        // (`idp_admin_group`, empty when it resolved user). A failed write refuses the
+        // sign-in: a demoting sign-in whose write failed would otherwise leave an earlier
+        // administrator record in place. The session just minted is invalidated by its own
+        // token (never `invalidate_user_sessions`, which would end the user's unrelated
+        // sessions) and no cookie is set. An id the store cannot hold has no row, so the
+        // sign-in proceeds as before.
+        if (auth_mgr_.provision_sso_identity(username, claims.iss, claims.sub, display,
+                                             idp_admin_group) ==
+            auth::SsoProvisionOutcome::kWriteFailed) {
+            const bool persisted = auth_mgr_.invalidate_session(session_token);
+            spdlog::warn("OIDC callback refused after the session was minted: the identity "
+                         "fact for '{}' could not be written{}",
+                         ::yuzu::log_key_token(username),
+                         persisted ? "" : " (the durable session delete failed)");
+            audit_log_for_principal(req, "auth.oidc_login_failed", "failure", username, "user", "",
+                                    "",
+                                    std::string("reason=identity_fact_write_failed") +
+                                        (persisted ? "" : ";db_persisted=false"));
+            emit_event("auth.oidc_login_failed", req,
+                       {{"source_ip", req.remote_addr}, {"error", "identity_fact_write_failed"}},
+                       {}, Severity::kWarn);
+            if (auto* m = auth_mgr_.metrics_registry()) {
+                m->counter("yuzu_auth_oidc_login_total", {{"result", "error"}, {"role", "none"}})
+                    .increment();
+            }
+            res.set_redirect("/login?error=sso_failed");
+            return;
+        }
 
         // ADR-2001 §2/D2 — form a durable SCIM identity link (if the
         // configured link-claim value matches EXACTLY ONE active SCIM

@@ -513,6 +513,13 @@ const std::vector<pg::PgMigration>& migrations() {
          "SET LOCAL lock_timeout = '3s'; "
          "ALTER TABLE users ADD COLUMN mfa_failed_count INTEGER NOT NULL DEFAULT 0, "
          "ADD COLUMN mfa_locked_until TIMESTAMPTZ, ADD COLUMN mfa_last_attempt_at TIMESTAMPTZ;"},
+        // v5 (#5182): the administrator-group fact of the principal's most recent OIDC
+        // sign-in. NULL on every existing row (NULL = no sign-in has attested admin); only
+        // upsert_sso_identity writes it. Additive, same lock_timeout shape as v4.
+        {5,
+         "SET LOCAL lock_timeout = '3s'; "
+         "ALTER TABLE users ADD COLUMN idp_admin_group TEXT, "
+         "ADD COLUMN idp_admin_asserted_at TIMESTAMPTZ;"},
     };
     return kMigrations;
 }
@@ -1035,7 +1042,8 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
                                                               const std::string& iss,
                                                               const std::string& sub,
                                                               const std::string& display_name,
-                                                              const std::string& source) {
+                                                              const std::string& source,
+                                                              const std::string& idp_admin_group) {
     if (principal.starts_with(kEngineReservedPrefix)) {
         spdlog::warn("upsert_sso_identity rejected reserved 'engine:' principal: '{}'",
                      ::yuzu::log_key_token(principal));
@@ -1052,8 +1060,8 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
     // re-login match key; `display_name` is operator-facing but stored
     // alongside them, so it is rejected too rather than silently truncated.
     if (has_embedded_nul(iss) || has_embedded_nul(sub) || has_embedded_nul(display_name) ||
-        has_embedded_nul(principal)) {
-        spdlog::warn("upsert_sso_identity rejected embedded NUL in principal/iss/sub/display_name");
+        has_embedded_nul(principal) || has_embedded_nul(idp_admin_group)) {
+        spdlog::warn("upsert_sso_identity rejected embedded NUL in a text field");
         return std::unexpected(AuthDBError::WriteFailed);
     }
 
@@ -1062,18 +1070,28 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
     // deliberately omits role/elevation_eligible/is_active so a standing
     // grant, JIT eligibility, and a deprovisioning-sweep soft-delete all
     // survive re-login (#1852 CRITICAL invariant / governance round).
+    //
+    // The administrator-group fact (#5182) is written on EVERY sign-in, in both arms, from the
+    // one decision the session was minted with: a non-empty `idp_admin_group` records it with
+    // the database clock, an empty one stores NULL (a sign-in that did not resolve admin, for
+    // any reason, leaves nothing attested). The ON CONFLICT arm takes the new value as is, so a
+    // demoting sign-in clears an earlier assertion.
     auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
     if (!lease)
         return std::unexpected(AuthDBError::WriteFailed);
     pg::PgResult res = pg::exec_params(
         lease.get(),
         "INSERT INTO auth.users(username, password_hash, salt_hex, role, identity_source, "
-        "                       external_iss, external_sub, display_name, last_seen_at) "
-        "VALUES ($1, '', '', 'user', $2, $3, $4, $5, now()) "
+        "                       external_iss, external_sub, display_name, last_seen_at, "
+        "                       idp_admin_group, idp_admin_asserted_at) "
+        "VALUES ($1, '', '', 'user', $2, $3, $4, $5, now(), NULLIF($6::text, ''), "
+        "        CASE WHEN $6::text <> '' THEN now() END) "
         "ON CONFLICT (username) DO UPDATE SET "
-        "  display_name = excluded.display_name, last_seen_at = now() "
+        "  display_name = excluded.display_name, last_seen_at = now(), "
+        "  idp_admin_group = excluded.idp_admin_group, "
+        "  idp_admin_asserted_at = excluded.idp_admin_asserted_at "
         "RETURNING id",
-        std::vector<std::string>{principal, source, iss, sub, display_name});
+        std::vector<std::string>{principal, source, iss, sub, display_name, idp_admin_group});
     if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0) {
         spdlog::error("upsert_sso_identity failed for '{}'", ::yuzu::log_key_token(principal));
         return std::unexpected(AuthDBError::WriteFailed);

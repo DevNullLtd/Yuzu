@@ -394,18 +394,28 @@ public:
     /// On first login this INSERTs a row with `password_hash`/`salt_hex` = ''
     /// (never resolvable on the local login path — see file header note),
     /// `role='user'`, `elevation_eligible=false`. On every subsequent login
-    /// the `ON CONFLICT` arm refreshes ONLY `display_name`/`last_seen_at` —
-    /// it deliberately does NOT touch `role` or `elevation_eligible`, so an
+    /// the `ON CONFLICT` arm refreshes ONLY `display_name`/`last_seen_at` (plus the two
+    /// administrator-group columns below). It
+    /// deliberately does NOT touch `role` or `elevation_eligible`, so an
     /// admin's standing role grant and JIT-elevation eligibility for this
     /// principal survive re-login. Call from the OIDC callback AFTER minting
     /// the session (independent DB I/O, not under AuthManager's `mu_`); a
-    /// failure here degrades to "this principal cannot elevate", never
-    /// "cannot log in" (fail-soft — see `AuthManager::provision_sso_identity`).
+    /// failed write is returned to the caller, and the OIDC callback refuses the
+    /// sign-in on it (see `AuthManager::provision_sso_identity`).
+    ///
+    /// `idp_admin_group` is the administrator-group fact of THIS sign-in, written in both arms
+    /// with the same statement: the group id the sign-in resolved admin through, or empty when
+    /// it resolved `user` for any reason. Non-empty stores `idp_admin_group` and
+    /// `idp_admin_asserted_at = now()` (the database clock); empty stores NULL in both columns,
+    /// so a later non-admin sign-in clears an earlier assertion. Nothing else writes these two
+    /// columns. The default is empty ("not attested"), the safe direction for a caller that has
+    /// no admin decision to record.
     std::expected<void, AuthDBError> upsert_sso_identity(const std::string& principal,
                                                           const std::string& iss,
                                                           const std::string& sub,
                                                           const std::string& display_name,
-                                                          const std::string& source);
+                                                          const std::string& source,
+                                                          const std::string& idp_admin_group = {});
 
     /// Get a user by username. Returns UserEntry on success.
     std::expected<auth::UserEntry, AuthDBError> get_user(const std::string& username);
