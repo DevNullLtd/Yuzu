@@ -873,6 +873,29 @@ registered allowlist (if it is a legitimate, reviewed acquisition
 path) or removing the raw spawn in favour of the sanctioned subprocess
 runner.
 
+### Required "CHANGELOG order" check and its shards (`docs-lint.yml`, #8380)
+
+"CHANGELOG order", one of the required checks in both rulesets, is the `changelog-order` aggregator
+job in `docs-lint.yml`. It runs no gate itself: the build-free gates run in four parallel shards
+(`docs-lint-changelog-docs`, `docs-lint-wiring-tripwires`, `docs-lint-wiring-selftests`,
+`docs-lint-release-packaging`), and the aggregator (`if: always()`) goes green only when the exact
+set of four shards it expects all finished `success`. A failed, skipped or cancelled shard, including
+one cancelled at its own limit, reds the required check; the error line names the shard. Only the
+aggregator's name is required, so a shard can be renamed, added or re-cut without a ruleset change,
+as long as `needs:` and the aggregator's expected-shard set change together.
+
+Every shard has `timeout-minutes: 10` as a backstop. The real margin is the load: each shard is
+kept to about half its limit on a normal run. Before #8380 the shards had 5 minutes (the
+wiring-tripwires shard 8 from 6ca9b445f9) and the wiring-tripwires shard ran 3 to 5+ minutes, so at
+5 minutes it was cancelled at its limit on about one run in six in early December 2026. #8380 moved
+six of its heaviest gates, with their self-tests (which mutate the real sources in memory), into
+`docs-lint-wiring-selftests`, which checks out shallow because none of its steps reads git history.
+Measured on the green runs of 2026-12-06 to 12-08, the medians are about 147 s (changelog-docs),
+136 s (wiring-tripwires), 132 s (wiring-selftests) and 172 s (release-packaging), the two wiring
+figures estimated from each run's measured step times. When a shard's typical run passes about
+5 minutes, move steps or add a shard rather than raising the limit again; the workflow's `BUDGET`
+comment above the shards says how to measure per-step times.
+
 ### Plugin README gates (`docs` suite + `docs-lint.yml`, `docs/plugin-readme-standard.md`)
 
 Two gates keep each plugin's `agents/plugins/<name>/README.md` honest. The
