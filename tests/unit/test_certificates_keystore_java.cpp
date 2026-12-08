@@ -9,6 +9,11 @@
  * certificates: a trusted entry (ca3) and a key entry whose public chain is leaf4 then ca2. The key itself is
  * never read, so nothing here can fail on one.
  *
+ * THE OPERATOR PASSWORD. A keystore password the operator delivered is tried first. The JKS, JCEKS and BKS files
+ * re-sealed under it come from tests/unit/certificates_operator_password_fixtures.hpp (the fixtures above with their
+ * last 20 bytes recomputed; no JDK on the host). A non-ASCII password is pinned by a UTF-16BE byte vector typed in
+ * that header, an oracle the product's own conversion does not share.
+ *
  * MUTATION NOTES (each case FAILS if the named rule is removed):
  *  - entries: a key entry's chain not read, its key read instead of skipped, or the wrong certificate taken as the
  *    one the key belongs to fails [entries].
@@ -19,6 +24,8 @@
  *    certificate of its entry fails [bounds].
  *  - foreign: a certificate of a type other than X.509 that is skipped with no gap fails [bounds][foreign].
  *  - budget: a BKS derivation that runs without admit, or an over-bound count that is derived, fails [kdf_budget].
+ *  - operator password: a delivered password not tried first, not tried in a Java store, converted to UTF-16BE by
+ *    widening each byte, or tried outside the budget fails [operator].
  *  - decode: a certificate that does not decode and is dropped or read as valid fails [decode].
  */
 
@@ -30,6 +37,7 @@
 #include "certificates_scan.hpp"
 
 #include "certificates_keystore_fixtures.hpp"
+#include "certificates_operator_password_fixtures.hpp"
 
 #include <algorithm>
 #include <string>
@@ -40,6 +48,7 @@ namespace cd = yuzu::certificates_discover;
 namespace sc = yuzu::shared::cert;
 namespace scan = yuzu::certificates_scan;
 namespace fx = yuzu::test::certkeystore;
+namespace op = yuzu::test::certopw;
 
 namespace {
 
@@ -59,6 +68,11 @@ std::span<const unsigned char> span_of(const std::string& s) {
 /// The file through the scan parser: its objects in file order and its gaps.
 cd::ParsedFile read(const std::string& name, std::string bytes) {
     return scan::parse_scan_file(name, bytes);
+}
+
+/// The same, with the one keystore password a scan delivered (null: none).
+cd::ParsedFile read_with(const std::string& name, std::string bytes, const char* operator_password) {
+    return scan::parse_scan_file(name, bytes, {}, operator_password);
 }
 
 /// Hand-built layouts for the bounds cases only (test code: the product never writes a keystore). The real-tool files
@@ -192,7 +206,7 @@ TEST_CASE("bks budget: an integrity iteration count above the limit is kdf_over_
     ks::KdfBudget budget;
     std::string scratch;
     std::string copy = bytes;
-    const auto got = scan::parse_scan_file("a.bks", copy, budget, scratch);
+    const auto got = scan::parse_scan_file("a.bks", copy, budget, scratch, nullptr);
     CHECK(budget.derivations() == 0);
     REQUIRE(budget.refused().has_value());
     CHECK(*budget.refused() == ks::KdfBudget::Verdict::over_bound);
@@ -202,7 +216,7 @@ TEST_CASE("bks budget: an integrity iteration count above the limit is kdf_over_
     // the control: the real count (1,814) is admitted, derived and verified
     ks::KdfBudget real;
     std::string again = fx::kBks2Changeit;
-    const auto ok = scan::parse_scan_file("a.bks", again, real, scratch);
+    const auto ok = scan::parse_scan_file("a.bks", again, real, scratch, nullptr);
     CHECK(real.derivations() == 2); // the empty password, then the default
     CHECK(prop(ok.objects.at(0), "ks.opened_with") == "default_password");
 }
@@ -211,7 +225,7 @@ TEST_CASE("bks budget: the stop predicate is asked before the derivation", "[cer
     ks::KdfBudget budget([] { return true; });
     std::string scratch;
     std::string bytes = fx::kBks2Changeit;
-    const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch);
+    const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, nullptr);
     CHECK(budget.derivations() == 0);
     CHECK(got.objects.size() == 3); // read, not verified
     CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.reason == "deadline_exceeded"; }));
@@ -375,4 +389,121 @@ TEST_CASE("keystore bounds: a long alias is bounded to the row's field before it
     const auto shorter = read("a.jks", jks_with_alias("server"));
     REQUIRE(shorter.objects.size() == 100);
     CHECK(shorter.objects[0].alias == "server");
+}
+
+// ---- the operator password ----
+
+TEST_CASE("jks and jceks: a store re-sealed under the operator password verifies as operator_password and never says its text",
+          "[certificates_keystore][integrity][operator]") {
+    const std::string wide = op::utf16be_of_ascii(op::kPassword);
+    for (const bool jceks : {false, true}) {
+        const std::string sealed = op::reseal_java(jceks ? fx::kJceksChangeit : fx::kJksChangeit, wide);
+        const auto got = read_with("a.keystore", sealed, op::kPassword);
+        expect_entries(got, {jceks ? "jceks" : "jks", "operator_password"});
+        for (const cd::FileObject& o : got.objects)
+            for (const sc::Prop& p : o.props)
+                CHECK(p.value.find(op::kPassword) == std::string::npos);
+        // the control: without the password the same bytes verify under no candidate
+        CHECK(prop(read_with("a.keystore", sealed, nullptr).objects.at(0), "ks.opened_with") == "not_verified");
+    }
+}
+
+TEST_CASE("jks: a non-ASCII operator password is converted to UTF-16BE, pinned by a byte vector the product does not share",
+          "[certificates_keystore][integrity][operator]") {
+    const std::string sealed = op::reseal_java(fx::kJksChangeit, op::kNonAsciiUtf16be);
+    expect_entries(read_with("a.keystore", sealed, op::kNonAsciiPassword), {"jks", "operator_password"});
+    // the control: a conversion that drops the high byte (one byte per character) digests another string
+    CHECK(prop(read_with("a.keystore", sealed, "pass").objects.at(0), "ks.opened_with") == "not_verified");
+    // a byte string that is not valid UTF-8 is read as Latin-1 by OpenSSL's conversion: the same letters, the same digest
+    CHECK(prop(read_with("a.keystore", sealed, "p\xE4ss").objects.at(0), "ks.opened_with") == "operator_password");
+}
+
+TEST_CASE("jks: a wrong operator password falls through to the empty and the default password, and the default as the operator password reads operator_password",
+          "[certificates_keystore][integrity][operator]") {
+    expect_entries(read_with("a.keystore", fx::kJksChangeit, op::kWrongPassword), {"jks", "default_password"});
+    expect_entries(read_with("a.keystore", fx::kJksEmpty, op::kWrongPassword), {"jks", "empty_password"});
+    // tried first: the recorded consequence is that a store the default also opens reports the delivered password
+    expect_entries(read_with("a.keystore", fx::kJksChangeit, "changeit"), {"jks", "operator_password"});
+    // no candidate verifies: the certificates are still read and the answer carries no gap (a Java store has no lock)
+    const std::string sealed = op::reseal_java(fx::kJksChangeit, op::utf16be_of_ascii(op::kPassword));
+    const auto none = read_with("a.keystore", sealed, op::kWrongPassword);
+    REQUIRE(none.objects.size() == 3);
+    CHECK(none.gaps.empty());
+    for (const cd::FileObject& o : none.objects)
+        CHECK(prop(o, "ks.opened_with") == "not_verified");
+}
+
+TEST_CASE("bks v2 and v1: a store re-sealed under the operator password verifies as operator_password; a wrong one falls through",
+          "[certificates_keystore][integrity][operator]") {
+    for (const std::string* original : {&fx::kBks2Changeit, &fx::kBks1Changeit}) {
+        const std::string sealed = op::reseal_bks(*original, op::kPassword);
+        const auto got = read_with("a.bks", sealed, op::kPassword);
+        REQUIRE(got.objects.size() == 3);
+        for (const cd::FileObject& o : got.objects) {
+            CHECK(prop(o, "ks.opened_with") == "operator_password");
+            for (const sc::Prop& p : o.props)
+                CHECK(p.value.find(op::kPassword) == std::string::npos);
+        }
+        CHECK(prop(read_with("a.bks", sealed, nullptr).objects.at(0), "ks.opened_with") == "not_verified");
+        CHECK(prop(read_with("a.bks", *original, op::kWrongPassword).objects.at(0), "ks.opened_with") == "default_password");
+    }
+}
+
+TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an over-limit count derives nothing",
+          "[certificates_keystore][kdf_budget][operator]") {
+    const std::string sealed = op::reseal_bks(fx::kBks2Changeit, op::kPassword);
+    // exactly one derivation when the delivered password matches, and three when it does not (it, empty, default)
+    {
+        ks::KdfBudget budget;
+        std::string scratch;
+        std::string bytes = sealed;
+        const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
+        CHECK(budget.derivations() == 1);
+        CHECK(prop(got.objects.at(0), "ks.opened_with") == "operator_password");
+    }
+    {
+        ks::KdfBudget budget;
+        std::string scratch;
+        std::string bytes = fx::kBks2Changeit;
+        const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kWrongPassword);
+        CHECK(budget.derivations() == 3);
+        CHECK(prop(got.objects.at(0), "ks.opened_with") == "default_password");
+    }
+    // a stop that answers true at its first ask: not verified, deadline_exceeded, zero derivations
+    {
+        ks::KdfBudget budget([] { return true; });
+        std::string scratch;
+        std::string bytes = sealed;
+        const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
+        CHECK(budget.derivations() == 0);
+        CHECK(prop(got.objects.at(0), "ks.opened_with") == "not_verified");
+        CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.reason == "deadline_exceeded"; }));
+    }
+    // an iteration count over the limit: kdf_over_bound, zero derivations, the certificates still read
+    {
+        std::string bytes = sealed;
+        const std::size_t at = 4 + 4 + 20;
+        bytes[at] = '\x00';
+        bytes[at + 1] = '\x10';
+        bytes[at + 2] = '\x00';
+        bytes[at + 3] = '\x00';
+        ks::KdfBudget budget;
+        std::string scratch;
+        const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
+        CHECK(budget.derivations() == 0);
+        REQUIRE(budget.refused().has_value());
+        CHECK(*budget.refused() == ks::KdfBudget::Verdict::over_bound);
+        CHECK(got.objects.size() == 3);
+        CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.reason == "kdf_over_bound"; }));
+    }
+}
+
+TEST_CASE("keystores: with no operator password the three candidates are tried and none reads operator_password",
+          "[certificates_keystore][integrity][operator]") {
+    expect_entries(read_with("a.keystore", fx::kJksChangeit, nullptr), {"jks", "default_password"});
+    expect_entries(read_with("a.keystore", fx::kJksEmpty, nullptr), {"jks", "empty_password"});
+    expect_entries(read_with("a.keystore", fx::kJceksChangeit, nullptr), {"jceks", "default_password"});
+    expect_entries(read_with("a.bks", fx::kBks2Changeit, nullptr), {"bks", "default_password"});
+    expect_entries(read_with("a.bks", fx::kBks2Empty, nullptr), {"bks", "empty_password"});
+    expect_entries(read_with("a.bks", fx::kBks1Changeit, nullptr), {"bks", "default_password"});
 }

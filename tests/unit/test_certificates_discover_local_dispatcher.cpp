@@ -26,6 +26,7 @@
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
 
+#include "command_secrets.hpp"
 #include "local_dispatcher.hpp"
 
 #include "certificates_discover.hpp"
@@ -373,6 +374,7 @@ TEST_CASE("certificates plugin: scan is declared on all three legs and its text 
     for (const auto* leg : {&found->macos_leg, &found->windows_leg})
         CHECK(std::string_view(leg->fallback).find("user_dir_unmeasured") != std::string_view::npos);
     CHECK(note.find("changeit") == std::string::npos); // the default password's text is one constant, nowhere else
+    CHECK(note.find("keystore_secret_ref") != std::string::npos); // the one reference parameter, named in the order of tries
 }
 
 TEST_CASE("certificates plugin: an invalid scan request or a forged cursor is refused with exit code 1 and no read",
@@ -401,5 +403,46 @@ TEST_CASE("certificates plugin: an invalid scan request or a forged cursor is re
     refuse("scan", {{"where", "ks.opened_with near x"}}, "unknown_operator");
     refuse("scan", {{"expires_within_days", "30"}}, "as_of_required");
     refuse("scan", {{"cursor", "cd1.AAAA.00000000000000000000000000000000"}}, "bad_cursor");
+    // a named reference with nothing delivered reads nothing: no scope is installed here, so the one secret read gets NULL
+    refuse("scan", {{"keystore_secret_ref", "it_ks"}}, "secret_not_delivered");
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+TEST_CASE("certificates plugin: scan reads the secret its parameter names, once, by that key, for this plugin only",
+          "[certificates_scan][plugin][secret_ref]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const std::string forged = "cd1.AAAA.00000000000000000000000000000000";
+    const auto first_row = [&](std::string_view action, std::vector<std::pair<std::string, std::string>> params) {
+        const auto r = run(*plugin, action, std::move(params));
+        CHECK(r.rc == 1);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE(rows.size() == 1);
+        return rows[0];
+    };
+    yuzu::agent::CommandSecrets bag;
+    std::string delivered = "value-the-test-delivers"; // CommandSecrets::add takes ownership of the text, wiping this copy
+    bag.add("it_ks", delivered);
+    {
+        yuzu::agent::ScopedCommandSecrets scope("certificates", bag);
+        // the positive control: with the secret delivered the request passes the secret check and reaches the cursor
+        // check, which refuses the forged cursor: the one call site read the value by the key the parameter named
+        CHECK(first_row("scan", {{"keystore_secret_ref", "it_ks"}, {"cursor", forged}}).starts_with("discover|invalid|bad_cursor|"));
+        // another key than the one delivered, and no reference at all, are not the same answer
+        CHECK(first_row("scan", {{"keystore_secret_ref", "it_other"}}).starts_with("discover|invalid|secret_not_delivered|"));
+        CHECK(first_row("scan", {{"cursor", forged}}).starts_with("discover|invalid|bad_cursor|"));
+        // `discover` has no such parameter: it reads no secret, so the reference changes nothing for it
+        CHECK(first_row("discover", {{"keystore_secret_ref", "it_other"}, {"cursor", forged}}).starts_with("discover|invalid|bad_cursor|"));
+    }
+    {
+        // a secret delivered to another plugin is not this plugin's
+        yuzu::agent::ScopedCommandSecrets other_plugin("example", bag);
+        CHECK(first_row("scan", {{"keystore_secret_ref", "it_ks"}}).starts_with("discover|invalid|secret_not_delivered|"));
+    }
     plugin->descriptor->shutdown(ctx.get());
 }

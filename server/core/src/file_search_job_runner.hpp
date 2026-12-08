@@ -44,16 +44,22 @@
 /// turn, which with more active jobs than one tick covers is a later tick; between its turns a job
 /// reads nothing and dispatches nothing, and slices already sent keep running on their devices.
 ///
-/// Authority, asked again on every tick (once per creator, however many of its jobs are active).
-/// Both answers are three-state:
+/// Authority, asked again on every tick (once per creator, however many of its jobs are active,
+/// except the approval cover, which is asked of each job that holds one). Every answer is
+/// three-state:
 ///   - stored rows are read only while the job's creator holds global
 ///     Forensics:Read, and the job runs only while its creator is an
-///     administrator.
-///   - a definite "no" to either ends the job. An answer that could not be
-///     determined holds it (nothing is read, recorded or dispatched), and only
-///     the job window still applies.
+///     administrator or, for a job created under an approval, while that approval still covers it
+///     (`Deps::approval_covers`, asked at every turn for the subject recomputed from the stored
+///     row; it ends 24 hours after the ticket's first use, or with the approval's own lifetime,
+///     whichever comes first). Such a creator need not be an administrator.
+///   - a definite "no" to any of them ends the job (`approval_cover_ended` for the cover). An
+///     answer that could not be determined holds it (nothing is read, recorded or dispatched),
+///     and only the job window still applies.
 ///   - a slice is dispatched as the creator, through the same confined dispatch
-///     chokepoint as any operator dispatch. A refusal there sends nothing and the
+///     chokepoint as any operator dispatch, and for a job under an approval as covered by that
+///     ticket (`ApprovalProvenance::Ticket`, the fourth stamping site of dispatch_caller.hpp). A
+///     refusal there sends nothing and the
 ///     claim is reverted. It never ends the job, because the chokepoint fails
 ///     closed and cannot tell a refusal from a store it could not read.
 ///
@@ -72,6 +78,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -84,7 +91,9 @@
 
 namespace yuzu::server {
 
+class ApprovalManager; // approval_manager.hpp
 class ResponseStore;
+struct AuditEvent; // audit_store.hpp
 
 /// One stored response row of a slice: the only three columns that are copied.
 struct SliceChunk {
@@ -101,6 +110,16 @@ struct ChunkRead {
     /// A read bound was reached: the chunks are not the whole answer.
     bool saturated{false};
 };
+
+/// The production `Deps::approval_covers`: the already-spent ticket `approval_id` of kind
+/// `ApprovalOrigin::kFileSearchJob` and definition `file_search_job::kApprovalDefinitionId` still
+/// covers `creator` for `subject` (the approval store's own predicate: same principal, same
+/// subject, 24 hours from first use, never past the approval's lifetime, an unbound ticket, a
+/// reviewer who is not the submitter, on the database clock). A null manager or a store that could
+/// not answer is unexpected, never false.
+[[nodiscard]] std::expected<bool, std::string>
+file_search_job_approval_covers(const ApprovalManager* approvals, const std::string& approval_id,
+                                const std::string& creator, const std::string& subject);
 
 /// The production read of one slice's stored answer, newest page first, through
 /// the Forensics tier: `visible` is what the visibility resolver answered for the
@@ -122,6 +141,44 @@ public:
         std::string kinds;
     };
 
+    /// One job's end, as one path of the runner decided it.
+    struct JobEnd {
+        std::string job_id;
+        std::string created_by;
+        std::string status; ///< complete | failed | cancelled
+        std::string reason; ///< empty for `complete`
+        /// The guarded transition took effect. False: another writer ended the job first, or the
+        /// store did not answer; the next tick asks again.
+        bool applied{false};
+    };
+
+    /// Who asked and from where, as the surface that called `create` or `cancel` knows it. The
+    /// audit rows of that request copy it; a background row carries none of it.
+    struct Origin {
+        std::string principal_role;
+        std::string source_ip;
+        std::string user_agent;
+        std::string session_id;
+        std::string principal_class;
+    };
+
+    /// What `cancel` answers: the job's status and reason after the call, and whether this call
+    /// changed it.
+    struct CancelResult {
+        std::string status;
+        std::string reason;
+        bool changed{false};
+    };
+
+    /// What one tick reports about itself, once, when it ends.
+    struct TickReport {
+        /// Active jobs after the pass. nullopt = the store could not count them.
+        std::optional<int> active_jobs;
+        /// Monotonic milliseconds from the start of the pass (the start of the tick budget) to its
+        /// end. nullopt for a tick that had no job to work on.
+        std::optional<std::int64_t> duration_ms;
+    };
+
     struct Deps {
         FileSearchJobStore* store{nullptr};
         /// The creator's CURRENT dispatch identity, passed to `dispatch` unchanged.
@@ -133,8 +190,9 @@ public:
             const std::string& execution_id, const DispatchCaller& caller)>
             dispatch;
         std::function<ForensicsVisibility(const std::string& username)> forensics_for;
-        /// The creator's CURRENT administrator role. true = an administrator; false = definitely
-        /// not (no such account, or another role); unexpected = the auth store could not answer.
+        /// The creator's CURRENT administrator role, asked by `create` and by every tick. true = an
+        /// administrator; false = definitely not (no such account, or another role); unexpected =
+        /// the auth store could not answer (`create` answers `unavailable`, a tick holds the job).
         std::function<std::expected<bool, std::string>(const std::string& username)> admin_for;
         /// nullopt = the response store could not be read.
         std::function<std::optional<ChunkRead>(const std::string& execution_id,
@@ -157,18 +215,101 @@ public:
         /// Active jobs read per page; 0 = `FileSearchJobStore::kActivePageRows`. A page size for
         /// tests, as `read_slice_chunks` takes its bounds.
         int active_page_rows{0};
+        /// Called once for every end the runner decides, after the store answered, with whether it
+        /// was applied. Unset = ignored.
+        std::function<void(const JobEnd&)> on_job_end;
+        /// Called when a tick ends. A tick with no active job reports 0 active jobs and no duration
+        /// and reads neither clock. A tick whose page of active jobs could not be read reports
+        /// nothing: it decided nothing. A tick that worked reports the count of active jobs it then
+        /// read and how long the pass took. Unset = ignored.
+        std::function<void(const TickReport&)> on_tick;
+        /// The audit sink: true = the row persisted. Unset = no evidence can be kept, so `create`
+        /// and `cancel` answer `unavailable` as their first statement and a tick does nothing. The
+        /// rows are the runner's, so every surface that reaches it inherits them:
+        /// `file_search_job.create` and `file_search_job.cancel` (requested, denied, failure),
+        /// `file_search_job.end` (principal system), and the tick's `response.forensics.read` with
+        /// surface `job`. A `requested` row is written before its effect and fails closed (no row,
+        /// no effect); every other row is best effort or set-and-proceed, and a sink that cannot
+        /// persist one counts it.
+        std::function<bool(const AuditEvent&)> audit;
+        /// Does the approval ticket `approval_id` still cover `creator` running the job whose
+        /// `approval_subject` is `subject`? true = covered; false = not (an answer the approval
+        /// store gave); unexpected = the approval store could not answer. Asked by `create` for the
+        /// ticket the request names, and by every turn of a job that holds one. Unset = unanswerable.
+        /// The production binding is `file_search_job_approval_covers`.
+        std::function<std::expected<bool, std::string>(
+            const std::string& approval_id, const std::string& creator, const std::string& subject)>
+            approval_covers;
     };
 
     explicit FileSearchJobRunner(Deps deps);
 
-    /// The job id, or a refusal token: `empty_targets`,
-    /// `forensics_read_required`, `confirmation_required`, or `unavailable` (the
-    /// only retryable one). A refusal stores nothing and dispatches nothing.
-    /// `confirm` is the caller's explicit choice and is never inferred. `create` does not check
-    /// that the creator is an administrator: `tick` ends the job of a creator who is not one.
+    /// The job id, or a refusal token: `invalid_root`, `invalid_pattern`, `invalid_kinds`,
+    /// `invalid_targets` (an id that cannot be written to an audit row), `empty_targets`,
+    /// `forensics_read_required`, `confirmation_required`, `creator_not_administrator`,
+    /// `approval_refused`, `unavailable` or `audit_unavailable`. The last two are the retryable
+    /// ones, faults of the server and not of the request: `unavailable` is Forensics,
+    /// administrator or approval authority that could not be determined, an audit sink that is not
+    /// wired, a store that is not open or no random id; `audit_unavailable` is a `requested` row
+    /// that did not persist. A refusal stores nothing and dispatches nothing. The shape of the
+    /// request is judged first and asks no authority. The checks run in this order: shape,
+    /// targets, entitlement (Forensics), confirmation, administrator, store; each refusal asks
+    /// nothing after it.
+    /// `confirm` is the caller's explicit choice and is never inferred. `create` asks the same
+    /// `admin_for` as `tick`: a creator who is not an administrator is refused, and `tick` ends the
+    /// job of a creator who stops being one.
+    ///
+    /// Audit. Every refusal that `create` decides for a reason that is the caller's (the shape,
+    /// the targets, no Forensics grant, no confirmation, not an administrator) writes ONE
+    /// `file_search_job.create` row with result `denied`, `reason=<token>` and no job id, best
+    /// effort: a row that does not persist changes nothing and the caller gets the same token.
+    /// `unavailable` and `audit_unavailable` are faults of the server and write no row. A request
+    /// that passes every check writes its `requested` row BEFORE the job is stored and is refused
+    /// `audit_unavailable`, with nothing stored, when that row did not persist; a store failure
+    /// after it writes a `failure` row, best effort. Each row names the request by the number of
+    /// target ids it carried, never the ids, and every caller-supplied text is cut to 256 bytes
+    /// and neutralised, so a row is small whatever the request held.
+    ///
+    /// Approval. A non-empty `approval_id` replaces the administrator check: the ticket must be
+    /// well formed (`is_valid_approval_id`, else `approval_refused`), `Deps::approval_covers` must
+    /// say that this creator already SPENT it for exactly this job's subject (a ticket that is
+    /// unspent, another principal's, or for another subject is `approval_refused`; an approval
+    /// store that cannot answer is `unavailable`), and no other job may hold it
+    /// (`approval_refused`, by the store's unique index). `create` neither mints nor spends a
+    /// ticket: the surface spends it in the same request, before it calls here, so `create` proves
+    /// the spend from the approval store and never trusts its caller. The job stores the id and the
+    /// digest of its target ids, and its tick asks the same question at every turn.
     [[nodiscard]] std::expected<std::string, std::string>
     create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
-           const std::string& creator);
+           const std::string& creator, const std::string& approval_id = {},
+           const Origin& origin = {});
+
+    /// Ends a job `cancelled`, or answers the status it already has. `actor` may cancel a job it
+    /// created, and an administrator (the stored role, `Deps::admin_for`) any job. A token on
+    /// refusal: `not_found` (no such job, or a job of another creator and an actor who is not an
+    /// administrator: the same answer for both), `audit_unavailable` (the `requested` row did not
+    /// persist, nothing changed) or `unavailable` (a store, the administrator check or the audit
+    /// sink could not answer or is not wired). A job that has ended answers its stored status with
+    /// `changed` false and writes no row. An actor who is not an administrator and does not own the
+    /// job gets one `denied` row and `not_found`, for an unknown id too, since the actor cannot
+    /// tell the two apart; an administrator's request for an unknown id writes no row, because
+    /// nothing was refused and nothing changed. An active job gets a `file_search_job.cancel` row
+    /// with result `requested` BEFORE it changes, and the end itself goes through `finish` (the
+    /// one guarded transition), so its devices that are still `pending` or `in_flight` become
+    /// `unknown` with reason `job_cancelled` and a `file_search_job.end` row follows.
+    ///
+    /// What cancel promises: it stops new CLAIMS. Once it has answered, no device of the job is
+    /// claimed again, because the claim statement of `claim_for_dispatch` requires an active job in
+    /// the same statement. A slice whose claim committed before the cancel may still be sent:
+    /// `admit` claims and sends one device at a time, so that is at most one slice per ticking
+    /// replica, and its device runs that one bounded read-only search. The answer of that slice,
+    /// and of every slice sent earlier, is never recorded: `finish_job` sweeps the device out of
+    /// `in_flight`, `record_answer` requires `in_flight`, and an ended job is not listed active.
+    /// There is no lock across a claim and its send, so nothing here says that nothing is sent
+    /// after `cancel` returns. Cancel is never fenced on the leader epoch: it is synchronous to
+    /// its caller and writes only through the guarded transition.
+    [[nodiscard]] std::expected<CancelResult, std::string>
+    cancel(const std::string& job_id, const std::string& actor, const Origin& origin = {});
 
     /// One scheduler cycle: a page of the active jobs from the resume point, one turn each,
     /// within the budget.
@@ -189,14 +330,23 @@ private:
     [[nodiscard]] bool turn(FileSearchJobStore::JobRow& job, Pass& pass);
     /// Reads and records the answers of the job's in-flight devices. False when the in-flight
     /// list could not be read (counted) or the pass ran out part-way; `spent` tells which.
+    /// `rows_read` is added the stored response rows the reads returned.
     [[nodiscard]] bool collect(const FileSearchJobStore::JobRow& job,
-                               const authz::VisibleSet& visible, Pass& pass);
+                               const authz::VisibleSet& visible, Pass& pass,
+                               std::size_t& rows_read);
+    /// The tick's `response.forensics.read` row for the stored rows one job turn read.
+    void audit_forensics_read(const FileSearchJobStore::JobRow& job, std::size_t rows,
+                              std::int64_t now);
     /// The trial verdict, then completion. True when the job is to end; nullopt when a read
     /// failed (counted), and the job is held. `trial` holds the job's trial rows, read only while
     /// it is on trial; completion is one existence probe, made only once it runs.
     [[nodiscard]] std::optional<bool>
     settle(FileSearchJobStore::JobRow& job,
            const std::vector<FileSearchJobStore::DeviceRow>& trial, Pass& pass);
+    /// The one way the runner ends a job: the guarded transition from the status the job was read
+    /// at, then `Deps::on_job_end` with whether it applied. True when it applied.
+    bool finish(const FileSearchJobStore::JobRow& job, std::string_view to, std::string_view reason,
+                std::int64_t now);
     /// Claims and dispatches the job's next slices within the in-flight budget: a job still on
     /// trial takes its ready rows from the trial rows it was handed, a running job reads at most
     /// the free slots of its pending rows. False when it was cut.

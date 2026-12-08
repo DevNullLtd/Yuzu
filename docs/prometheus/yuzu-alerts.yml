@@ -7234,9 +7234,10 @@ groups:
             with it fixed); pool_acquire_timeout and query_error correlate with
             yuzu_pg_* saturation or outage; outcome_unknown means the connection was
             lost after the DELETE was sent (the row may or may not be gone - check);
-            link_read_failed means an already-inactive SCIM user's linked oidc:/saml:
-            identities could not be read, so only the user name's row was erased (a
-            linked principal's row may remain - check).
+            link_read_failed means a second read of an already-inactive SCIM user's linked
+            oidc:/saml: identities failed on a PUT/PATCH active:false replay after the
+            sweep's own read succeeded, so only the identities the sweep resolved were
+            erased (an identity linked since may keep its row - check).
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/crypto.md#deprovision-erasure"
       - alert: YuzuMgmtGroupReadDegraded
         # A CONFINEMENT-feeding management-group read (ancestors / descendants /
@@ -9804,6 +9805,41 @@ groups:
             yuzu_server_revocation_source_resolver_in_flight: a value of 16 means every slot is
             in use.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/server-admin.md#registering-a-crl-source"
+  - name: yuzu-token-issuance
+    # Creating or rotating an API token for an oidc: or saml: principal first asks the SCIM
+    # principal-state gate whether the account is still active. When the gate cannot decide (a
+    # SCIM read or pool lease failure, or the gate threw) the issuance is refused with a retryable
+    # 503 and yuzu_server_token_issuance_gate_unavailable_total is incremented once per refusal.
+    # While it keeps rising, token creation and rotation answer 503 for every SSO principal,
+    # so rotation stops and bearer-only automation lapses at its expiry.
+    #
+    # The counter is the server's cumulative count, published about every 15 seconds. The rule
+    # reads the increase over 5 minutes and holds it for 10: the increase must stay above zero
+    # for 10 minutes, so refusals must keep arriving. One refusal, or a burst shorter than about
+    # 8 minutes, clears first and never pages; a longer run of refusals does.
+    #
+    # Known blind spots: a degraded gate while nobody creates or rotates a token raises nothing
+    # (that is not an outage anyone feels); the series is published from the first maintenance
+    # tick, so a counter born above 0 contributes no increase; the count is per replica.
+    rules:
+      - alert: YuzuTokenIssuanceGateUnavailable
+        expr: |
+          sum by (instance) (
+            increase(yuzu_server_token_issuance_gate_unavailable_total[5m])
+          ) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API token creation and rotation are failing for SSO accounts"
+          description: >-
+            yuzu_server_token_issuance_gate_unavailable_total has been increasing on
+            {{ $labels.instance }} for 10 minutes: token creation and rotation for oidc: and
+            saml: principals are answered 503 because the principal-state check could not read
+            the SCIM store or lease a connection. Nothing was issued and nothing was admitted
+            unchecked. Check /readyz and the SCIM schema, then pool exhaustion on this server.
+            Callers retry; rotation and bearer-only automation resume once the check can decide.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#api-token-issuance-hardening-metrics"
   - name: yuzu-metrics-scrape
     # /metrics requires authentication from every peer unless the server runs with
     # --metrics-no-auth or the opt-in --metrics-trust-loopback. A scrape job that sends no

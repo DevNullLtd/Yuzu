@@ -967,6 +967,19 @@ self-test still gates on the required `Linux gcc-15 debug` leg without depending
 job. A red self-test job means a frozen set no longer matches or a mutation went undetected; it is
 fixed by reviewing the edit, not by re-running the job.
 
+### Token issuance tripwire and self-test (`docs` suite + `docs-lint.yml`)
+
+`tests/test_token_issuance_tripwire.py` is a best-effort lexical check, not a control-flow proof,
+that production API-token issuance goes through the checked `create_token_for` /
+`rotate_token_for` forms with `IssuanceCaller::from_session_fields`, that the issuance gate is
+wired and asserted at the serve point, and that the bearer recheck runs under the principal
+advisory lock; an alias or a rename can slip past it. It runs as a step of the
+`docs-lint-wiring-tripwires` job. Its `--selftest` (about 25 seconds of CPU) mutates the server sources
+in memory and requires every mutation to be caught; it is its own advisory job,
+`token-issuance-selftest` (check name "Token issuance tripwire self-test"), for the same run-time
+reason as the owner-key self-test above. Both runs are also registered in `tests/meson.build`
+(suite `docs`), so the self-test still gates on the required `Linux gcc-15 debug` leg.
+
 ### ClusterFuzzLite (`cflite-pr.yml` + `cflite-batch.yml`)
 
 PR-scoped libFuzzer fuzzing of the untrusted-input parsers (target

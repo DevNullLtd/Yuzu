@@ -10,10 +10,15 @@
 // localKeyID attribute is read so the matching certificate can answer `key.association`, and its value is never
 // touched. No EVP_PKEY is ever built. A PKCS#7 of any type but SignedData is not a certificate carrier.
 //
-// THE PASSWORDS. There is no password parameter and no secret is fetched: the candidates are none, the empty
-// string and Java's default (kDefaultPassword), tried against the integrity value or the MAC (a PKCS#12 with no MAC: its first
-// encrypted safe), and the one that verifies decrypts the safes. The text of a password never reaches a row, a cursor or a log line: a keystore says
-// how it was opened with `ks.opened_with` (OpenedWith), never with what.
+// THE PASSWORDS. A scan takes at most one keystore password, by reference: the action reads the secret the dispatch
+// names once, on the execute thread, and hands the readers the one `const char*` it got (`operator_password`; null
+// when no reference was named, and for a per-user scan root). The candidates, in order, are that password, none, the empty string and Java's
+// default (kDefaultPassword; a Java store has no "none"), each tried against the integrity value or the MAC (a
+// PKCS#12 with no MAC: its first encrypted safe), and the one that verifies decrypts the safes. The delivered
+// password is tried first, so a keystore it opens does not say whether another candidate would also have opened it.
+// The text of a password never reaches a row, a cursor, a log line or an exception: a keystore says how it was
+// opened with `ks.opened_with` (OpenedWith), never with what, and no statement that names the password builds a
+// string, a property or a throw (tests/test_certificates_no_key_material.py).
 //
 // KEY-DERIVATION WORK IS BOUNDED IN TOTAL. Every derivation (a PKCS#12 MAC check, each safe decrypt, the BKS
 // integrity key) goes through one wrapper whose first act is KdfBudget::admit with the iteration count READ FROM THE
@@ -29,11 +34,16 @@
 // symbol). PKCS12_unpack_p7encdata ignores the private context, so a safe is decrypted only through
 // PKCS12_pbe_crypt_ex with the context passed.
 //
-// WIPE. The decrypted safe is held in the caller's `scratch` buffer, which is zero on every exit (a throw
-// included), and the OpenSSL copy of it is cleansed and freed at once. The octets OpenSSL keeps of every plaintext
-// safe are cleansed by the deleter of the safes stack, so a refusal, the certificate cap and a throw all cleanse them
+// WIPE. Every buffer this plugin allocates for a password is owned by a guard built on the line after it is
+// acquired: the UTF-16BE form a JKS or JCEKS digest needs (PlainDeleter, built with the length OpenSSL returned),
+// each digest, MAC value and derived key (WipeOnExit). No std::string is ever built from the password. The
+// decrypted safe is held in the caller's `scratch` buffer, which is zero on every exit (a throw included), and the
+// OpenSSL copy of it is cleansed and freed at once. The octets OpenSSL keeps of every plaintext safe are cleansed
+// by the deleter of the safes stack, so a refusal, the certificate cap and a throw all cleanse them
 // too; every other internal copy (the decoded PKCS#12's own authenticated-safe octets, whose structure OpenSSL does
-// not expose) is freed, not wiped.
+// not expose) is freed, not wiped. The same holds for what OpenSSL allocates inside PKCS12_verify_mac and the
+// password-based decrypt calls (the password's BMPString form and the derived key and IV): the plugin cannot reach
+// those buffers, so it neither guards nor wipes them and no claim is made about them.
 //
 // BOUNDS. At most cd::kMaxCertsPerContainer certificates are taken from one file IN ALL: every safe's walk is given
 // the allowance the file has left, and a certificate that does not fit makes the file partial with `walk_budget`
@@ -146,25 +156,33 @@ private:
 inline constexpr std::string_view kDefaultPassword = "changeit";
 
 /// How a keystore was opened or its integrity value verified. The text of the password is never recorded.
-enum class OpenedWith { no_password, empty_password, default_password, not_verified };
+enum class OpenedWith { no_password, empty_password, default_password, operator_password, not_verified };
 
 [[nodiscard]] constexpr std::string_view opened_token(OpenedWith o) noexcept {
     switch (o) {
     case OpenedWith::no_password: return "no_password";
     case OpenedWith::empty_password: return "empty_password";
     case OpenedWith::default_password: return "default_password";
+    case OpenedWith::operator_password: return "operator_password";
     case OpenedWith::not_verified: break;
     }
     return "not_verified";
 }
 
-/// The candidates, in order: none, empty, the default.
-inline constexpr std::array<OpenedWith, 3> kCandidates = {OpenedWith::no_password, OpenedWith::empty_password,
-                                                          OpenedWith::default_password};
+/// The candidates, in order: the delivered password, none, empty, the default.
+inline constexpr std::array<OpenedWith, 4> kCandidates = {OpenedWith::operator_password, OpenedWith::no_password,
+                                                          OpenedWith::empty_password, OpenedWith::default_password};
 
-/// The C string of a candidate: null for none, "" for empty.
-[[nodiscard]] inline const char* password_of(OpenedWith o) noexcept {
+/// The candidates of one file: all four when a password was delivered, the other three when `operator_password` is null.
+[[nodiscard]] inline std::span<const OpenedWith> candidates(const char* operator_password) noexcept {
+    const std::span<const OpenedWith> all(kCandidates);
+    return operator_password != nullptr ? all : all.subspan(1);
+}
+
+/// The C string of a candidate: the delivered pointer for `operator_password`, null for none, "" for empty.
+[[nodiscard]] inline const char* password_of(OpenedWith o, const char* operator_password) noexcept {
     switch (o) {
+    case OpenedWith::operator_password: return operator_password;
     case OpenedWith::no_password: return nullptr;
     case OpenedWith::empty_password: return "";
     case OpenedWith::default_password: return kDefaultPassword.data();
@@ -269,33 +287,57 @@ namespace detail {
 struct MdCtxDeleter {
     void operator()(EVP_MD_CTX* c) const noexcept { EVP_MD_CTX_free(c); }
 };
+/// Cleanses, then frees, a buffer OpenSSL allocated (the decrypted bytes of a safe, a password's UTF-16BE form). The
+/// length is mandatory: an owner built from the pointer alone does not compile, so no cleanse can be a no-op of length 0.
+struct PlainDeleter {
+    std::size_t length;
+    explicit PlainDeleter(std::size_t n) noexcept : length(n) {}
+    void operator()(unsigned char* p) const noexcept {
+        if (p != nullptr) {
+            OPENSSL_cleanse(p, length);
+            OPENSSL_free(p);
+        }
+    }
+};
 
 } // namespace detail
 
 /// JKS and JCEKS: SHA-1 over the password as UTF-16BE, the fixed string "Mighty Aphrodite" and everything before
 /// the stored value, equal to it. One pass of SHA-1 over a file that is at most the 16 MiB window per candidate:
-/// no derivation, so no budget. Returns the candidate that matched, or not_verified.
-[[nodiscard]] inline OpenedWith verify_java_integrity(const JavaStore& store) {
+/// no derivation, so no budget. The candidates are tried in order, none skipped (a Java store has no "none"), and
+/// the UTF-16BE form comes from OpenSSL's own conversion, so a non-ASCII password reads as it does for a PKCS#12
+/// (a byte string that is not valid UTF-8 is read as Latin-1 by that conversion, the same letters as for a PKCS#12:
+/// test_certificates_keystore_java.cpp pins it; agreement with keytool is not measured).
+/// Returns the candidate that matched, or not_verified.
+[[nodiscard]] inline OpenedWith verify_java_integrity(const JavaStore& store, const char* operator_password) {
     if (store.digest.size() != kJavaDigestBytes)
         return OpenedWith::not_verified;
-    for (const OpenedWith candidate : {OpenedWith::empty_password, OpenedWith::default_password}) {
-        const std::string_view pw = candidate == OpenedWith::empty_password ? std::string_view{} : kDefaultPassword;
-        std::string wide;
-        for (const char c : pw) { // every character of the default is ASCII: UTF-16BE is a zero byte before each
-            wide += '\0';
-            wide += c;
+    for (const OpenedWith candidate : candidates(operator_password)) {
+        if (candidate == OpenedWith::no_password)
+            continue;
+        unsigned char* raw = nullptr;
+        int len = 0; // the bytes the conversion returned: the password's UTF-16BE form and its two-byte terminator
+        OPENSSL_utf82uni(password_of(candidate, operator_password), -1, &raw, &len);
+        const std::unique_ptr<unsigned char, detail::PlainDeleter> wide(
+            raw, detail::PlainDeleter{len > 0 ? static_cast<std::size_t>(len) : 0});
+        // the conversion failed (a code point above U+10FFFF, or no memory; a byte string that is not valid UTF-8
+        // does not fail, it is read as Latin-1): a candidate that does not match
+        if (!wide || len < 2) {
+            ERR_clear_error();
+            continue;
         }
         const std::unique_ptr<EVP_MD_CTX, detail::MdCtxDeleter> ctx(EVP_MD_CTX_new());
-        unsigned char md[EVP_MAX_MD_SIZE];
+        std::string md(EVP_MAX_MD_SIZE, '\0'); // the digest, derived from the password: wiped on every exit
+        const cd::WipeOnExit wipe_md{md};
         unsigned int md_len = 0;
         constexpr std::string_view kSalt = "Mighty Aphrodite";
         const bool done = ctx && EVP_DigestInit_ex(ctx.get(), EVP_sha1(), nullptr) == 1 &&
-                          EVP_DigestUpdate(ctx.get(), wide.data(), wide.size()) == 1 &&
+                          EVP_DigestUpdate(ctx.get(), wide.get(), static_cast<std::size_t>(len) - 2) == 1 &&
                           EVP_DigestUpdate(ctx.get(), kSalt.data(), kSalt.size()) == 1 &&
                           EVP_DigestUpdate(ctx.get(), store.signed_part.data(), store.signed_part.size()) == 1 &&
-                          EVP_DigestFinal_ex(ctx.get(), md, &md_len) == 1;
+                          EVP_DigestFinal_ex(ctx.get(), reinterpret_cast<unsigned char*>(md.data()), &md_len) == 1;
         ERR_clear_error();
-        if (done && md_len == kJavaDigestBytes && CRYPTO_memcmp(md, store.digest.data(), kJavaDigestBytes) == 0)
+        if (done && md_len == kJavaDigestBytes && CRYPTO_memcmp(md.data(), store.digest.data(), kJavaDigestBytes) == 0)
             return candidate;
     }
     return OpenedWith::not_verified;
@@ -305,7 +347,7 @@ struct MdCtxDeleter {
 /// salt and the file's iteration count. The key is 20 bytes in version 2 and 2 bytes in version 1 (the 2011 writer
 /// asked for 20 BITS: read from its files, not from memory). An empty password is an empty byte string here, not
 /// the two-zero-byte string a PKCS#12 MAC uses. THE one BKS derivation: budget first.
-[[nodiscard]] inline KdfBudget::Verdict budgeted_bks_mac(KdfBudget& budget, const BksStore& store, OpenedWith candidate,
+[[nodiscard]] inline KdfBudget::Verdict budgeted_bks_mac(KdfBudget& budget, const BksStore& store, const char* pw,
                                                          bool& matched) {
     matched = false;
     const KdfBudget::Verdict verdict = budget.admit(store.iterations);
@@ -314,9 +356,9 @@ struct MdCtxDeleter {
     const std::size_t key_len = store.version == 2 ? 20 : 2;
     std::string key(key_len, '\0'); // the derived key: wiped on every exit
     const cd::WipeOnExit wipe_key{key};
-    unsigned char mac[EVP_MAX_MD_SIZE];
+    std::string mac(EVP_MAX_MD_SIZE, '\0'); // the HMAC under the derived key: wiped on every exit
+    const cd::WipeOnExit wipe_mac{mac};
     unsigned int mac_len = 0;
-    const char* pw = candidate == OpenedWith::empty_password ? nullptr : password_of(candidate);
     // the salt parameter is not const-qualified in OpenSSL's declaration; the call only reads it (the file's own view)
     const bool keyed = PKCS12_key_gen_utf8_ex(pw, pw ? -1 : 0, const_cast<unsigned char*>(store.salt.data()),
                                               static_cast<int>(store.salt.size()), PKCS12_MAC_ID,
@@ -324,18 +366,24 @@ struct MdCtxDeleter {
                                               reinterpret_cast<unsigned char*>(key.data()), EVP_sha1(), nullptr,
                                               nullptr) == 1;
     if (keyed && HMAC(EVP_sha1(), key.data(), static_cast<int>(key_len), store.signed_part.data(),
-                      store.signed_part.size(), mac, &mac_len) != nullptr)
-        matched = mac_len == kBksMacBytes && CRYPTO_memcmp(mac, store.mac.data(), kBksMacBytes) == 0;
+                      store.signed_part.size(), reinterpret_cast<unsigned char*>(mac.data()), &mac_len) != nullptr)
+        matched = mac_len == kBksMacBytes && CRYPTO_memcmp(mac.data(), store.mac.data(), kBksMacBytes) == 0;
     ERR_clear_error();
     return verdict;
 }
 
-/// Tries the empty password, then the default, against a BKS file's HMAC. A budget refusal (or the action's stop)
-/// ends the check: the file is not_verified, its certificates are still read, and the caller reports the refusal.
-[[nodiscard]] inline OpenedWith verify_bks_integrity(KdfBudget& budget, const BksStore& store) {
-    for (const OpenedWith candidate : {OpenedWith::empty_password, OpenedWith::default_password}) {
+/// Tries the delivered password, then the empty one and the default (a BKS store has no "none"), against a BKS
+/// file's HMAC. A budget refusal (or the action's stop) ends the check: the file is not_verified, its certificates
+/// are still read, and the caller reports the refusal.
+[[nodiscard]] inline OpenedWith verify_bks_integrity(KdfBudget& budget, const BksStore& store,
+                                                     const char* operator_password) {
+    for (const OpenedWith candidate : candidates(operator_password)) {
+        if (candidate == OpenedWith::no_password)
+            continue;
         bool matched = false;
-        if (budgeted_bks_mac(budget, store, candidate, matched) != KdfBudget::Verdict::ok)
+        // the empty candidate is an empty byte string here (null), the other candidates are C strings
+        const char* pw = candidate == OpenedWith::empty_password ? nullptr : password_of(candidate, operator_password);
+        if (budgeted_bks_mac(budget, store, pw, matched) != KdfBudget::Verdict::ok)
             return OpenedWith::not_verified;
         if (matched)
             return candidate;
@@ -372,17 +420,6 @@ struct SafesDeleter {
 struct LibCtxDeleter {
     void operator()(OSSL_LIB_CTX* c) const noexcept { OSSL_LIB_CTX_free(c); }
 };
-/// Cleanses, then frees, a buffer OpenSSL allocated with the decrypted bytes of a safe.
-struct PlainDeleter {
-    std::size_t length = 0;
-    void operator()(unsigned char* p) const noexcept {
-        if (p != nullptr) {
-            OPENSSL_cleanse(p, length);
-            OPENSSL_free(p);
-        }
-    }
-};
-
 inline constexpr std::string_view kOidCertBag = "1.2.840.113549.1.12.10.1.3";
 inline constexpr std::string_view kOidKeyBag = "1.2.840.113549.1.12.10.1.1";
 inline constexpr std::string_view kOidShroudedKeyBag = "1.2.840.113549.1.12.10.1.2";
@@ -671,13 +708,12 @@ struct PbeInfo {
 }
 
 /// THE one PKCS#12 MAC derivation: budget first.
-[[nodiscard]] inline KdfBudget::Verdict budgeted_verify_mac(KdfBudget& budget, PKCS12* p12, OpenedWith candidate,
+[[nodiscard]] inline KdfBudget::Verdict budgeted_verify_mac(KdfBudget& budget, PKCS12* p12, const char* pw,
                                                             std::uint64_t iterations, bool& matched) {
     matched = false;
     const KdfBudget::Verdict verdict = budget.admit(iterations);
     if (verdict != KdfBudget::Verdict::ok)
         return verdict;
-    const char* pw = password_of(candidate);
     matched = PKCS12_verify_mac(p12, pw, pw ? -1 : 0) == 1;
     ERR_clear_error();
     return verdict;
@@ -687,7 +723,7 @@ struct PbeInfo {
 /// copied into `scratch` and OpenSSL's copy is cleansed and freed at once. `decrypted` is false when OpenSSL could
 /// not decrypt (a wrong password, a cipher it lacks).
 [[nodiscard]] inline KdfBudget::Verdict budgeted_decrypt(KdfBudget& budget, OSSL_LIB_CTX* ctx, const PKCS7* safe,
-                                                         std::uint64_t iterations, KdfBudget::Use use, OpenedWith candidate,
+                                                         std::uint64_t iterations, KdfBudget::Use use, const char* pw,
                                                          std::string& scratch, bool& decrypted) {
     decrypted = false;
     const KdfBudget::Verdict verdict = budget.admit(iterations, use);
@@ -697,7 +733,6 @@ struct PbeInfo {
     const ASN1_OCTET_STRING* cipher = enc->enc_data;
     if (cipher == nullptr || cipher->length <= 0)
         return verdict;
-    const char* pw = password_of(candidate);
     unsigned char* raw = nullptr;
     int plain_len = 0;
     const bool crypted = PKCS12_pbe_crypt_ex(enc->algorithm, pw, pw ? -1 : 0, cipher->data, cipher->length, &raw, &plain_len,
@@ -715,7 +750,8 @@ struct PbeInfo {
 } // namespace detail
 
 /// The certificates of a PKCS#12 file, or nullopt when `bytes` is not one. `scratch` holds each decrypted safe and is
-/// zero on every exit. Every gap is a token of the closed coverage table:
+/// zero on every exit. `operator_password` is the one delivered password, null when none was named or for a per-user scan root; it is tried first
+/// and never copied. Every gap is a token of the closed coverage table:
 ///   keystore_locked          an encrypted safe no candidate password opened (its certificates are not read)
 ///   legacy_cipher_unavailable  a safe that needs the legacy provider, never decrypted
 ///   format_unsupported       a key function whose cost cannot be read, or an unknown cipher
@@ -724,7 +760,7 @@ struct PbeInfo {
 ///   unreadable_file          a structure that does not parse
 ///   walk_budget              more certificates than the cap
 [[nodiscard]] inline std::optional<cd::ParsedFile> parse_pkcs12(std::string_view bytes, KdfBudget& budget,
-                                                                std::string& scratch) {
+                                                                std::string& scratch, const char* operator_password) {
     const cd::WipeOnExit wipe{scratch};
     if (bytes.empty() || bytes.size() > static_cast<std::size_t>(LONG_MAX))
         return std::nullopt;
@@ -762,11 +798,12 @@ struct PbeInfo {
         mac_unreadable = mac.kind != detail::PbeKind::supported;
         if (mac_unreadable)
             gap("partial", "format_unsupported");
-        for (const OpenedWith candidate : kCandidates) {
+        for (const OpenedWith candidate : candidates(operator_password)) {
             if (mac_unreadable)
                 break;
             bool matched = false;
-            if (const auto v = detail::budgeted_verify_mac(budget, p12.get(), candidate, mac.iterations, matched);
+            if (const auto v = detail::budgeted_verify_mac(budget, p12.get(), password_of(candidate, operator_password),
+                                                           mac.iterations, matched);
                 v != KdfBudget::Verdict::ok) {
                 note_refusal(v);
                 break;
@@ -803,7 +840,7 @@ struct PbeInfo {
             }
             bool opened = false;
             const std::span<const OpenedWith> tries = password ? std::span<const OpenedWith>(&*password, 1)
-                                                               : std::span<const OpenedWith>(kCandidates);
+                                                               : candidates(operator_password);
             for (std::size_t t = 0; t < tries.size() && !opened; ++t) {
                 // wipes what this attempt decrypted at the end of the attempt, on a break and on a throw: a shorter
                 // plaintext next time would leave the tail of this one in the buffer, and the guard above wipes only
@@ -811,8 +848,8 @@ struct PbeInfo {
                 const cd::WipeOnExit wipe_attempt{scratch};
                 bool decrypted = false;
                 const auto v = detail::budgeted_decrypt(budget, ctx.get(), safe, info.iterations,
-                                                        t == 0 ? KdfBudget::Use::safe : KdfBudget::Use::check, tries[t],
-                                                        scratch, decrypted);
+                                                        t == 0 ? KdfBudget::Use::safe : KdfBudget::Use::check,
+                                                        password_of(tries[t], operator_password), scratch, decrypted);
                 if (v != KdfBudget::Verdict::ok) {
                     note_refusal(v);
                     all_read = false;
