@@ -3436,10 +3436,11 @@ def job_needs(body):
 
 def _grants_packages_write(value, block):
     """Whether a `permissions:` value (the text after the colon) or its indented block grants
-    `packages: write` (`write-all` grants everything)."""
-    if re.match(r"write-all\b", value):
+    `packages: write` (`write-all` grants everything), quoted or not. A YAML alias (`*p`) is not
+    followed."""
+    if re.match(r"""["']?write-all\b""", value):
         return True
-    return bool(re.search(r"\bpackages:\s*write\b", value + "\n" + block))
+    return bool(re.search(r"""(?<![\w-])["']?packages["']?\s*:\s*["']?write\b""", value + "\n" + block))
 
 
 def workflow_packages_write(text):
@@ -3447,7 +3448,7 @@ def workflow_packages_write(text):
     default token permissions, which this text cannot show); else whether that block grants
     `packages: write`."""
     head = "\n".join(ln for ln in text.split("\njobs:")[0].splitlines() if not ln.lstrip().startswith("#"))
-    m = re.search(r"^permissions:[ \t]*(.*?)[ \t]*(?:#.*)?$\n?((?:[ \t]+\S.*\n?)*)", head, re.M)
+    m = re.search(r"""^["']?permissions["']?:[ \t]*(.*?)[ \t]*(?:#.*)?$\n?((?:[ \t]+\S.*\n?)*)""", head, re.M)
     if not m:
         return None
     return _grants_packages_write(m.group(1), m.group(2))
@@ -3460,7 +3461,8 @@ def job_packages_write(body, workflow_grant):
     if not lines:
         return bool(workflow_grant)
     ind = min(len(ln) - len(ln.lstrip(" ")) for ln in lines)
-    m = re.search(rf"^ {{{ind}}}permissions:[ \t]*(.*?)[ \t]*(?:#.*)?$\n?((?: {{{ind + 1},}}\S.*\n?)*)", body, re.M)
+    m = re.search(rf"""^ {{{ind}}}["']?permissions["']?:[ \t]*(.*?)[ \t]*(?:#.*)?$\n?((?: {{{ind + 1},}}\S.*\n?)*)""",
+                  body, re.M)
     if not m:
         return bool(workflow_grant)
     return _grants_packages_write(m.group(1), m.group(2))
@@ -3561,8 +3563,8 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
     for wf, text in sorted(workflows.items()):
         grant = workflow_packages_write(text)
         if grant is None:
-            found.append(f"{wf} has no top-level permissions: block, so its jobs get the repository's default "
-                         "token permissions, which can include packages: write")
+            found.append(f"{wf} has no top-level permissions: block, so a job without its own block gets the "
+                         "repository's default token permissions, which can include packages: write")
         for job, body in jobs_of(text).items():
             if job_packages_write(body, grant) and (wf, job) not in gated_keys | not_release:
                 found.append(f"{wf} job {job} gets packages: write but is in neither GATED_PUSH_JOBS nor "
@@ -4216,6 +4218,10 @@ class WorkflowWiring(unittest.TestCase):
                 want="new.yml job tagger gets packages: write",
                 wfs={**wfs, "new.yml": "on: push\npermissions: {}\njobs:\n  tagger:\n    permissions: write-all\n"
                                        "    runs-on: x\n    steps:\n      - run: true\n"}),
+            "packages: write quoted": dict(
+                want="new.yml job tagger gets packages: write",
+                wfs={**wfs, "new.yml": "on: push\npermissions: {}\njobs:\n  tagger:\n    \"permissions\":\n"
+                                       "      \"packages\": 'write'\n    runs-on: x\n    steps:\n      - run: true\n"}),
             "packages: write in a flow-mapping job block": dict(
                 want="new.yml job tagger gets packages: write",
                 wfs={**wfs, "new.yml": "on: push\npermissions: {}\njobs:\n  tagger:\n"
@@ -4281,6 +4287,10 @@ class WorkflowWiring(unittest.TestCase):
         self.assertTrue(job_packages_write("    runs-on: x", True))
         self.assertTrue(job_packages_write("    permissions:\n      packages: write\n    runs-on: x", False))
         self.assertFalse(job_packages_write("    runs-on: x\n    steps:\n      - run: echo packages: write", False))
+        self.assertTrue(job_packages_write("    permissions:\n      packages: \"write\"\n    runs-on: x", False))
+        self.assertTrue(job_packages_write("    permissions: \"write-all\"\n    runs-on: x", False))
+        self.assertFalse(job_packages_write("    permissions:\n      subpackages: write\n    runs-on: x", False))
+        self.assertTrue(workflow_packages_write("'permissions':\n  'packages': write\njobs:\n"))
 
     def test_job_needs_reads_each_yaml_form(self):
         self.assertEqual(job_needs("    runs-on: x\n    needs: [a, 'b']\n"), {"a", "b"})
