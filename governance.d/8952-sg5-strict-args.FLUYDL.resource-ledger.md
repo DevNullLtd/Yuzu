@@ -1,6 +1,6 @@
 # Resource Ledger: PR-SG-5 strict inputs (management groups, Guardian rules, MCP arguments)
 
-Range reviewed: `62d8ca8915..88b6bdb673` on `fix/sg5-strict-management-group-and-guardian-args` (14 build commits plus
+Range reviewed: `62d8ca8915..HEAD` (this file's rows cover every commit of the branch, including the fix rounds `4720f34bec`, `6788a394d9` and the governance round 2 fixes listed in the last section) on `fix/sg5-strict-management-group-and-guardian-args` (14 build commits plus
 five governance fix-round commits, 19 in all, the last being the dashboard edit-name carve-out, a one-line comparison). Companion to the `8952-sg5-strict-args.FLUYDL.jsonl` fragment.
 
 Resource Ledger: complete
@@ -37,3 +37,26 @@ Every new C++ owner is a value type.
 | `pg::PgConn{PQconnectdb(...)}` and `pg::PgResult` in tests (`test_rbac_store.cpp`, `test_rest_guaranteed_state.cpp`, `test_mcp_server.cpp`, `test_rest_mgmt_group_audit_first.cpp`) | existing move-only RAII owners | each lives in the test's scope, closes at the end of the block; connect to the per-case template-clone database only |
 | `CREATE CONSTRAINT TRIGGER` and its function in `test_rbac_store.cpp` (seed-grant COMMIT-failure case) | rows in the per-case fixture database | created and dropped inside the case; the database itself is dropped by the template-clone fixture |
 | `std::ifstream` of `pg_raii.hpp` in `test_pg_raii.cpp` | RAII stream | scoped to the case; path built from the injected `YUZU_SERVER_SRC_DIR`, read only |
+
+## Fix rounds after the build commits (adversarial review, governance round 2)
+
+Still no fd, HANDLE, SOCKET, `FILE*`, SQLite object, OpenSSL object, BCrypt handle, allocated C string, mapped library,
+temp path, subprocess, thread, detached work, raw cast or manual cleanup. Every owner below is a value type or an
+existing RAII guard.
+
+| Item | Kind | Ownership and lifetime |
+|---|---|---|
+| `guardian_rule_error.hpp` (`guardian_rule_error_is_store_fault`, the token constants) | header-only `constexpr` function over `std::array<std::string_view, N>` of string literals | static storage; the message argument is borrowed for the call |
+| `GuaranteedStateRuleRow::row_token` and the `xmin::text = $28` compare in `update_rule` | `std::string` member, a bound text parameter | a value copy of the row's `xmin` text read with the row; no storage outside the row |
+| `update_rule` / `create_rule` / `delete_rule` transactions (`BEGIN`, `pg::PgTxn txn(conn)`, `txn.commit()`) | the existing RAII guard over the `PGconn*` of the pooled lease the function already holds | the guard is declared right after a successful `BEGIN` and rolls back in its destructor on every early return (a refusal, a conflict, a failed statement, a failed bump); `commit()` is checked and a failure is a store fault; the lease is released after the commit and before `notify_rule_mutation()`, as before |
+| `bump_policy_generation_in_txn` (anonymous namespace) | function over the lease's `PGconn*` | one `UPDATE ... RETURNING` whose `pg::PgResult` is an RAII value; borrows the connection for the call; fails the surrounding transaction by returning `false` |
+| `store_fault(prefix, cause)` | function returning an owned `std::string` | logs through `::yuzu::log_key_token` and returns a value; borrows `cause` for the call |
+| `push_budget_refusal` (three-column probe, `bool_or`) | local function over the held lease's `PGconn*` | one SELECT; the `PgResult` is an RAII value; `PQgetvalue` pointers are read before the result is destroyed |
+| `guardian::push_bytes_buckets()` | function returning a `const std::vector<double>&` to a function-local `static const` | initialised once under the C++ static-initialisation guarantee, never mutated, alive to process exit; the registry copies the bounds it needs |
+| `GuardianReconcileFlow::oversize_reported_` update (`find`, `erase_if`, `emplace`) | the existing map under `oversize_mu_` | every access under `std::lock_guard`; the lambda in `erase_if` captures `fresh_generation` by reference for the call only; bounded at `kOversizeReportedMax` by erasing entries of earlier generations |
+| `update_group` compare-and-set parameters (`update_sql`, `kUpdateSql`, `params.emplace_back`) | local `std::string` and a vector of optional strings | value copies of the row the caller read; destroyed at function exit |
+| `RuleSpecResult` reset in `derive_rule_spec` | assignment of a value-initialised aggregate | owns its strings; no resource |
+| `RbacStore` seed-time `PgResult del` and the `PQerrorMessage` logs folded through `pg::query_failure_detail` | existing RAII result; a borrowed `const char*` formatted into the log line | read before the result is destroyed; nothing stored |
+| `serialize_push_bounded` call sites in `server.cpp` and the reconcile flow | `std::optional<std::string>` payload, a `size_t` counter | the payload is an owned value moved into the command; `oversize_skipped` is a local counter |
+| dashboard, REST and MCP handler edits (audit rows, 503 answers, delete classification) | branches over existing request/response objects | no new resource |
+| new test cases (`test_guaranteed_state_store.cpp`, `test_guardian_routes.cpp`) and `yuzu-alerts.test.yml` cases | Catch2 cases over a per-case template-clone database and `PgPool`; promtool input series | the fixture database is dropped at case end; no temp path or file is created |
