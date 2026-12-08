@@ -81,7 +81,7 @@ record_lookup_degrade_label(std::string_view reason) noexcept {
 }
 
 /// The SECOND degraded-record-read counter, for the poll surfaces other than the device card (the
-/// Echo tree and hardware CI polls now, the DEX perf polls later): `kPollRecordLookupDegradedMetric
+/// Echo tree, hardware CI and DEX perf/procperf polls): `kPollRecordLookupDegradedMetric
 /// {surface, reason}`. Same rule as the first: it moves only on a real lookup degrade (the
 /// `PollBindVerdict::degrade_reason` of `decide_poll_record_bind`), never on a miss, a mismatch or
 /// an owner refusal, so it signals nothing about which command ids exist. It is a SEPARATE series
@@ -92,8 +92,8 @@ inline constexpr char kPollRecordLookupDegradedMetric[] =
 
 /// The closed `surface` label set of `kPollRecordLookupDegradedMetric`; `other` is last. Adding a
 /// surface means inserting it before `other` and nothing else here changes.
-inline constexpr std::array<std::string_view, 3> kPollRecordDegradeSurfaces = {
-    "echo_tree", "hardware_ci", "other"};
+inline constexpr std::array<std::string_view, 4> kPollRecordDegradeSurfaces = {
+    "echo_tree", "hardware_ci", "dex_perf", "other"};
 static_assert(kPollRecordDegradeSurfaces.back() == std::string_view("other"),
               "`other` must be the last entry: poll_record_degrade_surface_label() stops one short");
 

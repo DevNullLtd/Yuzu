@@ -1872,4 +1872,88 @@ private:
         std::unordered_map<std::string, std::vector<double>>& disk_lat_os);
 };
 
+/// #7658: the fleet-health sweep's own health, so a rollup gone stale is visible. Both are
+/// unlabelled and per core replica.
+inline constexpr const char* kHealthSweepFailuresCounter =
+    "yuzu_server_health_sweep_failures_total";
+inline constexpr const char* kHealthSweepFailuresHelp =
+    "Cumulative fleet-health sweeps (the 15 s recompute_metrics pass) that threw and were "
+    "contained, per core replica. A failed sweep can leave the yuzu_fleet_* families half "
+    "published for up to one interval; the thread and the process continue and the next tick "
+    "runs the sweep again. A non-zero increase() means the fleet rollups were stale for that "
+    "interval; no shipped alert reads it";
+inline constexpr const char* kHealthSweepLastSuccessGauge =
+    "yuzu_fleet_health_sweep_last_success_timestamp_seconds";
+inline constexpr const char* kHealthSweepLastSuccessHelp =
+    "Unix time in seconds at which the last SUCCESSFUL fleet-health sweep finished, per core "
+    "replica. Set at the end of every sweep that completed and never cleared, so it is absent "
+    "only until the first success. time() minus this value is how stale the yuzu_fleet_* "
+    "rollups are; it stops advancing while sweeps keep throwing";
+
+/// Time-based log limiter for run_health_sweep_contained: the first failure logs, then at most
+/// one line per `kHealthSweepLogInterval`, so a persistent fault cannot flood the log at the 15 s
+/// cadence. Nothing resets on success (a flapping fault stays rate-limited). Lock-free.
+class HealthSweepLogLimiter {
+public:
+    static constexpr std::chrono::minutes kHealthSweepLogInterval{5};
+
+    /// True when a line may be logged at `now`; records it as the last logged time. Failures are
+    /// counted regardless (see `total`).
+    bool should_log(std::chrono::steady_clock::time_point now) noexcept {
+        total_.fetch_add(1, std::memory_order_relaxed);
+        const auto now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        auto last = last_log_ns_.load(std::memory_order_relaxed);
+        for (;;) {
+            if (last != kNever &&
+                now_ns - last < std::chrono::nanoseconds{kHealthSweepLogInterval}.count())
+                return false;
+            if (last_log_ns_.compare_exchange_weak(last, now_ns, std::memory_order_relaxed))
+                return true;
+        }
+    }
+    /// Failures seen by this limiter (logged or not), for the log line only.
+    std::uint64_t total() const noexcept { return total_.load(std::memory_order_relaxed); }
+
+private:
+    static constexpr std::int64_t kNever = INT64_MIN;
+    std::atomic<std::int64_t> last_log_ns_{kNever};
+    std::atomic<std::uint64_t> total_{0};
+};
+
+/// Runs one fleet-health sweep body (server.cpp's recompute thread passes
+/// `AgentHealthStore::recompute_metrics`) so that a throw (for example an allocation failure in a
+/// labelled series) is CONTAINED: it ends that sweep only, never the thread or the process, and the
+/// next tick runs the sweep again. Returns true when the sweep completed. Every caught failure
+/// (std::exception or not) increments `kHealthSweepFailuresCounter` once; the log is rate-limited
+/// by `limiter` (first failure, then at most once per five minutes). Never throws.
+template <class Sweep>
+inline bool run_health_sweep_contained(Sweep&& sweep, yuzu::MetricsRegistry& metrics,
+                                       HealthSweepLogLimiter& limiter) noexcept {
+    const char* what = nullptr;
+    std::string detail_text;
+    try {
+        sweep();
+        return true;
+    } catch (const std::exception& e) {
+        what = "exception";
+        try {
+            detail_text = e.what();
+        } catch (...) {}
+    } catch (...) {
+        what = "unknown exception";
+    }
+    try {
+        metrics.counter(kHealthSweepFailuresCounter).increment();
+    } catch (...) {}
+    if (limiter.should_log(std::chrono::steady_clock::now())) {
+        try {
+            spdlog::error("Fleet health sweep failed ({}{}{}); the next sweep will run (failure "
+                          "#{} since start)",
+                          what, detail_text.empty() ? "" : ": ", detail_text, limiter.total());
+        } catch (...) {}
+    }
+    return false;
+}
+
 } // namespace yuzu::server::detail

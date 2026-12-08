@@ -123,7 +123,8 @@ void SoftwareCollectionSettingsRoutes::register_routes(HttpRouteSink& sink, Deps
         return true;
     };
     const auto stores = [deps] {
-        return api::Stores{deps.store, deps.mgmt_store, deps.plugin_config_store};
+        return api::Stores{deps.store, deps.mgmt_store, deps.plugin_config_store,
+                            deps.orphan_owner};
     };
 
     // -- GET list ---------------------------------------------------------------------------

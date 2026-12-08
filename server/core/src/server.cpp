@@ -42,6 +42,7 @@
 #include "store_errors.hpp"
 #include "analytics_event_store.hpp"
 #include "api_token_store.hpp"
+#include "token_issuance_gate.hpp" // decide_issuance: pre-lock principal-state gate
 #include <yuzu/audit_retention_rules.hpp> // audit_retention::Anomaly — the rotation sweep's
                                      // SweepResult::decline_anomaly type (the human-readable
                                      // decline REASON only — the metric split below routes on
@@ -298,6 +299,7 @@
 #include "vuln_finding_store.hpp"
 #include "access_review_store.hpp" // Periodic Access Reviews (SOC 2 CC6.2) — campaign persistence
 #include "access_review_grant_owner.hpp" // #6969: fleet + management-group grant spine, one statement
+#include "collection_settings_orphan_owner.hpp" // #7274: reaps a deleted group's collection settings
 #include "clock_drift_monitor.hpp" // HA WS-1/1a — backward wall-clock drift detector (ADR-2002 §4)
 #include "session_store.hpp"       // HA WS-1/1a — durable operator sessions (ADR-2002 §4)
 #include "preflight_runner.hpp"
@@ -2717,11 +2719,12 @@ public:
         metrics_.describe(std::string(crypto_layout_erasure::kMetric),
                           "Deprovision erasures of a /crypto dashboard layout row that did not "
                           "complete, by reason (store_not_open/pool_acquire_timeout/"
-                          "outcome_unknown/query_error, or link_read_failed: an already-inactive "
-                          "SCIM user's linked identities could not be read, so only the user "
-                          "name's row was erased). The deprovision itself succeeded; the row may "
-                          "remain and must be removed by hand (docs/user-manual/crypto.md, "
-                          "\"Deprovision erasure\")",
+                          "outcome_unknown/query_error, or link_read_failed: on an "
+                          "already-inactive SCIM user's PUT/PATCH replay the fresh read of its "
+                          "linked identities "
+                          "failed, so an identity linked since the sweep may keep its row). The "
+                          "deprovision itself succeeded; the row may remain and must be removed "
+                          "by hand (docs/user-manual/crypto.md, \"Deprovision erasure\")",
                           "counter");
         for (const auto reason : crypto_layout_erasure::kReasons)
             metrics_.counter(std::string(crypto_layout_erasure::kMetric),
@@ -2752,6 +2755,49 @@ public:
         for (const auto outcome : {"committed", "rolled_back", "unknown"})
             metrics_.counter("yuzu_server_mgmt_group_delete_unconfirmed_total",
                              {{"outcome", outcome}});
+        // Membership-delete faults (`delete_agent`, the decommission cascade's membership store,
+        // and `remove_member`), by method and reason. Both label sets are closed and owned by the
+        // store (`kMemberWriteMethods`, `kMemberFaultReasons`); all 2 x 6 series are pre-seeded so
+        // the family and its HELP/TYPE exist before the first fault.
+        metrics_.describe("yuzu_server_mgmt_group_member_write_fault_total",
+                          "Management-group membership deletes (delete_agent, remove_member) that "
+                          "did not complete, by method and reason (lock_timeout: SQLSTATE 55P03; "
+                          "deadlock: 40P01; query_canceled: 57014, a statement timeout or an "
+                          "operator cancel; other: any other SQLSTATE or a lost connection; "
+                          "no_connection: the transaction never began; commit_unconfirmed: the "
+                          "COMMIT was not acknowledged, the rows may be gone)",
+                          "counter");
+        for (const auto method : ManagementGroupStore::kMemberWriteMethods)
+            for (const auto reason : ManagementGroupStore::kMemberFaultReasons)
+                metrics_.counter("yuzu_server_mgmt_group_member_write_fault_total",
+                                 {{"method", std::string(method)},
+                                  {"reason", std::string(reason)}});
+        // Collection-settings orphan sweep (#7274): one count per pass by the caller that asked
+        // and how the pass ended, plus the groups whose rows were removed. Both label sets are
+        // closed and owned by the owner (`kTriggers`, `kResults`); all 4 x 5 series and the
+        // unlabelled counter are pre-seeded so the family and its HELP/TYPE exist before the
+        // first pass.
+        metrics_.describe("yuzu_server_collection_settings_orphan_sweep_total",
+                          "Passes that reap the collection settings and history of a deleted "
+                          "management group, by trigger (boot, group_delete, put_recheck, "
+                          "delete_retry; a delete of an unknown group id runs one, so its "
+                          "ok includes nothing to do) and result (ok; capped: more groups remain "
+                          "than the per-pass cap; guard_declined: the root group was not found, or at boot "
+                          "no non-root group exists, so nothing was reaped; failed: the pass did "
+                          "not complete; would_wipe: a boot pass or the pass after a group "
+                          "delete declined to reap a suspiciously large set of orphans, that "
+                          "pass reaped nothing)",
+                          "counter");
+        for (const auto trigger : CollectionSettingsOrphanOwner::kTriggers)
+            for (const auto result : CollectionSettingsOrphanOwner::kResults)
+                metrics_.counter("yuzu_server_collection_settings_orphan_sweep_total",
+                                 {{"trigger", std::string(trigger)},
+                                  {"result", std::string(result)}});
+        metrics_.describe("yuzu_server_collection_settings_orphan_groups_reaped_total",
+                          "Management groups whose orphaned collection settings or history rows "
+                          "were removed, summed over every pass and trigger",
+                          "counter");
+        metrics_.counter("yuzu_server_collection_settings_orphan_groups_reaped_total");
         // Fleet file search job store (ADR-0006). Every read or write that could not answer,
         // by reason, so a store outage is distinguishable from an idle runner. Pre-seeded so
         // the series exist before the first fault.
@@ -3516,6 +3562,22 @@ public:
                           detail::kGuardianHealthReportingHelp, "gauge");
         metrics_.describe(detail::kGuardianHealthTagRejectedGauge,
                           detail::kGuardianHealthTagRejectedHelp, "gauge");
+        // #7658: the Spark runtime catch-counter fault trio (a count of agents per os) and its
+        // two `{os}` meta gauges, from the SAME table AgentHealthStore::recompute_metrics clears
+        // and publishes from, so a count cannot ship without HELP.
+        for (const auto& m : detail::kGuardianSparkFaultMetrics)
+            metrics_.describe(m.gauge, m.help, "gauge");
+        // #7658: the sweep's own health. The counter is registered at zero so increase() > 0
+        // sees the first failure (describe() alone does not publish a family).
+        metrics_.describe(detail::kHealthSweepFailuresCounter, detail::kHealthSweepFailuresHelp,
+                          "counter");
+        metrics_.counter(detail::kHealthSweepFailuresCounter);
+        metrics_.describe(detail::kHealthSweepLastSuccessGauge, detail::kHealthSweepLastSuccessHelp,
+                          "gauge");
+        metrics_.describe(detail::kGuardianSparkFaultReportingGauge,
+                          detail::kGuardianSparkFaultReportingHelp, "gauge");
+        metrics_.describe(detail::kGuardianSparkFaultTagRejectedGauge,
+                          detail::kGuardianSparkFaultTagRejectedHelp, "gauge");
         // rung 9c PR-3 arm-ledger fleet rollup (Decision 1). Registered from the
         // SAME table AgentHealthStore::recompute_metrics clears and publishes from
         // (guardian_arm_fleet_tags.hpp). RE-STATABLE gauges, not cumulative
@@ -3588,6 +3650,32 @@ public:
                           "reachable in normal operation; non-zero means inspect "
                           "api_tokens.rotation_initiator for out-of-band tampering or "
                           "corruption.",
+                          "counter");
+        // Token issuance hardening (ApiTokenStore::create_token_for/rotate_token_for): cumulative
+        // refusals, gauge-published from store accessors like the siblings above.
+        metrics_.describe("yuzu_server_token_issuance_caller_invalid_total",
+                          "Token issuances refused because the caller was not recognised, a bearer "
+                          "session lost its token id, or the bearer's own token failed the "
+                          "under-lock recheck (revoked, expired, deleted, other principal).",
+                          "counter");
+        metrics_.describe("yuzu_server_token_issuance_gate_refused_total",
+                          "Token issuances refused by the pre-lock principal-state gate (a "
+                          "deprovisioned or orphaned SCIM-linked SSO principal).",
+                          "counter");
+        metrics_.describe("yuzu_server_token_issuance_gate_unavailable_total",
+                          "Token issuances refused because the principal-state gate could not "
+                          "decide (SCIM read or pool lease failure). Retryable for the "
+                          "caller; non-zero means the SCIM store was degraded.",
+                          "counter");
+        metrics_.describe("yuzu_server_token_issuance_store_unavailable_total",
+                          "Token issuances or rotations that failed because the token store was "
+                          "unavailable (pool lease, transaction, principal lock, caller-row "
+                          "recheck read or INSERT). Retryable for the caller; non-zero means the "
+                          "api_token_store schema or its Postgres pool was degraded.",
+                          "counter");
+        metrics_.describe("yuzu_server_token_issuance_bearer_lifetime_refused_total",
+                          "Bearer-token rotations refused by the lifetime rule (a longer-lived "
+                          "bearer rotating a shorter-lived plain sibling).",
                           "counter");
         metrics_.describe("yuzu_server_token_cache_size",
                           "Distinct API tokens currently held in the validate_token cache",
@@ -6582,6 +6670,21 @@ public:
             }
         }
 
+        // Token issuance gate: ApiTokenStore refuses to mint (or rotate into) a credential for a
+        // deprovisioned or orphaned SCIM-linked SSO principal. It applies only while SCIM is
+        // enabled: with SCIM off no deprovisioning feed exists, so the gate is handed a null
+        // store and admits. The store also admits when the gate is unset, so an unwired gate is
+        // invisible at the HTTP surface: run() asserts the wiring at the serve point (just
+        // before the web server starts), and tests/test_token_issuance_tripwire.py pins it
+        // lexically. The lambda captures `this` and reads scim_store_.get() at call time;
+        // stop() resets api_token_store_ BEFORE scim_store_, so no call outlives the store.
+        if (api_token_store_ && api_token_store_->is_open() && !startup_failed_) {
+            api_token_store_->set_issuance_gate([this](const std::string& principal_id) {
+                return decide_issuance(cfg_.scim_enable ? scim_store_.get() : nullptr,
+                                       principal_id);
+            });
+        }
+
         // PR1.5c/1.6c (p14) — PluginConfigStore + UploadGrantStore (ADR-0031
         // operator surface: p5/p6 built the stores + routes; this package
         // wires them). Same fail-CLOSED construction posture as every other
@@ -8440,6 +8543,12 @@ public:
                 auto r = mgmt_group_store_->create_group(g);
                 if (r)
                     spdlog::info("Auto-created root management group 'All Devices'");
+                else
+                    // A degraded read looks like an absent root: warn, so the boot collection
+                    // settings sweep's later guard decline is explained (#7274).
+                    spdlog::warn("Root management group 'All Devices' is absent and could not be "
+                                 "created: {}",
+                                 ::yuzu::log_key_token(r.error()));
             }
             agent_service_.set_mgmt_group_store(mgmt_group_store_.get());
             if (gateway_service_)
@@ -9600,6 +9709,27 @@ public:
                               "created/opened)");
                 startup_failed_ = true;
             }
+        }
+
+        // #7274: the owner that reaps a deleted management group's collection settings and
+        // history. It borrows the pool and reads management_group_store, so both stores must be
+        // open on this one pool. The boot sweep runs once, synchronously, here (up to
+        // `kBootMaxPasses` passes while the cap is hit): the root group is already ensured
+        // (above), and a failure logs and counts but never refuses the boot. A restart reaps what
+        // a crash left once a non-root group exists and the would-wipe rule does not decline it.
+        // The two delete handlers and the settings PUT are wired to it below; a null owner means
+        // no reap on that surface.
+        if (pg_pool_ && software_collection_settings_store_ &&
+            software_collection_settings_store_->is_open() && mgmt_group_store_ &&
+            mgmt_group_store_->is_open() && !startup_failed_) {
+            collection_settings_orphan_owner_ =
+                std::make_unique<CollectionSettingsOrphanOwner>(*pg_pool_, &metrics_);
+            if (!mgmt_group_store_->get_group(ManagementGroupStore::kRootGroupId))
+                // An absent root here means the boot sweep's guard declines (guard_declined).
+                spdlog::warn("Root management group 'All Devices' is absent at the collection "
+                             "settings boot sweep; the sweep will decline (a degraded read looks "
+                             "the same as an absent root)");
+            (void)collection_settings_orphan_owner_->sweep_at_boot();
         }
 
         // SAM-39: heartbeat-driven delivery of the effective software collection settings. Built
@@ -10831,6 +10961,20 @@ public:
         // fail-closed deny-at-login) even though the feature is off.
         auth_routes_->set_scim_store(cfg_.scim_enable ? scim_store_.get() : nullptr);
 
+        // Serve-point assertion for the token issuance gate (wired in the constructor): an
+        // unwired gate admits every principal, which no HTTP surface can distinguish from a
+        // working one. Checked here, not beside the wiring, so a deleted wiring block cannot
+        // take its own assertion with it. The agent/management listeners are already up, so
+        // stop() them as the post-start_web_server() recheck below does.
+        if (api_token_store_ && api_token_store_->is_open() &&
+            !api_token_store_->issuance_gate_wired()) {
+            spdlog::error("run(): refusing to serve - the token issuance gate is not wired; "
+                          "stopping the already-started agent/management gRPC listeners.");
+            startup_failed_ = true;
+            stop();
+            return;
+        }
+
         // The route sink fails closed with `std::logic_error` on: (a) a registration on a server
         // with no post-read stage installed, (b) `PostReadStageRegistry::install` misuse (an empty
         // stage, a second install, or a route already recorded), (c) a registration after the
@@ -11097,6 +11241,7 @@ public:
         // Spawn fleet health recomputation thread (aggregates agent heartbeat data)
         health_recompute_thread_ = std::thread([this]() {
             spdlog::info("Fleet health recomputation thread started (interval=15s)");
+            detail::HealthSweepLogLimiter sweep_log_limiter; // UP-4: this thread's log limiter
             while (!stop_requested_.load(std::memory_order_acquire)) {
                 // Sleep in small increments for responsive shutdown
                 for (int i = 0; i < 3 && !stop_requested_.load(std::memory_order_acquire); ++i) {
@@ -11110,7 +11255,13 @@ public:
                 // delays revoked-agent teardown by the same amount. Make it
                 // visible.
                 const auto sweep_start = std::chrono::steady_clock::now();
-                health_store_.recompute_metrics(metrics_, detail::kAgentHealthStaleness);
+                // UP-4: a throw inside the sweep is contained and logged (rate-limited); it ends
+                // this sweep only, never the thread or the process, and the next tick runs again.
+                detail::run_health_sweep_contained(
+                    [this] {
+                        health_store_.recompute_metrics(metrics_, detail::kAgentHealthStaleness);
+                    },
+                    metrics_, sweep_log_limiter);
                 // #7429: agents on the retired `tar` plugin name. The flag lives on the sessions
                 // this replica holds (AgentRegistry, not the health store), so it is read here
                 // and set per replica; a count over server-held sessions has a true zero.
@@ -11590,6 +11741,18 @@ public:
                     metrics_.gauge("yuzu_server_rotation_initiator_disagreements_total")
                         .set(static_cast<double>(
                             api_token_store_->rotation_initiator_disagreements()));
+                    // Token issuance hardening - same accessor pattern.
+                    metrics_.gauge("yuzu_server_token_issuance_caller_invalid_total")
+                        .set(static_cast<double>(api_token_store_->issuance_caller_invalid()));
+                    metrics_.gauge("yuzu_server_token_issuance_gate_refused_total")
+                        .set(static_cast<double>(api_token_store_->issuance_gate_refused()));
+                    metrics_.gauge("yuzu_server_token_issuance_gate_unavailable_total")
+                        .set(static_cast<double>(api_token_store_->issuance_gate_unavailable()));
+                    metrics_.gauge("yuzu_server_token_issuance_store_unavailable_total")
+                        .set(static_cast<double>(api_token_store_->issuance_store_unavailable()));
+                    metrics_.gauge("yuzu_server_token_issuance_bearer_lifetime_refused_total")
+                        .set(static_cast<double>(
+                            api_token_store_->issuance_bearer_lifetime_refused()));
                 }
                 // #2367: the same observability for the engine-principal
                 // revalidation cache. Without these the cache is invisible —
@@ -13144,6 +13307,10 @@ public:
         // SAM-29 curation tools, which the same drains quiesce before this reset (the writer of
         // the registry rows is the UCE module's evaluator, out-of-server).
         product_registry_store_.reset();
+        // #7274: the orphan owner borrows only the pool, and the delete handlers, the settings PUT
+        // and the MCP bundle hold a raw pointer to it, all quiesced by the drains above; drop it
+        // ahead of the settings store and the pool.
+        collection_settings_orphan_owner_.reset();
         // SAM-34 collection settings store: its routes capture it and are served only until
         // web_server_->stop(); drop it ahead of the pool with the other born-on-PG stores.
         software_collection_settings_store_.reset();
@@ -14880,8 +15047,8 @@ private:
         }
     }
 
-    /// R2-1: an already-inactive SCIM user's erasure ran on the slug alone (its linked identities
-    /// could not be read), so a linked principal's row may remain. Counted under the same metric
+    /// R2-1: an already-inactive SCIM user's replay could not read its linked identities afresh,
+    /// so an identity linked since the sweep may keep its row. Counted under the same metric
     /// and alert; the warn line was written by the seam, without the principal.
     void note_layout_erasure_degraded(std::string_view reason) {
         metrics_
@@ -15047,7 +15214,7 @@ private:
     /// `principal_role` mirrors the `role` audited on scope-evaluation rows
     /// (see `dispatch_confined`'s own `principal_role` param below).
     yuzu::server::DispatchCaller derive_dispatch_caller(const auth::Session& sess) {
-        return yuzu::server::DispatchCaller{
+        auto caller = yuzu::server::DispatchCaller{
             .principal = sess.username,
             .principal_role = auth::role_to_string(sess.role),
             .exec_visible = derive_exec_visible(sess),
@@ -15060,12 +15227,28 @@ private:
             // API token, so a surface that forgets to stamp it cannot lose the ceiling (it only
             // narrows: the binders add the ITServiceOwner ceiling for a flagged caller).
             .service_scoped = !sess.token_scope_service.empty(),
-            // #9163: the ONE stamping site of the record owner. `execution_owner_key` is empty for
-            // a service-scoped session and for an empty username, so those record '' (owns
-            // nothing). Never an authorization input; read only at the record call in
-            // `build_classified_command`.
-            .record_owner = yuzu::server::record_owner_of(yuzu::server::execution_owner_key(sess)),
         };
+        // #9163: the record owner, stamped through the ONE helper. Empty for a service-scoped
+        // session and for an empty username (owns nothing). Never an authorization input; read only
+        // at the record call in `build_classified_command`.
+        yuzu::server::stamp_record_owner(caller, sess);
+        return caller;
+    }
+
+    /// #9163/#9703: the SECOND sanctioned record-owner stamping site. The caller for the DEX perf
+    /// panels and the device live cards, which dispatch read-only canned queries as SYSTEM (the
+    /// same authorization `command_dispatch_fn` has always given them: `.system = true`, empty
+    /// principal, no `exec_visible`, no elevation fields) but whose result polls must bind to the
+    /// operator who dispatched. `sess` is read ONLY to derive the owner through
+    /// `stamp_record_owner`; nothing else is copied from it, so this cannot turn an arbitrary
+    /// operator dispatch into a system-authorized one. The dispatch AUTHORIZATION identity is
+    /// therefore system while the command record says the operator; the operator-named evidence
+    /// rows (`dex.device.*.query`, `device.live.<kind>`) name the session account. The shared
+    /// `command_dispatch_fn` (policy evaluator, preflight, REST) is untouched and still records ''.
+    yuzu::server::DispatchCaller derive_live_dispatch_caller(const auth::Session& sess) {
+        auto caller = yuzu::server::DispatchCaller{.system = true};
+        yuzu::server::stamp_record_owner(caller, sess);
+        return caller;
     }
 
     /// Review finding (external PR review, #3133): ScheduleRunner has no live
@@ -15883,7 +16066,8 @@ private:
         // that id on a frame of its own, and the content of a frame is not validated.
         //
         // #9163: the record also carries the OWNER, the caller's `record_owner` (stamped only by
-        // `derive_dispatch_caller`; empty for every other caller, which then owns nothing). This
+        // `derive_dispatch_caller` and `derive_live_dispatch_caller`; empty for every other caller,
+        // which then owns nothing). This
         // is the one place it is read, and it is never an authorization input. A write refused
         // because the id is already recorded for a different owner is logged by the tracker and is
         // NOT counted as a degrade (it is not a store outage; see
@@ -18481,9 +18665,9 @@ private:
             auto session = auth_routes_->resolve_session(req);
 
             if (!session) {
-                // The answer is decided by web_utils.hpp `unauthenticated_answer` (one copy):
-                // machine paths (`/api/`, `/events`, `/mcp/`, the `/metrics` scrape) get 401
-                // JSON, an htmx panel gets 401 + HX-Redirect, pages get the sign-in redirect.
+                // The answer is decided by web_utils.hpp `unauthenticated_answer` (one copy,
+                // which names the machine paths): they get 401 JSON, an htmx panel gets
+                // 401 + HX-Redirect, pages get the sign-in redirect.
                 const auto answer =
                     unauthenticated_answer(req.path, !req.get_header_value("HX-Request").empty());
                 // unauthenticated_response.hpp renders it: an exhaustive switch, no default.
@@ -20128,6 +20312,9 @@ private:
         }
         // #6969: the Access Reviews grants fragment reads through the owner; null = "unavailable".
         settings_routes_->set_access_review_grant_owner(access_review_grant_owner_.get());
+        // #7274: the group delete reaps the group's collection settings; null = no reap here.
+        settings_routes_->set_collection_settings_orphan_owner(
+            collection_settings_orphan_owner_.get());
         // Access-review (CC6.2) Settings fragment deps — nullable, same
         // deferred-wiring posture as set_engine_principal_store above: an
         // unwired store leaves the fragment rendering an "unavailable" notice
@@ -22346,19 +22533,30 @@ private:
         // over the crash-observation projection). Read-only; NO mock data — real
         // aggregations or a "no data" placeholder. Gates on GuaranteedState:Read.
         dex_routes_ = std::make_unique<DexRoutes>();
+        // The perf/procperf result polls read a stored row only for a command id whose SERVER
+        // dispatch record names echo/sql and is owned by the polling session (#9163): the SAME
+        // shared lookup, owner-admits closure and degrade counter the Echo tree and the Hardware
+        // Actions poll get. All three must be wired or no poll renders a result (fail closed).
+        dex_routes_->set_command_record_fn(poll_command_record_fn);
+        dex_routes_->set_record_owner_admits_fn(record_owner_admits_fn);
+        dex_routes_->set_poll_record_degrade_fn(
+            yuzu::server::live::make_poll_record_degrade_fn(&metrics_));
         dex_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, guaranteed_state_store_.get(), dex_fleet_fn,
             audit_fn,
             // A4 device perf panel: canned echo.sql dispatch through the shared
             // chokepoint (untracked path — empty execution_id, same posture as
             // the dashboard Echo SQL surface).
-            [command_dispatch_fn](const std::string& plugin, const std::string& action,
-                                  const std::vector<std::string>& agent_ids,
-                                  const std::string& scope_expr,
-                                  const std::unordered_map<std::string, std::string>& parameters)
+            // #9163/#9703: still SYSTEM-authorized (same as `command_dispatch_fn`), but through the
+            // owner-stamping live caller so the record carries the dispatching operator.
+            [this, command_dispatch_caller_fn](
+                const auth::Session& sess, const std::string& plugin, const std::string& action,
+                const std::vector<std::string>& agent_ids, const std::string& scope_expr,
+                const std::unordered_map<std::string, std::string>& parameters)
                 -> yuzu::server::ConfinedDispatchOutcome {
-                return command_dispatch_fn(plugin, action, agent_ids, scope_expr, parameters,
-                                           /*execution_id=*/"");
+                return command_dispatch_caller_fn(plugin, action, agent_ids, scope_expr, parameters,
+                                                  /*execution_id=*/"",
+                                                  derive_live_dispatch_caller(sess));
             },
             // Narrow ResponseStore seam for the result poll.
             [this](const std::string& command_id,
@@ -22636,8 +22834,9 @@ private:
         // The card's two bounded counters (no-verdict ceiling refusal, degraded record read).
         device_routes_->set_metrics(&metrics_);
         // The result poll reads a stored row only for a command id whose SERVER dispatch record
-        // binds the kind's plugin and action (the record `build_classified_command` writes before
-        // any frame is sent). `execution_tracker_` is read per call: it outlives every handler
+        // binds the kind's plugin and action and names the polling operator as its owner (the
+        // record `build_classified_command` writes before any frame is sent).
+        // `execution_tracker_` is read per call: it outlives every handler
         // because stop() joins the web thread (and force-exits on a 15 s wedge) before it
         // resets the tracker. It is null only when startup was refused (no Postgres pool was
         // built, or `startup_failed_` was already set). The lambda reports that as a degrade so the
@@ -22656,6 +22855,9 @@ private:
                 }
                 return execution_tracker_->lookup_command_record(command_id, degrade_reason);
             });
+        // The same owner-admits closure the Echo and hardware polls take: a card's result renders
+        // only for the operator who dispatched it (#9163; unwired = no result renders).
+        device_routes_->set_record_owner_admits_fn(record_owner_admits_fn);
         device_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, scoped_perm_fn, device_api, visible_set_fn,
             dex_score_fn,
@@ -22672,13 +22874,16 @@ private:
             // high-frequency-read rationale. Agentic-first parity (a machine-readable
             // MCP/REST equivalent + discovery) for live-info AND the DEX-perf sibling
             // is a tracked cross-cutting follow-up, not this PR (PR #1522 review #3).
-            [command_dispatch_fn](const std::string& plugin, const std::string& action,
-                                  const std::vector<std::string>& agent_ids,
-                                  const std::string& scope_expr,
-                                  const std::unordered_map<std::string, std::string>& parameters)
+            // #9163/#9703: still SYSTEM-authorized (same as `command_dispatch_fn`), but through the
+            // owner-stamping live caller so the record carries the dispatching operator.
+            [this, command_dispatch_caller_fn](
+                const auth::Session& sess, const std::string& plugin, const std::string& action,
+                const std::vector<std::string>& agent_ids, const std::string& scope_expr,
+                const std::unordered_map<std::string, std::string>& parameters)
                 -> yuzu::server::ConfinedDispatchOutcome {
-                return command_dispatch_fn(plugin, action, agent_ids, scope_expr, parameters,
-                                           /*execution_id=*/"");
+                return command_dispatch_caller_fn(plugin, action, agent_ids, scope_expr, parameters,
+                                                  /*execution_id=*/"",
+                                                  derive_live_dispatch_caller(sess));
             },
             // Narrow ResponseStore seam for the result poll.
             [this](const std::string& command_id,
@@ -23469,6 +23674,7 @@ private:
                     .store = software_collection_settings_store_.get(),
                     .mgmt_store = mgmt_group_store_.get(),
                     .plugin_config_store = plugin_config_store_.get(),
+                    .orphan_owner = collection_settings_orphan_owner_.get(),
                 });
         }
 
@@ -25526,6 +25732,9 @@ private:
         // #6969: the access-review export and open read through the owner (captured at
         // registration, so before register_routes); null = both answer 503.
         rest_api_v1_->set_access_review_grant_owner(access_review_grant_owner_.get());
+        // #7274: the group delete reaps the group's collection settings (captured at
+        // registration, so before register_routes); null = no reap on this surface.
+        rest_api_v1_->set_collection_settings_orphan_owner(collection_settings_orphan_owner_.get());
         // #4981 PR-2 — see scope_evaluate_fn's own comment above. MUST run
         // BEFORE register_routes(), same timing contract as the two setters
         // immediately above.
@@ -26561,7 +26770,8 @@ private:
             mcp_server_->set_collection_settings_deps(
                 software_collection_settings_api::Stores{software_collection_settings_store_.get(),
                                                          mgmt_group_store_.get(),
-                                                         plugin_config_store_.get()},
+                                                         plugin_config_store_.get(),
+                                                         collection_settings_orphan_owner_.get()},
                 collection_settings_probe_fn);
             // SAM-29 twins: the SAME stores SoftwareLifecycleRoutes and SoftwareCurationRoutes borrow.
             mcp_server_->set_software_lifecycle_store(software_lifecycle_store_.get());
@@ -28137,6 +28347,9 @@ private:
     // module's evaluator writes it, out-of-server).
     std::unique_ptr<ProductRegistryStore> product_registry_store_;
     std::unique_ptr<SoftwareCollectionSettingsStore> software_collection_settings_store_;
+    // #7274: borrows pg_pool_ only; declared after the settings store so it destructs before it
+    // (stop() also resets it first). The delete handlers and the settings PUT hold raw pointers.
+    std::unique_ptr<CollectionSettingsOrphanOwner> collection_settings_orphan_owner_;
     // SAM-39: borrows software_collection_settings_store_, mgmt_group_store_ and plugin_config_store_
     // (declared above, so it destructs first); stop() clears its heartbeat hook and resets it first.
     std::unique_ptr<yuzu::server::collection_settings::CollectionSettingsPusher>

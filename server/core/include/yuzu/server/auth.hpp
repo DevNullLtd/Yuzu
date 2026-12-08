@@ -234,6 +234,12 @@ struct Session {
     std::string oidc_sub;             // OIDC subject claim (empty for local auth)
     std::string token_scope_service;  // Non-empty = token scoped to this service
     std::string mcp_tier;             // "readonly", "operator", "supervised", or "" (not MCP)
+    /// The `ApiToken::token_id` of the bearer credential this session was synthesized from
+    /// (`AuthRoutes::synthesize_token_session`); empty for every cookie session. Never persisted
+    /// (token sessions are synthesized per request). Read only through
+    /// `IssuanceCaller::from_session_fields`, so `ApiTokenStore` can recheck the caller's own
+    /// token row under the principal lock (token issuance hardening).
+    std::string api_token_id;
     /// Discriminator for the session's principal class — "human" (default) or
     /// "engine". Token sessions are synthesized fresh per request and never
     /// persisted (design doc §6); `synthesize_token_session` sets this from the

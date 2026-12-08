@@ -1,0 +1,1 @@
+- An unauthenticated request to the bare `/api` or `/mcp` path (no trailing slash) is answered with the `401` JSON envelope like the rest of the machine paths, not the sign-in redirect (#8775).

@@ -205,7 +205,7 @@ jobs:
   prune-windows:
     name: "Prune Windows runner cache"
     runs-on: [self-hosted, Windows, X64, yuzu-weetam-windows]
-    timeout-minutes: 15  # headroom for the #1367 sweep's worst-case per-instance psql timeouts
+    timeout-minutes: 30  # the #1367 sweep's worst case (4 clusters x 5 queries x 60 s) is ~20 min, plus a first backlog (#8231); parity with prune-linux
     defaults:
       run:
         # MSYS2 bash for the same `find -mtime` semantics. Same shell
