@@ -1,6 +1,7 @@
 #include "guardian_api_local.hpp"
 
 #include "baseline_store.hpp"
+#include "guardian_baseline_store_map.hpp"
 #include "guardian_model.hpp"
 #include "guaranteed_state_store.hpp"
 
@@ -149,8 +150,9 @@ public:
                     return std::unexpected(count.error());
                 member_count = *count;
             }
-            out.items.push_back(build_baseline_summary(to_record(b), member_count, drifted,
-                                                       baseline_split_assignment(to_refs(*assignment))));
+            out.items.push_back(build_baseline_summary(
+                baseline_record_from_store(b), member_count, drifted,
+                baseline_split_assignment(baseline_group_refs_from_store(*assignment))));
         }
         return out;
     }
@@ -190,24 +192,11 @@ public:
                                                         s.projection_pending});
         }
         return std::optional<BaselineDetail>{build_baseline_detail(
-            to_record(*b), std::move(*members), to_refs(*assignment), rule_info, samples)};
+            baseline_record_from_store(*b), std::move(*members),
+            baseline_group_refs_from_store(*assignment), rule_info, samples)};
     }
 
 private:
-    static BaselineRecord to_record(const Baseline& b) {
-        return BaselineRecord{b.baseline_id, b.name,       b.description, b.lifecycle,
-                              b.deployed_snapshot, b.created_by, b.updated_by, b.deployed_by,
-                              b.created_at, b.updated_at, b.deployed_at};
-    }
-    static std::vector<BaselineGroupRef>
-    to_refs(const std::vector<BaselineGroupAssignment>& assignment) {
-        std::vector<BaselineGroupRef> refs;
-        refs.reserve(assignment.size());
-        for (const auto& a : assignment)
-            refs.push_back(BaselineGroupRef{a.group_id, a.disposition});
-        return refs;
-    }
-
     GuaranteedStateStore* store_;
     BaselineStore* baseline_store_;
 };
