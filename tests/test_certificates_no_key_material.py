@@ -46,8 +46,9 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      name, and no file under tests/unit names read_walk_volumes or make_walk_leg (the two functions only a shell
      defines), so no unit test can read the build host's mount table or walk its disks;
   4c. wipes and wiring that no unit test can read (each pinned in code, a comment or a string does not count): in
-     file_reader every buffer a read returns (the sniff, the read, the second read) is followed, as the next
-     statement, by its WipeOnExit guard, and run_slice declares its per-object WipeBytesOnExit before the per-object
+     file_reader every buffer a read returns (the sniff, the read, the second read, and each read of a signed image's
+     header or signature region) is followed, as the next statement, by its WipeOnExit guard, each signature region's
+     two buffers are declared with their guard before they are filled, and run_slice declares its per-object WipeBytesOnExit before the per-object
      try; the six shells that build a file leg for discover or scan (discover and scan on Linux, macOS and Windows)
      build it through `paced(..., ctx.pace)`; run_walk spells the one-walk slot, the stop, the pace hook taken
      from the governor, the busy answer and the walk's cursor label, and walk_stages applies the leg wrappers and the
@@ -584,7 +585,8 @@ def _statement_end(ident: str, at: int) -> int:
 
 def read_wipe_guard_findings(name: str, src: str) -> list[str]:
     """ADR-3010 D10c: every buffer a read returns is wiped on every exit after it. In file_reader each read result
-    (the sniff, the read and the second read) is followed, as the very next statement, by its WipeOnExit guard, so a
+    (the sniff, the read, the second read and the range read of a signed image) is followed, as the very next
+    statement, by its WipeOnExit guard, so a
     return, a cut or a throw between the read and the guard cannot exist; run_slice declares the per-object guard
     before the per-object try. No test can read a buffer a function frees at its own exit, so the text is the pin."""
     if name != DISCOVER_FILE:
@@ -592,9 +594,9 @@ def read_wipe_guard_findings(name: str, src: str) -> list[str]:
     ident = lexh.lex(src, keep_strings=False)
     out = []
     decls = list(READ_RESULT_DECL.finditer(ident))
-    if len(decls) != 3:
-        out.append(f"{name}: expected 3 read results in file_reader (the sniff, the read, the second read), found "
-                   f"{len(decls)} (update this gate)")
+    if len(decls) != 4:
+        out.append(f"{name}: expected 4 read results in file_reader (the sniff, the read, the second read and the "
+                   f"range read of a signed image), found {len(decls)} (update this gate)")
     for m in decls:
         rest = ident[_statement_end(ident, m.end()):].lstrip()
         if not re.match(rf"const\s+WipeOnExit\s+\w+\s*\{{\s*{m.group(1)}\.bytes\s*\}}\s*;", rest):
@@ -609,6 +611,26 @@ def read_wipe_guard_findings(name: str, src: str) -> list[str]:
         first_try = re.search(r"\btry\b", tail)
         if not guard or not first_try or guard.start() > first_try.start():
             out.append(f"{name}: run_slice does not declare WipeBytesOnExit{{item.bytes}} before the per-object try")
+    return out
+
+
+RANGE_BLOB_NAMES = ("first", "second")
+
+
+def range_blob_findings(name: str, src: str) -> list[str]:
+    """ADR-3010 D10f and D10c: the two reads of a signature region land in buffers that are declared with their wipe
+    guard, as the next statement and before anything fills them, so a stop, a changed file or a throw between the reads
+    leaves nothing unwiped. The text is the pin: no test can read a local after the function returns."""
+    if name != DISCOVER_FILE:
+        return []
+    ident = lexh.lex(src, keep_strings=False)
+    out = []
+    for blob in RANGE_BLOB_NAMES:
+        declared = re.search(rf"\bstd::string\s+{blob}\s*;\s*const\s+WipeOnExit\s+\w+\s*\{{\s*{blob}\s*\}}\s*;", ident)
+        filled = re.search(rf"\bread_into\s*\([^;]*,\s*{blob}\s*\)", ident)
+        if not declared or not filled or filled.start() < declared.end():
+            out.append(f"{name}: the signature region buffer `{blob}` is not declared with its WipeOnExit guard as the "
+                       "next statement and before read_into fills it")
     return out
 
 
@@ -860,6 +882,7 @@ def scan() -> list[str]:
         out.extend(paged_dirs_pin_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(walk_file_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(read_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(range_blob_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(shell_pace_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(wiring_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(sniff_findings(path.name, path.read_text(encoding="utf-8")))
@@ -1232,6 +1255,13 @@ def self_check() -> list[str]:
         "    return true;\n"
         "  };\n"
         "}\n"
+        "class RangeReader {\n"
+        "  bool read_into(std::uint64_t offset, std::size_t len, std::string& out) {\n"
+        "    rd::ReadResult r = rd::read_bounded(a, offset, b, leg_.now, leg_.stop, stamp_);\n"
+        "    const WipeOnExit wipe{r.bytes};\n"
+        "    return true;\n"
+        "  }\n"
+        "};\n"
         "SliceResult run_slice(const SliceEnv& env) {\n"
         "  for (std::size_t ii = 0; ii < chunk.items.size(); ++ii) {\n"
         "    Item& item = chunk.items[ii];\n"
@@ -1259,6 +1289,10 @@ def self_check() -> list[str]:
         wipe_good.replace("    const WipeBytesOnExit wipe_item{item.bytes};\n    try { decode(item); } catch (...) {}\n",
                           "    try { decode(item); } catch (...) {}\n    const WipeBytesOnExit wipe_item{item.bytes};\n"),  # after the try
         wipe_good.replace("    rd::ReadResult again = read_whole();\n    const WipeOnExit wipe_again{again.bytes};\n", ""),  # a read result gone
+        wipe_good.replace("    const WipeOnExit wipe{r.bytes};\n", ""),                                 # the range read's guard removed
+        wipe_good.replace("    const WipeOnExit wipe{r.bytes};\n    return true;", "    return true;"),       # the same, spelled differently
+        wipe_good.replace("    const WipeOnExit wipe{r.bytes};\n", "    if (r.stop == 1) return false;\n    const WipeOnExit wipe{r.bytes};\n"),  # a return between
+        wipe_good.replace("    rd::ReadResult r = rd::read_bounded(a, offset, b, leg_.now, leg_.stop, stamp_);\n    const WipeOnExit wipe{r.bytes};\n", ""),  # the range read gone
     )
     for bad in wipe_bad:
         if not read_wipe_guard_findings(DISCOVER_FILE, bad):
@@ -1504,6 +1538,34 @@ def self_check() -> list[str]:
     for bad in wipe_bad:
         if not wipe_findings(DISCOVER_FILE, bad):
             errs.append(f"self-check: did not flag a mutated wipe order: {bad!r}")
+    # the two buffers of a signature region: declared with their guard as the next statement, before read_into fills them
+    blob_good = ("const auto read_signatures = [&](int format) -> bool {\n"
+                 "  std::string first;\n"
+                 "  const WipeOnExit wipe_first{first};\n"
+                 "  if (!ranges.read_into(range.offset, len, first)) return emit_gap(path, g);\n"
+                 "  std::string second;\n"
+                 "  const WipeOnExit wipe_second{second};\n"
+                 "  if (!ranges.read_into(range.offset, len, second)) return emit_gap(path, g);\n"
+                 "  return true;\n"
+                 "};\n")
+    if range_blob_findings(DISCOVER_FILE, blob_good):
+        errs.append(f"self-check: flagged the good range buffers: {range_blob_findings(DISCOVER_FILE, blob_good)}")
+    if range_blob_findings("elsewhere.hpp", "int x;\n"):
+        errs.append("self-check: the range buffer rule was applied to a file it is not about")
+    blob_bad = (
+        blob_good.replace("  const WipeOnExit wipe_first{first};\n", ""),                                     # a guard removed
+        blob_good.replace("  const WipeOnExit wipe_second{second};\n", ""),
+        blob_good.replace("  const WipeOnExit wipe_second{second};\n", "  // const WipeOnExit wipe_second{second};\n"),  # a comment only
+        blob_good.replace("  std::string first;\n  const WipeOnExit wipe_first{first};\n",
+                          "  std::string first;\n  int gap = 0;\n  const WipeOnExit wipe_first{first};\n"),  # not the next statement
+        blob_good.replace("  std::string second;\n  const WipeOnExit wipe_second{second};\n  if (!ranges.read_into(range.offset, len, second)) return emit_gap(path, g);\n",
+                          "  if (!ranges.read_into(range.offset, len, second)) return emit_gap(path, g);\n  std::string second;\n  const WipeOnExit wipe_second{second};\n"),  # filled first
+        blob_good.replace("  std::string first;\n", "  std::string first2;\n"),                                # another name
+        "int unrelated;\n",                                                                                   # the reads are gone
+    )
+    for bad in blob_bad:
+        if not range_blob_findings(DISCOVER_FILE, bad):
+            errs.append(f"self-check: did not flag mutated range buffers: {bad!r}")
     provenance = ("// debian:trixie-slim@sha256:" + "a" * 64 + " GnuPG 2.4.7 OpenSSH_10.5p1\n")
     if fixture_findings(provenance):
         errs.append(f"self-check: flagged good fixture text: {fixture_findings(provenance)}")
