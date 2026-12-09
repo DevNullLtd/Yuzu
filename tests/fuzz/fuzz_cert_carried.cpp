@@ -74,10 +74,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     case 2: {
         const auto file = jwk::parse_jwk_file(text);
         // a private member anywhere refuses the whole file
-        require(!file.private_seen || (file.jwks.empty() && file.x5c.empty()));
-        for (const auto& key : file.jwks)
+        require(!file.private_seen || file.keys.empty());
+        for (const auto& key : file.keys)
             (void)jwk::decode_jwk(std::span<const unsigned char>(
-                reinterpret_cast<const unsigned char*>(key.data()), key.size()));
+                reinterpret_cast<const unsigned char*>(key.canonical.data()), key.canonical.size()));
         break;
     }
     default:

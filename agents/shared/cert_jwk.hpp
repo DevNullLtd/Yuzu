@@ -6,18 +6,19 @@
  *
  * PUBLIC KEYS ONLY. The refusal is decided on member NAMES alone, by a scan that runs before any value is
  * built (`detail::Preflight`, one SAX pass over every member of the text, repeated ones included): a member named
- * d, p, q, dp, dq, qi, oth or k at ANY depth, or a `kty` whose value is `oct`, refuses the whole file. The
- * scan stops at the name, so the value of a private member is never lexed, copied or measured, and a repeated
- * member cannot hide one (`{"kty":"oct","kty":"RSA"}`). `private_seen` is set and nothing at all is yielded: a
- * file with one private key and two public ones yields none of the three.
+ * d, p, q, dp, dq, qi, oth or k at ANY depth refuses the whole file. The scan stops at the name, so the value of
+ * a private member is never lexed, copied or measured. `private_seen` is set by that name and by nothing else,
+ * and nothing at all is yielded: a file with one private key and two public ones yields none of the three.
  *
- * OBJECT BYTES. Each accepted RSA, EC or OKP key yields its RFC 7638 canonical form as the object's bytes:
- * the required members only (RSA e, kty, n; EC crv, kty, x, y; OKP crv, kty, x), in lexicographic order, no
- * whitespace, the member values exactly as the file spells them. The object id is therefore the SHA-256 of
- * the key's RFC 7638 thumbprint input. A member that is not part of the canonical form is not in the bytes:
- * `kid`, `use` and `alg` are returned beside the key (`props`, one list per key) for the caller to attach as
- * properties of the occurrence; `x5u` is never read and nothing is fetched. Each `x5c` entry (standard base64
- * of one certificate) is returned decoded, as certificate DER for the X.509 path.
+ * ONE RESULT PER KEY. `keys` holds one JwkKey per accepted key, in file order, so each key's canonical bytes, its
+ * `kid`, `use` and `alg` and its own certificates travel together. Each accepted RSA, EC or OKP key yields its
+ * RFC 7638 canonical form as `canonical`: the required members only (RSA e, kty, n; EC crv, kty, x, y; OKP crv,
+ * kty, x), in lexicographic order, no whitespace, the member values exactly as the file spells them. The object
+ * id is therefore the SHA-256 of the key's RFC 7638 thumbprint input. Two entries with the same canonical bytes
+ * are two results. A member that is not part of the canonical form is not in the bytes: `kid`, `use` and
+ * `alg` are copied when they are printable ASCII strings of at most kMaxPropBytes and are empty otherwise;
+ * `x5u` is never read and nothing is fetched. Each `x5c` entry (standard base64 of one certificate) is returned
+ * decoded, as certificate DER for the X.509 path, in the `x5c` of its own key.
  *
  * BOUNDS. The same scan bounds the text before anything is built: its size (kMaxFileBytes), its nesting
  * (kMaxDepth levels) and the entries of each `keys` member of the file's own object (kMaxKeys, counted as they
@@ -25,9 +26,9 @@
  * document of at most kMaxFileBytes is built; the members of a file other than `keys` are bounded by that
  * size only. A file that breaks a bound of the file (not an object, bad JSON, too deep, too large, a `keys`
  * that is not an array or holds too many entries) is not ok and yields nothing. A key member is bounded at
- * kMaxMemberChars and an `x5c` entry at kMaxObjectBytes decoded; a key or `x5c` entry that is malformed,
- * unsupported or over its bound is left out and counted in `skipped`, so a caller can make its source
- * partial. A `kid`, `use` or `alg` that is not printable ASCII is left out of `props` and not counted.
+ * kMaxMemberChars and an `x5c` entry at kMaxObjectBytes decoded. An entry that is not a public key this build
+ * reads (kty `oct`, an unknown kty, a missing or malformed member) yields no key and leaves the rest of the
+ * file as it is; an `x5c` entry that is malformed or over its bound is left out of its key.
  *
  * Nothing here verifies a signature or a certificate chain, and no exception leaves either function.
  */
@@ -59,13 +60,17 @@ inline constexpr std::size_t kMaxKeys = 1024;
 /// The longest base64url member of a key, in characters (an RSA modulus of 32 Kibit is 5,462).
 inline constexpr std::size_t kMaxMemberChars = 8192;
 
+/// One accepted public key with what the file says of it.
+struct JwkKey {
+    std::string canonical;          ///< the RFC 7638 canonical bytes
+    std::string kid, use, alg;      ///< the members of that name; empty when absent, not text, not printable or over kMaxPropBytes
+    std::vector<std::string> x5c;   ///< certificate DER of each `x5c` entry of this key that decodes within its bound
+};
+
 struct JwkFile {
-    std::vector<std::string> jwks;             ///< the canonical bytes of each accepted key
-    std::vector<std::vector<Prop>> props;      ///< `jwk.kid`, `jwk.use`, `jwk.alg` of each key, parallel to `jwks`
-    std::vector<std::string> x5c;              ///< certificate DER of every `x5c` entry of an accepted key
-    std::size_t skipped{0};                    ///< keys and `x5c` entries left out (malformed, unsupported, over bound)
-    bool private_seen{false};                  ///< a private member name or kty `oct` anywhere in the file
-    bool ok{false};                            ///< false when the file yields nothing, `private_seen` included
+    std::vector<JwkKey> keys;       ///< in file order
+    bool private_seen{false};       ///< a private member name anywhere in the file
+    bool ok{false};                 ///< false when the file is refused or malformed; true with no key is a file of no public key
 };
 
 namespace detail {
@@ -118,9 +123,8 @@ enum class Refusal { none, private_member, too_large, too_deep, too_many_keys, m
 
 /// One SAX pass over the text that decides, from structure and member NAMES, everything that must be known
 /// before a value is built: that the file is one object nested at most kMaxDepth levels, that no member is
-/// named like a private one and no `kty` is `oct` (at any depth, every occurrence of a repeated member
-/// included), and that no `keys` member of the file's own object holds more than kMaxKeys entries. It stops
-/// at the first breach: at a private member's name, before the lexer reads its value; at entry kMaxKeys + 1,
+/// named like a private one (at any depth, every occurrence of a repeated member included), and that no `keys`
+/// member of the file's own object holds more than kMaxKeys entries. It stops at the first breach: at a private member's name, before the lexer reads its value; at entry kMaxKeys + 1,
 /// before the next one. It keeps no value, only the frames of the open containers.
 class Preflight final : public nlohmann::json_sax<json> {
   public:
@@ -132,11 +136,7 @@ class Preflight final : public nlohmann::json_sax<json> {
     bool number_unsigned(json::number_unsigned_t) override { return element(); }
     bool number_float(json::number_float_t, const json::string_t&) override { return element(); }
     bool binary(json::binary_t&) override { return element(); }
-    bool string(json::string_t& value) override {
-        if (key_is_kty_ && depth_ > 0 && stack_[depth_ - 1].object && value == "oct")
-            return stop(Refusal::private_member);
-        return element();
-    }
+    bool string(json::string_t&) override { return element(); }
     bool start_object(std::size_t) override { return open(true); }
     bool start_array(std::size_t) override { return open(false); }
     bool end_object() override { return close(); }
@@ -145,7 +145,6 @@ class Preflight final : public nlohmann::json_sax<json> {
         if (is_private_member(name))
             return stop(Refusal::private_member);
         key_is_keys_ = name == "keys";
-        key_is_kty_ = name == "kty";
         return true;
     }
     bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override {
@@ -166,7 +165,6 @@ class Preflight final : public nlohmann::json_sax<json> {
 
     // a value: the file's own value must be an object, and an entry of a `keys` array counts against kMaxKeys
     bool element() {
-        key_is_kty_ = false;
         if (depth_ == 0)
             return stop(Refusal::malformed);
         Frame& top = stack_[depth_ - 1];
@@ -195,7 +193,6 @@ class Preflight final : public nlohmann::json_sax<json> {
     std::array<Frame, kMaxDepth> stack_{};
     std::size_t depth_{0};
     bool key_is_keys_{false};
-    bool key_is_kty_{false};
 };
 
 /// Scans text for what must be refused before a value is built; Refusal::none when the text may be parsed.
@@ -301,19 +298,15 @@ struct KeyFacts {
     return f;
 }
 
-/// A property of one key: printable ASCII text of at most kMaxPropBytes (a longer one is `-` with its real length
-/// and `over_bound`); a member that is absent, not a string or not printable ASCII is left out. The rule is by
-/// byte, so no control character of any width (C0, DEL, or C1 as UTF-8) reaches a row.
-inline void add_prop(const json& key, const char* member, std::vector<Prop>& out) {
+/// A `kid`, `use` or `alg` of one key: the member's text when it is a string of at most kMaxPropBytes that is printable
+/// ASCII, and empty otherwise. The rule is by byte, so no control character of any width (C0, DEL, or C1 as UTF-8)
+/// reaches a row.
+[[nodiscard]] inline std::string bounded_text(const json& key, const char* member) {
     const std::string* v = string_member(key, member);
-    if (!v || !std::ranges::all_of(*v, [](unsigned char c) { return c >= 0x20 && c < 0x7f; }))
-        return;
-    Prop p;
-    p.key = std::string("jwk.") + member;
-    p.len = v->size();
-    p.over_bound = v->size() > kMaxPropBytes;
-    p.value = p.over_bound ? "-" : *v;
-    out.push_back(std::move(p));
+    if (!v || v->size() > kMaxPropBytes ||
+        !std::ranges::all_of(*v, [](unsigned char c) { return c >= 0x20 && c < 0x7f; }))
+        return {};
+    return *v;
 }
 
 } // namespace detail
@@ -342,33 +335,24 @@ inline void add_prop(const json& key, const char* member, std::vector<Prop>& out
 
         for (const detail::json* key : keys) {
             const auto facts = detail::check_key(*key);
-            if (!facts) {
-                ++out.skipped;
+            if (!facts)
                 continue;
-            }
-            out.jwks.push_back(facts->canonical);
-            auto& props = out.props.emplace_back();
-            detail::add_prop(*key, "kid", props);
-            detail::add_prop(*key, "use", props);
-            detail::add_prop(*key, "alg", props);
+            JwkKey& out_key = out.keys.emplace_back();
+            out_key.canonical = facts->canonical;
+            out_key.kid = detail::bounded_text(*key, "kid");
+            out_key.use = detail::bounded_text(*key, "use");
+            out_key.alg = detail::bounded_text(*key, "alg");
 
             const auto chain = key->find("x5c");
-            if (chain == key->end())
+            if (chain == key->end() || !chain->is_array())
                 continue;
-            if (!chain->is_array()) {
-                ++out.skipped;
-                continue;
-            }
             for (const auto& entry : *chain) {
                 const std::string* b64 = entry.is_string() ? entry.get_ptr<const std::string*>() : nullptr;
                 // a base64 text of more than this many characters decodes past kMaxObjectBytes
                 const bool in_bound = b64 && b64->size() <= (kMaxObjectBytes / 3 + 1) * 4;
                 auto der = in_bound ? yuzu::shared::base64_decode(*b64) : std::nullopt;
-                if (!der || der->empty() || der->size() > kMaxObjectBytes) {
-                    ++out.skipped;
-                    continue;
-                }
-                out.x5c.push_back(std::move(*der));
+                if (der && !der->empty() && der->size() <= kMaxObjectBytes)
+                    out_key.x5c.push_back(std::move(*der));
             }
         }
         out.ok = true;
@@ -378,7 +362,7 @@ inline void add_prop(const json& key, const char* member, std::vector<Prop>& out
     }
 }
 
-/// Decodes the canonical bytes of one key (an element of `JwkFile::jwks`). Bytes that are not exactly the
+/// Decodes the canonical bytes of one key (the `canonical` of a `JwkKey`). Bytes that are not exactly the
 /// canonical form of an accepted key (an extra member, whitespace, a private member) are a failed decode that
 /// is not a certificate; an accepted one has id the SHA-256 of the bytes, decode `ok`, `key_alg`
 /// (rsaEncryption, ecPublicKey, or the OKP curve), `key_bits` and the fields `jwk.kty` and `jwk.crv`.

@@ -17,8 +17,9 @@
  * MUTATION NOTES (the line named is the one whose removal turns the named case red):
  *  - Preflight::key, the `is_private_member` test: "jwk with a private member yields no object", "every private
  *    member name refuses the file" and "jwk refuses a private member by name, before its value is read".
- *  - Preflight::string, the kty `oct` test: "kty oct yields nothing and refuses the file" and "a repeated member
- *    cannot hide a private one".
+ *  - check_key's kty test: "kty oct and an unknown kty skip that entry only" (an oct entry is no key, and the file
+ *    around it is read).
+ *  - bounded_text: "jwk occurrence identifiers" (the C1 control, non-ASCII and over-bound cases).
  *  - Preflight::element, the `kMaxKeys` count: "jwk counts the keys as they are read" and "hostile input".
  *  - Preflight::open, the `kMaxDepth` test: "jwk hostile input" (nesting) and "jwk bounds nesting at 16 levels".
  *  - the scan running before the document is built (parse_bounded calling preflight first): the unfinished-value
@@ -27,7 +28,6 @@
  *  - the canonical form being the required members only: "RFC 7638 section 3.1 example" and
  *    "public keys yield the canonical form".
  *  - the file-size bound and the x5c entry bound: "hostile input" (the oversize file, the 5 MiB entry).
- *  - add_prop's printable-ASCII rule: "jwk occurrence properties" (the C1 control and non-ASCII cases).
  *  - decode_jwk accepting only the exact canonical bytes: "decode_jwk".
  */
 
@@ -144,16 +144,13 @@ std::span<const unsigned char> bytes_of(const std::string& s) {
 
 bool holds(const jwk::JwkFile& r, std::string_view needle) {
     const auto in = [&](const std::string& s) { return s.find(needle) != std::string::npos; };
-    if (std::ranges::any_of(r.jwks, in) || std::ranges::any_of(r.x5c, in))
-        return true;
-    for (const auto& list : r.props)
-        for (const auto& p : list)
-            if (in(p.key) || in(p.value))
-                return true;
+    for (const auto& k : r.keys)
+        if (in(k.canonical) || in(k.kid) || in(k.use) || in(k.alg) || std::ranges::any_of(k.x5c, in))
+            return true;
     return false;
 }
 
-bool empty_result(const jwk::JwkFile& r) { return r.jwks.empty() && r.props.empty() && r.x5c.empty(); }
+bool empty_result(const jwk::JwkFile& r) { return r.keys.empty(); }
 
 // the thumbprint text of a hex SHA-256 (RFC 7638: base64url of the digest)
 std::string thumbprint_of_id(const std::string& hex) {
@@ -173,15 +170,12 @@ TEST_CASE("jwk: RFC 7638 section 3.1 example", "[cert][jwk]") {
                                       member("alg", "RS256"), member("kid", "2011-04-29")});
     const auto r = jwk::parse_jwk_file(input);
     REQUIRE(r.ok);
-    REQUIRE(r.jwks.size() == 1);
-    REQUIRE(r.jwks[0] == "{\"e\":\"AQAB\",\"kty\":\"RSA\",\"n\":\"" + kRfcN + "\"}");
-    REQUIRE(thumbprint_of_id(yuzu::shared::cert::object_id(bytes_of(r.jwks[0]))) == kRfcThumbprint);
-    REQUIRE(r.props.size() == 1);
-    REQUIRE(r.props[0].size() == 2);
-    CHECK(r.props[0][0].key == "jwk.kid");
-    CHECK(r.props[0][0].value == "2011-04-29");
-    CHECK(r.props[0][1].key == "jwk.alg");
-    CHECK(r.props[0][1].value == "RS256");
+    REQUIRE(r.keys.size() == 1);
+    REQUIRE(r.keys[0].canonical == "{\"e\":\"AQAB\",\"kty\":\"RSA\",\"n\":\"" + kRfcN + "\"}");
+    REQUIRE(thumbprint_of_id(yuzu::shared::cert::object_id(bytes_of(r.keys[0].canonical))) == kRfcThumbprint);
+    CHECK(r.keys[0].kid == "2011-04-29");
+    CHECK(r.keys[0].alg == "RS256");
+    CHECK(r.keys[0].use.empty());
 }
 
 TEST_CASE("jwk: public keys yield the canonical form", "[cert][jwk]") {
@@ -189,43 +183,63 @@ TEST_CASE("jwk: public keys yield the canonical form", "[cert][jwk]") {
         const std::string input = object({member("n", kRsaN), member("use", "sig"), member("e", "AQAB"), member("kty", "RSA")});
         const auto r = jwk::parse_jwk_file("  \n" + input + "\n");
         REQUIRE(r.ok);
-        REQUIRE(r.jwks.size() == 1);
-        CHECK(r.jwks[0] == kRsaCanonical);
-        CHECK(yuzu::shared::cert::object_id(bytes_of(r.jwks[0])) == kRsaId);
-        CHECK(r.skipped == 0);
+        REQUIRE(r.keys.size() == 1);
+        CHECK(r.keys[0].canonical == kRsaCanonical);
+        CHECK(yuzu::shared::cert::object_id(bytes_of(r.keys[0].canonical)) == kRsaId);
+        CHECK(r.keys[0].use == "sig");
     }
     SECTION("EC P-256") {
         const auto r = jwk::parse_jwk_file(ec_key({member("kid", "ec-1")}));
         REQUIRE(r.ok);
-        REQUIRE(r.jwks.size() == 1);
-        CHECK(r.jwks[0] == kEcCanonical);
-        CHECK(yuzu::shared::cert::object_id(bytes_of(r.jwks[0])) == kEcId);
+        REQUIRE(r.keys.size() == 1);
+        CHECK(r.keys[0].canonical == kEcCanonical);
+        CHECK(yuzu::shared::cert::object_id(bytes_of(r.keys[0].canonical)) == kEcId);
     }
     SECTION("EC P-384") {
         const std::string input =
             object({member("kty", "EC"), member("crv", "P-384"), member("x", kEc384X), member("y", kEc384Y)});
         const auto r = jwk::parse_jwk_file(input);
-        REQUIRE(r.jwks.size() == 1);
-        CHECK(yuzu::shared::cert::object_id(bytes_of(r.jwks[0])) == kEc384Id);
+        REQUIRE(r.keys.size() == 1);
+        CHECK(yuzu::shared::cert::object_id(bytes_of(r.keys[0].canonical)) == kEc384Id);
     }
     SECTION("OKP Ed25519") {
         const auto r = jwk::parse_jwk_file(ed_key());
         REQUIRE(r.ok);
-        REQUIRE(r.jwks.size() == 1);
-        CHECK(r.jwks[0] == kEdCanonical);
-        CHECK(yuzu::shared::cert::object_id(bytes_of(r.jwks[0])) == kEdId);
+        REQUIRE(r.keys.size() == 1);
+        CHECK(r.keys[0].canonical == kEdCanonical);
+        CHECK(yuzu::shared::cert::object_id(bytes_of(r.keys[0].canonical)) == kEdId);
     }
-    SECTION("a JWKS yields its keys in file order, with props beside each") {
+    SECTION("a JWKS yields its keys in file order, with the identifiers beside each") {
         const auto r = jwk::parse_jwk_file(jwks_of({rsa_key(), ec_key({member("kid", "second")}), ed_key()}));
         REQUIRE(r.ok);
-        REQUIRE(r.jwks.size() == 3);
-        REQUIRE(r.props.size() == 3);
-        CHECK(r.jwks[0] == kRsaCanonical);
-        CHECK(r.jwks[1] == kEcCanonical);
-        CHECK(r.jwks[2] == kEdCanonical);
-        CHECK(r.props[0].empty());
-        REQUIRE(r.props[1].size() == 1);
-        CHECK(r.props[1][0].value == "second");
+        REQUIRE(r.keys.size() == 3);
+        CHECK(r.keys[0].canonical == kRsaCanonical);
+        CHECK(r.keys[1].canonical == kEcCanonical);
+        CHECK(r.keys[2].canonical == kEdCanonical);
+        CHECK(r.keys[0].kid.empty());
+        CHECK(r.keys[1].kid == "second");
+        CHECK(r.keys[2].kid.empty());
+    }
+    SECTION("each key keeps its own kid and its own certificate") {
+        const std::string chain = "\"x5c\":[" + q(kCertB64) + "]";
+        const auto r = jwk::parse_jwk_file(jwks_of({ec_key({member("kid", "first"), chain}), rsa_key({member("kid", "second"), chain})}));
+        REQUIRE(r.ok);
+        REQUIRE(r.keys.size() == 2);
+        CHECK(r.keys[0].canonical == kEcCanonical);
+        CHECK(r.keys[0].kid == "first");
+        REQUIRE(r.keys[0].x5c.size() == 1);
+        CHECK(yuzu::shared::cert::object_id(bytes_of(r.keys[0].x5c[0])) == kCertSha256);
+        CHECK(r.keys[1].canonical == kRsaCanonical);
+        CHECK(r.keys[1].kid == "second");
+        REQUIRE(r.keys[1].x5c.size() == 1);
+    }
+    SECTION("two entries with the same canonical bytes and different kid are both returned") {
+        const auto r = jwk::parse_jwk_file(jwks_of({ed_key({member("kid", "a")}), ed_key({member("kid", "b")})}));
+        REQUIRE(r.ok);
+        REQUIRE(r.keys.size() == 2);
+        CHECK(r.keys[0].canonical == r.keys[1].canonical);
+        CHECK(r.keys[0].kid == "a");
+        CHECK(r.keys[1].kid == "b");
     }
 }
 
@@ -284,9 +298,7 @@ TEST_CASE("jwk with a private member yields no object", "[cert][jwk]") {
     const auto r = jwk::parse_jwk_file(file);
     CHECK(r.private_seen);
     CHECK_FALSE(r.ok);
-    CHECK(r.jwks.empty());
-    CHECK(r.x5c.empty());
-    CHECK(r.props.empty());
+    CHECK(r.keys.empty());
     CHECK_FALSE(holds(r, kCanary));
     CHECK_FALSE(holds(r, "RSA"));
 
@@ -294,8 +306,7 @@ TEST_CASE("jwk with a private member yields no object", "[cert][jwk]") {
         const std::string with_chain = rsa_key({"\"x5c\":[" + q(kCertB64) + "]"});
         const auto both = jwk::parse_jwk_file(jwks_of({with_chain, with_d}));
         CHECK(both.private_seen);
-        CHECK(both.x5c.empty());
-        CHECK(both.jwks.empty());
+        CHECK(both.keys.empty());
     }
     SECTION("the same key alone, as a single JWK") {
         const auto alone = jwk::parse_jwk_file(with_d);
@@ -335,15 +346,35 @@ TEST_CASE("every private member name refuses the file", "[cert][jwk]") {
     }
 }
 
-TEST_CASE("kty oct yields nothing and refuses the file", "[cert][jwk]") {
+TEST_CASE("kty oct and an unknown kty skip that entry only", "[cert][jwk]") {
     const std::string oct = object({member("kty", "oct"), member("kid", "shared")});
-    const auto alone = jwk::parse_jwk_file(oct);
-    CHECK(alone.private_seen);
-    CHECK_FALSE(alone.ok);
-    CHECK(empty_result(alone));
-    const auto mixed = jwk::parse_jwk_file(jwks_of({ed_key(), oct}));
-    CHECK(mixed.private_seen);
-    CHECK(empty_result(mixed));
+    const std::string oct_with_k = object({member("kty", "oct"), member("k", kCanary)});
+    const std::string unknown = object({member("kty", "AKP"), member("kid", "post-quantum")});
+    SECTION("an oct entry without k yields no key and leaves the others") {
+        const auto mixed = jwk::parse_jwk_file(jwks_of({oct, rsa_key()}));
+        CHECK_FALSE(mixed.private_seen);
+        REQUIRE(mixed.ok);
+        REQUIRE(mixed.keys.size() == 1);
+        CHECK(mixed.keys[0].canonical == kRsaCanonical);
+        const auto alone = jwk::parse_jwk_file(oct);
+        CHECK(alone.ok);
+        CHECK_FALSE(alone.private_seen);
+        CHECK(empty_result(alone));
+    }
+    SECTION("an oct entry with k refuses the file by the name k") {
+        const auto mixed = jwk::parse_jwk_file(jwks_of({oct_with_k, rsa_key()}));
+        CHECK(mixed.private_seen);
+        CHECK_FALSE(mixed.ok);
+        CHECK(empty_result(mixed));
+        CHECK_FALSE(holds(mixed, kCanary));
+    }
+    SECTION("an unknown kty yields no key and leaves the others") {
+        const auto r = jwk::parse_jwk_file(jwks_of({unknown, ed_key()}));
+        CHECK_FALSE(r.private_seen);
+        REQUIRE(r.ok);
+        REQUIRE(r.keys.size() == 1);
+        CHECK(r.keys[0].canonical == kEdCanonical);
+    }
 }
 
 TEST_CASE("jwk x5c and x5u", "[cert][jwk]") {
@@ -351,83 +382,74 @@ TEST_CASE("jwk x5c and x5u", "[cert][jwk]") {
     const std::string x5u = member("x5u", "https://example.invalid/jwk-cert.pem");
     const auto r = jwk::parse_jwk_file(ec_key({chain, x5u}));
     REQUIRE(r.ok);
-    REQUIRE(r.jwks.size() == 1);
-    REQUIRE(r.x5c.size() == 1);
-    CHECK(r.x5c[0].size() == 385);
-    CHECK(yuzu::shared::cert::object_id(bytes_of(r.x5c[0])) == kCertSha256);
+    REQUIRE(r.keys.size() == 1);
+    REQUIRE(r.keys[0].x5c.size() == 1);
+    CHECK(r.keys[0].x5c[0].size() == 385);
+    CHECK(yuzu::shared::cert::object_id(bytes_of(r.keys[0].x5c[0])) == kCertSha256);
     CHECK_FALSE(holds(r, "example.invalid"));
     CHECK_FALSE(holds(r, "x5u"));
-    CHECK(r.skipped == 0);
 
-    SECTION("an entry that is not standard base64 is left out and counted") {
+    SECTION("an entry that is not standard base64 is left out of its key") {
         const std::string bad = "\"x5c\":[" + q("not base64!") + "," + q(kCertB64) + ",42]";
         const auto s = jwk::parse_jwk_file(ec_key({bad}));
         REQUIRE(s.ok);
-        CHECK(s.jwks.size() == 1);
-        CHECK(s.x5c.size() == 1);
-        CHECK(s.skipped == 2);
+        REQUIRE(s.keys.size() == 1);
+        CHECK(s.keys[0].x5c.size() == 1);
     }
     SECTION("the url alphabet is not accepted for an x5c entry") {
         const std::string url = "\"x5c\":[" + q("MIIB-_8=") + "]";
         const auto s = jwk::parse_jwk_file(ec_key({url}));
-        CHECK(s.x5c.empty());
-        CHECK(s.skipped == 1);
+        REQUIRE(s.keys.size() == 1);
+        CHECK(s.keys[0].x5c.empty());
     }
 }
 
-TEST_CASE("jwk occurrence properties", "[cert][jwk]") {
+TEST_CASE("jwk occurrence identifiers", "[cert][jwk]") {
     SECTION("kid, use and alg, as text") {
         const auto r = jwk::parse_jwk_file(rsa_key({member("kid", "k 1"), member("use", "sig"), member("alg", "RS256")}));
-        REQUIRE(r.props.size() == 1);
-        REQUIRE(r.props[0].size() == 3);
-        CHECK(r.props[0][0].key == "jwk.kid");
-        CHECK(r.props[0][1].key == "jwk.use");
-        CHECK(r.props[0][2].key == "jwk.alg");
-        CHECK(r.props[0][0].len == 3);
-        CHECK_FALSE(r.props[0][0].over_bound);
+        REQUIRE(r.keys.size() == 1);
+        CHECK(r.keys[0].kid == "k 1");
+        CHECK(r.keys[0].use == "sig");
+        CHECK(r.keys[0].alg == "RS256");
     }
-    SECTION("a value with a control character, and a value that is not text, are left out") {
+    SECTION("a value with a control character, and a value that is not text, are left empty") {
         const std::string control = "\"kid\":\"a\\u0001b\"";
         const std::string number = "\"use\":7";
         const auto r = jwk::parse_jwk_file(rsa_key({control, number, member("alg", "PS256")}));
-        REQUIRE(r.props.size() == 1);
-        REQUIRE(r.props[0].size() == 1);
-        CHECK(r.props[0][0].key == "jwk.alg");
-        CHECK(r.skipped == 0);
+        REQUIRE(r.keys.size() == 1);
+        CHECK(r.keys[0].kid.empty());
+        CHECK(r.keys[0].use.empty());
+        CHECK(r.keys[0].alg == "PS256");
     }
-    SECTION("a value with a C1 control, DEL or a non-ASCII character is left out; printable ASCII is kept") {
+    SECTION("a value with a C1 control, DEL or a non-ASCII character is left empty; printable ASCII is kept") {
         const std::string c1 = "\"kid\":\"a\\u0085b\"";            // U+0085, two UTF-8 bytes that are each >= 0x80
         const std::string separator = "\"use\":\"a\\u2028b\"";      // U+2028
         const std::string accented = "\"alg\":\"cl\\u00e9\"";       // a printable non-ASCII letter
         const auto dropped = jwk::parse_jwk_file(rsa_key({c1, separator, accented}));
         REQUIRE(dropped.ok);
-        REQUIRE(dropped.props.size() == 1);
-        CHECK(dropped.props[0].empty());
-        CHECK(dropped.skipped == 0);
+        REQUIRE(dropped.keys.size() == 1);
+        CHECK(dropped.keys[0].kid.empty());
+        CHECK(dropped.keys[0].use.empty());
+        CHECK(dropped.keys[0].alg.empty());
         const std::string del = "\"kid\":\"a\\u007f\"";
         const auto no_del = jwk::parse_jwk_file(rsa_key({del}));
-        REQUIRE(no_del.props.size() == 1);
-        CHECK(no_del.props[0].empty());
+        REQUIRE(no_del.keys.size() == 1);
+        CHECK(no_del.keys[0].kid.empty());
         const auto edges = jwk::parse_jwk_file(rsa_key({member("kid", " ~")}));
-        REQUIRE(edges.props.size() == 1);
-        REQUIRE(edges.props[0].size() == 1);
-        CHECK(edges.props[0][0].value == " ~");
+        REQUIRE(edges.keys.size() == 1);
+        CHECK(edges.keys[0].kid == " ~");
     }
-    SECTION("a value over kMaxPropBytes is `-` with its real length") {
+    SECTION("a value over kMaxPropBytes is left empty") {
         const std::string big(yuzu::shared::cert::kMaxPropBytes + 1, 'k');
         const auto r = jwk::parse_jwk_file(rsa_key({member("kid", big)}));
-        REQUIRE(r.props.size() == 1);
-        REQUIRE(r.props[0].size() == 1);
-        CHECK(r.props[0][0].value == "-");
-        CHECK(r.props[0][0].len == big.size());
-        CHECK(r.props[0][0].over_bound);
+        REQUIRE(r.keys.size() == 1);
+        CHECK(r.keys[0].kid.empty());
     }
     SECTION("a value at kMaxPropBytes is kept") {
         const std::string edge(yuzu::shared::cert::kMaxPropBytes, 'k');
         const auto r = jwk::parse_jwk_file(rsa_key({member("kid", edge)}));
-        REQUIRE(r.props[0].size() == 1);
-        CHECK(r.props[0][0].value == edge);
-        CHECK_FALSE(r.props[0][0].over_bound);
+        REQUIRE(r.keys.size() == 1);
+        CHECK(r.keys[0].kid == edge);
     }
 }
 
@@ -446,7 +468,7 @@ TEST_CASE("jwk hostile input", "[cert][jwk]") {
         const std::vector<std::string> at_bound(jwk::kMaxKeys, ed_key());
         const auto ok = jwk::parse_jwk_file(jwks_of(at_bound));
         CHECK(ok.ok);
-        CHECK(ok.jwks.size() == jwk::kMaxKeys);
+        CHECK(ok.keys.size() == jwk::kMaxKeys);
         const std::vector<std::string> over(jwk::kMaxKeys + 1, ed_key());
         const auto bad = jwk::parse_jwk_file(jwks_of(over));
         CHECK_FALSE(bad.ok);
@@ -474,36 +496,34 @@ TEST_CASE("jwk hostile input", "[cert][jwk]") {
         REQUIRE(huge.size() / 4 * 3 > yuzu::shared::cert::kMaxObjectBytes);
         const auto r = jwk::parse_jwk_file(ed_key({"\"x5c\":[" + q(huge) + "]"}));
         CHECK(r.ok);
-        CHECK(r.jwks.size() == 1);
-        CHECK(r.x5c.empty());
-        CHECK(r.skipped == 1);
+        REQUIRE(r.keys.size() == 1);
+        CHECK(r.keys[0].x5c.empty());
     }
-    SECTION("members that are not strings leave the key out and count it") {
+    SECTION("members that are not strings leave the entry out") {
         const std::string number_n = object({member("kty", "RSA"), "\"n\":123", member("e", "AQAB")});
         const std::string array_kty = object({"\"kty\":[\"EC\"]", member("crv", "P-256"), member("x", kEcX), member("y", kEcY)});
         const std::string null_x = object({member("kty", "OKP"), member("crv", "Ed25519"), "\"x\":null"});
         const auto r = jwk::parse_jwk_file(jwks_of({number_n, array_kty, null_x, "7", "\"text\"", ed_key()}));
         REQUIRE(r.ok);
-        CHECK(r.jwks.size() == 1);
-        CHECK(r.skipped == 5);
+        REQUIRE(r.keys.size() == 1);
+        CHECK(r.keys[0].canonical == kEdCanonical);
     }
     SECTION("keys that is not an array, and a chain that is not an array") {
         CHECK_FALSE(jwk::parse_jwk_file("{\"keys\":{}}").ok);
         CHECK_FALSE(jwk::parse_jwk_file("{\"keys\":\"x\"}").ok);
         const auto r = jwk::parse_jwk_file(ed_key({"\"x5c\":\"" + kCertB64 + "\""}));
-        CHECK(r.ok);
-        CHECK(r.x5c.empty());
-        CHECK(r.skipped == 1);
+        REQUIRE(r.ok);
+        REQUIRE(r.keys.size() == 1);
+        CHECK(r.keys[0].x5c.empty());
     }
     SECTION("duplicate members: the last one is read, and a repeated private name still refuses") {
         const auto r = jwk::parse_jwk_file(ed_key({member("kty", "EC")}));
         CHECK(r.ok);
-        CHECK(r.jwks.empty());
-        CHECK(r.skipped == 1);
+        CHECK(r.keys.empty());
         const auto twice = jwk::parse_jwk_file(object({member("kty", "OKP"), member("kty", "OKP"), member("crv", "Ed25519"),
                                                        member("x", kEdX), member("x", kEdX)}));
-        REQUIRE(twice.jwks.size() == 1);
-        CHECK(twice.jwks[0] == kEdCanonical);
+        REQUIRE(twice.keys.size() == 1);
+        CHECK(twice.keys[0].canonical == kEdCanonical);
     }
     SECTION("invalid base64url members leave the key out") {
         const std::string padded = object({member("kty", "RSA"), member("n", kRsaN + "="), member("e", "AQAB")});
@@ -520,8 +540,7 @@ TEST_CASE("jwk hostile input", "[cert][jwk]") {
                                               zero_n,    over_long,         short_x,    unknown_curve, no_y};
         const auto r = jwk::parse_jwk_file(jwks_of(bad));
         REQUIRE(r.ok);
-        CHECK(r.jwks.empty());
-        CHECK(r.skipped == bad.size());
+        CHECK(r.keys.empty());
     }
 }
 
@@ -552,12 +571,6 @@ TEST_CASE("jwk refuses a private member by name, before its value is read", "[ce
         CHECK(r.private_seen);
         CHECK(empty_result(r));
     }
-    SECTION("kty oct is decided on the kty value, and nothing after it is read") {
-        const std::string oct = "{\"kty\":\"oct\"" + unfinished;
-        CHECK(refused_by_name(oct));
-        const std::string escaped = "{\"kty\":\"o\\u0063t\"" + unfinished;
-        CHECK(refused_by_name(escaped));
-    }
     SECTION("a refused file is not a malformed one, and a malformed one sets no flag") {
         CHECK(jwk::detail::preflight("{\"kty\":\"RSA\",\"n\":" + unfinished) == jwk::detail::Refusal::malformed);
         CHECK_FALSE(jwk::parse_jwk_file("{\"kty\":\"RSA\",\"n\":" + unfinished).private_seen);
@@ -567,15 +580,10 @@ TEST_CASE("jwk refuses a private member by name, before its value is read", "[ce
 TEST_CASE("a repeated member cannot hide a private one", "[cert][jwk]") {
     const std::string public_keys = "\"keys\":[" + ed_key() + "]";
     const std::string private_keys = "\"keys\":[" + object({member("d", kCanary)}) + "]";
-    const std::string oct_then_rsa = object({member("kty", "oct"), member("kty", "RSA"), member("n", kRsaN), member("e", "AQAB")});
-    const std::string rsa_then_oct = object({member("kty", "RSA"), member("n", kRsaN), member("e", "AQAB"), member("kty", "oct")});
     const std::string overwritten_d = ed_key({member("d", kCanary), "\"d\":null"});
     const std::vector<std::string> files = {
         "{" + private_keys + "," + public_keys + "}",   // the later `keys` replaces the earlier in a document
         "{" + public_keys + "," + private_keys + "}",
-        oct_then_rsa,
-        rsa_then_oct,
-        jwks_of({ed_key(), oct_then_rsa}),
         overwritten_d,
     };
     for (const auto& file : files) {
