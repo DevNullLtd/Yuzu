@@ -16,6 +16,7 @@
 #include <cstring>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -316,15 +317,28 @@ TEST_CASE("mac rules: classify_kick and trigger_plan", "[session_bridge][mac_rul
 }
 
 TEST_CASE("mac rules: macOS provenance tokens are the closed set", "[session_bridge][mac_rules]") {
-    CHECK(std::size(kMacProvenance) == 10);
-    for (const auto token : kMacProvenance) {
-        CHECK(token.starts_with("macos:"));
-        CHECK(is_mac_provenance(token));
-    }
-    CHECK_FALSE(is_mac_provenance(""));
-    CHECK_FALSE(is_mac_provenance("macos:"));
-    CHECK_FALSE(is_mac_provenance("macos:trigger:other"));
-    CHECK_FALSE(is_mac_provenance("windows:no_user_sid"));
+    // The ten literal spellings, written out here so the production constants are not their own oracle.
+    const std::array<std::pair<std::string_view, std::string_view>, 10> tokens{{
+        {kMacPeerIdentityUnset, "macos:peer_identity_unset"},
+        {kMacServiceUnavailable, "macos:mach_service_unavailable"},
+        {kMacNoGuiSession, "macos:no_gui_session"},
+        {kMacHelperNotInstalled, "macos:helper_not_installed"},
+        {kMacBootstrapFailed, "macos:bootstrap_failed"},
+        {kMacTriggerDeadline, "macos:trigger:deadline_exceeded"},
+        {kMacTriggerFailed, "macos:trigger_failed"},
+        {kMacConnectTimeout, "macos:helper_connect_timeout"},
+        {kMacNoUserKey, "macos:no_user_key"},
+        {kMacStartInProgress, "macos:start_in_progress"},
+    }};
+    const auto in_set = [&](std::string_view token) {
+        return std::ranges::any_of(tokens, [&](const auto& t) { return t.second == token; });
+    };
+    for (const auto& [constant, literal] : tokens)
+        CHECK(constant == literal);
+    CHECK_FALSE(in_set(""));
+    CHECK_FALSE(in_set("macos:"));
+    CHECK_FALSE(in_set("macos:trigger:other"));
+    CHECK_FALSE(in_set("windows:no_user_sid"));
 
     // Every token the start sequence can produce is in the set.
     using TR = TerminationReason;
@@ -337,6 +351,6 @@ TEST_CASE("mac rules: macOS provenance tokens are the closed set", "[session_bri
                 const std::array<KickRun, 3> script{a, b, c};
                 const KickRunner runner = [&](const std::vector<std::string>&) { return script[n++ % 3]; };
                 const auto token = trigger_plan(501, runner, runner);
-                CHECK((token.empty() || is_mac_provenance(token)));
+                CHECK((token.empty() || in_set(token)));
             }
 }

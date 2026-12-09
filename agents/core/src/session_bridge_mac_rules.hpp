@@ -229,16 +229,6 @@ inline constexpr std::string_view kMacConnectTimeout = "macos:helper_connect_tim
 inline constexpr std::string_view kMacNoUserKey = "macos:no_user_key";
 inline constexpr std::string_view kMacStartInProgress = "macos:start_in_progress";
 
-/// The closed set of not_reachable provenance tokens the macOS backend produces.
-inline constexpr std::string_view kMacProvenance[] = {
-    kMacPeerIdentityUnset, kMacServiceUnavailable, kMacNoGuiSession,  kMacHelperNotInstalled,
-    kMacBootstrapFailed,   kMacTriggerDeadline,    kMacTriggerFailed, kMacConnectTimeout,
-    kMacNoUserKey,         kMacStartInProgress};
-
-[[nodiscard]] inline bool is_mac_provenance(std::string_view token) noexcept {
-    return std::ranges::find(kMacProvenance, token) != std::end(kMacProvenance);
-}
-
 // ── The start sequence ───────────────────────────────────────────────────────
 
 struct KickRun {

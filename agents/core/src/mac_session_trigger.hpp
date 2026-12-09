@@ -31,8 +31,8 @@ namespace yuzu::agent {
 inline constexpr std::chrono::milliseconds kSessionKickDeadline{5000};
 
 /// Start the helper in the graphical session of `uid`, within `deadline`. Empty: launchd was told to
-/// start it (the helper has yet to dial in). Otherwise the provenance token of the failure, one of
-/// kMacProvenance.
+/// start it (the helper has yet to dial in). Otherwise the provenance token of the failure (the
+/// `macos:` constants of session_bridge_mac_rules.hpp).
 [[nodiscard]] std::string kick_session_helper(std::uint32_t uid, std::chrono::milliseconds deadline);
 
 } // namespace yuzu::agent
