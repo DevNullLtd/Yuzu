@@ -1930,7 +1930,7 @@ TEST_CASE("carried layers: every occurrence carries the image properties of its 
     // as rows: the occurrence names the store's source and the layer's root, and the integer is an integer
     const Paged slice = run_plan(layer_plan(tree));
     CHECK(any_row_has(slice.rows, "|file|" + kDockerId + "|" + docker_root(1) + "|" + docker_root(1) + "/etc/ssl/c.pem|"));
-    CHECK(any_row_has(slice.rows, "|image.refs|integer|2|"));
+    CHECK(any_row_has(slice.rows, "|image.refs|int|2|"));
     CHECK(any_row_has(slice.rows, "|image.path|text|/etc/ssl/c.pem|"));
     CHECK(any_row_has(slice.rows, "|image.store|text|containers_storage|"));
 }
