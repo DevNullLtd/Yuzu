@@ -98,12 +98,6 @@ std::optional<std::string> counting_decode(std::string_view in) {
     return yuzu::shared::base64_decode(in);
 }
 
-Profile parse_counting(const std::string& doc) {
-    g_decode_calls = 0;
-    g_decode_max_chars = 0;
-    return detail::parse_with(doc, &counting_decode);
-}
-
 // An external-entity loader that records every request and loads nothing. libxml2 consults it only when a
 // document makes it fetch a DTD or an external entity, so an empty record means no resource was requested.
 std::vector<std::string> g_loads;
@@ -150,6 +144,26 @@ std::string header_code() {
 std::string trimmed(const std::string& s) {
     const auto b = s.find_first_not_of(" \t");
     return b == std::string::npos ? std::string{} : s.substr(b, s.find_last_not_of(" \t") + 1 - b);
+}
+
+/// Every `data` element of `doc`, in document order, taken as a root payload by the reader's own take_data. libxml2 builds
+/// the document here, because parse_with refuses a document over kMaxProfileBytes, which is below both element bounds.
+detail::Walk take_every_data_element(const std::string& doc, Profile& out, detail::Decode decode) {
+    detail::Walk w{out, decode};
+    const yuzu::certificates_protocols::detail::XmlDocGuard g{xmlReadMemory(
+        doc.data(), static_cast<int>(doc.size()), "profile.plist", nullptr,
+        XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING)};
+    REQUIRE(g.d != nullptr);
+    const auto visit = [&](auto&& self, xmlNodePtr node) -> void {
+        for (auto* n = xmlFirstElementChild(node); n != nullptr; n = xmlNextElementSibling(n)) {
+            if (detail::name_is(n, "data"))
+                detail::take_data(n, Payload::root, w);
+            else
+                self(self, n);
+        }
+    };
+    visit(visit, xmlDocGetRootElement(g.d));
+    return w;
 }
 
 bool mentions(const Profile& p, std::string_view needle) {
@@ -250,14 +264,33 @@ TEST_CASE("profiles: a document that declares entities is refused unexpanded", "
     CHECK(pe.certs.empty());
 }
 
+TEST_CASE("profiles: a document of kMaxProfileBytes is read and one byte more is not", "[certificates][profiles]") {
+    static_assert(kMaxProfileBytes == 1u * 1024 * 1024);
+    std::string doc = configuration(payload("com.apple.security.root", data_el("ROOT")));
+    REQUIRE(doc.size() < kMaxProfileBytes);
+    doc.append(kMaxProfileBytes - doc.size(), '\n'); // white space after the root element is part of the document
+    const auto at_bound = parse_profile(doc);
+    CHECK(at_bound.ok);
+    REQUIRE(at_bound.certs.size() == 1);
+    CHECK(at_bound.certs[0].bytes == "ROOT");
+
+    doc += '\n';
+    const auto past = parse_profile(doc);
+    CHECK_FALSE(past.ok);
+    CHECK(past.kind.empty());
+    CHECK(past.certs.empty());
+    CHECK_FALSE(past.binary_plist);
+}
+
 TEST_CASE("profiles: a data element over the object bound is not taken and the read is not ok",
           "[certificates][profiles]") {
     std::string p = payload("com.apple.security.root", data_el(std::string(6u * 1024 * 1024, 'x')));
     p += payload("com.apple.security.pem", data_el("SMALL"));
-    const auto r = parse_profile(configuration(p));
-    CHECK_FALSE(r.ok);
-    REQUIRE(r.certs.size() == 1);
-    CHECK(r.certs[0].bytes == "SMALL");
+    Profile out;
+    const auto w = take_every_data_element(configuration(p), out, &yuzu::shared::base64_decode);
+    CHECK_FALSE(w.complete);
+    REQUIRE(out.certs.size() == 1);
+    CHECK(out.certs[0].bytes == "SMALL");
 }
 
 TEST_CASE("profiles: payloads past the cap end the read at the cap, not ok", "[certificates][profiles]") {
@@ -318,11 +351,14 @@ TEST_CASE("profiles: a data element past the base64 bound is never admitted to t
     {
         // Exactly at the bound it is decoded, and the decoder's reserve (a quarter of the length, times three)
         // is within the object bound.
-        const auto r =
-            parse_counting(configuration(payload("com.apple.security.root", raw_data(std::string(at, 'A')))));
-        CHECK(r.ok);
-        REQUIRE(r.certs.size() == 1);
-        CHECK(r.certs[0].bytes.size() == at / 4 * 3);
+        Profile out;
+        g_decode_calls = 0;
+        g_decode_max_chars = 0;
+        const auto w = take_every_data_element(
+            configuration(payload("com.apple.security.root", raw_data(std::string(at, 'A')))), out, &counting_decode);
+        CHECK(w.complete);
+        REQUIRE(out.certs.size() == 1);
+        CHECK(out.certs[0].bytes.size() == at / 4 * 3);
         CHECK(g_decode_max_chars == at);
         CHECK(g_decode_max_chars / 4 * 3 <= detail::kMaxObjectBytes);
     }
@@ -333,10 +369,13 @@ TEST_CASE("profiles: a data element past the base64 bound is never admitted to t
     for (const auto& text : past) {
         std::string p = payload("com.apple.security.root", raw_data(text));
         p += payload("com.apple.security.pem", data_el("SMALL"));
-        const auto r = parse_counting(configuration(p));
-        CHECK_FALSE(r.ok);
-        REQUIRE(r.certs.size() == 1);
-        CHECK(r.certs[0].bytes == "SMALL");
+        Profile out;
+        g_decode_calls = 0;
+        g_decode_max_chars = 0;
+        const auto w = take_every_data_element(configuration(p), out, &counting_decode);
+        CHECK_FALSE(w.complete);
+        REQUIRE(out.certs.size() == 1);
+        CHECK(out.certs[0].bytes == "SMALL");
         CHECK(g_decode_calls == 1);
         CHECK(g_decode_max_chars == yuzu::shared::base64_encode("SMALL").size());
     }

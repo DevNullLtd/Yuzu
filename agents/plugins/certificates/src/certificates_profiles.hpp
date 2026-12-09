@@ -14,9 +14,11 @@
 // LIMIT. libxml2 holds the document's text as a tree, a skipped value included, until the document guard frees
 // it, and take_data holds an accepted element's base64 text until it returns. Both are freed, not wiped.
 //
-// BOUNDS. The document is at most kMaxProfileBytes (which bounds the sum of every payload); a data element is
-// admitted to the decoder only when its base64 length is at most kMaxBase64Chars, which keeps both the decoded
-// size and the decoder's reserve (a quarter of the length, times three) within kMaxObjectBytes; at most
+// BOUNDS. The document is at most kMaxProfileBytes, 1 MiB. That bounds the sum of every payload and, because libxml2
+// builds a tree whose size follows the count of nodes, attributes and text runs of the document, which no count taken
+// before the parse can bound, the memory the parse takes. A data element is admitted to the decoder only when its
+// base64 length is at most kMaxBase64Chars, which keeps both the decoded size and the decoder's reserve (a quarter of
+// the length, times three) within kMaxObjectBytes (the document bound is the lower of the two); at most
 // kMaxProfilePayloads payloads are taken; payload dictionaries are followed to kMaxPayloadDepth. A bound hit
 // leaves `ok` false: the payloads read before it are kept, the one that hit it is not. A data element holding
 // anything but text (an element, a comment, an entity reference) is malformed and is not taken.
@@ -67,7 +69,7 @@ struct Profile {
 /// cd::kMaxCertsPerContainer, which this header includes (certificates_discover.hpp includes nothing of the
 /// profile reader, so there is no cycle with the wiring).
 inline constexpr std::size_t kMaxProfilePayloads = certificates_discover::kMaxCertsPerContainer;
-inline constexpr std::size_t kMaxProfileBytes = 16u * 1024 * 1024;
+inline constexpr std::size_t kMaxProfileBytes = 1u * 1024 * 1024;
 inline constexpr int kMaxPayloadDepth = 8;
 
 namespace detail {
