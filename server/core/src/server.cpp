@@ -304,6 +304,7 @@
 #include "clock_drift_monitor.hpp" // HA WS-1/1a — backward wall-clock drift detector (ADR-2002 §4)
 #include "session_store.hpp"       // HA WS-1/1a — durable operator sessions (ADR-2002 §4)
 #include "preflight_runner.hpp"
+#include "file_search_job_routes.hpp" // POST/GET /api/v1/file-search/jobs: create (approval mint and spend), status, cancel
 #include "file_search_job_runner.hpp"
 #include "file_search_job_store.hpp"
 #include "forensics_visibility_stored.hpp" // the file search job tick's creator check
@@ -1317,12 +1318,13 @@ public:
                           "the store for any redeemer that supplies a precondition, so it "
                           "mirrors yuzu_mcp_approval_precondition_denied_total (which adds the "
                           "MCP tool); each denial also writes an approval.precondition_denied "
-                          "audit row. TODAY only origin=mcp can move (every MCP "
-                          "approval-gated recall supplies a precondition: the request match, "
-                          "plus the rotation state check for confirm_engine_rotation); the "
-                          "instruction, schedule and guardian_deploy series are "
-                          "pre-seeded at zero and stay there until a redeemer for that surface "
-                          "exists",
+                          "audit row. TODAY origin=mcp and origin=file_search_job can move (every "
+                          "MCP approval-gated recall supplies a precondition: the request match, "
+                          "plus the rotation state check for confirm_engine_rotation; so does the "
+                          "spend of a file search job ticket by POST /api/v1/file-search/jobs, "
+                          "for the request match); the instruction, schedule and "
+                          "guardian_deploy series are pre-seeded at zero and stay there until a "
+                          "redeemer for that surface exists",
                           "counter");
         metrics_.describe("yuzu_mcp_approval_burned_total",
                           "MCP approval-ticket recalls that SUCCESSFULLY consumed a one-time, "
@@ -1818,7 +1820,9 @@ public:
         // queue (1000) filling is what it protects. Closed reason set, every member pre-seeded so
         // an absent() alert reads "never happened", not "no series yet".
         metrics_.describe(yuzu::server::instruction_execute::kApprovalRefusedMetric,
-                          "Approval-gated execute calls refused at the approval-submit step, by "
+                          "Approval-gated execute calls, and file search job approval mints "
+                          "(POST /api/v1/file-search/jobs by an account that is not an "
+                          "administrator), refused at the approval-submit step, by "
                           "reason: approval_cap_reached (this principal already holds about 25 pending "
                           "approvals, a per-principal soft bound; HTTP 429 on REST, JSON-RPC -32004 "
                           "with error.data.reason approval_cap_reached on MCP), approval_unavailable (no "
@@ -2805,7 +2809,8 @@ public:
         // the series exist before the first fault.
         metrics_.describe("yuzu_server_file_search_job_store_read_degrade_total",
                           "File search job store reads that could not answer (list_active, "
-                          "get_job_checked, get_job, list_devices, list_ready, "
+                          "get_job_checked, get_job_by_approval, get_job_view, get_job, "
+                          "list_devices, list_ready, "
                           "list_trial_devices, all_devices_terminal, count_in_flight, "
                           "count_active), by reason "
                           "(store_not_open/pool_acquire_timeout/query_error)",
@@ -12864,9 +12869,6 @@ public:
             schedule_tick_thread_.join();
         }
         schedule_runner_.reset();
-        // Ticks in the thread just joined; borrows file_search_job_store_, response_store_,
-        // rbac_store_ and auth_db_, all torn down later.
-        file_search_job_runner_.reset();
         // WS-3 3.3: the delivery loop ticks in the schedule thread just joined and
         // borrows execution_tracker_/audit_store_/command_outbox_store_/
         // leader_elector_ — drop it here so it can't be ticked again before those
@@ -13024,6 +13026,13 @@ public:
                 std::_Exit(1);
             }
         }
+
+        // The file search job runner ticks on the schedule thread joined above and is called by the
+        // web handlers of the file search job routes through their ports, which hold it by raw
+        // pointer: `web_server_->stop()` only stops accepting, so an admitted handler may still be
+        // running until the listener join just done. It borrows file_search_job_store_,
+        // response_store_, rbac_store_ and auth_db_, all torn down later.
+        file_search_job_runner_.reset();
 
         // The web listener is joined (or was never started), so nothing registers on or reads
         // from this server's route inventory any more: drop its record so a later server that
@@ -15301,8 +15310,8 @@ private:
     /// store error, or no auth store at all — yields an EMPTY-principal,
     /// deny-all caller, which `build_classified_command` refuses as
     /// `AnonymousOperator` before any permission check runs.
-    /// The ONE arming check, used by BOTH the schedule runner and the outbox delivery loop (a
-    /// second hand-copied lambda is how the two would drift). Tri-state: permitted / denied /
+    /// The ONE arming check, used by the schedule runner, the outbox delivery loop and the file
+    /// search job runner's create (a hand-copied lambda is how they would drift). Tri-state: permitted / denied /
     /// UNAVAILABLE (a transient auth-store fault while resolving the creator's role): the caller
     /// holds, it never records "authority denied" for an infrastructure fault. The creator's
     /// legacy admin role is read LAZILY and fresh (never cached); JIT elevation does not count (a
@@ -21446,6 +21455,14 @@ private:
                         }
                         return covered;
                     },
+                // May the creator send the slice's own pair (file_search.search, FileRetrieval:Read)?
+                // The same arming seam the schedule runner and the command outbox ask, asked by
+                // `create` and `precheck` before an approval is minted or spent.
+                .arming_check = [this](const std::string& principal, const std::string& plugin,
+                                   const std::string& action,
+                const std::unordered_map<std::string, std::string>& parameters) -> yuzu::server::ArmingResult {
+                return schedule_arming(principal, plugin, action, parameters);
+            },
             });
         schedule_tick_thread_ = std::thread([this]() {
             spdlog::info("Schedule runner thread started (schedule eval 30s, outbox delivery 5s)");
@@ -26536,6 +26553,40 @@ private:
                     .metrics = &metrics_,
                     // The legacy /api/command's command.dispatched event.
                     .emit_event_fn = emit_event_fn,
+                });
+        }
+
+        // The file search job routes (POST /api/v1/file-search/jobs, GET .../jobs/{id}, POST
+        // .../jobs/{id}/cancel). The runner owns every authority; the routes ask it through the
+        // ports `make_ports` binds, the one place that mints and spends an approval. The runner is
+        // built above, before this registration. The listener JOIN in the stop sequence, not
+        // `web_server_->stop()` (which only stops accepting), keeps a handler from outliving the
+        // runner and the approval manager: both are reset after it.
+        {
+            HttplibRouteSink file_search_job_sink{*web_server_};
+            yuzu::server::file_search_job_routes::register_file_search_job_routes(
+                file_search_job_sink,
+                yuzu::server::file_search_job_routes::Deps{
+                    .auth_fn = [this](const httplib::Request& req, httplib::Response& res)
+                        -> std::optional<auth::Session> { return require_auth(req, res); },
+                    .perm_fn = [this](const httplib::Request& req, httplib::Response& res,
+                                      const std::string& type, const std::string& op) -> bool {
+                        return require_permission(req, res, type, op);
+                    },
+                    .audit_as_session = auth_routes_->audit_as_session_fn(),
+                    .event_for_session = auth_routes_->audit_event_for_session_fn(),
+                    .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
+                    .service_scope_denied_fn =
+                        [this](const std::string& permission) {
+                            metrics_
+                                .counter("yuzu_auth_service_scope_default_denied_total",
+                                         {{"permission", permission}, {"path_class", "rest"}})
+                                .increment();
+                        },
+                    .metrics = &metrics_,
+                    .ports = yuzu::server::file_search_job_routes::make_ports(
+                        file_search_job_runner_.get(), file_search_job_store_.get(),
+                        approval_manager_.get()),
                 });
         }
 

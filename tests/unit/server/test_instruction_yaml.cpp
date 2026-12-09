@@ -310,6 +310,19 @@ TEST_CASE("instruction_yaml: explicit metadata.id charset/length gate matches Sa
         CHECK(validate_definition_yaml(with_id("Guardian.x")).empty());
         CHECK(validate_definition_yaml(with_id("my.guardian.x")).empty());
     }
+    SECTION("the reserved file_search_job. namespace is rejected here too, with its own token") {
+        for (const char* id : {"file_search_job.create", "file_search_job."}) {
+            auto errors = validate_definition_yaml(with_id(id));
+            INFO(id);
+            REQUIRE(errors.size() == 1);
+            CHECK(errors[0] == std::string(yuzu::server::kReservedFileSearchJobDefinitionIdError));
+        }
+    }
+    SECTION("only the exact file_search_job. prefix is reserved") {
+        CHECK(validate_definition_yaml(with_id("file_search_jobx.thing")).empty());
+        CHECK(validate_definition_yaml(with_id("File_search_job.x")).empty());
+        CHECK(validate_definition_yaml(with_id("my.file_search_job.x")).empty());
+    }
 }
 
 TEST_CASE("instruction_yaml: byte-level malformations are rejected outright",

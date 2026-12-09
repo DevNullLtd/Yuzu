@@ -2722,6 +2722,45 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        reads, `perf-live` and `procperf-live`, on REST and MCP as one shared
        flow each). All of them refuse or skip a new wait once draining.
 
+   - **2026-12-08 - the file search job routes (`POST /api/v1/file-search/jobs`,
+     `GET /api/v1/file-search/jobs/{id}` and `POST
+     /api/v1/file-search/jobs/{id}/cancel`) are REST only for now; their MCP
+     twins are owed and recorded as an exception.** The routes create, read and
+     cancel a fleet file search job. A creator who is an administrator runs the
+     job on that role; anyone else asks for an approval, a different person
+     approves it, and the creator spends it in the request that creates the job.
+     The routed invariant is "REST and MCP, or a recorded ledger exception", so
+     the absent tools are recorded rather than left implicit. The exception and
+     its revisit date were ruled for this change on 2026-12-08, and this entry
+     records that ruling.
+     - **A dated exception.** The three v1-keyed rows
+       `post.api-v1-file-search-jobs`, `get.api-v1-file-search-jobs-param` and
+       `post.api-v1-file-search-jobs-param-cancel` in
+       `scripts/ci/api-parity/executions.json` read
+       `exception:#8532 revisit:2027-01-31`, are pinned in
+       `STRICT_EXCEPTION_PINS`, and count untwinned, which is why
+       `BASELINE_UNTWINNED` rose by three (196 to 199). The gate's strict row
+       shape needs an issue number and no issue tracks these tools yet:
+       #8532 (the MCP `list_pending_approvals` continuation marker) is named only
+       to satisfy that shape and does not track them. The tracker is filed once
+       this change is on dev; the three rows, their three pins, the baseline
+       comment in `check-api-parity.py`, this entry and the parity ledger
+       paragraph then take its number in one docs-only change. The rows are
+       retired, and the baseline lowered, when the tools land. A tool reuses the same
+       `FileSearchJobRunner` entry points (`create`, `precheck`, `cancel` and
+       `view`), so the gate, the approval flow and the audit rows are specified
+       once, and it refuses an engine principal before it starts a job.
+     - **The exception relaxes no control.** Each route requires the global
+       `Execution:Execute` grant and refuses a service-scoped token and an engine
+       principal. The runner owns the administrator-or-approval rule and the
+       global `Forensics:Read` entitlement, and writes a `requested` audit row
+       before it stores a job, refusing the request when that row cannot be
+       stored. The parity ledger carries the matching paragraph
+       (`docs/api-parity-ledger.md`, "File search job routes with their MCP twins
+       owed"). Wire reference: `docs/user-manual/rest-api.md`; audit rows:
+       `docs/user-manual/audit-log.md`.
+     - Recorded by the change author; ADR-owner acceptance pending.
+
 ## Interim rules (until the named follow-ups ship)
 
 - **No engine principal class exists** until the auth-architecture follow-up lands. Until then, integrations authenticate as themselves via existing API tokens, and the server accepts **no** on-behalf-of assertion on any surface — any such header/field is rejected, not ignored.
