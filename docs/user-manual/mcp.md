@@ -1407,8 +1407,11 @@ other tool or action nothing below applies: one approval, one call.
   approval_id=<id>`; each later slice writes `approved` with `continuation approval_id=<id>`.
   The handler's own rows for every slice (success, no agents reached, stream failure) end with
   ` approval_id=<id>`, so one approval joins every execution that used it.
-- **Not covered.** REST is unchanged: its execute routes redeem no ticket for a raw plugin action,
-  so a non-administrator has no REST route to such a search. A bundle step, a workflow step and a
+- **Not covered.** REST's execute routes redeem no ticket for a raw plugin action. A
+  non-administrator's REST route to a fleet file search is a file search job
+  (`POST /api/v1/file-search/jobs`, see [rest-api.md](rest-api.md#file-search-jobs)), which has its
+  own approval: that approval is spent only by the job route, and an `execute_instruction`
+  approval covers no job. A bundle step, a workflow step and a
   schedule need one approval per call or occurrence. A search sent to a group or the fleet
   continues by repeating the same targets, one call per device; a device that did not issue the
   token answers `bad_cursor` and reads nothing.
