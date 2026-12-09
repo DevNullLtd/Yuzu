@@ -109,6 +109,14 @@ binaries and catalogue files (D9, D10a, D10b). This paragraph is reserved for th
 one per source, each with the date the owner gave it. **No ruling is recorded here: this text states no ruling, and the
 dates and wording are the owner's to give.** What the rows carry is stated in D9 and D10 as a fact of the build.
 
+**What the carried rows hold.** Like every certificates row they are visible at the Forensics read tier only. A `jwk.kid` is
+free text that the operator of a service chose and can name a service, a tenant or a person. An `image.name` can carry a
+registry host, a project or a person's name; `image.path` is a path below a layer's root and `image.container` is a
+container id. The subject of a signer certificate of a binary or a catalogue, of a profile certificate and of a developer
+certificate can name a person, a team or an organisation. Joined to the device record, these rows show which keys a device
+publishes or trusts, which images and containers it holds and which publishers and provisioners are present. A private JWK
+member, the other fields of a profile and a payload password reach no row (D9, D10a, D10b).
+
 **ADR-0070 D8, item by item.** The items that decision owes are each stated here as met, recorded or not collected, except the declared departures (fleet-wide versus single-target, the DPIA, and the owner rule below that also accepts a root-owned file), each with its ruling date.
 - *Key comments and option values* (per-user material is not machine-scope): never emitted, as above.
 - *Which files are read:* only the `.pub` halves, `authorized_keys`, `authorized_keys2` and `known_hosts`, and public keyrings. A private key file is not opened by name in a directory named `.ssh` or `.gnupg`: such a directory is read by file name only wherever a root meets it, by its dedicated root or by any other root (D10a), and the names are public material, so a certificate file or an extensionless file in one is not opened either. The guarantee is by name: a private key saved under an admitted name (`x.pub`, `authorized_keys`) is read whole and run through the line grammar, which emits nothing from it. The general `scan` rule sniffs the first 64 KiB of an extensionless file outside those directories
@@ -314,14 +322,19 @@ preceding subkey. Signatures are read and never verified: no row says a key is v
 refusal is decided on the member name by one scan that runs before any value is built, so the value of a private member is
 never lexed, copied or measured, and a file with one private key and two public ones yields none of the three; its source is
 `partial` with `format_unsupported`. A member name that one object repeats refuses the file as well (`unsupported` with
-`format_unsupported`, no object). An entry of kty `oct`, an unknown kty, or an entry with a missing or malformed member yields
-no key and leaves the rest of the file read. The `id` of a key is the SHA-256 of its RFC 7638 thumbprint input (the required
+`format_unsupported`, no object). An entry of kty `oct` that holds `k` refuses the file (the name is private, above); an `oct`
+entry without it and an entry of an unknown kty yield no key and leave the rest of the file read. An entry that is not an
+object or names no kty, an RSA, EC or OKP entry with a missing or malformed member, and an `x5c` that is not an array or
+holds an entry that is malformed or over its bound are left out, and the file is `partial` with `format_unsupported`: the keys
+and certificates that did read are still objects. The `id` of a key is the SHA-256 of its RFC 7638 thumbprint input (the required
 members in lexicographic order, no whitespace), so two entries with one thumbprint are two occurrences of one object. The
 `kid`, `use` and `alg` of an entry are properties of the occurrence, copied when printable ASCII text of at most 64 KiB
 (`kMaxPropBytes`); a value over that bound is a `-` property row with its real length, the note `prop_over_bound` and the
 source `partial`, with none of its bytes, and any other value is left out. `x5u` is never read and nothing is fetched; each `x5c` entry is an `x509` object of
-its own. A file is parsed only up to 8 MiB (`kMaxFileBytes`), 16 levels of nesting and 1,024 entries of a `keys` member; a
-file past a bound yields nothing (`unsupported` with `format_unsupported`).
+its own. A file is parsed only up to 8 MiB (`kMaxFileBytes`), 16 levels of nesting, 65,536 values (`kMaxValues`: every
+scalar, array and object) and 1,024 entries of a `keys` member; a file past a bound yields nothing (`unsupported` with
+`format_unsupported`). The scan that decides the bounds runs before any document is built, so the memory of a parse is
+bounded by the 8 MiB and the 65,536 values.
 
 **Signer certificates.** The signature of a PE image (the certificate table), of a Mach-O image (the code signature) and a
 `.cat` catalogue are each a CMS SignedData. The role of each certificate a SignedData carries is read by one pure walk
@@ -393,9 +406,12 @@ uid 0 (an unknown owner counts as a refusal), and a metadata file also has exact
 are those of the read or listing that delivered the data, never of a separate lookup. A refusal is reported
 `owner_or_link_refused`: `inaccessible` for the store root or the directory that holds the layers, `partial` for metadata,
 and nothing refused is used. Files inside a layer are image content and keep whatever owner they have. The bounds are 1,024
-layers per store (the lowest keys are kept), 8,192 metadata calls and 64 MiB of metadata per store, 10 seconds per resolve
-on one slice's clock and 6 directory levels below a layer's root; a bound reached is `partial` with `walk_budget`, and a
-resolve that the time cuts in every slice ends `partial` with `no_progress`. A layer that appears below the position a run
+layers per store (the lowest keys are kept), 8,192 metadata calls and 64 MiB of metadata per store (each byte read is
+charged, a second read of a file included), 1,048,576 steps of the join of images to layers (each layer an image visits and
+each tag it inserts counts one), 10 seconds per resolve on one slice's clock and 6 directory levels below a layer's root; a
+bound reached is `partial` with `walk_budget`, the roots joined so far are kept, and a resolve that the time cuts in every
+slice ends `partial` with `no_progress`. The stop is asked before every call and once per image and per step of a parent
+chain in the join. A layer that appears below the position a run
 has reached is not read by that run, and a layer that is gone is skipped. **A link in a layer is not read:** it ends the
 store `partial` with `reparse_point_not_read`. Each object found in a layer carries `image.store`, `image.id`, `image.name`
 (the first tag that reaches the layer), `image.refs`, `image.layer`, `image.container` and `image.path`. An absent store is
@@ -429,14 +445,29 @@ image (thin, or universal with 1 to 44 architectures, which tells it from a Java
 the signature regions the PE certificate table or the Mach-O code signature names, and no other byte of it is read. A region
 over 4 MiB is `partial` with `over_object_bound` and is not read; every other region is read twice and compared before it is
 parsed (D10f), and goes to the SignedData reader (D9). An unsigned image and an ad hoc signed one yield no object and no gap.
+**What a locator leaves out is reported.** A PE certificate-table entry of another type than PKCS#7 SignedData is stepped over
+and the file is `partial` with `format_unsupported`; the first 16 PKCS#7 entries are read and a table with more is `partial`
+with `walk_budget`; a universal Mach-O image with more than 16 architectures, or a code signature that indexes more than 64
+blobs, is `partial` with `walk_budget`. The certificates of one image over all its regions are bounded at 4,096: past that the
+file is `partial` with `walk_budget` and no further region is read. A PE entry holds 1 to 7 zero bytes after its ContentInfo
+when the table pads it to its alignment, and is read as the ContentInfo alone; any other trailing byte, and every trailing
+byte of a Mach-O blob, is `partial` with `format_unsupported`.
 A tier 1 certificate or keystore name whose bytes are an image is `unsupported` with `format_unsupported`. A JWK file is read whole and a profile is
 read whole; a profile yields **only the certificates its payloads carry**: from a configuration profile the data element of a
 payload of type `com.apple.security.root`, `.pkcs1`, `.pem` or `.pkcs12`, and from a provisioning profile each data element of
 `DeveloperCertificates`; every other key and value is skipped by element and never copied. A signed profile is unwrapped
 first as a SignedData; a SignedData that does not read (a segmented content included) is `partial` with `format_unsupported`,
 and a binary property list is `unsupported` with `format_unsupported`. A document that declares an entity is refused, and no
-external resource is requested. A payload that is no certificate is a gap, never a silent miss. Each certificate of a profile
-carries `profile.kind` and `profile.payload`.
+external resource is requested. A payload that is no certificate is a gap, never a silent miss. **A profile reads complete
+only when everything it says was read:** a second top-level array of payloads, a payload dictionary that names its
+`PayloadType` or `PayloadContent` twice, a certificate payload whose `PayloadContent` is missing or is neither data nor an
+array, and a `DeveloperCertificates` entry that is not data each make the file `partial` with `format_unsupported`, and the
+certificates read before it are kept. A property list is read up to 1 MiB (after a signed profile is unwrapped), 4,096
+payloads and 8 levels of nested payload dictionaries, and a data element decodes to at most 4 MiB; a bound reached is
+`partial` with `format_unsupported`. The byte bound is what bounds the parse's memory, because the size of libxml2's tree
+follows the count of nodes, attributes and text runs and no count taken before the parse bounds it (the plugin's own parse of
+a 1 MiB document of five shapes peaked at 41 to 61 MB resident on a local Mac host, one run each). Each certificate of a
+profile carries `profile.kind` and `profile.payload`.
 
 **Passwords and keys (D10c).** A scan takes at most one keystore password, and takes it by reference. The owner
 ruled on 2026-12-06 that the parameter `keystore_secret_ref` names a secret (a key in the `certificates` plugin's
@@ -494,8 +525,9 @@ returned:** key bags and key entries are skipped by their length without being p
 sniff, the read and the second read), each decrypted safe and each derived key are wiped on every exit after the read
 returns, a throw included. **Freed and not wiped:** the chunk copies the shared file reader
 (`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled when a read failed or a chunk call threw,
-OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it), the base64 decode temporary of one de-armored OpenPGP line and
-the parsed tree of a profile (libxml2 holds every value of the document, a payload password included, and the base64 text of an
+OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it), the base64 decode temporary of one de-armored OpenPGP line,
+the document tree of each container-store metadata file read through `with_json` (`repositories.json`, `layers.json`,
+`images.json` and `containers.json`: tags, ids and container metadata) and the parsed tree of a profile (libxml2 holds every value of the document, a payload password included, and the base64 text of an
 accepted data element until the document guard frees them: **freed, not wiped**, and the profile reader has unit cases and no fuzz target). The shared reader has other callers, so
 wiping it is a change of its own and not part of this one. A tier 2 file is read whole only on a certificate or PKCS#7
 block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
@@ -556,7 +588,10 @@ before it is parsed, every chunk call of the file carries the stamp the sniff re
 `store_changed_during_read`), and all the reads of one image, its headers included, share one running budget of 16 MiB and
 4,096 calls, past which the file is `partial` with `walk_budget`. The sentence above on a read that the action's stop cut
 applies to a ranged read, a second ranged read and a header read made to locate a region word for word: it is read again
-from the same position, and the third cut at one position is `deadline_exceeded`.
+from the same position, and the third cut at one position is `deadline_exceeded`. **The metadata files of a container store
+follow the rule too:** a file the store boundary assembles from more than one chunk call is read a second time and compared
+byte for byte, the first read classified before the second and the second before the compare; a difference is `partial` with
+`store_changed_during_read` and nothing of the file is used.
 
 **What a reader may rely on.** Every refusal and reason is a closed token of the coverage table; a failed or cut
 read is a gap, never `absent` (a file that is gone, or has become a link or a non-regular file, between its listing and its
