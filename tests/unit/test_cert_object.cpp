@@ -12,6 +12,9 @@
  *    the moved-byte vectors.
  *  - kinds: a kind added to the enum without its name (or in another place than its name), or a name that does
  *    not read back to its kind, fails the kind case.
+ *  - relatives: scan_pem_relatives framing a label that relative_pem_kind does not name, missing one it does, or
+ *    decoding a body of another label, fails the relatives case; scan_pem framing anything but its three certificate
+ *    labels fails the same case's control (and the mixed key and certificate case).
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -321,4 +324,48 @@ TEST_CASE("cert_object: the eleven kinds are named in enum order and read back b
     CHECK_FALSE(cert::kind_from_name("ocsp").has_value());
     CHECK_FALSE(cert::kind_from_name("CRL").has_value());
     CHECK_FALSE(cert::kind_from_name("").has_value());
+}
+
+TEST_CASE("cert_object: scan_pem_relatives frames the CRL, request and attribute certificate blocks and counts every other label",
+          "[cert_object]") {
+    const std::string cert_der = raw_of(corpus::kEd25519Hex);
+    const std::string preamble = "# a mixed file\n";
+    const std::string p_cert = pem("CERTIFICATE", cert_der), p_crl = pem("X509 CRL", "crl body"),
+                      p_csr = pem("CERTIFICATE REQUEST", "csr body"), p_new = pem("NEW CERTIFICATE REQUEST", "new body"),
+                      p_ac = pem("ATTRIBUTE CERTIFICATE", "ac body");
+    const std::string key = "-----BEGIN PRIVATE KEY-----\n!!! not base64 at all !!!\n-----END PRIVATE KEY-----\n";
+    const std::string text = preamble + p_cert + p_crl + key + p_csr + p_new + p_ac;
+
+    const auto rel = cert::scan_pem_relatives(text);
+    CHECK(rel.other_blocks == 2); // the certificate and the key: counted, never decoded
+    REQUIRE(rel.blocks.size() == 4);
+    const std::array<std::pair<std::string_view, std::string_view>, 4> expected = {{{"X509 CRL", "crl body"},
+                                                                                    {"CERTIFICATE REQUEST", "csr body"},
+                                                                                    {"NEW CERTIFICATE REQUEST", "new body"},
+                                                                                    {"ATTRIBUTE CERTIFICATE", "ac body"}}};
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        INFO(expected[i].first);
+        CHECK(rel.blocks[i].label == expected[i].first);
+        CHECK(rel.blocks[i].der == std::optional<std::string>{std::string(expected[i].second)});
+        CHECK(text.substr(rel.blocks[i].offset, 11) == "-----BEGIN ");
+        CHECK(cert::relative_pem_kind(rel.blocks[i].label).has_value());
+    }
+    CHECK(rel.blocks[0].offset == preamble.size() + p_cert.size());
+    CHECK(cert::relative_pem_kind("X509 CRL") == cert::Kind::crl);
+    CHECK(cert::relative_pem_kind("CERTIFICATE REQUEST") == cert::Kind::csr);
+    CHECK(cert::relative_pem_kind("NEW CERTIFICATE REQUEST") == cert::Kind::csr);
+    CHECK(cert::relative_pem_kind("ATTRIBUTE CERTIFICATE") == cert::Kind::attr_cert);
+    for (const char* label : {"CERTIFICATE", "TRUSTED CERTIFICATE", "X509 CERTIFICATE", "PKCS7", "PRIVATE KEY", "x509 crl", "CRL", ""})
+        CHECK_FALSE(cert::relative_pem_kind(label).has_value());
+
+    // the control: the same text through scan_pem frames the certificate block alone and counts the five others
+    const auto certs = cert::scan_pem(text);
+    REQUIRE(certs.blocks.size() == 1);
+    CHECK(certs.other_blocks == 5);
+    CHECK(certs.blocks[0].der == std::optional<std::string>{cert_der});
+
+    // a block of a relative's label whose body is not base64 is framed, without a body
+    const auto bad = cert::scan_pem_relatives("-----BEGIN X509 CRL-----\n@@@@\n-----END X509 CRL-----\n");
+    REQUIRE(bad.blocks.size() == 1);
+    CHECK_FALSE(bad.blocks[0].der.has_value());
 }

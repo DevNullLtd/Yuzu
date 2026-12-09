@@ -12,6 +12,10 @@
  * base64) is returned with `der` empty and the scan resumes at the next BEGIN line. A block with any
  * other label (a private key, a request, a CRL) is counted in `other_blocks` and its body is never
  * decoded or copied. Nothing here can open a key: the label decides before a byte of the body is read.
+ * `scan_pem_relatives` is the same framing for the four labels of the relatives of the certificate (X509 CRL,
+ * CERTIFICATE REQUEST, NEW CERTIFICATE REQUEST, ATTRIBUTE CERTIFICATE, named by `relative_pem_kind`): it frames
+ * those blocks and counts every other label, certificate labels included, in `other_blocks`; `scan_pem` itself
+ * frames no label but its three.
  *
  * IDENTITY. `object_id` is the SHA-256 of an object's exact bytes, 64 lowercase hex digits. The identity
  * of one place an object sits is `occ_id`: the first 16 bytes of SHA-256 over the object id and the fields
@@ -54,6 +58,18 @@ inline constexpr std::array<std::string_view, 11> kKindNames = {
     for (std::size_t i = 0; i < kKindNames.size(); ++i)
         if (kKindNames[i] == name)
             return static_cast<Kind>(i);
+    return std::nullopt;
+}
+
+/// The kind a PEM label names among the relatives of the certificate, nullopt for any other label (a certificate
+/// label and a private key label included): `scan_pem_relatives` frames exactly these.
+[[nodiscard]] constexpr std::optional<Kind> relative_pem_kind(std::string_view label) noexcept {
+    if (label == "X509 CRL")
+        return Kind::crl;
+    if (label == "CERTIFICATE REQUEST" || label == "NEW CERTIFICATE REQUEST")
+        return Kind::csr;
+    if (label == "ATTRIBUTE CERTIFICATE")
+        return Kind::attr_cert;
     return std::nullopt;
 }
 
@@ -185,9 +201,9 @@ inline constexpr std::size_t kMaxPemLabel = 64;
     return std::string_view::npos;
 }
 
-} // namespace detail
-
-[[nodiscard]] inline PemScan scan_pem(std::string_view text) {
+/// The framing of `scan_pem`, for the labels `accept` names: every other label is counted in `other_blocks`.
+template <class Accept>
+[[nodiscard]] PemScan scan_pem_labelled(std::string_view text, Accept accept) {
     PemScan scan;
     std::size_t at = detail::next_begin(text, 0);
     while (at != std::string_view::npos) {
@@ -200,7 +216,7 @@ inline constexpr std::size_t kMaxPemLabel = 64;
         const bool label_ok = dashes != std::string_view::npos && dashes < limit &&
                               (eol == std::string_view::npos || dashes < eol) && dashes - after_begin <= detail::kMaxPemLabel;
         const std::string_view label = label_ok ? text.substr(after_begin, dashes - after_begin) : std::string_view{};
-        if (!label_ok || !detail::is_certificate_label(label)) {
+        if (!label_ok || !accept(label)) {
             ++scan.other_blocks; // its body is never read
             at = next;
             continue;
@@ -231,6 +247,18 @@ inline constexpr std::size_t kMaxPemLabel = 64;
         at = detail::next_begin(text, end + end_marker.size());
     }
     return scan;
+}
+
+} // namespace detail
+
+/// The certificate blocks of `text` (see the banner).
+[[nodiscard]] inline PemScan scan_pem(std::string_view text) {
+    return detail::scan_pem_labelled(text, detail::is_certificate_label);
+}
+
+/// The blocks of `text` that hold a CRL, a certification request or an attribute certificate (see the banner).
+[[nodiscard]] inline PemScan scan_pem_relatives(std::string_view text) {
+    return detail::scan_pem_labelled(text, [](std::string_view label) { return relative_pem_kind(label).has_value(); });
 }
 
 } // namespace yuzu::shared::cert
