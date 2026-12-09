@@ -5424,9 +5424,9 @@ pass), which arm real registry keys. The `[.]` tag hides them from every shard, 
 headroom for the seconds they cost, so they run here alone (the same reasoning as the comment above the entry in
 `tests/meson.build`). The three cases took about 5 s together on one Windows rig (author-reported, 3 of 3 runs), on the
 test code of `505a539b90`, before the RAII scratch-key owner and the `passes > pre` guard were added. The 60 s timeout
-is about twelve times the measurement and well inside the 50 percent budget rule, but it is not a guarantee: the cases'
+is about twelve times the measurement and well inside the 50 percent budget rule, but it is not a guarantee. The cases'
 own deadlines (30 s to arm, up to 10 s of settling in each of the 257 and 256 cases) can add up to more than 60 s, so a
-pathologically slow runner can hit the meson timeout before a named check fails, and the scratch tree of the killed
+pathologically slow runner can hit the meson timeout before a named check fails. The scratch tree of the killed
 process is then leaked (no janitor covers the `SparkB1_*` keys). The entry is parallel: the cases run with the periodic
 path verification off, so the ancestor event chain is off too and key churn elsewhere under `HKCU\Software` cannot wake
 the sweeper during the cases' quiet windows.

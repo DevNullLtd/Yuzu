@@ -37695,8 +37695,9 @@ void require_idle_sweeper_sleeps(const char* tag, std::size_t n) {
     // covers stray wakes: at N=257 one wake is two passes (256 visits, then the rest), so a bound
     // of two would fail on a single stray wake. Discrimination: the unfixed sweeper made 61,000 to
     // 66,000 passes a second at N=257 and 300 (author-reported bisect, one Windows rig, no test
-    // hook installed), so the window sees tens of thousands of passes against a bound of 10, a
-    // margin of more than 5,000 times (and the stable_for above fails first on unfixed code).
+    // hook installed; the record is in docs/spark-flip-gate.md, #10013), so the window sees tens
+    // of thousands of passes against a bound of 10, a margin of more than 5,000 times (and the
+    // stable_for above fails first on unfixed code).
     const auto before = passes.load(std::memory_order_relaxed);
     std::this_thread::sleep_for(1000ms);
     const auto after = passes.load(std::memory_order_relaxed);

@@ -1583,9 +1583,9 @@ endif
 # on the test code of 505a539b90, BEFORE the RAII ScratchRegTree and the `passes > pre` guard were
 # added. timeout is 60 s, about twelve times that: the measured figure is under 10 percent of it, well
 # inside the 50 percent budget rule (docs/testing/unit-test-conventions.md). It is not tighter on
-# purpose, and it is not a guarantee: the cases' own deadlines add up to more than 60 s in the worst case (30 s to arm, then up
-# to 10 s of settling in each of the 257 and 256 cases), so on a pathologically slow runner meson can
-# kill the process before a named CHECK fails, and the scratch tree of a killed process is leaked
+# purpose, and it is not a guarantee: the cases' own deadlines add up to more than 60 s in the worst
+# case (30 s to arm, then up to 10 s of settling in each of the 257 and 256 cases), so on a
+# pathologically slow runner meson can kill the process before a named CHECK fails, and the scratch tree of a killed process is leaked
 # (no janitor covers the `SparkB1_*` keys under HKCU\Software\Yuzu). The entry stays parallel: the
 # cases run with the periodic path verification off (make_registry_mechanism() seeds it to 0), so the
 # ancestor event chain is off too (chain_enabled() requires an interval above 0) and key churn

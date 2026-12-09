@@ -2153,7 +2153,8 @@ flip, with a red-first test each:
     verification opens; the failure-driven retry opens (30 s doubling to a 300 s cap, after a failed establishment or a
     verdict) are unchanged by it and can write failure-audit events on an audited key; an estate that opts in carries the
     full hazard, which is unmeasured; the File twin is unmitigated (ON by default, see the File default item above);
-    the cost at 50, 200 and 500 keys is unmeasured (the sweeper's own CPU, a different quantity, is in the #10013 record); the runtime off switch is still owed (#7876); and the persistence of
+    the cost at 50, 200 and 500 keys is unmeasured (the sweeper's own CPU, a different quantity, is in the #10013
+    record); the runtime off switch is still owed (#7876); and the persistence of
     the value across a Windows service restart is not verified. **A bad value is fatal at boot, on every OS** (tracked as
     #7877 item 47): a malformed or out-of-range `--spark-registry-path-verify-interval` or
     `YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL` refuses to start even where the flag is ignored, and `--spark-disable`
@@ -4739,19 +4740,24 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
 - Detection signal: none dedicated. With 257 or more armed Registry watches the sweeper thread ran about 56,000
   passes a second, about 99.6 percent of one core, on an otherwise idle agent (author-reported, one Windows rig,
   build `b6c1622572`, N=500 idle at both the 5 s and 60 s verification intervals; the bisect put the edge between
-  256 watches, normal, and 257, spinning). The sweeper's CPU is not exported on the heartbeat, and the Registry
+  256 watches, normal, and 257, spinning). Pass rates, all author-reported on that rig and build: about 56,000
+  passes a second at N=500 (3 runs of 120 s per cell), and 61,000 to 66,000 at N=257 and N=300 (the bisect, 2 runs
+  of 30 s each; N=200, 250 and 256 ran about 10 passes a second). The sweeper's CPU is not exported on the heartbeat, and the Registry
   mechanism has no sweeper pass counter at all (its only pass debug counter is `sweep_pass_failed`; `sweep_passes`
   belongs to the File mechanism and is test-only, #7658), so the only signal was the process CPU of the agent.
-- Operator action: none specific to Yuzu; not reachable while `prefer_spark_` is false. Only `--spark-disable` ends
-  it, and that is a boot-time flag, so it also needs an agent restart. A restart alone does not end it on the
-  unfixed code: the same configuration arms the same watches and the sweeper spins again. Bringing the armed
-  Registry watches down to 256 or fewer also ends it. Rolling back this fix itself is a binary revert: nothing is
-  persisted.
+- Operator action: none specific to Yuzu; not reachable while `prefer_spark_` is false. On the unfixed code the spin
+  ends either with `--spark-disable` (a boot-time flag, so it needs an agent restart) or by reducing the armed
+  Registry watches to 256 or fewer. A restart alone ends it only if the same watches are not re-armed: the same
+  configuration arms them again and the sweeper spins again. Rolling back this fix itself is a binary revert:
+  nothing is persisted.
 - Compensating control: `prefer_spark_` is false in production, so no rule is armed through Spark and no Registry
   watch exists for the sweeper to serve; only a rig-flipped agent with more than 256 Registry watches could meet it.
-- Owner rulings recorded nowhere else in the repository (no dated record exists, so no date is given): the Spark
-  freeze scope (narrowed on 2026-11-18 to Spark and Guardian files) does not block this change, and the two residual
-  spins below are held, not filed, until push time.
+- Owner rulings recorded nowhere else in the repository (no dated record exists for either, so no date is given for
+  either): (1) the owner ruled that this change may land despite the Spark freeze. `spark_registry.cpp` is a Spark
+  file, so this change is inside the freeze scope, and the exemption rests on that ruling alone. The date 2026-11-18
+  belongs to the owner's narrowing of the freeze scope to Spark and Guardian files, not to this ruling. The freeze
+  list itself is recorded in the owner's local notes only; no committed file states it. (2) The two residual spins
+  below are held, not filed, until push time.
 - **CONFIRMED and FIXED in this change (option B, ruled by Dave).** Cause: `sweep_locked()` stopped a pass
   after `kSweepMaxItems` (256) watches and set `nudged_` unconditionally, so the sweeper's next wait returned at once
   whether or not any watch was due. Fix: one wake earns one rotation. A truncated pass that made progress re-nudges
@@ -4760,8 +4766,8 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   not re-nudge. Above 256 watches every watch is therefore visited at least once per wake, in at least `ceil(N/256)`
   back-to-back passes, and the sweeper then sleeps on `next_wake_locked()`. The pass loop wraps and the counter
   counts visits, not distinct watches, so a watch can be visited twice in one wake (at N=300 the second pass runs
-  256 visits, 212 of them repeats). Below the cap each wake visits each watch once, so the per-watch visit rate above
-  256 watches is not identical to the 256-watch case. No rate bound exists in either case (D12 row in
+  256 visits, 212 of them repeats). Below the cap each wake visits each watch once (unless the 5 ms budget truncates a
+  pass), so the per-watch visit rate above 256 watches is not identical to the 256-watch case. No rate bound exists in either case (D12 row in
   `docs/spark-legacy-delta-registry.md`; the re-arm rate sentence in section 3a, which says the rate is a throughput
   limited by one establishment); that both stay true here is an argument from the 256-watch case plus the rig CPU
   and verification figures below, not a test (accepted gap (a)). Alternative considered and not taken: deleting the
@@ -4770,9 +4776,9 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   probe or an owed fault edge on an unvisited watch wait up to `ceil(N/256)` sweep cadences.
 - Measurement status (author-reported, one Windows rig, `weecolin`; the library was built at `b6c1622572` with only
   the `spark_registry.cpp` hunk of this change applied; the evidence files are local to the author, not committed).
-  Provenance (SHA-256 prefixes): the option B library `adb39022`, built from the unpatched rebuild `54f2946b` plus
-  the one hunk, both at `b6c1622572`; the cells ran on 2026-12-08, 15:20 to 18:08 UTC, on the rig `weecolin`
-  (a release build).
+  Provenance (release builds; SHA-256 prefixes): the option B library `adb39022`, built from the unpatched rebuild
+  `54f2946b` plus the one hunk, both at `b6c1622572`; the cells ran on 2026-12-08, 15:20 to 18:08 UTC, on the rig
+  `weecolin`.
   Sweeper-thread CPU, percent of one core, mean of 3 runs of 120 s each:
   N=500, 5 s verification interval, idle: 0.60 (range 0.58 to 0.63; unpatched 99.6);
   N=500, 60 s, idle: 0.06 (unpatched 99.6);
@@ -4808,23 +4814,29 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   verification start-up ramp (#8847); the Deferred wake rate and the churn cell over 1 percent (#9651).
   Known and not fixed here, found in governance (each is an option for a later change, not a decision; the owner has
   not ruled on any code cap):
-  (UP-6) Wake-rate multiplier: `on_fire` and the launch step of `publish_locked` call `nudge_locked()`
-  unconditionally, and each nudge on an idle sweeper starts a full rotation. A hot watched key firing about 500
-  times a second with N=500 is about 250,000 visits a second, about 50 percent of one core at the measured p99 of
-  0.51 ms per 256 visits (derived, not measured). Same family as the churn cell (#9651); dormant while
-  `prefer_spark_` is false. Below 257 watches one wake already visited every watch once, so this fix does not add it.
-  (UP-7) Wrap revisit waste: above 256 watches the pass loop wraps and repeats watches already visited in the wake
-  (212 repeats at N=300); the second pass could be bounded by `N - sweep_rotation_visited_`.
-  (UP-5) Per-pass reserve cost: every pass reserves its containers for `min(N, 256) + 1` visits whatever the
+  (#10013 UP-5) Per-pass reserve cost: every pass reserves its containers for `min(N, 256) + 1` visits whatever the
   rotation has left, which costs most when passes are slow; the reserves could be sized from the remaining rotation.
-  (UP-8) Inherited: `sweep_cursor_` is assigned before the visit body, so a watch whose visit threw (the pass is
-  retried) waits until the next rotation reaches it.
+  (#10013 UP-6) Wake-rate multiplier: `on_fire` and the launch step of `publish_locked` call `nudge_locked()`
+  unconditionally, and each nudge on an idle sweeper starts a full rotation. Anyone with write access to a watched
+  key can fire it, so the rate is not gated on the actor. A hot watched key firing about 500 times a second with
+  N=500 is about 250,000 visits a second (500 x 500), about 50 percent of one core at the measured p99 of 0.51 ms
+  per 256 visits (250,000 / 256 x 0.51 ms, about 0.5 s of CPU per second). Both the visit rate and the CPU figure are
+  derived, not measured: the 0.51 ms is a p99 from idle cells, the callback and re-arm cost is excluded, and nudges
+  that arrive while a rotation runs coalesce, so the real figure is lower or higher by an amount not measured. Same
+  family as the churn cell (#9651); the exposure is dormant while `prefer_spark_` is false. Below 257 watches one
+  wake already visited every watch once, so this fix does not add it.
+  (#10013 UP-7) Wrap revisit waste: above 256 watches the pass loop wraps and repeats watches already visited in the
+  wake (212 repeats at N=300); the second pass could be bounded by `N - sweep_rotation_visited_`.
+  (#10013 UP-8) Inherited: `sweep_cursor_` is assigned before the visit body, so a watch whose visit threw (the pass
+  is retried) waits until the next rotation reaches it.
 - Owner: Dave (repository owner), who ruled option B and is also the approver of this change. The commits were
   authored by Claude under the owner's git identity, and no independent adjudicator reviewed the ruling.
+  Compensating review: the commits carry the owner's identity and the owner is also the approver, so author, owner
+  and approver are one identity, and independent review of the pull request is the only compensating control.
 - Milestone: #10013; the measurement belongs to #9603.
 - Revisit trigger: before any `prefer_spark` flip (the #9603 Registry-half re-run on the fixed build is done, see
   the measurement status above); and when exporting sweeper passes per second, or its CPU, is wanted so that a spin
-  can be detected fleet-side (no reference to #7658 in this document names a Registry sweeper counter).
+  can be detected fleet-side (#7658 does not cover a Registry sweeper pass counter).
 
 ## 6. `--spark-disable` rollback drill procedure
 

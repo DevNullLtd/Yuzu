@@ -4423,9 +4423,8 @@ private:
                 // so every watch is visited at least once per wake (a single pass does exactly
                 // that at 256 watches or fewer, unless the 5 ms budget truncates it). The loop
                 // above wraps, so above 256 watches a watch can be visited twice in one wake (at
-                // N=300 the second pass runs 256
-                // visits, 212 of them repeats), and a wake takes at least ceil(N/256) back-to-back
-                // passes. NOTE (#8848, plan D12): nothing here
+                // N=300 the second pass runs 256 visits, 212 of them repeats), and a wake takes at
+                // least ceil(N/256) back-to-back passes. NOTE (#8848, plan D12): nothing here
                 // or in the wait below rate-limits commits or re-arms; the only enforced bounds
                 // are the admission backoff (a refused launch, or a commit whose confirming read
                 // failed to confirm; an accepted commit takes none) and, for event verifications,
