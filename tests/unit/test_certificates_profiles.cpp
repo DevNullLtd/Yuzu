@@ -242,6 +242,93 @@ TEST_CASE("profiles: malformed or unrelated documents are not ok", "[certificate
     }
 }
 
+TEST_CASE("profiles: a document that says more than the reader took is not ok, and keeps what it took",
+          "[certificates][profiles]") {
+    const std::string root = payload("com.apple.security.root", data_el("ROOT"));
+    const std::string hidden = payload("com.apple.security.pem", data_el("HIDDEN"));
+    const std::string dev_array = "<key>DeveloperCertificates</key><array>\n" + data_el("DEV-HIDDEN") + "</array>\n";
+    const auto configuration_array = [&](std::string_view inner) {
+        return "<key>PayloadContent</key><array>\n" + std::string(inner) + "</array>\n";
+    };
+    std::string doc;
+    std::string kept = "ROOT";
+    SECTION("a second PayloadContent array in the document") {
+        doc = kHead + configuration_array(root) + configuration_array(hidden) + kTail;
+    }
+    SECTION("a second PayloadContent key whose value is not an array") {
+        doc = kHead + configuration_array(root) + "<key>PayloadContent</key><string>x</string>\n" + kTail;
+    }
+    SECTION("a DeveloperCertificates array after the PayloadContent array") {
+        doc = kHead + configuration_array(root) + dev_array + kTail;
+    }
+    SECTION("a PayloadContent array after the DeveloperCertificates array") {
+        doc = kHead + "<key>DeveloperCertificates</key><array>\n" + data_el("DEV-ONE") + "</array>\n" +
+              configuration_array(hidden) + kTail;
+        kept = "DEV-ONE";
+    }
+    SECTION("a second DeveloperCertificates array") {
+        doc = kHead + "<key>DeveloperCertificates</key><array>\n" + data_el("DEV-ONE") + "</array>\n" + dev_array + kTail;
+        kept = "DEV-ONE";
+    }
+    SECTION("a DeveloperCertificates entry that is not a data element") {
+        doc = kHead + "<key>DeveloperCertificates</key><array>\n" + data_el("DEV-ONE") +
+              "<string>not-a-certificate</string>\n" + data_el("DEV-TWO") + "</array>\n" + kTail;
+        kept = "DEV-ONE";
+    }
+    SECTION("a payload dictionary that names PayloadContent twice") {
+        const std::string twice = "<dict>\n<key>PayloadContent</key>" + data_el("ROOT") + "<key>PayloadContent</key>" +
+                                  data_el("HIDDEN") + str_key("PayloadType", "com.apple.security.root") + "</dict>\n";
+        doc = kHead + configuration_array(twice) + kTail;
+    }
+    SECTION("a payload dictionary that names PayloadType twice") {
+        const std::string twice = "<dict>\n<key>PayloadContent</key>" + data_el("ROOT") +
+                                  str_key("PayloadType", "com.apple.security.root") +
+                                  str_key("PayloadType", "com.apple.security.pem") + "</dict>\n";
+        doc = kHead + configuration_array(twice) + kTail;
+    }
+    const auto r = parse_profile(doc);
+    CHECK_FALSE(r.ok);
+    REQUIRE_FALSE(r.kind.empty());
+    REQUIRE(r.certs.size() >= 1);
+    CHECK(r.certs[0].bytes == kept);
+    CHECK_FALSE(mentions(r, "HIDDEN"));
+}
+
+TEST_CASE("profiles: a certificate payload with no usable PayloadContent is not ok, and another payload is still read",
+          "[certificates][profiles]") {
+    const std::string after = payload("com.apple.security.pem", data_el("AFTER"));
+    std::string bad;
+    SECTION("no PayloadContent at all") {
+        bad = "<dict>\n" + str_key("PayloadType", "com.apple.security.root") + "</dict>\n";
+    }
+    SECTION("a string where the data belongs") {
+        bad = payload("com.apple.security.root", "<string>x</string>");
+    }
+    SECTION("an integer where the data belongs") {
+        bad = payload("com.apple.security.pkcs12", "<integer>7</integer>");
+    }
+    SECTION("a dictionary where the data belongs") {
+        bad = payload("com.apple.security.pkcs1", "<dict><key>k</key><string>v</string></dict>");
+    }
+    const auto r = parse_profile(configuration(bad + after));
+    CHECK_FALSE(r.ok);
+    REQUIRE(r.certs.size() == 1);
+    CHECK(r.certs[0].bytes == "AFTER");
+}
+
+TEST_CASE("profiles: a payload that is no certificate payload is passed over whatever its content", "[certificates][profiles]") {
+    const std::string other_type = "com.apple.wifi.managed";
+    std::string p;
+    p += "<dict>\n" + str_key("PayloadType", other_type) + "</dict>\n";
+    p += payload(other_type, "<string>x</string>");
+    p += payload(other_type, "<integer>7</integer>");
+    p += payload("com.apple.security.root", data_el("ROOT"));
+    const auto r = parse_profile(configuration(p));
+    CHECK(r.ok);
+    REQUIRE(r.certs.size() == 1);
+    CHECK(r.certs[0].bytes == "ROOT");
+}
+
 TEST_CASE("profiles: a document that declares entities is refused unexpanded", "[certificates][profiles]") {
     const std::string doc =
         "<?xml version=\"1.0\"?>\n<!DOCTYPE plist [<!ENTITY lol \"lollollollol\">"

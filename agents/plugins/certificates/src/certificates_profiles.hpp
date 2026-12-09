@@ -23,6 +23,12 @@
 // leaves `ok` false: the payloads read before it are kept, the one that hit it is not. A data element holding
 // anything but text (an element, a comment, an entity reference) is malformed and is not taken.
 //
+// COMPLETENESS. `ok` is false, with what was read before kept, for every shape in which the document says more than
+// the reader took: a payload dictionary of a certificate PayloadType whose PayloadContent is missing or is neither
+// a data element nor an array; a PayloadType or PayloadContent key that one payload dictionary names twice; a
+// second PayloadContent or DeveloperCertificates key in the document's own dictionary (only the first array is
+// read); and a DeveloperCertificates entry that is not a data element.
+//
 // XML POSTURE. libxml2 as protocols_parsers_servers.hpp reads it: XML_PARSE_NONET, no XML_PARSE_NOENT (an entity
 // reference stays an unexpanded node whose text is never read) and no DTD load, so no external resource is
 // requested. The standard plist DOCTYPE names an external subset and is allowed; a document that declares its
@@ -164,15 +170,31 @@ inline void take_data(xmlNodePtr data, Payload payload, Walk& w) {
 
 inline void walk_payloads(xmlNodePtr array, int depth, Walk& w);
 
+/// Records that a key was met, and clears `complete` when it was met before: the first is the one the walk reads, so
+/// a second one is part of the document the read did not take.
+inline void note_key(bool& seen, Walk& w) {
+    if (seen)
+        w.complete = false;
+    seen = true;
+}
+
 /// One payload dictionary: its PayloadType and PayloadContent are located by key, in either order; every other
-/// key is passed over. A PayloadContent array is a wrapper whose payload dictionaries are walked one level down.
+/// key is passed over, and a PayloadType or PayloadContent named twice clears `complete`. A PayloadContent array is
+/// a wrapper whose payload dictionaries are walked one level down. A certificate payload with no PayloadContent, or
+/// with one that is neither a data element nor an array, clears `complete`.
 inline void walk_payload_dict(xmlNodePtr dict, int depth, Walk& w) {
     const Payload* payload = nullptr;
     xmlNodePtr content = nullptr;
     Key pending = Key::other;
+    bool seen_type = false;
+    bool seen_content = false;
     for (auto* n = xmlFirstElementChild(dict); n != nullptr; n = xmlNextElementSibling(n)) {
         if (name_is(n, "key")) {
             pending = classify_key(n);
+            if (pending == Key::payload_type)
+                note_key(seen_type, w);
+            else if (pending == Key::payload_content)
+                note_key(seen_content, w);
             continue;
         }
         if (pending == Key::payload_type && name_is(n, "string") && payload == nullptr) {
@@ -184,13 +206,18 @@ inline void walk_payload_dict(xmlNodePtr dict, int depth, Walk& w) {
         }
         pending = Key::other;
     }
-    if (content == nullptr)
+    if (content == nullptr) {
+        if (payload != nullptr)
+            w.complete = false;
         return;
+    }
     if (name_is(content, "data")) {
         if (payload != nullptr)
             take_data(content, *payload, w);
     } else if (name_is(content, "array")) {
         walk_payloads(content, depth + 1, w);
+    } else if (payload != nullptr) {
+        w.complete = false;
     }
 }
 
@@ -230,9 +257,12 @@ inline void walk_payloads(xmlNodePtr array, int depth, Walk& w) {
 
     Walk w{out, decode};
     Key pending = Key::other;
+    bool seen_array_key = false; // a PayloadContent or a DeveloperCertificates key: only the first is read
     for (auto* n = xmlFirstElementChild(dict); n != nullptr && !w.stop; n = xmlNextElementSibling(n)) {
         if (name_is(n, "key")) {
             pending = classify_key(n);
+            if (pending == Key::payload_content || pending == Key::developer_certificates)
+                note_key(seen_array_key, w);
             continue;
         }
         if (out.kind.empty() && name_is(n, "array")) {
@@ -241,9 +271,12 @@ inline void walk_payloads(xmlNodePtr array, int depth, Walk& w) {
                 walk_payloads(n, 1, w);
             } else if (pending == Key::developer_certificates) {
                 out.kind = "provisioning";
-                for (auto* d = xmlFirstElementChild(n); d != nullptr && !w.stop; d = xmlNextElementSibling(d))
+                for (auto* d = xmlFirstElementChild(n); d != nullptr && !w.stop; d = xmlNextElementSibling(d)) {
                     if (name_is(d, "data"))
                         take_data(d, Payload::developer, w);
+                    else
+                        w.complete = false;
+                }
             }
         }
         pending = Key::other;

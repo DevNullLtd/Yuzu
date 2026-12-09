@@ -1431,9 +1431,42 @@ TEST_CASE("carried profile: a payload that is no certificate is a gap, never a s
     SECTION("a data element that is no base64") {
         tree.files["/r/a.mobileconfig"] = configuration(payload("com.apple.security.root", "<data>!!!</data>"));
     }
+    SECTION("a certificate payload whose content is a string") {
+        tree.files["/r/a.mobileconfig"] = configuration(payload("com.apple.security.root", "<string>x</string>"));
+    }
+    SECTION("a certificate payload with no content") {
+        tree.files["/r/a.mobileconfig"] =
+            configuration("<dict>\n" + str_key("PayloadType", "com.apple.security.pem") + "</dict>\n");
+    }
+    SECTION("a developer certificates entry that is no data element") {
+        tree.files["/r/a.mobileprovision"] = kHead + "<key>DeveloperCertificates</key><array>\n<string>x</string>\n</array>\n" + kTail;
+    }
     const Walked w = walk_scan(tree);
     CHECK(w.items.empty());
     CHECK(has_gap(w, "partial", "format_unsupported"));
+}
+
+TEST_CASE("carried profile: a second certificate array the reader did not take is partial, and the first is yielded",
+          "[certificates_carried][profile]") {
+    const Bytes first = raw_of(corpus::kRsaCaHex);
+    const Bytes hidden = raw_of(corpus::kEcCaHex);
+    Tree tree;
+    SECTION("two PayloadContent arrays") {
+        tree.files["/r/a.mobileconfig"] = kHead + "<key>PayloadContent</key><array>\n" +
+                                          payload("com.apple.security.root", data_el(first)) + "</array>\n" +
+                                          "<key>PayloadContent</key><array>\n" +
+                                          payload("com.apple.security.root", data_el(hidden)) + "</array>\n" + kTail;
+    }
+    SECTION("a DeveloperCertificates array after the PayloadContent array") {
+        tree.files["/r/a.mobileconfig"] = kHead + "<key>PayloadContent</key><array>\n" +
+                                          payload("com.apple.security.root", data_el(first)) + "</array>\n" +
+                                          "<key>DeveloperCertificates</key><array>\n" + data_el(hidden) + "</array>\n" + kTail;
+    }
+    const Walked w = walk_scan(tree);
+    CHECK(has_gap(w, "partial", "format_unsupported"));
+    REQUIRE(w.items.size() == 1);
+    CHECK(item_with(w, id_of(first)) != nullptr);
+    CHECK(item_with(w, id_of(hidden)) == nullptr);
 }
 
 TEST_CASE("carried profile: the profile's own password never opens a pkcs12 payload, and no row holds it",
