@@ -15,19 +15,25 @@
 // signature entry, as text). A hash in a signature list (a dbx is mostly hashes) is counted by the framing and
 // gives no row. Nothing here says a certificate is trusted, enrolled or revoked: the variable it came from is the fact.
 //
-// COVERAGE, per variable, never an empty success for a variable that was not read:
-//   every variable absent                               complete, reason `absent`, no rows
-//   read, every list framed, no list of another type    complete (a hash-only dbx is complete with no rows)
-//   read, a list that does not frame to the end, or a list of a type this build does not read
+// COVERAGE, per variable, never an empty success for a variable that was not read. A call that did not complete is
+// `inaccessible` with the cause agent core names for its BoundedStatus (the keychain and store readers map it alike):
+// TimedOut and Rejected `deadline_exceeded`, Busy `call_in_progress`, Abandoned `abandoned_call_pending`. A completed
+// call is judged by the variable's own status:
+//   ok, every list framed, none of another type        read: complete (a hash-only dbx is complete with no rows)
+//   ok, a list that does not frame to the end, or a list of a type this build does not read
 //                                                       partial, `format_unsupported`; the certificates framed are kept
-//   read, more than kMaxSigListCerts certificates       partial, `walk_budget`; the first kMaxSigListCerts are kept
-//   too_large (over the read's cap)                     partial, `format_unsupported`; no row of that variable
+//   ok, more than kMaxSigListCerts certificates         partial, `walk_budget`; the first kMaxSigListCerts are kept
+//   absent                                              no row and no gap
 //   permission_denied                                   inaccessible, `permission_denied`
-//   timed_out (no answer inside the read's deadline)    partial, `deadline_exceeded`
-//   not_efivarfs (a surface that is not efivarfs)       inaccessible, `not_readable`
-//   io_error                                            partial, `read_failed`
+//   surface_unavailable (efivars is not efivarfs)       inaccessible, `not_readable`
+//   failed                                              inaccessible, `read_failed`
+//   too_large (over the read's cap)                     partial, `walk_budget`; no row of that variable
 //   unsupported (a read this OS does not have)          unsupported, `not_supported_here`
-// The first gap a source meets is the state its coverage row shows (the driver's rule); the others still count.
+// PER SOURCE. Every variable ok or absent is complete, and every variable absent is complete with the reason `absent`.
+// When NO variable of the source was ok or absent, the source does not answer (`chunk.ok` false) with the first
+// variable's state and reason. Otherwise each variable that was not read is a gap with its state and reason, which makes
+// the source partial, and the certificates of the variables that were read are still delivered. The first gap a source
+// meets is the state its coverage row shows (the driver's rule); the others still count.
 //
 // NOT READ. The TPM endorsement certificate is unsupported on every OS (tpm_source). macOS and Windows have no
 // firmware variable read: unsupported_firmware_sources says so for the two sources by name.
@@ -37,6 +43,8 @@
 
 #include <cert_efi_siglist.hpp>
 #include <cert_object.hpp>
+
+#include <yuzu/agent/efi_variable_read.hpp> // the types only: this header never calls the read
 
 #include <cstddef>
 #include <cstdint>
@@ -50,36 +58,26 @@ namespace yuzu::certificates_firmware {
 
 namespace sc = ::yuzu::shared::cert;
 namespace cd = ::yuzu::certificates_discover;
+namespace ya = ::yuzu::agent;
 
 // The framing's certificate cap (agents/shared cannot name the plugin's constant) and the cap of one container are one
 // number: a change to one that is not made to the other must fail the build, not drift.
 static_assert(sc::efi::kMaxSigListCerts == cd::kMaxCertsPerContainer, "a signature list and a container are bounded alike");
 
-/// The variables a source reads. The plugin's own copy of the agent-core read's set (efi_variable_read.hpp), so this
-/// header and its tests need no agent-core type: the Linux shell maps one onto the other.
-enum class EfiVar { pk, kek, db, dbx, mok_list, mok_list_x };
-
-/// What reading one variable answered: the plugin's copy of the agent-core read's statuses, and its data.
-enum class EfiStatus { ok, absent, permission_denied, too_large, not_efivarfs, timed_out, unsupported, io_error };
-
-struct EfiRead {
-    EfiStatus status = EfiStatus::timed_out; ///< the default fails closed: no answer is never an empty success
-    std::vector<unsigned char> data;         ///< the variable's data, attribute octets removed; meaningful only when ok
-};
-
-using EfiReadFn = std::function<EfiRead(EfiVar)>;
+/// The reader of one variable: agent core's bounded read in the Linux shell, a fake handing in fixture bytes in a test.
+using EfiReadFn = std::function<ya::EfiVariableRead(ya::EfiVar)>;
 
 namespace detail {
 
 /// The variable's own name, as `efi.variable` and the occurrence's store show it.
-[[nodiscard]] constexpr std::string_view variable_name(EfiVar var) noexcept {
+[[nodiscard]] constexpr std::string_view variable_name(ya::EfiVar var) noexcept {
     switch (var) {
-    case EfiVar::pk: return "PK";
-    case EfiVar::kek: return "KEK";
-    case EfiVar::db: return "db";
-    case EfiVar::dbx: return "dbx";
-    case EfiVar::mok_list: return "MokListRT";
-    case EfiVar::mok_list_x: return "MokListXRT";
+    case ya::EfiVar::pk: return "PK";
+    case ya::EfiVar::kek: return "KEK";
+    case ya::EfiVar::db: return "db";
+    case ya::EfiVar::dbx: return "dbx";
+    case ya::EfiVar::mok_list: return "MokListRT";
+    case ya::EfiVar::mok_list_x: return "MokListXRT";
     }
     return {};
 }
@@ -93,35 +91,45 @@ inline sc::Prop text_prop(const char* key, std::string value) {
 struct VariableResult {
     std::vector<cd::Item> items;
     std::vector<cd::SourceStatus> gaps;
+    bool answered = false; ///< the variable was read (ok) or is not there (absent): the source has an answer for it
     bool absent = false;
 };
 
-[[nodiscard]] inline VariableResult read_variable(const EfiReadFn& read, EfiVar var, const std::string& source_id) {
+[[nodiscard]] inline VariableResult read_variable(const EfiReadFn& read, ya::EfiVar var, const std::string& source_id) {
     VariableResult out;
-    const EfiRead got = read(var);
+    const ya::EfiVariableRead got = read(var);
+    // One switch over each enum and no default: a status added to either fails the compile, never reads as empty.
     switch (got.status) {
-    case EfiStatus::absent:
-        out.absent = true;
+    case ya::BoundedStatus::Completed:
         break;
-    case EfiStatus::permission_denied:
+    case ya::BoundedStatus::TimedOut:
+    case ya::BoundedStatus::Rejected:
+    case ya::BoundedStatus::Busy:
+    case ya::BoundedStatus::Abandoned:
+        out.gaps.push_back({"inaccessible", std::string(ya::bounded_cause(got.status))});
+        return out;
+    }
+    switch (got.variable) {
+    case ya::EfiVariableStatus::absent:
+        out.answered = out.absent = true;
+        break;
+    case ya::EfiVariableStatus::permission_denied:
         out.gaps.push_back({"inaccessible", "permission_denied"});
         break;
-    case EfiStatus::timed_out:
-        out.gaps.push_back({"partial", "deadline_exceeded"});
-        break;
-    case EfiStatus::too_large:
-        out.gaps.push_back({"partial", "format_unsupported"});
-        break;
-    case EfiStatus::not_efivarfs:
+    case ya::EfiVariableStatus::surface_unavailable:
         out.gaps.push_back({"inaccessible", "not_readable"});
         break;
-    case EfiStatus::unsupported:
+    case ya::EfiVariableStatus::failed:
+        out.gaps.push_back({"inaccessible", "read_failed"});
+        break;
+    case ya::EfiVariableStatus::too_large:
+        out.gaps.push_back({"partial", "walk_budget"});
+        break;
+    case ya::EfiVariableStatus::unsupported:
         out.gaps.push_back({"unsupported", "not_supported_here"});
         break;
-    case EfiStatus::io_error:
-        out.gaps.push_back({"partial", "read_failed"});
-        break;
-    case EfiStatus::ok: {
+    case ya::EfiVariableStatus::ok: {
+        out.answered = true;
         const sc::efi::SigLists lists = sc::efi::parse_signature_lists(got.data);
         if (!lists.ok || lists.unknown_lists != 0)
             out.gaps.push_back({"partial", "format_unsupported"});
@@ -169,7 +177,7 @@ struct VariableResult {
 
 /// One firmware source over `vars`, read in order. `read` is the injected reader of one variable; the source holds a
 /// copy of it. One call reads every variable and delivers every certificate from the resume index on in one chunk.
-[[nodiscard]] inline cd::Source firmware_source(std::string id, std::vector<EfiVar> vars, EfiReadFn read) {
+[[nodiscard]] inline cd::Source firmware_source(std::string id, std::vector<ya::EfiVar> vars, EfiReadFn read) {
     cd::Source s;
     s.id = id;
     s.kind = "firmware";
@@ -179,15 +187,23 @@ struct VariableResult {
         std::vector<cd::Item> items;
         std::vector<std::string> ids;
         bool all_absent = true;
-        for (const EfiVar var : vars) {
+        bool answered = false;
+        for (const ya::EfiVar var : vars) {
             detail::VariableResult v = detail::read_variable(read, var, id);
             all_absent = all_absent && v.absent;
+            answered = answered || v.answered;
             for (cd::SourceStatus& g : v.gaps)
                 cd::detail::push_unique(chunk.gaps, std::move(g));
             for (cd::Item& item : v.items) {
                 ids.push_back(item.id);
                 items.push_back(std::move(item));
             }
+        }
+        if (!answered && !chunk.gaps.empty()) { // no variable was read or absent: the source has no answer, and says why
+            chunk.ok = false;
+            chunk.failure = std::move(chunk.gaps.front()); // the first variable's state and reason
+            chunk.gaps.clear();
+            return chunk;
         }
         if (all_absent) // no firmware variable at all: the source is complete, and says why it is empty
             chunk.complete_reason = "absent";
@@ -204,8 +220,8 @@ struct VariableResult {
 /// The two sources of a leg that reads firmware variables (Linux).
 [[nodiscard]] inline std::vector<cd::Source> firmware_sources(EfiReadFn read) {
     std::vector<cd::Source> out;
-    out.push_back(firmware_source("firmware:secure_boot", {EfiVar::pk, EfiVar::kek, EfiVar::db, EfiVar::dbx}, read));
-    out.push_back(firmware_source("firmware:mok", {EfiVar::mok_list, EfiVar::mok_list_x}, std::move(read)));
+    out.push_back(firmware_source("firmware:secure_boot", {ya::EfiVar::pk, ya::EfiVar::kek, ya::EfiVar::db, ya::EfiVar::dbx}, read));
+    out.push_back(firmware_source("firmware:mok", {ya::EfiVar::mok_list, ya::EfiVar::mok_list_x}, std::move(read)));
     return out;
 }
 

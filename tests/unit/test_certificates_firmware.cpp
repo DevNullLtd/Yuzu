@@ -10,11 +10,15 @@
  *  - the `efi.variable` and `efi.owner` properties, the occurrence's store and discriminator: "rows for each variable".
  *  - a hash-only list giving no row and no gap: "hash-only dbx is complete with zero rows".
  *  - too_large, the framing's `ok` and its `capped` being gaps: "over-cap variable is partial".
+ *  - the one switch over BoundedStatus and the one over EfiVariableStatus (no default): "the coverage table".
+ *  - the third per-source outcome, a source that does not answer with its first variable's state and reason:
+ *    "unavailable firmware surface is never complete" and "the first variable's state and reason".
  *  - `unknown_lists` being a gap: "unknown signature list type is partial|format_unsupported".
  *  - the absent answer: "no efi directory is complete and absent" (a source reading every variable absent is complete
  *    with the reason `absent`; one absent variable among read ones is not).
- *  - each status's state and reason, and the default read failing closed: "every status that is not a read".
- *  - one unread variable not hiding the others': "one unread variable keeps the rest".
+ *  - each status's state and reason, and the default read failing closed: "the coverage table".
+ *  - one unread variable not hiding the others': "one unread variable makes the source partial and keeps the others'
+ *    rows".
  *  - the resume by index and object: "resume".
  *  - an over-bound object carrying no bytes: "over object bound".
  *  - the unsupported builders: "the unsupported builders".
@@ -34,9 +38,11 @@
 namespace fw = yuzu::certificates_firmware;
 namespace cd = yuzu::certificates_discover;
 namespace sc = yuzu::shared::cert;
-using fw::EfiRead;
-using fw::EfiStatus;
-using fw::EfiVar;
+namespace ya = yuzu::agent;
+using ya::BoundedStatus;
+using ya::EfiVar;
+using ya::EfiVariableRead;
+using ya::EfiVariableStatus;
 
 namespace {
 
@@ -83,19 +89,23 @@ void put32(Bytes& b, std::uint32_t v) {
     return list(kX509, entries);
 }
 
-[[nodiscard]] EfiRead ok(Bytes data) { return {EfiStatus::ok, std::move(data)}; }
-[[nodiscard]] EfiRead status(EfiStatus s) { return {s, {}}; }
+/// A completed call and the variable's own answer.
+[[nodiscard]] EfiVariableRead ok(Bytes data) { return {BoundedStatus::Completed, EfiVariableStatus::ok, std::move(data)}; }
+[[nodiscard]] EfiVariableRead status(EfiVariableStatus s) { return {BoundedStatus::Completed, s, {}}; }
+/// A call that did not complete: the variable's status means nothing.
+[[nodiscard]] EfiVariableRead call(BoundedStatus s) { return {s, EfiVariableStatus::failed, {}}; }
 
 constexpr std::array<EfiVar, 6> kAll = {EfiVar::pk, EfiVar::kek, EfiVar::db, EfiVar::dbx, EfiVar::mok_list, EfiVar::mok_list_x};
 
 /// The reader the sources are given: one answer per variable, and the order it was asked in. Every variable answers
 /// `absent` until a case says otherwise.
 struct Fake {
-    std::array<EfiRead, 6> answers{status(EfiStatus::absent), status(EfiStatus::absent), status(EfiStatus::absent),
-                                   status(EfiStatus::absent), status(EfiStatus::absent), status(EfiStatus::absent)};
+    std::array<EfiVariableRead, 6> answers{status(EfiVariableStatus::absent), status(EfiVariableStatus::absent),
+                                           status(EfiVariableStatus::absent), status(EfiVariableStatus::absent),
+                                           status(EfiVariableStatus::absent), status(EfiVariableStatus::absent)};
     std::vector<EfiVar> asked;
 
-    void set(EfiVar var, EfiRead r) { answers[static_cast<std::size_t>(var)] = std::move(r); }
+    void set(EfiVar var, EfiVariableRead r) { answers[static_cast<std::size_t>(var)] = std::move(r); }
     [[nodiscard]] fw::EfiReadFn reader() {
         return [this](EfiVar var) {
             asked.push_back(var);
@@ -205,13 +215,13 @@ TEST_CASE("firmware sources: hash-only dbx is complete with zero rows", "[cert][
 TEST_CASE("firmware sources: over-cap variable is partial", "[cert][firmware]") {
     Fake fake;
     SECTION("a variable the read refused as too large") {
-        fake.set(EfiVar::db, status(EfiStatus::too_large));
+        fake.set(EfiVar::db, status(EfiVariableStatus::too_large));
         const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
         CHECK(c.ok);
         CHECK(c.items.empty());
         REQUIRE(c.gaps.size() == 1);
         CHECK(c.gaps[0].state == "partial");
-        CHECK(c.gaps[0].reason == "format_unsupported");
+        CHECK(c.gaps[0].reason == "walk_budget");
     }
     SECTION("a variable of more certificates than the framing keeps") {
         std::vector<unsigned char> tags(sc::efi::kMaxSigListCerts + 1, 1);
@@ -268,20 +278,29 @@ TEST_CASE("firmware sources: no efi directory is complete and absent", "[cert][f
     CHECK(hash_only.complete_reason.empty());
 }
 
-TEST_CASE("firmware sources: every status that is not a read is a gap, never an empty success", "[cert][firmware]") {
+TEST_CASE("firmware sources: the coverage table, one row per status of a variable that is not read", "[cert][firmware]") {
     struct Row {
-        EfiStatus status;
+        EfiVariableRead answer;
         const char* state;
         const char* reason;
     };
-    for (const Row& row : {Row{EfiStatus::permission_denied, "inaccessible", "permission_denied"},
-                           Row{EfiStatus::timed_out, "partial", "deadline_exceeded"},
-                           Row{EfiStatus::too_large, "partial", "format_unsupported"},
-                           Row{EfiStatus::not_efivarfs, "inaccessible", "not_readable"},
-                           Row{EfiStatus::io_error, "partial", "read_failed"},
-                           Row{EfiStatus::unsupported, "unsupported", "not_supported_here"}}) {
-        Fake fake;
-        fake.set(EfiVar::db, status(row.status));
+    for (const Row& row : {
+             // a call that did not complete: inaccessible, with the cause agent core names for it
+             Row{call(BoundedStatus::TimedOut), "inaccessible", "deadline_exceeded"},
+             Row{call(BoundedStatus::Rejected), "inaccessible", "deadline_exceeded"},
+             Row{call(BoundedStatus::Busy), "inaccessible", "call_in_progress"},
+             Row{call(BoundedStatus::Abandoned), "inaccessible", "abandoned_call_pending"},
+             // a call that completed: the variable's own status
+             Row{status(EfiVariableStatus::permission_denied), "inaccessible", "permission_denied"},
+             Row{status(EfiVariableStatus::surface_unavailable), "inaccessible", "not_readable"},
+             Row{status(EfiVariableStatus::failed), "inaccessible", "read_failed"},
+             Row{status(EfiVariableStatus::too_large), "partial", "walk_budget"},
+             Row{status(EfiVariableStatus::unsupported), "unsupported", "not_supported_here"},
+             // a read that never answered at all (the default) is a missed deadline, not nothing
+             Row{EfiVariableRead{}, "inaccessible", "deadline_exceeded"},
+         }) {
+        Fake fake; // the other variables are absent: the source answers, and the one unread variable is its gap
+        fake.set(EfiVar::db, row.answer);
         const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
         INFO(row.state << "|" << row.reason);
         CHECK(c.ok);
@@ -292,28 +311,62 @@ TEST_CASE("firmware sources: every status that is not a read is a gap, never an 
         CHECK(c.complete_reason.empty());
         check_vocabulary(c);
     }
-
-    // a read that never answered at all (the default) is a missed deadline, not nothing
-    Fake fake;
-    fake.set(EfiVar::db, EfiRead{});
-    const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
-    REQUIRE(c.gaps.size() == 1);
-    CHECK(c.gaps[0].reason == "deadline_exceeded");
 }
 
-TEST_CASE("firmware sources: one unread variable keeps the rest, and the first gap is the one reported", "[cert][firmware]") {
+TEST_CASE("firmware sources: unavailable firmware surface is never complete", "[cert][firmware]") {
+    Fake fake;
+    for (const EfiVar var : kAll)
+        fake.set(var, status(EfiVariableStatus::surface_unavailable));
+    const auto sources = fw::firmware_sources(fake.reader());
+    REQUIRE(sources.size() == 2);
+    for (const cd::Source& s : sources) {
+        INFO(s.id);
+        const cd::Chunk c = read(s);
+        CHECK_FALSE(c.ok); // the source does not answer: not an empty success, not complete with no rows
+        CHECK(c.failure.state == "inaccessible");
+        CHECK(c.failure.reason == "not_readable");
+        CHECK(c.items.empty());
+        CHECK(c.gaps.empty());
+        CHECK(c.complete_reason.empty());
+    }
+}
+
+TEST_CASE("firmware sources: a source with no variable read or absent answers with its first variable's state and reason",
+          "[cert][firmware]") {
+    Fake fake;
+    fake.set(EfiVar::pk, status(EfiVariableStatus::permission_denied));
+    fake.set(EfiVar::kek, status(EfiVariableStatus::surface_unavailable));
+    fake.set(EfiVar::db, call(BoundedStatus::Busy));
+    fake.set(EfiVar::dbx, status(EfiVariableStatus::too_large));
+    const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
+    CHECK_FALSE(c.ok);
+    CHECK(c.failure.state == "inaccessible");
+    CHECK(c.failure.reason == "permission_denied");
+    CHECK(c.items.empty());
+    check_vocabulary(c);
+
+    // the first variable is not read, and one that is absent is an answer: the source answers, with the gap
+    fake.set(EfiVar::kek, status(EfiVariableStatus::absent));
+    const cd::Chunk partial = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
+    CHECK(partial.ok);
+    CHECK(partial.gaps.size() == 3);
+}
+
+TEST_CASE("firmware sources: one unread variable makes the source partial and keeps the others' rows", "[cert][firmware]") {
     Fake fake;
     fake.set(EfiVar::pk, ok(x509_variable({1})));
-    fake.set(EfiVar::kek, status(EfiStatus::permission_denied));
-    fake.set(EfiVar::db, status(EfiStatus::timed_out));
+    fake.set(EfiVar::kek, status(EfiVariableStatus::permission_denied));
+    fake.set(EfiVar::db, call(BoundedStatus::TimedOut));
     fake.set(EfiVar::dbx, ok(x509_variable({4})));
     const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
+    CHECK(c.ok);
     REQUIRE(c.items.size() == 2);
     CHECK(prop(c.items[0], "efi.variable") == "PK");
     CHECK(prop(c.items[1], "efi.variable") == "dbx");
     REQUIRE(c.gaps.size() == 2); // both are told; the driver's coverage row shows the first
     CHECK(c.gaps[0].reason == "permission_denied");
     CHECK(c.gaps[1].reason == "deadline_exceeded");
+    CHECK(c.complete_reason.empty());
     check_vocabulary(c);
 }
 

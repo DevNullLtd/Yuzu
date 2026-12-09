@@ -44,6 +44,7 @@ namespace cd = yuzu::certificates_discover;
 namespace sc = yuzu::shared::cert;
 namespace st = yuzu::shared::sealed_token;
 namespace fw = yuzu::certificates_firmware;
+namespace ya = yuzu::agent;
 
 namespace {
 
@@ -316,12 +317,12 @@ TEST_CASE("discover firmware: the kind is a source kind, selects the firmware so
     };
 
     SECTION("Linux: the variables are read, the TPM source says it is not read") {
-        const fw::EfiReadFn read = [&](fw::EfiVar var) {
-            if (var == fw::EfiVar::pk)
-                return fw::EfiRead{fw::EfiStatus::ok, x509_variable_of(pk_cert)};
-            if (var == fw::EfiVar::kek)
-                return fw::EfiRead{fw::EfiStatus::permission_denied, {}};
-            return fw::EfiRead{fw::EfiStatus::absent, {}};
+        const fw::EfiReadFn read = [&](ya::EfiVar var) {
+            if (var == ya::EfiVar::pk)
+                return ya::EfiVariableRead{ya::BoundedStatus::Completed, ya::EfiVariableStatus::ok, x509_variable_of(pk_cert)};
+            if (var == ya::EfiVar::kek)
+                return ya::EfiVariableRead{ya::BoundedStatus::Completed, ya::EfiVariableStatus::permission_denied, {}};
+            return ya::EfiVariableRead{ya::BoundedStatus::Completed, ya::EfiVariableStatus::absent, {}};
         };
         const auto make_plan = [&] {
             std::vector<cd::Source> plan;
