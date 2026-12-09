@@ -85,6 +85,7 @@ struct FakeFs {
     std::vector<std::string> lists;
     std::vector<std::size_t> caps; ///< the cap each listing was asked with
     bool ignore_read_cap{};        ///< a boundary that hands back a file whole, whatever cap it was asked with
+    bool reads_twice{};            ///< a boundary that read every file it delivered twice (a second read to compare)
     std::size_t delivered{};       ///< the bytes the reads handed back, summed
     std::size_t stops{};       ///< how many times `stop` was asked
     std::size_t stop_before{}; ///< n > 0: `stop` is true when it is asked before call n (n - 1 calls were made)
@@ -129,6 +130,7 @@ struct FakeFs {
             }
             r.bytes = it->second;
             delivered += r.bytes.size();
+            r.read_bytes = reads_twice ? 2 * r.bytes.size() : 0;
             return r;
         };
         out.list_dir = [this](std::string_view p, std::size_t cap) {
@@ -712,6 +714,45 @@ TEST_CASE("a store of small files is read up to 64 MiB, not 48 MiB [bound]", "[c
     CHECK(cut.state == "partial");
     CHECK(cut.reason == "walk_budget");
     CHECK(six.delivered <= cl::kMaxStoreMetaBytes);
+}
+
+TEST_CASE("a file read twice is charged for both reads, so the store stops sooner [bound]",
+          "[certificates][container_layers]") {
+    // five image configurations of 12 MiB all fit when each is read once (the test above); read twice, each is charged
+    // 24 MiB: the third read takes the store past its 64 MiB, and nothing is read after it
+    FakeFs f = docker_calls(5, 0);
+    f.reads_twice = true;
+    const std::string base = std::string{kDocker} + "/image/overlay2";
+    const std::size_t twelve_mib = std::size_t{12} << 20;
+    for (unsigned i = 0; i < 5; ++i)
+        f.file(base + "/imagedb/content/sha256/" + hex64(0x50000 + i), padded_config(twelve_mib));
+    const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(out.state == "partial");
+    CHECK(out.reason == "walk_budget");
+    CHECK(f.reads.size() == 4); // repositories.json and three configurations: the fourth finds no room
+    CHECK(f.delivered <= cl::kMaxStoreMetaBytes);
+}
+
+TEST_CASE("a file that changed between its two reads is partial store_changed_during_read and is not used [coverage]",
+          "[certificates][container_layers]") {
+    const std::string base = std::string{kDocker} + "/image/overlay2";
+    FakeFs control = docker_fixture();
+    const auto whole = cl::resolve_layers(control.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    REQUIRE(whole.state == "complete");
+    FakeFs f = docker_fixture(); // image A's configuration differs between its two reads: the layer only A lists goes missing
+    f.read_state[base + "/imagedb/content/sha256/" + kImgA] = cl::ReadState::changed;
+    const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(out.state == "partial");
+    CHECK(out.reason == "store_changed_during_read");
+    CHECK(out.more.empty());
+    CHECK(by_layer(out, kDiffA) == nullptr);
+    CHECK(by_layer(out, kDiffB) != nullptr);
+    // a metadata directory is never answered `changed`: a header that is handed it reads it as a failed listing
+    FakeFs listing = docker_fixture();
+    listing.list_state[base + "/layerdb/sha256"] = cl::ReadState::changed;
+    const auto failed = cl::resolve_layers(listing.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(failed.state == "partial");
+    CHECK(failed.reason == "read_failed");
 }
 
 TEST_CASE("a boundary that hands back a file past the cap it was asked for has it dropped unread [bound]",

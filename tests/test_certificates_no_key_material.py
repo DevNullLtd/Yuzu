@@ -641,6 +641,30 @@ def range_blob_findings(name: str, src: str) -> list[str]:
     return out
 
 
+LAYER_READS_FILE = "certificates_scan.hpp"
+
+
+def layer_read_wipe_findings(name: str, src: str) -> list[str]:
+    """ADR-3010 D10f and D10c: layer_store_fs.read_small reads a metadata file once and, when it came from more than
+    one chunk call, a second time to compare. Each of the two results (`read`, `again`) is followed, as the very next
+    statement, by its WipeOnExit guard, so a stop, a change or a throw between the reads leaves nothing unwiped. The
+    text is the pin: no test can read a local after the function returns."""
+    if name != LAYER_READS_FILE:
+        return []
+    ident = lexh.lex(src, keep_strings=False)
+    decls = list(re.finditer(r"\brd::ReadResult\s+(\w+)\s*=", ident))
+    out = []
+    if sorted(m.group(1) for m in decls) != ["again", "read"]:
+        out.append(f"{name}: expected the two read results `read` and `again` in layer_store_fs, found "
+                   f"{[m.group(1) for m in decls]} (update this gate)")
+    for m in decls:
+        rest = ident[_statement_end(ident, m.end()):].lstrip()
+        if not re.match(rf"const\s+(?:cd::)?WipeOnExit\s+\w+\s*\{{\s*{m.group(1)}\.bytes\s*\}}\s*;", rest):
+            out.append(f"{name}: the layer read result `{m.group(1)}` is not followed, as the next statement, by its "
+                       "WipeOnExit guard (a cut or a throw before the guard leaves the metadata unwiped)")
+    return out
+
+
 PROFILE_SCAN_FILE = "certificates_scan.hpp"
 PARSE_PROFILE_FILE = re.compile(r"\bparse_profile_file\s*\([^)]*\)\s*\{")
 WIPE_PROFILE_STRUCT = re.compile(r"\bstruct\s+WipeProfileOnExit\s*\{")
@@ -930,6 +954,7 @@ def scan() -> list[str]:
         out.extend(walk_file_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(read_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(range_blob_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(layer_read_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(profile_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(shell_pace_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(wiring_findings(path.name, path.read_text(encoding="utf-8")))
@@ -1629,6 +1654,36 @@ def self_check() -> list[str]:
     for bad in blob_bad:
         if not range_blob_findings(DISCOVER_FILE, bad):
             errs.append(f"self-check: did not flag mutated range buffers: {bad!r}")
+    # the layer metadata reads: each of the two results is followed, as the next statement, by its guard
+    layer_good = (
+        "inline layers::StoreFs layer_store_fs(const cd::FileLeg& leg, std::function<bool()> stop) {\n"
+        "  fs.read_small = [leg](std::string_view path, std::size_t cap) {\n"
+        "    cd::rd::ReadResult read = read_whole();\n"
+        "    const cd::WipeOnExit wipe{read.bytes};\n"
+        "    if (chunk_calls > 1) {\n"
+        "      cd::rd::ReadResult again = read_whole();\n"
+        "      const cd::WipeOnExit wipe_again{again.bytes};\n"
+        "    }\n"
+        "  };\n"
+        "}\n")
+    if layer_read_wipe_findings(LAYER_READS_FILE, layer_good):
+        errs.append(f"self-check: flagged the good layer read guards: {layer_read_wipe_findings(LAYER_READS_FILE, layer_good)}")
+    if layer_read_wipe_findings("elsewhere.hpp", "int x;\n"):
+        errs.append("self-check: applied the layer read rule to another file")
+    layer_bad = (
+        layer_good.replace("      const cd::WipeOnExit wipe_again{again.bytes};\n", ""),                      # the second guard gone
+        layer_good.replace("    const cd::WipeOnExit wipe{read.bytes};\n", ""),                               # the first guard gone
+        layer_good.replace("      const cd::WipeOnExit wipe_again{again.bytes};\n",
+                           "      // const cd::WipeOnExit wipe_again{again.bytes};\n"),                       # a comment only
+        layer_good.replace("      const cd::WipeOnExit wipe_again{again.bytes};\n",
+                           "      if (again.stop == 1) return out;\n      const cd::WipeOnExit wipe_again{again.bytes};\n"),  # a return between
+        layer_good.replace("wipe_again{again.bytes}", "wipe_again{read.bytes}"),                              # a guard of the other buffer
+        layer_good.replace("      cd::rd::ReadResult again = read_whole();\n      const cd::WipeOnExit wipe_again{again.bytes};\n", ""),  # the second read gone
+        layer_good + "  cd::rd::ReadResult third = read_whole();\n",                                         # a third, unguarded read
+    )
+    for bad in layer_bad:
+        if not layer_read_wipe_findings(LAYER_READS_FILE, bad):
+            errs.append(f"self-check: did not flag mutated layer read guards: {bad!r}")
     # a profile's plaintext: the property list a signed profile unwraps to and the parsed payloads are owned by a guard as
     # the next statement, and the payload guard's destructor cleanses each buffer to its size
     profile_good = ("struct WipeProfileOnExit {\n"

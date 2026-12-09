@@ -1096,40 +1096,79 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
 /// from its listing, and the owner and link count handed back are those of the read or listing that delivered the data,
 /// never of a separate lookup by path. `stop` is asked before every call by the header and between the chunks of a read.
 /// A read of `cap` bytes asks for one more: a file longer than its cap is delivered as `over` with no byte of it.
+/// Every chunk call opens the file again by path, so only the bytes of one call rest on one handle (ADR-3010 D10f): a
+/// file assembled from more than one chunk call is read a second time and compared byte for byte, in the order
+/// file_reader classifies its own second read (the first read before the second, the second before the compare), and a
+/// difference is `changed`: nothing of the file is delivered.
 [[nodiscard]] inline layers::StoreFs layer_store_fs(const cd::FileLeg& leg, std::function<bool()> stop) {
     layers::StoreFs fs;
     fs.stop = stop;
     fs.read_small = [leg, stop = std::move(stop)](std::string_view path, std::size_t cap) {
         layers::ReadSmall out;
         const std::string file(path);
-        cd::rd::ReadBudget budget;
-        budget.max_bytes = cap + 1; // one byte past the cap says the file is over it
-        budget.chunk_bytes = cd::kFileChunkBytes;
-        budget.deadline = leg.now() + cd::kFileReadDeadline;
-        cd::rd::ReadResult read = cd::rd::read_bounded(
-            [&](std::uint64_t offset, std::size_t n) { return leg.read_chunk(file, offset, n); }, 0, budget, leg.now, stop);
+        std::size_t chunk_calls = 0; // chunk calls that delivered bytes
+        const auto read_whole = [&] {
+            cd::rd::ReadBudget budget;
+            budget.max_bytes = cap + 1; // one byte past the cap says the file is over it
+            budget.chunk_bytes = cd::kFileChunkBytes;
+            budget.deadline = leg.now() + cd::kFileReadDeadline;
+            return cd::rd::read_bounded(
+                [&](std::uint64_t offset, std::size_t n) {
+                    cd::rd::Chunk c = leg.read_chunk(file, offset, n);
+                    if (c.status == cd::rd::ReadStatus::ok && !c.bytes.empty())
+                        ++chunk_calls;
+                    return c;
+                },
+                0, budget, leg.now, stop);
+        };
+        cd::rd::ReadResult read = read_whole();
         const cd::WipeOnExit wipe{read.bytes};
+        out.read_bytes = read.bytes.size();
         switch (read.stop) {
         case cd::rd::ReadStop::complete:
-        case cd::rd::ReadStop::budget_bytes:
-            out.state = layers::ReadState::ok;
-            if (read.bytes.size() > cap) { // over: the bytes stay in `read`, which the guard wipes
-                out.over = true;
-                break;
-            }
-            out.bytes = std::move(read.bytes);
-            if (read.stamp) {
-                out.owner = read.stamp->owner;
-                out.links = read.stamp->links;
-            }
-            break;
+        case cd::rd::ReadStop::budget_bytes: break;
         case cd::rd::ReadStop::failed:
             out.state = read.status == cd::rd::ReadStatus::not_found           ? layers::ReadState::absent
                         : read.status == cd::rd::ReadStatus::permission_denied ? layers::ReadState::permission_denied
                                                                                 : layers::ReadState::failed;
-            break;
+            return out;
         case cd::rd::ReadStop::stopped:
-        case cd::rd::ReadStop::budget_time: out.state = layers::ReadState::stopped; break; // cut: the header ends the resolve
+        case cd::rd::ReadStop::budget_time: out.state = layers::ReadState::stopped; return out; // cut: the header ends the resolve
+        }
+        out.state = layers::ReadState::ok;
+        if (read.bytes.size() > cap) { // over: the bytes stay in `read`, which the guard wipes; none is delivered or compared
+            out.over = true;
+            return out;
+        }
+        if (chunk_calls > 1) {
+            chunk_calls = 0;
+            cd::rd::ReadResult again = read_whole();
+            const cd::WipeOnExit wipe_again{again.bytes};
+            out.read_bytes += again.bytes.size();
+            // The second read is classified BEFORE its content is compared: one that failed (a file gone or no longer a
+            // regular file is a change) or was cut is that, never a content change.
+            switch (again.stop) {
+            case cd::rd::ReadStop::complete:
+            case cd::rd::ReadStop::budget_bytes: break;
+            case cd::rd::ReadStop::failed:
+                out.state = again.status == cd::rd::ReadStatus::permission_denied ? layers::ReadState::permission_denied
+                            : (again.status == cd::rd::ReadStatus::not_found || again.status == cd::rd::ReadStatus::link ||
+                               again.status == cd::rd::ReadStatus::not_regular || again.status == cd::rd::ReadStatus::changed)
+                                ? layers::ReadState::changed
+                                : layers::ReadState::failed;
+                return out;
+            case cd::rd::ReadStop::stopped:
+            case cd::rd::ReadStop::budget_time: out.state = layers::ReadState::stopped; return out;
+            }
+            if (again.stop != read.stop || again.bytes != read.bytes) { // both buffers are in memory: compared as they are
+                out.state = layers::ReadState::changed;
+                return out;
+            }
+        }
+        out.bytes = std::move(read.bytes);
+        if (read.stamp) {
+            out.owner = read.stamp->owner;
+            out.links = read.stamp->links;
         }
         return out;
     };

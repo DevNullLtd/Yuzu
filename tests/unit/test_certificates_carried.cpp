@@ -1969,6 +1969,141 @@ TEST_CASE("carried layers: a metadata read the stop cuts is delivered as stopped
     CHECK(whole.bytes == tree.files[file]);
 }
 
+TEST_CASE("carried layers: a metadata file of several chunk calls is read twice and compared (ADR-3010 D10f)",
+          "[certificates_carried][layers]") {
+    const std::string file = "/var/lib/docker/image/overlay2/repositories.json";
+    const std::string body = "{\"Repositories\":{}}" + std::string(cd::kFileChunkBytes + cd::kFileChunkBytes / 2, ' ');
+    const auto make = [&](Tree& tree, std::function<bool()> stop = [] { return false; }) {
+        as_root(tree);
+        tree.files[file] = body;
+        return scan::layer_store_fs(tree.leg(), std::move(stop));
+    };
+    SECTION("the control: nothing moved, so the bytes are delivered after two reads") {
+        Tree tree;
+        const layers::StoreFs fs = make(tree);
+        const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes);
+        CHECK(read.state == layers::ReadState::ok);
+        CHECK(read.bytes == body);
+        CHECK(tree.reads_of(file) == 4); // two chunk calls per read, two reads
+        CHECK(read.read_bytes == 2 * body.size()); // the store is charged for both
+    }
+    SECTION("a file of one chunk call is read once") {
+        Tree tree;
+        as_root(tree);
+        tree.files[file] = "{\"Repositories\":{}}";
+        const layers::StoreFs fs = scan::layer_store_fs(tree.leg(), [] { return false; });
+        const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes);
+        CHECK(read.state == layers::ReadState::ok);
+        CHECK(tree.reads_of(file) == 1);
+        CHECK(read.read_bytes == read.bytes.size());
+    }
+    SECTION("a byte the stamps do not show differing the second time is changed, and nothing is delivered") {
+        Tree tree;
+        const layers::StoreFs fs = make(tree);
+        tree.change = [](std::uint64_t offset, std::size_t before, std::string& bytes, cd::rd::FileStamp&) {
+            if (offset == 0 && before == 1) // the second read's first chunk: same size and times, one byte spliced
+                bytes[3] = 'X';
+        };
+        const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes);
+        CHECK(read.state == layers::ReadState::changed);
+        CHECK(read.bytes.empty());
+        CHECK(read.read_bytes == 2 * body.size());
+    }
+    SECTION("a splice in the second read's last chunk is changed too") {
+        Tree tree;
+        const layers::StoreFs fs = make(tree);
+        tree.change = [](std::uint64_t offset, std::size_t before, std::string& bytes, cd::rd::FileStamp&) {
+            if (offset != 0 && before == 1)
+                bytes.back() = 'X';
+        };
+        CHECK(fs.read_small(file, layers::kMaxReadBytes).state == layers::ReadState::changed);
+    }
+    SECTION("a second read that finds the file gone or not a file is changed") {
+        for (const auto status : {cd::rd::ReadStatus::not_found, cd::rd::ReadStatus::link, cd::rd::ReadStatus::not_regular,
+                                  cd::rd::ReadStatus::changed}) {
+            Tree tree;
+            const layers::StoreFs fs = make(tree);
+            tree.fail = [status](std::uint64_t offset, std::size_t before) -> std::optional<cd::rd::ReadStatus> {
+                return offset == 0 && before == 1 ? std::optional{status} : std::nullopt;
+            };
+            CHECK(fs.read_small(file, layers::kMaxReadBytes).state == layers::ReadState::changed);
+        }
+    }
+    SECTION("a second read that is refused or fails is that, never a change") {
+        Tree tree;
+        const layers::StoreFs fs = make(tree);
+        auto answer = cd::rd::ReadStatus::permission_denied;
+        tree.fail = [&answer](std::uint64_t offset, std::size_t before) -> std::optional<cd::rd::ReadStatus> {
+            return offset == 0 && before == 1 ? std::optional{answer} : std::nullopt;
+        };
+        CHECK(fs.read_small(file, layers::kMaxReadBytes).state == layers::ReadState::permission_denied);
+        tree.per_offset.clear();
+        answer = cd::rd::ReadStatus::io;
+        CHECK(fs.read_small(file, layers::kMaxReadBytes).state == layers::ReadState::failed);
+    }
+    SECTION("a second read the stop cuts is stopped, never a change") {
+        Tree tree;
+        bool cut = false;
+        const layers::StoreFs fs = make(tree, [&cut] { return cut; });
+        tree.change = [&cut](std::uint64_t offset, std::size_t before, std::string& bytes, cd::rd::FileStamp&) {
+            if (offset == 0 && before == 1) {
+                bytes[3] = 'X'; // it would differ, but the read is cut before it can be compared
+                cut = true;
+            }
+        };
+        const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes);
+        CHECK(read.state == layers::ReadState::stopped);
+        CHECK(read.bytes.empty());
+    }
+    SECTION("a first read that fails or is cut is classified before any second read") {
+        Tree tree;
+        const layers::StoreFs fs = make(tree);
+        tree.fail = [](std::uint64_t offset, std::size_t) -> std::optional<cd::rd::ReadStatus> {
+            return offset != 0 ? std::optional{cd::rd::ReadStatus::io} : std::nullopt; // the second chunk of the first read
+        };
+        CHECK(fs.read_small(file, layers::kMaxReadBytes).state == layers::ReadState::failed);
+        CHECK(tree.reads_at(0) == 1); // no second read was made
+    }
+    SECTION("a file over its cap is dropped after one read: nothing is delivered, so nothing is compared") {
+        Tree tree;
+        const layers::StoreFs fs = make(tree);
+        const layers::ReadSmall read = fs.read_small(file, 1024);
+        CHECK(read.state == layers::ReadState::ok);
+        CHECK(read.over);
+        CHECK(read.bytes.empty());
+        CHECK(tree.reads_of(file) == 1);
+    }
+}
+
+TEST_CASE("carried layers: a metadata file that changed between its two reads is partial store_changed_during_read, and unused",
+          "[certificates_carried][layers]") {
+    Tree tree;
+    as_root(tree);
+    docker_image(tree, 1, {{"etc/ssl/c.pem", layer_pem()}});
+    const std::string file = kDockerRoot + "/image/overlay2/repositories.json";
+    tree.files[file] = "{\"Repositories\":{\"app\":{\"app:1\":\"sha256:" + d_image(1) + "\"}}}" +
+                       std::string(cd::kFileChunkBytes + 1, ' ');
+    const Walked control = walk_store(tree);
+    CHECK(control.gaps.empty());
+    REQUIRE_FALSE(control.items.empty());
+    CHECK(control.items.front().occ.props.end() !=
+          std::ranges::find_if(control.items.front().occ.props, [](const auto& p) { return p.key == "image.name"; }));
+    // the one file of more than a chunk: its first chunk is the only full-size chunk at offset 0, once per read
+    std::size_t first_chunks = 0;
+    tree.change = [&first_chunks](std::uint64_t offset, std::size_t, std::string& bytes, cd::rd::FileStamp&) {
+        if (offset == 0 && bytes.size() == cd::kFileChunkBytes && ++first_chunks == 2)
+            bytes[2] = 'Z'; // the second read of the file, one byte spliced, the stamps unchanged
+    };
+    const Walked changed = walk_store(tree);
+    CHECK(first_chunks >= 2);
+    CHECK(std::ranges::any_of(changed.gaps, [](const cd::SourceStatus& g) {
+        return g.state == "partial" && g.reason == "store_changed_during_read";
+    }));
+    // the file is not used: no tag reaches a layer, and the layers the rest of the metadata names are still read
+    for (const cd::Item& item : changed.items)
+        CHECK(std::ranges::none_of(item.occ.props, [](const auto& p) { return p.key == "image.name"; }));
+}
+
 TEST_CASE("carried layers: a resolve that spends its time budget moves nowhere, and the engine says so",
           "[certificates_carried][layers]") {
     Tree tree;

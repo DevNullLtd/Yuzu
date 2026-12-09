@@ -25,7 +25,8 @@
 // (permission_denied) and the roots resolved from the rest are kept. Metadata that does not parse, holds a malformed
 // entry, a member of the wrong type, an id that layers.json lists twice or names an unreadable layer is partial
 // (format_unsupported); a read that failed
-// is partial (read_failed); a refused owner or link count is partial (owner_or_link_refused) when it is metadata and
+// is partial (read_failed); a file that differed between its two reads is partial (store_changed_during_read) and is
+// not used; a refused owner or link count is partial (owner_or_link_refused) when it is metadata and
 // inaccessible when it is the store root or the layer directory; a bound reached is partial (walk_budget). When
 // several reasons apply, `state` and `reason` hold the first one met and `more` holds every further pair, each once,
 // so the wiring can report each as a gap.
@@ -39,6 +40,8 @@
 // calls and kMaxStoreMetaBytes bytes, each checked before the call it bounds. A read is asked for at most
 // kMaxReadBytes, the boundary's largest file, or for the room the store has left under kMaxStoreMetaBytes when that is
 // less, so the bytes delivered never pass the bound; a file longer than its cap is dropped unread and charged that cap.
+// A file the boundary assembled from more than one chunk call is read a second time and compared (ADR-3010 D10f), and
+// the store is charged for both reads, so the bytes read can pass the bound by at most the last read.
 // Every listing is asked for kListCap names; a cut listing is a gap. At most
 // kMaxLayersPerStore roots are kept, the lowest keys of what the bounds let the walk collect. Reaching a bound keeps
 // the roots resolved from complete metadata. `stop` is asked before every call, and a read it cuts (ReadState::stopped)
@@ -79,14 +82,17 @@ inline constexpr std::size_t kListCap = 4'096;                           ///< na
 inline constexpr int kMaxJsonDepth = 16;
 inline constexpr std::size_t kMaxNameBytes = 256;
 
-/// `stopped`: the action's stop (or the resolve's time budget) cut the read; only `read_small` answers it.
-enum class ReadState { ok, absent, permission_denied, failed, stopped };
+/// `stopped`: the action's stop (or the resolve's time budget) cut the read; `changed`: a file assembled from more than
+/// one chunk call read differently the second time (or was gone, or no longer a file); only `read_small` answers either.
+enum class ReadState { ok, absent, permission_denied, failed, stopped, changed };
 
 /// A whole small regular file. `owner` and `links` are the stamp of the read that delivered `bytes`; an unknown value
-/// is nullopt. `over`: the file is longer than the cap it was asked for, and no byte of it is delivered.
+/// is nullopt. `over`: the file is longer than the cap it was asked for, and no byte of it is delivered. `read_bytes`:
+/// every byte the boundary read from the store for this call, a second read counted; the store is charged at least that.
 struct ReadSmall {
     ReadState state{ReadState::failed};
     bool over{};
+    std::size_t read_bytes{};
     std::string bytes;
     std::optional<std::uint64_t> owner;
     std::optional<std::uint64_t> links;
@@ -349,7 +355,8 @@ private:
         case ReadState::absent: return answer("partial", "format_unsupported"); // not a store of this driver
         case ReadState::permission_denied: return answer("partial", "permission_denied");
         case ReadState::failed:
-        case ReadState::stopped: return answer("partial", "read_failed");
+        case ReadState::stopped:
+        case ReadState::changed: return answer("partial", "read_failed");
         }
         if (!root_owned(dir.owner))
             return answer("inaccessible", "owner_or_link_refused");
@@ -408,6 +415,8 @@ private:
         const std::size_t cap = (std::min)(kMaxReadBytes, kMaxStoreMetaBytes - bytes_);
         ReadSmall rs = fs_.read_small(path_of(rel), cap);
         const cd::WipeOnExit wipe{rs.bytes};
+        // what the store is charged: every byte the boundary read for this call (a file of several chunks is read twice)
+        const std::size_t read = (std::max)(rs.read_bytes, rs.bytes.size());
         switch (rs.state) {
         case ReadState::ok:
             if (rs.over || rs.bytes.size() > cap) { // longer than its cap (or a boundary past it): dropped unread
@@ -416,7 +425,7 @@ private:
                 spent_ = spent_ || bytes_ >= kMaxStoreMetaBytes; // the cap was the room left: no more is read
                 return Got::unusable;
             }
-            bytes_ += rs.bytes.size();
+            bytes_ += read;
             if (!root_owned(rs.owner) || !single_link(rs.links)) {
                 note("owner_or_link_refused");
                 return Got::unusable;
@@ -429,6 +438,10 @@ private:
             return Got::absent;
         case ReadState::permission_denied: note("permission_denied"); return Got::unusable;
         case ReadState::failed: note("read_failed"); return Got::unusable;
+        case ReadState::changed: // the second read differed from the first: nothing of the file is used
+            bytes_ += read;
+            note("store_changed_during_read");
+            return Got::unusable;
         case ReadState::stopped: // the stop cut the read: the resolve is interrupted, and no reason is noted for it
             interrupted_ = true;
             return Got::unusable;
@@ -482,7 +495,8 @@ private:
             return std::nullopt;
         case ReadState::permission_denied: note("permission_denied"); return std::nullopt;
         case ReadState::failed:
-        case ReadState::stopped: note("read_failed"); return std::nullopt;
+        case ReadState::stopped:
+        case ReadState::changed: note("read_failed"); return std::nullopt;
         }
         return std::nullopt;
     }
