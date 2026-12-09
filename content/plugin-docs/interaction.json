@@ -1589,7 +1589,8 @@
     ],
     "changelog": [
       "changelog.d/3211-interaction-user-session-bridge.added.md",
-      "changelog.d/3211-interaction-user-session-bridge.changed.md"
+      "changelog.d/3211-interaction-user-session-bridge.changed.md",
+      "changelog.d/9345-interaction-set-dnd-one-value.fixed.md"
     ],
     "definitions": [
       "content/definitions/interaction.yaml"
