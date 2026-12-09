@@ -5431,7 +5431,7 @@ estimate and not a measurement). The later edits (the quiet-window bound constan
 the fails-on-unfixed property is reasoned from the code, not run. The 60 s timeout is twelve times the measured 5 s and
 four times the 15 s estimate, so inside the 50 percent budget rule on both figures and unchanged by the fourth case, but
 it is not a guarantee. The cases' own deadlines (30 s to arm, up to 10 s of settling in each of the 257 and 256 cases,
-and for the 500 case 10 + 5 + 10 s per nudge, 80 s with its arming) can add up to more than 60 s, so a pathologically
+and for the 500 case 10 + 5 + 10 s per nudge attempt, with one retry of a nudge whose delta is exactly 1, 130 s with its arming) can add up to more than 60 s, so a pathologically
 slow runner can hit the meson timeout before a named check fails. The scratch tree of the killed process is then leaked
 (no janitor covers the `SparkB1_*` keys). The entry is parallel: the cases run with the periodic path verification off,
 so the ancestor event chain is off too and key churn elsewhere under `HKCU\Software` cannot wake

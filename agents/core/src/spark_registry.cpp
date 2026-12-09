@@ -395,10 +395,14 @@ constexpr std::size_t kRetiringCap = 256;
 /// yields (not N x D per pass - Astra correction). A yielding pass that made
 /// progress (visited at least one watch) re-nudges itself only while the visits
 /// counted since the wake's first pass are fewer than the watches present
-/// (#10013), so every watch is visited at least once per wake. The pass loop
-/// wraps, so a watch can be visited twice in one wake (at N=300 the second pass
-/// can run 256 visits). It used to re-nudge unconditionally, which never slept
-/// above 256 watches.
+/// (#10013). The count is of visits against the live watch count, so for a
+/// stable watch set every watch is visited at least once per wake. A watch
+/// erased between passes can end a rotation early (the count includes visits to
+/// watches since erased); an owed watch is then picked up by the next wake from
+/// next_wake_locked(), and an inserted watch starts Pending and wakes within one
+/// sweep cadence. The pass loop wraps, so a watch can be visited twice in one
+/// wake (at N=300 the second pass can run 256 visits). It used to re-nudge
+/// unconditionally, which never slept above 256 watches.
 constexpr std::size_t kSweepMaxItems = 256;
 constexpr std::chrono::milliseconds kSweepTimeBudget{5};
 /// Consecutive failed sweeper passes after which the mechanism reports itself
@@ -4419,12 +4423,17 @@ private:
                 // incomplete (#10013; before, the nudge was unconditional and the sweeper never
                 // slept above 256 watches). One wake earns one rotation: sweeper_main() starts a
                 // new rotation on any wake that is not a continuation, and this site continues
-                // it until the visits counted since the wake began reach the watches present,
-                // so every watch is visited at least once per wake (a single pass does exactly
-                // that at 256 watches or fewer, unless the 5 ms budget truncates it). The loop
-                // above wraps, so above 256 watches a watch can be visited twice in one wake (at
-                // N=300 the second pass runs 256 visits, 212 of them repeats), and a wake takes at
-                // least ceil(N/256) back-to-back passes. NOTE (#8848, plan D12): nothing here
+                // it until the visits counted since the wake began reach the watches present.
+                // For a stable watch set that visits every watch at least once per wake (a
+                // single pass does exactly that at 256 watches or fewer, unless the 5 ms budget
+                // truncates it). A watch erased between passes (under mu_, which the sweeper
+                // releases around run_off_lock) can end the rotation early, because the count
+                // includes visits to watches since erased; owed work is not lost, since the
+                // next wake comes from next_wake_locked() (a Pending watch, including a new
+                // one, wakes within a sweep cadence). The loop above wraps, so above 256
+                // watches a watch can be visited twice in one wake (at N=300 the second pass
+                // runs 256 visits, 212 of them repeats), and a wake takes at least ceil(N/256)
+                // back-to-back passes. NOTE (#8848, plan D12): nothing here
                 // or in the wait below rate-limits commits or re-arms; the only enforced bounds
                 // are the admission backoff (a refused launch, or a commit whose confirming read
                 // failed to confirm; an accepted commit takes none) and, for event verifications,

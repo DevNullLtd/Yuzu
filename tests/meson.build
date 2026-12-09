@@ -1583,8 +1583,9 @@ endif
 # runs), on the test code of 505a539b90, BEFORE the RAII ScratchRegTree and the `passes > pre` guard
 # were added. The fourth case (a nudge earns a full rotation at 500 watches) was added after that
 # run and its duration is unmeasured: expected a few seconds (arming 500 keys, then four settle
-# windows of at least 0.5 s each, two around each of its two nudges), so the entry should take under
-# 15 s, which is an estimate and not a measurement. The later edits (the quiet-window bound
+# windows of at least 0.5 s each, two around each of its two nudges, and two more for a retry
+# when a nudge earns exactly one pass), so the entry should take under 15 s, which is an
+# estimate and not a measurement. The later edits (the quiet-window bound
 # constant, the 60 s timeout below, the removal of is_parallel: false and the fourth case) were
 # authored on Linux and were never compiled or run on Windows either. The fails-on-unfixed property
 # is reasoned from the code, not run. timeout is 60 s, which is twelve times the measured 5 s and
@@ -1592,8 +1593,8 @@ endif
 # (docs/testing/unit-test-conventions.md) on both figures, and unchanged by the fourth case. It is
 # not tighter on purpose, and it is not a guarantee: the cases' own deadlines add up to more than 60
 # s in the worst case (30 s to arm, then up to 10 s of settling in each of the 257 and 256 cases;
-# the 500 case alone allows 30 s to arm and, per nudge, 10 + 5 + 10 s of settling and waiting, 80 s
-# in all), so on a pathologically slow runner meson can kill the process before a named CHECK fails,
+# the 500 case alone allows 30 s to arm and, per nudge attempt, 10 + 5 + 10 s of settling and
+# waiting, and a nudge whose delta is exactly 1 is repeated once, so 130 s in all), so on a pathologically slow runner meson can kill the process before a named CHECK fails,
 # and the scratch tree of a killed process is leaked (no janitor covers the `SparkB1_*` keys under
 # HKCU\Software\Yuzu).
 #

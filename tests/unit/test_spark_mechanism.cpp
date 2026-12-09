@@ -37584,10 +37584,13 @@ TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this p
 //
 // Before the fix a pass that stopped at kSweepMaxItems (256) watches re-nudged itself whether or
 // not any watch was due, so with 257 or more watches the sweeper never slept (about 56,000 passes
-// a second on an idle agent). The fix: one wake earns one rotation (every watch present is
-// visited at least once per wake; the pass loop wraps, so above 256 watches a watch can be
-// visited twice in one wake), then the sweeper sleeps on next_wake_locked(); a pass that made no
-// progress does not continue.
+// a second on an idle agent). The fix: one wake earns one rotation (the visits counted since the
+// wake are compared with the live watch count, so for a stable watch set every watch is visited
+// at least once per wake; a watch erased between passes can end a rotation early, and owed work
+// is then picked up by the next wake from next_wake_locked(); the pass loop wraps, so above 256
+// watches a watch can be visited twice in one wake), then the sweeper sleeps on
+// next_wake_locked(); a pass that made no progress does not continue. The cases below use a
+// stable watch set.
 //
 // These cases are hidden (`[.]`) and run only through the dedicated Windows-only entry
 // 'agent spark registry sweeper scale (#10013)' in tests/meson.build, selected by [10013]: arming
@@ -37826,9 +37829,26 @@ TEST_CASE("Registry sweeper (real mechanism): one nudge earns a full rotation ab
     // a continuation. Expected passes per nudge at N=500: pass 1 makes 256 visits (256 < 500, so
     // it continues), pass 2 makes 256 more (512 >= 500, so it stops): exactly 2. The bound is
     // [2, 4]: one stray wake is a full rotation of its own (two more passes), and a loaded
-    // runner that spends the 5 ms budget early adds a pass; a third stray wake is not tolerated.
-    // The second nudge repeats the check as a second, independent observation: it guards the
-    // shape where the first rotation works but leaves state behind that suppresses the next one.
+    // runner that spends the 5 ms budget early can add a pass when the pass had made progress;
+    // a third stray wake is not tolerated. The second nudge repeats the check as a second,
+    // independent observation: it guards the shape where the first rotation works but leaves
+    // state behind that suppresses the next one.
+    //
+    // One bounded retry (found by the external adversarial review, 2026-12-09). The pass clock
+    // starts in sweep_locked() before the reserves and the test hook, so a scheduler stall of
+    // more than 5 ms before the first visit of the FIRST pass spends the budget with nothing
+    // processed. That pass makes no progress, does not continue, and the nudge earns one pass:
+    // delta 1 on correct code. A nudge whose delta is exactly 1 is therefore repeated ONCE
+    // (settle, count, nudge, wait, settle, delta) and the retry's delta is the one checked
+    // against [2, 4]. Mutant M-a (never continues) gives delta 1 on BOTH attempts, because
+    // no pass ever continues, so it still fails the lower bound. M-e (the count only grows)
+    // gives delta 1 on the retry too: the first nudge only raised the count. M-f, M-c and the
+    // original spin fail in a settle, which is a REQUIRE before any delta exists, and the
+    // other mutants are decided by cases 1 to 3. Cost: the retry widens the M-a plus stray wake
+    // residual slightly, from one stray wake needed in a nudge window to one in EITHER of that
+    // nudge's two windows (one extra chance per nudge); it is still unlikely, and it is
+    // disclosed in gap (d) of docs/spark-flip-gate.md. A correct sweeper stalled in both
+    // attempts still fails, which is rarer than one stall and loud.
     //
     // Mutants, REASONED FROM THE CODE and NOT RUN (no Windows rig was available):
     //   M-a  the body of the `processed > 0 && visited < size` branch deleted (never continues):
@@ -37862,8 +37882,9 @@ TEST_CASE("Registry sweeper (real mechanism): one nudge earns a full rotation ab
     //   M-h  a continuation threshold of `2 * watches_.size()`: four passes at N=500 (256, 512,
     //        768 and 1024 visits; stops at 1024 >= 1000), which is the upper bound. An
     //        over-rotation, wasteful and not wrong, and not killed.
-    //   M-a plus one stray single-pass wake in a nudge window gives delta 2 and passes; it needs
-    //        a stray wake in each of the two windows (unlikely, not excluded).
+    //   M-a plus one stray single-pass wake gives delta 2 and passes. Without the retry it
+    //        needed a stray wake in the window of each of the two nudges; with the retry a stray
+    //        wake in either attempt of a nudge is enough (unlikely, not excluded).
     // Unfixed code (reasoned): the sweeper never sleeps at N=500, so the first settle below fails.
     constexpr std::size_t kWatches = 500;
     ScratchRegTree tree("s10013_rot", kWatches);
@@ -37922,14 +37943,27 @@ TEST_CASE("Registry sweeper (real mechanism): one nudge earns a full rotation ab
         return passes.load(std::memory_order_relaxed) - before;
     };
 
+    // At most ONE retry per nudge, and only for a delta of exactly 1 (see the comment above): a
+    // stall before the first visit makes a correct sweeper earn one zero-progress pass.
+    bool retried = false;
+    const auto passes_for_one_nudge_with_retry = [&] {
+        auto delta = passes_for_one_nudge();
+        retried = (delta == 1);
+        if (retried)
+            delta = passes_for_one_nudge();
+        return delta;
+    };
+
     constexpr std::size_t kMinPasses = 2; // exactly the expected count (see above)
     constexpr std::size_t kMaxPasses = 4; // one stray wake of slack
-    const auto first = passes_for_one_nudge();
-    INFO("watches: " << kWatches << ", passes earned by the first nudge: " << first);
+    const auto first = passes_for_one_nudge_with_retry();
+    INFO("watches: " << kWatches << ", retried after a delta of 1: " << retried
+                     << ", passes earned by the first nudge: " << first);
     CHECK(first >= kMinPasses);
     CHECK(first <= kMaxPasses);
-    const auto second = passes_for_one_nudge();
-    INFO("passes earned by the second nudge: " << second);
+    const auto second = passes_for_one_nudge_with_retry();
+    INFO("retried after a delta of 1: " << retried << ", passes earned by the second nudge: "
+                                        << second);
     CHECK(second >= kMinPasses);
     CHECK(second <= kMaxPasses);
 
