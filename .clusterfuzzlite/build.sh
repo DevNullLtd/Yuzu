@@ -91,6 +91,13 @@ build_target fuzz_ntfs_usn \
 build_target fuzz_cert_der \
   "$SRC_DIR/tests/fuzz/fuzz_cert_der.cpp"
 
+# The pure decoders of the certificate relatives and firmware certificates (agents/shared, already on the include
+# path above). No libcrypto. They take their value bounds from cert_rows.hpp, which reaches yuzu/string_utils.hpp
+# through row_field.hpp, so this harness needs the SDK include path tests/fuzz/meson.build gives it.
+build_target fuzz_cert_relatives \
+  "-I$SRC_DIR/sdk/include" \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_relatives.cpp"
+
 # The pure layout readers of the keystore scan (JKS, JCEKS, BKS): no libcrypto and no SQLite, like fuzz_cert_der.
 # certificates_keystore_java.hpp includes cert_der.hpp by bare name, so this harness needs the agents/shared include
 # path (the certificates/src path mirrors tests/fuzz/meson.build and is not needed: the harness includes the readers
