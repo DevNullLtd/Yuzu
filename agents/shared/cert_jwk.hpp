@@ -1,0 +1,409 @@
+/**
+ * cert_jwk.hpp -- JSON Web Keys (RFC 7517) as public-key objects: the parser of one JWK or one JWKS file
+ * (`parse_jwk_file`) and the decoder of one key's canonical bytes (`decode_jwk`). Pure and portable: no I/O,
+ * no network; the one dependency beyond the standard library is nlohmann json, which makes this the first
+ * agents/shared header whose includers must carry it.
+ *
+ * PUBLIC KEYS ONLY. The refusal is decided on member NAMES alone, by a scan that runs before any value is
+ * built (`detail::Preflight`, one SAX pass over every member of the text, repeated ones included): a member named
+ * d, p, q, dp, dq, qi, oth or k at ANY depth, or a `kty` whose value is `oct`, refuses the whole file. The
+ * scan stops at the name, so the value of a private member is never lexed, copied or measured, and a repeated
+ * member cannot hide one (`{"kty":"oct","kty":"RSA"}`). `private_seen` is set and nothing at all is yielded: a
+ * file with one private key and two public ones yields none of the three.
+ *
+ * OBJECT BYTES. Each accepted RSA, EC or OKP key yields its RFC 7638 canonical form as the object's bytes:
+ * the required members only (RSA e, kty, n; EC crv, kty, x, y; OKP crv, kty, x), in lexicographic order, no
+ * whitespace, the member values exactly as the file spells them. The object id is therefore the SHA-256 of
+ * the key's RFC 7638 thumbprint input. A member that is not part of the canonical form is not in the bytes:
+ * `kid`, `use` and `alg` are returned beside the key (`props`, one list per key) for the caller to attach as
+ * properties of the occurrence; `x5u` is never read and nothing is fetched. Each `x5c` entry (standard base64
+ * of one certificate) is returned decoded, as certificate DER for the X.509 path.
+ *
+ * BOUNDS. The same scan bounds the text before anything is built: its size (kMaxFileBytes), its nesting
+ * (kMaxDepth levels) and the entries of each `keys` member of the file's own object (kMaxKeys, counted as they
+ * are read, so the scan stops at the first over-count and builds nothing of the rest). Past the scan a
+ * document of at most kMaxFileBytes is built; the members of a file other than `keys` are bounded by that
+ * size only. A file that breaks a bound of the file (not an object, bad JSON, too deep, too large, a `keys`
+ * that is not an array or holds too many entries) is not ok and yields nothing. A key member is bounded at
+ * kMaxMemberChars and an `x5c` entry at kMaxObjectBytes decoded; a key or `x5c` entry that is malformed,
+ * unsupported or over its bound is left out and counted in `skipped`, so a caller can make its source
+ * partial. A `kid`, `use` or `alg` that is not printable ASCII is left out of `props` and not counted.
+ *
+ * Nothing here verifies a signature or a certificate chain, and no exception leaves either function.
+ */
+#pragma once
+
+#include <base64.hpp>
+#include <cert_rows.hpp>
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace yuzu::shared::cert::jwk {
+
+/// The most text one file is parsed from.
+inline constexpr std::size_t kMaxFileBytes = kSliceBytes;
+/// The most levels of nesting a file has (a JWKS holding keys holding an `x5c` array has 4).
+inline constexpr std::size_t kMaxDepth = 16;
+/// The most entries one `keys` member of a JWKS holds.
+inline constexpr std::size_t kMaxKeys = 1024;
+/// The longest base64url member of a key, in characters (an RSA modulus of 32 Kibit is 5,462).
+inline constexpr std::size_t kMaxMemberChars = 8192;
+
+struct JwkFile {
+    std::vector<std::string> jwks;             ///< the canonical bytes of each accepted key
+    std::vector<std::vector<Prop>> props;      ///< `jwk.kid`, `jwk.use`, `jwk.alg` of each key, parallel to `jwks`
+    std::vector<std::string> x5c;              ///< certificate DER of every `x5c` entry of an accepted key
+    std::size_t skipped{0};                    ///< keys and `x5c` entries left out (malformed, unsupported, over bound)
+    bool private_seen{false};                  ///< a private member name or kty `oct` anywhere in the file
+    bool ok{false};                            ///< false when the file yields nothing, `private_seen` included
+};
+
+namespace detail {
+
+using json = nlohmann::json;
+
+struct Curve {
+    std::string_view kty, crv;
+    std::size_t bits, coord_bytes;
+};
+inline constexpr std::array<Curve, 8> kCurves = {{
+    {"EC", "P-256", 256, 32},
+    {"EC", "P-384", 384, 48},
+    {"EC", "P-521", 521, 66},
+    {"EC", "secp256k1", 256, 32},
+    {"OKP", "Ed25519", 256, 32},
+    {"OKP", "X25519", 256, 32},
+    {"OKP", "Ed448", 456, 57},
+    {"OKP", "X448", 448, 56},
+}};
+
+[[nodiscard]] inline bool is_private_member(std::string_view name) noexcept {
+    return name == "d" || name == "p" || name == "q" || name == "dp" || name == "dq" || name == "qi" ||
+           name == "oth" || name == "k";
+}
+
+/// The bytes of a base64url member (RFC 7515 section 2: no padding, no standard-alphabet character).
+/// Strict as base64_decode is: nullopt for a bad character, a length no encoding has or non-canonical bits.
+[[nodiscard]] inline std::optional<std::string> b64url_decode(std::string_view s) {
+    if (s.empty() || s.size() > kMaxMemberChars || s.size() % 4 == 1)
+        return std::nullopt;
+    std::string standard;
+    standard.reserve(s.size() + 3);
+    for (const char c : s) {
+        if (c == '-')
+            standard += '+';
+        else if (c == '_')
+            standard += '/';
+        else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+            standard += c;
+        else
+            return std::nullopt;
+    }
+    standard.append((4 - standard.size() % 4) % 4, '=');
+    return yuzu::shared::base64_decode(standard);
+}
+
+/// Why a text was refused before any value of it was built.
+enum class Refusal { none, private_member, too_large, too_deep, too_many_keys, malformed };
+
+/// One SAX pass over the text that decides, from structure and member NAMES, everything that must be known
+/// before a value is built: that the file is one object nested at most kMaxDepth levels, that no member is
+/// named like a private one and no `kty` is `oct` (at any depth, every occurrence of a repeated member
+/// included), and that no `keys` member of the file's own object holds more than kMaxKeys entries. It stops
+/// at the first breach: at a private member's name, before the lexer reads its value; at entry kMaxKeys + 1,
+/// before the next one. It keeps no value, only the frames of the open containers.
+class Preflight final : public nlohmann::json_sax<json> {
+  public:
+    Refusal refusal{Refusal::none};
+
+    bool null() override { return element(); }
+    bool boolean(bool) override { return element(); }
+    bool number_integer(json::number_integer_t) override { return element(); }
+    bool number_unsigned(json::number_unsigned_t) override { return element(); }
+    bool number_float(json::number_float_t, const json::string_t&) override { return element(); }
+    bool binary(json::binary_t&) override { return element(); }
+    bool string(json::string_t& value) override {
+        if (key_is_kty_ && depth_ > 0 && stack_[depth_ - 1].object && value == "oct")
+            return stop(Refusal::private_member);
+        return element();
+    }
+    bool start_object(std::size_t) override { return open(true); }
+    bool start_array(std::size_t) override { return open(false); }
+    bool end_object() override { return close(); }
+    bool end_array() override { return close(); }
+    bool key(json::string_t& name) override {
+        if (is_private_member(name))
+            return stop(Refusal::private_member);
+        key_is_keys_ = name == "keys";
+        key_is_kty_ = name == "kty";
+        return true;
+    }
+    bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override {
+        return stop(Refusal::malformed);
+    }
+
+  private:
+    struct Frame {
+        bool object;
+        bool keys; // the array that is the `keys` member of the file's own object
+        std::size_t elements;
+    };
+
+    bool stop(Refusal why) {
+        refusal = why;
+        return false;
+    }
+
+    // a value: the file's own value must be an object, and an entry of a `keys` array counts against kMaxKeys
+    bool element() {
+        key_is_kty_ = false;
+        if (depth_ == 0)
+            return stop(Refusal::malformed);
+        Frame& top = stack_[depth_ - 1];
+        if (top.keys && ++top.elements > kMaxKeys)
+            return stop(Refusal::too_many_keys);
+        return true;
+    }
+
+    bool open(bool object) {
+        if (depth_ == 0 && !object)
+            return stop(Refusal::malformed);
+        if (depth_ > 0 && !element())
+            return false;
+        if (depth_ == kMaxDepth)
+            return stop(Refusal::too_deep);
+        stack_[depth_] = Frame{object, !object && depth_ == 1 && key_is_keys_, 0};
+        ++depth_;
+        return true;
+    }
+
+    bool close() {
+        --depth_;
+        return true;
+    }
+
+    std::array<Frame, kMaxDepth> stack_{};
+    std::size_t depth_{0};
+    bool key_is_keys_{false};
+    bool key_is_kty_{false};
+};
+
+/// Scans text for what must be refused before a value is built; Refusal::none when the text may be parsed.
+[[nodiscard]] inline Refusal preflight(std::string_view text) {
+    if (text.size() > kMaxFileBytes)
+        return Refusal::too_large;
+    Preflight scan;
+    const bool complete = json::sax_parse(text.data(), text.data() + text.size(), &scan);
+    return complete || scan.refusal != Refusal::none ? scan.refusal : Refusal::malformed;
+}
+
+/// The document of text that passed `preflight`; nullopt for anything else, with the reason in `why`.
+[[nodiscard]] inline std::optional<json> parse_bounded(std::string_view text, Refusal& why) {
+    why = preflight(text);
+    if (why != Refusal::none)
+        return std::nullopt;
+    json doc = json::parse(text.data(), text.data() + text.size(), nullptr, false);
+    if (doc.is_discarded()) {
+        why = Refusal::malformed;
+        return std::nullopt;
+    }
+    return doc;
+}
+
+/// What a key that passed the structural checks is.
+struct KeyFacts {
+    std::string canonical, kty, crv;
+    std::size_t bits{0};
+};
+
+[[nodiscard]] inline const std::string* string_member(const json& obj, const char* name) {
+    const auto it = obj.find(name);
+    return it != obj.end() && it->is_string() ? it->get_ptr<const std::string*>() : nullptr;
+}
+
+/// The bit length of an unsigned big-endian integer (its leading zero bytes dropped); 0 for zero.
+[[nodiscard]] inline std::size_t bit_length(const std::string& be) {
+    std::size_t i = 0;
+    while (i < be.size() && be[i] == 0)
+        ++i;
+    if (i == be.size())
+        return 0;
+    auto top = static_cast<unsigned char>(be[i]);
+    std::size_t bits = (be.size() - i - 1) * 8;
+    while (top != 0) {
+        ++bits;
+        top = static_cast<unsigned char>(top >> 1);
+    }
+    return bits;
+}
+
+/// Structural acceptance of one RSA, EC or OKP public key: the required members, each a string of the right
+/// kind and size, and the canonical form built from them. Private members are not looked at here.
+[[nodiscard]] inline std::optional<KeyFacts> check_key(const json& key) {
+    if (!key.is_object())
+        return std::nullopt;
+    const std::string* kty = string_member(key, "kty");
+    if (!kty)
+        return std::nullopt;
+    KeyFacts f;
+    f.kty = *kty;
+    json canon = json::object(); // std::map: members in lexicographic order, dumped without whitespace
+    canon["kty"] = *kty;
+    if (*kty == "RSA") {
+        const std::string* n = string_member(key, "n");
+        const std::string* e = string_member(key, "e");
+        if (!n || !e)
+            return std::nullopt;
+        const auto nb = b64url_decode(*n);
+        const auto eb = b64url_decode(*e);
+        if (!nb || !eb)
+            return std::nullopt;
+        f.bits = bit_length(*nb);
+        if (f.bits == 0 || bit_length(*eb) == 0)
+            return std::nullopt;
+        canon["n"] = *n;
+        canon["e"] = *e;
+    } else {
+        const std::string* crv = string_member(key, "crv");
+        const std::string* x = string_member(key, "x");
+        if (!crv || !x)
+            return std::nullopt;
+        const auto curve = std::ranges::find_if(
+            kCurves, [&](const Curve& c) { return c.kty == *kty && c.crv == *crv; });
+        if (curve == kCurves.end())
+            return std::nullopt;
+        const auto xb = b64url_decode(*x);
+        if (!xb || xb->size() != curve->coord_bytes)
+            return std::nullopt;
+        canon["crv"] = *crv;
+        canon["x"] = *x;
+        if (*kty == "EC") {
+            const std::string* y = string_member(key, "y");
+            const auto yb = y ? b64url_decode(*y) : std::nullopt;
+            if (!yb || yb->size() != curve->coord_bytes)
+                return std::nullopt;
+            canon["y"] = *y;
+        }
+        f.crv = *crv;
+        f.bits = curve->bits;
+    }
+    f.canonical = canon.dump();
+    return f;
+}
+
+/// A property of one key: printable ASCII text of at most kMaxPropBytes (a longer one is `-` with its real length
+/// and `over_bound`); a member that is absent, not a string or not printable ASCII is left out. The rule is by
+/// byte, so no control character of any width (C0, DEL, or C1 as UTF-8) reaches a row.
+inline void add_prop(const json& key, const char* member, std::vector<Prop>& out) {
+    const std::string* v = string_member(key, member);
+    if (!v || !std::ranges::all_of(*v, [](unsigned char c) { return c >= 0x20 && c < 0x7f; }))
+        return;
+    Prop p;
+    p.key = std::string("jwk.") + member;
+    p.len = v->size();
+    p.over_bound = v->size() > kMaxPropBytes;
+    p.value = p.over_bound ? "-" : *v;
+    out.push_back(std::move(p));
+}
+
+} // namespace detail
+
+/// Parses one JWK object or one JWKS (see the banner for what a file yields and refuses).
+[[nodiscard]] inline JwkFile parse_jwk_file(std::string_view text) {
+    try {
+        JwkFile out;
+        detail::Refusal why{};
+        const auto doc = detail::parse_bounded(text, why);
+        out.private_seen = why == detail::Refusal::private_member;
+        if (!doc)
+            return out;
+
+        // the scan has seen the file is one object, with no private member name and no `keys` over kMaxKeys
+        std::vector<const detail::json*> keys;
+        if (const auto it = doc->find("keys"); it != doc->end()) {
+            if (!it->is_array())
+                return out;
+            keys.reserve(it->size());
+            for (const auto& k : *it)
+                keys.push_back(&k);
+        } else {
+            keys.push_back(&*doc);
+        }
+
+        for (const detail::json* key : keys) {
+            const auto facts = detail::check_key(*key);
+            if (!facts) {
+                ++out.skipped;
+                continue;
+            }
+            out.jwks.push_back(facts->canonical);
+            auto& props = out.props.emplace_back();
+            detail::add_prop(*key, "kid", props);
+            detail::add_prop(*key, "use", props);
+            detail::add_prop(*key, "alg", props);
+
+            const auto chain = key->find("x5c");
+            if (chain == key->end())
+                continue;
+            if (!chain->is_array()) {
+                ++out.skipped;
+                continue;
+            }
+            for (const auto& entry : *chain) {
+                const std::string* b64 = entry.is_string() ? entry.get_ptr<const std::string*>() : nullptr;
+                // a base64 text of more than this many characters decodes past kMaxObjectBytes
+                const bool in_bound = b64 && b64->size() <= (kMaxObjectBytes / 3 + 1) * 4;
+                auto der = in_bound ? yuzu::shared::base64_decode(*b64) : std::nullopt;
+                if (!der || der->empty() || der->size() > kMaxObjectBytes) {
+                    ++out.skipped;
+                    continue;
+                }
+                out.x5c.push_back(std::move(*der));
+            }
+        }
+        out.ok = true;
+        return out;
+    } catch (...) {
+        return JwkFile{};
+    }
+}
+
+/// Decodes the canonical bytes of one key (an element of `JwkFile::jwks`). Bytes that are not exactly the
+/// canonical form of an accepted key (an extra member, whitespace, a private member) are a failed decode that
+/// is not a certificate; an accepted one has id the SHA-256 of the bytes, decode `ok`, `key_alg`
+/// (rsaEncryption, ecPublicKey, or the OKP curve), `key_bits` and the fields `jwk.kty` and `jwk.crv`.
+/// `kind` is left to the caller. A failure inside (an allocation) is the default record: no id, decode failed.
+[[nodiscard]] inline ObjectRecord decode_jwk(std::span<const unsigned char> canonical) {
+    try {
+        ObjectRecord rec;
+        rec.id = object_id(canonical);
+        const std::string_view text(reinterpret_cast<const char*>(canonical.data()), canonical.size());
+        detail::Refusal why{};
+        const auto doc = detail::parse_bounded(text, why);
+        const auto facts = doc ? detail::check_key(*doc) : std::nullopt;
+        if (!facts || facts->canonical != text)
+            return rec;
+        rec.decode = DecodeStatus::ok;
+        rec.walked_as_certificate = true;
+        rec.key_alg = facts->kty == "RSA" ? "rsaEncryption" : facts->kty == "EC" ? "ecPublicKey" : facts->crv;
+        rec.key_bits = facts->bits;
+        rec.fields.push_back(Field{"jwk.kty", FieldType::text, facts->kty, std::nullopt});
+        if (!facts->crv.empty())
+            rec.fields.push_back(Field{"jwk.crv", FieldType::text, facts->crv, std::nullopt});
+        return rec;
+    } catch (...) {
+        return ObjectRecord{};
+    }
+}
+
+} // namespace yuzu::shared::cert::jwk
