@@ -42,7 +42,8 @@ collapsed, so wrapping and comment text can neither satisfy nor break a check):
     launchctl, accept_peer reads the peer's user id and audit session id from the public getters,
     and the helper sends its knock before it runs the loop;
   * the build option macos_session_peer_identity defaults to the empty string (every helper
-    refused), and no workflow, script or packaging file passes the development value `adhoc`;
+    refused), and no workflow, script or packaging file passes the development value `adhoc`
+    (read after line splices, so a name split by a backslash-newline is one name);
   * release.yml verifies the signed helper against the very requirement the agent compiles in (the
     text of session_bridge_mac_rules.hpp with the Team ID filled), signs it under the identifier
     the requirement names, and passes the option from the notarization Team ID secret.
@@ -374,7 +375,7 @@ def adhoc_problems(options_text: str, others: dict[str, str]) -> list[tuple[str,
         found.append(("adhoc-peer-off", f"{OPTIONS_FILE}: the default of {PEER_OPTION} is {default!r}; it must "
                       f"be the empty string, which refuses every helper{HINT}"))
     for path, text in sorted(others.items()):
-        if _ADHOC.search(text):
+        if _ADHOC.search(splice(text)):
             found.append(("adhoc-peer-off", f"{path} spells `adhoc`, the development-only peer identity: no "
                           f"workflow, script or packaging file may pass it{HINT}"))
     return found
@@ -708,6 +709,8 @@ def selftest() -> int:
            "adhoc-peer-off: adhoc in a script was NOT detected")
     expect("adhoc-peer-off" in adhoc_ids(options, dict(others, **{"deploy/packaging/macos/x.sh": "ID=adhoc"})),
            "adhoc-peer-off: adhoc in a packaging file was NOT detected")
+    expect("adhoc-peer-off" in adhoc_ids(options, dict(others, **{"scripts/x.sh": "meson setup b -D" + PEER_OPTION + "=ad\\\nhoc"})),
+           "adhoc-peer-off: adhoc split by a backslash-newline in a script was NOT detected")
     expect("adhoc-peer-off" not in adhoc_ids(options, dict(others, **{"scripts/x.sh": "# an ad hoc check, adhocracy"})),
            "adhoc-peer-off: 'ad hoc' and a longer word must not count")
 
