@@ -306,20 +306,18 @@ mismatch fixed on the two mutating sites — see Registered sites above).
 **Migrated off raw spawn (Wave 2, PR2.2c):** `interaction` (the two
 remaining Windows PowerShell `_popen` sites move to the bounded argv
 runner, staying rung 3 per Decision 5 — the interpreter, not the spawn
-mechanism, sets the rung. macOS osascript and Linux zenity/notify-send were
-already on the runner but via a `/bin/sh -c <script>` shell string; this PR
-converts every one of them to clean argv — osascript's own multi-`-e` form
-carries each AppleScript fragment as its own argv element (stays rung 3,
-Decision 5), while zenity/notify-send have no interpreter role at all and
-reclassify from a Decision-7 shell exception to an ordinary rung-2 argv
-candidate. The Linux zenity nested-shell `__RC=$?` exit-code protocol is
-also removed — the runner already returns a real exit code. The
+mechanism, sets the rung. Linux zenity/notify-send were already on the
+runner but via a `/bin/sh -c <script>` shell string; this PR converts every
+one of them to clean argv — zenity/notify-send have no interpreter role at
+all and reclassify from a Decision-7 shell exception to an ordinary rung-2
+argv candidate. The Linux zenity nested-shell `__RC=$?` exit-code protocol
+is also removed — the runner already returns a real exit code. The
 interaction sites are transcribed under Registered sites above. The plugin
-spawns nothing on Windows: `input`, `survey` and `message_box` there are one
-native form in the user's session (`docs/user-session-bridge.md`) and no
-PowerShell is interpreted, so its 12 registered sites are all POSIX, and the
-IDs `interaction/input_windows#1` and `interaction/survey_windows#1` are not
-reused).
+spawns nothing on Windows or macOS: `input`, `survey` and `message_box`
+there are one native form in the user's session
+(`docs/user-session-bridge.md`) and no interpreter runs, so its 6 registered
+sites are all Linux, and the IDs `interaction/input_windows#1` and
+`interaction/survey_windows#1` are not reused).
 
 **Migrated off raw spawn (Wave 2, PR2.1c):** `discovery` (0 spawn sites, was
 5 — GetIpNetTable2/`/proc/net/arp`/sysctl ARP + a shared `IcmpSession`
