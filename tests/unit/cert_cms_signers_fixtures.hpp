@@ -1,6 +1,6 @@
 /**
  * cert_cms_signers_fixtures.hpp -- DER builders for test_cert_cms_signers.cpp: a small encoder (definite
- * lengths in their shortest form, plus an indefinite one for the hostile cases), a synthetic X.509
+ * lengths in their shortest form, plus an indefinite one for the twins and the hostile cases), a synthetic X.509
  * Certificate, a SignerInfo and an Attribute, and a SignedData wrapped in its ContentInfo.
  *
  * Everything is built here from invented names and serial numbers: no real certificate, no real signature and
@@ -203,11 +203,25 @@ inline Der content_info(const Der& signed_data) {
 
 inline Der signed_data(const SdSpec& s) { return content_info(seq(signed_data_body(s))); }
 
+// The same SignedData with the three wrappers of the framing in the indefinite length form: the ContentInfo, its
+// [0] and the SignedData. The parts inside keep their definite lengths.
+inline Der signed_data_ber(const SdSpec& s) {
+    return indefinite(0x30, cat(oid(kOidSignedData), indefinite(0xA0, indefinite(0x30, signed_data_body(s)))));
+}
+
 // `levels` SEQUENCEs around one INTEGER.
 inline Der nested_sequences(std::size_t levels) {
     Der d = integer(1);
     for (std::size_t i = 0; i < levels; ++i)
         d = seq(d);
+    return d;
+}
+
+// `levels` indefinite-length SEQUENCEs around one INTEGER.
+inline Der nested_indefinite(std::size_t levels) {
+    Der d = integer(1);
+    for (std::size_t i = 0; i < levels; ++i)
+        d = indefinite(0x30, d);
     return d;
 }
 

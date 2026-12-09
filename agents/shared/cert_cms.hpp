@@ -11,16 +11,22 @@
  * signer's unsigned attributes and through a nested signature. A nested SignedData is walked the same way, to
  * a fixed depth.
  *
+ * LENGTH FORMS. The framing is read in both forms: a definite length (der::read) and an indefinite length (the
+ * length octet 0x80) on a constructed value, closed by end-of-contents octets, to nesting depth `der::kMaxDepth`,
+ * every child bounded by the bytes of its parent. An indefinite length on a primitive value, a missing
+ * end-of-contents, a nest past the depth and a segmented (constructed) OCTET STRING eContent read as nullopt. A
+ * certificate is returned as the exact bytes of its own definite-length SEQUENCE.
+ *
  * TOTALITY. Nothing escapes: a throw (an allocation failure, in practice) reads as nullopt from
  * `read_signed_data` and as no roles from `signer_roles`. Nothing reads outside its span. Every element a
- * SignedData holds is checked to `der::kMaxDepth` (der::check_structure) before it is used, so an indefinite
- * length, a truncated element or a deeper nest is refused. A signer's unsigned attributes are checked attribute
- * by attribute: each is an OID and a SET, and one that carries more signature material is checked as the
- * structure it must be (an RFC 3161 token or a nested signature as a SignedData of its own, so the depth counts
- * from each nested ContentInfo; a countersignature as a SignerInfo), down to the depth `signer_roles` walks.
- * Past that depth nothing is read, so a value there is checked for its framing only. Counts are bounded before
- * use: a SignedData with more than `kMaxCmsCerts` certificates or `detail::kMaxSignerInfos` signer infos reads
- * as nullopt.
+ * SignedData holds is checked to `der::kMaxDepth` (detail::structure_ok) before it is used, so a truncated
+ * element, a missing end-of-contents or a deeper nest is refused. A signer's unsigned attributes are checked
+ * attribute by attribute: each is an OID and a SET, and one that carries more signature material is checked as
+ * the structure it must be (an RFC 3161 token or a nested signature as a SignedData of its own, so the depth
+ * counts from each nested ContentInfo; a countersignature as a SignerInfo), down to the depth `signer_roles`
+ * walks. Past that depth nothing is read, so a value there is checked for its framing only. Counts are bounded
+ * before use: a SignedData with more than `kMaxCmsCerts` certificates or `detail::kMaxSignerInfos` signer infos
+ * reads as nullopt.
  */
 #pragma once
 
@@ -28,6 +34,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -51,7 +58,7 @@ struct SignerInfo {
 
 struct SignedData {
     std::string econtent_type;                 ///< eContentType as dotted decimal
-    std::span<const unsigned char> econtent;   ///< an OCTET STRING eContent's contents, else the raw content of [0]
+    std::span<const unsigned char> econtent;   ///< an OCTET STRING's contents or a SEQUENCE's whole encoding; else empty
     std::vector<std::span<const unsigned char>> certificates; ///< each X.509 Certificate, header included
     std::vector<SignerInfo> signer_infos;
 };
@@ -71,15 +78,127 @@ inline constexpr std::size_t kMaxSignerInfos = 64;
 /// Nested SignedData `signer_roles` descends into: the top level is depth 0, a structure inside it depth 1.
 inline constexpr std::size_t kMaxNestedDepth = 3;
 
+/// One element of the framing, in either length form. The content octets are [content_off, content_off +
+/// content_len); for an indefinite length they stop before the end-of-contents octets, which `next` passes.
+struct Ber : d::Tlv {
+    std::size_t next{0}; ///< one past the element, its end-of-contents octets included
+    bool indefinite{false};
+};
+
+/// The element at `off`, ending at or before `limit`: a definite length through der::read, or an indefinite one (the
+/// length octet 0x80, after a one-octet identifier) on a constructed value, closed by end-of-contents octets (00 00)
+/// at its own level. Finding that end reads every child, and `depth` counts the indefinite elements being read,
+/// capped at der::kMaxDepth. nullopt for an indefinite length on a primitive value, a missing end-of-contents, a
+/// child that does not read, or a depth past the cap.
+[[nodiscard]] inline std::optional<Ber> read_ber(Bytes b, std::size_t off, std::size_t limit, std::size_t depth = 0) {
+    limit = (std::min)(limit, b.size());
+    if (depth > d::kMaxDepth || off >= limit)
+        return std::nullopt;
+    Ber e;
+    if (limit - off >= 2 && b[off + 1] == 0x80 && (b[off] & 0x1fu) != 0x1fu) {
+        if ((b[off] & 0x20u) == 0)
+            return std::nullopt; // an indefinite length on a primitive value
+        e.cls = static_cast<unsigned>(b[off] >> 6);
+        e.constructed = true;
+        e.tag = b[off] & 0x1fu;
+        e.off = off;
+        e.content_off = off + 2;
+        e.indefinite = true;
+        std::size_t p = e.content_off;
+        for (;;) {
+            if (p >= limit)
+                return std::nullopt; // no end-of-contents
+            if (limit - p >= 2 && b[p] == 0 && b[p + 1] == 0)
+                break;
+            const auto child = read_ber(b, p, limit, depth + 1);
+            if (!child)
+                return std::nullopt;
+            p = child->next;
+        }
+        e.content_len = p - e.content_off;
+        e.next = p + 2;
+        return e;
+    }
+    const auto t = d::read(b, off, limit);
+    if (!t)
+        return std::nullopt;
+    static_cast<d::Tlv&>(e) = *t;
+    e.next = t->end();
+    return e;
+}
+
+/// Reads the elements of [off, end) one after another, in either length form. A failed read stops it and sets
+/// `failed()`.
+class BerReader {
+public:
+    BerReader(Bytes b, std::size_t off, std::size_t end) noexcept
+        : b_(b), pos_(off), end_((std::min)(end, b.size())) {}
+
+    [[nodiscard]] static BerReader children(Bytes b, const Ber& t) noexcept {
+        return BerReader(b, t.content_off, t.content_off + t.content_len);
+    }
+    [[nodiscard]] bool empty() const noexcept { return pos_ >= end_; }
+    [[nodiscard]] bool failed() const noexcept { return failed_; }
+
+    [[nodiscard]] std::optional<Ber> peek() {
+        if (empty())
+            return std::nullopt;
+        auto t = read_ber(b_, pos_, end_);
+        if (!t)
+            failed_ = true;
+        return t;
+    }
+    std::optional<Ber> next() {
+        auto t = peek();
+        pos_ = t ? t->next : end_;
+        return t;
+    }
+    /// The next element only when it is the one named; otherwise nothing is consumed.
+    std::optional<Ber> next_if(unsigned cls, std::uint32_t tag) {
+        auto t = peek();
+        if (!t || !t->is(cls, tag))
+            return std::nullopt;
+        pos_ = t->next;
+        return t;
+    }
+
+private:
+    Bytes b_;
+    std::size_t pos_;
+    std::size_t end_;
+    bool failed_{false};
+};
+
 [[nodiscard]] inline bool is_seq(const d::Tlv& t) noexcept {
     return t.constructed && t.is_universal(d::kSequence);
 }
 
-/// Every element inside `t` reads, to der::kMaxDepth.
-[[nodiscard]] inline bool shape_ok(Bytes b, const d::Tlv& t) {
-    return d::check_structure(b, t.off, t.end()).ok;
+/// Every element in [off, end) reads, in either length form, to der::kMaxDepth.
+[[nodiscard]] inline bool structure_ok(Bytes b, std::size_t off, std::size_t end, std::size_t depth = 0) {
+    if (depth > d::kMaxDepth)
+        return false;
+    BerReader r(b, off, end);
+    while (!r.empty()) {
+        const auto t = r.next();
+        if (!t)
+            return false;
+        if (t->constructed && !structure_ok(b, t->content_off, t->content_off + t->content_len, depth + 1))
+            return false;
+    }
+    return true;
 }
 
+/// Every element inside `t` reads, to der::kMaxDepth.
+[[nodiscard]] inline bool shape_ok(Bytes b, const Ber& t) {
+    return !t.constructed || structure_ok(b, t.content_off, t.content_off + t.content_len, 1);
+}
+
+/// The whole element: header, content and, for an indefinite length, the end-of-contents octets.
+[[nodiscard]] inline Bytes whole(Bytes b, const Ber& t) noexcept {
+    return b.subspan(t.off, t.next - t.off);
+}
+
+/// The whole of an element a der::Reader read.
 [[nodiscard]] inline Bytes whole(Bytes b, const d::Tlv& t) noexcept {
     return b.subspan(t.off, t.end() - t.off);
 }
@@ -93,10 +212,10 @@ inline constexpr std::size_t kMaxNestedDepth = 3;
 /// One SignerInfo (RFC 5652 5.3): version, sid, digestAlgorithm, [0] signedAttrs OPTIONAL,
 /// signatureAlgorithm, signature, [1] unsignedAttrs OPTIONAL. nullopt for any other shape. The unsigned
 /// attributes are returned as bytes: `unsigned_attrs_ok` checks them.
-[[nodiscard]] inline std::optional<SignerInfo> read_signer_info(Bytes b, const d::Tlv& t) {
+[[nodiscard]] inline std::optional<SignerInfo> read_signer_info(Bytes b, const Ber& t) {
     if (!is_seq(t))
         return std::nullopt;
-    d::Reader r = d::Reader::children(b, t);
+    BerReader r = BerReader::children(b, t);
     SignerInfo si;
     const auto version = r.next();
     if (!version || version->constructed || !version->is_universal(d::kInteger))
@@ -105,7 +224,7 @@ inline constexpr std::size_t kMaxNestedDepth = 3;
     if (!sid || !shape_ok(b, *sid))
         return std::nullopt;
     if (is_seq(*sid)) { // issuerAndSerialNumber
-        d::Reader ir = d::Reader::children(b, *sid);
+        BerReader ir = BerReader::children(b, *sid);
         const auto issuer = ir.next();
         const auto serial = ir.next();
         if (!issuer || !serial || !is_seq(*issuer) || serial->constructed || !serial->is_universal(d::kInteger) ||
@@ -149,12 +268,12 @@ inline constexpr std::size_t kMaxNestedDepth = 3;
 /// SignedData, so a token or nested signature there is checked for its framing only. Any other attribute is
 /// checked to der::kMaxDepth.
 [[nodiscard]] inline bool unsigned_attrs_ok(Bytes attrs, std::size_t depth) {
-    d::Reader ar(attrs, 0, attrs.size());
+    BerReader ar(attrs, 0, attrs.size());
     while (!ar.empty()) {
         const auto attr = ar.next();
         if (!attr || !is_seq(*attr))
             return false;
-        d::Reader fields = d::Reader::children(attrs, *attr);
+        BerReader fields = BerReader::children(attrs, *attr);
         const auto type = fields.next();
         const auto values = fields.next();
         if (!type || !values || !values->constructed || !values->is_universal(d::kSet) || !fields.empty() ||
@@ -170,7 +289,7 @@ inline constexpr std::size_t kMaxNestedDepth = 3;
                 return false;
             continue;
         }
-        d::Reader vr = d::Reader::children(attrs, *values);
+        BerReader vr = BerReader::children(attrs, *values);
         while (!vr.empty()) {
             const auto v = vr.next();
             if (!v)
@@ -188,12 +307,12 @@ inline constexpr std::size_t kMaxNestedDepth = 3;
 }
 
 [[nodiscard]] inline std::optional<SignedData> read_level(Bytes der, std::size_t depth) {
-    const auto ci = d::read(der, 0, der.size());
-    if (!ci || !is_seq(*ci) || ci->end() != der.size())
+    const auto ci = read_ber(der, 0, der.size());
+    if (!ci || !is_seq(*ci) || ci->next != der.size())
         return std::nullopt;
 
     // ContentInfo: contentType signedData, content [0] EXPLICIT SignedData.
-    d::Reader outer = d::Reader::children(der, *ci);
+    BerReader outer = BerReader::children(der, *ci);
     const auto content_type = outer.next();
     const auto content_oid = content_type ? oid_text(der, *content_type) : std::nullopt;
     if (!content_oid || *content_oid != kOidSignedData)
@@ -201,13 +320,13 @@ inline constexpr std::size_t kMaxNestedDepth = 3;
     const auto content = outer.next_if(d::kContext, 0);
     if (!content || !content->constructed || !outer.empty() || outer.failed())
         return std::nullopt;
-    d::Reader holder = d::Reader::children(der, *content);
+    BerReader holder = BerReader::children(der, *content);
     const auto sd = holder.next();
     if (!sd || !is_seq(*sd) || !holder.empty() || holder.failed())
         return std::nullopt;
 
     // SignedData: version, digestAlgorithms, encapContentInfo, [0] certificates, [1] crls, signerInfos.
-    d::Reader s = d::Reader::children(der, *sd);
+    BerReader s = BerReader::children(der, *sd);
     const auto version = s.next();
     if (!version || version->constructed || !version->is_universal(d::kInteger))
         return std::nullopt;
@@ -220,7 +339,7 @@ inline constexpr std::size_t kMaxNestedDepth = 3;
         return std::nullopt;
 
     SignedData out;
-    d::Reader e = d::Reader::children(der, *encap);
+    BerReader e = BerReader::children(der, *encap);
     const auto econtent_type = e.next();
     const auto econtent_oid = econtent_type ? oid_text(der, *econtent_type) : std::nullopt;
     if (!econtent_oid)
@@ -229,12 +348,16 @@ inline constexpr std::size_t kMaxNestedDepth = 3;
     if (const auto ec = e.next_if(d::kContext, 0)) { // eContent [0] EXPLICIT: one element
         if (!ec->constructed)
             return std::nullopt;
-        d::Reader inner_reader = d::Reader::children(der, *ec);
+        BerReader inner_reader = BerReader::children(der, *ec);
         const auto inner = inner_reader.next();
         if (!inner || !inner_reader.empty() || inner_reader.failed())
             return std::nullopt;
-        out.econtent = inner->is_universal(d::kOctetString) && !inner->constructed ? d::content_of(der, *inner)
-                                                                                     : d::content_of(der, *ec);
+        if (inner->is_universal(d::kOctetString) && !inner->constructed) // a segmented OCTET STRING is refused
+            out.econtent = d::content_of(der, *inner);
+        else if (is_seq(*inner)) // the trust-list form: the whole SEQUENCE
+            out.econtent = whole(der, *inner);
+        else
+            return std::nullopt;
     }
     if (!e.empty() || e.failed())
         return std::nullopt;
@@ -242,13 +365,13 @@ inline constexpr std::size_t kMaxNestedDepth = 3;
     if (const auto certs = s.next_if(d::kContext, 0)) {
         if (!certs->constructed || !shape_ok(der, *certs))
             return std::nullopt;
-        d::Reader cr = d::Reader::children(der, *certs);
+        BerReader cr = BerReader::children(der, *certs);
         while (!cr.empty()) {
             const auto c = cr.next();
             if (!c)
                 return std::nullopt;
             if (c->cls != d::kContext) { // a context-tagged choice is an attribute certificate or other
-                if (!is_seq(*c) || out.certificates.size() >= kMaxCmsCerts)
+                if (!is_seq(*c) || c->indefinite || out.certificates.size() >= kMaxCmsCerts)
                     return std::nullopt;
                 out.certificates.push_back(whole(der, *c));
             }
@@ -262,7 +385,7 @@ inline constexpr std::size_t kMaxNestedDepth = 3;
     const auto infos = s.next(); // signerInfos is mandatory, and may be an empty SET
     if (!infos || !infos->constructed || !infos->is_universal(d::kSet))
         return std::nullopt;
-    d::Reader ir = d::Reader::children(der, *infos);
+    BerReader ir = BerReader::children(der, *infos);
     while (!ir.empty()) {
         const auto t = ir.next();
         if (!t || out.signer_infos.size() >= kMaxSignerInfos)
@@ -353,14 +476,14 @@ struct Nested {
 /// `counters`). Each list holds at most kMaxSignerInfos entries; further ones are not read.
 inline void scan_unsigned_attrs(Bytes attrs, bool timestamp, std::vector<SignerInfo>& counters,
                                 std::vector<Nested>& nested) {
-    d::Reader ar(attrs, 0, attrs.size());
+    BerReader ar(attrs, 0, attrs.size());
     while (!ar.empty()) {
         const auto attr = ar.next();
         if (!attr)
             return;
         if (!is_seq(*attr))
             continue;
-        d::Reader fields = d::Reader::children(attrs, *attr);
+        BerReader fields = BerReader::children(attrs, *attr);
         const auto type = fields.next();
         const auto values = fields.next();
         if (!type || !values || !values->constructed || !values->is_universal(d::kSet))
@@ -372,7 +495,7 @@ inline void scan_unsigned_attrs(Bytes attrs, bool timestamp, std::vector<SignerI
         const bool counter = *oid == kOidCounterSignature;
         if (!token && !counter && *oid != kOidNestedSignature)
             continue;
-        d::Reader vr = d::Reader::children(attrs, *values);
+        BerReader vr = BerReader::children(attrs, *values);
         while (!vr.empty()) {
             const auto v = vr.next();
             if (!v)

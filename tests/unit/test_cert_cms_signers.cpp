@@ -18,6 +18,13 @@
  *  - the exact [0] primitive test of a subject key identifier in `read_signer_info`: "a signer identifier that
  *    is not a primitive [0]".
  *  - the mandatory signerInfos SET in `read_level`: "no signerInfos element" (and the empty SET that reads).
+ *  - the indefinite-length branch of `read_ber`: "an indefinite length reads as its definite twin", and its two
+ *    refusals, "an indefinite length with no end-of-contents" and "an indefinite length on a primitive value".
+ *  - the depth cap of `read_ber` and `structure_ok`: "an indefinite length nested past 32".
+ *  - the `c->indefinite` term for a certificate entry in `read_level`: "a certificate in the indefinite length
+ *    form is refused".
+ *  - the eContent branches of `read_level`: "read_signed_data reads the forms of eContent" and "an eContent that is
+ *    neither an OCTET STRING nor a SEQUENCE".
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -51,28 +58,52 @@ bool inside(Span part, const Der& whole) {
 
 bool equals(Span a, const Der& b) { return std::equal(a.begin(), a.end(), b.begin(), b.end()); }
 
+bool same_bytes(Span a, Span b) { return std::equal(a.begin(), a.end(), b.begin(), b.end()); }
+
+// Two reads hold the same type, content, certificates and signer identities, byte for byte.
+bool same_read(const SignedData& a, const SignedData& b) {
+    if (a.econtent_type != b.econtent_type || !same_bytes(a.econtent, b.econtent) ||
+        a.certificates.size() != b.certificates.size() || a.signer_infos.size() != b.signer_infos.size())
+        return false;
+    for (std::size_t i = 0; i < a.certificates.size(); ++i)
+        if (!same_bytes(a.certificates[i], b.certificates[i]))
+            return false;
+    for (std::size_t i = 0; i < a.signer_infos.size(); ++i) {
+        const SignerInfo& x = a.signer_infos[i];
+        const SignerInfo& y = b.signer_infos[i];
+        if (!same_bytes(x.issuer, y.issuer) || !same_bytes(x.serial, y.serial) ||
+            !same_bytes(x.unsigned_attrs, y.unsigned_attrs))
+            return false;
+    }
+    return true;
+}
+
 const CertSpec kLeaf{"Test Root CA", "Test Signer", {0x01, 0x23}};
 const CertSpec kInter{"Test Root CA", "Test Intermediate", {0x05}};
 const CertSpec kTsa{"Test Time CA", "Test Timestamp Signer", {0x07}};
 const CertSpec kTsaRoot{"Test Time CA", "Test Timestamp Root", {0x08}};
 
 // A SignedData carrying a timestamp: the time-stamp token (an RFC 3161 SignedData) the signer's unsigned attributes hold.
-Der timestamp_token() {
+SdSpec timestamp_spec() {
     SdSpec t;
     t.econtent_type = "1.2.840.113549.1.9.16.1.4"; // id-ct-TSTInfo
     t.econtent = bytes("tst-info-bytes");
     t.certs = {certificate(kTsa), certificate(kTsaRoot)};
     t.signers = {signer_info_for(kTsa)};
-    return signed_data(t);
+    return t;
 }
 
-Der signed_with_timestamp() {
+Der timestamp_token() { return signed_data(timestamp_spec()); }
+
+// The signature with its token; `ber` writes the ContentInfo, [0] and SignedData of both with indefinite lengths.
+Der signed_with_timestamp(bool ber = false) {
     SdSpec s;
     s.econtent_type = "1.3.6.1.4.1.311.2.1.4"; // SPC indirect data
     s.econtent = bytes("indirect-data-content");
     s.certs = {certificate(kLeaf), certificate(kInter)};
-    s.signers = {signer_info_for(kLeaf, attribute(kOidRfc3161Token, timestamp_token()))};
-    return signed_data(s);
+    const Der token = ber ? signed_data_ber(timestamp_spec()) : timestamp_token();
+    s.signers = {signer_info_for(kLeaf, attribute(kOidRfc3161Token, token))};
+    return ber ? signed_data_ber(s) : signed_data(s);
 }
 
 struct Want {
@@ -141,6 +172,17 @@ TEST_CASE("cert_cms: read_signed_data reads the three forms of eContent", "[cert
         const auto sd = read_signed_data(sp(der));
         REQUIRE(sd.has_value());
         CHECK(sd->econtent_type == "1.3.6.1.4.1.311.10.1");
+        CHECK(equals(sd->econtent, list));
+        CHECK(inside(sd->econtent, der));
+    }
+    SECTION("a SEQUENCE in the indefinite length form gives its whole encoding, end-of-contents included") {
+        SdSpec spec;
+        spec.econtent_type = "1.3.6.1.4.1.311.10.1";
+        const Der list = indefinite(0x30, cat(integer(7), octets(bytes("trust-list-body"))));
+        spec.econtent_raw = list;
+        const Der der = signed_data(spec);
+        const auto sd = read_signed_data(sp(der));
+        REQUIRE(sd.has_value());
         CHECK(equals(sd->econtent, list));
         CHECK(inside(sd->econtent, der));
     }
@@ -221,11 +263,66 @@ TEST_CASE("cert_cms: read_signed_data refuses the hostile set", "[cert_cms]") {
         const Der element_after = cat(der, null_der());
         CHECK_FALSE(read_signed_data(sp(element_after)).has_value());
     }
-    SECTION("an indefinite length, on the ContentInfo or on the SignedData") {
+    SECTION("an indefinite length reads as its definite twin, on the ContentInfo, the SignedData or both") {
+        const auto control = read_signed_data(sp(der));
+        REQUIRE(control.has_value());
         const Der outer = indefinite(0x30, cat(oid(kOidSignedData), ctx(0, seq(signed_data_body(spec)))));
-        CHECK_FALSE(read_signed_data(sp(outer)).has_value());
         const Der inner = content_info(indefinite(0x30, signed_data_body(spec)));
-        CHECK_FALSE(read_signed_data(sp(inner)).has_value());
+        for (const Der& twin : {outer, inner, signed_data_ber(spec)}) {
+            const auto sd = read_signed_data(sp(twin));
+            REQUIRE(sd.has_value());
+            CHECK(same_read(*sd, *control));
+            CHECK(inside(sd->econtent, twin));
+            for (const auto c : sd->certificates)
+                CHECK(inside(c, twin));
+        }
+    }
+    SECTION("an indefinite length with no end-of-contents, or a wrong one") {
+        const Der twin = signed_data_ber(spec);
+        REQUIRE(read_signed_data(sp(twin)).has_value());
+        Der none = twin;
+        none.resize(none.size() - 2);
+        CHECK_FALSE(read_signed_data(sp(none)).has_value());
+        Der wrong = twin;
+        wrong.back() = 0x01;
+        CHECK_FALSE(read_signed_data(sp(wrong)).has_value());
+        // The SignedData alone is left open, inside a ContentInfo whose own lengths are consistent.
+        const Der open_signed_data = content_info(cat(Der{0x30, 0x80}, signed_data_body(spec)));
+        CHECK_FALSE(read_signed_data(sp(open_signed_data)).has_value());
+    }
+    SECTION("an indefinite length on a primitive value") {
+        SdSpec prim = spec;
+        prim.econtent.reset();
+        prim.econtent_raw = cat(Der{0x04, 0x80}, bytes("abc"), Der{0x00, 0x00});
+        CHECK_FALSE(read_signed_data(sp(signed_data(prim))).has_value());
+    }
+    SECTION("an indefinite length nested past 32") {
+        SdSpec shallow = spec;
+        shallow.econtent.reset();
+        shallow.econtent_raw = nested_indefinite(8);
+        const Der ok = signed_data(shallow);
+        const auto sd = read_signed_data(sp(ok));
+        REQUIRE(sd.has_value());
+        CHECK(equals(sd->econtent, nested_indefinite(8)));
+        SdSpec deep = spec;
+        deep.econtent.reset();
+        deep.econtent_raw = nested_indefinite(40);
+        CHECK_FALSE(read_signed_data(sp(signed_data(deep))).has_value());
+    }
+    SECTION("every proper prefix of the indefinite length twin") {
+        const Der twin = signed_data_ber(spec);
+        std::size_t accepted = 0;
+        for (std::size_t n = 0; n < twin.size(); ++n)
+            if (read_signed_data(sp(twin).first(n)))
+                ++accepted;
+        CHECK(accepted == 0);
+    }
+    SECTION("a byte after an indefinite length ContentInfo") {
+        Der after = signed_data_ber(spec);
+        after.push_back(0x00);
+        CHECK_FALSE(read_signed_data(sp(after)).has_value());
+        const Der element_after = cat(signed_data_ber(spec), null_der());
+        CHECK_FALSE(read_signed_data(sp(element_after)).has_value());
     }
     SECTION("an outer element that is not a SEQUENCE") {
         Der wrong_tag = der;
@@ -301,10 +398,13 @@ TEST_CASE("cert_cms: read_signed_data refuses the hostile set", "[cert_cms]") {
         // The controls: attributes of an unknown type read, down to a nest of 8.
         CHECK(read_signed_data(sp(with_attrs(attribute("1.2.3.4", integer(5))))).has_value());
         CHECK(read_signed_data(sp(with_attrs(attribute("1.2.3.4", nested_sequences(8))))).has_value());
-        // An indefinite length, as the whole attribute or as an element where an attribute belongs.
+        // An attribute in the indefinite length form reads like its definite twin; an empty indefinite SEQUENCE is
+        // no Attribute, and one with no end-of-contents does not read.
+        CHECK(read_signed_data(sp(with_attrs(indefinite(0x30, cat(oid("1.2.3.4"), set_of(integer(5))))))).has_value());
         CHECK_FALSE(read_signed_data(sp(with_attrs(indefinite(0x30, Der{})))).has_value());
-        CHECK_FALSE(
-            read_signed_data(sp(with_attrs(indefinite(0x30, cat(oid("1.2.3.4"), set_of(integer(5))))))).has_value());
+        Der open_attr = indefinite(0x30, cat(oid("1.2.3.4"), set_of(integer(5))));
+        open_attr.resize(open_attr.size() - 2);
+        CHECK_FALSE(read_signed_data(sp(with_attrs(open_attr))).has_value());
         // A truncation: the attribute claims a byte its [1] does not hold.
         Der cut = attribute("1.2.3.4", integer(5));
         cut.pop_back();
@@ -333,6 +433,7 @@ TEST_CASE("cert_cms: read_signed_data refuses the hostile set", "[cert_cms]") {
         for (const auto type : {kOidRfc3161Token, kOidNestedSignature}) {
             INFO(type);
             CHECK(read_signed_data(sp(with_attr(type, signed_data(spec)))).has_value()); // the control
+            CHECK(read_signed_data(sp(with_attr(type, signed_data_ber(spec)))).has_value()); // its indefinite twin
             CHECK_FALSE(read_signed_data(sp(with_attr(type, integer(5)))).has_value());
             CHECK_FALSE(read_signed_data(sp(with_attr(type, nested_sequences(40)))).has_value());
             CHECK_FALSE(read_signed_data(sp(with_attr(type, indefinite(0x30, Der{})))).has_value());
@@ -366,10 +467,23 @@ TEST_CASE("cert_cms: read_signed_data refuses the hostile set", "[cert_cms]") {
         SdSpec bad_cert = spec;
         bad_cert.other_cert_choices = {integer(5)}; // neither a Certificate nor a tagged choice
         CHECK_FALSE(read_signed_data(sp(signed_data(bad_cert))).has_value());
+        SdSpec bad_form = spec;
+        bad_form.other_cert_choices = {indefinite(0x30, Der{})}; // a Certificate must be a definite length SEQUENCE
+        CHECK_FALSE(read_signed_data(sp(signed_data(bad_form))).has_value());
         SdSpec two_contents = spec;
         two_contents.econtent.reset();
         two_contents.econtent_raw = cat(integer(1), integer(2)); // eContent [0] holds one element
         CHECK_FALSE(read_signed_data(sp(signed_data(two_contents))).has_value());
+        SdSpec segmented = spec;
+        segmented.econtent.reset();
+        segmented.econtent_raw = tlv(0x24, cat(octets(bytes("ab")), octets(bytes("cd")))); // a constructed OCTET STRING
+        CHECK_FALSE(read_signed_data(sp(signed_data(segmented))).has_value());
+        segmented.econtent_raw = indefinite(0x24, cat(octets(bytes("ab")), octets(bytes("cd"))));
+        CHECK_FALSE(read_signed_data(sp(signed_data(segmented))).has_value());
+        SdSpec neither = spec;
+        neither.econtent.reset();
+        neither.econtent_raw = integer(5); // neither an OCTET STRING nor a SEQUENCE
+        CHECK_FALSE(read_signed_data(sp(signed_data(neither))).has_value());
     }
 }
 
@@ -379,6 +493,16 @@ TEST_CASE("cert_cms: signer_roles marks all four roles in a signature with a tim
     const Der der = signed_with_timestamp();
     const auto roles = signer_roles(sp(der));
     require_roles(roles, der,
+                  {{certificate(kLeaf), Role::signer},
+                   {certificate(kInter), Role::chain},
+                   {certificate(kTsa), Role::timestamp_signer},
+                   {certificate(kTsaRoot), Role::timestamp_chain}});
+}
+
+TEST_CASE("cert_cms: the indefinite length twin of a signature gives the same certificates and roles", "[cert_cms]") {
+    const Der twin = signed_with_timestamp(true);
+    REQUIRE(read_signed_data(sp(twin)).has_value());
+    require_roles(signer_roles(sp(twin)), twin,
                   {{certificate(kLeaf), Role::signer},
                    {certificate(kInter), Role::chain},
                    {certificate(kTsa), Role::timestamp_signer},
@@ -568,7 +692,10 @@ TEST_CASE("cert_cms: past depth 3 only the framing of a nested value is checked"
     const Der framed = chain_with_tail(0, 3, not_signed_data);
     REQUIRE(read_signed_data(sp(framed)).has_value());
     CHECK(signer_roles(sp(framed)).size() == 4);
-    const Der unframed = chain_with_tail(0, 3, indefinite(0x30, Der{}));
+    const Der indefinite_tail = chain_with_tail(0, 3, indefinite(0x30, Der{})); // framed in the other length form
+    REQUIRE(read_signed_data(sp(indefinite_tail)).has_value());
+    CHECK(signer_roles(sp(indefinite_tail)).size() == 4);
+    const Der unframed = chain_with_tail(0, 3, Der{0x30, 0x05, 0x01}); // claims five octets, holds one
     CHECK_FALSE(read_signed_data(sp(unframed)).has_value());
     CHECK(signer_roles(sp(unframed)).empty());
 
