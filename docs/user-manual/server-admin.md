@@ -5153,6 +5153,9 @@ affected indexes before refreshing the recorded version. An invalid index in
 below for a failed concurrent rebuild and verify every affected index is valid.
 A version refresh records the version only. Sorting can change while the reported version
 stays the same, in which case this check can pass before the indexes have been repaired.
+If sorting changed and an affected index is stale, a REST or MCP inventory query can
+store a child set that omits matching devices. Rebuilding the index repairs future
+reads. A child already created with missing members must be recreated.
 
 If maintenance was missed, have schedule owners disable dependent schedules and pause ad
 hoc use of suspect sets, including `NOT from_result_set` exclusions, by name and by ID.

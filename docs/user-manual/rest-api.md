@@ -9574,11 +9574,8 @@ before paging. Different versions, a missing actual version for a recorded versi
 returns `RESULT_SET_STORE_UNAVAILABLE` with a 5-second retry hint. Neither case creates a
 partial child. A PostgreSQL catalog privilege denial returns **503** `RESULT_SET_CATALOG_PERMISSION_DENIED` with a null retry hint and instructions to restore the database role’s catalog privileges. See [PostgreSQL collation maintenance](server-admin.md#postgresql-collation-version)
 for the check's limits and operator repair steps.
-One behavior worth calling out here: when the underlying inventory read hits
-the server row cap or 8 MiB aggregate payload cap, the route returns **503**
-("inventory query truncated ... refusing to materialise a partial result set") rather than
-persisting a silently-incomplete set — a fleet-targeting set is never silently
-narrowed. **(#4496)** A candidate inventory record excluded by the JSON depth
+When the inventory read hits the server row cap or 8 MiB aggregate payload cap,
+the route returns **503** and creates no result set. **(#4496)** A candidate inventory record excluded by the JSON depth
 guard (a poisoned/over-nested `data_json` row; the exclusion check runs
 before condition matching, so a record's plugin/fields need not relate to
 the query's conditions to trigger it; see json-dump-depth-guard below) gets
