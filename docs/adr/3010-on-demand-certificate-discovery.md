@@ -317,8 +317,9 @@ never lexed, copied or measured, and a file with one private key and two public 
 `format_unsupported`, no object). An entry of kty `oct`, an unknown kty, or an entry with a missing or malformed member yields
 no key and leaves the rest of the file read. The `id` of a key is the SHA-256 of its RFC 7638 thumbprint input (the required
 members in lexicographic order, no whitespace), so two entries with one thumbprint are two occurrences of one object. The
-`kid`, `use` and `alg` of an entry are properties of the occurrence, copied only when printable ASCII text of at most 64 KiB
-(`kMaxPropBytes`) and left out otherwise. `x5u` is never read and nothing is fetched; each `x5c` entry is an `x509` object of
+`kid`, `use` and `alg` of an entry are properties of the occurrence, copied when printable ASCII text of at most 64 KiB
+(`kMaxPropBytes`); a value over that bound is a `-` property row with its real length, the note `prop_over_bound` and the
+source `partial`, with none of its bytes, and any other value is left out. `x5u` is never read and nothing is fetched; each `x5c` entry is an `x509` object of
 its own. A file is parsed only up to 8 MiB (`kMaxFileBytes`), 16 levels of nesting and 1,024 entries of a `keys` member; a
 file past a bound yields nothing (`unsupported` with `format_unsupported`).
 
