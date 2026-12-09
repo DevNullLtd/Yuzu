@@ -11,7 +11,8 @@ reordering the call compiles and every behavioural test stays green while plugin
   1. `drain_detached_collectors_or_exit()` runs on BOTH teardown paths (the Run() ScopeExit and the
      reconnect-loop normal exit), after `quiesce_run_workers()` and before `trigger_engine_.stop()`
      and the plugin shutdown loop.
-  2. The source factory receives the AGENT-owned `collector_workers_`, not a private object.
+  2. The installed_software and device_ci source factories receive the AGENT-owned
+     `collector_workers_`, not a private object.
   3. `collector_workers_` is a class-scope member created once. The factory runs inside the
      per-CONNECTION sync thread, so a worker object created there would be rebuilt on every
      reconnect while a worker from the previous connection is still inside a plugin.
@@ -102,6 +103,9 @@ def problems(src):
         out.append("make_installed_software_source no longer receives "
                    "(sync_plugins, kv_get, kv_set, collector_workers_)")
 
+    if not re.search(r"make_device_ci_source\([^;]*,\s*collector_workers_\s*\)", t):
+        out.append("make_device_ci_source is not handed collector_workers_ as its last argument")
+
     # 3. The workers object is one class-scope member (4-space indent, matched on the RAW text so
     #    a same-named local inside the sync thread's lambda cannot satisfy it) and is made once.
     if len(re.findall(r"(?m)^    std::shared_ptr<CollectorWorkers> collector_workers_\b", src)) != 1:
@@ -177,6 +181,9 @@ MUTATIONS = [
     (r"(void drain_detached_collectors_or_exit\(\) noexcept \{.*?duration_cast<std::chrono::milliseconds>\("
      r"\s*)yuzu::agent::kOrphanDrainGrace", r"\g<1>std::chrono::seconds{0}", re.S, 1,
      "`kOrphanDrainGrace` as the grace"),
+    # 12. the device_ci factory handed no shared workers
+    (r"(make_device_ci_source\([^;]*,\s*)collector_workers_(\s*\))", r"\g<1>nullptr\g<2>", 0, 1,
+     "make_device_ci_source is not handed"),
 ]
 
 

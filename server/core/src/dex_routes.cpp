@@ -3304,6 +3304,14 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                               esc(with_output->output.substr(6, 200)));
                 return;
             }
+            // An `error|` line further into the output (a wide line that is not a full
+            // row) is the same device error, not "no history": show it, audit nothing.
+            auto parsed = parse_dex_perf_output_ex(with_output->output);
+            if (parsed.info.state == DexEchoParseState::kDeviceError) {
+                note(res, "The device reported an error: " +
+                              esc(dex_clean_device_text(parsed.info.device_error, 200)));
+                return;
+            }
             // #4035: the poll route is where the parsed perf history actually
             // reaches the operator — the /perf dispatch above audits the
             // REQUEST, but only THIS route renders the output, so the access
@@ -3318,8 +3326,7 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
             (void)detail::emit_behavioral_audit(
                 audit_fn_, req, res, "dex.device.perf.query", "rendered", "Agent", id,
                 "poll result rendered for command_id=" + command_id);
-            res.set_content(render_dex_perf_panel(parse_dex_perf_output(with_output->output)),
-                            "text/html; charset=utf-8");
+            res.set_content(render_dex_perf_panel(parsed.rows), "text/html; charset=utf-8");
             return;
         }
         if (failed) {
@@ -3475,6 +3482,15 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                                        esc(with_output->output.substr(6, 200)));
                          return;
                      }
+                     // An `error|` line further into the output (a wide line that is not a
+                     // full row) is the same device error, not "no history": show it, audit
+                     // nothing.
+                     auto parsed = parse_dex_procperf_output_ex(with_output->output);
+                     if (parsed.info.state == DexEchoParseState::kDeviceError) {
+                         note(res, "The device reported an error: " +
+                                       esc(dex_clean_device_text(parsed.info.device_error, 200)));
+                         return;
+                     }
                      // #4035: same audit-gap fix as the sibling /device/perf/result
                      // route — the poll is where the per-app output actually
                      // reaches the operator, so it needs its own audit row
@@ -3484,8 +3500,7 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                      (void)detail::emit_behavioral_audit(
                          audit_fn_, req, res, "dex.device.procperf.query", "rendered", "Agent", id,
                          "poll result rendered for command_id=" + command_id);
-                     res.set_content(render_dex_procperf_panel(
-                                         parse_dex_procperf_output(with_output->output), w),
+                     res.set_content(render_dex_procperf_panel(parsed.rows, w),
                                      "text/html; charset=utf-8");
                      return;
                  }

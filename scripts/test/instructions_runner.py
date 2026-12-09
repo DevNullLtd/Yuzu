@@ -421,6 +421,8 @@ _DEFINITION_PARAM_SEEDS: dict[tuple[str, str], str] = {
 # `source_kinds` (certificates.discover) is a closed vocabulary (machine, user, service, policy, enterprise,
 # trust) and the plugin refuses any other value with `bad_source_kinds`; `trust` is the read-only kind every
 # OS answers. certificates.scan has its own one-kind vocabulary (`file`) and refuses discover's kinds the same way.
+# certificates.walk reads the six of discover, `file` and `disk`; it gets `trust` too, so a runner pass never starts a
+# disk stage (the disk stage walks every local mount: only a source_kinds of `disk` or an empty one reaches it).
 
 
 def _contract_string(name: str, def_id: str = "") -> str | None:

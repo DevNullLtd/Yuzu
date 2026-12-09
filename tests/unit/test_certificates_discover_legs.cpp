@@ -9,7 +9,8 @@
  * MUTATION NOTES (each case FAILS if the named rule is removed):
  *  - file source: reading a block of a key file, following a link, reading below the depth cap, reporting an
  *    absent root as a gap or a link root as clean, or an unreadable directory as clean fails the tree cases;
- *    a resume that re-delivers the blocks already given, or ignores a changed stamp, fails the resume case.
+ *    a resume that re-delivers the blocks already given, or ignores a changed stamp, fails the resume case; a
+ *    page listing that drops the stop it is handed (the forward in make_posix_file_leg) fails the page-stop case.
  *  - parsers: decoding a non-certificate block, keeping a TRUSTED CERTIFICATE's trust record out of the
  *    properties, or taking a DER key file for a certificate fails the parser cases; each p11-kit attribute
  *    and the distrust-after times fail the p11-kit case.
@@ -23,6 +24,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "certificates_discover.hpp"
+#include "certificates_file_leg.hpp"
 #include "certificates_win_blob.hpp"
 
 #include <yuzu/agent/file_content_read.hpp>
@@ -187,7 +189,7 @@ std::vector<std::string> driver_rows(const fs::path& root, std::size_t slice_byt
         k.fill(0x33);
         return k;
     }();
-    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
         return yuzu::certificates_x509::decode_x509(b, as_of);
     };
     env.slice_bytes = slice_bytes;
@@ -420,7 +422,7 @@ TEST_CASE("discover file leg: driven through a slice, the rows of a real certifi
         k.fill(0x33);
         return k;
     }();
-    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
         return yuzu::certificates_x509::decode_x509(b, as_of);
     };
     std::vector<std::string> rows;
@@ -574,6 +576,29 @@ TEST_CASE("discover file leg: a record-capped DER certificate file is delivered,
     }
     CHECK(cap_cert == 1);
     CHECK(cap_bytes > 0);
+}
+
+TEST_CASE("discover file leg: the POSIX leg's page listing is interrupted by the stop it is handed, and lists whole without one",
+          "[certificates_discover_legs]") {
+    yuzu::test::TempDir tmp("yuzu_test_certpagestop_");
+    for (const char* name : {"a.pem", "b.pem", "c.pem"})
+        write_file(tmp.path / "certs" / name, "x");
+    const std::string dir = fs::canonical(tmp.path / "certs").string();
+    const cd::FileLeg leg = cd::make_posix_file_leg({}, {});
+
+    const cd::fsw::ListResult stopped = leg.fs.list_page(dir, {}, 100, [] { return true; });
+    CHECK(stopped.interrupted); // the page the walker's deadline cut: nothing of it is used
+    CHECK(stopped.entries.empty());
+    CHECK_FALSE(stopped.error);
+
+    const cd::fsw::ListResult whole = leg.fs.list_page(dir, {}, 100, [] { return false; }); // the control
+    CHECK_FALSE(whole.interrupted);
+    CHECK_FALSE(whole.error);
+    std::vector<std::string> names;
+    for (const auto& e : whole.entries)
+        names.push_back(e.name);
+    std::ranges::sort(names);
+    CHECK(names == std::vector<std::string>{"a.pem", "b.pem", "c.pem"});
 }
 
 #endif // !_WIN32
@@ -936,7 +961,7 @@ TEST_CASE("discover windows mapping: a store the system says is not there is com
         k.fill(0x44);
         return k;
     }();
-    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
         return yuzu::certificates_x509::decode_x509(b, as_of);
     };
     std::vector<std::string> rows;
@@ -989,7 +1014,7 @@ std::vector<std::string> plan_rows(const std::vector<win::ProfileStep>& steps) {
         k.fill(0x55);
         return k;
     }();
-    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
         return yuzu::certificates_x509::decode_x509(b, as_of);
     };
     std::vector<std::string> rows;

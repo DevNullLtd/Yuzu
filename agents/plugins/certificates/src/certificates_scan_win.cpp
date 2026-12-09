@@ -10,6 +10,8 @@
 
 #if defined(_WIN32)
 
+#include "certificates_file_leg.hpp"
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -49,12 +51,11 @@ namespace fsw = ::yuzu::shared::fs_walk;
     return fsw::walk_path_from_native(fsw::wtf8_from_utf16(std::u16string(w.begin(), w.end())));
 }
 
-/// What a root is, asked of the OS without following a link: only an absent directory is `not_found`.
+/// What a root is, asked of the OS without following a link: only an absent directory is `not_found`. A drive root and a
+/// root below one go through the same answer (the shared listing open, which re-asks the drive class and opens a bare
+/// root through the opener's root handle); a drive root never reads as a link.
 [[nodiscard]] fsw::RootState root_state_of(const std::string& walk_path, const fsw::DriveClassTest& drive_class) {
-    const auto wide = fsw::native_path_from_walk(walk_path);
-    if (!wide || !fsw::volume_is_fixed(walk_path, drive_class))
-        return fsw::RootState::other;
-    const auto opened = yuzu::win::open_dir_no_reparse(fsw::win_detail::to_wstring(*wide));
+    const auto opened = fsw::win_detail::open_dir_for_listing(walk_path, drive_class);
     switch (opened.status) {
     case yuzu::win::NoReparseOpen::ok: return fsw::RootState::ok;
     case yuzu::win::NoReparseOpen::absent: return fsw::RootState::not_found;
@@ -67,11 +68,23 @@ namespace fsw = ::yuzu::shared::fs_walk;
     return fsw::RootState::other;
 }
 
-[[nodiscard]] cd::FileLeg make_win_file_leg(std::function<bool()> stop) {
+} // namespace
+
+} // namespace yuzu::certificates_scan
+
+namespace yuzu::certificates_discover {
+
+std::optional<std::string> known_folder_program_data() {
+    return ::yuzu::certificates_scan::known_folder(FOLDERID_ProgramData);
+}
+
+FileLeg make_win_file_leg(std::function<bool()> stop) {
     const fsw::DriveClassTest drive_class = fsw::live_drive_class;
-    cd::FileLeg leg;
+    FileLeg leg;
     leg.fs = fsw::make_fs_ops(drive_class);
-    leg.root_state = [drive_class](const std::string& path) { return root_state_of(path, drive_class); };
+    leg.root_state = [drive_class](const std::string& path) {
+        return ::yuzu::certificates_scan::root_state_of(path, drive_class);
+    };
     leg.read_chunk = [](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
         return yuzu::agent::chunk_of(
             yuzu::agent::read_file_content_chunk(path, {}, offset, max_bytes, yuzu::agent::kFileContentDeadline));
@@ -81,7 +94,9 @@ namespace fsw = ::yuzu::shared::fs_walk;
     return leg;
 }
 
-} // namespace
+} // namespace yuzu::certificates_discover
+
+namespace yuzu::certificates_scan {
 
 std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password) {
     std::vector<cd::Source> plan;
@@ -91,7 +106,7 @@ std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* 
     std::optional<std::string> system_drive;
     if (const auto windows = known_folder(FOLDERID_Windows); windows && windows->size() >= 2 && (*windows)[1] == ':')
         system_drive = windows->substr(0, 2);
-    const cd::FileLeg leg = make_win_file_leg(ctx.stop);
+    const cd::FileLeg leg = cd::paced(cd::make_win_file_leg(ctx.stop), ctx.pace);
     for (const ScanRoot& root : windows_roots(program_data, program_files, program_files_x86, system_drive))
         plan.push_back(scan_source(root, leg, operator_password));
     // a lookup that failed walks nothing and says so, once, never as "no certificates there"

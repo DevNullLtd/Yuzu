@@ -392,11 +392,8 @@ TEST_CASE("descriptor: interaction declares the session tables the bridge routes
     REQUIRE(collector.cancel_action != nullptr);
     CHECK(std::string_view{collector.cancel_action} == "survey_cancel");
 
-    REQUIRE(decl.storage_keys.size() == 2);
-    for (const char* key : {"dnd_enabled", "dnd_expires_at"})
-        CHECK(std::ranges::any_of(decl.storage_keys, [&](const char* k) {
-            return std::string_view{k} == key;
-        }));
+    REQUIRE(decl.storage_keys.size() == 1);
+    CHECK(std::string_view{decl.storage_keys[0]} == "dnd_state");
 
     // The route the daemon takes for each action, on each OS.
     using yuzu::agent::RouteKind;
@@ -445,6 +442,8 @@ TEST_CASE("interaction: set_dnd says so when the setting cannot be stored",
     REQUIRE(d != nullptr);
     yuzu::agent::LocalDispatcher dispatcher;
     const std::vector<YuzuParam> on{{"enabled", "true"}, {"duration_minutes", "5"}};
+    const std::vector<YuzuParam> off{{"enabled", "false"}};
+    const std::vector<YuzuParam> on_no_end{{"enabled", "true"}};
 
     SECTION("with no store behind the plugin") {
         static yuzu::agent::StandalonePluginContext no_store{"interaction", {}};
@@ -462,7 +461,26 @@ TEST_CASE("interaction: set_dnd says so when the setting cannot be stored",
         CHECK(out.rc == 0);
         CHECK(out.captured.find("dnd_enabled|true") != std::string::npos);
         CHECK(out.captured.find("status|ok") != std::string::npos);
-        CHECK(kv->get("interaction", "dnd_enabled") == std::optional<std::string>{"true"});
+        // One key holds the flag and its expiry.
+        CHECK(kv->list("interaction", "") == std::vector<std::string>{"dnd_state"});
+        const auto stored = kv->get("interaction", "dnd_state");
+        REQUIRE(stored.has_value());
+        CHECK(stored->starts_with("true "));
+        CHECK(*stored != "true 0");
+
+        CHECK(dispatcher.run(d, "set_dnd", off).rc == 0);
+        CHECK(kv->list("interaction", "") == std::vector<std::string>{"dnd_state"});
+        CHECK(kv->get("interaction", "dnd_state") == std::optional<std::string>{"false"});
+
+        // Seeded, then the store stops answering: the earlier value stands.
+        CHECK(dispatcher.run(d, "set_dnd", on_no_end).rc == 0);
+        CHECK(kv->get("interaction", "dnd_state") == std::optional<std::string>{"true 0"});
+        yuzu::agent::KvStore parked = std::move(*kv);
+        const auto refused = dispatcher.run(d, "set_dnd", off);
+        CHECK(refused.rc == 1);
+        CHECK(refused.captured == "status|error|do-not-disturb setting could not be stored");
+        *kv = std::move(parked);
+        CHECK(kv->get("interaction", "dnd_state") == std::optional<std::string>{"true 0"});
     }
 }
 DESCRIPTOR_TEST("agent_logging", "agent_logging", 2, "get_log", "get_key_files")

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""test_certificates_definition.py -- pins the `security.certificates.discover` and `security.certificates.scan`
-definitions to the plugin that answers them (ADR-3010; the scan definition shares discover's result columns and
-filters, takes its one keystore password by reference (ADR-3011), and states the window, tiers, depth and unsupported formats the code holds): the row_kind-first field_1..field_N columns against the row shapes
+"""test_certificates_definition.py -- pins the `security.certificates.discover`, `security.certificates.scan` and
+`security.certificates.walk` definitions to the plugin that answers them (ADR-3010; the scan definition shares
+discover's result columns and filters, takes its one keystore password by reference (ADR-3011), and states the window,
+tiers, depth and unsupported formats the code holds; the walk definition states the bounds of certificates_walk.hpp):
+the row_kind-first field_1..field_N columns against the row shapes
 agents/shared/cert_rows.hpp documents and writes, the eleven row kinds, every parameter and its bound
 against the header that enforces it (the convenience table is read from cert_filter.hpp, so a parameter
 added there without a definition entry fails here), the approval mode against the catalogue gate, the
@@ -30,6 +32,7 @@ PROTOCOLS_LEGS = PLUGIN_SRC / "protocols_legs.hpp"
 PROTOCOLS_ACTION = PLUGIN_SRC / "protocols_action.hpp"
 CERT_ROWS = SHARED / "cert_rows.hpp"
 CERT_FILTER = SHARED / "cert_filter.hpp"
+CERT_OBJECT = SHARED / "cert_object.hpp"
 DISCOVER = PLUGIN_SRC / "certificates_discover.hpp"
 BUNDLE_SERVICE = REPO_ROOT / "server" / "core" / "src" / "bundle_service.hpp"
 README = REPO_ROOT / "agents" / "plugins" / "certificates" / "README.md"
@@ -37,8 +40,10 @@ README = REPO_ROOT / "agents" / "plugins" / "certificates" / "README.md"
 DISCOVER_ID = "security.certificates.discover"
 PROTOCOLS_ID = "security.certificates.protocols"
 SCAN_ID = "security.certificates.scan"
+WALK_ID = "security.certificates.walk"
 SECRET_PARAM = "keystore_secret_ref"  # the one parameter of scan that names a keystore password (a reference)
 SCAN = PLUGIN_SRC / "certificates_scan.hpp"
+WALK = PLUGIN_SRC / "certificates_walk.hpp"
 ALL_OS = ["windows", "linux", "darwin"]
 # The window of an RFC 3339 UTC instant (YYYY-MM-DDTHH:MM:SSZ): certificates_discover.hpp parse_as_of
 # takes either this or up to twelve digits, and spells the 20 as a literal.
@@ -67,7 +72,7 @@ def _definitions() -> list:
     assert [d["metadata"]["id"] for d in docs] == [
         "security.certificates.list", "security.certificates.details",
         "security.certificates.delete", DISCOVER_ID,
-        PROTOCOLS_ID, SCAN_ID], "certificates.yaml defines list, details, delete, discover, protocols, scan"
+        PROTOCOLS_ID, SCAN_ID, WALK_ID], "certificates.yaml defines list, details, delete, discover, protocols, scan, walk"
     return docs
 
 
@@ -81,6 +86,10 @@ def _protocols() -> dict:
 
 def _scan_definition() -> dict:
     return _definitions()[5]
+
+
+def _walk_definition() -> dict:
+    return _definitions()[6]
 
 
 def _row_shapes() -> dict:
@@ -220,8 +229,10 @@ class CertificatesDiscoverParameters(unittest.TestCase):
         filt = _text(CERT_FILTER)
         self.assertEqual(props["ca"]["validation"]["enum"], ["true", "false"])
         self.assertEqual(props["self_signed"]["validation"]["enum"], ["true", "false"])
-        self.assertEqual(props["kind"]["validation"]["enum"], ["x509"])
-        self.assertIn('detail::lower(v) != "x509"', filt)
+        names = re.search(r"kKindNames\s*=\s*\{([^}]*)\}", _text(CERT_OBJECT))
+        self.assertTrue(names, "kKindNames not found in cert_object.hpp")
+        self.assertEqual(props["kind"]["validation"]["enum"], re.findall(r'"([^"]+)"', names.group(1)))
+        self.assertIn("kind_from_name(detail::lower(v))", filt)
         self.assertEqual(props["key_present"]["validation"]["enum"], ["true", "false", "present", "none", "unknown"])
         for spelling in ("true", "present", "false", "none", "unknown"):
             with self.subTest(spelling=spelling):
@@ -273,7 +284,7 @@ class CertificatesDiscoverContract(unittest.TestCase):
     def test_the_other_definitions_are_untouched_in_identity(self):
         docs = _definitions()
         self.assertEqual([d["spec"]["execution"]["action"] for d in docs],
-                         ["list", "details", "delete", "discover", "protocols", "scan"])
+                         ["list", "details", "delete", "discover", "protocols", "scan", "walk"])
         self.assertEqual(docs[2]["spec"]["approval"]["mode"], "role-gated")
 
     def test_approval_mode_matches_the_catalogue_gate(self):
@@ -291,7 +302,8 @@ class CertificatesDiscoverContract(unittest.TestCase):
     def test_description_states_the_wording_that_must_not_drift(self):
         text = _words(_definition()["metadata"]["description"])
         for phrase in (
-            "no private key is opened", "no key material is returned", "read-only", "one call is one slice",
+            "no private key is parsed or returned", "a secret key packet in a public key block or a binary keyring means no object from that file",
+            "read-only", "one call is one slice",
             "a slice is not a snapshot", "coverage row", "join on id and occ_id", "on by default",
             "forensics:read", "personal data", "profile_hive_not_loaded",
         ):
@@ -299,7 +311,9 @@ class CertificatesDiscoverContract(unittest.TestCase):
                 self.assertIn(phrase, text)
         self.assertIn("profile_hive_not_loaded", _coverage_reasons())
         # What must not be claimed: a complete or exhaustive answer, and any export of a key.
-        for phrase in ("no entry is skipped", "exhaustive", "export the key", "snapshot of the device"):
+        # nor that no private key is opened: a keyring file that holds a secret packet is read and refused
+        for phrase in ("no entry is skipped", "exhaustive", "export the key", "snapshot of the device",
+                       "no private key is opened", "no key material is returned"):
             with self.subTest(forbidden=phrase):
                 self.assertNotIn(phrase, text)
 
@@ -634,12 +648,15 @@ class CertificatesScanDefinition(unittest.TestCase):
             "a slice is not a snapshot", "coverage row", "join on id and occ_id", "on by default", "forensics:read",
             "personal data", "user_dir_unmeasured", "format_unsupported", "legacy_cipher_unavailable",
             "keystore_locked", "kdf_over_bound", "store_changed_during_read", "ks.opened_with", "never the password",
-            "never opened",
+            "never opened", "owner_or_link_refused", "owns it and it has one link",
+            "a key comment, an option value and a known_hosts host name are never reported",
+            "a secret key packet in a public key block or a binary keyring means no object from that file",
+            "its x.509 blobs are format_unsupported", "that any other root of any os meets is read the same way",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
         for token in ("user_dir_unmeasured", "format_unsupported", "legacy_cipher_unavailable", "keystore_locked",
-                      "kdf_over_bound", "store_changed_during_read"):
+                      "kdf_over_bound", "store_changed_during_read", "owner_or_link_refused"):
             with self.subTest(reason=token):
                 self.assertIn(token, _coverage_reasons())
         # what the code does not do: it reads a key-bearing file into memory while it parses it, so it never "opens
@@ -663,7 +680,7 @@ class CertificatesScanDefinition(unittest.TestCase):
         listing = re.search(r"\(the extensions (.*?) and the names (.*?)\)", text)
         self.assertTrue(listing, "the sentence that lists the tier 1 extensions and names is gone")
         listed_extensions = re.findall(r"[a-z0-9]+", listing.group(1))
-        listed_names = re.findall(r"[a-z0-9.]+", listing.group(2))
+        listed_names = re.findall(r"[a-z0-9._]+", listing.group(2))
         for ext in _constant_list(SCAN, "kTier1Extensions"):
             self.assertIn(ext.lstrip("."), listed_extensions, ext)
         for name in _constant_list(SCAN, "kTier1Names"):
@@ -698,10 +715,10 @@ class CertificatesScanDefinition(unittest.TestCase):
             self.assertIn(f"`{name}`", scan, name)
         for path, depth in _root_specs("kLinuxRoots") + _root_specs("kMacosRoots"):
             self.assertIn(f"`{path}` {depth}", scan, path)
-        for path, depth in _root_specs("kLinuxUserRoots"):
+        for path, depth in _root_specs("kLinuxUserRoots") + _root_specs("kLinuxUserKeyRoots"):
             self.assertIn(f"`~/{path}` {depth}", scan, path)
         for reason in ("keystore_locked", "format_unsupported", "kdf_over_bound", "user_dir_unmeasured",
-                       "legacy_cipher_unavailable", "store_changed_during_read"):
+                       "legacy_cipher_unavailable", "store_changed_during_read", "owner_or_link_refused"):
             self.assertIn(reason, scan)
             self.assertIn(reason, _coverage_reasons())
         for fmt in ("NSS `cert8.db`", "BCFKS", "IBM KDB", "BouncyCastle UBER", "`.sst`"):
@@ -717,6 +734,172 @@ class CertificatesScanDefinition(unittest.TestCase):
         for forbidden in ("No password parameter exists", "no secret is fetched", "later change on the secret plane"):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, scan)
+
+
+class CertificatesWalkDefinition(unittest.TestCase):
+    """The walk definition: discover's rows and filters over the stages of certificates_walk.hpp, its own gate and
+    vocabulary and cursor bound, and every bound it states read from the header that enforces it (never seeded from
+    the value under test)."""
+
+    def test_it_is_the_same_rows_and_filters_with_its_own_action_gate_and_vocabulary(self):
+        walk, disc = _walk_definition(), _definition()
+        self.assertEqual(walk["spec"]["execution"], {"plugin": "certificates", "action": "walk", "concurrency": "per-device"})
+        self.assertEqual(sorted(walk["spec"]["parameters"]["properties"]), sorted(disc["spec"]["parameters"]["properties"]))
+        for name, prop in walk["spec"]["parameters"]["properties"].items():
+            if name not in ("source_kinds", "cursor"):
+                self.assertEqual(prop, disc["spec"]["parameters"]["properties"][name], name)
+        # the columns are discover's, except the one sentence that lists the kinds a coverage row can carry
+        wcols, dcols = walk["spec"]["result"]["columns"], disc["spec"]["result"]["columns"]
+        self.assertEqual([c["name"] for c in wcols], [c["name"] for c in dcols])
+        for w, d in zip(wcols, dcols):
+            if w["name"] != "field_2":
+                self.assertEqual(w, d, w["name"])
+        self.assertEqual(walk["spec"]["platforms"], ALL_OS)
+        self.assertEqual(walk["spec"]["type"], "question")
+        self.assertEqual(walk["spec"]["gather"]["ttlSeconds"], 300)
+        self.assertEqual(walk["status"]["phase"], "active")
+
+    def test_no_parameter_carries_a_password_or_a_secret(self):
+        for name in _walk_definition()["spec"]["parameters"]["properties"]:
+            with self.subTest(parameter=name):
+                self.assertNotRegex(name, re.compile(r"pass|secret|credential|token|pin$|key_?file", re.I))
+        self.assertNotIn("yuzu_ctx_get_secret", _text(WALK))
+
+    def test_the_vocabulary_and_the_cursor_bound_are_the_header_constants(self):
+        kinds = _constant_list(WALK, "kWalkSourceKinds")
+        self.assertEqual(kinds, _source_kinds() + _constant_list(DISCOVER, "kScanSourceKinds") + ["disk"])
+        props = _walk_definition()["spec"]["parameters"]["properties"]
+        text = _words(props["source_kinds"]["description"])
+        for kind in kinds:
+            self.assertRegex(text, rf"(?<!\w){kind}(?!\w)")
+        self.assertIn("bad_source_kinds", text)
+        self.assertEqual(props["cursor"]["validation"]["maxLength"], _int_constant(WALK, "kWalkMaxCursorBytes"))
+        self.assertIn("bad_cursor", _words(props["cursor"]["description"]))
+        # every kind the walk emits is named where the kinds are listed
+        columns = {c["name"]: c for c in _walk_definition()["spec"]["result"]["columns"]}
+        coverage = re.search(r"coverage: the source kind \(([^)]*)\)", columns["field_2"]["description"])
+        self.assertTrue(coverage)
+        meaning = next(m for k, _, _, m in _key_table() if k == "occ.source_kind")
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                self.assertRegex(coverage.group(1), rf"(?<!\w){kind}(?!\w)")
+                self.assertRegex(meaning, rf"(?<!\w){kind}(?!\w)")
+
+    def test_approval_mode_matches_the_catalogue_gate(self):
+        row = re.search(r'\.action = "walk",(.*?)\n    \},', _text(FRAGMENT), re.S)
+        self.assertTrue(row, "no walk row in the certificates fragment")
+        self.assertIn("ExecuteGate::AdminOrApproval", row.group(1))
+        self.assertIn('.continuation_param = "cursor"', row.group(1))  # the second declaring row (roadmap PR 5)
+        self.assertIn("DispatchClass::ReadOnly", row.group(1))
+        self.assertIn("StoredRowTier::ForensicsRead", row.group(1))
+        self.assertEqual(_walk_definition()["spec"]["approval"]["mode"], "role-gated")
+
+    def test_description_states_the_wording_that_must_not_drift(self):
+        text = _words(_walk_definition()["metadata"]["description"])
+        for phrase in (
+            "no private key is parsed or returned", "are wiped when the parse ends", "are freed, not wiped",
+            "no secret is fetched", "read-only", "one call is one slice", "a slice is not a snapshot", "coverage row",
+            "join on id and occ_id", "on by default", "forensics:read", "personal data", "never opened",
+            "then the disks", "is not followed and is not reported", "is not named", "a path rule", "one walk runs at a time", "answers busy with the cursor it was given",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+        for phrase in ("exhaustive", "no entry is skipped", "export the key", "snapshot of the device", "every file",
+                       "no private key is opened", "holds no secret", "no key material is returned", "complete walk"):
+            with self.subTest(forbidden=phrase):
+                self.assertNotIn(phrase, text)
+
+    def test_every_reason_it_names_is_in_the_closed_table_and_every_mount_reason_is_named(self):
+        text = _words(_walk_definition()["metadata"]["description"])
+        reasons = set(_coverage_reasons()) | set(_constant_list(DISCOVER, "kCoverageStates"))
+        for token in sorted(set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", text))):
+            if token in ("occ_id", "opened_with", "source_kinds"):  # a column, a property and a parameter, not reasons
+                continue
+            if token in _constant_list(SCAN, "kTier1Names"):  # a file name the scan rule reads, not a reason
+                continue
+            with self.subTest(token=token):
+                self.assertIn(token, reasons)
+        for token in ("network_mount", "fstype_not_allowed", "private_namespace", "duplicate_mount", "behind_network_mount",
+                      "firmlinks_only", "user_dir_unmeasured", "reparse_point_not_read", "walk_budget", "no_progress",
+                      "deadline_exceeded"):
+            with self.subTest(named=token):
+                self.assertIn(token, text)
+
+    def test_the_bounds_it_states_are_the_constants_the_agent_holds(self):
+        text = _words(_walk_definition()["metadata"]["description"])
+        self.assertIn(f"{_int_constant(WALK, 'kWalkDiskDepth')} directory levels", text)
+        walker = _text(SHARED / "fs_walk.hpp")
+        entries = int(re.search(r"max_dir_entries\{([0-9']+)\}", walker).group(1).replace("'", ""))
+        self.assertIn(f"over {entries:,} entries", text)
+        budget = re.search(r"kWalkActionBudget\{(\d+)\}", _text(WALK))
+        self.assertTrue(budget, "kWalkActionBudget not found in certificates_walk.hpp")
+        self.assertIn(f"after {int(budget.group(1))} seconds", text)
+        self.assertIn(f"{NUMBER_WORDS[_int_constant(DISCOVER, 'kMaxReadTries')]} tries", text)
+        window = _product(DISCOVER, "kFileWindowBytes")
+        self.assertIn(f"{window // (1024 * 1024)} mib", text)
+        self.assertIn(f"{_product(DISCOVER, 'kSniffBytes') // 1024} kib", text)
+        self.assertIn(f"{_int_constant(DISCOVER, 'kMaxCertsPerContainer')} certificates", text)
+        listing = re.search(r"\(the extensions (.*?) and the names (.*?)\)", text)
+        self.assertTrue(listing, "the sentence that lists the tier 1 extensions and names is gone")
+        for ext in _constant_list(SCAN, "kTier1Extensions"):
+            self.assertIn(ext.lstrip("."), re.findall(r"[a-z0-9]+", listing.group(1)), ext)
+        for name in _constant_list(SCAN, "kTier1Names"):
+            self.assertIn(name, re.findall(r"[a-z0-9._]+", listing.group(2)), name)
+
+
+class CertificatesWalkReadme(unittest.TestCase):
+    """The README's closed reason list is the header's, and its walk section states what the code holds."""
+
+    def _walk_section(self) -> str:
+        text = _text(README)
+        start = text.index("### Walk: stages, disks and limits")
+        end = text.index("### Diagrams")
+        return " ".join(text[start:end].split())
+
+    def test_the_closed_reason_list_is_the_header_table_element_for_element(self):
+        coverage = next(line for line in _text(README).splitlines() if line.startswith("- **Coverage rows.**"))
+        listing = coverage[coverage.index("The reasons are a closed set:"):coverage.index("`-` means none")]
+        named = [word for word in re.findall(r"`(\w+)`", listing) if word not in ("scan", "walk")]  # the actions it names
+        self.assertEqual(named, _coverage_reasons())
+
+    def test_the_walk_section_states_the_constants_the_agent_holds(self):
+        section = self._walk_section()
+        self.assertIn(f"{_int_constant(WALK, 'kWalkDiskDepth')} directory levels", section)
+        self.assertIn(f"{_int_constant(WALK, 'kMaxWalkPathBytes')} bytes", section)
+        walker = _text(SHARED / "fs_walk.hpp")
+        entries = int(re.search(r"max_dir_entries\{([0-9']+)\}", walker).group(1).replace("'", ""))
+        self.assertIn(f"{entries:,} entries", section)
+        budget = int(re.search(r"kWalkActionBudget\{(\d+)\}", _text(WALK)).group(1))
+        self.assertIn(f"{budget} second", section)
+        listing = int(re.search(r"kListDeadline\{(\d+)\}", _text(DISCOVER)).group(1))
+        read = int(re.search(r"kFileReadDeadline\{(\d+)\}", _text(DISCOVER)).group(1))
+        self.assertIn(f"list deadline ({listing} seconds)", section)
+        self.assertIn(f"read deadline ({read})", section)
+        self.assertLessEqual(listing + read, budget)
+        self.assertIn(f"{_product(DISCOVER, 'kSniffBytes') // 1024} KiB", section)
+        for reason in ("network_mount", "fstype_not_allowed", "private_namespace", "duplicate_mount", "behind_network_mount",
+                       "firmlinks_only", "user_dir_unmeasured", "reparse_point_not_read", "root_is_link", "walk_budget",
+                       "no_progress", "deadline_exceeded", "unreadable_file", "read_failed"):
+            with self.subTest(reason=reason):
+                self.assertIn(reason, section)
+                self.assertIn(reason, _coverage_reasons() + _constant_list(DISCOVER, "kCoverageStates"))
+        for source in ("walk:user_directories", "walk:volumes", "walk:mounts", "walk:disks", "walk:profiles"):
+            self.assertIn(source, section)
+        self.assertIn("`PUT /api/v1/plugin-config/certificates/kill-switch?action=walk", section)
+        self.assertIn("AdminOrApproval", section)
+        self.assertIn("continuation parameter", section)
+        self.assertIn("#8502", section)
+        self.assertNotIn("yuzu_ctx_get_secret", section)
+
+    def test_the_walk_section_makes_none_of_the_claims_the_code_does_not_hold(self):
+        section = self._walk_section().lower()
+        for phrase in ("exhaustive", "no entry is skipped", "every file", "snapshot of the device", "complete walk",
+                       "a skipped directory is named"):
+            with self.subTest(forbidden=phrase):
+                self.assertNotIn(phrase, section)
+        for phrase in ("first reason wins", "is not a snapshot", "not named", "more than one chunk", "reported by each stage that reads it"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, section)
 
 
 class CertificatesReadmeKeyTable(unittest.TestCase):
@@ -811,14 +994,14 @@ class CertificatesNeverSeedsAResultSet(unittest.TestCase):
 
 
 class CertificatesShipOn(unittest.TestCase):
-    """ADR-3010 D1/D11: every certificates action is on by default, with no kill-switch seed.
+    """ADR-3010 D1/D11/D12: every certificates action is on by default, with no kill-switch seed.
 
     A default-off seed is one `seed_kill_switch_default_off("<plugin>", ...)` or `seed_default_off_row("<plugin>",
     ...)` call in the server sources; a certificates action that gains one ships unreachable until an operator
     enables it, which nothing else would notice.
     """
 
-    ACTIONS = ("list", "details", "delete", "discover", "protocols", "scan")
+    ACTIONS = ("list", "details", "delete", "discover", "protocols", "scan", "walk")
 
     def test_no_default_off_seed_names_certificates(self):
         seeds = []
@@ -831,7 +1014,7 @@ class CertificatesShipOn(unittest.TestCase):
         self.assertTrue(seeds, "no default-off seed call found: this tripwire's pattern is stale")
         self.assertEqual([s for s in seeds if s[1] == "certificates"], [])
 
-    def test_the_enablement_units_carry_all_six_certificates_actions(self):
+    def test_the_enablement_units_carry_all_seven_certificates_actions(self):
         text = (REPO_ROOT / "server" / "core" / "src" / "enablement_units.hpp").read_text(encoding="utf-8")
         found = re.findall(r'\{"certificates",\s*"([a-z_]+)"', text)
         self.assertEqual(sorted(found), sorted(self.ACTIONS))
