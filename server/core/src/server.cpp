@@ -23744,6 +23744,8 @@ private:
                                                  /*broadcast_on_none=*/true);
 
                 if (outcome.sent > 0) {
+                    if (plugin == "echo")
+                        agent_service_.reset_echo_header(outcome.command_id);
                     // Publish RUNNING status + clear results via SSE.
                     // This MUST happen via SSE (not in the POST response)
                     // because the POST response races with SSE output

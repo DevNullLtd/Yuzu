@@ -36,7 +36,7 @@ const server = createServer((req, res) => {
     res.end(`<!doctype html><body data-page="dashboard" hx-ext="sse" sse-connect="/events">
       <span id="echo-coverage"></span><span id="echo-live-coverage"></span><span id="status-badge"></span>
       <div sse-swap="output" hx-swap="none"></div><div sse-swap="command-status" hx-swap="none"></div>
-      <div sse-swap="echo-partial" hx-swap="none"></div><table><tbody id="results-tbody"></tbody></table>
+      <div sse-swap="echo-partial" hx-swap="none"></div><table><thead id="results-thead"><tr><th>Agent</th><th>Previous label</th></tr></thead><tbody id="results-tbody"></tbody></table>
       <button id="send" hx-post="/api/dashboard/echo-execute" hx-swap="none">Run</button>
       <script>document.addEventListener("htmx:sseOpen", () => window.streamReady = true)</script>
       <script src="/htmx.js"></script><script src="/sse.js"></script><script src="/dashboard.js"></script>`);
@@ -59,10 +59,20 @@ try {
     assert.match(await page.$eval('#echo-live-coverage', el => el.textContent), /partial/);
   }
   assert.equal(await observer.$eval('#echo-coverage', el => el.textContent), '');
+  // A command-record lookup failed for the first frame, so there is no trusted
+  // schema event. The native response-provenance test pins the emitted fragments.
+  emit('output', '<thead id="results-thead" hx-swap-oob="true"><tr><th class="col-agent">Agent</th><th>Waiting for schema...</th></tr></thead>');
+
   emit('output', '<tbody id="results-tbody" hx-swap-oob="innerHTML"><tr data-live-table-reset="true"><td>Waiting</td></tr></tbody>');
   for (const page of [submitter, observer])
     await page.waitForFunction(() => document.querySelector('#echo-live-coverage').textContent === '');
   assert.match(await submitter.$eval('#echo-coverage', el => el.textContent), /partial/);
+  emit('output', '<tbody id="results-tbody" hx-swap-oob="beforeend"><tr><td>Device A</td><td>late value</td></tr></tbody>');
+  for (const page of [submitter, observer]) {
+    await page.waitForFunction(() => document.querySelector('#results-tbody').textContent.includes('late value'));
+    assert.deepEqual(await page.$$eval('#results-thead th', cells => cells.map(c => c.textContent)),
+                     ['Agent', 'Waiting for schema...']);
+  }
   loseReceipt = true;
   await submitter.click('#send');
   await submitter.waitForFunction(() => document.querySelector('#echo-coverage').textContent.includes('could not be verified'));
