@@ -519,10 +519,10 @@ certificate is left out.
 ADR-3011's residuals apply, among them that a gateway-routed agent is sent no secret. **No private key is parsed or
 returned:** key bags and key entries are skipped by their length without being parsed, and
 `tests/test_certificates_no_key_material.py` names, per file, what each reader may call. The buffer a read returns (the
-sniff, the read and the second read), each decrypted safe and each derived key are wiped on every exit after the read
-returns, a throw included. **Freed and not wiped:** the chunk copies the shared file reader
+sniff, the read and the second read), each decrypted safe, each derived key, the decoded body of each PEM relative block
+and its stripped base64 text are wiped on every exit after the read returns, a throw included. **Freed and not wiped:** the chunk copies the shared file reader
 (`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled when a read failed or a chunk call threw,
-OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it) and the base64 decode temporary of one de-armored OpenPGP line. The shared reader has other callers, so
+OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it), the base64 decode temporary of one de-armored OpenPGP line and what the base64 decoder had produced when it refused the body of a PEM relative block. The shared reader has other callers, so
 wiping it is a change of its own and not part of this one. A tier 2 file is read whole only on a certificate or PKCS#7
 block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
 bytes in memory: the claim is that none is parsed or returned, not that none is read and not that every copy is wiped.
