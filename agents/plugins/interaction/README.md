@@ -37,24 +37,24 @@ flowchart LR
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `input` | ✅ supported · rung 1 · user_session_bridge+native_form | 🟡 constrained · rung 3 · osascript | ✅ supported · rung 2 · zenity |
-| `message_box` | ✅ supported · rung 1 · user_session_bridge+native_form | 🟡 constrained · rung 3 · osascript | ✅ supported · rung 2 · zenity |
-| `notify` | ✅ supported · rung 1 · user_session_bridge+shell_notifyicon | 🟡 constrained · rung 3 · osascript | ✅ supported · rung 2 · notify_send |
+| `input` | ✅ supported · rung 1 · user_session_bridge+native_form | ✅ supported · rung 1 · user_session_bridge+native_form | ✅ supported · rung 2 · zenity |
+| `message_box` | ✅ supported · rung 1 · user_session_bridge+native_form | ✅ supported · rung 1 · user_session_bridge+native_form | ✅ supported · rung 2 · zenity |
+| `notify` | ✅ supported · rung 1 · user_session_bridge+shell_notifyicon | ✅ supported · rung 1 · user_session_bridge+native_panel | ✅ supported · rung 2 · notify_send |
 | `set_dnd` | ✅ supported · rung 1 · local_kv_store | ✅ supported · rung 1 · local_kv_store | ✅ supported · rung 1 · local_kv_store |
-| `survey` | ✅ supported · rung 1 · user_session_bridge+native_form | 🟡 constrained · rung 3 · osascript | ✅ supported · rung 2 · zenity |
-| `survey_cancel` | ✅ supported · rung 1 · agent_store | 🟡 planned · rung 1 · user_session_bridge | 🟡 planned · rung 1 · user_session_bridge |
-| `survey_result` | ✅ supported · rung 1 · agent_store | 🟡 planned · rung 1 · user_session_bridge | 🟡 planned · rung 1 · user_session_bridge |
+| `survey` | ✅ supported · rung 1 · user_session_bridge+native_form | ✅ supported · rung 1 · user_session_bridge+native_form | ✅ supported · rung 2 · zenity |
+| `survey_cancel` | ✅ supported · rung 1 · agent_store | ✅ supported · rung 1 · agent_store | 🟡 planned · rung 1 · user_session_bridge |
+| `survey_result` | ✅ supported · rung 1 · agent_store | ✅ supported · rung 1 · agent_store | 🟡 planned · rung 1 · user_session_bridge |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
 - **`input` / Windows** — runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent
-- **`input` / macOS** — no reachable GUI session under a headless/root LaunchDaemon
+- **`input` / macOS** — runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it
 - **`message_box` / Windows** — runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent
-- **`message_box` / macOS** — no reachable GUI session under a headless/root LaunchDaemon
+- **`message_box` / macOS** — runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it
 - **`notify` / Windows** — runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent; can be suppressed by the user's notification settings
-- **`notify` / macOS** — no reachable GUI session under a headless/root LaunchDaemon
+- **`notify` / macOS** — runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it
 - **`survey` / Windows** — runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent
-- **`survey` / macOS** — no reachable GUI session under a headless/root LaunchDaemon
+- **`survey` / macOS** — runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -209,7 +209,7 @@ Each action writes one or more `key|value` lines via `write_output()`. The dashb
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-03 · interactive user (elevated) · leg-hash 78ede327808b
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-03 · interactive user (elevated) · leg-hash 0c4a37a8c7f5
 
 ```
 == action=notify
@@ -248,27 +248,27 @@ status|not_reachable
 [rc] 1
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-03 · euid 501 · leg-hash 78ede327808b
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-09 · euid 501 · leg-hash 0c4a37a8c7f5
 
 ```
 == action=notify
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=message_box
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=input
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=survey
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=set_dnd
@@ -277,17 +277,17 @@ status|error|do-not-disturb setting could not be stored
 [rc] 1
 
 == action=survey_result
-status|error|answer-later surveys are not available on this OS
-[result_status] UNDECLARED / UNKNOWN
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=survey_cancel
-status|error|answer-later surveys are not available on this OS
-[result_status] UNDECLARED / UNKNOWN
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-03 · euid 0 · leg-hash 78ede327808b
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-03 · euid 0 · leg-hash 0c4a37a8c7f5
 
 ```
 == action=notify
@@ -338,7 +338,7 @@ status|error|answer-later surveys are not available on this OS
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/interaction/src/interaction_form_model.hpp` · `agents/plugins/interaction/src/interaction_form_win.cpp` · `agents/plugins/interaction/src/interaction_parsers.hpp` · `agents/plugins/interaction/src/interaction_plugin.cpp`
+- Plugin: `agents/plugins/interaction/src/interaction_form_mac.mm` · `agents/plugins/interaction/src/interaction_form_model.hpp` · `agents/plugins/interaction/src/interaction_form_run.hpp` · `agents/plugins/interaction/src/interaction_form_win.cpp` · `agents/plugins/interaction/src/interaction_parsers.hpp` · `agents/plugins/interaction/src/interaction_plugin.cpp`
 - Definitions: `content/definitions/interaction.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp`
 - Tests: `tests/unit/test_interaction_form_model.cpp` · `tests/unit/test_interaction_parsers.cpp`

@@ -580,25 +580,25 @@ implementation is.
 | installed_apps | list_inventory | macos | supported | 2 | system_profiler + pkgutil via bounded argv runner + native SecCode/CFBundle enrichment | - |
 | installed_apps | list_inventory | windows | supported | 1 | Reg*W enumeration of the Uninstall key(s) | - |
 | interaction | notify | linux | supported | 2 | notify_send | - |
-| interaction | notify | macos | constrained | 3 | osascript | no reachable GUI session under a headless/root LaunchDaemon |
+| interaction | notify | macos | supported | 1 | user_session_bridge+native_panel | runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it |
 | interaction | notify | windows | supported | 1 | user_session_bridge+shell_notifyicon | runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent; can be suppressed by the user's notification settings |
 | interaction | message_box | linux | supported | 2 | zenity | - |
-| interaction | message_box | macos | constrained | 3 | osascript | no reachable GUI session under a headless/root LaunchDaemon |
+| interaction | message_box | macos | supported | 1 | user_session_bridge+native_form | runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it |
 | interaction | message_box | windows | supported | 1 | user_session_bridge+native_form | runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent |
 | interaction | input | linux | supported | 2 | zenity | - |
-| interaction | input | macos | constrained | 3 | osascript | no reachable GUI session under a headless/root LaunchDaemon |
+| interaction | input | macos | supported | 1 | user_session_bridge+native_form | runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it |
 | interaction | input | windows | supported | 1 | user_session_bridge+native_form | runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent |
 | interaction | survey | linux | supported | 2 | zenity | - |
-| interaction | survey | macos | constrained | 3 | osascript | no reachable GUI session under a headless/root LaunchDaemon |
+| interaction | survey | macos | supported | 1 | user_session_bridge+native_form | runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it |
 | interaction | survey | windows | supported | 1 | user_session_bridge+native_form | runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent |
 | interaction | set_dnd | linux | supported | 1 | local_kv_store | - |
 | interaction | set_dnd | macos | supported | 1 | local_kv_store | - |
 | interaction | set_dnd | windows | supported | 1 | local_kv_store | - |
 | interaction | survey_result | linux | planned | 1 | user_session_bridge | - |
-| interaction | survey_result | macos | planned | 1 | user_session_bridge | - |
+| interaction | survey_result | macos | supported | 1 | agent_store | - |
 | interaction | survey_result | windows | supported | 1 | agent_store | - |
 | interaction | survey_cancel | linux | planned | 1 | user_session_bridge | - |
-| interaction | survey_cancel | macos | planned | 1 | user_session_bridge | - |
+| interaction | survey_cancel | macos | supported | 1 | agent_store | - |
 | interaction | survey_cancel | windows | supported | 1 | agent_store | - |
 | ioc | check | linux | supported | 1 | procfs | - |
 | ioc | check | macos | supported | 1 | libproc | UDP rows carry an empty state (no fabricated "LISTEN") — a real UDP listener still matches a port check, but its detail text differs from a TCP match; a port shared by more than one process (SO_REUSEPORT, prefork) reports the pid of one arbitrarily-chosen owner in its match detail, not every owner |

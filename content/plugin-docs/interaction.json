@@ -13,10 +13,10 @@
           "support": "supported"
         },
         "macos": {
-          "fallback": "no reachable GUI session under a headless/root LaunchDaemon",
-          "mechanism": "osascript",
-          "rung": "3",
-          "support": "constrained"
+          "fallback": "runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it",
+          "mechanism": "user_session_bridge+native_form",
+          "rung": "1",
+          "support": "supported"
         },
         "windows": {
           "fallback": "runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent",
@@ -39,10 +39,10 @@
           "support": "supported"
         },
         "macos": {
-          "fallback": "no reachable GUI session under a headless/root LaunchDaemon",
-          "mechanism": "osascript",
-          "rung": "3",
-          "support": "constrained"
+          "fallback": "runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it",
+          "mechanism": "user_session_bridge+native_form",
+          "rung": "1",
+          "support": "supported"
         },
         "windows": {
           "fallback": "runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent",
@@ -65,10 +65,10 @@
           "support": "supported"
         },
         "macos": {
-          "fallback": "no reachable GUI session under a headless/root LaunchDaemon",
-          "mechanism": "osascript",
-          "rung": "3",
-          "support": "constrained"
+          "fallback": "runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it",
+          "mechanism": "user_session_bridge+native_panel",
+          "rung": "1",
+          "support": "supported"
         },
         "windows": {
           "fallback": "runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent; can be suppressed by the user's notification settings",
@@ -117,10 +117,10 @@
           "support": "supported"
         },
         "macos": {
-          "fallback": "no reachable GUI session under a headless/root LaunchDaemon",
-          "mechanism": "osascript",
-          "rung": "3",
-          "support": "constrained"
+          "fallback": "runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it",
+          "mechanism": "user_session_bridge+native_form",
+          "rung": "1",
+          "support": "supported"
         },
         "windows": {
           "fallback": "runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent",
@@ -144,9 +144,9 @@
         },
         "macos": {
           "fallback": "",
-          "mechanism": "user_session_bridge",
+          "mechanism": "agent_store",
           "rung": "1",
-          "support": "planned"
+          "support": "supported"
         },
         "windows": {
           "fallback": "",
@@ -170,9 +170,9 @@
         },
         "macos": {
           "fallback": "",
-          "mechanism": "user_session_bridge",
+          "mechanism": "agent_store",
           "rung": "1",
-          "support": "planned"
+          "support": "supported"
         },
         "windows": {
           "fallback": "",
@@ -554,7 +554,7 @@
     "gathered": true,
     "mutating": true
   },
-  "leg_hash": "78ede327808b",
+  "leg_hash": "0c4a37a8c7f5",
   "manifest_version": 1,
   "name": "interaction",
   "outputs": [
@@ -1263,7 +1263,7 @@
       "stamp": {
         "date": "2026-12-03",
         "host_class": "vm",
-        "leg_hash": "78ede327808b",
+        "leg_hash": "0c4a37a8c7f5",
         "os": "linux",
         "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 0"
@@ -1277,13 +1277,13 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|missing required parameter: title"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1293,13 +1293,13 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|missing required parameter: title"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1309,13 +1309,13 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|missing required parameter: title"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1325,13 +1325,13 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|missing required parameter: title"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1357,13 +1357,13 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|answer-later surveys are not available on this OS"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1373,21 +1373,21 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|answer-later surveys are not available on this OS"
+            "status|not_reachable"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-12-03",
+        "date": "2026-12-09",
         "host_class": "bare-metal",
-        "leg_hash": "78ede327808b",
+        "leg_hash": "0c4a37a8c7f5",
         "os": "macos",
         "os_version": "macOS 27.2.1 arm64",
         "privilege": "euid 501"
@@ -1511,7 +1511,7 @@
       "stamp": {
         "date": "2026-12-03",
         "host_class": "bare-metal",
-        "leg_hash": "78ede327808b",
+        "leg_hash": "0c4a37a8c7f5",
         "os": "windows",
         "os_version": "Windows 10.0.26200 x86_64",
         "privilege": "interactive user (elevated)"
@@ -1596,7 +1596,9 @@
       "content/definitions/interaction.yaml"
     ],
     "plugin": [
+      "agents/plugins/interaction/src/interaction_form_mac.mm",
       "agents/plugins/interaction/src/interaction_form_model.hpp",
+      "agents/plugins/interaction/src/interaction_form_run.hpp",
       "agents/plugins/interaction/src/interaction_form_win.cpp",
       "agents/plugins/interaction/src/interaction_parsers.hpp",
       "agents/plugins/interaction/src/interaction_plugin.cpp"
