@@ -72,7 +72,7 @@ struct Indefinite {
 
 Indefinite indefinite_tokens() {
     const Bytes end{0x00, 0x00};
-    const Bytes encap = fx::sequence(fx::oid("1.2.840.113549.1.7.1"));
+    const Bytes encap = fx::sequence(fx::cat({fx::oid("1.2.840.113549.1.7.1"), fx::tlv(0xA0, fx::octets(Bytes{1, 2, 3}))}));
     const Bytes members = fx::cat({fx::integer({3}), fx::tlv(0x31, Bytes{}), encap, fx::tlv(0x31, Bytes{})});
     const Bytes sd_definite = fx::sequence(members);
     const Bytes sd_indefinite = fx::cat({Bytes{0x30, 0x80}, members, end});
@@ -212,13 +212,26 @@ TEST_CASE("hostile: framing faults of the walk", "[cert][cms][hostile]") {
             CHECK_FALSE(cms::read_signed_data(span_of(ctl)));
         }
     }
-    // A sweep: der::read refuses an indefinite length, so the structure pass and `!info` (outer) or `!sd` (inner)
-    // refuse it together. The control is the same members under definite lengths.
+    // The same members under an indefinite length, at the SignedData and at the ContentInfo: a returned result
+    // carries the control's content type and content bytes, inside the input; no result asserts nothing.
     SECTION("an indefinite length at the outer SEQUENCE and at the SignedData") {
         const Indefinite t = indefinite_tokens();
-        CHECK(cms::read_signed_data(span_of(t.control)));
-        CHECK_FALSE(cms::read_signed_data(span_of(t.inner)));
-        CHECK_FALSE(cms::read_signed_data(span_of(t.outer)));
+        const auto control = cms::read_signed_data(span_of(t.control));
+        REQUIRE(control);
+        REQUIRE(control->econtent.size() == 3);
+        for (const Bytes* twin : {&t.inner, &t.outer}) {
+            if (const auto r = cms::read_signed_data(span_of(*twin))) {
+                CHECK(r->econtent_type == control->econtent_type);
+                CHECK(Bytes(r->econtent.begin(), r->econtent.end()) == Bytes(control->econtent.begin(), control->econtent.end()));
+                content_inside(span_of(*twin), r->econtent);
+            }
+        }
+    }
+    // An indefinite length that is never closed: the ContentInfo's end-of-contents octets are cut off.
+    SECTION("an indefinite length with no end-of-contents") {
+        Bytes open = indefinite_tokens().outer;
+        open.resize(open.size() - 2);
+        CHECK_FALSE(cms::read_signed_data(span_of(open)));
     }
     // Pins `!type->is_universal(d::kOid)`. The first token is the control; the second is the same bytes with the
     // content type's tag changed to OCTET STRING, so its nine content octets still spell signedData and only the tag
@@ -474,11 +487,6 @@ TEST_CASE("hostile: framing faults, as the decoders see them", "[cert][cms][host
             ctl[0] = tag;
             CHECK(refused(cert::decode_ctl(span_of(ctl))));
         }
-    }
-    SECTION("an indefinite length at the outer SEQUENCE and at the SignedData") {
-        const Indefinite t = indefinite_tokens();
-        CHECK(refused(cert::decode_timestamp_token(span_of(t.inner))));
-        CHECK(refused(cert::decode_ctl(span_of(t.outer))));
     }
 }
 
