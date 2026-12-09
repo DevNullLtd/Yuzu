@@ -15,10 +15,13 @@
 //   2. the create block makes the panel only while the run is unsettled;
 //   3. the run ends once: a button or the close box (main thread), the cancel hook (another thread), or
 //      the worker's one timed wait reaching its deadline (no timer, no polling);
-//   4. the worker then queues one close block, the one main-thread teardown, and waits for it a bounded
-//      time; it returns the ending either way.
-// release_form_resources queues one last block that tears down every panel still open and waits for it
-// a bounded time; the main queue is first in, first out, so every earlier block has run when it has.
+//   4. a guard built straight after the create block is queued ends every call the same way, on the
+//      normal path and on an exception: its destructor queues one close block, the one main-thread
+//      teardown of the run, and waits for it a bounded time.
+// Every panel on screen has a C++ owner (OpenPanel); its destructor is the one caller of -teardown, and
+// the owners are destroyed only by the close block of their run and by release_form_resources, which
+// queues one last block that destroys them all and waits for it a bounded time; the main queue is first in,
+// first out, so every earlier block has run when it has.
 //
 // ARC owns every Objective-C object here. Every block body and action method is contained(): nothing
 // thrown reaches AppKit or the dispatch queue.
@@ -153,20 +156,38 @@ NSString* button_title(int id) {
 }
 @end
 
-/// What the open-forms set holds: a panel on screen that the close block or the last block can take down.
+/// What an open panel offers its owner: the one teardown, called only by OpenPanel's destructor.
 @protocol YuzuInteractionOpen <NSObject>
-- (BOOL)belongsTo:(const void*)run;
 - (void)teardown;
 @end
 
 namespace {
-/// The panels on screen. Main queue only.
-NSMutableArray<id<YuzuInteractionOpen>>* g_open = nil;
 
-void remember(id<YuzuInteractionOpen> open) {
-    if (g_open == nil)
-        g_open = [NSMutableArray array];
-    [g_open addObject:open];
+/// A panel on screen, owned by C++: the destructor is the only caller of -teardown, so a panel goes when
+/// its owner does and never by a hand call. `run` is the key of the call that made it. Main queue only
+/// (every AppKit call is).
+class OpenPanel {
+public:
+    OpenPanel(const void* run, id<YuzuInteractionOpen> panel) : run_{run}, panel_{panel} {}
+    OpenPanel(const OpenPanel&) = delete;
+    OpenPanel& operator=(const OpenPanel&) = delete;
+    ~OpenPanel() {
+        contained([&] { [panel_ teardown]; }, [&] {});
+    }
+
+    [[nodiscard]] bool belongs_to(const void* run) const { return run_ == run; }
+
+private:
+    const void* run_;
+    id<YuzuInteractionOpen> panel_;
+};
+
+/// The panels on screen. Main queue only. Never destroyed: an owner's destructor calls AppKit, and none may
+/// run from a static destructor at process exit (the bounded driver's slots are left the same way).
+std::vector<std::unique_ptr<OpenPanel>>& g_open = *new std::vector<std::unique_ptr<OpenPanel>>();
+
+void remember(const void* run, id<YuzuInteractionOpen> panel) {
+    g_open.push_back(std::make_unique<OpenPanel>(run, panel));
 }
 } // namespace
 
@@ -194,10 +215,6 @@ void remember(id<YuzuInteractionOpen> open) {
         _controls = [NSMutableArray array];
     }
     return self;
-}
-
-- (BOOL)belongsTo:(const void*)run {
-    return _run.get() == run;
 }
 
 - (NSView*)controlForItem:(const FormItem&)item {
@@ -315,8 +332,8 @@ void remember(id<YuzuInteractionOpen> open) {
 }
 
 - (void)teardown {
-    _panel.delegate = nil;
-    [_panel orderOut:nil];
+    _panel.delegate = nil;   // floor-ok: OpenPanel's destructor is the only caller of -teardown
+    [_panel orderOut:nil];   // floor-ok: OpenPanel's destructor is the only caller of -teardown
 }
 
 /// What the answer controls hold, as the rows the model cleans.
@@ -412,28 +429,22 @@ void remember(id<YuzuInteractionOpen> open) {
 /// A transient panel in the corner of the screen: it takes no click and no key, and goes when its hold
 /// ends.
 @interface YuzuInteractionNotice : NSObject <YuzuInteractionOpen>
-- (instancetype)initWithRun:(std::shared_ptr<FormRun>)run title:(NSString*)title message:(NSString*)message;
+- (instancetype)initWithTitle:(NSString*)title message:(NSString*)message;
 - (BOOL)show;
 @end
 
 @implementation YuzuInteractionNotice {
-    std::shared_ptr<FormRun> _run;
     NSPanel* _panel;
     NSString* _title;
     NSString* _message;
 }
 
-- (instancetype)initWithRun:(std::shared_ptr<FormRun>)run title:(NSString*)title message:(NSString*)message {
+- (instancetype)initWithTitle:(NSString*)title message:(NSString*)message {
     if ((self = [super init])) {
-        _run = std::move(run);
         _title = title;
         _message = message;
     }
     return self;
-}
-
-- (BOOL)belongsTo:(const void*)run {
-    return _run.get() == run;
 }
 
 - (BOOL)show {
@@ -498,7 +509,7 @@ void remember(id<YuzuInteractionOpen> open) {
 }
 
 - (void)teardown {
-    [_panel orderOut:nil];
+    [_panel orderOut:nil]; // floor-ok: OpenPanel's destructor is the only caller of -teardown
 }
 
 @end
@@ -516,7 +527,7 @@ void create_form(const std::shared_ptr<FormRun>& run, const std::shared_ptr<cons
         (void)run->settle(ended_as(FormEnd::unavailable));
         return;
     }
-    remember(form);
+    remember(run.get(), form);
     [form show];
 }
 
@@ -525,38 +536,49 @@ void create_notice(const std::shared_ptr<FormRun>& run, const std::shared_ptr<st
                    NSString* title, NSString* message) {
     if (!run->may_create())
         return;
-    YuzuInteractionNotice* notice = [[YuzuInteractionNotice alloc] initWithRun:run title:title message:message];
+    YuzuInteractionNotice* notice = [[YuzuInteractionNotice alloc] initWithTitle:title message:message];
     if (![notice show]) {
         (void)run->settle(ended_as(FormEnd::unavailable));
         return;
     }
-    remember(notice);
+    remember(run.get(), notice);
     shown->store(true);
 }
 
-/// Main queue: take down what belongs to `run`. Safe to run twice and when nothing was made.
+/// Main queue: take down what belongs to `run`, by destroying its owners. Safe to run twice and when
+/// nothing was made.
 void close_run(const std::shared_ptr<FormRun>& run) {
-    for (id<YuzuInteractionOpen> open in [g_open copy]) {
-        if ([open belongsTo:run.get()]) {
-            [open teardown];
-            [g_open removeObject:open];
-        }
-    }
+    std::erase_if(g_open, [&](const std::unique_ptr<OpenPanel>& open) { return open->belongs_to(run.get()); });
 }
 
-/// Queue the one teardown block for `run` and wait for it a bounded time. The block owns the run, so one
-/// that runs after the wait has given up still finds it.
-void close_and_wait(const std::shared_ptr<FormRun>& run) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        contained(
-            [&] {
-                close_run(run);
-                run->mark_closed();
-            },
-            [&] { run->mark_closed(); });
-    });
-    (void)run->wait_closed(Clock::now() + kFormCloseBound);
-}
+/// The end of one call, on every path out of it: the destructor queues the one teardown block for `run`
+/// and waits for it a bounded time. The block owns the run, so one that runs after the wait has given up
+/// still finds it. Built straight after the create block is queued, and before the CancelHook, so the hook
+/// is cleared first and the panel goes second.
+class PanelGuard {
+public:
+    explicit PanelGuard(std::shared_ptr<FormRun> run) : run_{std::move(run)} {}
+    PanelGuard(const PanelGuard&) = delete;
+    PanelGuard& operator=(const PanelGuard&) = delete;
+    ~PanelGuard() {
+        try {
+            const std::shared_ptr<FormRun> run = run_;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                contained(
+                    [&] {
+                        close_run(run);
+                        run->mark_closed();
+                    },
+                    [&] { run->mark_closed(); });
+            });
+            (void)run->wait_closed(Clock::now() + kFormCloseBound);
+        } catch (...) { // NOLINT(bugprone-empty-catch) -- the call is over: nothing more to do
+        }
+    }
+
+private:
+    std::shared_ptr<FormRun> run_;
+};
 
 /// The stream's cancel hook, armed in the constructor and cleared before the run's state goes. The hook
 /// runs on another thread and may only settle the run.
@@ -601,12 +623,12 @@ FormAnswers show_form(const FormSpec& spec, const FormWait& wait) {
         });
         std::optional<FormAnswers> ended;
         {
-            const CancelHook hook{wait.stream, run.get()}; // armed straight after the create block
+            const PanelGuard panel{run};                   // built straight after the create block
+            const CancelHook hook{wait.stream, run.get()}; // armed straight after it too
             ended = run->wait_settled(until);
             if (!ended)
                 ended = run->settle(ended_as(FormEnd::timed_out)); // the one timed wait ran out
-        } // the hook is cleared here, before the panel goes
-        close_and_wait(run);
+        } // the hook is cleared here, then the panel goes
         return *ended;
     } catch (...) {
         return {}; // unavailable
@@ -625,10 +647,12 @@ bool show_notify(std::string_view title, std::string_view message, std::chrono::
             contained([&] { create_notice(run, shown, shown_title, shown_message); },
                       [&] { (void)run->settle(ended_as(FormEnd::unavailable)); });
         });
-        // The hold is the notice's whole life: only a panel that could not be made ends it sooner.
-        if (!run->wait_settled(until))
-            (void)run->settle(ended_as(FormEnd::timed_out));
-        close_and_wait(run);
+        {
+            const PanelGuard panel{run};
+            // The hold is the notice's whole life: only a panel that could not be made ends it sooner.
+            if (!run->wait_settled(until))
+                (void)run->settle(ended_as(FormEnd::timed_out));
+        } // the notice goes here, after every earlier main-queue block has run
         return shown->load();
     } catch (...) {
         return false;
@@ -645,9 +669,7 @@ void release_form_resources() noexcept {
             contained(
                 [&] {
                     @autoreleasepool {
-                        for (id<YuzuInteractionOpen> open in [g_open copy])
-                            [open teardown];
-                        [g_open removeAllObjects];
+                        g_open.clear(); // every owner goes, and with it its panel
                     }
                 },
                 [&] {});
