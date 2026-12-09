@@ -19,6 +19,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -862,7 +863,19 @@ TEST_CASE("an unverified Echo schema cannot label later rows with a previous com
     h.ingest(running("old-echo", "__schema__|previous_label"));
     // Drop the unverified command's first frame from the shared live view through
     // the same default-deny provenance handling as a transient record lookup fault.
-    h.svc.reset_echo_header("next-echo");
+    SECTION("an interrupted reset is retried before this command's first visible row") {
+        const auto listener = h.bus.subscribe([](const auto& e) {
+            if (e.event_type == "output")
+                throw std::bad_alloc();
+        });
+        CHECK_THROWS_AS(h.svc.reset_echo_header("next-echo"), std::bad_alloc);
+        h.bus.unsubscribe(listener);
+        std::lock_guard lock(h.bus_mu);
+        h.seen.clear(); // Observe what a listener missed by the interrupted publish receives next.
+    }
+    SECTION("the dispatcher publishes the reset before later rows") {
+        h.svc.reset_echo_header("next-echo");
+    }
     h.ingest(running("next-echo", "__schema__|unverified_label"));
     h.dispatched("next-echo", "echo");
     h.ingest(running("next-echo", "late_value"));
@@ -889,7 +902,8 @@ TEST_CASE("an unverified Echo schema cannot label later rows with a previous com
     h.ingest(running("next-echo", "confirmed_value"));
     REQUIRE(std::ranges::any_of(h.seen, [](const auto& e) {
         return e.event_type == "output" && e.data.find("confirmed_value") != std::string::npos &&
-               e.data.find("verified_label") != std::string::npos;
+               e.data.find("verified_label</div><div class=\"detail-value\">confirmed_value") !=
+                   std::string::npos;
     }));
 }
 

@@ -2737,10 +2737,12 @@ void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
 void AgentServiceImpl::select_echo_command_locked(const std::string& command_id) {
     if (echo_schema_command_ == command_id)
         return;
-    echo_schema_command_ = command_id;
-    echo_dynamic_columns_.clear();
     bus_.publish("output", "<thead id=\"results-thead\" hx-swap-oob=\"true\"><tr>"
                            "<th class=\"col-agent\">Agent</th><th>Waiting for schema...</th></tr></thead>");
+    // A failed publish can leave a listener on the old header. Selecting only
+    // after publication lets the next frame retry this idempotent reset.
+    echo_dynamic_columns_.clear();
+    echo_schema_command_ = command_id;
 }
 
 void AgentServiceImpl::reset_echo_header(const std::string& command_id) {
@@ -2779,8 +2781,7 @@ void AgentServiceImpl::publish_output_rows(const std::string& command_id, const 
                 // M16: Validate schema line has non-empty columns
                 if (cols.empty())
                     continue;
-                echo_dynamic_columns_ = {"Agent"};
-                echo_dynamic_columns_.insert(echo_dynamic_columns_.end(), cols.begin(), cols.end());
+
                 // C1: HTML-escape column names to prevent XSS via AS aliases
                 std::string thead = "<thead id=\"results-thead\" hx-swap-oob=\"true\"><tr>"
                                     "<th class=\"col-agent\">Agent</th>";
@@ -2812,7 +2813,9 @@ void AgentServiceImpl::publish_output_rows(const std::string& command_id, const 
                     thead += "</th>";
                 }
                 thead += "</tr></thead>";
+                cols.insert(cols.begin(), "Agent");
                 bus_.publish("output", thead);
+                echo_dynamic_columns_.swap(cols);
             }
             continue;
         }
