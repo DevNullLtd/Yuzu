@@ -18,6 +18,10 @@
  *    certificate that only the walker returns (inside a timestamp token or a nested signature) that is used for a label and
  *    never reported, a walk that stopped at a bound or a malformed part whose gap is dropped, or a signature format that is
  *    not the container's (`authenticode`, `macho`, `catalogue`) fails [roles].
+ *  - jwk: a private member that still yields an object, an `x5c` entry that is not an x509 object, a `kid` that is not an
+ *    occurrence property, or two keys with one thumbprint that are one occurrence fails [jwk].
+ *  - profile: a payload that is not a certificate, a profile password that opens a pkcs12 payload, a signed profile that is
+ *    not unwrapped, a SignedData that does not read and is no gap, or a binary property list that is read fails [profile].
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -28,8 +32,11 @@
 #include "certificates_ssh_openpgp.hpp"
 #include "certificates_walk.hpp"
 
+#include <base64.hpp>
+
 #include "cert_cms_signers_fixtures.hpp"
 #include "cert_corpus_fixtures.hpp"
+#include "certificates_operator_password_fixtures.hpp"
 
 #include <openssl/asn1.h>
 #include <openssl/x509.h>
@@ -55,6 +62,7 @@ namespace keystore = yuzu::certificates_keystore;
 namespace scan = yuzu::certificates_scan;
 namespace sc = yuzu::shared::cert;
 namespace corpus = yuzu::test::certcorpus;
+namespace op = yuzu::test::certopw;
 
 namespace {
 
@@ -431,12 +439,12 @@ std::size_t calls_before_region(const Image& img) {
     return n;
 }
 
-/// A full discover-style slice over one reader, as the action writes it: the rows and the trailer.
-std::vector<std::string> slice_rows(const cd::ReadFn& read) {
+/// A full slice over `plan`, as the action writes it: every row, the trailer last.
+std::vector<std::string> rows_of(std::vector<cd::Source> plan) {
     const cd::Request req = cd::parse_request([](std::string_view) { return std::string{}; }, cd::kScanSourceKinds);
     cd::SliceEnv env;
     env.request = &req;
-    env.make_plan = [&read] { return std::vector<cd::Source>{cd::Source{"test:/r", "file", read}}; };
+    env.make_plan = [&plan] { return std::move(plan); };
     env.key.fill(0x42);
     env.slice_bytes = sc::kSliceBytes;
     env.tail_reserve = sc::kTailReserve;
@@ -444,6 +452,22 @@ std::vector<std::string> slice_rows(const cd::ReadFn& read) {
     std::vector<std::string> rows;
     (void)cd::run_slice(env, [&](std::string_view row) { rows.emplace_back(row); });
     return rows;
+}
+
+/// A slice over one reader.
+std::vector<std::string> slice_rows(const cd::ReadFn& read) {
+    return rows_of({cd::Source{"test:/r", "file", read}});
+}
+
+/// A slice over the real source of a scan root over `tree`, with the keystore password the action delivered (or none).
+std::vector<std::string> scan_rows(Tree& tree, const char* operator_password = nullptr) {
+    std::vector<cd::Source> plan;
+    plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), operator_password));
+    return rows_of(std::move(plan));
+}
+
+bool any_row_has(const std::vector<std::string>& rows, std::string_view text) {
+    return std::ranges::any_of(rows, [&](const std::string& r) { return r.find(text) != std::string::npos; });
 }
 
 /// A coverage row that holds `text`.
@@ -1024,4 +1048,343 @@ TEST_CASE("carried roles: one certificate in both signatures of a file is two oc
     }
     CHECK(occurrences.size() == 8);
     CHECK(leaf_offsets == std::set<std::uint64_t>{img.blob_offs[0], img.blob_offs[1]});
+}
+
+// ---- JWK and JWKS files ----
+
+namespace {
+
+const std::string kEcX = "RGkLLwf7kKtwcud5DZJ3wJfSEuLvWylwzZlq3AeLMaE";
+const std::string kEcY = "uwo1voLbELil2TGxS9pLTTkVvnKPH36JYMP4RpA1-Sk";
+const std::string kEcId = "1454c26e0c4bf7b22c143f3d8580829a137bc1a7de5740f53a5761c19420ade9";
+const std::string kEdX = "cxcDW-Px_7vvt1XiTqj8b0acpgy_1RgMjszVgntdMyk";
+const std::string kEdId = "64fc257aa892016c5892cb11e3f5d36a6c1731ce39de85a331eaac5907ad9458";
+// the self-signed P-256 certificate of the key above, as an x5c entry
+const std::string kCertB64 =
+    "MIIBfTCCASOgAwIBAgIUBt8ArQKQFknGxNCzIHzSs7TL9xswCgYIKoZIzj0EAwIwEzERMA8GA1UEAwwIandrLXRlc3QwIBcNMjYxMjA5MTMxNzA1WhgP"
+    "MjEyNjExMTUxMzE3MDVaMBMxETAPBgNVBAMMCGp3ay10ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERGkLLwf7kKtwcud5DZJ3wJfSEuLvWylw"
+    "zZlq3AeLMaG7CjW+gtsQuKXZMbFL2ktNORW+co8ffolgw/hGkDX5KaNTMFEwHQYDVR0OBBYEFMkRN3aqNSVI68DxNYm+j92qxRwuMB8GA1UdIwQYMBaA"
+    "FMkRN3aqNSVI68DxNYm+j92qxRwuMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAOrWvjasKivjof3KlXFx6mKtxtUkLmdajiFGy3nb"
+    "+yuDAiBw/jL2opUz+MqMGrCMFsgCpRnlHtf538RRpm36CQFZJg==";
+const std::string kCertSha256 = "926b6710dfa5b3193dba3b1b3a8203bf1238f1e72f8ac31efd26ed86619b890d";
+const std::string kPrivateCanary = "PRIVATE-CANARY-7f3a";
+
+std::string q(std::string_view s) {
+    return "\"" + std::string(s) + "\"";
+}
+
+std::string member(std::string_view name, std::string_view value) {
+    return q(name) + ":" + q(value);
+}
+
+std::string ec_jwk(const std::string& extra = {}) {
+    return "{" + member("kty", "EC") + "," + member("crv", "P-256") + "," + member("x", kEcX) + "," + member("y", kEcY) + extra + "}";
+}
+
+std::string ed_jwk() {
+    return "{" + member("kty", "OKP") + "," + member("crv", "Ed25519") + "," + member("x", kEdX) + "}";
+}
+
+std::string x5c_of(const std::string& b64) {
+    return ",\"x5c\":[" + q(b64) + "]";
+}
+
+std::string jwks_of(const std::vector<std::string>& keys) {
+    std::string out = "{\"keys\":[";
+    for (std::size_t i = 0; i < keys.size(); ++i)
+        out += (i != 0 ? "," : "") + keys[i];
+    return out + "]}";
+}
+
+} // namespace
+
+TEST_CASE("carried jwk: a public JWKS yields jwk objects whose id is the thumbprint, each with its own kid and certificates",
+          "[certificates_carried][jwk]") {
+    Tree tree;
+    tree.files["/r/keys.jwks"] =
+        jwks_of({ec_jwk("," + member("kid", "ec-1") + "," + member("use", "sig") + "," + member("alg", "ES256") + x5c_of(kCertB64)),
+                 ed_jwk()});
+    const Walked w = walk_scan(tree);
+    CHECK(w.gaps.empty());
+    REQUIRE(w.items.size() == 3);
+    const cd::Item* ec = item_with(w, kEcId);
+    REQUIRE(ec != nullptr);
+    CHECK(ec->kind == sc::Kind::jwk);
+    CHECK(prop_of(*ec, "jwk.kid") == "ec-1");
+    CHECK(prop_of(*ec, "jwk.use") == "sig");
+    CHECK(prop_of(*ec, "jwk.alg") == "ES256");
+    CHECK_FALSE(ec->occ.offset.has_value()); // derived from the text: no place in the file
+    const cd::Item* ed = item_with(w, kEdId);
+    REQUIRE(ed != nullptr);
+    CHECK(ed->kind == sc::Kind::jwk);
+    CHECK(prop_of(*ed, "jwk.kid").empty()); // a member the key does not have is no property
+    CHECK(prop_of(*ed, "jwk.alg").empty());
+    const cd::Item* cert = item_with(w, kCertSha256); // the x5c entry is an x509 object
+    REQUIRE(cert != nullptr);
+    CHECK(cert->kind == sc::Kind::x509);
+    // the same keys under the other names of a JWK file; the control that a name that is not one is not read
+    for (const char* name : {"one.jwk", "jwks.json", "ONE.JWKS"}) {
+        INFO(name);
+        Tree named;
+        named.files[std::string("/r/") + name] = ec_jwk();
+        CHECK(item_with(walk_scan(named), kEcId) != nullptr);
+    }
+    Tree other;
+    other.files["/r/keys.json"] = jwks_of({ec_jwk()});
+    CHECK(walk_scan(other).items.empty());
+    CHECK(other.reads_of("/r/keys.json") == 1); // sniffed and left
+    // and as rows: the decoder names the kind and the key's own fields
+    const std::vector<std::string> rows = scan_rows(tree);
+    CHECK(any_row_has(rows, "jwk.kty"));
+    CHECK(any_row_has(rows, "|jwk.kid|text|ec-1|"));
+}
+
+TEST_CASE("carried jwk: two keys with one thumbprint are two occurrences, each with its own kid and certificate",
+          "[certificates_carried][jwk]") {
+    Tree tree;
+    tree.files["/r/keys.jwks"] = jwks_of({ec_jwk("," + member("kid", "first") + x5c_of(kCertB64)),
+                                          ec_jwk("," + member("kid", "second") + x5c_of(kCertB64))});
+    const Walked w = walk_scan(tree);
+    CHECK(w.gaps.empty());
+    REQUIRE(w.items.size() == 4); // two keys, and the certificate each of them carries
+    std::set<std::string> occurrences;
+    std::set<std::string> kids;
+    std::size_t keys = 0;
+    std::size_t certs = 0;
+    for (const cd::Item& item : w.items) {
+        occurrences.insert(sc::occ_id(item.id, item.occ));
+        if (item.id == kEcId) {
+            ++keys;
+            kids.insert(prop_of(item, "jwk.kid"));
+        }
+        if (item.id == kCertSha256)
+            ++certs;
+    }
+    CHECK(keys == 2);
+    CHECK(certs == 2);
+    CHECK(occurrences.size() == 4);
+    CHECK(kids == std::set<std::string>{"first", "second"});
+}
+
+TEST_CASE("carried jwk: a file with a private member yields partial format_unsupported and no object",
+          "[certificates_carried][jwk]") {
+    Tree tree;
+    tree.files["/r/mixed.jwks"] = jwks_of({ec_jwk(), ec_jwk("," + member("d", kPrivateCanary))});
+    const Walked w = walk_scan(tree);
+    CHECK(w.items.empty()); // not even the public key beside the private one
+    CHECK(has_gap(w, "partial", "format_unsupported"));
+    const std::vector<std::string> rows = scan_rows(tree);
+    CHECK_FALSE(any_row_has(rows, kPrivateCanary));
+    CHECK(coverage_row_has(rows, "|partial|format_unsupported|"));
+}
+
+TEST_CASE("carried jwk: a file under a JWK name that is no JWK is unsupported", "[certificates_carried][jwk]") {
+    Tree tree;
+    tree.files["/r/not.jwk"] = "this is not json";
+    const Walked w = walk_scan(tree);
+    CHECK(w.items.empty());
+    CHECK(has_gap(w, "unsupported", "format_unsupported"));
+}
+
+// ---- profiles ----
+
+namespace {
+
+const std::string kProfilePassword = "SENTINEL-PROFILE-PASSWORD-7731";
+const std::string kOrgSentinel = "SENTINEL-ORG-4410";
+
+const std::string kHead =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    "<plist version=\"1.0\">\n<dict>\n";
+const std::string kTail = "</dict>\n</plist>\n";
+
+std::string data_el(std::string_view bytes) {
+    return "<data>\n\t" + yuzu::shared::base64_encode(bytes) + "\n</data>\n";
+}
+
+std::string str_key(std::string_view key, std::string_view value) {
+    return "<key>" + std::string(key) + "</key><string>" + std::string(value) + "</string>\n";
+}
+
+std::string payload(std::string_view type, std::string_view content_xml, std::string_view extra = {}) {
+    return "<dict>\n<key>PayloadContent</key>" + std::string(content_xml) + str_key("PayloadType", type) +
+           str_key("PayloadOrganization", kOrgSentinel) + std::string(extra) + "</dict>\n";
+}
+
+std::string configuration(std::string_view payloads) {
+    return kHead + "<key>PayloadContent</key><array>\n" + std::string(payloads) + "</array>\n" +
+           str_key("PayloadOrganization", kOrgSentinel) + kTail;
+}
+
+std::string provisioning(std::string_view der) {
+    return kHead + "<key>DeveloperCertificates</key><array>\n" + data_el(der) + "</array>\n" +
+           str_key("Name", kOrgSentinel) + kTail;
+}
+
+std::string pem_of(const Bytes& der) {
+    const std::string b64 = yuzu::shared::base64_encode(der);
+    std::string out = "-----BEGIN CERTIFICATE-----\n";
+    for (std::size_t i = 0; i < b64.size(); i += 64)
+        out += b64.substr(i, 64) + "\n";
+    return out + "-----END CERTIFICATE-----\n";
+}
+
+/// `plist` as the content of a SignedData, which is how a signed profile is written.
+Bytes signed_profile(const std::string& plist, const Bytes& signer, bool indefinite_form = false) {
+    cmsfx::SdSpec s;
+    s.econtent = cmsfx::bytes(plist);
+    s.certs = {der_of(signer)};
+    s.signers = {cmsfx::signer_info(sid_of(signer))};
+    return text_of(indefinite_form ? cmsfx::signed_data_ber(s) : cmsfx::signed_data(s));
+}
+
+} // namespace
+
+TEST_CASE("carried profile: only the certificate payloads of a configuration profile leave it, each with its kind",
+          "[certificates_carried][profile]") {
+    const Bytes root_cert = raw_of(corpus::kRsaCaHex);
+    const Bytes pem_cert = raw_of(corpus::kEcCaHex);
+    std::string p;
+    p += payload("com.apple.security.root", data_el(root_cert));
+    p += payload("com.apple.security.pem", data_el(pem_of(pem_cert)));
+    p += "<dict>\n" + str_key("PayloadType", "com.apple.wifi.managed") + str_key("SSID_STR", "invented-net") +
+         "<key>PayloadContent</key>" + data_el(raw_of(corpus::kEd25519Hex)) + "</dict>\n"; // not a certificate payload
+    Tree tree;
+    tree.files["/r/a.mobileconfig"] = configuration(p);
+    const Walked w = walk_scan(tree);
+    CHECK(w.gaps.empty());
+    REQUIRE(w.items.size() == 2);
+    const cd::Item* root_item = item_with(w, id_of(root_cert));
+    REQUIRE(root_item != nullptr);
+    CHECK(prop_of(*root_item, "profile.kind") == "configuration");
+    CHECK(prop_of(*root_item, "profile.payload") == "root");
+    const cd::Item* pem_item = item_with(w, id_of(pem_cert));
+    REQUIRE(pem_item != nullptr);
+    CHECK(prop_of(*pem_item, "profile.payload") == "pem");
+    CHECK(item_with(w, id_of(raw_of(corpus::kEd25519Hex))) == nullptr);
+    for (const cd::Item& item : w.items)
+        CHECK_FALSE(item.occ.offset.has_value()); // a payload is a certificate, never a place in the file
+}
+
+TEST_CASE("carried profile: a provisioning profile is unwrapped when it is signed and yields its developer certificates",
+          "[certificates_carried][profile]") {
+    const Bytes signer = raw_of(corpus::kRsaLeafHex);
+    const Bytes developer = raw_of(corpus::kEcCaHex);
+    Tree tree;
+    tree.files["/r/a.mobileprovision"] = signed_profile(provisioning(developer), signer);
+    tree.files["/r/b.provisionprofile"] = provisioning(raw_of(corpus::kEd25519Hex)); // unsigned
+    const Walked w = walk_scan(tree);
+    CHECK(w.gaps.empty());
+    REQUIRE(w.items.size() == 2);
+    const cd::Item* signed_item = item_with(w, id_of(developer));
+    REQUIRE(signed_item != nullptr);
+    CHECK(prop_of(*signed_item, "profile.kind") == "provisioning");
+    CHECK(prop_of(*signed_item, "profile.payload") == "developer");
+    CHECK(item_with(w, id_of(signer)) == nullptr); // the certificate that signed the profile is not one of its payloads
+    CHECK(item_with(w, id_of(raw_of(corpus::kEd25519Hex))) != nullptr);
+}
+
+TEST_CASE("carried profile: a signed profile in the indefinite-length form is unwrapped", "[certificates_carried][profile]") {
+    // the ContentInfo, its [0] and the SignedData each have an indefinite length, as a streaming signer writes them
+    const Bytes signer = raw_of(corpus::kRsaLeafHex);
+    const Bytes developer = raw_of(corpus::kEcCaHex);
+    Tree tree;
+    tree.files["/r/a.mobileprovision"] = signed_profile(provisioning(developer), signer, true);
+    REQUIRE(static_cast<unsigned char>(tree.files["/r/a.mobileprovision"][1]) == 0x80); // the control: the form is the indefinite one
+    const Walked w = walk_scan(tree);
+    CHECK(w.gaps.empty());
+    CHECK_FALSE(has_gap(w, "partial", "format_unsupported"));
+    REQUIRE(w.items.size() == 1);
+    const cd::Item* item = item_with(w, id_of(developer));
+    REQUIRE(item != nullptr);
+    CHECK(prop_of(*item, "profile.kind") == "provisioning");
+    CHECK(prop_of(*item, "profile.payload") == "developer");
+}
+
+TEST_CASE("carried profile: a binary property list is unsupported, and a SignedData that does not read is partial",
+          "[certificates_carried][profile]") {
+    Tree tree;
+    SECTION("a binary property list") {
+        tree.files["/r/bin.mobileconfig"] = Bytes("bplist00", 8) + Bytes(64, '\0');
+        const Walked w = walk_scan(tree);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "unsupported", "format_unsupported"));
+    }
+    SECTION("DER that is no SignedData") {
+        tree.files["/r/bad.mobileprovision"] = Bytes("\x30\x03\x02\x01\x01", 5);
+        const Walked w = walk_scan(tree);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "format_unsupported"));
+    }
+    SECTION("a signed profile whose content is segmented") {
+        cmsfx::SdSpec s;
+        s.econtent_raw = cmsfx::indefinite(0x24, cmsfx::cat(cmsfx::octets(cmsfx::bytes("<plist>")), cmsfx::octets(cmsfx::bytes("</plist>"))));
+        s.certs = {der_of(raw_of(corpus::kRsaLeafHex))};
+        s.signers = {cmsfx::signer_info(sid_of(raw_of(corpus::kRsaLeafHex)))};
+        tree.files["/r/seg.mobileprovision"] = text_of(cmsfx::signed_data(s));
+        const Walked w = walk_scan(tree);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "format_unsupported"));
+    }
+    SECTION("a profile that is no property list") {
+        tree.files["/r/text.mobileconfig"] = "not a property list";
+        const Walked w = walk_scan(tree);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "unsupported", "format_unsupported"));
+    }
+}
+
+TEST_CASE("carried profile: a payload that is no certificate is a gap, never a silent miss", "[certificates_carried][profile]") {
+    Tree tree;
+    SECTION("a root payload that holds other bytes") {
+        tree.files["/r/a.mobileconfig"] = configuration(payload("com.apple.security.root", data_el("these bytes are no certificate")));
+    }
+    SECTION("a pkcs12 payload that is no PKCS#12") {
+        tree.files["/r/a.mobileconfig"] = configuration(payload("com.apple.security.pkcs12", data_el("these bytes are no keystore")));
+    }
+    SECTION("a data element that is no base64") {
+        tree.files["/r/a.mobileconfig"] = configuration(payload("com.apple.security.root", "<data>!!!</data>"));
+    }
+    const Walked w = walk_scan(tree);
+    CHECK(w.items.empty());
+    CHECK(has_gap(w, "partial", "format_unsupported"));
+}
+
+TEST_CASE("carried profile: the profile's own password never opens a pkcs12 payload, and no row holds it",
+          "[certificates_carried][profile]") {
+    // a PKCS#12 sealed under a password only the profile names; the profile also carries a root certificate payload
+    const Bytes sealed = op::build_p12(kProfilePassword.c_str(), 2048, {{raw_of(corpus::kRsaLeafHex), NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    const Bytes root_cert = raw_of(corpus::kRsaCaHex);
+    std::string p;
+    p += payload("com.apple.security.root", data_el(root_cert));
+    p += payload("com.apple.security.pkcs12", data_el(sealed), str_key("Password", kProfilePassword));
+    Tree tree;
+    tree.files["/r/a.mobileconfig"] = configuration(p);
+    const std::vector<std::string> rows = scan_rows(tree);
+    // the control: the root payload is delivered, with its provenance
+    CHECK(any_row_has(rows, "|profile.payload|text|root|"));
+    CHECK(any_row_has(rows, "|profile.kind|text|configuration|"));
+    // the pkcs12 payload was tried with no password: locked, and its certificate is not here
+    CHECK(any_row_has(rows, "keystore_locked"));
+    CHECK_FALSE(any_row_has(rows, "|profile.payload|text|pkcs12|"));
+    // and the passwords are in no row of any kind (cert, occ, prop, field, coverage, notes)
+    CHECK_FALSE(any_row_has(rows, kProfilePassword));
+    CHECK_FALSE(any_row_has(rows, kOrgSentinel));
+    // the control that the payload would have opened had the password been read: the same PKCS#12 as a file of its own
+    Tree opened;
+    opened.files["/r/k.p12"] = sealed;
+    const std::vector<std::string> with_password = scan_rows(opened, kProfilePassword.c_str());
+    CHECK(any_row_has(with_password, "operator_password"));
+    CHECK_FALSE(any_row_has(with_password, kProfilePassword));
+}
+
+TEST_CASE("carried profile: a delivered password is not tried on a pkcs12 payload either", "[certificates_carried][profile]") {
+    const Bytes sealed = op::build_p12(op::kPassword, 2048, {{raw_of(corpus::kRsaLeafHex), NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    Tree tree;
+    tree.files["/r/a.mobileconfig"] = configuration(payload("com.apple.security.pkcs12", data_el(sealed)));
+    const std::vector<std::string> rows = scan_rows(tree, op::kPassword);
+    CHECK(any_row_has(rows, "keystore_locked"));
+    CHECK_FALSE(any_row_has(rows, "operator_password"));
+    CHECK_FALSE(any_row_has(rows, op::kPassword));
 }

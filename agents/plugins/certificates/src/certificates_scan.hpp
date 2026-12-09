@@ -26,6 +26,12 @@
 // (`sign.role`) and the format of the signature (`sign.format`). A `.cat` catalogue is a tier 1 name read whole and given the
 // same roles. A signature is read, never verified; an unsigned or ad hoc signed image yields nothing.
 //
+// JWK AND PROFILE FILES. A JWK or JWKS file (`.jwk`, `.jwks`, `jwks.json`) yields public keys only, each as a `jwk` object
+// with the `kid`, `use` and `alg` the file gives it, and the certificate of every `x5c` entry as an `x509` object; a private
+// member anywhere refuses the whole file. A configuration or provisioning profile (`.mobileconfig`, `.mobileprovision`,
+// `.provisionprofile`) yields its certificate payloads only, after a signed profile is unwrapped, and its own password is
+// never read.
+//
 // KEY-DERIVATION WORK is bounded in total, not only per call (KdfBudget): the driver checks its deadline between two
 // reads and then runs the parser synchronously, so a planted file holding many derivations, each within a per-call
 // limit, could hold a worker far past the action's deadline.
@@ -36,9 +42,13 @@
 #include "certificates_keystore_java.hpp"
 #include "certificates_keystore_nss.hpp"
 #include "certificates_keystore_pkcs.hpp"
+#include "certificates_profiles.hpp"
 #include "certificates_ssh_openpgp.hpp"
 
 #include <cert_cms.hpp>
+#include <cert_jwk.hpp>
+
+#include <openssl/crypto.h>
 
 #include <algorithm>
 #include <array>
@@ -61,17 +71,19 @@ namespace keystore = ::yuzu::certificates_keystore;
 namespace ssh = ::yuzu::certificates_ssh_openpgp;
 namespace shc = ::yuzu::shared::cert;
 namespace cms = ::yuzu::shared::cert::cms;
+namespace jwk = ::yuzu::shared::cert::jwk;
+namespace profiles = ::yuzu::certificates_profiles;
 
 // ---- candidates ----
 
-inline constexpr std::array<std::string_view, 16> kTier1Extensions = {
+inline constexpr std::array<std::string_view, 21> kTier1Extensions = {
     ".pem", ".crt", ".cer", ".der", ".p7b", ".p7c", ".spc",
     ".p12", ".pfx", ".jks", ".jceks", ".keystore", ".truststore", ".bks", ".ks",
-    ".cat",
+    ".cat", ".jwk", ".jwks", ".mobileconfig", ".mobileprovision", ".provisionprofile",
 };
-inline constexpr std::array<std::string_view, 8> kTier1Names = {
+inline constexpr std::array<std::string_view, 9> kTier1Names = {
     "cacerts", "jssecacerts", "cert9.db", "authorized_keys", "authorized_keys2", "administrators_authorized_keys",
-    "known_hosts", "ssh_known_hosts",
+    "known_hosts", "ssh_known_hosts", "jwks.json",
 };
 /// The executable images among them (`.exe` to `.dylib`) are read by range, never whole (file_reader).
 inline constexpr std::array<std::string_view, 25> kTier2Extensions = {
@@ -371,6 +383,161 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
     return out;
 }
 
+// ---- JWK and JWKS files ----
+
+inline constexpr std::string_view kJwkKidKey = "jwk.kid";
+inline constexpr std::string_view kJwkUseKey = "jwk.use";
+inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
+
+[[nodiscard]] inline bool is_jwk_name(const std::string& lower) {
+    const std::string_view ext = extension_of(lower);
+    return ext == ".jwk" || ext == ".jwks" || lower == "jwks.json";
+}
+
+/// A JWK or JWKS file: each public key as a `jwk` object (its id is the digest of the key's RFC 7638 thumbprint input) with
+/// the `kid`, `use` and `alg` its own entry gives as properties of the occurrence, then the certificate of every `x5c` entry
+/// of every key as an `x509` object. The key's position in the file is its index, so two entries with one thumbprint are two
+/// occurrences, and a certificate held by two keys is two as well. A private member anywhere refuses the whole file
+/// (`partial|format_unsupported`, no object); a file that is not a JWK or a JWKS is `unsupported|format_unsupported`. The
+/// canonical bytes and the certificates are derived from the text, so no object has an offset in the file.
+[[nodiscard]] inline cd::ParsedFile parse_jwk_text(const std::string& bytes) {
+    cd::ParsedFile out;
+    const jwk::JwkFile file = jwk::parse_jwk_file(bytes);
+    if (file.private_seen) {
+        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        return out;
+    }
+    if (!file.ok) {
+        cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
+        return out;
+    }
+    const auto room = [&] {
+        if (out.objects.size() < cd::kMaxCertsPerContainer)
+            return true;
+        cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
+        return false;
+    };
+    std::size_t index = 0;
+    for (const jwk::JwkKey& key : file.keys) {
+        if (!room())
+            return out;
+        cd::FileObject o;
+        o.der.assign(key.canonical.begin(), key.canonical.end());
+        o.kind = shc::Kind::jwk;
+        o.offset.reset();
+        o.index = index++;
+        for (const auto& [name, value] : {std::pair{kJwkKidKey, std::string_view(key.kid)},
+                                          std::pair{kJwkUseKey, std::string_view(key.use)},
+                                          std::pair{kJwkAlgKey, std::string_view(key.alg)}})
+            if (!value.empty())
+                o.props.push_back(keystore::text_prop(std::string(name), value));
+        out.objects.push_back(std::move(o));
+    }
+    for (const jwk::JwkKey& key : file.keys) {
+        for (const std::string& der : key.x5c) {
+            if (!room())
+                return out;
+            cd::FileObject o;
+            o.der.assign(der.begin(), der.end());
+            o.offset.reset();
+            o.index = index++;
+            out.objects.push_back(std::move(o));
+        }
+    }
+    return out;
+}
+
+// ---- configuration and provisioning profiles ----
+
+inline constexpr std::string_view kProfileKindKey = "profile.kind";
+inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
+
+[[nodiscard]] inline bool is_profile_name(const std::string& lower) {
+    const std::string_view ext = extension_of(lower);
+    return ext == ".mobileconfig" || ext == ".mobileprovision" || ext == ".provisionprofile";
+}
+
+/// Zeroes the payload buffers of a parsed profile when it goes out of scope, a throw included.
+struct WipeProfileOnExit {
+    profiles::Profile& profile;
+    ~WipeProfileOnExit() {
+        for (profiles::ProfileCert& c : profile.certs)
+            OPENSSL_cleanse(c.bytes.data(), c.bytes.size());
+    }
+};
+
+[[nodiscard]] inline std::string_view payload_token(profiles::Payload p) noexcept {
+    switch (p) {
+    case profiles::Payload::root: return "root";
+    case profiles::Payload::pkcs1: return "pkcs1";
+    case profiles::Payload::pem: return "pem";
+    case profiles::Payload::pkcs12: return "pkcs12";
+    case profiles::Payload::developer: return "developer";
+    }
+    return "root";
+}
+
+/// A configuration or provisioning profile: only its certificate payloads leave it (certificates_profiles.hpp), each with
+/// `profile.kind` and `profile.payload`. A signed profile (a CMS SignedData) is unwrapped to its property list first; a
+/// SignedData that cms::read_signed_data does not read (a segmented eContent included) is `partial|format_unsupported` for
+/// the file, never a silent miss, and a binary property list is `unsupported|format_unsupported`. A root, pkcs1, pem or
+/// developer payload is read by the certificate parser. A pkcs12 payload is read with NO delivered password (the profile's
+/// own password is never read, so a locked one is `keystore_locked`). A payload is a certificate to this reader, never a
+/// place: no object has an offset. The unwrapped plist, every payload buffer and `scratch` are wiped on every exit.
+[[nodiscard]] inline cd::ParsedFile parse_profile_file(const std::string& name, std::string& bytes, KdfBudget& budget,
+                                                      std::string& scratch) {
+    cd::ParsedFile out;
+    std::string unwrapped; // the property list of a signed profile
+    const cd::WipeOnExit wipe_unwrapped{unwrapped};
+    std::string_view plist = bytes;
+    if (!bytes.empty() && static_cast<unsigned char>(bytes[0]) == 0x30) { // a DER SEQUENCE: the SignedData of a signed profile
+        const auto signed_data = cms::read_signed_data(as_bytes(bytes));
+        if (!signed_data) {
+            cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+            return out;
+        }
+        unwrapped.assign(reinterpret_cast<const char*>(signed_data->econtent.data()), signed_data->econtent.size());
+        plist = unwrapped;
+    }
+    profiles::Profile profile = profiles::parse_profile(plist);
+    const WipeProfileOnExit wipe_profile{profile};
+    if (profile.binary_plist || profile.kind.empty()) {
+        cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
+        return out;
+    }
+    std::size_t index = 0;
+    for (profiles::ProfileCert& payload : profile.certs) {
+        cd::ParsedFile part;
+        if (payload.payload == profiles::Payload::pkcs12) {
+            auto p12 = keystore::parse_pkcs12(payload.bytes, budget, scratch, nullptr);
+            if (p12)
+                part = std::move(*p12);
+            else
+                cd::detail::push_unique(part.gaps, {"partial", "format_unsupported"});
+        } else {
+            part = cd::parse_cert_file(name, payload.bytes);
+            if (part.objects.empty() && part.gaps.empty()) // a payload that is no certificate is no silent miss
+                cd::detail::push_unique(part.gaps, {"partial", "format_unsupported"});
+        }
+        for (cd::FileObject& o : part.objects) {
+            if (out.objects.size() >= cd::kMaxCertsPerContainer) {
+                cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
+                break;
+            }
+            o.offset.reset();
+            o.index = index++;
+            o.props.push_back(keystore::text_prop(std::string(kProfileKindKey), profile.kind));
+            o.props.push_back(keystore::text_prop(std::string(kProfilePayloadKey), payload_token(payload.payload)));
+            out.objects.push_back(std::move(o));
+        }
+        for (cd::SourceStatus& g : part.gaps)
+            cd::detail::push_unique(out.gaps, std::move(g));
+    }
+    if (!profile.ok)
+        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"}); // a bound or a payload that did not read
+    return out;
+}
+
 } // namespace detail
 
 /// A candidate read in full, by its magic: PEM (certificate blocks, and PKCS#7 blocks), a DER certificate, a DER
@@ -391,9 +558,16 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
         if (!tier2)
             cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
     };
-    // a catalogue is read as one, whatever its first bytes are
-    if (extension_of(lower_of(name)) == ".cat")
-        return detail::parse_catalogue(bytes);
+    // the names of a catalogue, a JWK file and a profile are read by their own reader, whatever the first bytes are
+    {
+        const std::string lower = lower_of(name);
+        if (extension_of(lower) == ".cat")
+            return detail::parse_catalogue(bytes);
+        if (detail::is_jwk_name(lower))
+            return detail::parse_jwk_text(bytes);
+        if (detail::is_profile_name(lower))
+            return detail::parse_profile_file(name, bytes, budget, scratch);
+    }
     // a name the SSH grammars own is read by its grammar, never guessed from the bytes
     if (const auto grammar = ssh::ssh_grammar_of(lower_of(name)); grammar && *grammar != shc::SshGrammar::bare_keys)
         return ssh::parse_key_file(name, bytes, ssh::KeyFormat::ssh, false);

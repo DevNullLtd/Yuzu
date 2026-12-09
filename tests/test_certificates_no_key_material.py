@@ -48,8 +48,9 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
   4c. wipes and wiring that no unit test can read (each pinned in code, a comment or a string does not count): in
      file_reader every buffer a read returns (the sniff, the read, the second read, and each read of a signed image's
      header or signature region) is followed, as the next statement, by its WipeOnExit guard, each signature region's
-     two buffers are declared with their guard before they are filled, and run_slice declares its per-object WipeBytesOnExit before the per-object
-     try; the six shells that build a file leg for discover or scan (discover and scan on Linux, macOS and Windows)
+     two buffers are declared with their guard before they are filled, run_slice declares its per-object WipeBytesOnExit before the per-object
+     try, and parse_profile_file owns the unwrapped property list and the parsed profile by a guard that is the next statement
+     after each, WipeProfileOnExit cleansing every payload buffer of the profile in its destructor; the six shells that build a file leg for discover or scan (discover and scan on Linux, macOS and Windows)
      build it through `paced(..., ctx.pace)`; run_walk spells the one-walk slot, the stop, the pace hook taken
      from the governor, the busy answer and the walk's cursor label, and walk_stages applies the leg wrappers and the
      source pacing (no unit test links the plugin file);
@@ -634,6 +635,43 @@ def range_blob_findings(name: str, src: str) -> list[str]:
     return out
 
 
+PROFILE_SCAN_FILE = "certificates_scan.hpp"
+PARSE_PROFILE_FILE = re.compile(r"\bparse_profile_file\s*\([^)]*\)\s*\{")
+WIPE_PROFILE_STRUCT = re.compile(r"\bstruct\s+WipeProfileOnExit\s*\{")
+PROFILE_CLEANSE = re.compile(r"~WipeProfileOnExit\s*\(\s*\)\s*\{\s*for\s*\([^)]*?(\w+)\s*:\s*profile\.certs\s*\)\s*"
+                             r"OPENSSL_cleanse\s*\(\s*\1\.bytes\.data\s*\(\s*\)\s*,\s*\1\.bytes\.size\s*\(\s*\)\s*\)\s*;\s*\}")
+PROFILE_BUFFERS = (  # (what it is, its declaration, the guard that must be the next statement)
+    ("the unwrapped property list of a signed profile", r"\bstd::string\s+unwrapped\s*;",
+     r"const\s+cd::WipeOnExit\s+\w+\s*\{\s*unwrapped\s*\}\s*;"),
+    ("the parsed profile (every payload buffer)", r"\bprofiles::Profile\s+profile\s*=[^;]*;",
+     r"const\s+WipeProfileOnExit\s+\w+\s*\{\s*profile\s*\}\s*;"),
+)
+
+
+def profile_wipe_findings(name: str, src: str) -> list[str]:
+    """ADR-3010 D10c: the plaintext of a profile is wiped on every exit. In parse_profile_file the unwrapped property
+    list and the parsed profile are each owned, as the very next statement after the declaration, by a guard, so a return
+    or a throw after the buffer exists cannot skip the wipe; WipeProfileOnExit's destructor cleanses every payload buffer
+    to its own size. No test can read a buffer a function frees at its own exit, so the text is the pin."""
+    if name != PROFILE_SCAN_FILE:
+        return []
+    ident = lexh.lex(src, keep_strings=False)
+    body = _function_body(ident, PARSE_PROFILE_FILE)
+    if not body:
+        return [f"{name}: parse_profile_file is not found (renamed? update this gate)"]
+    out = []
+    for what, declaration, guard in PROFILE_BUFFERS:
+        decl = re.search(declaration, body)
+        if not decl or not re.match(guard, body[decl.end():].lstrip()):
+            out.append(f"{name}: {what} is not owned, as the next statement after its declaration, by its wipe guard "
+                       "(a return or a throw between them leaves the plaintext unwiped)")
+    struct = _function_body(ident, WIPE_PROFILE_STRUCT)
+    if not PROFILE_CLEANSE.search(struct):
+        out.append(f"{name}: WipeProfileOnExit's destructor does not OPENSSL_cleanse(c.bytes.data(), c.bytes.size()) for "
+                   "every c in profile.certs")
+    return out
+
+
 def shell_pace_findings(name: str, src: str) -> list[str]:
     """ADR-3010 D12: the governor paces every listing and read. The six shells that build a file leg for discover or
     scan build it through `paced(..., ctx.pace)`, so a walk's discover and scan stages are paced (no unit test links
@@ -883,6 +921,7 @@ def scan() -> list[str]:
         out.extend(walk_file_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(read_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(range_blob_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(profile_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(shell_pace_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(wiring_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(sniff_findings(path.name, path.read_text(encoding="utf-8")))
@@ -1566,6 +1605,52 @@ def self_check() -> list[str]:
     for bad in blob_bad:
         if not range_blob_findings(DISCOVER_FILE, bad):
             errs.append(f"self-check: did not flag mutated range buffers: {bad!r}")
+    # a profile's plaintext: the property list a signed profile unwraps to and the parsed payloads are owned by a guard as
+    # the next statement, and the payload guard's destructor cleanses each buffer to its size
+    profile_good = ("struct WipeProfileOnExit {\n"
+                    "  profiles::Profile& profile;\n"
+                    "  ~WipeProfileOnExit() {\n"
+                    "    for (profiles::ProfileCert& c : profile.certs)\n"
+                    "      OPENSSL_cleanse(c.bytes.data(), c.bytes.size());\n"
+                    "  }\n"
+                    "};\n"
+                    "inline cd::ParsedFile parse_profile_file(const std::string& name, std::string& bytes, KdfBudget& budget,\n"
+                    "                                         std::string& scratch) {\n"
+                    "  cd::ParsedFile out;\n"
+                    "  std::string unwrapped;\n"
+                    "  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n"
+                    "  unwrapped.assign(a, b);\n"
+                    "  profiles::Profile profile = profiles::parse_profile(plist);\n"
+                    "  const WipeProfileOnExit wipe_profile{profile};\n"
+                    "  if (profile.binary_plist) return out;\n"
+                    "  return out;\n"
+                    "}\n")
+    if profile_wipe_findings(PROFILE_SCAN_FILE, profile_good):
+        errs.append(f"self-check: flagged the good profile guards: {profile_wipe_findings(PROFILE_SCAN_FILE, profile_good)}")
+    if profile_wipe_findings("elsewhere.hpp", "int x;\n"):
+        errs.append("self-check: the profile wipe rule was applied to a file it is not about")
+    profile_bad = (
+        profile_good.replace("  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n", ""),                         # a guard removed
+        profile_good.replace("  const WipeProfileOnExit wipe_profile{profile};\n", ""),
+        profile_good.replace("  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n", "  // const cd::WipeOnExit wipe_unwrapped{unwrapped};\n"),  # a comment only
+        profile_good.replace("  const WipeProfileOnExit wipe_profile{profile};\n", '  auto s = "const WipeProfileOnExit wipe_profile{profile};";\n'),  # a string only
+        profile_good.replace("wipe_unwrapped{unwrapped}", "wipe_unwrapped{scratch}"),                                 # bound to another buffer
+        profile_good.replace("wipe_profile{profile}", "wipe_profile{out}"),
+        profile_good.replace("  std::string unwrapped;\n  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n",
+                             "  std::string unwrapped;\n  if (a) return out;\n  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n"),  # not the next statement
+        profile_good.replace("  profiles::Profile profile = profiles::parse_profile(plist);\n  const WipeProfileOnExit wipe_profile{profile};\n",
+                             "  profiles::Profile profile = profiles::parse_profile(plist);\n  if (a) return out;\n  const WipeProfileOnExit wipe_profile{profile};\n"),
+        profile_good.replace("    for (profiles::ProfileCert& c : profile.certs)\n      OPENSSL_cleanse(c.bytes.data(), c.bytes.size());\n", ""),  # the cleanse removed
+        profile_good.replace("OPENSSL_cleanse(c.bytes.data(), c.bytes.size())", "OPENSSL_cleanse(c.bytes.data(), 0)"),   # another length
+        profile_good.replace("OPENSSL_cleanse(c.bytes.data(), c.bytes.size())", "OPENSSL_cleanse(c.bytes.data(), c.bytes.size() - 1)"),
+        profile_good.replace("OPENSSL_cleanse(c.bytes.data(), c.bytes.size());", "// OPENSSL_cleanse(c.bytes.data(), c.bytes.size());"),  # a comment only
+        profile_good.replace("for (profiles::ProfileCert& c : profile.certs)", "for (profiles::ProfileCert& c : other)"),  # another range
+        profile_good.replace("parse_profile_file", "parse_profile_text"),                                          # the function renamed
+        profile_good.replace("struct WipeProfileOnExit", "struct WipeProfile"),                                      # the guard renamed
+    )
+    for bad in profile_bad:
+        if not profile_wipe_findings(PROFILE_SCAN_FILE, bad):
+            errs.append(f"self-check: did not flag mutated profile guards: {bad!r}")
     provenance = ("// debian:trixie-slim@sha256:" + "a" * 64 + " GnuPG 2.4.7 OpenSSH_10.5p1\n")
     if fixture_findings(provenance):
         errs.append(f"self-check: flagged good fixture text: {fixture_findings(provenance)}")

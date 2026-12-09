@@ -901,8 +901,9 @@ metadata:
     directories of the system drive. The per-user profile directories of Windows and macOS are not read
     and are named in one coverage row, not_attempted with the reason user_dir_unmeasured. Which files
     are read: a file named like a certificate or keystore (the extensions pem, crt, cer, der, p7b, p7c,
-    spc, p12, pfx, jks, jceks, keystore, truststore, bks, ks and cat, and the names cacerts, jssecacerts,
-    cert9.db, authorized_keys, authorized_keys2, administrators_authorized_keys, known_hosts and
+    spc, p12, pfx, jks, jceks, keystore, truststore, bks, ks, cat, jwk, jwks, mobileconfig, mobileprovision
+    and provisionprofile, and the names cacerts, jssecacerts,
+    cert9.db, jwks.json, authorized_keys, authorized_keys2, administrators_authorized_keys, known_hosts and
     ssh_known_hosts) is read in full, at most 16 MiB; a file with no extension, the extension pub, gpg, pgp, asc or kbx, or a configuration,
     text, json, xml, yaml or similar extension is read only when its first 64 KiB hold a certificate,
     PKCS#7 or OpenPGP public key PEM block or an SSH public key line at the start of a line, a binary
@@ -1258,8 +1259,9 @@ metadata:
     read; the home directories of Linux are read. On Windows a reparse point is skipped and reported partial
     with reparse_point_not_read; on Linux and macOS a symbolic link is not followed and is not reported.
     Which files are read: a file named like a certificate or keystore (the extensions pem, crt, cer, der,
-    p7b, p7c, spc, p12, pfx, jks, jceks, keystore, truststore, bks, ks and cat, and the names cacerts,
-    jssecacerts, cert9.db, authorized_keys, authorized_keys2, administrators_authorized_keys, known_hosts
+    p7b, p7c, spc, p12, pfx, jks, jceks, keystore, truststore, bks, ks, cat, jwk, jwks, mobileconfig,
+    mobileprovision and provisionprofile, and the names cacerts,
+    jssecacerts, cert9.db, jwks.json, authorized_keys, authorized_keys2, administrators_authorized_keys, known_hosts
     and ssh_known_hosts) is read in full, at most 16 MiB; a file with no extension, the extension pub, gpg,
     pgp, asc or kbx, or a configuration, text, json, xml, yaml or similar extension is read only when its
     first 64 KiB hold a certificate, PKCS#7 or OpenPGP public key PEM block or an SSH public key line at the
