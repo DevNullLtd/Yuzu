@@ -18,7 +18,7 @@
  * certificate is returned as the exact bytes of its own definite-length SEQUENCE.
  *
  * TOTALITY. Nothing escapes: a throw (an allocation failure, in practice) reads as nullopt from
- * `read_signed_data` and as no roles from `signer_roles`. Nothing reads outside its span. Every element a
+ * `read_signed_data` and as no roles with Stop::count from `signer_roles`. Nothing reads outside its span. Every element a
  * SignedData holds is checked to `der::kMaxDepth` (detail::structure_ok) before it is used, so a truncated
  * element, a missing end-of-contents or a deeper nest is refused. A signer's unsigned attributes are checked
  * attribute by attribute: each is an OID and a SET, and one that carries more signature material is checked as
@@ -27,6 +27,10 @@
  * walks. Past that depth nothing is read, so a value there is checked for its framing only. Counts are bounded
  * before use: a SignedData with more than `kMaxCmsCerts` certificates or `detail::kMaxSignerInfos` signer infos
  * reads as nullopt.
+ *
+ * COMPLETENESS. `signer_roles` is not all-or-nothing: a part of the signature that does not read, a bound and the
+ * depth limit end that part of the walk, the certificates found are returned, and `Roles::stop` says why. It is
+ * Stop::none only when the walk saw everything.
  */
 #pragma once
 
@@ -39,6 +43,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::shared::cert::cms {
@@ -63,6 +68,14 @@ struct SignedData {
     std::vector<std::span<const unsigned char>> certificates; ///< each X.509 Certificate, header included
     std::vector<SignerInfo> signer_infos;
 };
+
+/// Where a `signer_roles` walk stopped short of the whole signature. `none`: it saw everything. `depth`: a nested
+/// value sat below depth `detail::kMaxNestedDepth` and was not read. `count`: a bound was reached, kMaxCmsCerts
+/// certificates or more than `detail::kMaxSignerInfos` signer infos (or countersignatures or nested values of one
+/// level). `malformed`: the outer value, a signer info or an attribute or an attribute value of a type the walk
+/// follows did not parse, or a certificate set entry that does not read or is not a definite-length SEQUENCE was
+/// skipped.
+enum class Stop { none, depth, count, malformed };
 
 namespace detail {
 
@@ -189,9 +202,9 @@ private:
     return true;
 }
 
-/// Every element inside `t` reads, to der::kMaxDepth.
-[[nodiscard]] inline bool shape_ok(Bytes b, const Ber& t) {
-    return !t.constructed || structure_ok(b, t.content_off, t.content_off + t.content_len, 1);
+/// Every element inside `t` reads, to der::kMaxDepth; `depth` is the depth of the elements inside `t`.
+[[nodiscard]] inline bool shape_ok(Bytes b, const Ber& t, std::size_t depth = 1) {
+    return !t.constructed || structure_ok(b, t.content_off, t.content_off + t.content_len, depth);
 }
 
 /// The whole element: header, content and, for an indefinite length, the end-of-contents octets.
@@ -261,7 +274,7 @@ private:
 }
 
 /// `read_signed_data` at nesting depth `depth`: 0 for the top level, one more inside each nested ContentInfo.
-[[nodiscard]] inline std::optional<SignedData> read_level(Bytes der, std::size_t depth);
+[[nodiscard]] inline std::optional<SignedData> read_strict(Bytes der, std::size_t depth);
 
 /// The unsigned attributes of one SignerInfo (a run of Attribute elements) are well formed: each is a SEQUENCE of
 /// an OID and a SET of values. The values of an attribute that carries more signature material are checked as the
@@ -301,7 +314,7 @@ private:
             if (counter)
                 ok = read_signer_info(attrs, *v) && shape_ok(attrs, *v);
             else if (depth < kMaxNestedDepth)
-                ok = read_level(whole(attrs, *v), depth + 1).has_value();
+                ok = read_strict(whole(attrs, *v), depth + 1).has_value();
             if (!ok)
                 return false;
         }
@@ -309,7 +322,26 @@ private:
     return !ar.failed();
 }
 
-[[nodiscard]] inline std::optional<SignedData> read_level(Bytes der, std::size_t depth) {
+/// Records why a walk stopped short; the first reason met stays.
+inline void note(Stop& stop, Stop why) noexcept {
+    if (stop == Stop::none)
+        stop = why;
+}
+
+/// The SignedData of one whole ContentInfo, its signer infos' unsigned attributes not yet checked. With `lenient`
+/// null any fault reads as nullopt. Otherwise a fault in a part that is not the outer framing is noted in
+/// `*lenient`, that part is skipped and the rest is kept: a certificate set entry that does not read or is not a
+/// definite-length SEQUENCE (the entries before it stay; one that does not frame ends the set), a signer info that
+/// does not read or a SET of them that stops reading (Stop::malformed), and more than kMaxCmsCerts certificates or
+/// kMaxSignerInfos signer infos (Stop::count).
+[[nodiscard]] inline std::optional<SignedData> read_level(Bytes der, Stop* lenient = nullptr) {
+    // true when the caller keeps what was read through the fault (and the reason is noted); false when it may not.
+    const auto fault = [lenient](Stop why) {
+        if (lenient == nullptr)
+            return false;
+        note(*lenient, why);
+        return true;
+    };
     const auto ci = read_ber(der, 0, der.size());
     if (!ci || !is_seq(*ci) || ci->next != der.size())
         return std::nullopt;
@@ -366,21 +398,34 @@ private:
         return std::nullopt;
 
     if (const auto certs = s.next_if(d::kContext, 0)) {
-        if (!certs->constructed || !shape_ok(der, *certs))
+        if (!certs->constructed)
             return std::nullopt;
         BerReader cr = BerReader::children(der, *certs);
         while (!cr.empty()) {
             const auto c = cr.next();
-            if (!c)
-                return std::nullopt;
-            if (c->cls != d::kContext) { // a context-tagged choice is an attribute certificate or other
-                if (!is_seq(*c) || c->indefinite || out.certificates.size() >= kMaxCmsCerts)
+            if (!c) { // the set stops reading: what follows is lost
+                if (!fault(Stop::malformed))
                     return std::nullopt;
+                break;
+            }
+            if (!shape_ok(der, *c, 2)) { // an entry whose own parts do not read is skipped, the entries before it kept
+                if (!fault(Stop::malformed))
+                    return std::nullopt;
+                continue;
+            }
+            if (is_seq(*c) && !c->indefinite) { // a Certificate: the exact bytes of its definite-length SEQUENCE
+                if (out.certificates.size() >= kMaxCmsCerts) {
+                    if (!fault(Stop::count))
+                        return std::nullopt;
+                    break;
+                }
                 out.certificates.push_back(whole(der, *c));
+            } else if (c->cls == d::kContext) { // an attribute certificate or another choice: not a certificate
+                (void)fault(Stop::malformed);
+            } else if (!fault(Stop::malformed)) {
+                return std::nullopt;
             }
         }
-        if (cr.failed())
-            return std::nullopt;
     }
     if (const auto crls = s.next_if(d::kContext, 1); crls && (!crls->constructed || !shape_ok(der, *crls)))
         return std::nullopt;
@@ -391,30 +436,52 @@ private:
     BerReader ir = BerReader::children(der, *infos);
     while (!ir.empty()) {
         const auto t = ir.next();
-        if (!t || out.signer_infos.size() >= kMaxSignerInfos)
-            return std::nullopt;
+        if (!t) { // the SET stops reading: what follows is lost
+            if (!fault(Stop::malformed))
+                return std::nullopt;
+            break;
+        }
+        if (out.signer_infos.size() >= kMaxSignerInfos) {
+            if (!fault(Stop::count))
+                return std::nullopt;
+            break;
+        }
         auto si = read_signer_info(der, *t);
-        if (!si || !unsigned_attrs_ok(si->unsigned_attrs, depth))
-            return std::nullopt;
+        if (!si) {
+            if (!fault(Stop::malformed))
+                return std::nullopt;
+            continue;
+        }
         out.signer_infos.push_back(*si);
     }
-    if (ir.failed())
-        return std::nullopt;
     if (!s.empty() || s.failed())
         return std::nullopt;
     return out;
 }
 
+/// `read_signed_data` at nesting depth `depth`: a fault anywhere reads as nullopt, and each signer's unsigned
+/// attributes are checked (`unsigned_attrs_ok`).
+[[nodiscard]] inline std::optional<SignedData> read_strict(Bytes der, std::size_t depth) {
+    auto sd = read_level(der);
+    if (!sd)
+        return std::nullopt;
+    for (const SignerInfo& si : sd->signer_infos)
+        if (!unsigned_attrs_ok(si.unsigned_attrs, depth))
+            return std::nullopt;
+    return sd;
+}
+
 } // namespace detail
 
-/// Walks `der`, one whole ContentInfo, to its SignedData. nullopt for any structural fault: a truncated,
-/// indefinite-length or over-deep element (a signer's unsigned attributes included, see TOTALITY), a byte after
-/// the ContentInfo, a content type that is not signedData, a SignedData out of shape (signerInfos is mandatory,
-/// and may be empty), more than kMaxCmsCerts certificates or more signer infos than detail::kMaxSignerInfos.
-/// Certificates are the Certificate elements of the [0] set; the other choices (attribute certificates) are
-/// skipped.
+/// Walks `der`, one whole ContentInfo, to its SignedData. nullopt for any structural fault: a truncated or
+/// over-deep element, an indefinite length on a primitive value or without its end-of-contents (a signer's
+/// unsigned attributes included, see TOTALITY), a byte after the ContentInfo, a content type that is not
+/// signedData, a SignedData out of shape (signerInfos is mandatory, and may be empty; eContent is one OCTET STRING
+/// or SEQUENCE, never a segmented one), more than kMaxCmsCerts certificates or more signer infos than
+/// detail::kMaxSignerInfos. Certificates are the Certificate elements of the [0] set; the other choices
+/// (attribute certificates) are skipped.
 [[nodiscard]] inline std::optional<SignedData> read_signed_data(std::span<const unsigned char> der) try {
-    return detail::read_level(der, 0);
+    return detail::read_strict(der, 0);
 } catch (...) {
     return std::nullopt; // an allocation failure
 }
@@ -424,6 +491,11 @@ enum class Role { signer, chain, timestamp_signer, timestamp_chain };
 struct RoledCert {
     std::span<const unsigned char> der; ///< the certificate, header included, as `read_signed_data` returns it
     Role role;
+};
+
+struct Roles {
+    std::vector<RoledCert> certs;
+    Stop stop{Stop::none}; ///< why the walk stopped short, when it did
 };
 
 namespace detail {
@@ -522,24 +594,34 @@ struct Nested {
 
 /// The attributes of one signer's unsigned attributes that carry more signature material: an RFC 3161 token and
 /// a nested signature (each a ContentInfo, kept in `nested`) and a countersignature (a SignerInfo, kept in
-/// `counters`). Each list holds at most kMaxSignerInfos entries; further ones are not read.
+/// `counters`). Each list holds at most kMaxSignerInfos entries. What does not read as an Attribute, a value of a
+/// followed type that does not read as a SignerInfo or an element, and a value past the bound are noted in `stop`
+/// (the attributes of other types are not read).
 inline void scan_unsigned_attrs(Bytes attrs, bool timestamp, std::vector<SignerInfo>& counters,
-                                std::vector<Nested>& nested) {
+                                std::vector<Nested>& nested, Stop& stop) {
     BerReader ar(attrs, 0, attrs.size());
     while (!ar.empty()) {
         const auto attr = ar.next();
-        if (!attr)
+        if (!attr) {
+            note(stop, Stop::malformed);
             return;
-        if (!is_seq(*attr))
+        }
+        if (!is_seq(*attr)) {
+            note(stop, Stop::malformed);
             continue;
+        }
         BerReader fields = BerReader::children(attrs, *attr);
         const auto type = fields.next();
         const auto values = fields.next();
-        if (!type || !values || !values->constructed || !values->is_universal(d::kSet))
+        if (!type || !values || !values->constructed || !values->is_universal(d::kSet) || !fields.empty()) {
+            note(stop, Stop::malformed);
             continue;
+        }
         const auto oid = oid_text(attrs, *type);
-        if (!oid)
+        if (!oid) {
+            note(stop, Stop::malformed);
             continue;
+        }
         const bool token = *oid == kOidRfc3161Token;
         const bool counter = *oid == kOidCounterSignature;
         if (!token && !counter && *oid != kOidNestedSignature)
@@ -547,34 +629,59 @@ inline void scan_unsigned_attrs(Bytes attrs, bool timestamp, std::vector<SignerI
         BerReader vr = BerReader::children(attrs, *values);
         while (!vr.empty()) {
             const auto v = vr.next();
-            if (!v)
+            if (!v) {
+                note(stop, Stop::malformed);
                 break;
+            }
             if (counter) {
-                if (counters.size() < kMaxSignerInfos)
-                    if (auto si = read_signer_info(attrs, *v))
-                        counters.push_back(*si);
-            } else if (nested.size() < kMaxSignerInfos) {
+                if (counters.size() >= kMaxSignerInfos) {
+                    note(stop, Stop::count);
+                    break;
+                }
+                if (auto si = read_signer_info(attrs, *v); si && shape_ok(attrs, *v)) // as `unsigned_attrs_ok` reads it
+                    counters.push_back(*si);
+                else
+                    note(stop, Stop::malformed);
+            } else {
+                if (nested.size() >= kMaxSignerInfos) {
+                    note(stop, Stop::count);
+                    break;
+                }
                 nested.push_back({whole(attrs, *v), timestamp || token});
             }
         }
     }
 }
 
+/// What a `signer_roles` walk has found so far, and why it stopped short, if it did.
+struct Walk {
+    std::vector<RoledCert> certs;
+    Stop stop{Stop::none};
+
+    /// One more certificate; past kMaxCmsCerts it is dropped and `stop` says so.
+    void add(Bytes cert, Role role) {
+        if (certs.size() >= kMaxCmsCerts) {
+            note(stop, Stop::count);
+            return;
+        }
+        certs.push_back({cert, role});
+    }
+};
+
 /// The roles of one SignedData's certificates, then of every SignedData found in its signers' unsigned attributes.
-/// `timestamp` is true inside a timestamp token. Stops at kMaxNestedDepth and when `out` holds kMaxCmsCerts.
-inline void collect_roles(Bytes der, std::size_t depth, bool timestamp, std::vector<RoledCert>& out) {
-    if (depth > kMaxNestedDepth || out.size() >= kMaxCmsCerts)
+/// `timestamp` is true inside a timestamp token. Descends to kMaxNestedDepth; a nested value below it is not read
+/// and is noted as Stop::depth. A value that does not read is noted as Stop::malformed, whatever was found stays.
+inline void collect_roles(Bytes der, std::size_t depth, bool timestamp, Walk& w) {
+    const auto sd = read_level(der, &w.stop);
+    if (!sd) {
+        note(w.stop, Stop::malformed);
         return;
-    const auto sd = read_level(der, depth);
-    if (!sd)
-        return;
+    }
     std::vector<SignerInfo> counters;
     std::vector<Nested> nested;
     for (const SignerInfo& si : sd->signer_infos)
-        scan_unsigned_attrs(si.unsigned_attrs, timestamp, counters, nested);
+        scan_unsigned_attrs(si.unsigned_attrs, timestamp, counters, nested, w.stop);
     for (const Bytes cert : sd->certificates) {
-        if (out.size() >= kMaxCmsCerts)
-            return;
         Role role = timestamp ? Role::timestamp_chain : Role::chain;
         if (const auto id = cert_ids(cert)) {
             if (named_by_any(sd->signer_infos, *id))
@@ -582,28 +689,36 @@ inline void collect_roles(Bytes der, std::size_t depth, bool timestamp, std::vec
             else if (named_by_any(counters, *id))
                 role = Role::timestamp_signer;
         }
-        out.push_back({cert, role});
+        w.add(cert, role);
+    }
+    if (depth >= kMaxNestedDepth) {
+        if (!nested.empty())
+            note(w.stop, Stop::depth);
+        return;
     }
     for (const Nested& n : nested)
-        collect_roles(n.der, depth + 1, n.timestamp, out);
+        collect_roles(n.der, depth + 1, n.timestamp, w);
 }
 
 } // namespace detail
 
-/// The certificates of `der` (one ContentInfo) with their roles: `signer` for a certificate a SignerInfo names by
-/// issuer and serial, `chain` for the rest; then the same for each SignedData carried in a signer's unsigned
-/// attributes (an RFC 3161 token, a nested signature), to depth kMaxNestedDepth, where a certificate of a timestamp
-/// token is `timestamp_signer` or `timestamp_chain`. The signer of a countersignature is `timestamp_signer` among the
-/// certificates of the SignedData that carries it; the rest of its chain there stays `chain`, since roles come from
-/// the signer match and no chain is built. A `der` that does not read as `read_signed_data` reads gives no roles,
-/// and a level past the depth adds nothing; neither is an error. At most kMaxCmsCerts entries in all; the same
-/// certificate in two levels is listed in each.
-[[nodiscard]] inline std::vector<RoledCert> signer_roles(std::span<const unsigned char> der) try {
-    std::vector<RoledCert> out;
-    detail::collect_roles(der, 0, false, out);
-    return out;
+/// The certificates of `der` (one ContentInfo) with their roles, and where the walk stopped: `signer` for a
+/// certificate a SignerInfo names by issuer and serial or by subject key identifier, `chain` for the rest; then the
+/// same for each SignedData carried in a signer's unsigned attributes (an RFC 3161 token, a nested signature), to
+/// depth kMaxNestedDepth, where a certificate of a timestamp token is `timestamp_signer` or `timestamp_chain`. The
+/// signer of a countersignature is `timestamp_signer` among the certificates of the SignedData that carries it; the
+/// rest of its chain there stays `chain`, since roles come from the signer match and no chain is built.
+///
+/// `stop` is Stop::none only when the walk saw everything; in every other case the certificates found up to there
+/// are returned. A `der` whose outer value does not read as a ContentInfo to a SignedData gives no certificates and
+/// Stop::malformed. At most kMaxCmsCerts entries in all, and at most detail::kMaxSignerInfos signer infos in one
+/// SignedData.
+[[nodiscard]] inline Roles signer_roles(std::span<const unsigned char> der) try {
+    detail::Walk w;
+    detail::collect_roles(der, 0, false, w);
+    return {std::move(w.certs), w.stop};
 } catch (...) {
-    return {}; // an allocation failure
+    return {{}, Stop::count}; // an allocation failure: the walk is incomplete
 }
 
 } // namespace yuzu::shared::cert::cms

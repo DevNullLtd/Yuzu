@@ -64,10 +64,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 require(inside(body, s.issuer) && inside(body, s.serial) && inside(body, s.unsigned_attrs));
         }
         break;
-    case 1:
-        for (const auto& rc : cms::signer_roles(body))
+    case 1: {
+        const auto roles = cms::signer_roles(body);
+        require(roles.certs.size() <= cms::kMaxCmsCerts);
+        for (const auto& rc : roles.certs)
             require(inside(body, rc.der));
         break;
+    }
     case 2: {
         const auto file = jwk::parse_jwk_file(text);
         // a private member anywhere refuses the whole file

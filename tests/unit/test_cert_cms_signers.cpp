@@ -12,8 +12,10 @@
  *  - the extension loop of `subject_key_id_of` (the `continue` past an extension that is not 2.5.29.14): the same
  *    case, where the key identifier comes after a critical extension.
  *  - leading zero octets ignored in the serial comparison: "a serial is compared by value".
- *  - the depth cap `kMaxNestedDepth` in `collect_roles`: "signer_roles stops at depth 3".
- *  - the total cap `kMaxCmsCerts` in `collect_roles`: "signer_roles reports at most kMaxCmsCerts".
+ *  - the depth cap `kMaxNestedDepth` in `collect_roles`: "signer_roles stops at depth 3 and says so".
+ *  - the total cap `kMaxCmsCerts` in `Walk::add`: "signer_roles reports at most kMaxCmsCerts and says so".
+ *  - the stop notes of `scan_unsigned_attrs` and `read_level`: "signer_roles keeps what it read and says what it
+ *    could not", "a countersignature is a SignerInfo" (a note here fails it) and the signer info bound.
  *  - the timestamp flag carried into a nested level: "a signature nested inside a timestamp token".
  *  - the count bounds and the structure checks of `read_signed_data`: "read_signed_data refuses the hostile set".
  *  - `unsigned_attrs_ok` (called from `read_level`): "unsigned attributes out of shape or out of bounds", "a
@@ -114,13 +116,15 @@ struct Want {
     Role role;
 };
 
-void require_roles(const std::vector<RoledCert>& got, const Der& input, const std::vector<Want>& want) {
-    REQUIRE(got.size() == want.size());
+// The certificates and roles `got` holds, in order, and the stop it reports (none unless said).
+void require_roles(const Roles& got, const Der& input, const std::vector<Want>& want, Stop stop = Stop::none) {
+    CHECK(got.stop == stop);
+    REQUIRE(got.certs.size() == want.size());
     for (std::size_t i = 0; i < want.size(); ++i) {
         INFO("certificate " << i);
-        CHECK(got[i].role == want[i].role);
-        CHECK(equals(got[i].der, want[i].der));
-        CHECK(inside(got[i].der, input));
+        CHECK(got.certs[i].role == want[i].role);
+        CHECK(equals(got.certs[i].der, want[i].der));
+        CHECK(inside(got.certs[i].der, input));
     }
 }
 
@@ -574,8 +578,10 @@ TEST_CASE("cert_cms: a signer named by a key identifier no certificate carries, 
                   {{certificate(kLeaf), Role::chain}, {certificate(keyed), Role::chain}});
 }
 
-TEST_CASE("cert_cms: the signer of a countersignature is a timestamp signer among the carried certificates",
-          "[cert_cms]") {
+TEST_CASE("cert_cms: a countersignature is a SignerInfo", "[cert_cms]") {
+    // Its identifier is looked up among the certificates of the SignedData that holds the attribute: the match is a
+    // timestamp signer, the rest stay chain, and the walk saw everything (it fails when the value is read as a
+    // SignedData).
     SdSpec spec;
     spec.certs = {certificate(kLeaf), certificate(kTsa), certificate(kInter)};
     spec.signers = {signer_info_for(kLeaf, attribute(kOidCounterSignature, signer_info_for(kTsa)))};
@@ -639,22 +645,22 @@ Der nested_chain(std::size_t level, std::size_t last, CertSpec* spec_out = nullp
 
 } // namespace
 
-TEST_CASE("cert_cms: signer_roles stops at depth 3 without an error", "[cert_cms]") {
-    // Levels 0 to 3 are walked; levels 4 to 6 are not, and nothing fails.
+TEST_CASE("cert_cms: signer_roles stops at depth 3 and says so", "[cert_cms]") {
+    // Levels 0 to 3 are walked; levels 4 to 6 are not: the four certificates come back with Stop::depth.
     const Der der = nested_chain(0, 6);
     std::vector<Want> want;
     for (std::size_t level = 0; level <= 3; ++level) {
         const CertSpec cert{"Chain CA", "Level " + std::to_string(level), {static_cast<unsigned char>(level + 1)}};
         want.push_back({certificate(cert), Role::signer});
     }
-    require_roles(signer_roles(sp(der)), der, want);
+    require_roles(signer_roles(sp(der)), der, want, Stop::depth);
 
-    // The control: a chain that ends at depth 3 reports the same four.
+    // The control: a chain that ends at depth 3 reports the same four, and the walk saw everything.
     const Der shallow = nested_chain(0, 3);
     require_roles(signer_roles(sp(shallow)), shallow, want);
 }
 
-TEST_CASE("cert_cms: signer_roles reports at most kMaxCmsCerts over every level", "[cert_cms]") {
+TEST_CASE("cert_cms: signer_roles reports at most kMaxCmsCerts and says so", "[cert_cms]") {
     SdSpec nested;
     nested.certs = tiny_certs(200);
     SdSpec outer;
@@ -662,8 +668,9 @@ TEST_CASE("cert_cms: signer_roles reports at most kMaxCmsCerts over every level"
     outer.signers = {signer_info_for(kLeaf, attribute(kOidNestedSignature, signed_data(nested)))};
     const Der der = signed_data(outer);
     const auto roles = signer_roles(sp(der));
-    CHECK(roles.size() == kMaxCmsCerts); // 4000 of the outer level and the first 96 of the nested one
-    for (const auto& r : roles) {
+    CHECK(roles.certs.size() == kMaxCmsCerts); // 4000 of the outer level and the first 96 of the nested one
+    CHECK(roles.stop == Stop::count);
+    for (const auto& r : roles.certs) {
         CHECK(r.role == Role::chain);
         CHECK(inside(r.der, der));
     }
@@ -673,31 +680,154 @@ TEST_CASE("cert_cms: signer_roles reports at most kMaxCmsCerts over every level"
     full.certs = tiny_certs(kMaxCmsCerts);
     full.signers = outer.signers;
     const Der full_der = signed_data(full);
-    CHECK(signer_roles(sp(full_der)).size() == kMaxCmsCerts);
+    const auto full_roles = signer_roles(sp(full_der));
+    CHECK(full_roles.certs.size() == kMaxCmsCerts);
+    CHECK(full_roles.stop == Stop::count);
+
+    // One SignedData with more certificates than the bound keeps the first kMaxCmsCerts.
+    SdSpec over;
+    over.certs = tiny_certs(kMaxCmsCerts + 1);
+    const Der over_der = signed_data(over);
+    const auto over_roles = signer_roles(sp(over_der));
+    CHECK(over_roles.certs.size() == kMaxCmsCerts);
+    CHECK(over_roles.stop == Stop::count);
+
+    // The control: exactly the bound, and nothing else to read, is a complete walk.
+    SdSpec exact;
+    exact.certs = tiny_certs(kMaxCmsCerts);
+    const Der exact_der = signed_data(exact);
+    const auto exact_roles = signer_roles(sp(exact_der));
+    CHECK(exact_roles.certs.size() == kMaxCmsCerts);
+    CHECK(exact_roles.stop == Stop::none);
 }
 
-TEST_CASE("cert_cms: signer_roles adds nothing for what it cannot read", "[cert_cms]") {
-    CHECK(signer_roles(Span{}).empty());
+TEST_CASE("cert_cms: signer_roles reports more than 64 signer infos as a count stop", "[cert_cms]") {
+    SdSpec spec;
+    spec.certs = {certificate(kLeaf), certificate(kInter)};
+    spec.signers = std::vector<Der>(64, signer_info_for(kLeaf));
+    const Der at_bound = signed_data(spec);
+    require_roles(signer_roles(sp(at_bound)), at_bound,
+                  {{certificate(kLeaf), Role::signer}, {certificate(kInter), Role::chain}});
+
+    spec.signers = std::vector<Der>(65, signer_info_for(kLeaf));
+    const Der over = signed_data(spec);
+    CHECK_FALSE(read_signed_data(sp(over)).has_value());
+    require_roles(signer_roles(sp(over)), over,
+                  {{certificate(kLeaf), Role::signer}, {certificate(kInter), Role::chain}}, Stop::count);
+
+    // A level with more than 64 countersignatures (or nested values) keeps the first 64 and says so too.
+    const Der counter = attribute(kOidCounterSignature, signer_info_for(kInter));
+    Der counters;
+    for (std::size_t i = 0; i < 65; ++i)
+        counters = cat(counters, counter);
+    spec.signers = {signer_info_for(kLeaf, counters)};
+    const Der many_counters = signed_data(spec);
+    require_roles(signer_roles(sp(many_counters)), many_counters,
+                  {{certificate(kLeaf), Role::signer}, {certificate(kInter), Role::timestamp_signer}}, Stop::count);
+}
+
+TEST_CASE("cert_cms: signer_roles keeps what it read and says what it could not", "[cert_cms]") {
+    // The outer value does not read as a ContentInfo to a SignedData: nothing is found.
+    const auto none = signer_roles(Span{});
+    CHECK(none.certs.empty());
+    CHECK(none.stop == Stop::malformed);
     const Der junk = {0x01, 0x02, 0x03};
-    CHECK(signer_roles(sp(junk)).empty());
+    const auto from_junk = signer_roles(sp(junk));
+    CHECK(from_junk.certs.empty());
+    CHECK(from_junk.stop == Stop::malformed);
 
     // An attribute of a type the walk does not follow is read as DER and skipped: the signer's own certificate
-    // is still reported.
+    // is reported and the walk saw everything.
     SdSpec spec;
     spec.certs = {certificate(kLeaf)};
     spec.signers = {signer_info_for(kLeaf, attribute("1.2.3.4", integer(6)))};
     const Der der = signed_data(spec);
     require_roles(signer_roles(sp(der)), der, {{certificate(kLeaf), Role::signer}});
 
-    // A SignedData that read_signed_data refuses gives no roles, whatever else it holds: a token attribute whose
-    // value is not a SignedData, a stray element among the attributes.
-    for (const Der& attrs : {attribute(kOidRfc3161Token, integer(5)),
-                             cat(attribute("1.2.3.4", integer(6)), integer(7))}) {
+    // A value of a followed type that does not read, a stray element among the attributes, and an Attribute with a
+    // third member (the token under it is not walked): the certificates of the outer set are returned with
+    // Stop::malformed, and read_signed_data refuses the same input.
+    for (const Der& attrs : {attribute(kOidRfc3161Token, integer(5)), attribute(kOidNestedSignature, integer(5)),
+                             attribute(kOidCounterSignature, integer(5)),
+                             cat(attribute("1.2.3.4", integer(6)), integer(7)),
+                             seq(cat(oid(kOidRfc3161Token), set_of(timestamp_token()), null_der())),
+                             seq(cat(oid("1.2.3.4"), set_of(integer(6)), null_der()))}) {
         spec.signers = {signer_info_for(kLeaf, attrs)};
         const Der refused = signed_data(spec);
         CHECK_FALSE(read_signed_data(sp(refused)).has_value());
-        CHECK(signer_roles(sp(refused)).empty());
+        require_roles(signer_roles(sp(refused)), refused, {{certificate(kLeaf), Role::signer}}, Stop::malformed);
     }
+
+    // A nested value whose own certificate set holds an entry that is no certificate: the nested certificates
+    // that read are kept.
+    SdSpec bad_set;
+    bad_set.certs = {certificate(kTsa)};
+    bad_set.other_cert_choices = {integer(5)};
+    bad_set.signers = {signer_info_for(kTsa)};
+    SdSpec holder;
+    holder.certs = {certificate(kLeaf)};
+    holder.signers = {signer_info_for(kLeaf, attribute(kOidRfc3161Token, signed_data(bad_set)))};
+    const Der nested_bad = signed_data(holder);
+    require_roles(signer_roles(sp(nested_bad)), nested_bad,
+                  {{certificate(kLeaf), Role::signer}, {certificate(kTsa), Role::timestamp_signer}}, Stop::malformed);
+
+    // A signer info that does not read is skipped; the certificates are returned as chain.
+    SdSpec bad_signer;
+    bad_signer.certs = {certificate(kLeaf), certificate(kInter)};
+    bad_signer.signers = {seq(cat(integer(1), issuer_and_serial(kLeaf.issuer, kLeaf.serial)))};
+    const Der bad_signer_der = signed_data(bad_signer);
+    CHECK_FALSE(read_signed_data(sp(bad_signer_der)).has_value());
+    require_roles(signer_roles(sp(bad_signer_der)), bad_signer_der,
+                  {{certificate(kLeaf), Role::chain}, {certificate(kInter), Role::chain}}, Stop::malformed);
+}
+
+TEST_CASE("cert_cms: signer_roles skips a certificate set entry that is not a definite-length SEQUENCE and says so",
+          "[cert_cms]") {
+    // An INTEGER, an attribute certificate choice and an indefinite-length SEQUENCE: none is a certificate.
+    for (const Der& entry : {integer(5), ctx(2, integer(1)), indefinite(0x30, Der{})}) {
+        SdSpec spec;
+        spec.certs = {certificate(kLeaf)};
+        spec.other_cert_choices = {entry};
+        spec.signers = {signer_info_for(kLeaf)};
+        const Der der = signed_data(spec);
+        require_roles(signer_roles(sp(der)), der, {{certificate(kLeaf), Role::signer}}, Stop::malformed);
+    }
+}
+
+TEST_CASE("cert_cms: signer_roles keeps the certificates around a set entry that does not read", "[cert_cms]") {
+    // A tagged choice and a SEQUENCE whose own INTEGER claims two octets and holds one: each is bounded by the set,
+    // so the entries on both sides of it are read; read_signed_data refuses the same input.
+    for (const Der& entry : {ctx(2, Der{0x02, 0x02, 0x01}), seq(Der{0x02, 0x02, 0x01})}) {
+        SdSpec spec;
+        spec.certs = {certificate(kLeaf), entry, certificate(kInter)};
+        spec.signers = {signer_info_for(kLeaf)};
+        const Der der = signed_data(spec);
+        CHECK_FALSE(read_signed_data(sp(der)).has_value());
+        require_roles(signer_roles(sp(der)), der,
+                      {{certificate(kLeaf), Role::signer}, {certificate(kInter), Role::chain}}, Stop::malformed);
+    }
+
+    // An entry that claims more octets than the set holds ends the set there: the certificate before it is kept
+    // and the signer infos after the set are still read.
+    SdSpec cut;
+    cut.certs = {certificate(kLeaf), Der{0x30, 0x05, 0x01}};
+    cut.signers = {signer_info_for(kLeaf)};
+    const Der cut_der = signed_data(cut);
+    CHECK_FALSE(read_signed_data(sp(cut_der)).has_value());
+    require_roles(signer_roles(sp(cut_der)), cut_der, {{certificate(kLeaf), Role::signer}}, Stop::malformed);
+}
+
+TEST_CASE("cert_cms: signer_roles does not take a countersignature whose own parts do not read", "[cert_cms]") {
+    // The countersignature's unsigned attributes claim five octets and hold one: the outer certificates are
+    // returned, the timestamp certificate is no timestamp signer, and the walk says it is incomplete.
+    SdSpec spec;
+    spec.certs = {certificate(kLeaf), certificate(kTsa)};
+    spec.signers = {signer_info_for(
+        kLeaf, attribute(kOidCounterSignature, signer_info_for(kTsa, Der{0x30, 0x05, 0x01})))};
+    const Der der = signed_data(spec);
+    CHECK_FALSE(read_signed_data(sp(der)).has_value());
+    require_roles(signer_roles(sp(der)), der, {{certificate(kLeaf), Role::signer}, {certificate(kTsa), Role::chain}},
+                  Stop::malformed);
 }
 
 namespace {
@@ -720,19 +850,25 @@ TEST_CASE("cert_cms: past depth 3 only the framing of a nested value is checked"
     // The signer of level 3 holds a level 4 that nothing reads: it must be framed, and no more.
     const Der framed = chain_with_tail(0, 3, not_signed_data);
     REQUIRE(read_signed_data(sp(framed)).has_value());
-    CHECK(signer_roles(sp(framed)).size() == 4);
+    const auto framed_roles = signer_roles(sp(framed));
+    CHECK(framed_roles.certs.size() == 4);
+    CHECK(framed_roles.stop == Stop::depth);
     const Der indefinite_tail = chain_with_tail(0, 3, indefinite(0x30, Der{})); // framed in the other length form
     REQUIRE(read_signed_data(sp(indefinite_tail)).has_value());
-    CHECK(signer_roles(sp(indefinite_tail)).size() == 4);
+    CHECK(signer_roles(sp(indefinite_tail)).certs.size() == 4);
     const Der unframed = chain_with_tail(0, 3, Der{0x30, 0x05, 0x01}); // claims five octets, holds one
     CHECK_FALSE(read_signed_data(sp(unframed)).has_value());
-    CHECK(signer_roles(sp(unframed)).empty());
+    const auto unframed_roles = signer_roles(sp(unframed)); // the four certificates are there; the value is not
+    CHECK(unframed_roles.certs.size() == 4);
+    CHECK(unframed_roles.stop == Stop::malformed);
 
     // The same value one level up is a level 3, which is read: it must be a SignedData.
     CHECK_FALSE(read_signed_data(sp(chain_with_tail(0, 2, not_signed_data))).has_value());
     const Der level3 = chain_with_tail(0, 2, signed_data(SdSpec{}));
     REQUIRE(read_signed_data(sp(level3)).has_value());
-    CHECK(signer_roles(sp(level3)).size() == 3);
+    const auto level3_roles = signer_roles(sp(level3));
+    CHECK(level3_roles.certs.size() == 3);
+    CHECK(level3_roles.stop == Stop::none);
 }
 
 // ---- sweeps ---------------------------------------------------------------------------------------------------
@@ -744,7 +880,8 @@ TEST_CASE("cert_cms: every proper prefix of a signed fixture reads as nothing", 
     for (std::size_t n = 0; n < der.size(); ++n) {
         if (read_signed_data(sp(der).first(n)))
             ++read;
-        if (!signer_roles(sp(der).first(n)).empty())
+        const auto roles = signer_roles(sp(der).first(n));
+        if (!roles.certs.empty() || roles.stop != Stop::malformed)
             ++roled;
     }
     CHECK(read == 0);
@@ -771,9 +908,9 @@ TEST_CASE("cert_cms: single-byte mutations never read outside the input or past 
                         ++outside;
             }
             const auto roles = signer_roles(sp(m));
-            if (roles.size() > kMaxCmsCerts)
+            if (roles.certs.size() > kMaxCmsCerts)
                 ++over_cap;
-            for (const auto& r : roles)
+            for (const auto& r : roles.certs)
                 if (!inside(r.der, m))
                     ++outside;
         }
