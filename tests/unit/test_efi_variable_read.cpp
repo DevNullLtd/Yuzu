@@ -1,6 +1,7 @@
 /**
  * test_efi_variable_read.cpp -- agent core's bounded read of one firmware variable
- * (yuzu/agent/efi_variable_read.hpp). No test opens a firmware path. Two seams are driven:
+ * (yuzu/agent/efi_variable_read.hpp). No test opens a firmware path. The pure classifier of a failed open is called
+ * directly, and two seams are driven:
  *  - the verdict (every OS): a function through set_efi_os_for_test returns the facts an OS would (what the open
  *    said, what fstatfs and fstat said about the descriptor, the bytes), and the call judges them exactly as it
  *    judges its own OS's;
@@ -14,22 +15,29 @@
  * the detached worker behind the single-flight driver, which is the call under test; each case waits on the call's
  * own completion. The blocked cases use a 1 ms deadline, which is the property under test, and wait for the worker
  * to be entered and for the slot to recover with spin_until (the precedent in test_file_content_read.cpp); the
- * timed_out case with a deadline of zero is answered by the driver without a worker.
+ * TimedOut case with a deadline of zero is answered by the driver without a worker, and the Busy case holds one
+ * worker on a gate (a second thread starts the call in flight) and asks again with a 1 ms deadline.
  *
  * MUTATION NOTES (each case FAILS if the named rule is removed; reasoned from the code, not a recorded mutation run):
- *  - the efivarfs magic test (`fs_type == kEfivarfsMagic` in is_efivarfs_file): "the descriptor's filesystem must be
- *    efivarfs", and "never read" (the OS-call case counts reads).
- *  - the regular-file test (`(mode & kModeTypeMask) == kModeRegular`): "the descriptor must be a regular file", and
- *    "never read".
- *  - the pre-read check in read_os (`if (!is_efivarfs_file(...)) return f;`): "never read" (a refused descriptor
- *    receives zero reads).
+ *  - the efivarfs magic test (`is_efivarfs` in judge): "the descriptor's filesystem must be efivarfs", and "never
+ *    read" (the OS-call case counts reads).
+ *  - the regular-file test (`is_regular` in judge): "the descriptor must be a regular file", and "never read".
+ *  - the pre-read check in read_os (`if (!is_efivarfs(...) || !is_regular(...)) return f;`): "never read" (a refused
+ *    descriptor receives zero reads).
  *  - the open's flags (O_RDONLY, O_NOFOLLOW, O_CLOEXEC): "the open".
  *  - the cap (`> kMaxEfiVariableBytes`) and the buffer one octet past it: "the cap" (both the verdict and how many
  *    octets the worker asks for).
  *  - the attribute octets being dropped: "an ok answer".
- *  - ENOENT with the efivars directory not efivarfs being `not_efivarfs`: "absent".
- *  - a failed open or read being io_error, and a default value failing closed: "failures", "the open's failures".
- *  - a call that did not complete being `timed_out` with no data: "timed_out".
+ *  - classify_open_failure: its five cases, one per row. Deleting the `!efi_dir_exists` probe fails "ENOENT with no
+ *    efi directory is absent"; deleting the `efivars_is_efivarfs` probe fails "ENOENT on a mounted efivarfs is
+ *    absent" and "efi directory present and efivars not mounted is surface_unavailable, never absent".
+ *  - read_os's two probes (the directory, then the mount's magic): "the open's failures".
+ *  - a failed open or read being `failed`, and a default value failing closed: "failures", "the open's failures".
+ *  - the driver's BoundedStatus reaching `status` unchanged, never folded into one timeout: "a spent deadline is
+ *    TimedOut", "is Busy" and "a call behind it is Abandoned". Rejected (the outstanding-call ceiling, or a thread
+ *    that did not start) cannot be made from a test image: the ceiling is per image and counts agent core's calls.
+ *  - each EfiVariableStatus arriving unchanged: "each EfiVariableStatus arrives unchanged" (`unsupported` is the
+ *    answer of an OS with no read: "an OS with no read", non-Linux builds only).
  *  - one process-wide slot (a call behind a blocked worker starts no second one) and the slot being released by the
  *    worker: "blocks past the deadline".
  *  - the descriptor being owned and closed by the worker (a ScopedFd on the statement after the open), after the
@@ -66,8 +74,9 @@
 
 using namespace std::chrono_literals;
 namespace agent = yuzu::agent;
-using agent::EfiReadStatus;
-using agent::EfiVariable;
+using agent::BoundedStatus;
+using agent::EfiVar;
+using agent::EfiVariableStatus;
 using Facts = agent::detail::EfiOsFacts;
 
 namespace {
@@ -86,7 +95,7 @@ Facts g_facts;
 std::atomic<int> g_calls{0};
 std::atomic<int> g_seen{-1};
 
-[[nodiscard]] Facts seam(EfiVariable var) {
+[[nodiscard]] Facts seam(EfiVar var) {
     ++g_calls;
     g_seen = static_cast<int>(var);
     return g_facts;
@@ -97,7 +106,7 @@ std::atomic<int> g_seen{-1};
 /// A readable variable as efivarfs serves it: four attribute octets, then the data.
 [[nodiscard]] Facts good(const std::vector<unsigned char>& data = {}) {
     Facts f;
-    f.open = Facts::Open::opened;
+    f.opened = true;
     f.fs_type = kEfivarfs;
     f.mode = kRegular;
     f.raw = {0x07, 0x00, 0x00, 0x00};
@@ -117,12 +126,13 @@ struct Installed {
     ~Installed() { agent::detail::set_efi_os_for_test(nullptr, false); }
 };
 
-/// What a call answers for these facts. A status that is not ok never carries data.
-[[nodiscard]] agent::EfiVariableRead answer(Facts f, EfiVariable var = EfiVariable::db) {
+/// What a call answers for these facts: a completed call, and a variable that is not ok never carries data.
+[[nodiscard]] agent::EfiVariableRead answer(Facts f, EfiVar var = EfiVar::db) {
     const Installed installed{std::move(f)};
     agent::EfiVariableRead r = agent::read_efi_variable(var, kPatient);
     CHECK(g_calls.load() == 1);
-    if (r.status != EfiReadStatus::ok)
+    CHECK(r.status == BoundedStatus::Completed);
+    if (r.variable != EfiVariableStatus::ok)
         CHECK(r.data.empty());
     return r;
 }
@@ -133,7 +143,7 @@ constexpr auto kBehind = 200ms;
 // Set by a case that blocks a worker, before it installs the function that waits on it; empty otherwise.
 std::shared_future<void> g_gate;
 
-[[nodiscard]] Facts blocked_seam(EfiVariable) {
+[[nodiscard]] Facts blocked_seam(EfiVar) {
     ++g_calls; // entered: counted before the wait, so a case sees a worker that is blocked
     g_gate.wait();
     return g_facts;
@@ -306,26 +316,25 @@ void serve(const std::vector<unsigned char>& data) {
 
 TEST_CASE("efi variable read: the six fixed files are the whole set", "[efi][efi_variable_read]") {
     using agent::detail::efivars_file_name;
-    CHECK(efivars_file_name(EfiVariable::pk) == "PK-8be4df61-93ca-11d2-aa0d-00e098032b8c");
-    CHECK(efivars_file_name(EfiVariable::kek) == "KEK-8be4df61-93ca-11d2-aa0d-00e098032b8c");
-    CHECK(efivars_file_name(EfiVariable::db) == "db-d719b2cb-3d3a-4596-a3bc-dad00e67656f");
-    CHECK(efivars_file_name(EfiVariable::dbx) == "dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f");
-    CHECK(efivars_file_name(EfiVariable::mok_list) == "MokListRT-605dab50-e046-4300-abb6-3dd810dd8b23");
-    CHECK(efivars_file_name(EfiVariable::mok_list_x) == "MokListXRT-605dab50-e046-4300-abb6-3dd810dd8b23");
+    CHECK(efivars_file_name(EfiVar::pk) == "PK-8be4df61-93ca-11d2-aa0d-00e098032b8c");
+    CHECK(efivars_file_name(EfiVar::kek) == "KEK-8be4df61-93ca-11d2-aa0d-00e098032b8c");
+    CHECK(efivars_file_name(EfiVar::db) == "db-d719b2cb-3d3a-4596-a3bc-dad00e67656f");
+    CHECK(efivars_file_name(EfiVar::dbx) == "dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f");
+    CHECK(efivars_file_name(EfiVar::mok_list) == "MokListRT-605dab50-e046-4300-abb6-3dd810dd8b23");
+    CHECK(efivars_file_name(EfiVar::mok_list_x) == "MokListXRT-605dab50-e046-4300-abb6-3dd810dd8b23");
 }
 
 TEST_CASE("efi variable read: an ok answer is the data with the attribute octets removed, for each variable",
           "[efi][efi_variable_read]") {
-    for (const EfiVariable var : {EfiVariable::pk, EfiVariable::kek, EfiVariable::db, EfiVariable::dbx,
-                                  EfiVariable::mok_list, EfiVariable::mok_list_x}) {
+    for (const EfiVar var : {EfiVar::pk, EfiVar::kek, EfiVar::db, EfiVar::dbx, EfiVar::mok_list, EfiVar::mok_list_x}) {
         INFO("variable " << static_cast<int>(var));
         const auto r = answer(good(bytes("abc")), var);
-        CHECK(r.status == EfiReadStatus::ok);
+        CHECK(r.variable == EfiVariableStatus::ok);
         CHECK(r.data == bytes("abc")); // not "\x07\0\0\0abc"
         CHECK(g_seen.load() == static_cast<int>(var)); // the worker was asked for the variable the caller named
     }
     const auto empty = answer(good()); // a variable that holds only its attributes is an empty ok, not an error
-    CHECK(empty.status == EfiReadStatus::ok);
+    CHECK(empty.variable == EfiVariableStatus::ok);
     CHECK(empty.data.empty());
 }
 
@@ -333,24 +342,24 @@ TEST_CASE("efi variable read: the cap: a variable of 1 MiB of data reads whole a
           "[efi][efi_variable_read]") {
     REQUIRE(agent::kMaxEfiVariableBytes == kMiB);
     const auto at_cap = answer(good(std::vector<unsigned char>(kMiB, 0x5A)));
-    CHECK(at_cap.status == EfiReadStatus::ok);
+    CHECK(at_cap.variable == EfiVariableStatus::ok);
     CHECK(at_cap.data.size() == kMiB);
 
     const auto over = answer(good(std::vector<unsigned char>(kMiB + 1, 0x5A)));
-    CHECK(over.status == EfiReadStatus::too_large);
+    CHECK(over.variable == EfiVariableStatus::too_large);
     CHECK(over.data.empty()); // never a truncated ok
 
     // the worker reads one octet past the cap and no more: what it hands over is at most the cap, five octets and one
     const auto far_over = answer(good(std::vector<unsigned char>(kMiB + 1000, 1)));
-    CHECK(far_over.status == EfiReadStatus::too_large);
+    CHECK(far_over.variable == EfiVariableStatus::too_large);
 }
 
 TEST_CASE("efi variable read: the descriptor's filesystem must be efivarfs", "[efi][efi_variable_read]") {
     Facts other = good(bytes("abc"));
     other.fs_type = kTmpfs; // a regular file on another filesystem: not a firmware variable
-    CHECK(answer(other).status == EfiReadStatus::not_efivarfs);
+    CHECK(answer(other).variable == EfiVariableStatus::surface_unavailable);
     other.fs_type = 0; // fstatfs gave no answer: never guessed to be efivarfs
-    CHECK(answer(other).status == EfiReadStatus::not_efivarfs);
+    CHECK(answer(other).variable == EfiVariableStatus::surface_unavailable);
 }
 
 TEST_CASE("efi variable read: the descriptor must be a regular file", "[efi][efi_variable_read]") {
@@ -358,71 +367,175 @@ TEST_CASE("efi variable read: the descriptor must be a regular file", "[efi][efi
         Facts f = good(bytes("abc"));
         f.mode = mode; // on efivarfs, but not a regular file (0: fstat gave no answer)
         INFO("mode " << mode);
-        CHECK(answer(f).status == EfiReadStatus::not_efivarfs);
+        CHECK(answer(f).variable == EfiVariableStatus::failed);
     }
 }
 
-TEST_CASE("efi variable read: a file too short to hold the attribute octets is not an efivarfs variable",
+TEST_CASE("efi variable read: a variable shorter than its four-byte attribute prefix is failed",
           "[efi][efi_variable_read]") {
     Facts f = good();
     f.raw.resize(3);
-    CHECK(answer(f).status == EfiReadStatus::not_efivarfs);
+    CHECK(answer(f).variable == EfiVariableStatus::failed);
     f.raw.clear();
-    CHECK(answer(f).status == EfiReadStatus::not_efivarfs);
+    CHECK(answer(f).variable == EfiVariableStatus::failed);
 }
 
-TEST_CASE("efi variable read: absent is no firmware interface or no such variable, and not an efivars directory that is "
-          "not efivarfs",
+// The classifier of a failed open, called directly, one case per row. The probes are the two booleans: deleting
+// either from the ENOENT branch fails a case named here.
+static_assert(agent::detail::classify_open_failure(ENOENT, true, false) == EfiVariableStatus::surface_unavailable,
+              "the classifier is constexpr");
+
+TEST_CASE("classify_open_failure: ENOENT with no efi directory is absent", "[efi][efi_variable_read]") {
+    using agent::detail::classify_open_failure;
+    CHECK(classify_open_failure(ENOENT, false, false) == EfiVariableStatus::absent); // not UEFI as this process sees it
+    CHECK(classify_open_failure(ENOENT, false, true) == EfiVariableStatus::absent);  // no directory: the mount means nothing
+}
+
+TEST_CASE("efi directory present and efivars not mounted is surface_unavailable, never absent",
           "[efi][efi_variable_read]") {
-    Facts f;
-    f.open = Facts::Open::not_found;
-    CHECK(answer(f).status == EfiReadStatus::absent); // no /sys/firmware/efi at all
-
-    f.efi_present = true;
-    f.dir_fs_type = kEfivarfs; // the directory is efivarfs and holds no such variable
-    CHECK(answer(f).status == EfiReadStatus::absent);
-
-    f.dir_fs_type = kTmpfs; // UEFI firmware, but this is not where its variables are served
-    CHECK(answer(f).status == EfiReadStatus::not_efivarfs);
-    f.dir_fs_type = 0; // statfs gave no answer: never read as absent
-    CHECK(answer(f).status == EfiReadStatus::not_efivarfs);
+    CHECK(agent::detail::classify_open_failure(ENOENT, true, false) == EfiVariableStatus::surface_unavailable);
 }
 
-TEST_CASE("efi variable read: failures are named and carry no data", "[efi][efi_variable_read]") {
-    Facts f;
-    f.open = Facts::Open::denied;
-    CHECK(answer(f).status == EfiReadStatus::permission_denied);
+TEST_CASE("classify_open_failure: ENOENT on a mounted efivarfs is absent", "[efi][efi_variable_read]") {
+    CHECK(agent::detail::classify_open_failure(ENOENT, true, true) == EfiVariableStatus::absent); // that variable is not set
+}
 
-    f.open = Facts::Open::failed;
-    CHECK(answer(f).status == EfiReadStatus::io_error);
+TEST_CASE("classify_open_failure: EACCES and EPERM are permission_denied, whatever the probes say", "[efi][efi_variable_read]") {
+    using agent::detail::classify_open_failure;
+    for (const int err : {EACCES, EPERM})
+        for (const bool dir : {false, true})
+            for (const bool mounted : {false, true}) {
+                INFO("errno " << err << " dir " << dir << " mounted " << mounted);
+                CHECK(classify_open_failure(err, dir, mounted) == EfiVariableStatus::permission_denied);
+            }
+}
 
-    CHECK(answer(Facts{}).status == EfiReadStatus::io_error); // a default value fails closed
+TEST_CASE("classify_open_failure: any other errno is failed, whatever the probes say", "[efi][efi_variable_read]") {
+    using agent::detail::classify_open_failure;
+    for (const int err : {EIO, ELOOP, EMFILE, 0})
+        for (const bool dir : {false, true})
+            for (const bool mounted : {false, true}) {
+                INFO("errno " << err << " dir " << dir << " mounted " << mounted);
+                CHECK(classify_open_failure(err, dir, mounted) == EfiVariableStatus::failed);
+            }
+}
 
+TEST_CASE("efi variable read: a failed open reaches the verdict through the classifier", "[efi][efi_variable_read]") {
+    // The facts a worker gathers for a failed open are the classifier's three inputs; the verdict is its answer.
+    Facts f; // a default value is an open that failed with no errno
+    CHECK(answer(f).variable == EfiVariableStatus::failed);
+
+    f.open_errno = ENOENT;
+    CHECK(answer(f).variable == EfiVariableStatus::absent); // no /sys/firmware/efi at all
+    f.efi_dir_exists = true;
+    CHECK(answer(f).variable == EfiVariableStatus::surface_unavailable);
+    f.efivars_is_efivarfs = true;
+    CHECK(answer(f).variable == EfiVariableStatus::absent);
+
+    f.open_errno = EACCES;
+    CHECK(answer(f).variable == EfiVariableStatus::permission_denied);
+}
+
+TEST_CASE("efi variable read: a failed read is failed and the bytes that arrived before it are not an answer",
+          "[efi][efi_variable_read]") {
     Facts read_failed = good(bytes("partial"));
-    read_failed.read_failed = true; // bytes that arrived before the failure are not an answer
-    CHECK(answer(read_failed).status == EfiReadStatus::io_error);
+    read_failed.read_failed = true;
+    CHECK(answer(read_failed).variable == EfiVariableStatus::failed);
 }
 
-TEST_CASE("efi variable read: a call that does not complete is timed_out with no data, and frees the slot",
+TEST_CASE("efi variable read: each EfiVariableStatus arrives unchanged in the answer", "[efi][efi_variable_read]") {
+    // One row per status the OS can give: `unsupported` is answered by an OS with no read (the case at the end).
+    struct Row {
+        const char* name;
+        Facts facts;
+        EfiVariableStatus want;
+    };
+    Facts absent;
+    absent.open_errno = ENOENT;
+    Facts denied;
+    denied.open_errno = EACCES;
+    Facts unavailable;
+    unavailable.open_errno = ENOENT;
+    unavailable.efi_dir_exists = true;
+    Facts too_large = good(std::vector<unsigned char>(kMiB + 1, 1));
+    Facts failed = good(bytes("abc"));
+    failed.read_failed = true;
+    const Row rows[] = {
+        {"ok", good(bytes("abc")), EfiVariableStatus::ok},
+        {"absent", absent, EfiVariableStatus::absent},
+        {"permission_denied", denied, EfiVariableStatus::permission_denied},
+        {"surface_unavailable", unavailable, EfiVariableStatus::surface_unavailable},
+        {"too_large", too_large, EfiVariableStatus::too_large},
+        {"failed", failed, EfiVariableStatus::failed},
+    };
+    for (const Row& row : rows) {
+        INFO(row.name);
+        const auto r = answer(row.facts);
+        CHECK(r.variable == row.want);
+        CHECK(r.data == (row.want == EfiVariableStatus::ok ? bytes("abc") : std::vector<unsigned char>{}));
+    }
+}
+
+TEST_CASE("efi variable read: a spent deadline is TimedOut with no data, and the slot is free for the next call",
           "[efi][efi_variable_read]") {
     const Installed installed{good(bytes("abc"))};
     // A spent deadline is answered by the driver before any worker is handed the call.
-    const auto spent = agent::read_efi_variable(EfiVariable::pk, 0ms);
-    CHECK(spent.status == EfiReadStatus::timed_out);
+    const auto spent = agent::read_efi_variable(EfiVar::pk, 0ms);
+    CHECK(spent.status == BoundedStatus::TimedOut);
+    CHECK(spent.variable == EfiVariableStatus::failed); // never an empty ok
     CHECK(spent.data.empty());
     CHECK(g_calls.load() == 0);
 
     // The slot was released: the next call is answered.
-    const auto next = agent::read_efi_variable(EfiVariable::pk, kPatient);
-    CHECK(next.status == EfiReadStatus::ok);
+    const auto next = agent::read_efi_variable(EfiVar::pk, kPatient);
+    CHECK(next.status == BoundedStatus::Completed);
+    CHECK(next.variable == EfiVariableStatus::ok);
     CHECK(next.data == bytes("abc"));
     CHECK(g_calls.load() == 1);
 
-    CHECK(agent::EfiVariableRead{}.status == EfiReadStatus::timed_out); // the default answer fails closed
+    // the default answer fails closed
+    CHECK(agent::EfiVariableRead{}.status == BoundedStatus::Rejected);
+    CHECK(agent::EfiVariableRead{}.variable == EfiVariableStatus::failed);
 }
 
-TEST_CASE("efi variable read: a read that blocks past the deadline answers timed_out, a call behind it starts no second "
-          "worker, and the slot recovers after release",
+TEST_CASE("efi variable read: a call that waits past its own deadline for a healthy call in flight is Busy, with no data",
+          "[efi][efi_variable_read]") {
+    std::promise<void> gate;
+    g_gate = gate.get_future().share();
+    g_calls = 0;
+    g_facts = good(bytes("abc"));
+    bool gate_open = false;
+    const auto release = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            gate.set_value();
+        }
+    };
+    std::future<agent::EfiVariableRead> in_flight; // declared before `restore`: the gate opens before it is waited on
+    yuzu::test::ScopeExit restore{[&] {
+        release();
+        agent::detail::set_efi_os_for_test(nullptr, false);
+    }};
+    agent::detail::set_efi_os_for_test(&blocked_seam, true);
+    in_flight = std::async(std::launch::async, [] { return agent::read_efi_variable(EfiVar::kek, kPatient); });
+    REQUIRE(yuzu::test::spin_until([] { return g_calls.load() > 0; }));
+
+    // The call in flight is healthy (its deadline is far off), so this one waits for it and its own deadline passes.
+    const auto behind = agent::read_efi_variable(EfiVar::pk, 1ms);
+    CHECK(behind.status == BoundedStatus::Busy);
+    CHECK(behind.variable == EfiVariableStatus::failed);
+    CHECK(behind.data.empty());
+    CHECK(g_calls.load() == 1);
+
+    release();
+    const auto done = in_flight.get();
+    CHECK(done.status == BoundedStatus::Completed);
+    CHECK(done.variable == EfiVariableStatus::ok);
+    CHECK(done.data == bytes("abc"));
+}
+
+TEST_CASE("efi variable read: a read that blocks past the deadline answers TimedOut, a call behind it is Abandoned and "
+          "starts no second worker, and the slot recovers after release",
           "[efi][efi_variable_read]") {
     std::promise<void> gate;
     g_gate = gate.get_future().share();
@@ -442,30 +555,32 @@ TEST_CASE("efi variable read: a read that blocks past the deadline answers timed
     }};
     agent::detail::set_efi_os_for_test(&blocked_seam, true);
 
-    const auto first = agent::read_efi_variable(EfiVariable::pk, 1ms);
-    CHECK(first.status == EfiReadStatus::timed_out);
+    const auto first = agent::read_efi_variable(EfiVar::pk, 1ms);
+    CHECK(first.status == BoundedStatus::TimedOut);
+    CHECK(first.variable == EfiVariableStatus::failed);
     CHECK(first.data.empty());
     // A host that stalls past the deadline before the hand-off starts no worker: ask again until one has been
     // entered (an abandoned slot starts no second one).
     REQUIRE(yuzu::test::spin_until([] {
         if (g_calls.load() == 0)
-            static_cast<void>(agent::read_efi_variable(EfiVariable::pk, 1ms));
+            static_cast<void>(agent::read_efi_variable(EfiVar::pk, 1ms));
         return g_calls.load() > 0;
     }));
 
     // The worker is blocked inside firmware. A call behind it, for any variable, is refused at once and starts
     // nothing: with one slot per call, each of these would start a worker of its own.
-    for (const EfiVariable var : {EfiVariable::pk, EfiVariable::kek, EfiVariable::db}) {
+    for (const EfiVar var : {EfiVar::pk, EfiVar::kek, EfiVar::db}) {
         const auto behind = agent::read_efi_variable(var, kBehind);
-        CHECK(behind.status == EfiReadStatus::timed_out);
+        CHECK(behind.status == BoundedStatus::Abandoned);
+        CHECK(behind.variable == EfiVariableStatus::failed);
         CHECK(behind.data.empty());
     }
     CHECK(g_calls.load() == 1);
 
     release();
     CHECK(yuzu::test::spin_until([] {
-        const auto r = agent::read_efi_variable(EfiVariable::pk, kPatient);
-        return r.status == EfiReadStatus::ok && r.data == bytes("abc");
+        const auto r = agent::read_efi_variable(EfiVar::pk, kPatient);
+        return r.status == BoundedStatus::Completed && r.variable == EfiVariableStatus::ok && r.data == bytes("abc");
     }));
 }
 
@@ -474,13 +589,13 @@ TEST_CASE("efi variable read: a read that blocks past the deadline answers timed
 TEST_CASE("efi variable read (OS calls): the open reaches the fixed file of the variable, read-only, without following a "
           "link, close-on-exec",
           "[efi][efi_variable_read]") {
-    for (const EfiVariable var : {EfiVariable::pk, EfiVariable::kek, EfiVariable::db, EfiVariable::dbx,
-                                  EfiVariable::mok_list, EfiVariable::mok_list_x}) {
+    for (const EfiVar var : {EfiVar::pk, EfiVar::kek, EfiVar::db, EfiVar::dbx, EfiVar::mok_list, EfiVar::mok_list_x}) {
         INFO("variable " << static_cast<int>(var));
         const FakeOsInstalled os;
         serve(bytes("abc"));
         const auto r = agent::read_efi_variable(var, kPatient);
-        CHECK(r.status == EfiReadStatus::ok);
+        CHECK(r.status == BoundedStatus::Completed);
+        CHECK(r.variable == EfiVariableStatus::ok);
         CHECK(r.data == bytes("abc"));
         CHECK(g_os.opens.load() == 1);
         // no caller text reaches the open: the directory is written out here, the name is the closed set's
@@ -501,11 +616,14 @@ TEST_CASE("efi variable read (OS calls): a descriptor that is not an efivarfs re
         std::uint32_t fs_type;
         bool mode_fails;
         std::uint32_t mode;
+        EfiVariableStatus want;
     };
     const Refusal refusals[] = {
-        {"another filesystem", false, kTmpfs, false, kRegular}, {"fstatfs failed", true, 0, false, kRegular},
-        {"a directory", false, kEfivarfs, false, kDirectory},   {"a fifo", false, kEfivarfs, false, kFifo},
-        {"fstat failed", false, kEfivarfs, true, 0},
+        {"another filesystem", false, kTmpfs, false, kRegular, EfiVariableStatus::surface_unavailable},
+        {"fstatfs failed", true, 0, false, kRegular, EfiVariableStatus::surface_unavailable},
+        {"a directory", false, kEfivarfs, false, kDirectory, EfiVariableStatus::failed},
+        {"a fifo", false, kEfivarfs, false, kFifo, EfiVariableStatus::failed},
+        {"fstat failed", false, kEfivarfs, true, 0, EfiVariableStatus::failed},
     };
     for (const Refusal& refusal : refusals) {
         INFO(refusal.name);
@@ -515,8 +633,9 @@ TEST_CASE("efi variable read (OS calls): a descriptor that is not an efivarfs re
         g_os.fs_type = refusal.fs_type;
         g_os.mode_fails = refusal.mode_fails;
         g_os.mode = refusal.mode;
-        const auto r = agent::read_efi_variable(EfiVariable::db, kPatient);
-        CHECK(r.status == EfiReadStatus::not_efivarfs);
+        const auto r = agent::read_efi_variable(EfiVar::db, kPatient);
+        CHECK(r.status == BoundedStatus::Completed);
+        CHECK(r.variable == refusal.want);
         CHECK(r.data.empty());
         CHECK(g_os.reads.load() == 0); // not one read of a descriptor that was refused
         CHECK(g_os.served.load() == 0);
@@ -528,8 +647,8 @@ TEST_CASE("efi variable read (OS calls): the cap: the worker asks for one octet 
     {
         const FakeOsInstalled os;
         serve(std::vector<unsigned char>(kMiB, 0x5A));
-        const auto r = agent::read_efi_variable(EfiVariable::dbx, kPatient);
-        CHECK(r.status == EfiReadStatus::ok);
+        const auto r = agent::read_efi_variable(EfiVar::dbx, kPatient);
+        CHECK(r.variable == EfiVariableStatus::ok);
         CHECK(r.data.size() == kMiB);
         CHECK(g_os.reads.load() > 1); // a variable arrives in pieces: the loop reads on
         CHECK(worker_closed_descriptor());
@@ -537,8 +656,8 @@ TEST_CASE("efi variable read (OS calls): the cap: the worker asks for one octet 
     {
         const FakeOsInstalled os;
         serve(std::vector<unsigned char>(kMiB + 1000, 0x5A));
-        const auto r = agent::read_efi_variable(EfiVariable::dbx, kPatient);
-        CHECK(r.status == EfiReadStatus::too_large);
+        const auto r = agent::read_efi_variable(EfiVar::dbx, kPatient);
+        CHECK(r.variable == EfiVariableStatus::too_large);
         CHECK(r.data.empty());
         // four attribute octets, the cap, and the one octet that shows it was passed: the 999 more are never asked for
         CHECK(g_os.served.load() == 4 + kMiB + 1);
@@ -551,8 +670,8 @@ TEST_CASE("efi variable read (OS calls): an interrupted open or read is retried"
     serve(bytes("abc"));
     g_os.interrupted_opens = 2;
     g_os.interrupted_reads = 2;
-    const auto r = agent::read_efi_variable(EfiVariable::kek, kPatient);
-    CHECK(r.status == EfiReadStatus::ok);
+    const auto r = agent::read_efi_variable(EfiVar::kek, kPatient);
+    CHECK(r.variable == EfiVariableStatus::ok);
     CHECK(r.data == bytes("abc"));
     CHECK(g_os.opens.load() == 3);
 }
@@ -564,18 +683,18 @@ TEST_CASE("efi variable read (OS calls): the open's failures", "[efi][efi_variab
         bool efi_dir;
         bool vars_dir;
         std::uint32_t vars_dir_type;
-        EfiReadStatus want;
+        EfiVariableStatus want;
     };
     const Failure failures[] = {
-        {"no firmware interface", ENOENT, false, false, 0, EfiReadStatus::absent},
-        {"efivarfs without the variable", ENOENT, true, true, kEfivarfs, EfiReadStatus::absent},
-        {"efivars is another filesystem", ENOENT, true, true, kTmpfs, EfiReadStatus::not_efivarfs},
-        {"efivars did not answer", ENOENT, true, false, 0, EfiReadStatus::not_efivarfs},
-        {"EACCES", EACCES, false, false, 0, EfiReadStatus::permission_denied},
-        {"EPERM", EPERM, false, false, 0, EfiReadStatus::permission_denied},
-        {"a link refused by O_NOFOLLOW", ELOOP, false, false, 0, EfiReadStatus::io_error},
-        {"EIO", EIO, false, false, 0, EfiReadStatus::io_error},
-        {"EMFILE", EMFILE, false, false, 0, EfiReadStatus::io_error},
+        {"no firmware interface", ENOENT, false, false, 0, EfiVariableStatus::absent},
+        {"efivarfs without the variable", ENOENT, true, true, kEfivarfs, EfiVariableStatus::absent},
+        {"efivars is another filesystem", ENOENT, true, true, kTmpfs, EfiVariableStatus::surface_unavailable},
+        {"efivars did not answer", ENOENT, true, false, 0, EfiVariableStatus::surface_unavailable},
+        {"EACCES", EACCES, false, false, 0, EfiVariableStatus::permission_denied},
+        {"EPERM", EPERM, false, false, 0, EfiVariableStatus::permission_denied},
+        {"a link refused by O_NOFOLLOW", ELOOP, false, false, 0, EfiVariableStatus::failed},
+        {"EIO", EIO, false, false, 0, EfiVariableStatus::failed},
+        {"EMFILE", EMFILE, false, false, 0, EfiVariableStatus::failed},
     };
     for (const Failure& failure : failures) {
         INFO(failure.name);
@@ -585,21 +704,22 @@ TEST_CASE("efi variable read (OS calls): the open's failures", "[efi][efi_variab
         g_os.efi_dir = failure.efi_dir;
         g_os.vars_dir = failure.vars_dir;
         g_os.vars_dir_type = failure.vars_dir_type;
-        const auto r = agent::read_efi_variable(EfiVariable::mok_list, kPatient);
-        CHECK(r.status == failure.want);
+        const auto r = agent::read_efi_variable(EfiVar::mok_list, kPatient);
+        CHECK(r.status == BoundedStatus::Completed);
+        CHECK(r.variable == failure.want);
         CHECK(r.data.empty());
         CHECK(g_os.reads.load() == 0); // nothing was opened to read
     }
 }
 
-TEST_CASE("efi variable read (OS calls): a failed read is io_error with no data, and the worker closes the descriptor",
+TEST_CASE("efi variable read (OS calls): a failed read is failed with no data, and the worker closes the descriptor",
           "[efi][efi_variable_read]") {
     const FakeOsInstalled os;
     serve(bytes("a variable that is read in part"));
     g_os.read_errno = EIO;
     g_os.fail_after = 10; // some octets arrive, then the read fails: they are not an answer
-    const auto r = agent::read_efi_variable(EfiVariable::pk, kPatient);
-    CHECK(r.status == EfiReadStatus::io_error);
+    const auto r = agent::read_efi_variable(EfiVar::pk, kPatient);
+    CHECK(r.variable == EfiVariableStatus::failed);
     CHECK(r.data.empty());
     CHECK(g_os.served.load() == 10);
     CHECK(worker_closed_descriptor());
@@ -622,11 +742,11 @@ TEST_CASE("efi variable read (OS calls): a read that blocks past the deadline le
     // Declared after `os`, so it runs first: a failing REQUIRE must not leave a worker wedged in the process-wide slot.
     yuzu::test::ScopeExit restore{release};
 
-    CHECK(agent::read_efi_variable(EfiVariable::pk, 1ms).status == EfiReadStatus::timed_out);
+    CHECK(agent::read_efi_variable(EfiVar::pk, 1ms).status == BoundedStatus::TimedOut);
     // A host that stalls past the deadline before the hand-off starts no worker: ask again until one is inside the read.
     REQUIRE(yuzu::test::spin_until([] {
         if (g_os.reads.load() == 0)
-            static_cast<void>(agent::read_efi_variable(EfiVariable::pk, 1ms));
+            static_cast<void>(agent::read_efi_variable(EfiVar::pk, 1ms));
         return g_os.reads.load() > 0;
     }));
 
@@ -634,14 +754,14 @@ TEST_CASE("efi variable read (OS calls): a read that blocks past the deadline le
     REQUIRE(g_os.write_end.load() >= 0);
     CHECK_FALSE(worker_closed_descriptor());
     // A call behind the blocked worker opens nothing.
-    CHECK(agent::read_efi_variable(EfiVariable::kek, kBehind).status == EfiReadStatus::timed_out);
+    CHECK(agent::read_efi_variable(EfiVar::kek, kBehind).status == BoundedStatus::Abandoned);
     CHECK(g_os.opens.load() == 1);
 
     release();
     CHECK(yuzu::test::spin_until(worker_closed_descriptor)); // the worker finished the read and closed it
     CHECK(yuzu::test::spin_until([] {
-        const auto r = agent::read_efi_variable(EfiVariable::pk, kPatient);
-        return r.status == EfiReadStatus::ok && r.data == bytes("abc");
+        const auto r = agent::read_efi_variable(EfiVar::pk, kPatient);
+        return r.variable == EfiVariableStatus::ok && r.data == bytes("abc");
     }));
 }
 
@@ -650,8 +770,9 @@ TEST_CASE("efi variable read (OS calls): a read that blocks past the deadline le
 #if !defined(__linux__)
 TEST_CASE("efi variable read: an OS with no read answers unsupported and runs nothing", "[efi][efi_variable_read]") {
     // No seam is installed: the real call makes no OS call and starts no worker.
-    const auto r = agent::read_efi_variable(EfiVariable::dbx, kPatient);
-    CHECK(r.status == EfiReadStatus::unsupported);
+    const auto r = agent::read_efi_variable(EfiVar::dbx, kPatient);
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.variable == EfiVariableStatus::unsupported);
     CHECK(r.data.empty());
 }
 #endif

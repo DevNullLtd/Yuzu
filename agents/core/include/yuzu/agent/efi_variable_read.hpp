@@ -7,7 +7,7 @@
  * stalled kernel path), so they run on an agent-core worker behind the single-flight driver, with a process-wide
  * slot of its own, and the caller gets its thread back within the deadline it passes (ADR-3008 D1, D2).
  *
- * THE CLOSED SET. The caller names a variable by `EfiVariable`; this call maps it to its fixed file under
+ * THE CLOSED SET. The caller names a variable by `EfiVar`; this call maps it to its fixed file under
  * /sys/firmware/efi/efivars. No caller passes a path or a name, so no caller-supplied text reaches the open. The
  * six names and their GUIDs are in detail::efivars_file_name.
  *
@@ -16,35 +16,40 @@
  * when it returns. The caller receives copied bytes. The open is NOT closed by the caller, and nothing the worker
  * opened outlives it. No privilege is enabled or changed: the read is made with whatever the agent already holds.
  *
- * WHAT IS ANSWERED. The descriptor is judged before it is read: fstatfs must report efivarfs (a bind mount, a
- * container's /sys or another filesystem answering at that path is `not_efivarfs`) and fstat must report a regular
- * file. The read is one whole-variable read into a buffer capped at kMaxEfiVariableBytes of data (plus the four
- * attribute octets efivarfs puts first, which are removed): a larger variable is `too_large` with no data, never
- * a truncated `ok`. A missing /sys/firmware/efi, or a variable the firmware does not hold, is `absent`; but UEFI
- * firmware whose efivars directory is not efivarfs (a container, an unmounted one) never answered, and reads
- * `not_efivarfs`, not `absent`. A call that did not complete in time (a deadline hit, a call already in flight past
- * its deadline, the outstanding-call ceiling) is `timed_out`: no data, and never an empty `ok` (ADR-3008 D4).
+ * TWO ANSWERS. `status` is the single-flight driver's own BoundedStatus, unchanged (TimedOut, Busy, Abandoned and
+ * Rejected are four causes, not one timeout: ADR-3008 D4). `variable` and `data` mean something only when `status`
+ * is Completed; a call that did not complete carries `variable` failed and no data, never an empty ok.
  *
- * macOS and Windows: `unsupported`, answered before any worker starts: no OS call is made and no privilege changes.
+ * WHAT IS ANSWERED. A failed open is classified by detail::classify_open_failure from the open's errno and two
+ * probes. A descriptor is judged before it is read: fstatfs must report efivarfs (a bind mount, a container's /sys or
+ * another filesystem answering at that path is `surface_unavailable`) and fstat must report a regular file. The read
+ * is one whole-variable read into a buffer capped at kMaxEfiVariableBytes of data (plus the four attribute octets
+ * efivarfs puts first, which are removed): a larger variable is `too_large` with no data, never a truncated `ok`.
  *
- * STATUS, per variable:
- *   ok                the whole variable, attribute octets removed (it may be empty)
- *   absent            no firmware interface, or no such variable
- *   permission_denied the open was refused (EACCES, EPERM)
- *   too_large         more than kMaxEfiVariableBytes of data
- *   not_efivarfs      the surface is not efivarfs, or the file is not a regular file, or it is too short to hold
- *                     the attribute octets
- *   timed_out         no answer inside the deadline (see above)
- *   unsupported       this OS has no read
- *   io_error          any other failure of the open, or a failed read
+ * macOS and Windows: Completed with `unsupported`, answered before any worker starts: no OS call is made and no
+ * privilege changes.
+ *
+ * `variable`, when status is Completed:
+ *   ok                  the whole variable, attribute octets removed (it may be empty)
+ *   absent              no firmware interface, or no such variable
+ *   permission_denied   the open was refused (EACCES, EPERM)
+ *   surface_unavailable UEFI firmware whose variables this process cannot read as efivarfs: the efivars directory is
+ *                       not an efivarfs mount (a container, an unmounted one), or the descriptor is on another
+ *                       filesystem
+ *   too_large           more than kMaxEfiVariableBytes of data
+ *   failed              any other failure of the open, a descriptor that is not a regular file, a failed read, or a
+ *                       file too short to hold the attribute octets
+ *   unsupported         this OS has no read
  *
  * RESIDUALS. fstatfs judges the descriptor after the open, so an open that blocks inside a filesystem that is not
  * efivarfs holds this call's slot until the OS returns (the deadline frees the caller, not the worker). No stamp is
  * taken: a variable rewritten between the open and the read reads as whatever the read finds.
  */
 
-#include <yuzu/plugin.h> // YUZU_EXPORT
+#include <yuzu/agent/bounded_status.hpp> // types only: a plugin includes this header (ADR-3008 D5)
+#include <yuzu/plugin.h>                 // YUZU_EXPORT
 
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -54,13 +59,15 @@
 namespace yuzu::agent {
 
 /// The variables a caller may ask for. Closed: each maps to one fixed efivarfs file.
-enum class EfiVariable { pk, kek, db, dbx, mok_list, mok_list_x };
+enum class EfiVar { pk, kek, db, dbx, mok_list, mok_list_x };
 
-enum class EfiReadStatus { ok, absent, permission_denied, too_large, not_efivarfs, timed_out, unsupported, io_error };
+/// What the firmware surface said about one variable. Meaningful when the call's BoundedStatus is Completed.
+enum class EfiVariableStatus { ok, absent, permission_denied, surface_unavailable, too_large, failed, unsupported };
 
-/// What one call answered. `data` is set only when `status` is `ok`. The default is the fail-closed answer.
+/// What one call answered. `data` is set only when `variable` is `ok`. The default is the fail-closed answer.
 struct EfiVariableRead {
-    EfiReadStatus status = EfiReadStatus::timed_out;
+    BoundedStatus status = BoundedStatus::Rejected; ///< the driver's own answer, never folded into one timeout
+    EfiVariableStatus variable = EfiVariableStatus::failed;
     std::vector<unsigned char> data;
 };
 
@@ -73,41 +80,59 @@ inline constexpr std::size_t kMaxEfiVariableBytes = 1024 * 1024;
 /// less: this header measures nothing, and a host that measures more raises the constant.
 inline constexpr std::chrono::milliseconds kEfiVariableDeadline{5000};
 
-/// The variable `var`, waiting at most `deadline` (there is no default: a caller names it, ADR-3008 D6).
-[[nodiscard]] YUZU_EXPORT EfiVariableRead read_efi_variable(EfiVariable var, std::chrono::milliseconds deadline);
+/// The variable `which`, waiting at most `deadline` (there is no default: a caller names it, ADR-3008 D6).
+[[nodiscard]] YUZU_EXPORT EfiVariableRead read_efi_variable(EfiVar which, std::chrono::milliseconds deadline);
 
 namespace detail {
 
 /// The fixed file name of each variable under /sys/firmware/efi/efivars: `<name>-<vendor GUID>`. PK and KEK are in
 /// the EFI global variable namespace, db and dbx in the image security database namespace, and the two MOK lists
 /// in the shim's.
-[[nodiscard]] constexpr std::string_view efivars_file_name(EfiVariable var) noexcept {
+[[nodiscard]] constexpr std::string_view efivars_file_name(EfiVar var) noexcept {
     switch (var) {
-    case EfiVariable::pk: return "PK-8be4df61-93ca-11d2-aa0d-00e098032b8c";
-    case EfiVariable::kek: return "KEK-8be4df61-93ca-11d2-aa0d-00e098032b8c";
-    case EfiVariable::db: return "db-d719b2cb-3d3a-4596-a3bc-dad00e67656f";
-    case EfiVariable::dbx: return "dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f";
-    case EfiVariable::mok_list: return "MokListRT-605dab50-e046-4300-abb6-3dd810dd8b23";
-    case EfiVariable::mok_list_x: return "MokListXRT-605dab50-e046-4300-abb6-3dd810dd8b23";
+    case EfiVar::pk: return "PK-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+    case EfiVar::kek: return "KEK-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+    case EfiVar::db: return "db-d719b2cb-3d3a-4596-a3bc-dad00e67656f";
+    case EfiVar::dbx: return "dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f";
+    case EfiVar::mok_list: return "MokListRT-605dab50-e046-4300-abb6-3dd810dd8b23";
+    case EfiVar::mok_list_x: return "MokListXRT-605dab50-e046-4300-abb6-3dd810dd8b23";
     }
     return {};
 }
 
+/// What a FAILED open means for the variable, from the open's errno (captured before any probe) and two probes that
+/// matter for ENOENT only: whether /sys/firmware/efi exists, and whether /sys/firmware/efi/efivars is mounted as
+/// efivarfs (a failed statfs counts as not mounted). EACCES and EPERM are permission_denied. ENOENT with no firmware
+/// directory is absent (the firmware is not UEFI as this process sees it). ENOENT with the directory present and
+/// efivars not an efivarfs mount is surface_unavailable, never absent: UEFI firmware whose variables this process
+/// cannot see is not "no such variable" (the defect platform_security_linux.cpp records). ENOENT on a mounted
+/// efivarfs is absent: that variable is not set. Any other errno is failed.
+/// RESIDUAL: a process whose /sys has no firmware/efi directory at all (a container that does not mount it) reads
+/// absent on UEFI firmware too, and nothing inside that namespace can tell the two apart.
+[[nodiscard]] constexpr EfiVariableStatus classify_open_failure(int open_errno, bool efi_dir_exists,
+                                                                bool efivars_is_efivarfs) noexcept {
+    if (open_errno == EACCES || open_errno == EPERM)
+        return EfiVariableStatus::permission_denied;
+    if (open_errno == ENOENT)
+        return !efi_dir_exists || efivars_is_efivarfs ? EfiVariableStatus::absent : EfiVariableStatus::surface_unavailable;
+    return EfiVariableStatus::failed;
+}
+
 /// What the OS said about one variable, in the order the worker asks: the open, the descriptor, the bytes. Plain
 /// facts: the verdict is drawn from them in one place (efi_variable_read.cpp), so a test that installs a function
-/// returning these drives every status without firmware. A default value is an open that failed.
+/// returning these drives every status without firmware. A default value is an open that failed with no errno.
 struct EfiOsFacts {
-    enum class Open { opened, not_found, denied, failed };
-    Open open = Open::failed;
-    bool efi_present = false;      ///< not_found only: /sys/firmware/efi exists
-    std::uint32_t dir_fs_type = 0; ///< not_found with efi_present: the filesystem magic of the efivars directory (0: not answered)
-    std::uint32_t fs_type = 0;     ///< opened: the filesystem magic of the descriptor (0: not answered)
-    std::uint32_t mode = 0;        ///< opened: st_mode of the descriptor (0: not answered)
-    bool read_failed = false;      ///< opened: a read failed
-    std::vector<unsigned char> raw; ///< opened: the attribute octets then the data, at most kMaxEfiVariableBytes + 5 octets
+    bool opened = false;
+    int open_errno = 0;               ///< not opened: the open's errno, taken before any probe (0: none given)
+    bool efi_dir_exists = false;      ///< not opened with ENOENT: /sys/firmware/efi exists
+    bool efivars_is_efivarfs = false; ///< ... and efivars is an efivarfs mount (a failed statfs: not mounted)
+    std::uint32_t fs_type = 0;        ///< opened: the filesystem magic of the descriptor (0: not answered)
+    std::uint32_t mode = 0;           ///< opened: st_mode of the descriptor (0: not answered)
+    bool read_failed = false;         ///< opened: a read failed
+    std::vector<unsigned char> raw;   ///< opened: the attribute octets then the data, at most kMaxEfiVariableBytes + 5 octets
 };
 
-using EfiOsFn = EfiOsFacts (*)(EfiVariable var);
+using EfiOsFn = EfiOsFacts (*)(EfiVar var);
 
 /// TEST SEAM: `enable=true` makes the bounded worker run `fn(var)` in place of the OS open and read, on agent core's
 /// worker thread, and judge what it returns exactly as it judges the OS's; it also lets the call run on an OS that has

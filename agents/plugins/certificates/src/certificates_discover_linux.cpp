@@ -55,30 +55,31 @@ namespace fw = ::yuzu::certificates_firmware;
 
 /// The plugin's variable name for agent core's: the one enum is the other's copy, mapped here by name so a variable added
 /// to one and not the other is a compile warning, never a silent shift.
-yuzu::agent::EfiVariable agent_variable(fw::EfiVar var) {
+yuzu::agent::EfiVar agent_variable(fw::EfiVar var) {
     switch (var) {
-    case fw::EfiVar::pk: return yuzu::agent::EfiVariable::pk;
-    case fw::EfiVar::kek: return yuzu::agent::EfiVariable::kek;
-    case fw::EfiVar::db: return yuzu::agent::EfiVariable::db;
-    case fw::EfiVar::dbx: return yuzu::agent::EfiVariable::dbx;
-    case fw::EfiVar::mok_list: return yuzu::agent::EfiVariable::mok_list;
-    case fw::EfiVar::mok_list_x: return yuzu::agent::EfiVariable::mok_list_x;
+    case fw::EfiVar::pk: return yuzu::agent::EfiVar::pk;
+    case fw::EfiVar::kek: return yuzu::agent::EfiVar::kek;
+    case fw::EfiVar::db: return yuzu::agent::EfiVar::db;
+    case fw::EfiVar::dbx: return yuzu::agent::EfiVar::dbx;
+    case fw::EfiVar::mok_list: return yuzu::agent::EfiVar::mok_list;
+    case fw::EfiVar::mok_list_x: return yuzu::agent::EfiVar::mok_list_x;
     }
-    return yuzu::agent::EfiVariable::pk; // unreachable: the switch names every variable
+    return yuzu::agent::EfiVar::pk; // unreachable: the switch names every variable
 }
 
-/// What agent core answered, as the firmware sources take it. An answer this switch does not name is `timed_out`, the
-/// fail-closed status: never an empty success.
-fw::EfiStatus plugin_status(yuzu::agent::EfiReadStatus status) {
-    switch (status) {
-    case yuzu::agent::EfiReadStatus::ok: return fw::EfiStatus::ok;
-    case yuzu::agent::EfiReadStatus::absent: return fw::EfiStatus::absent;
-    case yuzu::agent::EfiReadStatus::permission_denied: return fw::EfiStatus::permission_denied;
-    case yuzu::agent::EfiReadStatus::too_large: return fw::EfiStatus::too_large;
-    case yuzu::agent::EfiReadStatus::not_efivarfs: return fw::EfiStatus::not_efivarfs;
-    case yuzu::agent::EfiReadStatus::timed_out: return fw::EfiStatus::timed_out;
-    case yuzu::agent::EfiReadStatus::unsupported: return fw::EfiStatus::unsupported;
-    case yuzu::agent::EfiReadStatus::io_error: return fw::EfiStatus::io_error;
+/// What agent core answered, as the firmware sources take it. A call that did not complete, or an answer this switch
+/// does not name, is `timed_out`, the fail-closed status: never an empty success.
+fw::EfiStatus plugin_status(const yuzu::agent::EfiVariableRead& got) {
+    if (got.status != yuzu::agent::BoundedStatus::Completed)
+        return fw::EfiStatus::timed_out;
+    switch (got.variable) {
+    case yuzu::agent::EfiVariableStatus::ok: return fw::EfiStatus::ok;
+    case yuzu::agent::EfiVariableStatus::absent: return fw::EfiStatus::absent;
+    case yuzu::agent::EfiVariableStatus::permission_denied: return fw::EfiStatus::permission_denied;
+    case yuzu::agent::EfiVariableStatus::too_large: return fw::EfiStatus::too_large;
+    case yuzu::agent::EfiVariableStatus::surface_unavailable: return fw::EfiStatus::not_efivarfs;
+    case yuzu::agent::EfiVariableStatus::unsupported: return fw::EfiStatus::unsupported;
+    case yuzu::agent::EfiVariableStatus::failed: return fw::EfiStatus::io_error;
     }
     return fw::EfiStatus::timed_out;
 }
@@ -88,7 +89,7 @@ fw::EfiStatus plugin_status(yuzu::agent::EfiReadStatus status) {
 fw::EfiRead read_variable(fw::EfiVar var) {
     yuzu::agent::EfiVariableRead got = yuzu::agent::read_efi_variable(agent_variable(var), yuzu::agent::kEfiVariableDeadline);
     fw::EfiRead out;
-    out.status = plugin_status(got.status);
+    out.status = plugin_status(got);
     out.data = std::move(got.data);
     return out;
 }

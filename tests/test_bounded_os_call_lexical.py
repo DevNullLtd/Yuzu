@@ -305,9 +305,9 @@ class BoundedOsCall(unittest.TestCase):
             (new, "yuzu::agent::detail::set_efi_syscalls_for_test(&t, true);", "seam for test binaries"),
             # a second plugin caller of the firmware read: any certificates file but the Linux discover shell
             ("certificates/src/certificates_discover_macos.cpp",
-             "auto r = yuzu::agent::read_efi_variable(yuzu::agent::EfiVariable::db, d);",
+             "auto r = yuzu::agent::read_efi_variable(yuzu::agent::EfiVar::db, d);",
              "names read_efi_variable"),
-            (new, "auto r = yuzu::agent::read_efi_variable(yuzu::agent::EfiVariable::pk, d);",
+            (new, "auto r = yuzu::agent::read_efi_variable(yuzu::agent::EfiVar::pk, d);",
              "names read_efi_variable"),
             (wrapper, "auto p = read_host_packages(r, l, {});", "1 of 2"),
             (new, "void f() { WTSEnumerateSessions(0); }", "calls WTSEnumerateSessions"),
@@ -362,7 +362,7 @@ class BoundedOsCall(unittest.TestCase):
     def test_selftest_the_firmware_read_has_one_allowed_caller(self):
         linux = "certificates/src/certificates_discover_linux.cpp"
         self.assertIn(linux, self.srcs)  # else the allowance below is vacuous
-        line = "auto r = yuzu::agent::read_efi_variable(yuzu::agent::EfiVariable::db, d);"
+        line = "auto r = yuzu::agent::read_efi_variable(yuzu::agent::EfiVar::db, d);"
         self.assertEqual(self.run_gate(edits=self.append(linux, line)), [])
         # the same line anywhere else in the plugin tree is the planted second caller
         for other in ("certificates/src/certificates_discover_win.cpp", "certificates/src/certificates_plugin.cpp"):

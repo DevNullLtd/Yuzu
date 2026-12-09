@@ -47,47 +47,36 @@ constexpr std::uint32_t kModeRegular = 0100000;
 constexpr std::size_t kAttributeBytes = 4;
 
 /// The two checks a descriptor must pass before a byte is read from it.
-[[nodiscard]] bool is_efivarfs_file(std::uint32_t fs_type, std::uint32_t mode) noexcept {
-    return fs_type == kEfivarfsMagic && (mode & kModeTypeMask) == kModeRegular;
+[[nodiscard]] bool is_efivarfs(std::uint32_t fs_type) noexcept {
+    return fs_type == kEfivarfsMagic;
+}
+[[nodiscard]] bool is_regular(std::uint32_t mode) noexcept {
+    return (mode & kModeTypeMask) == kModeRegular;
 }
 
 /// The verdict, drawn from the OS's facts in one place. Every path that is not a whole, checked read ends in a
-/// status with no data.
+/// status with no data. `status` is the driver's and is set by the caller of the bounded run.
 [[nodiscard]] EfiVariableRead judge(EfiOsFacts&& f) {
-    using Open = EfiOsFacts::Open;
     EfiVariableRead out;
-    if (f.open == Open::not_found) {
-        // No firmware interface at all, or a variable the firmware does not hold: absent. UEFI firmware whose efivars
-        // directory is not efivarfs (a container's /sys, an unmounted one) never answered: not absent.
-        out.status = f.efi_present && f.dir_fs_type != kEfivarfsMagic ? EfiReadStatus::not_efivarfs : EfiReadStatus::absent;
+    if (!f.opened) {
+        out.variable = detail::classify_open_failure(f.open_errno, f.efi_dir_exists, f.efivars_is_efivarfs);
         return out;
     }
-    if (f.open == Open::denied) {
-        out.status = EfiReadStatus::permission_denied;
+    if (!is_efivarfs(f.fs_type)) {
+        out.variable = EfiVariableStatus::surface_unavailable;
         return out;
     }
-    if (f.open != Open::opened) {
-        out.status = EfiReadStatus::io_error;
-        return out;
-    }
-    if (!is_efivarfs_file(f.fs_type, f.mode)) {
-        out.status = EfiReadStatus::not_efivarfs;
-        return out;
-    }
-    if (f.read_failed) {
-        out.status = EfiReadStatus::io_error;
-        return out;
-    }
-    if (f.raw.size() < kAttributeBytes) { // an efivarfs file always holds its attributes
-        out.status = EfiReadStatus::not_efivarfs;
+    if (!is_regular(f.mode) || f.read_failed || f.raw.size() < kAttributeBytes) {
+        // not a regular file, a failed read, or a file too short for the attributes an efivarfs file always holds
+        out.variable = EfiVariableStatus::failed;
         return out;
     }
     if (f.raw.size() - kAttributeBytes > kMaxEfiVariableBytes) {
-        out.status = EfiReadStatus::too_large;
+        out.variable = EfiVariableStatus::too_large;
         return out;
     }
     f.raw.erase(f.raw.begin(), f.raw.begin() + static_cast<std::ptrdiff_t>(kAttributeBytes));
-    out.status = EfiReadStatus::ok;
+    out.variable = EfiVariableStatus::ok;
     out.data = std::move(f.raw);
     return out;
 }
@@ -126,8 +115,7 @@ const EfiSyscalls kRealSyscalls{
 
 /// One variable, read on the worker, through `test_sys` when a test installed one. Gathers the facts and judges
 /// nothing: the verdict is judge().
-[[nodiscard]] EfiOsFacts read_os(EfiVariable var, const EfiSyscalls* test_sys) {
-    using Open = EfiOsFacts::Open;
+[[nodiscard]] EfiOsFacts read_os(EfiVar var, const EfiSyscalls* test_sys) {
     const EfiSyscalls& sys = test_sys ? *test_sys : kRealSyscalls;
     EfiOsFacts f;
     const std::string path = std::string(kEfivarsDir) + '/' + std::string(detail::efivars_file_name(var));
@@ -137,22 +125,21 @@ const EfiSyscalls kRealSyscalls{
     } while (raw < 0 && errno == EINTR);
     const ScopedFd fd{raw}; // the statement after the open: nothing below closes it by hand
     if (!fd) {
-        const int err = errno; // ScopedFd's constructor makes no call: this is the open's errno
-        f.open = err == ENOENT ? Open::not_found : (err == EACCES || err == EPERM) ? Open::denied : Open::failed;
-        if (f.open == Open::not_found) {
+        f.open_errno = errno; // ScopedFd's constructor makes no call: this is the open's errno, taken before any probe
+        if (f.open_errno == ENOENT) { // the only errno the two probes matter for (classify_open_failure)
             std::uint32_t magic = 0;
-            f.efi_present = sys.fs_type_of_path(kEfiDir, &magic) == 0;
-            if (f.efi_present && sys.fs_type_of_path(kEfivarsDir, &magic) == 0)
-                f.dir_fs_type = magic;
+            f.efi_dir_exists = sys.fs_type_of_path(kEfiDir, &magic) == 0;
+            f.efivars_is_efivarfs =
+                f.efi_dir_exists && sys.fs_type_of_path(kEfivarsDir, &magic) == 0 && is_efivarfs(magic);
         }
         return f;
     }
-    f.open = Open::opened;
+    f.opened = true;
     if (sys.fs_type_of_fd(fd.get(), &f.fs_type) != 0)
         f.fs_type = 0;
     if (sys.mode_of_fd(fd.get(), &f.mode) != 0)
         f.mode = 0;
-    if (!is_efivarfs_file(f.fs_type, f.mode)) // nothing is read from a descriptor that is not an efivarfs file
+    if (!is_efivarfs(f.fs_type) || !is_regular(f.mode)) // nothing is read from a descriptor that is not an efivarfs file
         return f;
     // One octet past the cap, so a variable of exactly the cap reads whole and one octet more is seen as too large.
     f.raw.resize(kAttributeBytes + kMaxEfiVariableBytes + 1);
@@ -176,16 +163,11 @@ const EfiSyscalls kRealSyscalls{
 #else
 
 // Never reached: read_efi_variable answers `unsupported` before a worker starts, unless a test installed a function.
-[[nodiscard]] EfiOsFacts read_os(EfiVariable, const EfiSyscalls*) {
+[[nodiscard]] EfiOsFacts read_os(EfiVar, const EfiSyscalls*) {
     return {};
 }
 
 #endif
-
-struct Answer {
-    BoundedStatus status = BoundedStatus::Rejected;
-    EfiVariableRead read;
-};
 
 } // namespace
 
@@ -203,22 +185,19 @@ void set_efi_syscalls_for_test(const EfiSyscalls* sys, bool enable) noexcept {
 
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
 
-EfiVariableRead read_efi_variable(EfiVariable var, std::chrono::milliseconds deadline) {
+EfiVariableRead read_efi_variable(EfiVar which, std::chrono::milliseconds deadline) {
     const detail::EfiOsFn fn = g_test_efi.load();
     const EfiSyscalls* const sys = g_test_syscalls.load();
 #if !defined(__linux__)
     if (!fn)
-        return {EfiReadStatus::unsupported, {}}; // no OS call, no worker, no privilege change
+        return {BoundedStatus::Completed, EfiVariableStatus::unsupported, {}}; // no OS call, worker or privilege change
 #endif
-    // By value only: after the caller returns, the worker touches nothing but its own copies and the slot.
-    Answer answer = win::detail::run_bounded_read<Answer>(g_efi_slot, deadline, "efi_variable", [var, fn, sys]() {
-        Answer out;
-        out.read = judge(fn ? fn(var) : read_os(var, sys));
-        return out;
+    // By value only: after the caller returns, the worker touches nothing but its own copies and the slot. The
+    // bounded run sets `status` to the driver's own answer; a call that did not complete keeps the fail-closed
+    // `variable` and no data (ADR-3008 D4).
+    return win::detail::run_bounded_read<EfiVariableRead>(g_efi_slot, deadline, "efi_variable", [which, fn, sys]() {
+        return judge(fn ? fn(which) : read_os(which, sys));
     });
-    if (answer.status != BoundedStatus::Completed)
-        return {EfiReadStatus::timed_out, {}}; // a call that did not complete is never an empty ok (ADR-3008 D4)
-    return std::move(answer.read);
 }
 
 } // namespace yuzu::agent
