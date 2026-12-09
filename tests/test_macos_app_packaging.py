@@ -2018,6 +2018,28 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             self.assertTrue((output / "YuzuAgent-1.0-macos-arm64.pkg").is_file())
 
     @macos_userland
+    def test_bundle_lane_payload_carries_no_session_helper_and_no_launch_agent(self) -> None:
+        # ADR-3003, macOS Update: only the loose lane delivers the helper and its LaunchAgent. The bundle
+        # lane's package holds neither, so a bundle install answers the interaction actions not_reachable.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_nohelper_") as temporary:
+            root = Path(temporary)
+            output, env = self._bundle_fixture(root, "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n")
+            pkgbuild = root / "tools/pkgbuild"
+            pkgbuild.write_text('#!/bin/sh\nset -eu\nroot=; last=\nwhile [ "$#" -gt 0 ]; do case "$1" in '
+                                '--root) root="$2"; shift 2 ;; *) last="$1"; shift ;; esac; done\n'
+                                '(cd "$root" && find . -print) > "$CAPTURED_PAYLOAD"\n: > "$last"\n')
+            result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
+                                     "--version", "1.0", "--output", str(output)],
+                                    capture_output=True, text=True,
+                                    env={**env, "CAPTURED_PAYLOAD": str(root / "payload.txt")})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = (root / "payload.txt").read_text()
+            # The capture saw the bundle lane's payload, and it names neither the helper nor its plist.
+            self.assertIn("./usr/local/lib/yuzu/.plugins.incoming/echo.dylib", payload)
+            self.assertNotIn("session-helper", payload)
+            self.assertNotIn("LaunchAgents", payload)
+
+    @macos_userland
     def test_builder_fails_when_no_package_was_written(self) -> None:
         # A tool that exits 0 without producing the artifact, or a stale artifact from an
         # earlier run, must never be reported as a successful build.
@@ -3170,6 +3192,17 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
         match = re.search(r"\b" + name + r'\s*=\s*"([^"]+)"', header)
         assert match, name
         return match.group(1)
+
+    def test_the_helper_embeds_an_info_plist_that_keeps_it_out_of_the_dock(self) -> None:
+        # ADR-3003, macOS Update: the helper is a plain Mach-O with an embedded Info.plist, not an .app.
+        # LSUIElement keeps it out of the Dock and the menu bar; the identifier is the code-signing
+        # identifier the daemon's peer requirement names.
+        plist = plistlib.loads((ROOT / "agents/core/src/session_helper_mac.plist").read_bytes())
+        self.assertIs(plist["LSUIElement"], True)
+        self.assertEqual(plist["CFBundleIdentifier"], self._rules_constant("kMacHelperSigningId"))
+        meson = (ROOT / "agents/core/meson.build").read_text()
+        self.assertIn("src' / 'session_helper_mac.plist'", meson)
+        self.assertIn("-sectcreate,__TEXT,__info_plist,", meson)
 
     def test_session_helper_launch_agent_is_loaded_and_never_started_by_launchd(self) -> None:
         # The agent starts the job itself (`launchctl kickstart -k`), so the plist
