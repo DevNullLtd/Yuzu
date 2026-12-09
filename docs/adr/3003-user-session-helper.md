@@ -290,7 +290,7 @@ The macOS leg of the bridge is built on the seam the 2026-11-28 Update describes
 
 **What does not change.** There is no run-this-command-as-the-user primitive: the macOS helper runs code of a plugin the agent daemon loaded and hash-checked, entered only through an action that plugin declared. The helper only de-escalates: it runs as the signed-in user, and the daemon acquires no privilege to start it. Authority is the access-control spine (Decision 4): the `interaction` rows keep their securables, and what they store is read through the Forensics read tier. The macOS Location tier (Tier B-Location) and `geo_presence` are not touched.
 
-**Context, the `interaction` bullet for macOS.** The `osascript` leg is not the macOS rule. The six `interaction/posix_osascript_*` spawn sites are deleted, and the four actions `notify`, `message_box`, `input` and `survey` run in the helper, in the signed-in console user's session. Answer-later surveys, `survey_result` and `survey_cancel` are supported on macOS. The Linux legs are as they were.
+**Context, the `interaction` bullet for macOS.** The four actions `notify`, `message_box`, `input` and `survey` run in the helper, in the signed-in console user's session, and the plugin starts no process on macOS. Answer-later surveys, `survey_result` and `survey_cancel` are supported on macOS. On Linux the plugin's own legs run in the agent daemon and spawn `notify-send` and `zenity` as rung-2 argv spawns.
 
 **Decision 1, Tier A, "Linux and macOS keep their present legs": filled in for macOS.** The macOS backend has landed on the seam, so the macOS legs of `interaction` are the helper's. Tier A stays withdrawn: the run-as-user grant is never asked for.
 
