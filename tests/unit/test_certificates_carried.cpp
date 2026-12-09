@@ -1071,6 +1071,42 @@ TEST_CASE("carried roles: a signed image gives rows with all four roles and the 
     }
 }
 
+TEST_CASE("carried roles: the zero padding of a PE table entry is not read as a fault, and nothing else after the signature is",
+          "[certificates_carried][roles]") {
+    const Pki pki = make_pki();
+    const auto walk_padded = [&](const Bytes& pad) {
+        Tree tree;
+        tree.files["/r/app.exe"] = build_pe(pki.blob + pad, 1024).bytes; // dwLength covers the padding
+        return walk_scan(tree);
+    };
+    SECTION("1 and 7 zero bytes read with their roles and no gap") {
+        for (const std::size_t n : {std::size_t{1}, std::size_t{7}}) {
+            INFO(n << " zero bytes");
+            require_roles(walk_padded(Bytes(n, '\0')), pki, "authenticode");
+        }
+    }
+    SECTION("8 zero bytes keep the gap, and the certificates the PKCS#7 reader found") {
+        const Walked w = walk_padded(Bytes(8, '\0'));
+        CHECK(has_gap(w, "partial", "format_unsupported"));
+        CHECK(w.items.size() == 2); // the outer set only: no role was read from a blob the strict walk refuses
+    }
+    SECTION("a pad byte that is not zero keeps the gap") {
+        const Walked w = walk_padded(Bytes("\0\0\1", 3));
+        CHECK(has_gap(w, "partial", "format_unsupported"));
+    }
+    SECTION("a Mach-O blob is read as it is: one trailing zero byte is still the gap") {
+        std::string blob = pki.blob + Bytes(1, '\0');
+        const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::macho, blob);
+        CHECK(has_gap(parsed.gaps, "partial", "format_unsupported"));
+    }
+    SECTION("the same one byte after a PE blob is not") {
+        std::string blob = pki.blob + Bytes(1, '\0');
+        const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::pe, blob);
+        CHECK(parsed.gaps.empty());
+        CHECK(parsed.objects.size() == 4);
+    }
+}
+
 TEST_CASE("carried roles: timestamp certificates carried only inside the token become objects",
           "[certificates_carried][roles]") {
     const Pki pki = make_pki();

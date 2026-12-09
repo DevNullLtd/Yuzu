@@ -493,6 +493,19 @@ inline void note(Stop& stop, Stop why) noexcept {
     return std::nullopt; // an allocation failure
 }
 
+/// The byte length of the ContentInfo that `der` starts with: its first element, in either length form, when that is a
+/// SEQUENCE; nullopt otherwise. Nothing after that element is looked at and nothing inside it is checked, so a caller
+/// that holds a buffer padded past its ContentInfo (a PE certificate-table entry, aligned to eight bytes) can ask where
+/// the ContentInfo ends and hand `read_signed_data` and `signer_roles` that much. Both stay strict about a byte after it.
+[[nodiscard]] inline std::optional<std::size_t> content_info_length(std::span<const unsigned char> der) noexcept try {
+    const auto ci = detail::read_ber(der, 0, der.size());
+    if (!ci || !detail::is_seq(*ci))
+        return std::nullopt;
+    return ci->next;
+} catch (...) {
+    return std::nullopt;
+}
+
 enum class Role { signer, chain, timestamp_signer, timestamp_chain };
 
 struct RoledCert {

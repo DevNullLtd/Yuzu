@@ -41,6 +41,8 @@
  *    skips a certificate set entry that is not a definite-length SEQUENCE and says so" (lenient).
  *  - the eContent branches of `read_level`: "read_signed_data reads the three forms of eContent" and, for the
  *    refusals, "parts out of shape".
+ *  - `content_info_length` returning the end of the whole element (`ci->next`): "content_info_length is where the
+ *    ContentInfo ends, whatever follows it" (the definite and the indefinite form, with a tail).
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -179,6 +181,29 @@ TEST_CASE("cert_cms: read_signed_data returns the type, content, certificates an
     CHECK(inside(sd->signer_infos[0].issuer, der));
     CHECK(sd->signer_infos[0].subject_key_id.empty());
     CHECK(sd->signer_infos[0].unsigned_attrs.empty());
+}
+
+TEST_CASE("cert_cms: content_info_length is where the ContentInfo ends, whatever follows it", "[cert_cms]") {
+    SdSpec spec;
+    spec.econtent = bytes("content");
+    spec.certs = {certificate(kLeaf)};
+    spec.signers = {signer_info_for(kLeaf)};
+    for (const bool indefinite : {false, true}) {
+        INFO("indefinite length: " << indefinite);
+        Der der = indefinite ? signed_data_ber(spec) : signed_data(spec);
+        const std::size_t whole = der.size();
+        CHECK(content_info_length(sp(der)) == whole);
+        der.insert(der.end(), 7, 0x00); // an entry's alignment padding
+        CHECK(content_info_length(sp(der)) == whole);
+        CHECK_FALSE(read_signed_data(sp(der)).has_value()); // the reader itself stays strict about the tail
+        der.push_back(0x01);
+        CHECK(content_info_length(sp(der)) == whole);
+    }
+    const Der not_a_sequence = {0x04, 0x01, 0x00};
+    CHECK_FALSE(content_info_length(sp(not_a_sequence)).has_value());
+    const Der truncated = {0x30, 0x10, 0x02, 0x01};
+    CHECK_FALSE(content_info_length(sp(truncated)).has_value());
+    CHECK_FALSE(content_info_length(Span{}).has_value());
 }
 
 TEST_CASE("cert_cms: read_signed_data reads the three forms of eContent", "[cert_cms]") {

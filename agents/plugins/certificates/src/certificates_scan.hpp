@@ -242,7 +242,7 @@ inline constexpr std::string_view kKeystoreSecretParam = "keystore_secret_ref";
 
 namespace detail {
 
-[[nodiscard]] inline std::span<const unsigned char> as_bytes(const std::string& s) noexcept {
+[[nodiscard]] inline std::span<const unsigned char> as_bytes(std::string_view s) noexcept {
     return {reinterpret_cast<const unsigned char*>(s.data()), s.size()};
 }
 
@@ -324,6 +324,21 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
     return {reinterpret_cast<const char*>(v.data()), v.size()};
 }
 
+/// A PE certificate-table entry is aligned to eight bytes, and an entry whose dwLength includes that alignment hands the
+/// reader 1 to 7 zero bytes after its ContentInfo. The strict readers refuse a byte after the ContentInfo, so the PE blob
+/// is narrowed to the length of its ContentInfo when what follows is 1 to 7 zero bytes and nothing else: a longer tail or
+/// a byte that is not zero is left in place and read as the fault it is. A view of the same buffer: nothing is copied.
+[[nodiscard]] inline std::string_view without_pe_padding(std::string_view blob) noexcept {
+    constexpr std::size_t kMaxPad = 7;
+    const auto length = cms::content_info_length(as_bytes(blob));
+    if (!length || *length >= blob.size() || blob.size() - *length > kMaxPad)
+        return blob;
+    const std::string_view tail = blob.substr(*length);
+    if (tail.find_first_not_of('\0') != std::string_view::npos)
+        return blob;
+    return blob.substr(0, *length);
+}
+
 /// The certificates of one CMS SignedData and what each is for, from two inputs that are both always read. The outer set
 /// of the PKCS#7 reader (parse_pkcs7_der, which enumerates only the outer SignedData's certificate set) comes first, in its
 /// order; then every certificate cms::signer_roles returns whose bytes are not already an object (a certificate carried only
@@ -333,7 +348,7 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
 /// two occurrences. Completeness: a walk that ended at the depth or count bound is `partial|walk_budget`, one that met a
 /// malformed part `partial|format_unsupported`, and the certificates found are reported in both; a blob neither input reads is
 /// `partial|unreadable_file`. The SignedData is read and never verified.
-[[nodiscard]] inline cd::ParsedFile signed_data_objects(const std::string& blob, std::string_view format) {
+[[nodiscard]] inline cd::ParsedFile signed_data_objects(std::string_view blob, std::string_view format) {
     cd::ParsedFile out;
     std::optional<cd::ParsedFile> outer = keystore::parse_pkcs7_der(blob);
     const cms::Roles roles = cms::signer_roles(as_bytes(blob));
@@ -708,10 +723,13 @@ struct WipeProfileOnExit {
 }
 
 /// The FileRoot::parse_signature of a scan root and of a walk unit: the certificates of one signature blob of a PE or
-/// Mach-O image, each with its role and `authenticode` or `macho` as the format. Nothing is verified.
+/// Mach-O image, each with its role and `authenticode` or `macho` as the format. A PE blob is read without the zero
+/// padding of its table entry (detail::without_pe_padding); a Mach-O blob is read as it is. Nothing is verified.
 [[nodiscard]] inline cd::SignatureParser signature_parser() {
     return [](const std::string&, cd::BinaryFormat format, std::string& blob) {
-        return detail::signed_data_objects(blob, format == cd::BinaryFormat::pe ? "authenticode" : "macho");
+        if (format == cd::BinaryFormat::pe)
+            return detail::signed_data_objects(detail::without_pe_padding(blob), "authenticode");
+        return detail::signed_data_objects(blob, "macho");
     };
 }
 
