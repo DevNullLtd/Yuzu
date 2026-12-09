@@ -522,6 +522,32 @@ TEST_CASE("FormRun: may_create is false once settled, so a late create block mak
     CHECK_FALSE(run.may_create());
 }
 
+TEST_CASE("cut_to_utf16_units cuts on a character boundary and never keeps half a supplementary character",
+          "[interaction][form_model]") {
+    SECTION("text within the limit is returned whole") {
+        CHECK(cut_to_utf16_units("hello", 5) == "hello");
+        CHECK(cut_to_utf16_units("hello", 99) == "hello");
+        CHECK(cut_to_utf16_units("", 0).empty());
+    }
+    SECTION("ascii is cut at the unit count") {
+        CHECK(cut_to_utf16_units("hello", 3) == "hel");
+        CHECK(cut_to_utf16_units("hello", 0).empty());
+    }
+    SECTION("a character of the basic plane is one unit however many bytes it takes") {
+        const std::string text = "a\xC3\xA9\xE2\x82\xAC" "b"; // a, e-acute (2 bytes), euro (3 bytes), b
+        CHECK(cut_to_utf16_units(text, 3) == "a\xC3\xA9\xE2\x82\xAC");
+        CHECK(cut_to_utf16_units(text, 2) == "a\xC3\xA9");
+    }
+    SECTION("a supplementary character is two units and goes whole when one unit is left") {
+        const std::string text = "ab\xF0\x9F\x98\x80" "c"; // a, b, a grinning face (4 bytes, 2 units), c
+        CHECK(cut_to_utf16_units(text, 4) == "ab\xF0\x9F\x98\x80");
+        CHECK(cut_to_utf16_units(text, 3) == "ab");
+        CHECK(cut_to_utf16_units(text, 2) == "ab");
+        for (std::size_t limit = 0; limit <= 6; ++limit)
+            CHECK(utf16_units(cut_to_utf16_units(text, limit)) <= limit);
+    }
+}
+
 TEST_CASE("FormRun: wait_settled answers at the deadline, and a settle from another thread releases it",
           "[interaction][form_run]") {
     FormRun run;

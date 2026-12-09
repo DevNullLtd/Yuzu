@@ -127,6 +127,21 @@ inline constexpr int kIdFirstQuestion = 100;
     return units;
 }
 
+/// `text` cut to at most `max_units` UTF-16 units, on a UTF-8 character boundary: a supplementary
+/// character (two units) that does not fit goes whole, never half. Text within the limit comes back whole.
+[[nodiscard]] inline std::string_view cut_to_utf16_units(std::string_view text, std::size_t max_units) {
+    std::size_t units = 0;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto b = static_cast<unsigned char>(text[i]);
+        if ((b & 0xC0u) == 0x80u)
+            continue; // a continuation byte adds nothing
+        units += b >= 0xF0u ? 2 : 1;
+        if (units > max_units)
+            return text.substr(0, i);
+    }
+    return text;
+}
+
 /// Why a form cannot be shown, as the status row to answer with, or nullopt. The text names the
 /// limit and echoes nothing the caller supplied.
 [[nodiscard]] inline std::optional<std::string> validate_form(const FormSpec& spec) {
