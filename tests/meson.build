@@ -1581,15 +1581,29 @@ endif
 #
 # Measured: about 5 s for all three cases together on one Windows rig (author-reported, 3 of 3 runs),
 # on the test code of 505a539b90, BEFORE the RAII ScratchRegTree and the `passes > pre` guard were
-# added. timeout is 60 s, about twelve times that: the measured figure is under 10 percent of it, well
+# added. The later edits (the quiet-window bound constant, the 60 s timeout below and the removal of
+# is_parallel: false) were authored on Linux and were never compiled or run on Windows either. The
+# fails-on-unfixed property is reasoned from the code, not run. timeout is 60 s, about twelve times
+# the measurement: the measured figure is under 10 percent of it, well
 # inside the 50 percent budget rule (docs/testing/unit-test-conventions.md). It is not tighter on
 # purpose, and it is not a guarantee: the cases' own deadlines add up to more than 60 s in the worst
 # case (30 s to arm, then up to 10 s of settling in each of the 257 and 256 cases), so on a
 # pathologically slow runner meson can kill the process before a named CHECK fails, and the scratch tree of a killed process is leaked
-# (no janitor covers the `SparkB1_*` keys under HKCU\Software\Yuzu). The entry stays parallel: the
-# cases run with the periodic path verification off (make_registry_mechanism() seeds it to 0), so the
-# ancestor event chain is off too (chain_enabled() requires an interval above 0) and key churn
-# elsewhere under HKCU\Software cannot wake these watches during the quiet windows.
+# (no janitor covers the `SparkB1_*` keys under HKCU\Software\Yuzu).
+#
+# The entry stays parallel (no is_parallel: false). Direction 1, other shards disturbing these cases:
+# the cases run with the periodic path verification off (make_registry_mechanism() seeds it to 0), so
+# the ancestor event chain is off too (chain_enabled() requires an interval above 0) and key churn
+# elsewhere under HKCU\Software cannot wake these watches during the quiet windows. Direction 2,
+# these cases disturbing other shards: this entry creates and deletes up to 257 child keys under
+# HKCU\Software\Yuzu\SparkB1_<tag>_<pid>_<salt>_<n> (salted per process) while other shards create
+# SparkB1_ siblings concurrently. The chain cases of shard F root their own salted trees at
+# HKCU\Software\<salted> and watch their ancestors without the subtree flag, for name changes, so by
+# reading the code the churn here, two levels below HKCU\Software, is not a direct-child change of
+# the node every chain shares (the one exception is the first creation of HKCU\Software\Yuzu, if it
+# does not yet exist). Shard F's notes say exact-count and quiet-window checks there have
+# been broken by sibling writers under the shared node HKCU\Software. This is therefore not a new
+# class of exposure, but it has not been run concurrently, and no claim is made that it is safe.
 if host_machine.system() == 'windows'
   test(
     'agent spark registry sweeper scale (#10013)',

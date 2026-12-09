@@ -4795,8 +4795,9 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   together (4.95 to 4.97 s wall), against the library and test executable built from `505a539b90` (library
   `ac606e95`, executable `c3cfdf39`; not the `adb39022` library above). That run used the test code of
   `505a539b90`, BEFORE the RAII change to the test's scratch-key owner and the `passes > pre` guard in the
-  zero-progress case, and before the quiet-window bound was raised from 2 to 10 passes; those edits were authored on
-  Linux and are not compiled or run on Windows. The run left no new scratch key behind (4 `SparkB1_` keys before and
+  zero-progress case, and before the quiet-window bound was raised from 2 to 10 passes, the meson timeout was set to
+  60 s and `is_parallel: false` was removed from the entry; none of those edits was ever compiled or run on Windows
+  (they were authored on Linux). The run left no new scratch key behind (4 `SparkB1_` keys before and
   4 after).
 - Accepted gaps, recorded and not fixed here:
   (a) No test proves that a watch beyond position 256 is still served, or measures its harvest latency (the plan's

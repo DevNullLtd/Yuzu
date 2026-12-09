@@ -5423,13 +5423,21 @@ entry too: it runs the three hidden `[10013]` Registry sweeper cases (257 and 25
 pass), which arm real registry keys. The `[.]` tag hides them from every shard, and agent shards B and D have little
 headroom for the seconds they cost, so they run here alone (the same reasoning as the comment above the entry in
 `tests/meson.build`). The three cases took about 5 s together on one Windows rig (author-reported, 3 of 3 runs), on the
-test code of `505a539b90`, before the RAII scratch-key owner and the `passes > pre` guard were added. The 60 s timeout
-is about twelve times the measurement and well inside the 50 percent budget rule, but it is not a guarantee. The cases'
+test code of `505a539b90`, before the RAII scratch-key owner and the `passes > pre` guard were added. The later edits
+(the quiet-window bound constant, the 60 s timeout and the removal of `is_parallel: false`) were authored on Linux and were
+never compiled or run on Windows either, and the fails-on-unfixed property is reasoned from the code, not run. The 60 s
+timeout is about twelve times the measurement and well inside the 50 percent budget rule, but it is not a guarantee. The cases'
 own deadlines (30 s to arm, up to 10 s of settling in each of the 257 and 256 cases) can add up to more than 60 s, so a
 pathologically slow runner can hit the meson timeout before a named check fails. The scratch tree of the killed
 process is then leaked (no janitor covers the `SparkB1_*` keys). The entry is parallel: the cases run with the periodic
 path verification off, so the ancestor event chain is off too and key churn elsewhere under `HKCU\Software` cannot wake
-the sweeper during the cases' quiet windows.
+the sweeper during the cases' quiet windows. The reverse direction is not proven either: the entry creates and deletes up
+to 257 child keys under `HKCU\Software\Yuzu\SparkB1_<tag>_<pid>_<salt>_<n>` (salted per process) while other shards create
+`SparkB1_` siblings concurrently. The shard F chain cases root their own salted trees at `HKCU\Software\<salted>` and watch
+their ancestors without the subtree flag, so by reading the code this churn, two levels below `HKCU\Software`, is not a
+direct-child change of the node every chain shares (the exception is the first creation of `HKCU\Software\Yuzu`). The
+notes on shard F above record that sibling writers under `HKCU\Software` have broken exact-count checks, so this is not
+a new class of exposure, but the entry has not been run concurrently with the other shards.
 
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its

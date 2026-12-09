@@ -37596,7 +37596,9 @@ TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this p
 // Status (author-reported, one Windows rig, 2026-12-09): the cases were built under MSVC and run
 // against the fixed Registry mechanism, and all three passed in 3 of 3 runs (about 1.6 s each and
 // about 5 s together). That run predates the RAII change to ScratchRegTree and the zero-progress
-// guard below, which were authored on Linux and are NOT compiled or run. The fails-on-unfixed
+// guard below, and also the later edits (the quiet-window bound constant, the 60 s meson timeout
+// and the removal of is_parallel: false). None of these edits was ever compiled or run on Windows;
+// they were authored on Linux. The fails-on-unfixed
 // property was never run: the unfixed library would not load against the test executable on the
 // rig (0xC0000139), so it is reasoned from the code, not measured.
 //
@@ -37692,8 +37694,9 @@ void require_idle_sweeper_sleeps(const char* tag, std::size_t n) {
     // The pass counter settles: a sweeper that never sleeps fails HERE (unfixed, N > 256).
     REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 500ms, 10000ms));
     // And stays quiet: nothing is due, so the expected delta over the window is 0. The slack
-    // covers stray wakes: at N=257 one wake is two passes (256 visits, then the rest), so a bound
-    // of two would fail on a single stray wake. Discrimination: the unfixed sweeper made 61,000 to
+    // covers stray wakes: at N=257 one wake is two passes (the first makes 256 visits, the second
+    // also makes 256: one new watch and 255 repeats, because the loop wraps), so a bound of two
+    // would fail on a single stray wake. Discrimination: the unfixed sweeper made 61,000 to
     // 66,000 passes a second at N=257 and 300 (author-reported bisect, one Windows rig, no test
     // hook installed; the record is in docs/spark-flip-gate.md, #10013), so the window sees tens
     // of thousands of passes against a bound of 10, a margin of more than 5,000 times (and the
