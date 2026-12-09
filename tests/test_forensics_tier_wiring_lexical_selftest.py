@@ -287,7 +287,7 @@ def main() -> int:
         "prov-audit-by-resolved-plugin": ("agent_service_impl.cpp",
                                           "(void)audit_registry_frame(agent_id, resp, plugin);"),
         "prov-live-output-by-resolved-plugin": ("agent_service_impl.cpp",
-                                                "publish_output_rows(agent_id, plugin, resp.output());"),
+                                                "publish_output_rows(resp.command_id(), agent_id, plugin, resp.output());"),
         "prov-chokepoint-records-once": ("server.cpp", "agent_service_.record_command_dispatch(c, p, e);"),
         "prov-finalize-one-caller": ("server.cpp",
                                     "auto f2 = yuzu::server::detail::finalize_classified_command(c, d);"),

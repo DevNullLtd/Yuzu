@@ -854,6 +854,45 @@ TEST_CASE("numbered plugin output matching control text survives both ingest pat
     }
 }
 
+TEST_CASE("an unverified Echo schema cannot label later rows with a previous command's columns",
+          "[pg][server][response_provenance][echo_live_header]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, provenance_tpl);
+    Harness h(db.dsn(), false);
+    h.dispatched("old-echo", "echo");
+    h.ingest(running("old-echo", "__schema__|previous_label"));
+    // Drop the unverified command's first frame from the shared live view through
+    // the same default-deny provenance handling as a transient record lookup fault.
+    h.svc.reset_echo_header("next-echo");
+    h.ingest(running("next-echo", "__schema__|unverified_label"));
+    h.dispatched("next-echo", "echo");
+    h.ingest(running("next-echo", "late_value"));
+
+    std::string header;
+    std::string row;
+    for (const auto& e : h.seen) {
+        if (e.event_type == "output" && e.data.starts_with("<thead"))
+            header = e.data;
+        if (e.event_type == "output" && e.data.find("late_value") != std::string::npos)
+            row = e.data;
+    }
+    CAPTURE(header, row);
+    CHECK(header.find("Waiting for schema") != std::string::npos);
+    REQUIRE_FALSE(row.empty());
+    CHECK(row.find("previous_label") == std::string::npos);
+    CHECK(row.find("unverified_label") == std::string::npos);
+
+    // A fast schema may arrive before the dispatch handler publishes its reset.
+    h.ingest(running("next-echo", "__schema__|verified_label"));
+    const auto before_reset = h.seen.size();
+    h.svc.reset_echo_header("next-echo");
+    CHECK(h.seen.size() == before_reset);
+    h.ingest(running("next-echo", "confirmed_value"));
+    REQUIRE(std::ranges::any_of(h.seen, [](const auto& e) {
+        return e.event_type == "output" && e.data.find("confirmed_value") != std::string::npos &&
+               e.data.find("verified_label") != std::string::npos;
+    }));
+}
+
 TEST_CASE("the Echo console reports partial coverage on a successful terminal",
           "[pg][server][response_provenance]") {
     const bool direct = GENERATE(false, true);

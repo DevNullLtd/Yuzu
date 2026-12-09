@@ -1815,7 +1815,7 @@ grpc::Status AgentServiceImpl::Subscribe(
             const std::string& plugin = prov.plugin;
 
             // Publish each row as its own SSE event
-            publish_output_rows(agent_id, plugin, resp.output());
+            publish_output_rows(resp.command_id(), agent_id, plugin, resp.output());
 
             // Store streaming response. A frame the store did not keep (a failed write, or a cap
             // refusal) carries output no stored-response read will return: `response_dropped`
@@ -2264,7 +2264,7 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
         }
 
         const std::string& plugin = prov.plugin;
-        publish_output_rows(agent_id, plugin, resp.output());
+        publish_output_rows(resp.command_id(), agent_id, plugin, resp.output());
 
         bool output_repaired = false;
         bool response_dropped = false; // a frame the store did not keep; see the Subscribe twin
@@ -2734,7 +2734,22 @@ void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
     }
 }
 
-void AgentServiceImpl::publish_output_rows(const std::string& agent_id, const std::string& plugin,
+void AgentServiceImpl::select_echo_command_locked(const std::string& command_id) {
+    if (echo_schema_command_ == command_id)
+        return;
+    echo_schema_command_ = command_id;
+    echo_dynamic_columns_.clear();
+    bus_.publish("output", "<thead id=\"results-thead\" hx-swap-oob=\"true\"><tr>"
+                           "<th class=\"col-agent\">Agent</th><th>Waiting for schema...</th></tr></thead>");
+}
+
+void AgentServiceImpl::reset_echo_header(const std::string& command_id) {
+    std::lock_guard lock(echo_output_mu_);
+    select_echo_command_locked(command_id);
+}
+
+void AgentServiceImpl::publish_output_rows(const std::string& command_id, const std::string& agent_id,
+                                          const std::string& plugin,
                                            const std::string& raw_output) {
     if (raw_output.empty())
         return;
@@ -2746,6 +2761,13 @@ void AgentServiceImpl::publish_output_rows(const std::string& agent_id, const st
     // cannot be told apart from an ordinary one.
     if (!forensics_plugins_ || forensics_plugins_->contains(plugin))
         return;
+    // Serialize Echo header and row publication. A late POST reset for this command
+    // preserves a verified schema already published by a fast endpoint.
+    std::unique_lock echo_lock(echo_output_mu_, std::defer_lock);
+    if (plugin == "echo") {
+        echo_lock.lock();
+        select_echo_command_locked(command_id);
+    }
     auto agent_name = registry_.display_name(agent_id);
     auto& col_names = yuzu::server::columns_for_plugin(plugin);
     auto lines = yuzu::server::split_output_lines(raw_output);
@@ -2757,11 +2779,8 @@ void AgentServiceImpl::publish_output_rows(const std::string& agent_id, const st
                 // M16: Validate schema line has non-empty columns
                 if (cols.empty())
                     continue;
-                // H14: Thread-safe per-instance cache with mutex
-                {
-                    std::lock_guard lock(cmd_times_mu_);
-                    echo_dynamic_columns_ = cols;
-                }
+                echo_dynamic_columns_ = {"Agent"};
+                echo_dynamic_columns_.insert(echo_dynamic_columns_.end(), cols.begin(), cols.end());
                 // C1: HTML-escape column names to prevent XSS via AS aliases
                 std::string thead = "<thead id=\"results-thead\" hx-swap-oob=\"true\"><tr>"
                                     "<th class=\"col-agent\">Agent</th>";
@@ -2798,14 +2817,8 @@ void AgentServiceImpl::publish_output_rows(const std::string& agent_id, const st
             continue;
         }
 
-        // Use dynamic columns for Echo SQL results if available (H14: lock)
-        std::vector<std::string> echo_cols_copy;
-        {
-            std::lock_guard lock(cmd_times_mu_);
-            echo_cols_copy = echo_dynamic_columns_;
-        }
-        auto& effective_cols =
-            (!echo_cols_copy.empty() && plugin == "echo") ? echo_cols_copy : col_names;
+        const auto& effective_cols =
+            plugin == "echo" && !echo_dynamic_columns_.empty() ? echo_dynamic_columns_ : col_names;
 
         auto count = output_row_count_.fetch_add(1, std::memory_order_relaxed) + 1;
         auto row_html = render_row(agent_name, plugin, line, effective_cols);

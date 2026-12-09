@@ -489,7 +489,7 @@ PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
         ("prov-audit-by-resolved-plugin",
          r"audit_registry_frame\(agent_id,resp,(?:plugin|prov\.plugin)\)", 4,
          "the registry audit decides by the resolved plugin"),
-        ("prov-live-output-by-resolved-plugin", r"publish_output_rows\(agent_id,plugin,resp\.output\(\)\)", 2,
+        ("prov-live-output-by-resolved-plugin", r"publish_output_rows\(resp\.command_id\(\),agent_id,plugin,resp\.output\(\)\)", 2,
          "the live output stream decides by the resolved plugin"),
         # #3678: the skip block carries exactly ONE extra statement between the degrade count and the
         # return -- `if (tracker) tracker->note_unrecorded_dispatch();` -- because a skipped record
