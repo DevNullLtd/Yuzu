@@ -53,7 +53,9 @@
 //
 // SECRETS. The metadata buffers are wiped when each read is done (cd::WipeOnExit). The image configuration is read
 // through a SAX handler that keeps `rootfs.diff_ids` only, so no environment value is built into a document;
-// the parser's own transient copy of a token is freed, not wiped, which is the residual. No file content is logged.
+// the parser's own transient copy of a token is freed, not wiped, which is the residual. The documents read through
+// with_json (repositories.json, layers.json, images.json and containers.json) are held as a document tree that is
+// freed, not wiped: their values are tags, ids and container metadata. No file content is logged.
 
 #include "certificates_discover.hpp"
 
