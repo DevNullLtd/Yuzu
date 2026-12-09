@@ -26,6 +26,7 @@ using namespace std::chrono_literals;
 using yuzu::agent::BoundedStatus;
 using yuzu::agent::GuiSession;
 using yuzu::agent::GuiSessionsRead;
+using yuzu::agent::kGuiSessionsDeadline;
 using yuzu::agent::read_gui_sessions;
 using yuzu::agent::read_gui_sessions_for_test;
 
@@ -82,6 +83,22 @@ TEST_CASE("a never-returning reader times out, then Abandoned, then recovers",
                BoundedStatus::Completed;
     }));
 }
+
+#ifdef __APPLE__
+// The one automated run of the Core Foundation path: the real SystemConfiguration read and the row parse,
+// on the real driver and the real slot, with the production deadline (ADR-3008 D3: the worker owns and
+// frees every value it takes). It answers in microseconds and spawns no process. A host with nobody on
+// the console answers a well-formed empty list; any row it does return carries a user name.
+TEST_CASE("read_gui_sessions completes against the real dynamic store on macOS",
+          "[bounded_os_call][agent][mac_gui]") {
+    const auto r = read_gui_sessions(kGuiSessionsDeadline);
+    REQUIRE(r.status == BoundedStatus::Completed);
+    if (r.well_formed) {
+        for (const auto& session : r.sessions)
+            CHECK_FALSE(session.user.empty());
+    }
+}
+#endif
 
 #ifndef __APPLE__
 TEST_CASE("read_gui_sessions answers Rejected off macOS", "[bounded_os_call][agent][mac_gui]") {
