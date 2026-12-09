@@ -231,7 +231,10 @@ public:
 
     /// One whole frame per call (every caller passes one), sent with a reply expected, and answered
     /// when the receiver has it in its inbox: ok on that reply, closed on an error reply or once the
-    /// channel is closed, timeout at `until`. A reply that is not the acknowledgement shuts the state.
+    /// channel is closed, timeout at `until`. A closed answer leaves the inbox open: what the peer sent
+    /// before it left is still read, and the connection's own error event ends the state after it. A
+    /// reply that is not the acknowledgement shuts the state, and the reader's close() ends the
+    /// connection.
     ChannelStatus send(std::span<const std::byte> data, SteadyTime until) override {
         const std::lock_guard lock{send_mu_};
         if (!is_whole_frame(data)) {
@@ -276,7 +279,6 @@ public:
         case AckResult::closed:
             break;
         }
-        close();
         return ChannelStatus::closed;
     }
 
