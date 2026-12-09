@@ -344,5 +344,5 @@ status|error|answer-later surveys are not available on this OS
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp`
 - Tests: `tests/unit/test_interaction_form_model.cpp` · `tests/unit/test_interaction_parsers.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
-- Changelog: `changelog.d/3211-interaction-user-session-bridge.added.md` · `changelog.d/3211-interaction-user-session-bridge.changed.md` · `changelog.d/9345-interaction-set-dnd-one-value.fixed.md`
+- Changelog: `changelog.d/2026-12-08-interaction-macos-user-session-bridge.added.md` · `changelog.d/3211-interaction-user-session-bridge.added.md` · `changelog.d/3211-interaction-user-session-bridge.changed.md` · `changelog.d/9345-interaction-set-dnd-one-value.fixed.md`
 <!-- END GENERATED -->
