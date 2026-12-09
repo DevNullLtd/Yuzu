@@ -174,7 +174,9 @@ its stop). The install and uninstall scripts treat both files like the agent's o
    requirement it answers `macos:peer_identity_unset` **before** it creates a listener or runs
    anything, so a build without an identity never opens XPC and never starts a process;
 2. creates the listener once, on first use, with the requirement set before activation; an invalid
-   listener marks the backend `macos:mach_service_unavailable`;
+   listener marks the backend `macos:mach_service_unavailable` and logs the Mach service name. launchd
+   binds a `MachServices` entry when the job is loaded, so a running agent cannot gain the name later:
+   restart the agent under a LaunchDaemon definition that declares the service;
 3. registers a wait slot for that uid, then runs `launchctl kickstart -k gui/<uid>/com.yuzu.session-helper`
    through the bounded argv runner (5 s for every `launchctl` run of one start together). When
    launchctl answers that the job is not loaded in that domain (exit 113: a user who signed in before
