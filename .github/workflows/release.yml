@@ -1402,7 +1402,8 @@ jobs:
             REQUIREMENT="anchor apple generic and identifier \"com.yuzu.session-helper\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"${MACOS_TEAM_ID}\""
             codesign --verify -R="${REQUIREMENT}" "${HELPER}"
           else
-            echo "::warning::MACOS_NOTARIZATION_TEAM_ID is not set: the agent built here refuses every session helper, so interaction actions answer not_reachable on macOS."
+            echo "::error::MACOS_NOTARIZATION_TEAM_ID is not set while a signing certificate is: the agent built here refuses every session helper, so interaction actions answer not_reachable on macOS. Set the secret to the Team ID of the signing certificate."
+            exit 1
           fi
 
           # Sign dylibs
