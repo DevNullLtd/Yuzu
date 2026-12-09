@@ -396,6 +396,29 @@ TEST_CASE("containers_storage: a parent cycle ends the chain as partial|format_u
     CHECK(missing.calls() == 5);
 }
 
+TEST_CASE("containers_storage: an id that layers.json lists twice keeps its first parent and is partial|format_unsupported [storage]",
+          "[certificates][container_layers]") {
+    // the top layer is listed again with another parent: the first entry (the bottom layer) stands, so the image still
+    // reaches the bottom layer and the repeat is not followed
+    FakeFs f = storage_fixture();
+    const std::string other = hex64(0x77);
+    f.file(std::string{kStorage} + "/overlay-layers/layers.json",
+           "[{\"id\":\"" + kStoreBottom + "\"},{\"id\":\"" + kStoreTop + "\",\"parent\":\"" + kStoreBottom +
+               "\"},{\"id\":\"" + kStoreTop + "\",\"parent\":\"" + other + "\"},{\"id\":\"" + kStoreCtrLayer +
+               "\",\"parent\":\"" + kStoreTop + "\"}]");
+    const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+    CHECK(out.state == "partial");
+    CHECK(out.reason == "format_unsupported");
+    CHECK(by_layer(out, kStoreTop) != nullptr);
+    CHECK(by_layer(out, kStoreBottom) != nullptr); // the first parent of the top layer stands
+    CHECK(by_layer(out, other) == nullptr);        // the repeat's parent is no root
+
+    // the control: the same layers listed once are complete
+    FakeFs once = storage_fixture();
+    const auto clean = cl::resolve_layers(once.fs(), kStorage, cl::StoreKind::containers_storage);
+    CHECK(clean.state == "complete");
+}
+
 TEST_CASE("stop is asked before every call; true ends the resolve with no roots [stop]",
           "[certificates][container_layers]") {
     FakeFs whole = docker_fixture();

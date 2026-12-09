@@ -23,7 +23,8 @@
 // COVERAGE. A store root that is absent is complete with reason `absent` and no roots. A permission refusal on the
 // store root is inaccessible (permission_denied) with no root; on anything below it the store is partial
 // (permission_denied) and the roots resolved from the rest are kept. Metadata that does not parse, holds a malformed
-// entry, a member of the wrong type or names an unreadable layer is partial (format_unsupported); a read that failed
+// entry, a member of the wrong type, an id that layers.json lists twice or names an unreadable layer is partial
+// (format_unsupported); a read that failed
 // is partial (read_failed); a refused owner or link count is partial (owner_or_link_refused) when it is metadata and
 // inaccessible when it is the store root or the layer directory; a bound reached is partial (walk_budget). When
 // several reasons apply, `state` and `reason` hold the first one met and `more` holds every further pair, each once,
@@ -653,7 +654,8 @@ private:
                     note("format_unsupported");
                     continue;
                 }
-                parents[*id] = *parent;
+                if (!parents.emplace(*id, *parent).second) // the first entry of an id stands; the repeat is a gap
+                    note("format_unsupported");
             }
         });
         if (ended() || layered == Got::unusable)
