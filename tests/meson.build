@@ -379,6 +379,7 @@ agent_test_exe = executable(
     'unit/test_dex_win_poll.cpp',
     'unit/test_dex_perf_breach.cpp',
     'unit/test_net_quality_sampler.cpp',
+    'unit/test_clock_offset.cpp',          # heartbeat clock-offset estimator, jump detector, sleep-inclusive clock
     'unit/test_dex_linux_proc.cpp',
     'unit/test_dex_macos_perf.cpp',
     'unit/test_device_load_read.cpp',        # agent core device load reading: test seam, per-signal containment, real read, sysfs battery leg (Linux)
@@ -5412,6 +5413,18 @@ test('agent command-dedup wiring lexical gate (#3668)',
 test('agent kv_store heartbeat tags wiring lexical gate',
   _python3_test,
   args: [files('test_kv_store_heartbeat_tags_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# The clock-offset heartbeat wiring (ADR-0076): the disable flag on all three sites, the step
+# check (flush on any step) at the tag build and before and after the RPC, the per-connection
+# window and its interval-scaled age limit, the send-time reads before the RPC, the sample under
+# the status.ok() guard and the catch-path tag erase. No unit seam in the heartbeat loop (#1492).
+# Carries its own in-memory mutation self-tests. No build required.
+test('agent clock-offset heartbeat wiring lexical gate',
+  _python3_test,
+  args: [files('test_clock_offset_heartbeat_wiring_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )
