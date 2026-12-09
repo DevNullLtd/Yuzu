@@ -9,6 +9,7 @@
 
 #include "certificates_discover.hpp"
 #include "certificates_file_leg.hpp"
+#include "certificates_firmware.hpp"
 #include "certificates_ssh_openpgp.hpp"
 
 #if defined(__APPLE__)
@@ -226,6 +227,12 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
                                   ko::kKeyDirDepth, ko::ssh_machine_dir_admit, true,
                                   mounts ? std::optional<FileLeg>(paced(make_posix_file_leg(std::move(*mounts), ctx.stop), ctx.pace))
                                          : std::nullopt));
+
+    // macOS has no firmware variable read: the two firmware sources and the TPM source each say so.
+    namespace fw = ::yuzu::certificates_firmware;
+    for (Source& s : fw::unsupported_firmware_sources())
+        plan.push_back(std::move(s));
+    plan.push_back(fw::tpm_source());
     return plan;
 }
 

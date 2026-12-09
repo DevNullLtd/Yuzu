@@ -21,6 +21,7 @@
 #include <windows.h>
 
 #include "certificates_file_leg.hpp"
+#include "certificates_firmware.hpp"
 #include "certificates_ssh_openpgp.hpp"
 #include "certificates_win_blob.hpp"
 
@@ -165,6 +166,11 @@ Source ssh_source(const PlatformCtx& ctx) {
 std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     std::vector<Source> plan = store_plan();
     plan.push_back(ssh_source(ctx));
+    // Windows has no firmware variable read: the two firmware sources and the TPM source each say so.
+    namespace fw = ::yuzu::certificates_firmware;
+    for (Source& s : fw::unsupported_firmware_sources())
+        plan.push_back(std::move(s));
+    plan.push_back(fw::tpm_source());
     return plan;
 }
 

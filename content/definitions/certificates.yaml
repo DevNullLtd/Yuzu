@@ -434,9 +434,11 @@ spec:
         displayName: Source Kinds
         description: >
           Optional comma-separated list of the source kinds to read, from machine, user, service,
-          policy, enterprise and trust (a kind the OS has no source for reads nothing and is
-          not an error). Empty reads every source the OS has. A name outside the list is refused
-          with bad_source_kinds.
+          policy, enterprise, trust and firmware (a kind the OS has no source for reads nothing and is
+          not an error; the firmware sources of an OS that cannot read firmware variables are named in
+          coverage rows as unsupported, and so is the TPM source on every OS, so an answer that reads the
+          firmware kind is partial). Empty reads every source the OS has. A name outside the list is
+          refused with bad_source_kinds.
         validation:
           maxLength: 128
       where:
@@ -604,7 +606,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust or file). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
@@ -956,8 +958,8 @@ spec:
         description: >
           Optional comma-separated list of the source kinds to read. The one kind scan has is file, so
           the only values are empty (every source) and file; the kinds of the discover action (machine,
-          user, service, policy, enterprise and trust) are refused here, as file is refused there. A
-          name outside the list is refused with bad_source_kinds.
+          user, service, policy, enterprise, trust and firmware) are refused here, as file is refused
+          there. A name outside the list is refused with bad_source_kinds.
         validation:
           maxLength: 128
       where:
@@ -1147,7 +1149,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust or file). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
@@ -1325,8 +1327,8 @@ spec:
         displayName: Source Kinds
         description: >
           Optional comma-separated list of the source kinds to read: machine, user, service, policy,
-          enterprise and trust (the stores of the discover action), file (the places of the scan action)
-          and disk (the disks and the notes on what is not walked). Empty reads every source. A name
+          enterprise, trust and firmware (the stores and the firmware sources of the discover action), file
+          (the places of the scan action) and disk (the disks and the notes on what is not walked). Empty reads every source. A name
           outside the list is refused with bad_source_kinds; the kind disk is refused by the discover and
           scan actions, as their kinds are not the walk's disk kind.
         validation:
@@ -1497,7 +1499,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, file or disk). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware, file or disk). discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3

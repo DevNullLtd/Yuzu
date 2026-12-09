@@ -13,7 +13,7 @@
  * that read nothing fails the case instead of passing it.
  *
  * MUTATION NOTES (each case FAILS if the named rule is removed):
- *  - kinds: discover accepting `file`, or scan accepting one of discover's six, fails [kinds].
+ *  - kinds: discover accepting `file`, or scan accepting one of discover's seven, fails [kinds].
  *  - admit: a skipped name that is opened, an unsupported name that is read, or a read that ignores the depth
  *    fails [admit].
  *  - integrity: no second read, a second read keyed on size instead of the chunk-call count, or a mismatch that
@@ -259,6 +259,8 @@ TEST_CASE("scan request: source_kinds is a closed vocabulary per action, never a
     // the negatives
     CHECK(request_with({{"source_kinds", "file"}}, cd::kSourceKinds).error == "bad_source_kinds");
     CHECK(request_with({{"source_kinds", "trust"}}, cd::kScanSourceKinds).error == "bad_source_kinds");
+    CHECK(request_with({{"source_kinds", "firmware"}}, cd::kScanSourceKinds).error == "bad_source_kinds"); // scan reads no firmware
+    CHECK(request_with({{"source_kinds", "firmware"}}, cd::kSourceKinds).error.empty());
     CHECK(request_with({{"source_kinds", "file,machine"}}, cd::kScanSourceKinds).error == "bad_source_kinds");
 }
 

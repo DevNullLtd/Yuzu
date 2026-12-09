@@ -331,7 +331,7 @@ The field, property and column keys a `field`, `prop` or `occ` row carries and a
 | `p11kit.distrust_after.server` | time | `prop` row | p11-kit: server distrust-after |
 | `p11kit.distrust_after.email` | time | `prop` row | p11-kit: e-mail distrust-after |
 | `p11kit.label` | text | `prop` row | p11-kit label |
-| `occ.source_kind` | text | `occ` column | machine, user, service, policy, enterprise, trust, file or disk |
+| `occ.source_kind` | text | `occ` column | machine, user, service, policy, enterprise, trust, firmware, file or disk |
 | `occ.source_id` | text | `occ` column | the source's id |
 | `occ.store_id` | text | `occ` column | canonical store id |
 | `occ.store_or_path` | text | `occ` column | store name or file path |

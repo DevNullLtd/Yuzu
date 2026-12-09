@@ -1,16 +1,21 @@
 // certificates_discover_linux.cpp -- the Linux shell of the certificates `discover` action (ADR-3010): the
 // plan of trust roots and p11-kit source directories, each a walk source over the shared ordered walker and the
-// bounded content reader. The loop, the walk, the parsers and the cursor are in certificates_discover.hpp.
+// bounded content reader, then the firmware sources (the UEFI Secure Boot variables and the shim's MOK lists, read
+// through agent core's bounded read of one variable) and the TPM source, which says it is not read. The loop, the
+// walk, the parsers and the cursor are in certificates_discover.hpp.
 
 #include "certificates_discover.hpp"
 
 #if defined(__linux__)
 
 #include "certificates_file_leg.hpp"
+#include "certificates_firmware.hpp"
 #include "certificates_ssh_openpgp.hpp"
 
 #include <network_fstype.hpp>
 #include <posix_secure_read.hpp>
+
+#include <yuzu/agent/efi_variable_read.hpp>
 
 #include <array>
 
@@ -45,6 +50,48 @@ constexpr std::array<std::string_view, 4> kP11KitRoots = {
 };
 
 constexpr std::size_t kMountTableCap = 16u * 1024 * 1024;
+
+namespace fw = ::yuzu::certificates_firmware;
+
+/// The plugin's variable name for agent core's: the one enum is the other's copy, mapped here by name so a variable added
+/// to one and not the other is a compile warning, never a silent shift.
+yuzu::agent::EfiVariable agent_variable(fw::EfiVar var) {
+    switch (var) {
+    case fw::EfiVar::pk: return yuzu::agent::EfiVariable::pk;
+    case fw::EfiVar::kek: return yuzu::agent::EfiVariable::kek;
+    case fw::EfiVar::db: return yuzu::agent::EfiVariable::db;
+    case fw::EfiVar::dbx: return yuzu::agent::EfiVariable::dbx;
+    case fw::EfiVar::mok_list: return yuzu::agent::EfiVariable::mok_list;
+    case fw::EfiVar::mok_list_x: return yuzu::agent::EfiVariable::mok_list_x;
+    }
+    return yuzu::agent::EfiVariable::pk; // unreachable: the switch names every variable
+}
+
+/// What agent core answered, as the firmware sources take it. An answer this switch does not name is `timed_out`, the
+/// fail-closed status: never an empty success.
+fw::EfiStatus plugin_status(yuzu::agent::EfiReadStatus status) {
+    switch (status) {
+    case yuzu::agent::EfiReadStatus::ok: return fw::EfiStatus::ok;
+    case yuzu::agent::EfiReadStatus::absent: return fw::EfiStatus::absent;
+    case yuzu::agent::EfiReadStatus::permission_denied: return fw::EfiStatus::permission_denied;
+    case yuzu::agent::EfiReadStatus::too_large: return fw::EfiStatus::too_large;
+    case yuzu::agent::EfiReadStatus::not_efivarfs: return fw::EfiStatus::not_efivarfs;
+    case yuzu::agent::EfiReadStatus::timed_out: return fw::EfiStatus::timed_out;
+    case yuzu::agent::EfiReadStatus::unsupported: return fw::EfiStatus::unsupported;
+    case yuzu::agent::EfiReadStatus::io_error: return fw::EfiStatus::io_error;
+    }
+    return fw::EfiStatus::timed_out;
+}
+
+/// One firmware variable, through the only read of one there is: agent core's, which runs the open and the read on a
+/// worker behind its own deadline. The plugin opens no firmware path itself.
+fw::EfiRead read_variable(fw::EfiVar var) {
+    yuzu::agent::EfiVariableRead got = yuzu::agent::read_efi_variable(agent_variable(var), yuzu::agent::kEfiVariableDeadline);
+    fw::EfiRead out;
+    out.status = plugin_status(got.status);
+    out.data = std::move(got.data);
+    return out;
+}
 
 } // namespace
 
@@ -97,6 +144,12 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     add_keys(std::string("linux:") + "ssh:" + std::string(ko::kLinuxSshRoot), "machine", ko::kLinuxSshRoot, ko::ssh_machine_dir_admit, true);
     for (const auto root : ko::kLinuxKeyringRoots)
         add_keys(std::string("linux:") + "openpgp:" + std::string(root), "trust", root, ko::keyring_dir_admit, false);
+
+    // The firmware: the Secure Boot variables and the shim's MOK lists, then the TPM endorsement certificate, which is
+    // not read on any OS (its source says so).
+    for (Source& s : fw::firmware_sources(read_variable))
+        plan.push_back(std::move(s));
+    plan.push_back(fw::tpm_source());
     return plan;
 }
 

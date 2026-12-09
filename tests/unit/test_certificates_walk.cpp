@@ -29,6 +29,7 @@
 #include "fs_walk_fixture_tree.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <future>
@@ -340,18 +341,26 @@ std::size_t rows_of_kind(const std::vector<Answer>& answers, std::string_view ki
 
 // ---- vocabulary ----
 
-TEST_CASE("walk kinds: the walk's vocabulary is discover's six, file and disk; the other actions refuse disk",
+TEST_CASE("walk kinds: the walk's vocabulary is discover's seven, file and disk; the other actions refuse disk",
           "[certificates_walk][kinds]") {
     std::vector<std::string_view> expected(cd::kSourceKinds.begin(), cd::kSourceKinds.end());
     expected.insert(expected.end(), cd::kScanSourceKinds.begin(), cd::kScanSourceKinds.end());
     expected.push_back("disk");
     CHECK(std::ranges::equal(cw::kWalkSourceKinds, expected));
+    // spelled out, so the two lists cannot both drift: firmware is discover's last kind and comes before file and disk
+    constexpr std::array<std::string_view, 9> kNine = {"machine", "user", "service", "policy", "enterprise",
+                                                       "trust",   "firmware", "file", "disk"};
+    CHECK(std::ranges::equal(cw::kWalkSourceKinds, kNine));
 
     CHECK(request_of({{"source_kinds", "disk"}}).error.empty());
     CHECK(request_of({{"source_kinds", "machine,file,disk"}}).error.empty());
+    CHECK(request_of({{"source_kinds", "firmware"}}).error.empty());
+    CHECK(request_of({{"source_kinds", "firmware,file,disk"}}).error.empty());
+    CHECK(request_of({{"source_kinds", "firmware"}}, cd::kSourceKinds).error.empty()); // discover reads it too
     CHECK(request_of({{"source_kinds", "dsik"}}).error == "bad_source_kinds"); // a typo is never an empty answer
     CHECK(request_of({{"source_kinds", "disk"}}, cd::kSourceKinds).error == "bad_source_kinds");
     CHECK(request_of({{"source_kinds", "disk"}}, cd::kScanSourceKinds).error == "bad_source_kinds");
+    CHECK(request_of({{"source_kinds", "firmware"}}, cd::kScanSourceKinds).error == "bad_source_kinds"); // scan has only file
 }
 
 // ---- the plan of the disks ----
