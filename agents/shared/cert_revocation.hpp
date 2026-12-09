@@ -58,11 +58,6 @@ inline constexpr std::string_view kOidOcspBasic = "1.3.6.1.5.5.7.48.1.1";
     return t && t->is_universal(tag) && !t->constructed;
 }
 
-/// A constructed universal SEQUENCE.
-[[nodiscard]] inline bool is_sequence(const std::optional<d::Tlv>& t) noexcept {
-    return t && t->is_universal(d::kSequence) && t->constructed;
-}
-
 /// An explicitly tagged `[tag]` wrapper.
 [[nodiscard]] inline bool is_explicit(const std::optional<d::Tlv>& t, std::uint32_t tag) noexcept {
     return t && t->is(d::kContext, tag) && t->constructed;

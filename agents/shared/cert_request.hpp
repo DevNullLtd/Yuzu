@@ -64,10 +64,6 @@ struct SignedParts {
     AlgId sig_alg;
 };
 
-[[nodiscard]] inline bool is_sequence(const std::optional<d::Tlv>& t) {
-    return t && t->is_universal(d::kSequence) && t->constructed;
-}
-
 [[nodiscard]] inline std::optional<SignedParts> signed_parts(std::span<const unsigned char> b) {
     const auto top = frame(b);
     if (!top)
