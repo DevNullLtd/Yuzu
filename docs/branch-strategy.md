@@ -429,7 +429,10 @@ The sequence, as practised:
 Two variants also occur. A fix that was *first* merged to `dev` and then needed on `main` is
 cherry-picked onto a branch off `main` (#5311 `hotfix/5298-line-cap-truncation-main`, #6245
 `fix/nightly-flakes-main-backport` — both say so in their titles); its fragment then exists on
-both branches — see §3.5 step 1 for what to do about that. And
+both branches — see §3.5 step 1 for what to do about that. The most recent instances, after
+0.16.0, are #9478 and #9460 (4 and 5 December): `cherry-pick -x` copies of #9477 and #9453 on
+`dev`, each approved by a reviewer other than its author, test-only and so with no fragment,
+and both already on `dev` by 9 December, when `main` was found to be wholly contained in `dev`. And
 fixes to the release machinery itself (`release.yml`, `pre-release.yml`, packaging) go straight
 to `main`, because that is the only branch a release runs from; they are the majority of
 hotfixes.
