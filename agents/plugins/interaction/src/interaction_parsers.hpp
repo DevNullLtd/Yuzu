@@ -4,8 +4,9 @@
  * interaction_parsers.hpp — pure parse helpers for the interaction plugin:
  * decoding the sentinel-wrapped `osascript` output of a try/on-error
  * `display dialog` (macOS message_box) into a structured dialog outcome,
- * plus the POSIX zenity and Windows PowerShell dialog-capture exit-code/
- * runner-state classification used by the input/survey legs on every OS.
+ * the POSIX zenity dialog-capture exit-code/runner-state classification used
+ * by the input/survey legs, the Windows notification's answer, and the
+ * do-not-disturb rule every OS shares.
  *
  * Header-only and OS-free so the parsing is unit-tested on every host
  * (test_interaction_parsers.cpp — the licensing_parsers.hpp pattern); the
@@ -21,9 +22,12 @@
  * "user canceled", decodes to `cancel`; every other error is not_reachable.
  */
 
+#include <charconv>
+#include <cstdint>
 #include <format>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace yuzu::interaction {
@@ -141,32 +145,43 @@ enum class PosixCaptureOutcome { runner_failure, cancelled, real_output };
     return PosixCaptureOutcome::real_output;
 }
 
-/// The (output line, return code, is_failure) decision for the Windows
-/// input/survey PowerShell dialog legs, extracted here so it is
-/// unit-testable without a subprocess (the classify_input_capture pattern).
-/// Consolidates the three checks these sites must run, in order, before ever
-/// parsing PowerShell's stdout as a real dialog outcome: did the process
-/// launch at all (tool_ran), did it hit the deadline (timed_out), and --
-/// the gap this closes -- did it exit non-zero (a ShowDialog()/InputBox()
-/// exception under a non-interactive session, whose error text never
-/// reaches output since merge_stderr defaults false). Any of the three is a
-/// genuine runner/tool failure, never a fabricated cancel or an
-/// empty-but-"successful" response.
-struct WindowsDialogDecision {
+/// What the Windows notification leg answers, from whether the shell accepted the icon: an icon
+/// that was never added shows nothing, so it is never reported as shown.
+struct NotifyDecision {
     std::string output_line;
     int rc = 0;
-    bool is_failure = false;
+    bool unavailable = false; ///< also report the typed status UNAVAILABLE
 };
 
-[[nodiscard]] inline WindowsDialogDecision classify_windows_dialog_capture(
-    bool tool_ran, bool timed_out, int exit_code) {
-    if (!tool_ran)
-        return {"status|error|failed to launch PowerShell", 1, true};
-    if (timed_out)
-        return {"status|unavailable|PowerShell dialog timed out", 1, true};
-    if (exit_code != 0)
-        return {"status|unavailable|PowerShell dialog exited with an error", 1, true};
-    return {{}, 0, false};
+[[nodiscard]] inline NotifyDecision classify_notify_add(bool added) {
+    if (added)
+        return {"status|ok", 0, false};
+    return {"status|error|notification could not be shown", 1, true};
+}
+
+/// The one storage key that holds do-not-disturb: the flag and its expiry in a single value.
+inline constexpr char kDndStateKey[] = "dnd_state";
+
+/// The value stored under kDndStateKey: "false", or "true <expires_at>" with `expires_at` in
+/// decimal epoch seconds, 0 meaning no end.
+[[nodiscard]] inline std::string dnd_state_value(bool enabled, std::int64_t expires_at) {
+    return enabled ? std::format("true {}", expires_at) : std::string{"false"};
+}
+
+/// Whether do-not-disturb is on, from the stored value and the time in seconds since the epoch.
+/// Read from storage on every call, so a toggle made in the daemon reaches a running helper.
+/// On only for a value dnd_state_value writes with `enabled` true: "true " and a complete decimal
+/// number. An expiry of 0 or less means no end. Nothing stored, "false" and any other text are off.
+[[nodiscard]] inline bool dnd_active(std::string_view state, std::int64_t now) {
+    constexpr std::string_view kOn = "true ";
+    if (!state.starts_with(kOn))
+        return false;
+    const auto rest = state.substr(kOn.size());
+    std::int64_t expires = 0;
+    const auto [end, ec] = std::from_chars(rest.data(), rest.data() + rest.size(), expires);
+    if (ec != std::errc{} || end != rest.data() + rest.size())
+        return false;
+    return expires <= 0 || now < expires;
 }
 
 } // namespace yuzu::interaction

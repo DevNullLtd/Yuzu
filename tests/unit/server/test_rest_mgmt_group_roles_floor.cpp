@@ -196,7 +196,6 @@ struct GroupRolesHarness {
                             /*approval_manager=*/nullptr,
                             /*tag_store=*/nullptr,
                             /*audit_store=*/nullptr,
-                            /*service_group_fn=*/{},
                             /*tag_push_fn=*/{},
                             /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr,
@@ -1492,13 +1491,15 @@ TEST_CASE("mgmt_group_error: every std::unexpected literal in management_group_s
                        "or name it in this test");
         }
     }
-    // The file holds 47 literals today (28 faults, 15 validation occurrences of 10 distinct
-    // messages, 4 read-path). Minimum floors equal to those counts, so a change in literal shape
-    // cannot silently shrink what the scan sees. Messages RbacStore::validate_assignment returns
-    // through `v.error()` are not literals in this file and are outside the scan.
-    CHECK(seen >= 47);
-    CHECK(faults >= 28);
-    CHECK(validations >= 15);
+    // The file holds 52 literals today (31 faults, 17 validation occurrences of 10 distinct
+    // messages, 4 read-path; #8703 folded remove_member's "pool acquire timed out" into its one
+    // "remove_member failed: " literal, so one fault literal fewer than before), counted with this test's own pattern. Minimum floors equal to those
+    // counts, so a change in literal shape cannot silently shrink what the scan sees. Messages
+    // RbacStore::validate_assignment returns through `v.error()` are not literals in this file
+    // and are outside the scan.
+    CHECK(seen >= 52);
+    CHECK(faults >= 31);
+    CHECK(validations >= 17);
     CHECK(reads >= 4);
 }
 

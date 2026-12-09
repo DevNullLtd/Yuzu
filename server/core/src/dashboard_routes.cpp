@@ -7,6 +7,7 @@
 #include "scope_attribute_guard.hpp" // E-1: unknown-attribute refusal for expression sends
 #include "mcp_input_bounds.hpp"    // kExecInstrScopeMaxLen
 #include "dispatch_target_shape.hpp" // kBroadcastScope (#2500), kReasonDestructiveUntargeted
+#include "dispatch_zero_reach.hpp" // zero_reach_denial: the class of a chokepoint refusal (#9475)
 #include "forensics_read_audit.hpp" // #4990: response.forensics.read
 #include "rest_audit.hpp" // detail::try_persist_audit / emit_behavioral_audit (#3619)
 #include "rest_a4_envelope_http.hpp" // detail::a4_error, make_correlation_id (#4027 REST twin)
@@ -223,6 +224,24 @@ static std::string not_permitted_result_span(const std::string& token) {
                        ". The dispatch chokepoint refused this command for you; nothing was "
                        "sent.") +
            "</span>";
+}
+
+/// The result-context span for ANY chokepoint refusal of the execute console, by the refusal's
+/// class (ADR-3011, GOV-B1, closes #9475): a permission refusal is the
+/// `not_permitted_result_span` above; a caller mistake (a secret reference that is not configured)
+/// or a server fault (a secret that could not be read) says what it is, with the shared remediation,
+/// never "Not permitted". `plugin` and `action` are the operator's own text, so the message is
+/// escaped; the token is the closed `to_string(DispatchDenialReason)` set.
+static std::string denial_result_span(const detail::DispatchDenial& denial,
+                                      const std::string& plugin, const std::string& action) {
+    const std::string token(detail::to_string(denial.reason));
+    if (zero_reach_denial(denial.reason).cls == DispatchDenialClass::kPermissionDenied)
+        return not_permitted_result_span(token);
+    const auto text =
+        describe_dispatch_denial(denial.reason, plugin, action, denial, DenialSurface::kRest);
+    return "<span id=\"result-context\" hx-swap-oob=\"true\""
+           " class=\"result-context is-error\" data-reason=\"" + token + "\">" +
+           html_escape(text.message + ". " + text.remediation + " Nothing was sent.") + "</span>";
 }
 
 /// The toast when create_group itself fails (a store error, or a same-name group created
@@ -451,7 +470,8 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
             "Operator-triggered echo.status scans dispatched by result (success / "
             "rate_limited / no_visible_agents / no_connected_agents / denied, or the "
             "chokepoint's refusal reason when the dispatch itself was refused: unclassified / "
-            "ambiguous / anonymous_operator / forbidden / approval_required / kill_switched).",
+            "ambiguous / anonymous_operator / forbidden / approval_required / kill_switched / "
+            "secret_not_configured / secret_unavailable).",
             "counter");
         // yuzu_echo_source_reenable_total / yuzu_echo_source_purge_total: described and every
         // {result, surface} series created at 0 by the shared Echo action rules. This one call
@@ -1778,17 +1798,20 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                      dispatch_fn_(plugin, action, agent_ids, scope_expr, inline_params, caller);
                  auto& command_id = dispatch_outcome.command_id;
                  auto& sent = dispatch_outcome.sent;
-                 // #7114: a chokepoint refusal is a permission-class fact, never "no agents
-                 // connected". This console runs no pre-send dry run, so a non-admin
-                 // Execution:Execute holder running an AdminOrApproval pair lands here every
-                 // time, not only on a race. The token is a closed constexpr set, safe in markup.
+                 // #7114: a chokepoint refusal is never "no agents connected". This console runs
+                 // no pre-send dry run, so a non-admin Execution:Execute holder running an
+                 // AdminOrApproval pair lands here every time, not only on a race. A permission
+                 // refusal reads "Not permitted"; a secret refusal (ADR-3011: an unknown
+                 // reference, a store that could not be read) says what it is (#9475). The token
+                 // is a closed constexpr set, safe in markup.
                  if (dispatch_outcome.denied) {
                      const std::string token(detail::to_string(dispatch_outcome.denied->reason));
                      audit_or_flag(req, res, "command.dispatch", "failure", "command", command_id,
                                    "reason=dispatch_denied dispatch_reason=" + token + " " +
                                        onbehalf::sanitize_for_log(plugin, 128) + ":" +
                                        onbehalf::sanitize_for_log(action, 128) + cid_token);
-                     res.set_content(not_permitted_result_span(token), "text/html; charset=utf-8");
+                     res.set_content(denial_result_span(*dispatch_outcome.denied, plugin, action),
+                                     "text/html; charset=utf-8");
                      return;
                  }
                  if (sent == 0) {

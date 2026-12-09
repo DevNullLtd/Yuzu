@@ -36,12 +36,14 @@
 #include "oidc_principal.hpp"
 #include "oidc_provider.hpp"
 #include "runtime_config_store.hpp"
+#include "secure_random.hpp"
 #include "session_store.hpp"
 #include "tag_store.hpp"
 #include "test_auth_db_pg_helper.hpp"
 #include "test_auth_db_rbac_pg_template.hpp" // clone already carries the rbac_store schema
 #include "test_principal_lock_gate.hpp"
 #include "test_route_sink.hpp"
+#include "test_token_issuance_fault.hpp"
 #include "update_registry.hpp"
 #include "../test_helpers.hpp"
 #include <yuzu/metrics.hpp>
@@ -54,6 +56,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <httplib.h>
+
+#include <ctime>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -303,6 +307,9 @@ struct SettingsAdr2001Harness {
     std::unique_ptr<oidc::OidcProvider> oidc_provider; // empty
     std::unique_ptr<ScimStore> scim_store;
     std::unique_ptr<ApiTokenStore> token_store;
+    // Wired only on request (`SettingsAdr2001Harness{true}`): the HTMX token-create arms audit
+    // straight into the AuditStore, not through audit_fn, so a case that reads those rows needs one.
+    std::unique_ptr<AuditStore> audit_store;
     SettingsRoutes routes;
     yuzu::server::test::TestRouteSink sink;
     // #4966: wired so the last-Administrator refusal counter is observable.
@@ -325,6 +332,12 @@ struct SettingsAdr2001Harness {
     bool attempt_audit_ok{true};
     bool outcome_audit_ok{true}; // the post-change success row (bool hook)
     std::string session_source{"api_token"};
+    // Token issuance hardening: a token-authenticated session carries the calling token's own id,
+    // and the store re-reads that row before it mints. `use_live_bearer()` mints a real bearer for
+    // the session principal and points the session at it; `bearer_rows` is how many rows that adds
+    // to the store (so a count assertion states "the minted ones" as size() - bearer_rows).
+    std::string session_api_token_id;
+    std::size_t bearer_rows{0};
     // The MFA step-up gate: records every action label it is asked about and, while
     // `step_up_refuse` is set, refuses like a session without fresh MFA proof.
     bool step_up_refuse{false};
@@ -339,13 +352,25 @@ struct SettingsAdr2001Harness {
     SettingsAdr2001Harness(const SettingsAdr2001Harness&) = delete;
     SettingsAdr2001Harness& operator=(const SettingsAdr2001Harness&) = delete;
 
+    void use_live_bearer() {
+        const auto exp = static_cast<int64_t>(std::time(nullptr)) + 3600;
+        REQUIRE(token_store->create_token("session-bearer", session_user, exp).has_value());
+        const auto rows = token_store->list_tokens(session_user);
+        REQUIRE(rows.has_value());
+        for (const auto& t : *rows)
+            if (t.name == "session-bearer")
+                session_api_token_id = t.token_id;
+        REQUIRE_FALSE(session_api_token_id.empty());
+        bearer_rows = 1;
+    }
+
     void use_session_store() {
         session_store = std::make_unique<yuzu::server::SessionStore>(auth_db.pool());
         REQUIRE(session_store->is_open());
         auth_mgr.set_session_store(session_store.get());
     }
 
-    SettingsAdr2001Harness() {
+    explicit SettingsAdr2001Harness(bool with_audit_store = false) {
         auth_mgr.set_auth_db(auth_db.get());
         rbac_guard = std::make_unique<yuzu::server::RbacStore>(auth_db.pool());
         REQUIRE(rbac_guard->is_open());
@@ -358,6 +383,10 @@ struct SettingsAdr2001Harness {
         token_store = std::make_unique<ApiTokenStore>(auth_db.pool());
         REQUIRE(token_store->is_open());
         routes.set_scim_store(scim_store.get());
+        if (with_audit_store) {
+            audit_store = std::make_unique<AuditStore>(auth_db.pool());
+            REQUIRE(audit_store->is_open());
+        }
 
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response&) -> std::optional<auth::Session> {
@@ -367,6 +396,7 @@ struct SettingsAdr2001Harness {
             s.username = session_user;
             s.role = session_role;
             s.auth_source = session_source;
+            s.api_token_id = session_api_token_id;
             return s;
         };
         auto admin_fn = [this](const httplib::Request&, httplib::Response& res) {
@@ -421,8 +451,7 @@ struct SettingsAdr2001Harness {
                                /*mgmt_group_store=*/nullptr,
                                /*tag_store=*/nullptr,
                                /*update_registry=*/nullptr,
-                               /*runtime_config_store=*/nullptr,
-                               /*audit_store=*/nullptr,
+                               /*runtime_config_store=*/nullptr, audit_store.get(),
                                /*gateway_enabled=*/false, gateway_count_fn, agents_json_fn,
                                oidc_mu, oidc_provider, &metrics, step_up_fn, audit_read_fn);
     }
@@ -1346,19 +1375,135 @@ TEST_CASE("SettingsRoutes POST api-tokens: a malformed or negative ttl_hours min
     }
 }
 
+// ── Token issuance hardening: the refusal arms of the dashboard create form ──
+// htmx 2 drops 4xx/5xx responses for #api-token-section, so every arm answers HTTP 200 with the
+// `feedback-error` fragment (what the operator sees); the machine-visible signal is the audit row
+// (written straight to the AuditStore, not through audit_fn) and, for a retryable fault, Retry-After.
+TEST_CASE("SettingsRoutes POST api-tokens: an issuance refusal or a store fault renders the error "
+          "fragment with HTTP 200; the audit row and Retry-After carry the signal",
+          "[pg][settings][api_tokens][issuance][audit]") {
+    constexpr const char* kFormCt = "application/x-www-form-urlencoded";
+    SettingsAdr2001Harness h{/*with_audit_store=*/true};
+    h.session_source = "local"; // a cookie session: interactive, no bearer to recheck
+    auto post = [&] { return h.sink.Post("/api/settings/api-tokens", "name=t1&ttl_hours=24", kFormCt); };
+    auto create_rows = [&] {
+        AuditQuery q;
+        q.action = "api_token.create";
+        auto rows = h.audit_store->query(q);
+        REQUIRE(rows.has_value());
+        return *rows;
+    };
+    auto minted = [&] {
+        const auto listed = h.token_store->list_tokens();
+        REQUIRE(listed.has_value());
+        return listed->size();
+    };
+
+    SECTION("a gate refusal: 200, the fixed refusal text, no Retry-After, denied/issuance_refused") {
+        h.token_store->set_issuance_gate(
+            [](const std::string&) { return IssuanceVerdict::kRefused; });
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->body.find("feedback-error") != std::string::npos);
+        CHECK(res->body.find(kIssuanceRefusedMsg) != std::string::npos);
+        CHECK(res->get_header_value("Retry-After").empty());
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "denied");
+        CHECK(rows[0].detail == "issuance_refused");
+        CHECK(minted() == 0);
+    }
+    SECTION("a gate that cannot decide: 200, a retry hint, Retry-After: 2, failure/store_unavailable") {
+        h.token_store->set_issuance_gate(
+            [](const std::string&) { return IssuanceVerdict::kUnavailable; });
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->body.find("feedback-error") != std::string::npos);
+        CHECK(res->body.find("Token store unavailable, please retry.") != std::string::npos);
+        CHECK(res->get_header_value("Retry-After") == "2");
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "failure");
+        CHECK(rows[0].detail == "store_unavailable");
+        CHECK(minted() == 0);
+    }
+    SECTION("the store's INSERT is rejected with a permanent SQLSTATE: 200, the fixed rejection "
+            "text, no Retry-After, failure/store_rejected, never the database's own text") {
+        std::string body;
+        {
+            yuzu::test::IssuanceStoreFault fault{h.auth_db.dsn()};
+            auto res = post();
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            CHECK(res->get_header_value("Retry-After").empty());
+            CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+            body = res->body;
+        }
+        CHECK(body.find("feedback-error") != std::string::npos);
+        CHECK(body.find("token store rejected the request") != std::string::npos);
+        CHECK(body.find("lifetime_origin_at") == std::string::npos);
+        CHECK(body.find("column") == std::string::npos);
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "failure");
+        CHECK(rows[0].detail == "store_rejected"); // exactly: no appended store text
+        CHECK(h.token_store->issuance_store_unavailable() == 1);
+        CHECK(minted() == 0); // the column is restored above, so the read-back works
+    }
+    SECTION("the store's INSERT fails with a transient SQLSTATE: 200, the retry text, "
+            "Retry-After: 2, failure/store_unavailable, never store_rejected") {
+        std::string body;
+        {
+            yuzu::test::IssuanceTransientInsertFault fault{h.auth_db.dsn()};
+            auto res = post();
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            CHECK(res->get_header_value("Retry-After") == "2");
+            CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+            body = res->body;
+        }
+        CHECK(body.find("feedback-error") != std::string::npos);
+        CHECK(body.find("Token store unavailable, please retry.") != std::string::npos);
+        CHECK(body.find("yuzu_test") == std::string::npos);
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "failure");
+        CHECK(rows[0].detail == "store_unavailable");
+        CHECK(minted() == 0);
+    }
+    SECTION("a CSPRNG failure: 200, the entropy text, Retry-After: 5, a csprng_unavailable audit row") {
+        yuzu::server::test_hooks::force_next_failure_for_this_thread();
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->body.find("feedback-error") != std::string::npos);
+        CHECK(res->body.find("CSPRNG unavailable") != std::string::npos);
+        CHECK(res->get_header_value("Retry-After") == "5");
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "failure");
+        CHECK(rows[0].detail.find("csprng_unavailable") != std::string::npos);
+        CHECK(minted() == 0);
+    }
+}
+
 TEST_CASE("SettingsRoutes POST api-tokens: an empty or literal-zero ttl_hours still mints a token",
           "[pg][settings][api_tokens][numeric_params]") {
     constexpr const char* kFormCt = "application/x-www-form-urlencoded";
     for (const char* body : {"name=t1", "name=t1&ttl_hours=", "name=t1&ttl_hours=0",
                              "name=t1&ttl_hours=-0", "name=t1&ttl_hours=24"}) {
         SettingsAdr2001Harness h;
+        h.use_live_bearer();
         INFO(body);
         auto res = h.sink.Post("/api/settings/api-tokens", body, kFormCt);
         REQUIRE(res);
         CHECK(res->body.find("Invalid TTL value") == std::string::npos);
         const auto listed = h.token_store->list_tokens();
         REQUIRE(listed.has_value());
-        CHECK(listed->size() == 1);
+        CHECK(listed->size() == 1 + h.bearer_rows);
     }
 }
 
@@ -1885,6 +2030,7 @@ TEST_CASE("SettingsRoutes POST api-tokens: a refused MFA step-up mints nothing",
           "[pg][settings][api_tokens][step_up]") {
     constexpr const char* kFormCt = "application/x-www-form-urlencoded";
     SettingsAdr2001Harness h;
+    h.use_live_bearer();
     h.step_up_refuse = true;
 
     auto res = h.sink.Post("/api/settings/api-tokens", "name=t1&ttl_hours=24", kFormCt);
@@ -1896,7 +2042,7 @@ TEST_CASE("SettingsRoutes POST api-tokens: a refused MFA step-up mints nothing",
     CHECK(h.step_up_labels[0] == "POST /api/settings/api-tokens");
     const auto listed = h.token_store->list_tokens();
     REQUIRE(listed.has_value());
-    CHECK(listed->empty());
+    CHECK(listed->size() == h.bearer_rows); // only the session's own bearer: nothing minted
 
     h.step_up_refuse = false;
     auto ok = h.sink.Post("/api/settings/api-tokens", "name=t1&ttl_hours=24", kFormCt);
@@ -1904,7 +2050,7 @@ TEST_CASE("SettingsRoutes POST api-tokens: a refused MFA step-up mints nothing",
     CHECK(ok->status == 200);
     const auto after = h.token_store->list_tokens();
     REQUIRE(after.has_value());
-    CHECK(after->size() == 1);
+    CHECK(after->size() == 1 + h.bearer_rows);
 }
 
 TEST_CASE("SettingsRoutes DELETE api-tokens: a refused MFA step-up revokes nothing",
@@ -2006,13 +2152,14 @@ TEST_CASE("SettingsRoutes POST api-tokens: an MCP tier without a usable TTL is a
         CHECK(listed->empty());
     }
     SettingsAdr2001Harness h;
+    h.use_live_bearer();
     auto ok = h.sink.Post("/api/settings/api-tokens", "name=t1&mcp_tier=operator&ttl_hours=2160",
                           kFormCt);
     REQUIRE(ok);
     CHECK(ok->status == 200);
     const auto listed = h.token_store->list_tokens();
     REQUIRE(listed.has_value());
-    CHECK(listed->size() == 1);
+    CHECK(listed->size() == 1 + h.bearer_rows);
 }
 
 // With no token store behind the routes, both token mutations answer 503 with an A4 envelope and an
@@ -2335,12 +2482,13 @@ TEST_CASE("SettingsRoutes users and API tokens: the PG-backed re-renders are no-
         check_private_no_store(*res);
     }
     SECTION("POST /api/settings/api-tokens: the response carries the raw token once") {
+        h.use_live_bearer();
         auto res = h.sink.Post("/api/settings/api-tokens", "name=t1&ttl_hours=24", kFormCt);
         REQUIRE(res);
         REQUIRE(res->status == 200);
         const auto listed = h.token_store->list_tokens();
         REQUIRE(listed.has_value());
-        REQUIRE(listed->size() == 1); // it minted, so the body is the reveal, not a refusal
+        REQUIRE(listed->size() == 1 + h.bearer_rows); // it minted: the body is the reveal
         check_private_no_store(*res);
     }
     SECTION("DELETE /api/settings/api-tokens/{id}: revoked") {

@@ -205,6 +205,9 @@ was undone at +481 s in each run; route row routable again after the undo: 2.9, 
    servers as the stated production topology and says the one-connection premise 'no longer holds as a default'
    (#5648, #5649), but the shipped default and guidance are unchanged, so this rig measures the shipped
    one-endpoint shape. Holders mix per gateway, not per agent, which is not the §7g topology.
+   *Added 2026-12-07, after this record (#5649): the probe script can now also run the two-endpoint shape
+   (`up --upstream pair`, with the `converge` and `settletime` subcommands; see the script's header). Nothing in
+   this record was re-measured, and every statement above still describes the one-endpoint run only.*
 4. **The route row re-armed after the undo in all three runs, and the holder can change.** [measured] The route row was routable again 1-4 s after the undo (rows sampled every 1.4 s). The
    first id-arm dispatch probe after the undo (+0.4 s) was refused through the non-holder in all three runs and
    the next (+5.6-5.7 s) delivered, so id-arm dispatch through the non-holder was back within about 5.6 s at 20

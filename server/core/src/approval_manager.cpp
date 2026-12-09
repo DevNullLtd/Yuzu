@@ -182,6 +182,8 @@ const char* to_string(ApprovalOrigin origin) {
         return "mcp";
     case ApprovalOrigin::kGuardianDeploy:
         return "guardian_deploy";
+    case ApprovalOrigin::kFileSearchJob:
+        return "file_search_job";
     case ApprovalOrigin::kUnspecified:
     case ApprovalOrigin::kUnrecognised:
         // Neither is written as a surface. kUnrecognised only ever comes OUT of
@@ -207,6 +209,8 @@ ApprovalOrigin approval_origin_from_string(std::string_view text) {
         return ApprovalOrigin::kMcp;
     if (text == "guardian_deploy")
         return ApprovalOrigin::kGuardianDeploy;
+    if (text == "file_search_job")
+        return ApprovalOrigin::kFileSearchJob;
     // Empty is an UNDECLARED MINT. Since #2442's closing half, no production
     // caller writes it any more — the MCP mint now declares kMcp, and
     // `submit()`'s `origin` parameter is no longer defaulted — so this arm now
@@ -272,6 +276,7 @@ static bool names_concrete_surface(ApprovalOrigin origin) {
     case ApprovalOrigin::kSchedule:
     case ApprovalOrigin::kMcp:
     case ApprovalOrigin::kGuardianDeploy:
+    case ApprovalOrigin::kFileSearchJob:
         return true;
     case ApprovalOrigin::kUnrecognised:
     case ApprovalOrigin::kUnspecified:
@@ -308,6 +313,7 @@ bool requires_bound_request(ApprovalOrigin origin) {
     case ApprovalOrigin::kInstruction:
     case ApprovalOrigin::kSchedule:
     case ApprovalOrigin::kMcp:
+    case ApprovalOrigin::kFileSearchJob:
     case ApprovalOrigin::kUnspecified:
     case ApprovalOrigin::kUnrecognised:
         return false;
@@ -1270,12 +1276,13 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
     // DOES take the transient arm ("retry this call unchanged") if this
     // `kStoreError` ever reaches `approval_store_error_body` — and that's
     // misleading, since these are caller/argument errors, not conditions
-    // that clear on their own. Harmless today: the MCP recall (the sole
-    // production caller) pre-validates a non-empty `supplied_id` before
-    // calling, and `consumed_by` is the session's own username, never empty
-    // for an authenticated caller. A future caller that reaches this
-    // function without that pre-validation should not trust the transient
-    // wording for these two cases.
+    // that clear on their own. Harmless today: both production callers, the
+    // MCP recall and the spend of `POST /api/v1/file-search/jobs`, pre-validate
+    // a non-empty id before calling (the recall its `supplied_id`, the route an
+    // `approval_id` that passed `is_valid_approval_id`), and `consumed_by` is the
+    // session's own username, never empty for an authenticated caller. A future
+    // caller that reaches this function without that pre-validation should not
+    // trust the transient wording for these two cases.
     if (!open_)
         return std::unexpected(ConsumeError{ConsumeFailure::kStoreError, "database not open"});
     if (id.empty())
@@ -1417,8 +1424,8 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
             // foreign-submitter ticket is exactly as likely to be sitting
             // behind this refusal as an innocent one — the forgery signal is
             // masked for the duration of the fault. Flag it and log it here,
-            // at the store, so every consume_ticket caller (today only the
-            // MCP recall) gets the signal without duplicating this check.
+            // at the store, so every consume_ticket caller (the MCP recall and
+            // the file search job route) gets the signal without duplicating this check.
             spdlog::warn("ApprovalManager: binding check for ticket {} could not be evaluated "
                         "(store fault: {}); refusing closed",
                         redact_id(id), row.error().message);
@@ -1494,8 +1501,9 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
                          redact_id(id), consumed_by, ok.error());
             // #6062: a precondition denial is counted and audited AT THE STORE, whichever
             // surface redeems. Only a redeemer that SUPPLIES a precondition can reach
-            // this, and today that is the MCP recall alone (every approval-gated tool, for
-            // the request match; confirm_engine_rotation adds its rotation-state check);
+            // this, and today those are the MCP recall (every approval-gated tool, for
+            // the request match; confirm_engine_rotation adds its rotation-state check)
+            // and the file search job route (its request match);
             // instruction and schedule tickets are never redeemed and the Guardian
             // surface mints nothing yet, so those labels stay at zero until a redeemer
             // exists. The label is the ticket's own origin, already known to be

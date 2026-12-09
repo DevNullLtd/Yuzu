@@ -78,6 +78,7 @@ struct GuardianJournalStats;
 struct GuardianJournalAgeStats;
 struct GuardianArmStats;
 struct GuardianHealthStats;
+struct GuardianSparkFaultStats;
 class GuardianStateReader;
 class GuardianSparkEngineBackend;
 class GuardianLegacySinkExecutor;
@@ -513,13 +514,48 @@ public:
     /// only these fields set: the twelve runtime values (including #5403's
     /// disarm_deadline_elapsed and #4472's compensation_deadline_elapsed;
     /// guardian_health_heartbeat.hpp's guardian_spark_claim_health_stats holds the
-    /// runtime-accessor -> field mapping) plus ack_maint_exceptions, which is filled here. All
-    /// zero when no runtime is wired (the runtime fields only; ack_maint_exceptions is engine
-    /// state and still counts). Surfaced sparsely through the same emitter as the other health
-    /// counters. `retained_tombstones` is an O(claims) scan under the runtime's registry_mu_
+    /// runtime-accessor -> field mapping) plus ack_maint_exceptions and #7658's rules_skipped and
+    /// rules_rebuilt_unhealthy, which are filled here after mtx_ is released. All zero when no
+    /// runtime is wired (the runtime fields only; those three are engine state and still count).
+    /// Surfaced sparsely through the same emitter as the other health counters.
+    /// `retained_tombstones` is an O(claims) scan under the runtime's registry_mu_
     /// (taken after mtx_, the order attach_rule/detach_rule already use): heartbeat cadence
     /// only, never per event.
     [[nodiscard]] GuardianHealthStats spark_claim_health_stats() const;
+    /// #7658: the three runtime catch counters (GuardianSparkRuntime::health_probe_failures,
+    /// sweep_snapshot_failures, sweep_health_query_failures), or nullopt while prefer_spark_ is
+    /// false or no runtime is wired. nullopt, not zeros: those counters can only move on the
+    /// Spark path, so a reading from a non-Spark agent would be a fabricated "measured clean".
+    /// The immutable prefer_spark_ is checked BEFORE mtx_ is taken, so a non-Spark agent (every
+    /// agent today) never contends on mtx_ here. Takes mtx_ for the runtime pointer (the runtime
+    /// is a shared_ptr that wire_spark_engine assigns and rollback_spark_wiring_locked resets
+    /// under mtx_, so it cannot be read without it, the same as every other runtime accessor in
+    /// the Group D heartbeat path); the three reads themselves are relaxed atomic loads. Heartbeat
+    /// cadence only. DECIDED (owner, 2026-12-06): the brief mtx_ wait is accepted over a
+    /// published-pointer design (as baseline_persister_published_ uses), which would add code to a
+    /// frozen file for a read made once per heartbeat; the cost is that a heartbeat can wait behind
+    /// a long apply_rules.
+    [[nodiscard]] std::optional<GuardianSparkFaultStats> spark_fault_stats() const;
+    /// #7658: rules the Spark runtime SKIPPED re-arming because the arm was healthy and
+    /// unchanged, counted at the CONFIRMED skip only (an Armed outcome), at every site that runs
+    /// reconcile_rule_locked: a full push, a delta push (apply_rules) and the boot re-arm walk
+    /// in start_local. A skip that is still Pending (Accepted) is NOT counted here: it is not a
+    /// confirmed arm and it appears on the preserved line as `pending_reused`. Cumulative since
+    /// process start, never reset by a push (the per-push preserved tally resets; this does not).
+    /// Routine volume, not a fault. Zero while prefer_spark_ is false (the skip decision exists
+    /// only on the Spark path). Lock-free.
+    [[nodiscard]] std::uint64_t rules_skipped() const noexcept {
+        return rules_skipped_.load(std::memory_order_relaxed);
+    }
+    /// #7658: rules the Spark runtime rebuilt (at the same three reconcile_rule_locked sites as
+    /// rules_skipped()) because the existing arm was unhealthy or could not be shown healthy: the
+    /// EFFECTIVE rebuild reason (the cause a scoped detach recorded for the rule when that applies,
+    /// else the reason attach_rule reported) satisfied is_unhealthy_reason(). Cumulative since
+    /// process start, never reset by a push. A healthy rule rebuilt for a content change, a first
+    /// attach or a busy key is not counted. Zero while prefer_spark_ is false. Lock-free.
+    [[nodiscard]] std::uint64_t rules_rebuilt_unhealthy() const noexcept {
+        return rules_rebuilt_unhealthy_.load(std::memory_order_relaxed);
+    }
     /// #5404 (P2): throws caught by the ack-bookkeeping maintenance firewall - the heartbeat
     /// thread's ack drain / generation advance in journal_maintenance_tick, and in apply_rules the
     /// content-id hash, the push-rule id indexing (the duplicate-id pre-scan) and the
@@ -817,6 +853,20 @@ public:
         test_prune_interval_ = prune_interval;
     }
 
+    /// TEST-ONLY (#5766): the in-flight age at which both drain-worker lane send executors count a
+    /// stall (production: GuardianOutboxSendExecutor's kGuardianSendStallThreshold, 5 s), so a
+    /// test can reach the journal_stats() send_stalls forward in milliseconds instead of waiting
+    /// out the production value. A zero or negative value keeps the production default.
+    /// A SEPARATE setter, not a parameter of set_drain_worker_timing_for_test(): that function
+    /// assigns every one of its members unconditionally, so a later call to it that sets only the
+    /// periodic bound would have silently reset this threshold had it been a parameter. MUST be
+    /// called BEFORE wire_spark_engine(), which reads it once to build the worker (the same ordering constraint
+    /// as set_drain_worker_timing_for_test; a call afterward is silently inert). Not safe to call
+    /// concurrently with wire_spark_engine(). No production caller.
+    void set_drain_worker_send_stall_threshold_for_test(std::chrono::milliseconds threshold) {
+        test_send_stall_threshold_ = threshold;
+    }
+
     /// TEST-ONLY: shrink the bounded wait `GuardianSparkRuntime::attach_rule()`/
     /// `submit_disarm_off_lock()` place on their own backend arm/disarm claim
     /// (`GuardianSparkRuntime::Config::backend_op_deadline`, production default 5s) —
@@ -1010,11 +1060,14 @@ public:
     /// last_rearm_degrade_message_for_test above. `level` distinguishes the two
     /// Unsupported causes #4685 asks the log to tell apart: Warn for a mechanism that IS
     /// registered but refused to bind at start() (boot-inert - never emitted for a merely
-    /// runtime-degraded episode, which stays armable and never reaches this branch at
-    /// all), Info for a spark type with no mechanism registered on this host at all (the
-    /// routine cross-platform gap). `level == None` (the default) means no Unsupported
-    /// classification has logged yet this run. Locked, returned by value - same rationale
-    /// as the sibling accessors above. No production caller.
+    /// runtime-degraded episode (including a File worker stalled inside a pass, #8985), which
+    /// stays armable, nor for a dead Service worker, whose
+    /// rule stays in the supported set (a new arm attempt is refused by watch() and logged);
+    /// neither reaches this branch at all), Info for a spark type with no mechanism
+    /// registered on this host at all (the routine cross-platform gap). `level == None` (the
+    /// default) means no Unsupported classification has logged yet this run. Locked,
+    /// returned by value - same rationale as the sibling accessors above. No production
+    /// caller.
     enum class UnsupportedLogLevel { None, Info, Warn };
     struct UnsupportedLogRecord {
         UnsupportedLogLevel level{UnsupportedLogLevel::None};
@@ -1594,6 +1647,8 @@ private:
     std::uint64_t test_periodic_bound_ms_{0};
     std::chrono::milliseconds test_page_interval_{0};
     std::chrono::milliseconds test_prune_interval_{0};
+    /// TEST-ONLY (see set_drain_worker_send_stall_threshold_for_test); zero or negative = production default.
+    std::chrono::milliseconds test_send_stall_threshold_{0};
     /// TEST-ONLY (see set_spark_backend_op_deadline_for_test); nullopt = production default.
     std::optional<std::chrono::milliseconds> test_spark_backend_op_deadline_;
     /// TEST-ONLY (see set_spark_outbox_capacity_for_test); nullopt = production default.
@@ -1684,6 +1739,13 @@ private:
     /// generation-advance it gates, caught on the bare heartbeat thread exactly
     /// like journal_maint_exceptions_ below (same B4a firewall posture).
     std::atomic<std::uint64_t> ack_maint_exceptions_{0};
+    /// #7658: see rules_skipped() / rules_rebuilt_unhealthy(). Incremented only in
+    /// reconcile_rule_locked's Spark branch under mtx_ (confirmed skip; effective unhealthy
+    /// rebuild reason), so on a full push, a delta push and the start_local boot re-arm; read
+    /// lock-free. Deliberately NOT part of preserved_tally_ /
+    /// rebuild_tally_, which reset at the top of every apply_rules.
+    std::atomic<std::uint64_t> rules_skipped_{0};
+    std::atomic<std::uint64_t> rules_rebuilt_unhealthy_{0};
     std::atomic<std::uint64_t> lower_generation_refusals_{0}; // #5611: refused lower-label full_sync
     /// Durable lifecycle-audit journal (item 7 PR-Ag). Engine-owned (NOT the runtime: the runtime
     /// must borrow no KvStore); borrows kv_ (the agent owns it and destroys it AFTER the engine).

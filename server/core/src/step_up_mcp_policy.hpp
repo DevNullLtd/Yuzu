@@ -193,6 +193,9 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::pending("set_rbac_enforcement",                 "PUT",    R"(/api/v1/rbac/enforcement)"),
     step_up_mcp_detail::pending("transfer_engine_principal_owner",      "POST",   R"(/api/v1/engine-principals/([^/]+)/transfer-owner)"),
     step_up_mcp_detail::pending("unassign_engine_role",                 "DELETE", R"(/api/v1/engine-principals/([a-z0-9._-]+)/roles/([^/]+))"),
+    // This table is data-only: it pins that the MCP tool is classified, it does not gate anything.
+    // The unassign twin names the PATH form only. The `?principal_id=` query form of the REST route
+    // is the same operation and carries its own central row (step_up_policy.hpp).
     step_up_mcp_detail::pending("unassign_rbac_role",                   "DELETE", R"(/api/v1/rbac/roles/([A-Za-z0-9._-]+)/assignments/([A-Za-z0-9._-]+))"),
     // SoftwareDeployment:Execute
     step_up_mcp_detail::exempt ("cancel_software_deployment",           step_up_detail::kCancelsRecord,      "POST",   R"(/api/v1/software-deployments/([a-f0-9]+)/cancel)"),

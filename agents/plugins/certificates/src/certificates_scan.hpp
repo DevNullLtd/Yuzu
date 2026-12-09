@@ -1,0 +1,730 @@
+// certificates_scan.hpp -- the pure decisions of the certificates `scan` action (ADR-3010): which files are
+// candidates, how a candidate's first bytes are sniffed, the work budget that stands in front of every key
+// derivation, and the one parser that reads a candidate by its magic. No OS call, no file, no process: the shells
+// (certificates_scan_{linux,macos,win}.cpp) build the plan of likely locations and hand each root to the shared
+// file source (certificates_discover.hpp, file_reader) with the rules below.
+//
+// CANDIDATES (no file is opened unless its name passes `candidate`). Tier 1 is read in full by name: the
+// extensions in kTier1Extensions and the names in kTier1Names. Tier 2 is sniffed (the first kSniffBytes) and read in
+// full only on a hit: a file with no extension or one of kTier2Extensions. A format that is recognised by name and
+// never parsed is reported without a read (`unsupported|format_unsupported`). Every other name is not a candidate and
+// is never opened: a file with the extension `.key` and anything unlisted included. A private key file with no
+// extension is a tier 2 candidate: its first 64 KiB are sniffed and never parsed, and it is read whole only if its
+// first bytes also hold a certificate or PKCS#7 block.
+//
+// SNIFF. A tier 2 file is a hit when its first bytes hold, at the start of a line, the BEGIN marker of a certificate or
+// PKCS#7 PEM block, or one of the binary magics (a JKS or JCEKS header, a SQLite header, a DER SEQUENCE with a valid
+// long-form length). A private key block, or a marker inside a line of configuration, is no hit: a file whose only PEM
+// is a key is read no further than the sniff (at most its first 64 KiB). A hit is read again from offset 0 through the
+// tier 1 path; the sniff bytes are wiped and never reach a parser, so every parse rests on the one read whose integrity
+// the file source checks. A tier 2 hit that no reader claims reports nothing: only a tier 1 name, or a keystore name,
+// is `unsupported` when unread.
+//
+// KEY-DERIVATION WORK is bounded in total, not only per call (KdfBudget): the driver checks its deadline between two
+// reads and then runs the parser synchronously, so a planted file holding many derivations, each within a per-call
+// limit, could hold a worker far past the action's deadline.
+#pragma once
+
+#include "certificates_discover.hpp"
+#include "certificates_keystore_bks.hpp"
+#include "certificates_keystore_java.hpp"
+#include "certificates_keystore_nss.hpp"
+#include "certificates_keystore_pkcs.hpp"
+#include "certificates_ssh_openpgp.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace yuzu::certificates_scan {
+
+namespace cd = ::yuzu::certificates_discover;
+namespace keystore = ::yuzu::certificates_keystore;
+namespace ssh = ::yuzu::certificates_ssh_openpgp;
+namespace shc = ::yuzu::shared::cert;
+
+// ---- candidates ----
+
+inline constexpr std::array<std::string_view, 15> kTier1Extensions = {
+    ".pem", ".crt", ".cer", ".der", ".p7b", ".p7c", ".spc",
+    ".p12", ".pfx", ".jks", ".jceks", ".keystore", ".truststore", ".bks", ".ks",
+};
+inline constexpr std::array<std::string_view, 8> kTier1Names = {
+    "cacerts", "jssecacerts", "cert9.db", "authorized_keys", "authorized_keys2", "administrators_authorized_keys",
+    "known_hosts", "ssh_known_hosts",
+};
+inline constexpr std::array<std::string_view, 17> kTier2Extensions = {
+    ".conf", ".cnf", ".cfg", ".config", ".ini", ".yaml", ".yml", ".json", ".xml", ".properties", ".ovpn", ".txt",
+    ".pub", ".gpg", ".pgp", ".asc", ".kbx",
+};
+/// Never opened in any rule: the name of a keyring that holds secret keys (a `.gpg` file is otherwise a candidate).
+inline constexpr std::array<std::string_view, 1> kNeverOpenedNames = {"secring.gpg"};
+/// Recognised by name and reported without a read: no reader exists for them (ADR-3010 D10b).
+inline constexpr std::array<std::string_view, 4> kUnsupportedExtensions = {".kdb", ".bcfks", ".uber", ".sst"};
+inline constexpr std::string_view kUnsupportedName = "cert8.db";
+
+/// The extension of `lower` (its last dot and what follows), empty when it has none; a leading dot alone
+/// (`.profile`) is not one.
+[[nodiscard]] inline std::string_view extension_of(std::string_view lower) noexcept {
+    const std::size_t dot = lower.rfind('.');
+    return dot == std::string_view::npos || dot == 0 ? std::string_view{} : lower.substr(dot);
+}
+
+/// `name` in ASCII lower case: the one spelling every name rule compares.
+[[nodiscard]] inline std::string lower_of(const std::string& name) {
+    std::string lower = name;
+    for (char& c : lower)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    return lower;
+}
+
+/// What the root does with a file named `name`: the whole candidate rule, from the name alone.
+[[nodiscard]] inline cd::Admit candidate(const std::string& name) {
+    const std::string lower = lower_of(name);
+    const auto in = [](const auto& table, std::string_view v) { return std::ranges::find(table, v) != table.end(); };
+    if (in(kNeverOpenedNames, lower))
+        return cd::Admit::skip;
+    if (in(kTier1Names, lower))
+        return cd::Admit::read;
+    if (lower == kUnsupportedName)
+        return cd::Admit::unsupported;
+    const std::string_view ext = extension_of(lower);
+    if (in(kTier1Extensions, ext))
+        return cd::Admit::read;
+    if (in(kUnsupportedExtensions, ext))
+        return cd::Admit::unsupported;
+    if (ext.empty() || in(kTier2Extensions, ext))
+        return cd::Admit::sniff;
+    return cd::Admit::skip;
+}
+
+// ---- magic ----
+
+inline constexpr std::string_view kPemMarker = "-----BEGIN ";
+/// The PEM labels that make a tier 2 file worth reading: a certificate (the labels scan_pem reads), a PKCS#7 or an
+/// OpenPGP public key block (the one armor label this reader decodes). Each
+/// is followed by its closing dashes, so `CERTIFICATE REQUEST` and `PRIVATE KEY` are none of them.
+inline constexpr std::array<std::string_view, 5> kCertificatePemLabels = {
+    "CERTIFICATE-----", "TRUSTED CERTIFICATE-----", "X509 CERTIFICATE-----", "PKCS7-----", "PGP PUBLIC KEY BLOCK-----"};
+/// The property that names the format of the file a certificate came from (a key of cert_rows.hpp's kKeyTable).
+inline constexpr std::string_view kContainerFormatKey = "container.format";
+
+/// What the first bytes of a file are.
+enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh };
+
+/// True when `text` holds the BEGIN marker of a certificate or PKCS#7 block at the start of a line (the line rule
+/// scan_pem applies), so the PEM readers would find a block to read.
+[[nodiscard]] inline bool has_certificate_pem(std::string_view text) noexcept {
+    for (std::size_t at = text.find(kPemMarker); at != std::string_view::npos; at = text.find(kPemMarker, at + 1)) {
+        if (at != 0 && text[at - 1] != '\n' && text[at - 1] != '\r')
+            continue;
+        const std::string_view label = text.substr(at + kPemMarker.size());
+        if (std::ranges::any_of(kCertificatePemLabels, [&](std::string_view l) { return label.starts_with(l); }))
+            return true;
+    }
+    return false;
+}
+
+[[nodiscard]] inline Magic sniff_magic(std::string_view b) {
+    const auto starts = [&](std::string_view m) { return b.size() >= m.size() && b.substr(0, m.size()) == m; };
+    if (shc::keybox_magic(b))
+        return Magic::keybox;
+    if (starts("\xFE\xED\xFE\xED"))
+        return Magic::jks;
+    if (starts("\xCE\xCE\xCE\xCE"))
+        return Magic::jceks;
+    if (starts(keystore::kSqliteMagic))
+        return Magic::sqlite;
+    if (shc::openpgp_public_magic(b))
+        return Magic::openpgp;
+    // a SEQUENCE whose length is indefinite (0x80) or in one to four following bytes: a certificate, a PKCS#7 or a PKCS#12
+    if (b.size() >= 2 && static_cast<unsigned char>(b[0]) == 0x30 &&
+        (static_cast<unsigned char>(b[1]) == 0x80 || (static_cast<unsigned char>(b[1]) >= 0x81 && static_cast<unsigned char>(b[1]) <= 0x84)))
+        return Magic::der;
+    if (b.find(kPemMarker) != std::string_view::npos)
+        return Magic::pem;
+    return shc::ssh_key_line_start(b) ? Magic::ssh : Magic::none;
+}
+
+/// FileRoot::sniff_hit of the scan roots: a tier 2 file is read in full when its first bytes hold a binary magic, an
+/// SSH public key line at the start of a line, or a certificate, PKCS#7 or OpenPGP public key PEM block at the start of
+/// a line. A PEM marker of any other label (a private key above all) is no hit, so such a file gets no read beyond the
+/// sniff. The sniff parses nothing: it looks at the first 64 KiB of a file and decides whether the file is read.
+[[nodiscard]] inline bool sniff_hit(std::string_view first_bytes) {
+    const Magic m = sniff_magic(first_bytes);
+    return m == Magic::pem ? has_certificate_pem(first_bytes) : m != Magic::none;
+}
+
+// ---- the key-derivation work budget ----
+// Defined with the readers that spend it (certificates_keystore_pkcs.hpp); named here because the scan shells and
+// the tests know it as the scan's budget.
+
+using keystore::KdfBudget;
+using keystore::kKdfMaxEncryptedSafes;
+using keystore::kKdfMaxIterations;
+using keystore::kKdfMaxTotalIterations;
+
+// ---- the keystore password a scan names ----
+
+/// The request parameter that names the ONE keystore password of a scan: the KEY of a secret the operator configured
+/// for this plugin (ADR-3011), never a value.
+inline constexpr std::string_view kKeystoreSecretParam = "keystore_secret_ref";
+
+/// Binds the reference NAME into the request's query hash (a cursor issued under another reference, or none, is then
+/// `bad_cursor` through the driver's own check) and decides what the readers get: `delivered` when it is a secret,
+/// null when no reference was named (nothing changes). A reference the dispatch delivered nothing for (null or empty)
+/// is `secret_not_delivered`, which the driver answers as `invalid` before any read: a named password is never
+/// silently the default behaviour. The returned pointer is `delivered` itself, never a copy.
+[[nodiscard]] inline const char* apply_secret_ref(cd::Request& req, std::string_view ref, const char* delivered) {
+    if (ref.empty())
+        return nullptr;
+    std::string bound(reinterpret_cast<const char*>(req.query_hash.data()), req.query_hash.size());
+    bound += "\nkeystore_secret_ref=";
+    bound += ref;
+    req.query_hash = cd::detail::hash16(bound);
+    if (delivered != nullptr && delivered[0] != '\0')
+        return delivered;
+    if (req.error.empty())
+        req.error = "secret_not_delivered";
+    return nullptr;
+}
+
+// ---- the parser ----
+
+namespace detail {
+
+[[nodiscard]] inline std::span<const unsigned char> as_bytes(const std::string& s) noexcept {
+    return {reinterpret_cast<const unsigned char*>(s.data()), s.size()};
+}
+
+/// Sets `container.format` on every object of a parsed file.
+inline void set_format(cd::ParsedFile& file, std::string_view format) {
+    for (cd::FileObject& o : file.objects)
+        o.props.push_back(keystore::text_prop(std::string(kContainerFormatKey), format));
+}
+
+/// What a keystore read that stopped early is, as a coverage gap; `foreign` (a certificate of a type other than X.509
+/// was skipped) is a gap too, never a clean answer.
+inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end, bool foreign) {
+    if (foreign)
+        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+    switch (end) {
+    case keystore::StoreEnd::complete: break;
+    case keystore::StoreEnd::truncated: cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); break;
+    case keystore::StoreEnd::unsupported_entry: cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"}); break;
+    case keystore::StoreEnd::over_cap: cd::detail::push_unique(out.gaps, {"partial", "walk_budget"}); break;
+    }
+}
+
+/// The certificates of a Java keystore's entries as file objects: the alias, the entry type, how the store was
+/// opened, and the container's own key answer (the first certificate of a key entry is the one the key belongs to).
+[[nodiscard]] inline cd::ParsedFile java_objects(const std::vector<keystore::StoreEntry>& entries, keystore::OpenedWith opened) {
+    cd::ParsedFile out;
+    std::size_t position = 0; // among the certificates of the whole keystore, in file order
+    for (const keystore::StoreEntry& e : entries) {
+        // the row writes an alias at most this long: bound it before it is copied once per certificate of the entry
+        const std::string_view alias = std::string_view(e.alias).substr(0, ::yuzu::shared::cert::kMaxIdentityFieldBytes);
+        for (std::size_t i = 0; i < e.certs.size(); ++i) {
+            cd::FileObject o;
+            o.der.assign(e.certs[i].der.begin(), e.certs[i].der.end());
+            o.offset = e.certs[i].offset;
+            o.index = position++;
+            o.alias = alias;
+            o.key_association = e.key_entry && i == 0 ? "present" : "none";
+            o.props.push_back(keystore::text_prop("java.entry_type", e.key_entry ? "key_entry_chain" : "trusted_certificate"));
+            o.props.push_back(keystore::text_prop("ks.opened_with", keystore::opened_token(opened)));
+            out.objects.push_back(std::move(o));
+        }
+    }
+    return out;
+}
+
+/// A refusal of the work budget as the coverage gap that ends the file's key derivations.
+inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
+    if (const auto r = budget.refused())
+        cd::detail::push_unique(out.gaps, {"partial", *r == KdfBudget::Verdict::stopped ? "deadline_exceeded" : "kdf_over_bound"});
+}
+
+[[nodiscard]] inline bool has_keystore_extension(const std::string& name) {
+    const std::string lower = lower_of(name);
+    const std::string_view ext = extension_of(lower);
+    return ext == ".bks" || ext == ".keystore" || ext == ".truststore" || ext == ".ks" || lower == "cacerts" ||
+           lower == "jssecacerts";
+}
+
+} // namespace detail
+
+/// A candidate read in full, by its magic: PEM (certificate blocks, and PKCS#7 blocks), a DER certificate, a DER
+/// PKCS#7 or PKCS#12, a JKS or JCEKS file, or (by name, as it has no magic) a BKS file. Every other format, and a
+/// file that is none of these, is `unsupported|format_unsupported`, never a silent clean answer. One call reads one
+/// file: `budget` is that file's key-derivation budget. `scratch` holds a decrypted PKCS#12 safe and is zero on return.
+/// The caller wipes `bytes` (cd::parse_and_wipe). `operator_password` is the one keystore password the action
+/// delivered (null when none was named, and for a per-user root): a pointer for this call only, handed to the three keystore readers and kept
+/// by nothing.
+[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes, KdfBudget& budget,
+                                                    std::string& scratch, const char* operator_password) {
+    cd::ParsedFile out;
+    // A tier 2 file is read only because its first bytes looked like something; when no reader claims it, it says
+    // nothing (a binary file that merely starts with a SEQUENCE is not a finding). A tier 1 name is a promise of a
+    // certificate file or keystore, so an unread one is `unsupported`.
+    const bool tier2 = candidate(name) == cd::Admit::sniff;
+    const auto unsupported = [&] {
+        if (!tier2)
+            cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
+    };
+    // a name the SSH grammars own is read by its grammar, never guessed from the bytes
+    if (const auto grammar = ssh::ssh_grammar_of(lower_of(name)); grammar && *grammar != shc::SshGrammar::bare_keys)
+        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::ssh, false);
+    switch (sniff_magic(bytes)) {
+    case Magic::keybox:
+        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::keybox, false);
+    case Magic::openpgp:
+        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::openpgp, false);
+    case Magic::ssh:
+        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::ssh, false);
+    case Magic::pem: {
+        out = cd::parse_cert_file(name, bytes);
+        detail::set_format(out, "pem");
+        cd::ParsedFile p7 = keystore::parse_pkcs7_pem(bytes);
+        detail::set_format(p7, "pkcs7");
+        for (cd::FileObject& o : p7.objects)
+            out.objects.push_back(std::move(o));
+        for (cd::SourceStatus& g : p7.gaps)
+            cd::detail::push_unique(out.gaps, std::move(g));
+        // an armored OpenPGP public key block in the same file (the only armor label read)
+        if (bytes.find("-----BEGIN PGP PUBLIC KEY BLOCK-----") != std::string::npos) {
+            cd::ParsedFile pgp = ssh::parse_key_file(name, bytes, ssh::KeyFormat::openpgp, false);
+            for (cd::FileObject& o : pgp.objects)
+                out.objects.push_back(std::move(o));
+            for (cd::SourceStatus& g : pgp.gaps)
+                cd::detail::push_unique(out.gaps, std::move(g));
+        }
+        return out;
+    }
+    case Magic::der: {
+        out = cd::parse_cert_file(name, bytes);
+        if (!out.objects.empty()) {
+            detail::set_format(out, "der");
+            return out;
+        }
+        if (auto p7 = keystore::parse_pkcs7_der(bytes)) {
+            detail::set_format(*p7, "pkcs7");
+            return std::move(*p7);
+        }
+        if (auto p12 = keystore::parse_pkcs12(bytes, budget, scratch, operator_password)) {
+            detail::set_format(*p12, "pkcs12");
+            return std::move(*p12);
+        }
+        unsupported();
+        return out;
+    }
+    case Magic::jks:
+    case Magic::jceks: {
+        const auto store = keystore::read_java_store(detail::as_bytes(bytes), cd::kMaxCertsPerContainer);
+        if (!store) {
+            unsupported();
+            return out;
+        }
+        out = detail::java_objects(store->entries, keystore::verify_java_integrity(*store, operator_password));
+        detail::set_format(out, store->jceks ? "jceks" : "jks");
+        detail::gap_of_end(out, store->end, store->tally.foreign);
+        return out;
+    }
+    case Magic::sqlite: {
+        const auto nss = keystore::read_cert9(bytes, cd::kMaxCertsPerContainer, budget.stop());
+        if (!nss) {
+            unsupported();
+            return out;
+        }
+        if (tier2 && nss->end == keystore::NssEnd::unreadable && nss->certs.empty())
+            return out; // a SQLite file with no nssPublic table: some other program's database
+        std::size_t row = 0; // the certificate rows of the database, in the order they were read
+        for (const keystore::NssCert& c : nss->certs) {
+            cd::FileObject o;
+            o.der.assign(c.der.begin(), c.der.end());
+            o.offset.reset(); // a row of a database image has no offset in the file
+            o.index = row++;
+            o.alias = c.nickname;
+            if (!c.trust.empty())
+                o.props.push_back(keystore::text_prop("nss.trust", c.trust));
+            out.objects.push_back(std::move(o));
+        }
+        detail::set_format(out, "cert9");
+        if (nss->wal_mode) // pages still in the write-ahead log are not in the image
+            cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        switch (nss->end) {
+        case keystore::NssEnd::complete: break;
+        case keystore::NssEnd::unreadable: cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); break;
+        case keystore::NssEnd::stopped: cd::detail::push_unique(out.gaps, {"partial", "deadline_exceeded"}); break;
+        case keystore::NssEnd::over_cap: cd::detail::push_unique(out.gaps, {"partial", "walk_budget"}); break;
+        }
+        return out;
+    }
+    case Magic::none: break;
+    }
+    if (detail::has_keystore_extension(name)) {
+        if (const auto store = keystore::read_bks_store(detail::as_bytes(bytes), cd::kMaxCertsPerContainer)) {
+            const keystore::OpenedWith opened = keystore::verify_bks_integrity(budget, *store, operator_password);
+            out = detail::java_objects(store->entries, opened);
+            detail::set_format(out, "bks");
+            detail::gap_of_end(out, store->end, store->tally.foreign);
+            detail::gap_of_refusal(out, budget);
+            return out;
+        }
+    }
+    unsupported();
+    return out;
+}
+
+/// The same, for one file with a fresh budget that asks `stop` before every derivation. `scan_parser` calls it with the
+/// delivered password, or none for a per-user root; a test may leave both defaults.
+[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes,
+                                                    const std::function<bool()>& stop = {},
+                                                    const char* operator_password = nullptr) {
+    KdfBudget budget(stop);
+    std::string scratch;
+    return parse_scan_file(name, bytes, budget, scratch, operator_password);
+}
+
+/// The FileParser of a scan root: each file is parsed with a budget of its own and the action's stop predicate. The
+/// closure holds `operator_password` for as long as the plan lives, which is the execute call that read it.
+[[nodiscard]] inline cd::FileParser scan_parser(std::function<bool()> stop, const char* operator_password) {
+    return [stop = std::move(stop), operator_password](const std::string& name, std::string& bytes) {
+        return parse_scan_file(name, bytes, stop, operator_password);
+    };
+}
+
+// ---- the location tables ----
+//
+// Where `scan` looks. Each root is one walk of one directory tree to a fixed depth, and a root that is not there is a
+// complete coverage row with reason `absent`. The tables are plain data so every OS's table is checked on every OS;
+// the shells (certificates_scan_{linux,macos,win}.cpp) only resolve what the OS has to resolve (the mount table, the
+// known folders, the local users) and hand the roots to scan_source.
+
+/// One directory tree to walk: an absolute path in the walker's form (`/` separated, `X:/...` on Windows) and how
+/// many directory levels below it are walked.
+struct ScanRoot {
+    std::string path;
+    std::size_t depth = 0;
+    std::string user{}; ///< the local account a per-user root belongs to (Linux); empty for a machine root
+    /// A directory read by name only (ssh.hpp's key directories): the rule that opens a file, empty for the general
+    /// candidate rule, which also selects the key-file parser; `key_sibling` asks for the presence answer of a `.pub`
+    /// file; `owner` is the account whose files are accepted besides root's (ADR-0070 D8: owner and one link).
+    std::function<cd::Admit(const std::string&)> admit{};
+    bool key_sibling = false;
+    std::optional<std::uint64_t> owner{};
+    /// Directories (absolute, in the walker's form) that another root of the plan reads by itself, so this root opens
+    /// nothing at or below one of them: a file is read by ONE source. A root with no `admit` rule gets the dedicated key
+    /// roots that lie below it (linux_roots); empty for every other root.
+    std::vector<std::string> left_to{};
+};
+
+struct RootSpec {
+    std::string_view path;
+    std::size_t depth;
+};
+
+/// A root is absolute, has no NUL, and no `.`, `..` or empty component (a trailing slash included): a table never
+/// holds one and a root spelled that way is never opened (scan_source).
+[[nodiscard]] inline bool valid_root(std::string_view p) noexcept {
+    const bool drive = p.size() >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '/';
+    if (p.empty() || p.find('\0') != std::string_view::npos || p.size() > cd::kMaxPositionBytes || !(p[0] == '/' || drive))
+        return false;
+    if (p.size() > 1 && p.back() == '/') // a trailing slash is an empty component: `/a/b/` is not a root
+        return false;
+    std::string_view rest = drive ? p.substr(3) : p.substr(1);
+    if (rest.empty())
+        return p.size() == 1; // "/" and nothing shorter than a drive root
+    while (!rest.empty()) {
+        const std::size_t slash = rest.find('/');
+        const std::string_view part = rest.substr(0, slash);
+        if (part.empty() || part == "." || part == "..")
+            return false;
+        rest = slash == std::string_view::npos ? std::string_view{} : rest.substr(slash + 1);
+    }
+    return true;
+}
+
+inline constexpr std::array<RootSpec, 7> kLinuxRoots = {{
+    {"/etc", 4},
+    {"/etc/pki/ca-trust/extracted/java", 1},
+    {"/opt", 4},
+    {"/srv", 4},
+    {"/usr/local/etc", 3},
+    {"/usr/lib/jvm", 4},
+    {"/usr/java", 4},
+}};
+/// Below each local user's home (Linux only: ADR-3010 D10a leaves the per-user profiles of Windows and macOS unread).
+inline constexpr std::array<RootSpec, 4> kLinuxUserRoots = {{
+    {".pki/nssdb", 1},
+    {".mozilla/firefox", 2},
+    {"snap/firefox/common/.mozilla/firefox", 2},
+    {".thunderbird", 2},
+}};
+inline constexpr std::array<RootSpec, 5> kMacosRoots = {{
+    {"/private/etc", 4},
+    {"/opt", 4},
+    {"/usr/local/etc", 3},
+    {"/Library/Java/JavaVirtualMachines", 6},
+    {"/Library/Application Support", 3},
+}};
+/// Below `Program Files` and `Program Files (x86)`.
+inline constexpr std::array<RootSpec, 8> kWindowsProgramFilesRoots = {{
+    {"Java", 4},
+    {"Eclipse Adoptium", 4},
+    {"Amazon Corretto", 4},
+    {"Zulu", 4},
+    {"OpenJDK", 4},
+    {"Apache Software Foundation", 4},
+    {"OpenVPN/config", 2},
+    {"PostgreSQL", 3},
+}};
+/// Below the system drive's root.
+inline constexpr std::array<RootSpec, 3> kWindowsSystemDriveRoots = {{
+    {"nginx/conf", 2},
+    {"Apache24/conf", 3},
+    {"xampp/apache/conf", 3},
+}};
+/// Below each local user's home (Linux only): the SSH and GnuPG directories, read by name only (never a private key
+/// file) and only for a file that root or the home's own account owns, with one link. A separate table so the browser and NSS table
+/// above keeps its two-member entries. These two names are the one spelling of the directories: linux_roots builds the
+/// dedicated roots from them, and user_key_dir_of finds them below every other root.
+inline constexpr std::array<RootSpec, 2> kLinuxUserKeyRoots = {{
+    {".ssh", 1},
+    {".gnupg", 1},
+}};
+
+static_assert(kLinuxUserKeyRoots.size() == 2, "scan_source holds one KeyDirRule per entry, in this order: .ssh, .gnupg");
+
+/// The key directory a directory below a root (its path from the root, `/` separated) is or sits in: the index into
+/// kLinuxUserKeyRoots of the OUTERMOST component that is one of its names, compared in ASCII lower case, or nothing. A
+/// root that reads files by the general candidate rule reads such a directory by that entry's rule instead (scan_source).
+[[nodiscard]] inline std::optional<std::size_t> user_key_dir_of(std::string_view dir_below_root) {
+    while (!dir_below_root.empty()) {
+        const std::size_t slash = dir_below_root.find('/');
+        const std::string component = lower_of(std::string(dir_below_root.substr(0, slash)));
+        for (std::size_t i = 0; i < kLinuxUserKeyRoots.size(); ++i)
+            if (component == kLinuxUserKeyRoots[i].path)
+                return i;
+        dir_below_root = slash == std::string_view::npos ? std::string_view{} : dir_below_root.substr(slash + 1);
+    }
+    return std::nullopt;
+}
+
+/// True when `path` is `base` or lies below it, on a component boundary (`/a/b` is below `/a`; `/ab` is not).
+[[nodiscard]] inline bool at_or_below(std::string_view path, std::string_view base) noexcept {
+    return !base.empty() && path.starts_with(base) && (path.size() == base.size() || path[base.size()] == '/' || base.back() == '/');
+}
+/// The most local users whose homes are scanned; the rest are a `walk_budget` gap.
+inline constexpr std::size_t kMaxScanUsers = 64;
+
+/// The roots a Windows plan holds, from the known folders the shell resolved (in the walker's form, nothing from an
+/// environment variable). A folder that did not resolve contributes nothing; the shell says so. No path is ever
+/// built under the users directory: the per-user profiles are `not_attempted|user_dir_unmeasured` (ADR-3010 D10a).
+[[nodiscard]] inline std::vector<ScanRoot> windows_roots(const std::optional<std::string>& program_data,
+                                                         const std::optional<std::string>& program_files,
+                                                         const std::optional<std::string>& program_files_x86,
+                                                         const std::optional<std::string>& system_drive) {
+    std::vector<ScanRoot> out;
+    if (program_data)
+        out.push_back({*program_data, 4});
+    for (const auto* base : {&program_files, &program_files_x86})
+        if (*base)
+            for (const RootSpec& r : kWindowsProgramFilesRoots)
+                out.push_back({**base + "/" + std::string(r.path), r.depth});
+    if (system_drive)
+        for (const RootSpec& r : kWindowsSystemDriveRoots)
+            out.push_back({*system_drive + "/" + std::string(r.path), r.depth});
+    return out;
+}
+
+/// A local account that has a home to read, as /etc/passwd names it.
+struct LocalUser {
+    std::string name;
+    std::string home;
+    std::uint64_t uid = 0; ///< the uid of the first /etc/passwd line that names this home
+};
+
+/// The Linux roots: the fixed table, then each given user's browser and NSS profile directories and the user's `.ssh`
+/// and `.gnupg`, which carry the user's name so a row says whose they are. The key directories carry the account's uid:
+/// a file there is parsed only when root or that account owns it and it has one link (ADR-0070 D8). The browser and NSS
+/// roots carry no owner.
+[[nodiscard]] inline std::vector<ScanRoot> linux_roots(const std::vector<LocalUser>& users) {
+    std::vector<ScanRoot> out;
+    for (const RootSpec& r : kLinuxRoots)
+        out.push_back({std::string(r.path), r.depth});
+    std::vector<std::string> key_roots; // the dedicated roots: the one reading of each of those directories
+    for (const LocalUser& u : users) {
+        for (const RootSpec& r : kLinuxUserRoots)
+            out.push_back({u.home + "/" + std::string(r.path), r.depth, u.name});
+        out.push_back({u.home + "/" + std::string(kLinuxUserKeyRoots[0].path), kLinuxUserKeyRoots[0].depth, u.name,
+                       ssh::ssh_user_dir_admit, true, u.uid});
+        out.push_back({u.home + "/" + std::string(kLinuxUserKeyRoots[1].path), kLinuxUserKeyRoots[1].depth, u.name,
+                       ssh::gnupg_dir_admit, false, u.uid});
+        key_roots.push_back(out[out.size() - 2].path);
+        key_roots.push_back(out.back().path);
+    }
+    for (ScanRoot& r : out)
+        if (!r.admit)
+            for (const std::string& k : key_roots)
+                if (at_or_below(k, r.path))
+                    r.left_to.push_back(k);
+    return out;
+}
+
+/// The local users of an /etc/passwd text: uid 0 and every uid from 1000, each home once. A home is stripped of ONE
+/// trailing `/`; `/`, `//` (stripped to `/`), `/nonexistent` and an empty home are accounts with no home and stay
+/// silent; any other home that is not a valid root (relative, a `.` or `..` component, an empty component inside the
+/// path such as `/a//b`) is counted in `dropped`, so the shell can say a user was left out. At most `max_users` users;
+/// past it `truncated` is set and the rest are not read. Pure: the shell reads the file (a size-capped no-follow read
+/// with no deadline of its own, ADR-3008 D7: this host has no enumeration call that avoids a name-service lookup).
+struct LocalUsers {
+    std::vector<LocalUser> users;
+    bool truncated = false;
+    std::size_t dropped = 0; ///< eligible accounts whose home path could not be used
+};
+
+[[nodiscard]] inline LocalUsers local_user_homes(std::string_view passwd, std::size_t max_users = kMaxScanUsers) {
+    LocalUsers out;
+    while (!passwd.empty()) {
+        const std::size_t eol = passwd.find('\n');
+        std::string_view line = passwd.substr(0, eol);
+        passwd = eol == std::string_view::npos ? std::string_view{} : passwd.substr(eol + 1);
+        std::array<std::string_view, 7> f{};
+        std::size_t n = 0;
+        while (n < f.size()) {
+            const std::size_t colon = line.find(':');
+            f[n++] = line.substr(0, colon);
+            if (colon == std::string_view::npos)
+                break;
+            line = line.substr(colon + 1);
+        }
+        if (n < 7 || f[2].empty() || f[2].size() > 10 || !std::ranges::all_of(f[2], [](char c) { return c >= '0' && c <= '9'; }))
+            continue;
+        const unsigned long long uid = std::stoull(std::string(f[2]));
+        if (uid != 0 && uid < 1000)
+            continue;
+        std::string_view home = f[5];
+        if (home.size() > 1 && home.back() == '/')
+            home.remove_suffix(1);
+        if (home.empty() || home == "/" || home == "/nonexistent")
+            continue; // an account with no home
+        if (f[0].empty()) {
+            ++out.dropped; // no name: its roots could not say they are a user's, so the delivered password would reach them
+            continue;
+        }
+        if (!valid_root(home)) {
+            ++out.dropped;
+            continue;
+        }
+        if (std::ranges::any_of(out.users, [&](const LocalUser& u) { return u.home == home; }))
+            continue;
+        if (out.users.size() >= max_users) {
+            out.truncated = true;
+            break;
+        }
+        out.users.push_back({std::string(f[0]), std::string(home), uid});
+    }
+    return out;
+}
+
+/// A source that only answers with a coverage status: a root or a step the shell could not take.
+[[nodiscard]] inline cd::Source status_source(std::string id, cd::SourceStatus status, bool finished_gap = false) {
+    cd::Source s;
+    s.id = std::move(id);
+    s.kind = std::string(cd::kScanSourceKinds[0]);
+    s.read = [status = std::move(status), finished_gap](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        if (finished_gap)
+            c.gaps.push_back(status); // answered, with a gap: the source is partial
+        else {
+            c.ok = false;
+            c.failure = status;
+        }
+        return c;
+    };
+    return s;
+}
+
+/// The one row that says the per-user profile directories of Windows and macOS are not read (ADR-3010 D10a: nothing measured
+/// them under antivirus, cloud placeholders and consent prompts). Both shells add exactly this source, so the status
+/// they report is one definition, pinned by a test.
+[[nodiscard]] inline cd::Source user_profiles_source() {
+    return status_source("scan:user_profiles", {"not_attempted", "user_dir_unmeasured"});
+}
+
+/// FileRoot::key_dir of a root that reads files by the general candidate rule (a `scan` root with no `admit` rule and
+/// every `walk` disk unit): a directory named `.ssh` or `.gnupg` (compared in ASCII lower case) at or below it, or a
+/// directory inside one, is read as the dedicated roots read theirs, by file name only, never by the candidate rule or
+/// the sniff, and under the owner and one-link rule with the owner of the file's own directory (ADR-3010 D4). The
+/// root's own path counts: a root that is itself in or below such a directory (a disk mounted there) reads every
+/// directory under that directory's rule, since its components are the outermost. The one definition of that rule for
+/// both actions.
+[[nodiscard]] inline std::function<const cd::KeyDirRule*(std::string_view)> general_key_dir(std::string_view root) {
+    return [at_root = user_key_dir_of(root),
+            rules = std::array<cd::KeyDirRule, 2>{{{ssh::ssh_user_dir_admit, ssh::key_dir_parser(), ssh::ssh_key_sibling},
+                                                  {ssh::gnupg_dir_admit, ssh::key_dir_parser(), {}}}}](
+               std::string_view below) -> const cd::KeyDirRule* {
+        const auto i = at_root ? at_root : user_key_dir_of(below);
+        return i ? &rules[*i] : nullptr;
+    };
+}
+
+/// The source of one root: a walk over the shared file source with the scan's candidate rule, sniff, parser and the
+/// #9364 control. A root that is not a valid root (a `..` component, a relative path) opens nothing: it is a
+/// failed source, never a walk of wherever it resolves. A root with no `admit` rule reads a per-user key directory below
+/// it by file name only and under the owner and one-link rule (FileRoot::key_dir), and leaves to a dedicated root of the
+/// plan the key directory that root reads (ScanRoot::left_to).
+[[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password) {
+    const std::string id = "scan:" + root.path;
+    if (!valid_root(root.path))
+        return status_source(id, {"inaccessible", "read_failed"});
+    cd::FileRoot fr;
+    fr.id = id;
+    fr.kind = std::string(cd::kScanSourceKinds[0]);
+    fr.root = root.path;
+    fr.store_id = root.path;
+    // A per-user root (a non-empty `user`; local_user_homes admits no account without a name) never gets the delivered
+    // password (ADR-3010 D10c): its owner can plant a keystore there and time the rejection.
+    fr.parse = root.admit ? ssh::key_dir_parser()
+                          : scan_parser(leg.stop, root.user.empty() ? operator_password : nullptr);
+    fr.depth = root.depth;
+    fr.user = root.user;
+    fr.admit = root.admit ? root.admit : std::function<cd::Admit(const std::string&)>(candidate);
+    if (!root.admit) {
+        // a directory a dedicated root of the plan reads is left to it: each file is read by one source
+        if (!root.left_to.empty())
+            fr.skip_dir = [base = root.path, left = root.left_to](std::string_view below) {
+                const std::string dir = base + std::string(below);
+                return std::ranges::any_of(left, [&](const std::string& k) { return at_or_below(dir, k); });
+            };
+        // any other key directory below it is read as the dedicated roots read theirs (general_key_dir)
+        fr.key_dir = general_key_dir(root.path);
+    }
+    fr.owner = root.owner;
+    if (root.key_sibling)
+        fr.key_sibling = ssh::ssh_key_sibling;
+    fr.sniff_hit = sniff_hit;
+    fr.verify_multi_chunk = true;
+    cd::Source s;
+    s.id = id;
+    s.kind = fr.kind;
+    s.read = cd::file_reader(std::move(fr), leg);
+    return s;
+}
+
+/// The sources of this OS, in plan order. Defined by the one shell compiled for it
+/// (certificates_scan_{linux,macos,win}.cpp). Reads no object: names and listings only, plus the size-capped
+/// /etc/passwd read on Linux and the known-folder lookups on Windows, neither with a deadline of its own (ADR-3008 D7).
+[[nodiscard]] std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password);
+
+} // namespace yuzu::certificates_scan

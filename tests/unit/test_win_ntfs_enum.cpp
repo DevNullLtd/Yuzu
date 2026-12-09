@@ -562,6 +562,18 @@ TEST_CASE("link paths: a parent whose path could not be read drops its link and 
     CHECK(entry.paths[0] == u"\\dir\\kept");
 }
 
+TEST_CASE("link paths: a link whose name holds a backslash is dropped and sets truncated, its siblings stay",
+          "[bounded_os_call][agent]") {
+    // A name of `a\b` would read back as folder a and leaf b: the join never guesses which was meant.
+    FileNameEntry entry;
+    const std::vector<FileLink> links{{7, u"a\\b"}, {7, u"kept"}, {5, u"\\"}, {5, u"also"}};
+    win::detail::append_link_paths(links, kLinkedId, [] { return false; }, parent_of, entry);
+    CHECK(entry.truncated);
+    REQUIRE(entry.paths.size() == 2);
+    CHECK(entry.paths[0] == u"\\dir\\kept");
+    CHECK(entry.paths[1] == u"\\also");
+}
+
 TEST_CASE("link paths: the root directory's self link answers the parent path alone",
           "[bounded_os_call][agent]") {
     // The root's one link names the root itself as its parent, with the name ".". The join compares

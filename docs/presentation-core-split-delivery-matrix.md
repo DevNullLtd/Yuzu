@@ -122,8 +122,11 @@ The first draft asserted a falsified current state; a three-model adversarial pa
   twin yet, so `compliance` is not fully WS-B2-cutover-ready until that gap closes (tracked #4334) —
   do not read `compliance` as "done" the way `network`/`verify` are for their narrower read-only
   scope. Separately, a pre-existing confinement/audit gap on the legacy `GET /api/compliance/{id}`
-  route was found and is intentionally kept byte-identical rather than fixed in this seam PR (tracked
-  #4333, out of scope for a behaviour-preserving refactor).
+  route was found and intentionally kept byte-identical in this seam PR (tracked #4333, out of scope
+  for a behaviour-preserving refactor). **Closed 2026-12-05 by #4041:** the route now gates on the
+  fleet-read chokepoint, serves confined rows and summary through the shared builders, and writes a
+  fail-closed `compliance.agent_statuses.view` row (ADR-1005 ledger entry of that date). The
+  `compliance` family's WS-A3 mutator gap (#4334) is unaffected.
 - **`device` is the FOURTH family (PR #4484, MERGED to dev)** — the narrowest method set yet
   (`list_devices`/`lookup_device`, 1:1 with `GET /api/v1/devices[/{id}]`, INV-31-4; #2240 later added
   two in-process read shapes with no REST/MCP twin, `list_devices_basic` and `connected_count`, see

@@ -253,16 +253,21 @@ assert_eq "GET /metrics → 200 (server run with --metrics-no-auth or --metrics-
 # 200 with the OpenAPI document. A caller with NO session at all never
 # reaches the route's own perm_fn/A4 gate — the pre-routing chokepoint's
 # session-resolution check (server.cpp, "if (!session)") short-circuits
-# every unauthenticated /api/* request with its own pre-existing, non-A4
-# 401 body ({"error":{"code","message"},"meta"} — no correlation_id) BEFORE
-# routing, identically on every /api/v1/* route (verified against
-# GET /api/v1/me too) — a uniform pre-existing gap, not something #2057
-# introduced or scoped to fix.
+# every unauthenticated /api/* request BEFORE routing, identically on every
+# /api/v1/* route, with the A4 401 envelope (a correlation_id, matched by
+# the X-Correlation-Id header) and `WWW-Authenticate: Bearer`.
 status=$(http_status "GET" "/api/v1/openapi.json")
 assert_eq "GET /api/v1/openapi.json (unauthenticated) → 401" "401" "$status"
 OPENAPI_UNAUTH_BODY=$(curl -s "${SERVER_URL}/api/v1/openapi.json" 2>/dev/null || echo "")
 assert_contains "GET /api/v1/openapi.json (unauthenticated) body has error code 401" \
     '"code":401' "$OPENAPI_UNAUTH_BODY"
+assert_contains "GET /api/v1/openapi.json (unauthenticated) body carries a correlation_id" \
+    '"correlation_id":"req-' "$OPENAPI_UNAUTH_BODY"
+OPENAPI_UNAUTH_HEADERS=$(curl -s -D - -o /dev/null "${SERVER_URL}/api/v1/openapi.json" 2>/dev/null | tr -d '\r' || echo "")
+assert_contains "GET /api/v1/openapi.json (unauthenticated) carries WWW-Authenticate: Bearer" \
+    'WWW-Authenticate: Bearer' "$OPENAPI_UNAUTH_HEADERS"
+assert_contains "GET /api/v1/openapi.json (unauthenticated) carries X-Correlation-Id" \
+    'X-Correlation-Id: req-' "$OPENAPI_UNAUTH_HEADERS"
 
 if [[ -n "$ADMIN_PASS" ]]; then
     OPENAPI_COOKIE_JAR=$(mktemp /tmp/yuzu-sec-openapi-cookies.XXXXXX)

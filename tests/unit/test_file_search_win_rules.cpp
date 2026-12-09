@@ -19,7 +19,7 @@ using namespace yuzu::file_search;
 using namespace yuzu::file_search::win_rules;
 namespace cfs = yuzu::agent::confined_fs;
 namespace fsr = yuzu::shared::file_search;
-using Type = yuzu::component_inventory::DirEntry::Type;
+using Type = yuzu::shared::fs_walk::DirEntry::Type;
 
 namespace {
 
@@ -522,12 +522,87 @@ TEST_CASE("fstype_token: the allow-list holds the filesystems and no drive-type 
         CHECK_FALSE(yuzu::shared::is_searchable_local_fstype(token));
 }
 
+// ---- the source of a unit ----
+
+namespace {
+
+/// The facts that select the NTFS source on a fixed NTFS volume root: elevated, solid state, NVMe.
+yuzu::agent::win::NtfsVolume nvme_facts(std::uint32_t bus = 17) {
+    yuzu::agent::win::NtfsVolume v;
+    v.status = yuzu::agent::BoundedStatus::Completed;
+    v.ntfs = true;
+    v.seek_penalty = yuzu::agent::win::SeekPenalty::none;
+    v.bus_type = bus;
+    return v;
+}
+
+} // namespace
+
+TEST_CASE("enum_source_token: every refusal selects the walk, a fixed NTFS root on a solid-state fixed bus does not",
+          "[file_search][win_rules]") {
+    using yuzu::agent::BoundedStatus;
+    using yuzu::agent::win::NtfsVolume;
+    using yuzu::agent::win::SeekPenalty;
+    CHECK(enum_source_token(kDriveFixed, "NTFS", true, nvme_facts()) == kNtfsEnumSource);
+    CHECK(enum_source_token(kDriveFixed, "NTFS", true, nvme_facts(11)) == kNtfsEnumSource); // SATA
+
+    CHECK(enum_source_token(kDriveFixed, "NTFS", false, nvme_facts()).empty()); // not the volume root
+    for (const std::uint32_t drive : {kDriveUnknown, kDriveNoRootDir, kDriveRemovable, kDriveRemote, kDriveCdrom,
+                                      kDriveRamdisk})
+        CHECK(enum_source_token(drive, "NTFS", true, nvme_facts()).empty());
+    for (const char* fs_name : {"", "ReFS", "FAT32", "exFAT", "ntfs"})
+        CHECK(enum_source_token(kDriveFixed, fs_name, true, nvme_facts()).empty());
+    for (const BoundedStatus status :
+         {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned, BoundedStatus::Rejected}) {
+        NtfsVolume v = nvme_facts();
+        v.status = status;
+        CHECK(enum_source_token(kDriveFixed, "NTFS", true, v).empty());
+    }
+    for (const std::uint32_t error : {5u /*not elevated*/, 87u, 1005u}) {
+        NtfsVolume v = nvme_facts();
+        v.win_error = error;
+        CHECK(enum_source_token(kDriveFixed, "NTFS", true, v).empty());
+    }
+    NtfsVolume not_ntfs = nvme_facts();
+    not_ntfs.ntfs = false;
+    CHECK(enum_source_token(kDriveFixed, "NTFS", true, not_ntfs).empty());
+    for (const SeekPenalty penalty : {SeekPenalty::incurs, SeekPenalty::unknown}) {
+        NtfsVolume v = nvme_facts();
+        v.seek_penalty = penalty;
+        CHECK(enum_source_token(kDriveFixed, "NTFS", true, v).empty());
+    }
+    for (const std::uint32_t bus : {0u /*unknown*/, 4u /*1394*/, 7u /*USB*/, 12u /*SD*/, 13u /*MMC*/}) {
+        INFO(bus);
+        CHECK(enum_source_token(kDriveFixed, "NTFS", true, nvme_facts(bus)).empty());
+    }
+    CHECK(enum_source_token(kDriveFixed, "NTFS", true, NtfsVolume{}).empty()); // never asked
+
+    // the facts are asked only where they can matter
+    CHECK(ntfs_source_candidate(kDriveFixed, "NTFS", true));
+    CHECK_FALSE(ntfs_source_candidate(kDriveFixed, "NTFS", false));
+    CHECK_FALSE(ntfs_source_candidate(kDriveRemovable, "NTFS", true));
+    CHECK_FALSE(ntfs_source_candidate(kDriveFixed, "ReFS", true));
+}
+
+TEST_CASE("enum_source_token: a USB disk that reports a fixed drive and no seek penalty is walked",
+          "[file_search][win_rules]") {
+    CHECK(enum_source_token(kDriveFixed, "NTFS", true, nvme_facts(7)).empty());
+}
+
+TEST_CASE("ntfs_volume_name: the reads are bound to the volume GUID name, never a letter", "[file_search][win_rules]") {
+    const std::string guid = std::string("Volume{") + kGuidLower + "}";
+    CHECK(ntfs_volume_name("\\\\?\\" + guid + "\\") == guid);
+    for (const std::string& bad : {std::string("C:\\"), std::string("\\\\?\\C:\\"), guid, "\\\\?\\" + guid,
+                                   std::string("-"), std::string(), std::string("\\\\?\\Volume{x}\\")})
+        CHECK(ntfs_volume_name(bad).empty());
+}
+
 // ---- the refusal maps ----
 
 TEST_CASE("root_state_of and list_error_of read the primitive's refusals", "[file_search][win_rules]") {
     using R = cfs::Reason;
-    using S = yuzu::component_inventory::RootState;
-    using L = yuzu::component_inventory::ListError;
+    using S = yuzu::shared::fs_walk::RootState;
+    using L = yuzu::shared::fs_walk::ListError;
     // a cloud-family tag is no link; a link tag, or no tag, is
     CHECK(root_state_of(R::ReparseRejected, 0, 0x9000701A) == S::other);
     CHECK(root_state_of(R::ReparseRejected, 0, 0x9000201A) == S::other);

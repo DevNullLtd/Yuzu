@@ -124,9 +124,9 @@ constexpr const char* kRemovalsEpochBumpSql =
     "VALUES ('removals_epoch_nonce', gen_random_uuid()::text) "
     "ON CONFLICT (key) DO UPDATE SET value = excluded.value";
 // Bounds for the bump's one transaction. The statement timeout is the keyset read's (5 s) and bounds
-// the whole statement, a lock wait included: it fires before the 10 s lock timeout set here, which is
-// kept as the explicit lock bound (the upsert waits only on a concurrent writer of the same row,
-// which is another bump).
+// each statement, the wait for the bump lock below included: it always fires before the 10 s lock
+// timeout set here, which stays as the explicit lock bound should the statement timeout ever be
+// raised. A bump that waits longer than 5 s behind another bump rolls back (kRolledBack, retryable).
 constexpr const char* kEpochBumpLockTimeoutMs = "10000";
 // Serialises bumps (taken first in the bump transaction; released at its end). The key is a fixed
 // text, never derived from the schema name.
@@ -1524,7 +1524,7 @@ std::expected<RemovalsEpochBump, EpochBumpError> DeviceInventoryStore::bump_remo
         // the same previous epoch and each report it as the one it replaced.
         pg::PgResult lk = pg::exec_params(c, kRemovalsEpochBumpLockSql, std::vector<std::string>{});
         if (lk.status() != PGRES_TUPLES_OK) {
-            err = PQerrorMessage(c);
+            err = std::string("waiting for the bump lock: ") + PQerrorMessage(c);
             return false;
         }
         // Reads one epoch token inside this transaction; false (with `err`) on a NULL or mis-shaped one.

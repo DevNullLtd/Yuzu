@@ -102,6 +102,42 @@ std::string get_param(const httplib::Request& req, const char* k) {
     return req.has_param(k) ? req.get_param_value(k) : std::string{};
 }
 
+// A service-scoped token (`token_scope_service` non-empty) shares its minter's username but owns
+// nothing the result polls bind (`execution_owner_key` is empty for it), so work it dispatched here
+// could never be read back. The run arms refuse it BEFORE dispatching (it would otherwise dispatch
+// for nothing and then poll to a timeout), and the cached /detail refuses it because the cache is
+// keyed on the minter's username, which that token shares. Same field test as
+// `deny_fleet_wide_device_enumeration`.
+[[nodiscard]] bool is_service_scoped_session(const auth::Session& session) noexcept {
+    return !session.token_scope_service.empty();
+}
+
+// The one audit row of a refused service-scoped call (#9163): `failure`, detail
+// `service_scoped_refused`, no request text. Set-and-proceed: a row that cannot be stored flags the
+// response (`Sec-Audit-Failed`) and the refusal stands, since nothing was going to be sent. An
+// empty writer is audit-off, as everywhere else. Call it only after the device id was checked, so
+// `device` is the audit-safe id.
+template <class AuditWriter>
+void audit_service_scoped_refusal(const AuditWriter& audit, const httplib::Request& req,
+                                  httplib::Response& res, const std::string& action,
+                                  const std::string& device) {
+    (void)detail::emit_behavioral_audit(audit, req, res, action, "failure", "Agent", device,
+                                        "service_scoped_refused");
+}
+
+constexpr const char* kServiceScopedRunRefusal =
+    "Service-scoped API tokens cannot run this tool, because its results can only be read by the "
+    "operator who ran it and a service-scoped token has no such identity. Use an operator "
+    "session.";
+
+// The capture-sources push reads no result, so the run arms' reason (its results could not be read
+// back) does not apply to it. A service-scoped token is refused there by owner ruling (#9163): a
+// token confined to a service does not change what a device captures, which stays with an operator
+// session. Refused after the permission checks and before the result counter and any dispatch, with
+// one `failure` audit row.
+constexpr const char* kServiceScopedPushRefusal =
+    "Service-scoped API tokens cannot change capture sources. Use an operator session.";
+
 // A device id reaches `target_id` on every audit row and on the permission-denial audit, so an
 // over-long or control-byte id is refused with a 400 before any scoped check or audit write
 // (#7811). Returns true when refused; the same shape as hardware_routes.cpp's id floor.
@@ -322,6 +358,10 @@ constexpr std::size_t kMaxEchoHoursOutputBytes = 256 * 1024;
 // stops appending once `max_bytes` is passed, so memory is bounded at the cap plus one frame and
 // the output stays over the cap for the caller's own over-cap branch. Returns
 // {ready, output, failed, error}.
+// `bound` is the poll's `decide_poll_record_bind` verdict (`EchoTreeRoutes::poll_binds_`), decided by
+// the caller: when false NO stored row is read and the answer is the not-ready one a command with no
+// rows yet gets, so the caller renders its usual pending card and an unbound id is no oracle. It has
+// no default so every call site states its verdict.
 struct PollResult {
     bool ready = false;
     bool failed = false;
@@ -329,9 +369,9 @@ struct PollResult {
     std::string error;
 };
 PollResult poll_command(const EchoTreeRoutes::ResponsesFn& responses_fn, const std::string& command_id,
-                        const std::string& device, std::size_t max_bytes) {
+                        const std::string& device, std::size_t max_bytes, bool bound) {
     PollResult pr;
-    if (!responses_fn)
+    if (!bound || !responses_fn)
         return pr;
     // #1634: scope the poll read at the store seam (q.agent_id); the post-filter
     // on `device` below is retained as defense-in-depth.
@@ -523,6 +563,32 @@ bool EchoTreeRoutes::deny_fleet_wide_device_enumeration(const httplib::Request& 
     if (out_session)
         *out_session = std::move(session);
     return false;
+}
+
+bool EchoTreeRoutes::poll_binds_(const auth::Session& session, const std::string& command_id,
+                                 std::string_view action, PollTickState& tick) const {
+    // One poll tick reads up to three ids in turn. After the FIRST lookup degrade of the tick the
+    // store is struggling: skip the rest of the tick's lookups (they read as unbound, so pending)
+    // and let the degrade be counted once, not once per id. A miss or a refusal never stops it.
+    if (tick.lookup_degraded)
+        return false;
+    // The helper refuses an unwired lookup, an unwired owner closure (an EMPTY RequireOwner::fn
+    // fails closed) and a malformed id, all with no lookup and no count.
+    RecordOwnerAdmitsFn admits;
+    if (record_owner_admits_fn_)
+        admits = [this, &session](const CommandRecord& rec) {
+            return record_owner_admits_fn_(session, rec);
+        };
+    const auto verdict = decide_poll_record_bind(command_record_fn_, command_id, "echo", action,
+                                                 RequireOwner{std::move(admits)});
+    // Only a real lookup degrade is counted: a miss, a mismatch or an owner refusal would signal
+    // which command ids exist.
+    if (!verdict.degrade_reason.empty()) {
+        tick.lookup_degraded = true;
+        if (poll_record_degrade_fn_)
+            poll_record_degrade_fn_("echo_tree", verdict.degrade_reason);
+    }
+    return verdict.bound;
 }
 
 void EchoTreeRoutes::cache_put(const std::string& token, ReconEntry entry) {
@@ -726,6 +792,20 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
             tree_note(res, "Live device query is unavailable on this server.");
             return;
         }
+        // A service-scoped token is refused before anything is dispatched (see
+        // `is_service_scoped_session`): its result poll can never bind, so a dispatch would only
+        // run work nobody can read.
+        const auto run_session = auth_fn_(req, res);
+        if (!run_session) {
+            res.status = 401;
+            res.set_content("auth required", "text/plain");
+            return;
+        }
+        if (is_service_scoped_session(*run_session)) {
+            audit_service_scoped_refusal(audit_fn_, req, res, "echo.process_tree.read", device);
+            tree_note(res, kServiceScopedRunRefusal);
+            return;
+        }
         // The window's whole hourly buckets feed the Hour selector; the tree and connections
         // are read for ONE hour. A custom window that does not parse is refused here (#4644).
         EchoWindow win;
@@ -834,9 +914,19 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
             } catch (...) {
             }
         }
-        const PollResult proc = poll_command(responses_fn_, pcmd, device, kMaxEchoProcOutputBytes);
-        const PollResult tcp = poll_command(responses_fn_, tcmd, device, kMaxEchoTcpOutputBytes);
-        const PollResult hrs = poll_command(responses_fn_, hcmd, device, kMaxEchoHoursOutputBytes);
+        // All three ids are echo/sql commands this session dispatched at /run: each is bound to
+        // that pair and to the polling session before its stored rows are read. An unbound id
+        // reads no row and so renders the pending card below, like a command with no rows yet.
+        PollTickState tick;
+        const bool proc_bound = poll_binds_(*session, pcmd, "sql", tick);
+        const bool tcp_bound = poll_binds_(*session, tcmd, "sql", tick);
+        const bool hrs_bound = poll_binds_(*session, hcmd, "sql", tick);
+        const PollResult proc =
+            poll_command(responses_fn_, pcmd, device, kMaxEchoProcOutputBytes, proc_bound);
+        const PollResult tcp =
+            poll_command(responses_fn_, tcmd, device, kMaxEchoTcpOutputBytes, tcp_bound);
+        const PollResult hrs =
+            poll_command(responses_fn_, hcmd, device, kMaxEchoHoursOutputBytes, hrs_bound);
         // The process query is essential; the TCP and hour-list queries are best-effort past
         // their grace.
         const bool side_done = (tcp.ready && hrs.ready) || attempt >= kTcpGraceAttempts;
@@ -1027,6 +1117,13 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
             // First call: dispatch the two queries for the hour the tree shows, or for the
             // default 24-hour window when none was picked (the render then takes the newest
             // hour that has rows). Both bounds are std::int64_t (see the /run SECURITY note).
+            // Refused before anything is dispatched: see `is_service_scoped_session`.
+            if (is_service_scoped_session(*session)) {
+                audit_service_scoped_refusal(audit_fn_, req, res, "echo.dns.read", device);
+                audit_service_scoped_refusal(audit_fn_, req, res, "echo.arp.read", device);
+                note(res, kServiceScopedRunRefusal);
+                return;
+            }
             const EchoWindow win = *hour_ts > 0
                                        ? EchoWindow{*hour_ts, *hour_ts}
                                        : resolve_echo_window("24h", 0, 0, now_epoch_seconds());
@@ -1081,8 +1178,15 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
             } catch (...) {
             }
         }
-        const PollResult dns = poll_command(responses_fn_, dcmd, device, kMaxEchoDeviceNetOutputBytes);
-        const PollResult arp = poll_command(responses_fn_, acmd, device, kMaxEchoDeviceNetOutputBytes);
+        // Both ids are echo/sql commands this session dispatched above: bound to that pair and to
+        // the polling session before any stored row is read (an unbound id renders pending).
+        PollTickState tick;
+        const bool dns_bound = poll_binds_(*session, dcmd, "sql", tick);
+        const bool arp_bound = poll_binds_(*session, acmd, "sql", tick);
+        const PollResult dns =
+            poll_command(responses_fn_, dcmd, device, kMaxEchoDeviceNetOutputBytes, dns_bound);
+        const PollResult arp =
+            poll_command(responses_fn_, acmd, device, kMaxEchoDeviceNetOutputBytes, arp_bound);
         if (!dns.ready || !arp.ready) {
             if (attempt >= kMaxAttempts) {
                 note(res, "No response from the device (timed out). Re-select the host to retry.");
@@ -1225,6 +1329,12 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
         std::string scmd = get_param(req, "scmd");
         std::string ccmd = get_param(req, "ccmd");
         if (scmd.empty() || ccmd.empty()) {
+            // Refused before anything is dispatched: see `is_service_scoped_session`.
+            if (is_service_scoped_session(*session)) {
+                audit_service_scoped_refusal(audit_fn_, req, res, "echo.sources.read", device);
+                note(res, kServiceScopedRunRefusal);
+                return;
+            }
             const auto caller = caller_fn_(req);
             const auto sout = dispatch_fn_("echo", "status", {device}, "", {}, caller);
             const auto cout = dispatch_fn_("echo", "compatibility", {device}, "", {}, caller);
@@ -1258,8 +1368,16 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
             } catch (...) {
             }
         }
-        const PollResult st = poll_command(responses_fn_, scmd, device, kMaxEchoStatusOutputBytes);
-        const PollResult cp = poll_command(responses_fn_, ccmd, device, kMaxEchoStatusOutputBytes);
+        // The status id is the echo/status command and the compatibility id the echo/compatibility
+        // command this session dispatched above: each bound to its own pair and to the polling
+        // session before its stored rows are read (an unbound id renders pending).
+        PollTickState tick;
+        const bool st_bound = poll_binds_(*session, scmd, "status", tick);
+        const bool cp_bound = poll_binds_(*session, ccmd, "compatibility", tick);
+        const PollResult st =
+            poll_command(responses_fn_, scmd, device, kMaxEchoStatusOutputBytes, st_bound);
+        const PollResult cp =
+            poll_command(responses_fn_, ccmd, device, kMaxEchoStatusOutputBytes, cp_bound);
         if (!st.ready || !cp.ready) {
             if (attempt >= kMaxAttempts) {
                 note(res, "No response from the device (timed out). Re-select the host to retry.");
@@ -1335,6 +1453,31 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
         if (!dispatch_fn_) {
             push_refusal(res, "Live device dispatch is unavailable on this server.",
                          "Live device dispatch is unavailable on this server.");
+            return;
+        }
+        // Refused after the permission checks (so a token is audited only for a device it may
+        // act on, as at the run arms) and before the `attempted` row, the result counter and any
+        // dispatch: see `kServiceScopedPushRefusal`. The one `failure` row names the operator
+        // account that minted the token and carries no request text. A row that cannot be stored
+        // does not change the refusal (nothing was going to be sent): the header carries the signal.
+        if (is_service_scoped_session(*session)) {
+            if (audit_as_session_fn_) {
+                const AuditFn refusal_audit =
+                    [this, &session](const httplib::Request& rq, const std::string& action,
+                                     const std::string& result, const std::string& target_type,
+                                     const std::string& target_id, const std::string& text) {
+                        return audit_as_session_fn_(
+                            rq, *session, auth::role_to_string(auth::effective_role(*session)),
+                            action, result, target_type, target_id, text);
+                    };
+                audit_service_scoped_refusal(refusal_audit, req, res, "echo.sources.configure",
+                                             device);
+            } else {
+                // A wiring fault, not an audit-store outage: the refusal stands with no row.
+                spdlog::error("capture-sources push: no session-bound audit writer wired, the "
+                              "service-scoped refusal wrote no audit row");
+            }
+            push_refusal(res, kServiceScopedPushRefusal, kServiceScopedPushRefusal);
             return;
         }
         // Allowlist of source names — never interpolate an arbitrary token into the
@@ -1583,7 +1726,11 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
         // identity even within the same management scope. An empty principal can never
         // match (a valid session always carries a non-empty username — auth_db rejects
         // empty — but enforce it locally so the binding never degrades to ""=="").
-        if (principal.empty() || principal != session->username) {
+        // A service-scoped token is refused too, with the SAME note: its username is its minter's,
+        // so the comparison alone would admit it to a cache entry the minter made (a leaked token),
+        // and a distinct note would tell it the token exists.
+        if (is_service_scoped_session(*session) || principal.empty() ||
+            principal != session->username) {
             note(res, "This reconstruction belongs to a different session. Re-run the tree.");
             return;
         }

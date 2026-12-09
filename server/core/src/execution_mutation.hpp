@@ -114,7 +114,8 @@ enum class ExecutionMutationStatus {
     kNotFound,        ///< nonexistent OR hidden from this caller (indistinguishable).
     kAuditFailed,     ///< the attempted row was not durable; the effect was NOT performed.
     kAlreadyFinished, ///< cancel only: unknown-by-now or already terminal; no state change.
-    kStoreFailed,     ///< the effect itself failed; nothing changed.
+    kStoreFailed,     ///< the effect reported failure; retryable. Nothing changed, unless only the
+                      ///< COMMIT acknowledgement was lost.
     kEffectThrew,     ///< the effect THREW: its outcome is unknown; a `failure` row is written and
                       ///< NO retry is advertised (the write may have landed).
 };

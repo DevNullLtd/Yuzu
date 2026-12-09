@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -63,6 +64,7 @@
 #endif
 
 #include "icmp_probe.hpp" // yuzu::shared::IcmpSession — shared unprivileged ping sweep
+#include "outbound_destination.hpp" // loopback_opt_in (#8277)
 
 #include "bounded_wait.hpp"        // yuzu::shared::bounded_call — uncancellable-call timeout
 #include "discovery_scan_plan.hpp" // pure sweep bounds + honest-degrade decisions
@@ -93,6 +95,9 @@ static_assert(static_cast<int>(NlnsMaximum) == yuzu::discovery::kNlnsMaximum);
 #endif
 
 namespace {
+
+// The endpoint-wide loopback opt-in (`agent.allow_loopback_destinations`), read ONCE in init().
+std::atomic<bool> g_allow_loopback{false};
 
 // ── Input sanitization ────────────────────────────────────────────────────────
 
@@ -439,7 +444,10 @@ public:
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
     }
 
-    yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override {
+    yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
+        g_allow_loopback.store(yuzu::shared::outbound::loopback_opt_in(
+                                   ctx.get_config("agent.allow_loopback_destinations")),
+                               std::memory_order_relaxed);
         return {};
     }
 
@@ -494,6 +502,21 @@ private:
         }
 
         auto hosts = enumerate_hosts(base_ip, prefix_len);
+        // Destination guard (#8277): judge EVERY host address through the shared rule, not the
+        // CIDR base. Refused hosts are never probed, never read from the ARP table into the result
+        // and never reverse-resolved; they are counted, not named (no address on the wire).
+        std::size_t refused_hosts = 0;
+        if (!hosts.empty()) {
+            auto filtered = yuzu::discovery::filter_hosts_by_policy(
+                hosts, yuzu::shared::outbound::DestinationPolicy::never_probeable_tier(
+                           g_allow_loopback.load(std::memory_order_relaxed)));
+            refused_hosts = filtered.refused;
+            if (filtered.allowed.empty() && refused_hosts > 0) {
+                ctx.write_output("status|error|destination_refused");
+                return 1;
+            }
+            hosts = std::move(filtered.allowed);
+        }
         if (hosts.empty()) {
             // Two different refusals: a /16 is not "too large" as a prefix, and
             // a /31 has no host bits at all. One message for both told an
@@ -510,6 +533,13 @@ private:
         }
 
         ctx.report_progress(5);
+        yuzu::discovery::MaybeDegrade refused_degrade;
+        if (refused_hosts > 0) {
+            ctx.write_output(std::format(
+                "status|warning|{} host addresses of the subnet are not scanned (destination_refused)",
+                refused_hosts));
+            refused_degrade = {true, yuzu::discovery::destinations_refused_degrade()};
+        }
 
         // Overall scan timeout: abort after 300 seconds and return partial results
         constexpr int kScanTimeoutSeconds = 300;
@@ -524,7 +554,7 @@ private:
         // it once per condition would let only the LAST one survive
         // (governance Gate 4 consistency-auditor finding). set_result_status
         // is called exactly once, at the end, with the worst report seen.
-        yuzu::discovery::MaybeDegrade worst_degrade;
+        yuzu::discovery::MaybeDegrade worst_degrade = refused_degrade;
 
         // Step 1: Get current ARP table (fast, pre-populated entries)
         auto arp_read = get_arp_table();

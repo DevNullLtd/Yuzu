@@ -1,0 +1,1979 @@
+// test_spark_registry_chain.cpp - the pure half of the Registry ancestor event chain
+// (agents/core/src/spark_registry_chain.hpp, #7877 R3 PR-A). Cross-platform: the
+// header names no Windows type, so this runs on Linux and macOS as well as Windows, which keeps
+// the chain's constants, cause table and predicates compiled and exercised off the one platform
+// whose translation unit (spark_registry.cpp) will include it. Tagged like the verdict tests
+// ([spark][mechanism][7877]) plus [r3chain] (commit A-9), so it runs in the dedicated agent shard
+// F on every OS; that also keeps shard F non-empty on Linux and macOS.
+//
+// This file holds the pure cases L2, L3, L6, L7, L8 and L9 (constants, the cause table and its warn
+// text, predicates, the transient/permanent classification of a partial cause) and L1, the
+// chain-debt table, plus a floor_due case (a never-launched watch is due at once). L1 drives the
+// header's five debt transitions and the fire-converted helper through a small test-local model of
+// the rows (the ROWS legend in the header); the model owns every field the header does not (probe
+// state, the staged purpose, the retry deadline, the counters), and the header owns the five debt
+// scalars. The model pins the TABLE; it cannot see statement order or call guards inside
+// spark_registry.cpp, which the real-mechanism Windows cases prove. It also ABSTRACTS retry timing:
+// its row 5 retries at now plus a fixed seed where production doubles the admission backoff, its
+// fault restamp (row 9) uses the seed where production's fail_backend_locked uses the 30 s doubling
+// ladder, and its row 10d assumes the converted job attempted a chain; the real timings are the
+// Windows cases' to prove.
+//
+// Each case names the mutation that would break it.
+
+#include "spark_registry_chain.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+using namespace yuzu::agent::registry_chain;
+
+namespace {
+
+/// Every ChainCause value, in declaration order.
+std::vector<ChainCause> all_causes() {
+    std::vector<ChainCause> v;
+    for (std::size_t i = 0; i < kChainCauseCount; ++i)
+        v.push_back(static_cast<ChainCause>(i));
+    return v;
+}
+
+/// Widen an ASCII string (the test inputs are ASCII, so a char-wise widen is exact).
+std::wstring widen(const std::string& s) {
+    return std::wstring(s.begin(), s.end());
+}
+
+/// `n` components "c0\c1\...\c(n-1)".
+std::string path_of(std::size_t n) {
+    std::string p;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (i != 0)
+            p += '\\';
+        p += 'c';
+        p += std::to_string(i);
+    }
+    return p;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------------------------
+// L2: the floor and the other constants
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("Registry chain L2: the floor is a positive constant, never derived from a flag",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M10 (L2 leg): the floor read from path_verify_ms_ or 0 -> either the header's
+    // static_assert fails to build or this value check goes red. A zero floor lets every signal
+    // launch an event verification at once.
+    // (The header carries the compile-time static_assert; this is the runtime half, so the
+    // pin still goes red at case level if that static_assert is ever dropped with the value.)
+    CHECK(kRegChainFloor > std::chrono::milliseconds{0});
+    CHECK(kRegChainFloor == std::chrono::milliseconds{5'000}); // File parity; P6 and P10 move it
+}
+
+TEST_CASE("Registry chain L2: the other constants hold their ruled values",
+          "[spark][mechanism][7877][r3chain]") {
+    static_assert(kRegChainTraversalBudget.count() > 0);
+    CHECK(kRegChainTraversalBudget == std::chrono::milliseconds{100});
+    CHECK(kRegChainMaxDepth == 64);
+    CHECK(kRegChainDebtStarvedFloors == 3);
+    // Owner ruling (2026-12-01): node 1 is armed under every root kind. expected_nodes, the
+    // top-node rule of chain_observable and the L7 and L8 expectations below all take node 1 as
+    // a candidate, so flipping this constant alone is not a switch: this pin fails first.
+    static_assert(kRegChainIncludesNode1);
+    CHECK(kRegChainIncludesNode1);
+    // The armed mask is a std::uint64_t and the saturated component count must fit a uint8_t.
+    static_assert(kRegChainMaxDepth <= 64);
+    static_assert(kRegChainMaxDepth + 1 <= 255);
+}
+
+TEST_CASE("Registry chain L2: the cause table is closed and ordered",
+          "[spark][mechanism][7877][r3chain]") {
+    // The counters of a later commit are indexed by cause; a value added or moved silently
+    // shifts every one of them.
+    CHECK(kChainCauseCount == 14);
+    CHECK(static_cast<std::size_t>(ChainCause::off) == 0);
+    CHECK(static_cast<std::size_t>(ChainCause::stale) == kChainCauseCount - 1);
+    CHECK(static_cast<std::uint8_t>(ChainResult::NotAttempted) != static_cast<std::uint8_t>(ChainResult::Attempted));
+}
+
+// ---------------------------------------------------------------------------------------------
+// L3: chain_observable over every mask up to 8 nodes
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+/// The rule restated independently of the header (3.2): node k is armed OR node k-1 is armed,
+/// and node 1 has no node above it so it must be armed. `armed(k)` is bit k-1.
+ChainObservability oracle_observable(std::uint64_t mask, unsigned n) {
+    const auto armed = [&](unsigned k) { return ((mask >> (k - 1)) & 1u) != 0; };
+    if (n == 0)
+        return {true, ChainCause::complete};
+    if (!armed(1))
+        return {false, ChainCause::top_unreadable};
+    bool any_gap = false;
+    for (unsigned k = 2; k <= n; ++k) {
+        if (!armed(k) && !armed(k - 1))
+            return {false, ChainCause::denied_pair};
+        if (!armed(k))
+            any_gap = true;
+    }
+    return {true, any_gap ? ChainCause::denied : ChainCause::complete};
+}
+} // namespace
+
+TEST_CASE("Registry chain L3: chain_observable agrees with the rule on every mask up to 8 nodes",
+          "[spark][mechanism][7877][r3chain]") {
+    for (unsigned n = 0; n <= 8; ++n) {
+        for (std::uint64_t mask = 0; mask < (std::uint64_t{1} << n); ++mask) {
+            const auto got = chain_observable(mask, static_cast<std::uint8_t>(n));
+            const auto want = oracle_observable(mask, n);
+            INFO("n=" << n << " mask=" << mask);
+            CHECK(got.observable == want.observable);
+            CHECK(got.cause == want.cause);
+        }
+    }
+}
+
+TEST_CASE("Registry chain L3: the named shapes", "[spark][mechanism][7877][r3chain]") {
+    SECTION("zero nodes is complete and observable") {
+        const auto r = chain_observable(0, 0);
+        CHECK(r.observable);
+        CHECK(r.cause == ChainCause::complete);
+    }
+    SECTION("every node armed is complete") {
+        const auto r = chain_observable(0b1111, 4);
+        CHECK(r.observable);
+        CHECK(r.cause == ChainCause::complete);
+    }
+    SECTION("a single unarmed node below the top is observable through its parent, cause denied") {
+        // Nodes 1 and 3 armed, node 2 unarmed: node 2's rename is seen by armed node 1.
+        const auto r = chain_observable(0b101, 3);
+        CHECK(r.observable);
+        CHECK(r.cause == ChainCause::denied);
+    }
+    SECTION("two consecutive unarmed nodes are denied_pair and unobservable") {
+        // Mutation: the pair rule dropped -> a rename of node 3 is reported observable.
+        const auto r = chain_observable(0b10001, 5); // nodes 2, 3, 4 unarmed
+        CHECK_FALSE(r.observable);
+        CHECK(r.cause == ChainCause::denied_pair);
+    }
+    SECTION("node 1 unarmed is top_unreadable on every root kind") {
+        // The rule has no root-kind input: node 1 has no node above it, so it must be armed.
+        const auto r = chain_observable(0b110, 3);
+        CHECK_FALSE(r.observable);
+        CHECK(r.cause == ChainCause::top_unreadable);
+    }
+    SECTION("node 1 unarmed beside an unarmed node 2 reports the top, not the pair") {
+        const auto r = chain_observable(0b100, 3);
+        CHECK_FALSE(r.observable);
+        CHECK(r.cause == ChainCause::top_unreadable);
+    }
+    SECTION("a single node that is unarmed is top_unreadable") {
+        const auto r = chain_observable(0, 1);
+        CHECK_FALSE(r.observable);
+        CHECK(r.cause == ChainCause::top_unreadable);
+    }
+    SECTION("mask bits above node_count are ignored") {
+        const auto r = chain_observable(~std::uint64_t{0} << 3, 3); // bits 0..2 clear, the rest set
+        CHECK_FALSE(r.observable);
+        CHECK(r.cause == ChainCause::top_unreadable);
+        const auto ok = chain_observable(0b111, 3);
+        CHECK(ok.observable);
+        CHECK(chain_observable(0b111 | (std::uint64_t{1} << 40), 3).cause == ChainCause::complete);
+    }
+    SECTION("64 nodes are the widest chain; more is too_deep and never observable") {
+        const auto full = chain_observable(~std::uint64_t{0}, 64);
+        CHECK(full.observable);
+        CHECK(full.cause == ChainCause::complete);
+        const auto top_gap = chain_observable(~std::uint64_t{0} >> 1, 64); // node 64 unarmed
+        CHECK(top_gap.observable);
+        CHECK(top_gap.cause == ChainCause::denied);
+        const auto deep = chain_observable(~std::uint64_t{0}, 65);
+        CHECK_FALSE(deep.observable);
+        CHECK(deep.cause == ChainCause::too_deep);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// L6: too_deep at 65 components
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("Registry chain L6: 65 components is too_deep, 64 is not",
+          "[spark][mechanism][7877][r3chain]") {
+    const std::string p64 = path_of(64);
+    const std::string p65 = path_of(65);
+    CHECK(held_components(std::string_view{p64}) == 64);
+    CHECK(held_components(std::string_view{p65}) == 65);
+    CHECK(held_components(std::string_view{p64}) <= kRegChainMaxDepth);
+    CHECK(held_components(std::string_view{p65}) > kRegChainMaxDepth);
+    const std::wstring w64 = widen(p64);
+    const std::wstring w65 = widen(p65);
+    CHECK(held_components(std::wstring_view{w64}) == 64);
+    CHECK(held_components(std::wstring_view{w65}) == 65);
+    CHECK(held_components(std::wstring_view{w65}) > kRegChainMaxDepth);
+    // expected_nodes of the deepest legal path, and of the saturated one (no node is opened
+    // for a too_deep result; the number only has to be defined and not wrap).
+    CHECK(expected_nodes(held_components(std::string_view{p64})) == 63);
+    CHECK(expected_nodes(held_components(std::string_view{p65})) == 64);
+}
+
+// ---------------------------------------------------------------------------------------------
+// L7: the component counter and the k-th cut
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("Registry chain L7: held_components counts components in both widths",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M39: held_components off by one -> every row below moves.
+    CHECK(held_components(std::string_view{"A\\B\\C"}) == 3);
+    CHECK(held_components(std::string_view{"A"}) == 1);
+    CHECK(held_components(std::string_view{""}) == 0);
+    CHECK(held_components(std::wstring_view{L"A\\B\\C"}) == 3);
+    CHECK(held_components(std::wstring_view{L"A"}) == 1);
+    CHECK(held_components(std::wstring_view{L""}) == 0);
+    CHECK(held_components(std::string_view{"Software\\Vendor\\Product\\Key"}) == 4);
+}
+
+TEST_CASE("Registry chain L7: the count saturates at 65 and never wraps a uint8_t",
+          "[spark][mechanism][7877][r3chain]") {
+    const std::string p300 = path_of(300);
+    CHECK(held_components(std::string_view{p300}) == 65);
+    const std::wstring w300 = widen(p300);
+    CHECK(held_components(std::wstring_view{w300}) == 65);
+    // 256 components would wrap a uint8_t to 0 without the saturation.
+    const std::string p256 = path_of(256);
+    CHECK(held_components(std::string_view{p256}) == 65);
+    const std::string p1000 = path_of(1000);
+    CHECK(held_components(std::string_view{p1000}) == 65);
+}
+
+TEST_CASE("Registry chain L7: the narrow and wide overloads agree on every input",
+          "[spark][mechanism][7877][r3chain]") {
+    const std::vector<std::string> inputs = {
+        "",           "A",       "A\\B",     "A\\B\\C",      "\\",
+        "\\\\",       "A\\",     "A\\\\B",   "\\A",          "A\\B\\",
+        "A\\\\\\B",   path_of(1), path_of(2), path_of(63),    path_of(64),
+        path_of(65),  path_of(66), path_of(255), path_of(256), path_of(257),
+        path_of(300),
+    };
+    for (const auto& s : inputs) {
+        const std::wstring w = widen(s);
+        INFO("input length " << s.size());
+        CHECK(held_components(std::string_view{s}) == held_components(std::wstring_view{w}));
+        for (std::size_t k = 0; k <= 70; ++k)
+            CHECK(prefix_end(std::string_view{s}, k) == prefix_end(std::wstring_view{w}, k));
+    }
+}
+
+TEST_CASE("Registry chain L7: a wide unit whose low byte is a backslash is not a separator",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M65: the separator test narrowed to the low byte, `(unit & 0xFF) == 0x5C`, in
+    // held_components_impl or prefix_end_impl or prefix_cut_usable_impl. Every other wide input of
+    // this file is an ASCII widen, which a narrowed compare reads exactly as the full one.
+    // U+015C (S with circumflex) is 0x015C: its low byte is 0x5C, a backslash.
+    const std::wstring lookalike = L"A\u015CB";
+    REQUIRE(lookalike.size() == 3);
+    CHECK(held_components(std::wstring_view{lookalike}) == 1);
+    CHECK(prefix_end(std::wstring_view{lookalike}, 1) == kPrefixNone);
+    // One real separator and one look-alike: two components, one cut, at the real one.
+    const std::wstring mixed = L"A\u015CB\\C";
+    REQUIRE(mixed.size() == 5);
+    CHECK(held_components(std::wstring_view{mixed}) == 2);
+    CHECK(prefix_end(std::wstring_view{mixed}, 1) == 3);
+    CHECK(prefix_end(std::wstring_view{mixed}, 2) == kPrefixNone);
+    CHECK(prefix_cut_usable(std::wstring_view{mixed}, 3));
+    // The look-alike right before a real separator is a component, not an empty one.
+    const std::wstring before = L"\u015C\\B";
+    CHECK(held_components(std::wstring_view{before}) == 2);
+    CHECK(prefix_end(std::wstring_view{before}, 1) == 1);
+    CHECK(prefix_cut_usable(std::wstring_view{before}, 1));
+}
+
+TEST_CASE("Registry chain L7: an empty prefix or an empty component is not a usable cut",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M66: prefix_cut_usable answering true for every existing cut (or arm_chain not
+    // asking it). Cut 0 is the EMPTY prefix of a key that starts with a backslash: opening it,
+    // RegOpenKeyExW(root, L""), completes every notification pending on the predefined root. A
+    // doubled separator cuts at a prefix that ends in a separator. expected_nodes counts every cut
+    // held_components implies, so a refused cut leaves fewer armed nodes and a partial cause.
+    const auto usable = [](std::wstring_view p, std::size_t k) {
+        return prefix_cut_usable(p, prefix_end(p, k));
+    };
+    SECTION("a leading separator: the first cut is the empty prefix") {
+        const std::wstring p = L"\\A\\B";
+        CHECK(held_components(std::wstring_view{p}) == 3);
+        CHECK(expected_nodes(held_components(std::wstring_view{p})) == 2);
+        CHECK(prefix_end(std::wstring_view{p}, 1) == 0);
+        CHECK_FALSE(usable(p, 1));
+        CHECK(prefix_end(std::wstring_view{p}, 2) == 2);
+        CHECK(usable(p, 2)); // the cut after `\A` is a plain one: arm_chain stops at the first bad cut
+    }
+    SECTION("a doubled separator: the cut after it ends in a separator") {
+        const std::wstring p = L"A\\\\B\\C";
+        CHECK(held_components(std::wstring_view{p}) == 4);
+        CHECK(prefix_end(std::wstring_view{p}, 1) == 1);
+        CHECK(usable(p, 1));
+        CHECK(prefix_end(std::wstring_view{p}, 2) == 2);
+        CHECK_FALSE(usable(p, 2)); // the prefix is `A\`
+        CHECK(prefix_end(std::wstring_view{p}, 3) == 4);
+        CHECK(usable(p, 3));
+    }
+    SECTION("a trailing separator adds no unusable cut: the last component is never a node") {
+        const std::wstring p = L"A\\B\\";
+        CHECK(held_components(std::wstring_view{p}) == 3);
+        CHECK(expected_nodes(held_components(std::wstring_view{p})) == 2);
+        CHECK(usable(p, 1));
+        CHECK(usable(p, 2));
+        CHECK(prefix_end(std::wstring_view{p}, 3) == kPrefixNone);
+        CHECK_FALSE(usable(p, 3));
+    }
+    SECTION("a plain path: every cut is usable, in both widths") {
+        const std::wstring w = L"A\\B\\C\\D";
+        const std::string n = "A\\B\\C\\D";
+        for (std::size_t k = 1; k <= 3; ++k) {
+            CHECK(usable(w, k));
+            CHECK(prefix_cut_usable(std::string_view{n}, prefix_end(std::string_view{n}, k)));
+        }
+    }
+    SECTION("the empty string and the no-cut answer") {
+        const std::wstring e;
+        CHECK(held_components(std::wstring_view{e}) == 0);
+        CHECK(prefix_end(std::wstring_view{e}, 1) == kPrefixNone);
+        CHECK_FALSE(usable(e, 1));
+        CHECK_FALSE(prefix_cut_usable(std::wstring_view{L"A\\B"}, kPrefixNone));
+        CHECK_FALSE(prefix_cut_usable(std::wstring_view{L"A\\B"}, 0));
+        CHECK_FALSE(prefix_cut_usable(std::wstring_view{L"A\\B"}, 100));
+        // A cut equal to the size is past the last character: no such cut (an `<=` would read
+        // path[2] here and answer usable).
+        CHECK_FALSE(prefix_cut_usable(std::wstring_view{L"A\\B"}, 3));
+        CHECK_FALSE(prefix_cut_usable(std::string_view{"A\\B"}, 3));
+    }
+}
+
+TEST_CASE("Registry chain L7: prefix_end is the k-th cut", "[spark][mechanism][7877][r3chain]") {
+    const std::string p = "A\\B\\C";
+    SECTION("the k-th prefix is the text before the k-th separator") {
+        CHECK(prefix_end(std::string_view{p}, 1) == 1);
+        CHECK(prefix_end(std::string_view{p}, 2) == 3);
+        CHECK(p.substr(0, prefix_end(std::string_view{p}, 1)) == "A");
+        CHECK(p.substr(0, prefix_end(std::string_view{p}, 2)) == "A\\B");
+    }
+    SECTION("the same in the wide width") {
+        const std::wstring w = L"A\\B\\C";
+        CHECK(prefix_end(std::wstring_view{w}, 1) == 1);
+        CHECK(prefix_end(std::wstring_view{w}, 2) == 3);
+        CHECK(w.substr(0, prefix_end(std::wstring_view{w}, 1)) == L"A");
+        CHECK(w.substr(0, prefix_end(std::wstring_view{w}, 2)) == L"A\\B");
+    }
+    SECTION("there is no cut for k = 0, for the full path, or beyond it") {
+        // The full path is the target, not a node: a path of n components has n-1 cuts.
+        CHECK(prefix_end(std::string_view{p}, 0) == kPrefixNone);
+        CHECK(prefix_end(std::string_view{p}, 3) == kPrefixNone);
+        CHECK(prefix_end(std::string_view{p}, 100) == kPrefixNone);
+        CHECK(prefix_end(std::string_view{"A"}, 1) == kPrefixNone);
+        CHECK(prefix_end(std::string_view{""}, 1) == kPrefixNone);
+        CHECK(prefix_end(std::wstring_view{L""}, 1) == kPrefixNone);
+    }
+    SECTION("a path of n components has exactly n-1 cuts (every node the chain may open)") {
+        for (std::size_t n = 1; n <= 20; ++n) {
+            const std::string s = path_of(n);
+            std::size_t cuts = 0;
+            for (std::size_t k = 1; k <= n + 1; ++k)
+                if (prefix_end(std::string_view{s}, k) != kPrefixNone)
+                    ++cuts;
+            CHECK(cuts == n - 1);
+            CHECK(cuts == expected_nodes(held_components(std::string_view{s})));
+        }
+    }
+    SECTION("doubled and trailing separators: whatever prefix_end yields, never a throw") {
+        // Documented, not specified: arm_chain opens whatever prefix the k-th separator gives
+        // and an open failure is a degrade, never a fault.
+        const std::string d = "A\\\\B\\";
+        for (std::size_t k = 0; k <= 8; ++k) {
+            const auto e = prefix_end(std::string_view{d}, k);
+            CHECK((e == kPrefixNone || e < d.size()));
+        }
+        CHECK(held_components(std::string_view{d}) == 4);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// L8: the install predicates
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("Registry chain L8: is_partial is false for off, complete and root only",
+          "[spark][mechanism][7877][r3chain]") {
+    for (const auto c : all_causes()) {
+        const bool expect_clean =
+            c == ChainCause::off || c == ChainCause::complete || c == ChainCause::root;
+        INFO("cause " << static_cast<int>(c));
+        CHECK(is_partial(c) == !expect_clean);
+    }
+    // The three degrade causes the install and the tripwire themselves write.
+    CHECK(is_partial(ChainCause::install_failed));
+    CHECK(is_partial(ChainCause::stale));
+    CHECK(is_partial(ChainCause::no_wait));
+}
+
+TEST_CASE("Registry chain L8: chain_cause_text names every cause with its exact text",
+          "[spark][mechanism][7877][r3chain]") {
+    // The text a ChainPartial warn carries (spark_registry.cpp stages it for a partial install).
+    // Mutation: a text reworded, swapped between two causes or dropped for one cause (vanished
+    // had no executed test before this case) fails the exact comparison; a cause added to the enum
+    // without a row here fails the size check.
+    struct Row {
+        ChainCause cause;
+        const char* text;
+    };
+    constexpr std::array<Row, 14> kRows{{
+        {ChainCause::off, "complete"},
+        {ChainCause::complete, "complete"},
+        {ChainCause::root, "complete"},
+        {ChainCause::denied, "an ancestor could not be opened or watched"},
+        {ChainCause::denied_pair, "two adjacent ancestors could not be opened or watched"},
+        {ChainCause::top_unreadable, "the top ancestor could not be opened or watched"},
+        {ChainCause::vanished, "an ancestor was absent when it was opened"},
+        {ChainCause::notify_failed, "a notification could not be registered on an ancestor"},
+        {ChainCause::budget, "the time budget for opening ancestors was spent"},
+        {ChainCause::exhausted, "a resource was exhausted while arming the chain"},
+        {ChainCause::too_deep, "the path is too deep for the chain"},
+        {ChainCause::no_wait, "the chain has no wait to deliver its signals"},
+        {ChainCause::install_failed, "the chain install failed"},
+        {ChainCause::stale, "the installed chain no longer matches the held depth"},
+    }};
+    static_assert(kRows.size() == kChainCauseCount, "one row per ChainCause");
+    for (std::size_t i = 0; i < kRows.size(); ++i) {
+        INFO("cause " << static_cast<int>(kRows[i].cause));
+        CHECK(static_cast<std::size_t>(kRows[i].cause) == i); // the rows follow declaration order
+        CHECK(std::string_view(chain_cause_text(kRows[i].cause)) == kRows[i].text);
+    }
+}
+
+TEST_CASE("Registry chain L8: the partial causes read distinct and non-empty, the rest read "
+          "complete",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation: two partial causes sharing one text (an operator could not tell them apart), an
+    // empty text, or a partial cause reading "complete" or "unknown".
+    std::vector<std::string_view> partial_texts;
+    for (const auto c : all_causes()) {
+        const std::string_view text = chain_cause_text(c);
+        INFO("cause " << static_cast<int>(c));
+        CHECK_FALSE(text.empty());
+        if (is_partial(c)) {
+            CHECK(text != "complete");
+            CHECK(text != "unknown");
+            partial_texts.push_back(text);
+        } else {
+            CHECK(text == "complete"); // off, complete and root are never staged
+        }
+    }
+    CHECK(partial_texts.size() == kChainCauseCount - 3); // every cause but off, complete and root
+    std::sort(partial_texts.begin(), partial_texts.end());
+    CHECK(std::adjacent_find(partial_texts.begin(), partial_texts.end()) == partial_texts.end());
+    // A value outside the enum is not a cause: the switch falls to its last statement.
+    CHECK(std::string_view(chain_cause_text(static_cast<ChainCause>(kChainCauseCount))) ==
+          "unknown");
+}
+
+TEST_CASE("Registry chain L8: expected_nodes never underflows the uint8_t",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M49: expected_nodes without the zero guard (held - 1 on a uint8_t 0 is 255).
+    CHECK(expected_nodes(0) == 0);
+    CHECK(expected_nodes(1) == 0);
+    CHECK(expected_nodes(2) == 1);
+    CHECK(expected_nodes(65) == 64);
+    // The result is a uint8_t, so a wrap would be visible as 255 here.
+    static_assert(std::is_same_v<decltype(expected_nodes(0)), std::uint8_t>);
+    for (unsigned h = 0; h <= 65; ++h)
+        CHECK(expected_nodes(static_cast<std::uint8_t>(h)) == (h == 0 ? 0u : h - 1u));
+}
+
+TEST_CASE("Registry chain L8: kept_chain_stale is the row-11 tripwire predicate",
+          "[spark][mechanism][7877][r3chain]") {
+    SECTION("never for a chain that was never installed (cause off), at any depth") {
+        // Mutation M47: the `off` exemption removed -> every KEEP over off counts.
+        for (unsigned held : {0u, 1u, 2u, 3u, 6u, 65u})
+            for (unsigned nodes : {0u, 1u, 5u, 64u})
+                CHECK_FALSE(kept_chain_stale(ChainCause::off, static_cast<std::uint8_t>(nodes),
+                                             static_cast<std::uint8_t>(held)));
+    }
+    SECTION("false when the node count matches the depth, for every installed cause") {
+        for (const auto c : all_causes()) {
+            if (c == ChainCause::off)
+                continue;
+            for (unsigned held = 0; held <= 65; ++held) {
+                const auto nodes = expected_nodes(static_cast<std::uint8_t>(held));
+                INFO("cause " << static_cast<int>(c) << " held " << held);
+                CHECK_FALSE(kept_chain_stale(c, nodes, static_cast<std::uint8_t>(held)));
+            }
+        }
+    }
+    SECTION("true when an installed chain's count no longer matches the depth, for every cause") {
+        for (const auto c : all_causes()) {
+            if (c == ChainCause::off)
+                continue;
+            INFO("cause " << static_cast<int>(c));
+            CHECK(kept_chain_stale(c, 5, 6) == false); // 5 nodes, depth 6: matches
+            CHECK(kept_chain_stale(c, 5, 4));          // shelter moved up
+            CHECK(kept_chain_stale(c, 5, 7));          // shelter moved down
+            CHECK(kept_chain_stale(c, 5, 2));
+        }
+    }
+    SECTION("the depth-0 step: expected_nodes(0) is 0, not 255, so only a node count differs") {
+        // A chain with 5 nodes and a root-held depth 0 is stale; a chain with 0 nodes is not.
+        CHECK(kept_chain_stale(ChainCause::complete, 5, 0));
+        CHECK_FALSE(kept_chain_stale(ChainCause::complete, 0, 0));
+        // Mutation M49 (the zero guard gone, expected_nodes(0) is 255) also turns the second
+        // check red here, since 0 != 255; the expected_nodes case above is its primary catch.
+    }
+}
+
+TEST_CASE("Registry chain L8: install_cause by precedence, never the count first",
+          "[spark][mechanism][7877][r3chain]") {
+    // The recorded-degrade values: every is_partial cause arm_chain or the install can record.
+    SECTION("a recorded degrade always wins, whatever the count and the wait say") {
+        // Mutation M51: the cause chosen count-first -> complete over a recorded no_wait.
+        for (const auto d : all_causes()) {
+            if (!is_partial(d))
+                continue;
+            for (unsigned nodes : {0u, 1u, 4u}) {
+                for (unsigned expected : {0u, 1u, 4u}) {
+                    for (bool has_wait : {false, true}) {
+                        for (bool root_outcome : {false, true}) {
+                            INFO("degrade " << static_cast<int>(d) << " nodes " << nodes << " expected "
+                                            << expected << " wait " << has_wait << " root " << root_outcome);
+                            CHECK(install_cause(d, static_cast<std::uint8_t>(nodes),
+                                                static_cast<std::uint8_t>(expected), has_wait,
+                                                root_outcome) == d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    SECTION("no_wait when nodes exist, the wait is absent and nothing else was recorded") {
+        // The ONE count-versus-resource conflict: the count matches and a delivery resource is
+        // missing. A count-first rule would call this complete.
+        CHECK(install_cause(ChainCause::off, 4, 4, false, false) == ChainCause::no_wait);
+        CHECK(install_cause(ChainCause::complete, 4, 4, false, false) == ChainCause::no_wait);
+        CHECK(install_cause(ChainCause::off, 1, 1, false, false) == ChainCause::no_wait);
+        // ...and a recorded no_wait stays no_wait with the count matching.
+        CHECK(install_cause(ChainCause::no_wait, 4, 4, false, false) == ChainCause::no_wait);
+        CHECK(install_cause(ChainCause::no_wait, 4, 4, true, false) == ChainCause::no_wait);
+    }
+    SECTION("root for the root outcome or a root-held zero-node result") {
+        CHECK(install_cause(ChainCause::off, 0, 0, false, true) == ChainCause::root);
+        CHECK(install_cause(ChainCause::off, 0, 0, true, true) == ChainCause::root);
+        // A degrade recorded before the root outcome still wins (exhausted at the reservation).
+        CHECK(install_cause(ChainCause::exhausted, 0, 0, false, true) == ChainCause::exhausted);
+    }
+    SECTION("complete only when nothing degraded and the count matches") {
+        CHECK(install_cause(ChainCause::off, 4, 4, true, false) == ChainCause::complete);
+        CHECK(install_cause(ChainCause::complete, 4, 4, true, false) == ChainCause::complete);
+        // A Target at depth 1: zero candidates, complete with no wait needed.
+        CHECK(install_cause(ChainCause::off, 0, 0, false, false) == ChainCause::complete);
+        CHECK(install_cause(ChainCause::off, 0, 0, true, false) == ChainCause::complete);
+        CHECK(install_cause(ChainCause::root, 4, 4, true, false) == ChainCause::complete);
+    }
+    SECTION("a count mismatch no recorded degrade explains is never complete") {
+        // Defensive and unreachable in production: every other degrade leaves fewer nodes than
+        // expected AND records why. The answer is a partial cause, so the periodic rule repairs it.
+        for (unsigned nodes : {0u, 1u, 3u, 5u}) {
+            for (unsigned expected : {0u, 2u, 4u}) {
+                if (nodes == expected)
+                    continue;
+                for (bool has_wait : {false, true}) {
+                    const auto c = install_cause(ChainCause::off, static_cast<std::uint8_t>(nodes),
+                                                 static_cast<std::uint8_t>(expected), has_wait, false);
+                    INFO("nodes " << nodes << " expected " << expected << " wait " << has_wait);
+                    CHECK(c != ChainCause::complete);
+                    CHECK(c != ChainCause::off);
+                    CHECK(c != ChainCause::root);
+                    CHECK(is_partial(c));
+                }
+            }
+        }
+    }
+    SECTION("the result is always a defined cause") {
+        for (const auto d : all_causes())
+            for (unsigned nodes : {0u, 1u, 4u})
+                for (unsigned expected : {0u, 1u, 4u})
+                    for (bool w : {false, true})
+                        for (bool r : {false, true})
+                            CHECK(static_cast<std::size_t>(install_cause(
+                                      d, static_cast<std::uint8_t>(nodes), static_cast<std::uint8_t>(expected),
+                                      w, r)) < kChainCauseCount);
+    }
+}
+
+TEST_CASE("Registry chain L8: periodic_wants_chain", "[spark][mechanism][7877][r3chain]") {
+    SECTION("an Ancestor-mode verification always wants a chain, whatever the cause") {
+        // Mutation M44: answering false for Ancestor mode leaves a chain at the old shelter's
+        // depth after a RecommitDeeper, with nothing marking it partial.
+        for (const auto c : all_causes()) {
+            INFO("cause " << static_cast<int>(c));
+            CHECK(periodic_wants_chain(ChainWatchMode::Ancestor, c));
+        }
+    }
+    SECTION("a Target-mode verification wants a chain exactly when the installed one is partial") {
+        for (const auto c : all_causes()) {
+            INFO("cause " << static_cast<int>(c));
+            CHECK(periodic_wants_chain(ChainWatchMode::Target, c) == is_partial(c));
+        }
+        CHECK_FALSE(periodic_wants_chain(ChainWatchMode::Target, ChainCause::complete));
+        CHECK_FALSE(periodic_wants_chain(ChainWatchMode::Target, ChainCause::off));
+        CHECK_FALSE(periodic_wants_chain(ChainWatchMode::Target, ChainCause::root));
+        CHECK(periodic_wants_chain(ChainWatchMode::Target, ChainCause::no_wait));
+        CHECK(periodic_wants_chain(ChainWatchMode::Target, ChainCause::install_failed));
+        CHECK(periodic_wants_chain(ChainWatchMode::Target, ChainCause::stale));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// L1: the chain-debt table (the ROWS legend in spark_registry_chain.hpp)
+// ---------------------------------------------------------------------------------------------
+//
+// The model below is test code. It restates the rows of the transition table (the ROWS legend in
+// the header) as functions over a `Watch` that holds a ChainDebt plus the fields a row reads or
+// writes around it. Every write of a debt scalar goes through the header's functions (the
+// production rule); everything else is the model's. Two limits, stated once: (1) it checks the
+// table, not the statements in spark_registry.cpp, so a mutation of a production call site or of
+// statement order is not caught here (that is review-only; the call sites are proven by the
+// real-mechanism Windows cases); (2) the row 5c field order below is the model's own declared
+// order. Two behaviours are modelled as the code has them: a conversion resets
+// verify_admission_attempts, and every snapshot-consuming conversion goes through
+// fire_converted_void.
+
+namespace { // the L1 model: test-local helpers, internal linkage
+
+using std::chrono::milliseconds;
+
+constexpr milliseconds kFloor = kRegChainFloor;
+constexpr milliseconds kSeed{50};       // the admission seed (a test value)
+constexpr milliseconds kCadence{500};   // the sweep cadence (a test value)
+constexpr milliseconds kBackend{30'000}; // the backend retry base
+
+/// t(n): n milliseconds after an origin an hour past the clock's epoch, so that the default
+/// `last_launch_at` (the epoch) plus the floor is always in the past.
+ChainTime t(std::int64_t n) {
+    return ChainTime{} + std::chrono::hours{1} + milliseconds{n};
+}
+
+enum class Probe { Idle, Deferred, Pending };
+
+struct Watch {
+    ChainDebt d;
+    bool armed{true};
+    Probe probe{Probe::Idle};
+    bool backend{false};       // Deferred on the backend ladder (row 10e)
+    bool verify_probe{false};
+    bool called{false};        // Pending: the launch was admitted (row 4)
+    bool pl_verify{false};     // the staged purpose, read at the Deferred build
+    bool pl_event{false};
+    ChainTime next_retry_at{};
+    std::uint32_t verify_admission_attempts{0};
+    bool grace_counted{false};
+    bool needs_resync{false};
+    std::uint32_t strike_streak{0};
+    std::uint32_t verify_launched{0};
+    std::uint32_t chain_verify_launched{0};
+    std::uint32_t chain_verify_refused{0};
+    std::uint32_t verify_admission_rejected{0};
+    std::uint32_t probe_backend_failed{0};
+    std::uint32_t synthetic_fires{0};
+    std::uint32_t chain_same_resync{0};
+    ChainCause chain_cause{ChainCause::off};
+    std::uint8_t chain_nodes{0};
+    std::uint32_t chain_kept_stale{0};
+    std::vector<std::string> writes; // row 5c's field writes, in the model's declared order
+};
+
+/// The snapshot invariant (4.1): a snapshot exists only while an event verification is staged or
+/// outstanding.
+bool snapshot_invariant(const Watch& w) {
+    return w.d.snap == 0 || w.verify_probe;
+}
+
+/// The scalar invariants of 4.4's L1.
+bool invariants_hold(const Watch& w) {
+    return w.d.settled <= w.d.gen && (w.d.snap == 0 || (w.d.settled < w.d.snap && w.d.snap <= w.d.gen)) &&
+           w.d.owed() == (w.d.gen != w.d.settled) && snapshot_invariant(w);
+}
+
+/// The same, one CHECK each so a failure names the invariant.
+void check_invariants(const Watch& w) {
+    CHECK(w.d.settled <= w.d.gen);
+    CHECK((w.d.snap == 0 || (w.d.settled < w.d.snap && w.d.snap <= w.d.gen)));
+    CHECK(w.d.owed() == (w.d.gen != w.d.settled));
+    CHECK(snapshot_invariant(w));
+}
+
+// -- Rows --------------------------------------------------------------------------------------
+
+/// Row 1: a signal. (Preconditions `active && !stopping_` hold throughout the model.)
+void row1_signal(Watch& w, ChainTime now) {
+    note_signal(w.d, now, kFloor);
+}
+
+/// Row 2's preconditions (the room test is the caller's: row 3 is its failure).
+bool row2_applies(const Watch& w, ChainTime now) {
+    return w.armed && w.d.owed() && w.d.snap == 0 && w.probe == Probe::Idle && now >= w.d.due_at;
+}
+
+/// Row 2: stage an event verification.
+void row2_stage(Watch& w, ChainTime now) {
+    REQUIRE(row2_applies(w, now));
+    stage(w.d, now, kSeed);
+    w.verify_probe = true;
+    w.probe = Probe::Deferred;
+    w.backend = false;
+    w.next_retry_at = now;
+    w.grace_counted = true;
+}
+
+/// Row 3: due but no lane room.
+void row3_no_room(Watch& w, ChainTime now) {
+    REQUIRE(row2_applies(w, now));
+    w.d.due_at = now + kCadence;
+}
+
+/// The PERIODIC due test on an Idle armed watch (row 2b): it absorbs owed debt when the event is
+/// due, and is otherwise a plain periodic verification that leaves every debt scalar alone.
+void periodic_stage(Watch& w, ChainTime now) {
+    REQUIRE((w.armed && w.probe == Probe::Idle && w.d.snap == 0));
+    if (w.d.owed() && now >= w.d.due_at) {
+        row2_stage(w, now);
+        return;
+    }
+    w.verify_probe = true;
+    w.probe = Probe::Deferred;
+    w.backend = false;
+    w.next_retry_at = now;
+    w.grace_counted = true;
+}
+
+/// The Deferred branch of the next pass: the retry is built and staged for launch.
+void build(Watch& w, ChainTime now) {
+    REQUIRE((w.probe == Probe::Deferred && now >= w.next_retry_at));
+    w.probe = Probe::Pending;
+    w.called = false;
+    w.backend = false;
+    w.pl_verify = w.verify_probe;
+    w.pl_event = w.verify_probe && w.d.snap != 0;
+}
+
+/// Row 4: launch admitted.
+void row4_launch(Watch& w, ChainTime now) {
+    REQUIRE((w.probe == Probe::Pending && !w.called));
+    w.called = true;
+    if (w.pl_verify && !w.pl_event)
+        ++w.verify_launched;
+    if (w.pl_event) {
+        launched(w.d, now);
+        ++w.chain_verify_launched;
+    }
+}
+
+/// Rows 5, 5b and the plain re-arm refusal: a launch refused or never launched.
+void row5_refuse(Watch& w, ChainTime now) {
+    REQUIRE((w.probe == Probe::Pending && !w.called));
+    if (w.verify_probe) {
+        ++w.verify_admission_rejected;
+        if (w.pl_event)
+            ++w.chain_verify_refused;
+        if (w.armed) {
+            // Row 5: the snapshot survives (the retry relaunches the same purpose).
+            ++w.verify_admission_attempts;
+            w.probe = Probe::Deferred;
+            w.next_retry_at = now + kSeed;
+        } else {
+            // Row 5b: the target fired meanwhile; CONVERT (E2-1: A0's helper resets the attempts).
+            w.verify_probe = false;
+            w.probe = Probe::Deferred;
+            w.next_retry_at = now;
+            w.verify_admission_attempts = 0;
+            fire_converted_void(w.d, now, kFloor);
+        }
+    } else {
+        w.probe = Probe::Deferred;
+        w.next_retry_at = now + kSeed;
+    }
+}
+
+/// `on_fire` (row 12 for Idle and Pending, row 5c for Deferred).
+void on_fire(Watch& w, ChainTime now) {
+    w.needs_resync = true;
+    switch (w.probe) {
+    case Probe::Idle:
+        w.armed = false;
+        w.probe = Probe::Pending; // the re-arm job
+        w.called = false;
+        w.verify_probe = false;
+        w.pl_verify = w.pl_event = false;
+        break;
+    case Probe::Pending:
+        w.armed = false;
+        break;
+    case Probe::Deferred:
+        w.armed = false;
+        if (w.verify_probe) {
+            // Row 5c: the grace writes FIRST, then the purpose is cleared (the model's order).
+            w.writes.clear();
+            w.writes.emplace_back("accepted_at");
+            w.writes.emplace_back("grace_counted");
+            w.grace_counted = false;
+            w.verify_probe = false;
+            w.writes.emplace_back("verify_probe");
+            w.verify_admission_attempts = 0;
+            w.writes.emplace_back("verify_admission_attempts");
+            w.next_retry_at = now;
+            w.writes.emplace_back("next_retry_at");
+            fire_converted_void(w.d, now, kFloor);
+            w.writes.emplace_back("chain_debt");
+        }
+        break;
+    }
+}
+
+/// The install (6.2): REPLACE on an attempted chain, KEEP otherwise, with the row-11 tripwire in
+/// the KEEP branch.
+void install_result(Watch& w, bool attempted, std::uint8_t held) {
+    if (attempted) {
+        w.chain_nodes = expected_nodes(held);
+        w.chain_cause = install_cause(ChainCause::off, w.chain_nodes, expected_nodes(held), true, held == 0);
+        return;
+    }
+    if (kept_chain_stale(w.chain_cause, w.chain_nodes, held)) {
+        if (kept_chain_counts(w.chain_cause, w.chain_nodes, held))
+            ++w.chain_kept_stale;
+        w.chain_cause = ChainCause::stale;
+    }
+}
+
+/// Whether finish_verify_locked hands a harvested result to the install (rows 6 and 7), as its
+/// guard reads: the result is `ok`, its root outcome is admitted for this watch
+/// (`root_outcome_admitted`), and it either DECIDED or attempted a chain.
+bool harvest_installs(bool ok, bool decided, bool attempted, std::uint8_t held, bool watch_root_held) {
+    return ok && root_outcome_admitted(held, watch_root_held) && (decided || attempted);
+}
+
+/// The install of a harvested result, behind the guard above (a result that does not pass it
+/// leaves the watch's chain exactly as it was).
+void install_harvest(Watch& w, bool ok, bool decided, bool attempted, std::uint8_t held,
+                     bool watch_root_held) {
+    if (harvest_installs(ok, decided, attempted, held, watch_root_held))
+        install_result(w, attempted, held);
+}
+
+/// Row 11: `commit_locked`. No debt scalar is written.
+void row11_commit(Watch& w, bool attempted, std::uint8_t held) {
+    install_result(w, attempted, held);
+    if (w.needs_resync) {
+        w.needs_resync = false;
+        ++w.synthetic_fires;
+    }
+    w.armed = true;
+    w.probe = Probe::Idle;
+    w.grace_counted = false;
+    w.backend = false;
+    w.called = false;
+}
+
+/// The start of every harvest: `resolve_probe_locked`'s exchange of the purpose flag.
+bool begin_harvest(Watch& w) {
+    const bool was_verification = std::exchange(w.verify_probe, false);
+    w.called = false;
+    w.pl_verify = w.pl_event = false;
+    return was_verification;
+}
+
+/// Row 6 as DATA: the steps of the decided branch, in the planned order (4.2 row 6 (i) to (v)).
+enum class Step { Install, Idle, Settle, Flag, Dead, Push, Clear };
+
+std::vector<Step> planned_order() {
+    return {Step::Install, Step::Idle, Step::Settle, Step::Flag, Step::Dead, Step::Push, Step::Clear};
+}
+
+/// Run row 6's steps in `order`. Returns false when `throw_at_push` made the Emit push throw (the
+/// steps after it did not run). `installed` is the install's answer; `target` selects Target mode
+/// (which stages the resync) over Ancestor mode (which never does).
+bool run_row6(Watch& w, ChainTime now, const std::vector<Step>& order, bool installed, bool target,
+              bool throw_at_push) {
+    (void)begin_harvest(w);
+    const bool event = w.d.snap != 0; // read at the harvest's entry
+    // Row 6 (iii) stages the resync ONLY for a decided harvest of an EVENT verification on a
+    // Target: the push below is that harvest's own, never a `needs_resync` restored by an earlier
+    // Emit whose submit threw (that debt belongs to the Idle block and its backoff).
+    const bool stage_resync = event && target;
+    bool pushed = false;
+    for (const Step s : order) {
+        switch (s) {
+        case Step::Install:
+        case Step::Dead:
+            break;
+        case Step::Idle:
+            w.probe = Probe::Idle;
+            w.grace_counted = false;
+            break;
+        case Step::Settle:
+            if (event) {
+                if (installed)
+                    settle_decided(w.d, now, kFloor);
+                else
+                    void_snapshot(w.d, now, kFloor);
+            }
+            break;
+        case Step::Flag:
+            if (stage_resync)
+                w.needs_resync = true;
+            break;
+        case Step::Push:
+            if (stage_resync) {
+                if (throw_at_push)
+                    return false;
+                pushed = true;
+            }
+            break;
+        case Step::Clear:
+            if (pushed) {
+                w.needs_resync = false;
+                ++w.synthetic_fires;
+                ++w.chain_same_resync;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+/// Row 6 in the planned order, no throw.
+void row6_decided(Watch& w, ChainTime now, bool installed = true, bool target = true) {
+    REQUIRE((w.probe == Probe::Pending && w.called && w.verify_probe && w.armed));
+    REQUIRE(run_row6(w, now, planned_order(), installed, target, false));
+}
+
+/// Row 7: a strike (`excused == false`) or an ExcusedDeleted, with or without a result.
+void row7_strike(Watch& w, ChainTime now, bool excused = false) {
+    REQUIRE((w.probe == Probe::Pending && w.called && w.verify_probe && w.armed));
+    (void)begin_harvest(w);
+    if (!excused)
+        ++w.strike_streak;
+    if (w.d.snap != 0)
+        void_snapshot(w.d, now, kFloor);
+    w.probe = Probe::Idle;
+    w.grace_counted = false;
+}
+
+/// Row 8: an Ancestor Recommit or RecommitDeeper, through `commit_locked`.
+void row8_recommit(Watch& w, ChainTime now, bool want_chain, std::uint8_t new_held) {
+    REQUIRE((w.probe == Probe::Pending && w.called && w.verify_probe && w.armed));
+    (void)begin_harvest(w);
+    if (w.d.snap != 0)
+        void_snapshot(w.d, now, kFloor); // BEFORE the commit
+    row11_commit(w, want_chain, new_held);
+}
+
+/// Row 9: a fault row or Appeared; the re-establishing commit follows through the retry.
+void row9_fault(Watch& w, ChainTime now) {
+    REQUIRE((w.probe == Probe::Pending && w.called && w.verify_probe && w.armed));
+    (void)begin_harvest(w);
+    if (w.d.snap != 0)
+        void_snapshot(w.d, now, kFloor);
+    w.armed = false;
+    w.probe = Probe::Deferred;
+    w.next_retry_at = now + kSeed;
+}
+
+enum class Sub { a, b, c, d, e };
+
+/// Row 10: a fire-converted resolution, sub-rows 10a to 10e. ONE common line first.
+void row10_fire_converted(Watch& w, ChainTime now, Sub sub) {
+    REQUIRE((w.probe == Probe::Pending && w.called && w.verify_probe && !w.armed));
+    const bool was_verification = begin_harvest(w);
+    if (was_verification && !w.armed)
+        fire_converted_void(w.d, now, kFloor); // the shared guarded helper
+    switch (sub) {
+    case Sub::a:
+        w.probe = Probe::Deferred; // defer_commit_unconfirmed_locked
+        w.next_retry_at = now + kSeed;
+        break;
+    case Sub::b:
+    case Sub::c:
+        w.probe = Probe::Deferred; // retry_rearm_now_locked / retry_fire_converted_locked
+        w.next_retry_at = now;
+        break;
+    case Sub::d:
+        row11_commit(w, true, 4);
+        break;
+    case Sub::e:
+        w.probe = Probe::Deferred; // fail_backend_locked: the backend ladder
+        w.backend = true;
+        w.next_retry_at = now + kBackend;
+        ++w.probe_backend_failed;
+        break;
+    }
+}
+
+/// A plain (non-verification) job's commit.
+void harvest_plain(Watch& w) {
+    REQUIRE((w.probe == Probe::Pending && w.called && !w.verify_probe));
+    (void)begin_harvest(w);
+    row11_commit(w, true, 4);
+}
+
+// -- Fixtures ----------------------------------------------------------------------------------
+
+/// Stage an event verification and bring it to the launch: row 2, the build, row 4.
+void stage_build_launch(Watch& w, ChainTime now, milliseconds launch_after = milliseconds{10}) {
+    row2_stage(w, now);
+    build(w, now);
+    row4_launch(w, now + launch_after);
+}
+
+/// One complete event cycle that settles the first signal: gen == settled == 1, `last_launch_at`
+/// == t(10), probe Idle, armed.
+Watch after_one_cycle() {
+    Watch w;
+    row1_signal(w, t(0));
+    stage_build_launch(w, t(0));
+    row6_decided(w, t(20));
+    return w;
+}
+
+} // namespace
+
+
+TEST_CASE("Registry chain L1 scenario 1: a signal during Deferred admission",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M6 (a refusal zeroes snap, so the harvest settles 0) and M4 (debt settled at the
+    // staging) turn this red.
+    Watch w;
+    row1_signal(w, t(0));
+    CHECK(w.d.gen == 1);
+    CHECK(w.d.settled == 0);
+    CHECK(w.d.owed());
+
+    row2_stage(w, t(0));
+    CHECK(w.d.snap == 1);
+    CHECK(w.d.owed()); // staging settles nothing
+    CHECK(w.d.due_at == t(0) + kSeed);
+    check_invariants(w);
+
+    build(w, t(0));
+    row5_refuse(w, t(1));
+    CHECK(w.d.snap == 1); // NOT 0
+    CHECK(w.probe == Probe::Deferred);
+    check_invariants(w);
+
+    build(w, t(1) + kSeed);
+    row5_refuse(w, t(60));
+    CHECK(w.d.snap == 1); // still not 0, after two refusals
+    CHECK(w.verify_admission_attempts == 2);
+    CHECK(w.d.settled == 0);
+    CHECK(w.d.owed());
+    check_invariants(w);
+
+    build(w, t(60) + kSeed);
+    row4_launch(w, t(200));
+    CHECK(w.d.last_launch_at == t(200));
+    CHECK(w.chain_verify_launched == 1);
+    row6_decided(w, t(300));
+    CHECK(w.d.settled == 1);
+    CHECK(w.d.snap == 0);
+    CHECK_FALSE(w.d.owed()); // no re-owed debt
+    check_invariants(w);
+}
+
+// A watch that never launched an event verification (last_launch_at is the clock's epoch) is due at
+// `now` even inside the first floor after the epoch (a steady_clock epoch is boot): without the
+// never-launched guard in floor_due the anchor plus the floor sits in the future, so the first
+// event verification after boot would wait up to a floor. The File mechanism's floored() has the
+// same guard. Positive control: once a launch is recorded, the floor holds again. Mutation: remove
+// the guard (due_at becomes epoch + floor), and the first check goes red.
+TEST_CASE("Registry chain L1: a never-launched watch is due at once inside the first floor after the "
+          "epoch (floor_due)",
+          "[spark][mechanism][7877][r3chain]") {
+    const ChainTime early = ChainTime{} + milliseconds{1'000}; // 1 s after the epoch, inside kFloor
+    Watch w;
+    row1_signal(w, early);
+    CHECK(w.d.due_at == early);                // not epoch + kFloor
+    CHECK(w.d.due_at < ChainTime{} + kFloor);  // so the guard, not the arithmetic, decided it
+    row2_stage(w, early);
+    build(w, early + kSeed);
+    row4_launch(w, early + milliseconds{10});
+    CHECK(w.d.last_launch_at == early + milliseconds{10});
+    row6_decided(w, early + milliseconds{20});
+    CHECK_FALSE(w.d.owed());
+    row1_signal(w, early + milliseconds{30});
+    CHECK(w.d.due_at == early + milliseconds{10} + kFloor); // the floor holds after a real launch
+    check_invariants(w);
+}
+
+// L9: the transient/permanent classification of a partial cause (the pull-forward rule of
+// install_chain_locked uses it). The table lists EVERY cause with its expected class, and the size
+// check ties it to kChainCauseCount, so a new cause fails the build or this case until it is
+// classified. A cause that is not partial is never transient. Mutations: flip any one row.
+TEST_CASE("Registry chain L9: every cause is classified transient or not, and only partial ones can be",
+          "[spark][mechanism][7877][r3chain]") {
+    struct Row {
+        ChainCause cause;
+        bool transient;
+    };
+    constexpr std::array<Row, 14> table{{
+        {ChainCause::off, false},
+        {ChainCause::complete, false},
+        {ChainCause::root, false},
+        {ChainCause::denied, false},
+        {ChainCause::denied_pair, false},
+        {ChainCause::top_unreadable, false},
+        {ChainCause::vanished, false},
+        {ChainCause::notify_failed, false},
+        {ChainCause::budget, true},
+        {ChainCause::exhausted, true},
+        {ChainCause::too_deep, false},
+        {ChainCause::no_wait, true},
+        {ChainCause::install_failed, false},
+        {ChainCause::stale, false},
+    }};
+    static_assert(table.size() == kChainCauseCount, "classify every ChainCause");
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        INFO("cause index " << i);
+        CHECK(static_cast<std::size_t>(table[i].cause) == i); // the table is in enumerator order
+        CHECK(is_transient_partial(table[i].cause) == table[i].transient);
+        if (is_transient_partial(table[i].cause))
+            CHECK(is_partial(table[i].cause)); // a non-partial cause is never transient
+    }
+}
+
+TEST_CASE("Registry chain L1 scenario 2: settled never regresses",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M7 (`settled = snap` instead of the max).
+    SECTION("the planned sequence from settled 5") {
+        Watch w;
+        w.d.gen = 5;
+        w.d.settled = 5;
+        row1_signal(w, t(0));
+        CHECK(w.d.gen == 6);
+        row2_stage(w, t(0));
+        CHECK(w.d.snap == 6);
+        build(w, t(0));
+        row5_refuse(w, t(1));
+        build(w, t(1) + kSeed);
+        row4_launch(w, t(100));
+        row6_decided(w, t(200));
+        CHECK(w.d.settled == 6); // never 0
+        check_invariants(w);
+    }
+    SECTION("a settle with no snapshot cannot lower settled (the max is what holds it)") {
+        // Row 6 never settles a periodic harvest (snap == 0); this drives the function directly
+        // with that value, the only state in which `settled = snap` and the max differ.
+        ChainDebt d;
+        d.gen = 5;
+        d.settled = 5;
+        d.snap = 0;
+        settle_decided(d, t(0), kFloor);
+        CHECK(d.settled == 5);
+        CHECK(d.snap == 0);
+    }
+}
+
+TEST_CASE("Registry chain L1 scenario 3: a signal during outstanding work",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutations M4 and M50 (no restamp at the settle).
+    Watch w;
+    for (int i = 0; i < 3; ++i)
+        row1_signal(w, t(i));
+    CHECK(w.d.gen == 3);
+    row2_stage(w, t(10));
+    CHECK(w.d.snap == 3);
+    build(w, t(10));
+    row4_launch(w, t(100));
+    row1_signal(w, t(200)); // owed before: no restamp
+    CHECK(w.d.gen == 4);
+    CHECK(w.d.due_at == t(10) + kSeed);
+    row6_decided(w, t(300));
+    CHECK(w.d.settled == 3);
+    CHECK(w.d.owed());
+    CHECK(w.d.snap == 0);
+    CHECK(w.d.due_at == t(100) + kFloor); // max(now, last_launch_at + floor)
+    check_invariants(w);
+
+    // The next row 2 captures the latest generation.
+    CHECK_FALSE(row2_applies(w, t(300)));
+    CHECK(row2_applies(w, w.d.due_at));
+    row2_stage(w, w.d.due_at);
+    CHECK(w.d.snap == 4);
+    check_invariants(w);
+}
+
+TEST_CASE("Registry chain L1 scenario 4: a stale callback after replacement",
+          "[spark][mechanism][7877][r3chain]") {
+    Watch w = after_one_cycle();
+    CHECK_FALSE(w.d.owed());
+    // A callback from the replaced chain lands after the settle: a trailing recheck, row 1.
+    row1_signal(w, t(30));
+    CHECK(w.d.owed());
+    CHECK(w.d.due_at == t(10) + kFloor);
+    CHECK_FALSE(row2_applies(w, t(30)));
+    // One extra event verification, and the debt settles at its harvest.
+    stage_build_launch(w, w.d.due_at);
+    CHECK(w.d.snap == 2);
+    row6_decided(w, w.d.due_at + milliseconds{50});
+    CHECK(w.d.settled == 2);
+    CHECK_FALSE(w.d.owed());
+    check_invariants(w);
+}
+
+TEST_CASE("Registry chain L1 scenario 5: strike, ExcusedDeleted, then a decided harvest",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M5 (debt settled on a strike) and M50.
+    Watch w;
+    row1_signal(w, t(0));
+    stage_build_launch(w, t(0), milliseconds{100}); // last_launch_at = t(100)
+    row7_strike(w, t(150));
+    CHECK(w.d.settled == 0);
+    CHECK(w.d.owed());
+    CHECK(w.d.snap == 0);
+    CHECK(w.d.last_launch_at == t(100));
+    CHECK(w.d.due_at == t(100) + kFloor);
+    CHECK(w.strike_streak == 1);
+    check_invariants(w);
+
+    const ChainTime due1 = w.d.due_at;
+    stage_build_launch(w, due1, milliseconds{20}); // row 4 consumes the anchor again
+    CHECK(w.d.last_launch_at == due1 + milliseconds{20});
+    row7_strike(w, due1 + milliseconds{80}, /*excused=*/true);
+    CHECK(w.d.settled == 0);
+    CHECK(w.d.owed()); // still owed after both
+    CHECK(w.d.due_at == due1 + milliseconds{20} + kFloor);
+    check_invariants(w);
+
+    const ChainTime due2 = w.d.due_at;
+    stage_build_launch(w, due2);
+    row6_decided(w, due2 + milliseconds{40});
+    CHECK(w.d.settled == 1); // only at the decided harvest
+    CHECK_FALSE(w.d.owed());
+    check_invariants(w);
+}
+
+TEST_CASE("Registry chain L1 scenario 6: a worker exception is a strike, not a refusal",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M8: a no-result routed as a refusal restamps from the admission seed (t0 + 60 ms),
+    // not from the floor anchor.
+    Watch w;
+    row1_signal(w, t(0));
+    row2_stage(w, t(0));
+    build(w, t(0));
+    row4_launch(w, t(1000)); // t0
+    const ChainTime t0 = t(1000);
+    row7_strike(w, t0 + milliseconds{10}); // `!r.has_value()`: the debt side is the same as a strike
+    CHECK(w.d.due_at >= t0 + kFloor);      // the floor holds
+    CHECK(w.d.due_at == t0 + kFloor);
+    CHECK(w.strike_streak == 1);           // advanced by one
+    CHECK(w.d.owed());
+    CHECK(w.d.snap == 0);
+    check_invariants(w);
+}
+
+TEST_CASE("Registry chain L1 scenario 7: row 6's order under a throw at the Emit push",
+          "[spark][mechanism][7877][r3chain]") {
+    // The step sequence is data. After a throw at (v) the planned order leaves: probe Idle,
+    // needs_resync set, settled advanced, snap zero. No order in which Idle or the settle follows
+    // the push leaves that state. (The model pins the table's order; M9, the production statement
+    // order of finish_verify_locked, is held by chain pin 14 of
+    // tests/test_registry_root_guard_lexical.py, a lexical pin, not by this model.)
+    auto good_after_throw = [](const std::vector<Step>& order) {
+        Watch w;
+        row1_signal(w, t(0));
+        stage_build_launch(w, t(0));
+        const bool completed = run_row6(w, t(100), order, true, true, /*throw_at_push=*/true);
+        return !completed && w.probe == Probe::Idle && w.needs_resync && w.d.settled == 1 && w.d.snap == 0;
+    };
+
+    SECTION("the planned order") {
+        Watch w;
+        row1_signal(w, t(0));
+        stage_build_launch(w, t(0));
+        const bool completed = run_row6(w, t(100), planned_order(), true, true, true);
+        CHECK_FALSE(completed);
+        CHECK(w.probe == Probe::Idle);
+        CHECK(w.needs_resync);
+        CHECK(w.d.settled == 1);
+        CHECK(w.d.snap == 0);
+        CHECK(w.synthetic_fires == 0); // nothing was delivered
+        CHECK(good_after_throw(planned_order()));
+    }
+    SECTION("every ordering that sets the flag before the push and pushes before the clear") {
+        std::vector<Step> order{Step::Install, Step::Idle, Step::Settle, Step::Flag,
+                                Step::Dead,    Step::Push, Step::Clear};
+        std::sort(order.begin(), order.end());
+        const auto pos = [](const std::vector<Step>& o, Step s) {
+            return static_cast<int>(std::find(o.begin(), o.end(), s) - o.begin());
+        };
+        int considered = 0;
+        int good = 0;
+        do {
+            if (!(pos(order, Step::Flag) < pos(order, Step::Push) && pos(order, Step::Push) < pos(order, Step::Clear)))
+                continue;
+            ++considered;
+            const bool expected = pos(order, Step::Idle) < pos(order, Step::Push) &&
+                                  pos(order, Step::Settle) < pos(order, Step::Push);
+            const bool actual = good_after_throw(order);
+            CHECK(actual == expected);
+            if (actual)
+                ++good;
+        } while (std::next_permutation(order.begin(), order.end()));
+        CHECK(considered == 840);
+        CHECK(good > 0);
+        CHECK(good < considered);
+    }
+}
+
+TEST_CASE("Registry chain L1 scenario 8: an Ancestor recommit",
+          "[spark][mechanism][7877][r3chain]") {
+    Watch w = after_one_cycle();
+    const std::uint32_t resyncs_before = w.chain_same_resync; // the first cycle's own (Target mode)
+    row1_signal(w, t(30));
+    stage_build_launch(w, w.d.due_at);
+    const std::uint64_t settled_before = w.d.settled;
+    const ChainTime at = w.d.due_at + milliseconds{500};
+    row8_recommit(w, at, /*want_chain=*/true, /*new_held=*/5);
+    CHECK(w.d.snap == 0);                // voided BEFORE the commit
+    CHECK(w.d.settled == settled_before); // no settle at a commit
+    CHECK(w.d.owed());                   // still owed after the re-commit
+    CHECK(w.armed);
+    CHECK(w.probe == Probe::Idle);
+    CHECK(w.chain_nodes == 4);
+    CHECK(w.d.due_at == w.d.last_launch_at + kFloor);
+    check_invariants(w);
+
+    // The first event verification on the new shelter settles with a Discard (no resync in
+    // Ancestor mode).
+    stage_build_launch(w, w.d.due_at);
+    row6_decided(w, w.d.due_at + milliseconds{50}, /*installed=*/true, /*target=*/false);
+    CHECK(w.d.settled == w.d.gen);
+    CHECK_FALSE(w.d.owed());
+    CHECK(w.chain_same_resync == resyncs_before); // Ancestor mode stages no resync
+    check_invariants(w);
+}
+
+TEST_CASE("Registry chain L1 scenario 9: fire-converted, all five",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M43 (fire_converted_void does nothing: snap survives), M50 (no restamp), M52 (the
+    // guard on snap removed: a fire-converted PERIODIC job restamps due_at).
+    Watch base;
+    row1_signal(base, t(0));
+    row2_stage(base, t(0));
+    build(base, t(0));
+    row4_launch(base, t(100));
+    CHECK(base.chain_verify_launched == 1); // counted at row 4 for the launched job
+    on_fire(base, t(200));                  // the target fires while the verification is outstanding
+    CHECK_FALSE(base.armed);
+    const ChainTime at = t(300);
+    const ChainTime anchor_due = t(100) + kFloor; // the row-4 anchor plus the floor
+
+    for (const Sub sub : {Sub::a, Sub::b, Sub::c, Sub::d, Sub::e}) {
+        INFO("sub-row " << static_cast<int>(sub));
+        Watch w = base; // each from a copy of the state
+        row10_fire_converted(w, at, sub);
+        CHECK(w.d.snap == 0);
+        CHECK(w.d.owed());
+        CHECK(w.d.gen == 1);
+        CHECK(w.d.settled == 0);
+        CHECK(w.d.due_at == anchor_due);
+        CHECK(w.chain_verify_launched == 1);
+        CHECK(w.verify_launched == 0);
+        check_invariants(w);
+        if (sub == Sub::e) {
+            CHECK(w.probe == Probe::Deferred);
+            CHECK(w.backend);
+            CHECK_FALSE(w.verify_probe);
+            CHECK(w.probe_backend_failed == 1);
+        }
+    }
+
+    SECTION("a fire-converted PERIODIC job leaves every debt scalar untouched") {
+        // Owed debt inside the floor; a periodic verification launched at 4010 ms (row 4 with
+        // pl.event == false: the anchor does not move) is converted by a fire at 6000 ms. The
+        // unguarded restamp would move due_at from the signal's t(10) + floor to 6000 ms.
+        Watch w = after_one_cycle();
+        row1_signal(w, t(30));
+        const ChainDebt owed_debt = w.d;
+        CHECK(owed_debt.due_at == t(10) + kFloor);
+        periodic_stage(w, t(4000));
+        CHECK(w.d == owed_debt);
+        build(w, t(4000));
+        row4_launch(w, t(4010));
+        CHECK(w.verify_launched == 1);
+        CHECK(w.chain_verify_launched == 1); // the earlier event cycle's only
+        CHECK(w.d == owed_debt);             // the anchor did not move
+        on_fire(w, t(5000));
+        row10_fire_converted(w, t(6000), Sub::d);
+        CHECK(w.d == owed_debt);
+        CHECK(w.d.due_at == t(10) + kFloor);
+        check_invariants(w);
+    }
+}
+
+TEST_CASE("Registry chain L1 scenario 10: a successful Target re-arm while debt exists",
+          "[spark][mechanism][7877][r3chain]") {
+    Watch w;
+    row1_signal(w, t(0)); // debt
+    on_fire(w, t(10));    // row 12, the Idle arm: the re-arm job
+    CHECK(w.probe == Probe::Pending);
+    CHECK(w.needs_resync);
+    row4_launch(w, t(20));
+    harvest_plain(w); // row 11
+    CHECK(w.d.owed());       // still owed after the commit
+    CHECK(w.d.snap == 0);
+    CHECK(w.d.settled == 0);
+    CHECK(w.synthetic_fires == 1); // the commit's own resync
+    CHECK(w.chain_same_resync == 0);
+    check_invariants(w);
+
+    CHECK(row2_applies(w, t(30)));
+    stage_build_launch(w, t(30));
+    row6_decided(w, t(100));
+    CHECK(w.d.settled == 1);
+    CHECK_FALSE(w.d.owed());
+    CHECK(w.chain_same_resync == 1); // exactly one extra (the D17 cost)
+    CHECK(w.synthetic_fires == 2);
+    check_invariants(w);
+}
+
+TEST_CASE("Registry chain L1 scenario 11: the staged-Pending conversion",
+          "[spark][mechanism][7877][r3chain]") {
+    // Errata E2-1: the conversion resets verify_admission_attempts (A0's refuse_launch_locked), so
+    // this asserts 0, not the baseline's "untouched".
+    Watch w = after_one_cycle();
+    row1_signal(w, t(30));
+    const ChainTime due = w.d.due_at;
+    row2_stage(w, due);
+    build(w, due);
+    row5_refuse(w, due); // an ordinary refusal first, so the reset is observable
+    CHECK(w.verify_admission_attempts == 1);
+    build(w, due + kSeed); // the staged-Pending window
+    CHECK(w.probe == Probe::Pending);
+    on_fire(w, due + kSeed + milliseconds{5}); // the fire during the window
+    CHECK_FALSE(w.armed);
+    const ChainTime now = due + kSeed + milliseconds{10};
+    row5_refuse(w, now); // row 5b
+    CHECK_FALSE(w.verify_probe);
+    CHECK(w.d.snap == 0);
+    CHECK(w.next_retry_at == now);
+    CHECK(w.verify_admission_attempts == 0);
+    CHECK(w.verify_admission_rejected == 2); // both refusals counted
+    CHECK(w.chain_verify_refused == 2);
+    CHECK(w.probe == Probe::Deferred);
+    CHECK(w.d.owed());
+    // Restamped from the anchor (t(10), which this job never advanced): the conversion happens
+    // after the anchor's floor has passed, so the restamp is `now`, and last_launch_at is
+    // unchanged.
+    CHECK(w.d.last_launch_at == t(10));
+    CHECK(w.d.due_at == std::max(now, t(10) + kFloor));
+    check_invariants(w);
+}
+
+TEST_CASE("Registry chain L1 scenario 12: the Deferred conversion",
+          "[spark][mechanism][7877][r3chain]") {
+    Watch w = after_one_cycle();
+    row1_signal(w, t(30));
+    const ChainTime due = w.d.due_at;
+    row2_stage(w, due);
+    build(w, due);
+    row5_refuse(w, due);
+    CHECK(w.verify_admission_attempts == 1);
+    CHECK(w.probe == Probe::Deferred);
+    const ChainTime now = due + milliseconds{20};
+    on_fire(w, now); // row 5c
+    CHECK(w.verify_admission_attempts == 0);
+    CHECK_FALSE(w.verify_probe);
+    CHECK(w.next_retry_at == now);
+    CHECK(w.d.snap == 0);
+    CHECK(w.d.owed());
+    CHECK(w.d.last_launch_at == t(10));
+    CHECK(w.d.due_at == std::max(now, t(10) + kFloor));
+    // The grace writes come before the purpose flag clears (the model's declared order).
+    const auto idx = [&](const char* name) {
+        return std::find(w.writes.begin(), w.writes.end(), name) - w.writes.begin();
+    };
+    CHECK(idx("accepted_at") < idx("verify_probe"));
+    CHECK(idx("grace_counted") < idx("verify_probe"));
+    CHECK_FALSE(w.grace_counted);
+    check_invariants(w);
+}
+
+TEST_CASE("Registry chain L1 scenario 13: 10e, then a second signal during the backend ladder",
+          "[spark][mechanism][7877][r3chain]") {
+    Watch w;
+    row1_signal(w, t(0));
+    row2_stage(w, t(0));
+    build(w, t(0));
+    row4_launch(w, t(10));
+    on_fire(w, t(20));
+    row10_fire_converted(w, t(30), Sub::e);
+    CHECK(w.probe == Probe::Deferred);
+    CHECK(w.backend);
+    CHECK(w.d.snap == 0);
+    row1_signal(w, t(40)); // the second signal
+    CHECK(w.d.gen == 2);
+    CHECK(w.d.owed());
+    CHECK(w.d.snap == 0);
+    // Not Idle: row 2 cannot stage even once the due time has passed; the wake is the ladder's.
+    CHECK_FALSE(row2_applies(w, w.d.due_at + milliseconds{100}));
+    CHECK(w.next_retry_at == t(30) + kBackend);
+    check_invariants(w);
+
+    const ChainDebt before = w.d;
+    build(w, w.next_retry_at);
+    row4_launch(w, w.next_retry_at);
+    harvest_plain(w); // the retry's commit (row 11)
+    CHECK(w.d.gen == before.gen);
+    CHECK(w.d.settled == before.settled);
+    CHECK(w.d.owed());
+
+    const ChainTime again = std::max(w.d.due_at, w.next_retry_at);
+    CHECK(row2_applies(w, again));
+    row2_stage(w, again);
+    CHECK(w.d.snap == 2); // the latest gen
+    build(w, again);
+    row4_launch(w, again + milliseconds{10});
+    row6_decided(w, again + milliseconds{50});
+    CHECK(w.d.settled == 2); // one event verification settles both signals
+    CHECK_FALSE(w.d.owed());
+    check_invariants(w);
+}
+
+TEST_CASE("Registry chain L1 scenario 14: Ancestor RecommitDeeper from a periodic verification",
+          "[spark][mechanism][7877][r3chain]") {
+    // The carried chain is Attempted for an Ancestor-mode periodic job (periodic_wants_chain), so
+    // the install REPLACES. Under M44 (periodic_wants_chain false for Ancestor) the job is built
+    // without a chain, the install KEEPs and the row-11 tripwire fires.
+    Watch w = after_one_cycle();
+    w.chain_cause = ChainCause::complete; // a chain installed at the old shelter, depth 3
+    w.chain_nodes = 2;
+    row1_signal(w, t(30)); // owed debt, inside the floor
+    const ChainDebt owed_debt = w.d;
+    periodic_stage(w, t(1000)); // row 2b with snap == 0
+    CHECK(w.d.snap == 0);
+    build(w, t(1000));
+    row4_launch(w, t(1010)); // pl.event == false
+    CHECK(w.verify_launched == 1);
+    CHECK(w.chain_verify_launched == 1); // the earlier event cycle's only: not incremented again
+
+    const bool want_chain = periodic_wants_chain(ChainWatchMode::Ancestor, w.chain_cause);
+    row8_recommit(w, t(1100), want_chain, /*new_held=*/5);
+    CHECK(w.d == owed_debt); // gen, settled, snap and due_at untouched
+    CHECK(w.chain_kept_stale == 0);
+    CHECK(w.chain_cause == ChainCause::complete);
+    CHECK(w.chain_nodes == 4);
+    check_invariants(w);
+}
+
+TEST_CASE("Registry chain L1 scenario 15: the snapshot invariant after a 10e",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M43: with row 10's call gone a fire-converted 10e leaves snap != 0 and
+    // verify_probe false, and row 2 is unreachable for that watch for good.
+    Watch w;
+    row1_signal(w, t(0));
+    row2_stage(w, t(0));
+    CHECK(snapshot_invariant(w));
+    build(w, t(0));
+    row4_launch(w, t(10));
+    on_fire(w, t(20));
+    CHECK(snapshot_invariant(w));
+    row10_fire_converted(w, t(30), Sub::e);
+    CHECK(snapshot_invariant(w));
+    CHECK(w.d.snap == 0);
+    CHECK_FALSE(w.verify_probe);
+
+    // And the watch recovers: the backend retry commits and the next event verification settles.
+    build(w, w.next_retry_at);
+    row4_launch(w, w.next_retry_at);
+    harvest_plain(w);
+    const ChainTime again = std::max(w.d.due_at, w.next_retry_at);
+    REQUIRE(row2_applies(w, again));
+    row2_stage(w, again);
+    build(w, again);
+    row4_launch(w, again);
+    row6_decided(w, again + milliseconds{5});
+    CHECK_FALSE(w.d.owed());
+    check_invariants(w);
+}
+
+TEST_CASE("Registry chain L1 scenario 16: a KEEP by design never trips",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M47: the `off` exemption removed makes the first install count.
+    Watch w;
+    REQUIRE(w.chain_cause == ChainCause::off);
+    REQUIRE(w.chain_nodes == 0);
+    for (const std::uint8_t held : {std::uint8_t{6}, std::uint8_t{3}, std::uint8_t{0}}) {
+        INFO("held " << static_cast<int>(held));
+        CHECK_FALSE(kept_chain_stale(w.chain_cause, w.chain_nodes, held));
+        install_result(w, /*attempted=*/false, held);
+        CHECK(w.chain_kept_stale == 0);
+        CHECK(w.chain_cause == ChainCause::off);
+    }
+}
+
+TEST_CASE("Registry chain L1 scenario 17: a KEEP over an installed chain",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M48: a re-count on every KEEP over an already-stale chain. The depth-0 step is a
+    // no-crash step only (it cannot discriminate M49; L8 does).
+    Watch w;
+    w.chain_cause = ChainCause::complete;
+    w.chain_nodes = 5;
+
+    install_result(w, false, 6); // expected 5 == nodes: no trip
+    CHECK(w.chain_kept_stale == 0);
+    CHECK(w.chain_cause == ChainCause::complete);
+
+    install_result(w, false, 4); // expected 3 != 5: stale, counted once
+    CHECK(w.chain_kept_stale == 1);
+    CHECK(w.chain_cause == ChainCause::stale);
+
+    install_result(w, false, 2); // already stale: re-marked, NOT re-counted
+    CHECK(w.chain_kept_stale == 1);
+    CHECK(w.chain_cause == ChainCause::stale);
+
+    install_result(w, false, 0); // the root-held depth: still one count in all
+    CHECK(w.chain_kept_stale == 1);
+    CHECK(w.chain_cause == ChainCause::stale);
+}
+
+TEST_CASE("Registry chain L1 scenario 18: a decided harvest whose install failed",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M55: the settle made unconditional on the install.
+    Watch w;
+    for (int i = 0; i < 3; ++i)
+        row1_signal(w, t(i));
+    stage_build_launch(w, t(10));
+    CHECK(w.d.snap == 3);
+    const ChainTime at = t(100);
+    row6_decided(w, at, /*installed=*/false);
+    CHECK(w.d.settled == 0); // unchanged
+    CHECK(w.d.snap == 0);
+    CHECK(w.d.owed());
+    CHECK(w.d.due_at == w.d.last_launch_at + kFloor); // max(now, last_launch_at + floor)
+    check_invariants(w);
+
+    // The retry captures the same generation again, and the settle follows only a good install.
+    const ChainTime retry = w.d.due_at;
+    stage_build_launch(w, retry);
+    CHECK(w.d.snap == 3);
+    row6_decided(w, retry + milliseconds{50}, /*installed=*/true);
+    CHECK(w.d.settled == 3);
+    CHECK_FALSE(w.d.owed());
+    check_invariants(w);
+}
+
+TEST_CASE("Registry chain L1 scenario 19: a Deferred periodic verification with owed debt "
+          "is converted",
+          "[spark][mechanism][7877][r3chain]") {
+    // Every debt scalar untouched, at BOTH conversion sites (row 5c, the Deferred arm of on_fire,
+    // and row 5b, the reconcile branch) and for a periodic job (snap == 0). Mutation M52 (the guard
+    // on snap removed from fire_converted_void): the restamp moves due_at from t(10) + floor to the
+    // later conversion time.
+    SECTION("row 5c: the target fires while the periodic verification is Deferred") {
+        Watch w = after_one_cycle();
+        row1_signal(w, t(30));
+        const ChainDebt owed_debt = w.d;
+        periodic_stage(w, t(4000));
+        CHECK(w.d == owed_debt);
+        on_fire(w, t(6000)); // Deferred and verify_probe: row 5c
+        CHECK_FALSE(w.verify_probe);
+        CHECK(w.verify_admission_attempts == 0);
+        CHECK(w.d == owed_debt);
+        CHECK(w.d.due_at == t(10) + kFloor);
+        check_invariants(w);
+    }
+    SECTION("row 5b: the target fires while the periodic launch is staged and refused") {
+        Watch w = after_one_cycle();
+        row1_signal(w, t(30));
+        const ChainDebt owed_debt = w.d;
+        periodic_stage(w, t(4000));
+        build(w, t(4000));
+        CHECK_FALSE(w.pl_event);
+        on_fire(w, t(5500));
+        row5_refuse(w, t(6000));
+        CHECK_FALSE(w.verify_probe);
+        CHECK(w.chain_verify_refused == 0); // a periodic refusal is not an event refusal
+        CHECK(w.verify_admission_rejected == 1);
+        CHECK(w.d == owed_debt);
+        CHECK(w.d.due_at == t(10) + kFloor);
+        check_invariants(w);
+    }
+}
+
+TEST_CASE("Registry chain L1 scenario 20: a periodic Same with a restored resync pending "
+          "pushes no Emit",
+          "[spark][mechanism][7877][r3chain]") {
+    // Row 6 (v) pushes only the resync THAT harvest's (iii) set (`event && decided && Target`),
+    // never a restored `needs_resync` left by an earlier Emit whose submit threw (A0-1): that debt
+    // belongs to the Idle block and its own backoff, and a periodic Same (snap == 0) does (i), (ii)
+    // and (iv) only. Mutation: the push condition dropped back to `needs_resync` alone, or the
+    // `event` term removed from the staging condition, turns every section red.
+    SECTION("a Target periodic Same, restored resync pending") {
+        Watch w = after_one_cycle();
+        row1_signal(w, t(30)); // owed debt that is not yet due: the next verification is periodic
+        periodic_stage(w, t(4000));
+        build(w, t(4000));
+        row4_launch(w, t(4010));
+        CHECK(w.d.snap == 0);
+        w.needs_resync = true; // restored by an earlier Emit whose submit threw
+        const ChainDebt before = w.d;
+        const auto fires0 = w.synthetic_fires;
+        const auto resync0 = w.chain_same_resync;
+        row6_decided(w, t(4100));
+        CHECK(w.needs_resync);                       // untouched: the Idle block owns it
+        CHECK(w.synthetic_fires == fires0);          // no Emit pushed
+        CHECK(w.chain_same_resync == resync0);
+        CHECK(w.d == before);                        // anchor, floor stamp, gen, settled and snap untouched
+        CHECK(w.probe == Probe::Idle);
+        check_invariants(w);
+    }
+    SECTION("an Ancestor periodic Same, restored resync pending") {
+        Watch w = after_one_cycle();
+        row1_signal(w, t(30));
+        periodic_stage(w, t(4000));
+        build(w, t(4000));
+        row4_launch(w, t(4010));
+        w.needs_resync = true;
+        const ChainDebt before = w.d;
+        const auto fires0 = w.synthetic_fires;
+        REQUIRE(run_row6(w, t(4100), planned_order(), true, /*target=*/false, false));
+        CHECK(w.needs_resync);
+        CHECK(w.synthetic_fires == fires0);
+        CHECK(w.d == before);
+        check_invariants(w);
+    }
+    SECTION("positive control: an EVENT Same on a Target still stages and pushes its own resync") {
+        Watch w = after_one_cycle();
+        row1_signal(w, t(5100));
+        stage_build_launch(w, t(5100));
+        const auto fires0 = w.synthetic_fires;
+        row6_decided(w, t(5200));
+        CHECK_FALSE(w.needs_resync); // set by (iii), pushed by (v), cleared
+        CHECK(w.synthetic_fires == fires0 + 1);
+        check_invariants(w);
+    }
+}
+
+TEST_CASE("Registry chain L1 scenario 21: a root outcome installs only for a watch that holds the "
+          "root", "[spark][mechanism][7877][r3chain]") {
+    // Mutation M64: root_outcome_admitted answering true for every watch (the guard dropped, the
+    // finding g4-up-1). Without it a strike or an excused delete whose fresh walk reached the hive
+    // root (a zero-node result, cause `root`) replaces the chain of a watch that holds a real
+    // ancestor with an empty chain that reads as complete for its depth.
+    SECTION("a watch holding a real ancestor keeps its chain over a root outcome") {
+        Watch w;
+        row11_commit(w, true, 4); // a complete chain of 3 nodes
+        REQUIRE(w.chain_cause == ChainCause::complete);
+        REQUIRE(w.chain_nodes == 3);
+        // The strike and the excused delete (both undecided) that attempted a chain: held == 0.
+        install_harvest(w, /*ok=*/true, /*decided=*/false, /*attempted=*/true, /*held=*/0,
+                        /*watch_root_held=*/false);
+        CHECK(w.chain_cause == ChainCause::complete);
+        CHECK(w.chain_nodes == 3);
+        CHECK(w.chain_kept_stale == 0);
+        // Not even a decided harvest of a root outcome is admitted for such a watch.
+        install_harvest(w, true, /*decided=*/true, /*attempted=*/true, 0, false);
+        CHECK(w.chain_cause == ChainCause::complete);
+        CHECK(w.chain_nodes == 3);
+    }
+    SECTION("a watch holding the hive root installs the root outcome") {
+        Watch w;
+        install_harvest(w, true, /*decided=*/true, /*attempted=*/true, 0, /*watch_root_held=*/true);
+        CHECK(w.chain_cause == ChainCause::root);
+        CHECK(w.chain_nodes == 0);
+        // And an undecided result that attempted one, the same.
+        Watch u;
+        install_harvest(u, true, /*decided=*/false, true, 0, true);
+        CHECK(u.chain_cause == ChainCause::root);
+    }
+    SECTION("a result that holds a key is admitted for either kind of watch") {
+        for (const bool root_held : {false, true}) {
+            INFO("root_held " << root_held);
+            Watch w;
+            install_harvest(w, true, /*decided=*/false, /*attempted=*/true, /*held=*/3, root_held);
+            CHECK(w.chain_nodes == 2);
+            CHECK(w.chain_cause == ChainCause::complete);
+        }
+    }
+    SECTION("the rest of the guard is unchanged") {
+        // An undecided result that attempted nothing is not installed; a decided one is (a KEEP);
+        // a result that is not ok never is.
+        CHECK_FALSE(harvest_installs(true, false, false, 3, false));
+        CHECK(harvest_installs(true, true, false, 3, false));
+        CHECK_FALSE(harvest_installs(false, true, true, 3, true));
+        CHECK(root_outcome_admitted(1, false));
+        CHECK(root_outcome_admitted(255, false));
+        CHECK_FALSE(root_outcome_admitted(0, false));
+        CHECK(root_outcome_admitted(0, true));
+    }
+}
+
+TEST_CASE("Registry chain L1: every row from every reachable state keeps the invariants",
+          "[spark][mechanism][7877][r3chain]") {
+    // A deterministic random walk over the whole table (a fixed-seed LCG, so a failure reproduces),
+    // with the invariants of 4.4 checked after every step, and a drain at the end of each walk that
+    // must settle all owed debt: a watch that can no longer stage (the V3C defect, M43) fails it.
+    std::uint64_t rng = 0x9E3779B97F4A7C15ull;
+    const auto next = [&rng](std::uint64_t n) {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<std::uint64_t>((rng >> 33) % n);
+    };
+
+    constexpr int kWalks = 1500;
+    constexpr int kSteps = 60;
+    int applied_acts = 0;
+
+    for (int walk = 0; walk < kWalks; ++walk) {
+        Watch w;
+        ChainTime now = t(0);
+        for (int step = 0; step < kSteps; ++step) {
+            now += milliseconds{static_cast<std::int64_t>(next(4) == 0 ? next(12'000) : next(120))};
+            const std::uint64_t prev_gen = w.d.gen;
+            const std::uint64_t prev_settled = w.d.settled;
+            const bool owed_before = w.d.owed();
+            const ChainTime prev_due = w.d.due_at;
+            bool signalled = false;
+            const std::uint64_t act = next(17);
+            const bool pending_called = w.probe == Probe::Pending && w.called;
+            switch (act) {
+            case 0:
+                row1_signal(w, now);
+                signalled = true;
+                ++applied_acts;
+                break;
+            case 1:
+                if (row2_applies(w, now)) {
+                    if (next(3) == 0)
+                        row3_no_room(w, now);
+                    else
+                        row2_stage(w, now);
+                    ++applied_acts;
+                }
+                break;
+            case 2:
+                if (w.armed && w.probe == Probe::Idle && w.d.snap == 0) {
+                    periodic_stage(w, now);
+                    ++applied_acts;
+                }
+                break;
+            case 3:
+            case 4:
+                if (w.probe == Probe::Deferred && now >= w.next_retry_at) {
+                    build(w, now);
+                    ++applied_acts;
+                }
+                break;
+            case 5:
+                if (w.probe == Probe::Pending && !w.called) {
+                    row4_launch(w, now);
+                    ++applied_acts;
+                }
+                break;
+            case 6:
+                if (w.probe == Probe::Pending && !w.called) {
+                    row5_refuse(w, now);
+                    ++applied_acts;
+                }
+                break;
+            case 7:
+            case 8:
+                on_fire(w, now);
+                ++applied_acts;
+                break;
+            case 9:
+                if (pending_called && !w.verify_probe) {
+                    harvest_plain(w);
+                    ++applied_acts;
+                }
+                break;
+            default:
+                if (pending_called && w.verify_probe && w.armed) {
+                    switch (act) {
+                    case 10:
+                        row6_decided(w, now, true, true);
+                        break;
+                    case 11:
+                        row6_decided(w, now, true, false);
+                        break;
+                    case 12:
+                        row6_decided(w, now, false, true);
+                        break;
+                    case 13:
+                        row7_strike(w, now, next(2) == 0);
+                        break;
+                    case 14:
+                        row8_recommit(w, now, next(2) == 0, static_cast<std::uint8_t>(next(7)));
+                        break;
+                    default:
+                        row9_fault(w, now);
+                        break;
+                    }
+                    ++applied_acts;
+                } else if (pending_called && w.verify_probe && !w.armed) {
+                    row10_fire_converted(w, now, static_cast<Sub>(next(5)));
+                    ++applied_acts;
+                }
+                break;
+            }
+
+            if (!invariants_hold(w))
+                FAIL("walk " << walk << " step " << step << " act " << act << ": gen " << w.d.gen << " settled "
+                             << w.d.settled << " snap " << w.d.snap << " verify_probe " << w.verify_probe);
+            if (w.d.gen < prev_gen || w.d.settled < prev_settled)
+                FAIL("walk " << walk << " step " << step << " act " << act << ": a counter moved backwards");
+            if (signalled && owed_before && w.d.due_at != prev_due)
+                FAIL("walk " << walk << " step " << step << ": a signal restamped owed debt");
+            if (signalled && !owed_before && w.d.due_at < w.d.last_launch_at + kFloor)
+                FAIL("walk " << walk << " step " << step << ": a fresh signal inside the floor");
+        }
+
+        // Drain: stop signalling and drive the happy path; all owed debt must settle.
+        bool settled_out = false;
+        for (int i = 0; i < 80 && !settled_out; ++i) {
+            now += milliseconds{31'000};
+            switch (w.probe) {
+            case Probe::Deferred:
+                if (now >= w.next_retry_at)
+                    build(w, now);
+                break;
+            case Probe::Pending:
+                if (!w.called)
+                    row4_launch(w, now);
+                else if (!w.verify_probe)
+                    harvest_plain(w);
+                else if (w.armed)
+                    row6_decided(w, now, true, true);
+                else
+                    row10_fire_converted(w, now, Sub::d);
+                break;
+            case Probe::Idle:
+                if (!w.d.owed())
+                    settled_out = true;
+                else if (row2_applies(w, now))
+                    row2_stage(w, now);
+                break;
+            }
+            if (!invariants_hold(w))
+                FAIL("walk " << walk << " drain step " << i << ": an invariant broke");
+        }
+        if (!settled_out)
+            FAIL("walk " << walk << " did not drain: gen " << w.d.gen << " settled " << w.d.settled
+                         << " snap " << w.d.snap);
+    }
+    CHECK(applied_acts > kWalks * 10);
+}

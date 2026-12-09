@@ -2295,8 +2295,17 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
     return h;
 }
 
-std::string GuardianRoutes::render_guard_page_fragment(const std::string& guard_id, bool can_write,
-                                                       bool can_delete) const {
+std::string GuardianRoutes::render_guard_page_fragment(
+    const std::string& guard_id, bool can_write, bool can_delete,
+    const std::optional<std::vector<std::string>>& scope, std::size_t* visible_agents) const {
+    // #4041: an ENGAGED scope (empty included -- deny-all, never the fleet) selects the reduced
+    // page. `nullopt` is the unfiltered caller and leaves every byte below as it was.
+    const bool confined = scope.has_value();
+    std::unordered_set<std::string> in_scope;
+    if (confined)
+        in_scope.insert(scope->begin(), scope->end());
+    if (visible_agents)
+        *visible_agents = 0;
     std::string name = guard_id, severity, os = "all", os_target_raw = "windows", yaml, spec_json;
     bool real_rule = false, enabled = true, enforcing = false, degraded = false;
     if (store_ && store_->is_open()) {
@@ -2422,6 +2431,9 @@ std::string GuardianRoutes::render_guard_page_fragment(const std::string& guard_
                    "<div class=\"gp-placeholder\"><b>Guard status degraded</b><br>"
                    "Check server /healthz.</div>";
         for (const auto& s : *status_rows) {
+            // Filtered BEFORE any count, so the tallies below are over exactly the visible rows.
+            if (confined && in_scope.count(s.agent_id) == 0)
+                continue;
             seen.insert(PairStatusKey{s.agent_id, guard_id});
             DevRow d;
             d.online = hostname.count(s.agent_id) > 0;
@@ -2454,7 +2466,12 @@ std::string GuardianRoutes::render_guard_page_fragment(const std::string& guard_
         // the sites that could actually double-count (fleet/baseline additive
         // rollups) already fire it for the identical (agent, rule) pair whenever
         // those views are rendered.
-        if (baseline_count > 0)
+        //
+        // #4041: never on the REDUCED page. A fold row exists only
+        // for a DEPLOYED Guard whose OS target matches the device, so even an in-scope row tells
+        // a confined caller the Guard sits in a deployed Baseline and which OS it targets: facts
+        // the reduced page otherwise withholds and its REST and MCP twins never give.
+        if (baseline_count > 0 && !confined)
             for (const auto& [aid, aos] : agent_os) {
                 if (has_real_status(seen, aid, guard_id)) continue;
                 if (guardian::guardian_guard_supported_on_platform(aos, spark_type)) continue;
@@ -2479,64 +2496,80 @@ std::string GuardianRoutes::render_guard_page_fragment(const std::string& guard_
     }
     const int64_t d_total = d_ok + d_drift + d_err + d_unk + d_notimpl;
     const int pct = d_total > 0 ? static_cast<int>((d_ok * 100) / d_total) : 0;
+    if (visible_agents)
+        *visible_agents = devs.size();
 
-    // 7-day activity for this guard.
+    // 7-day activity for this guard. A fleet-wide count: never computed for a confined caller
+    // (recomputing it per scope needs an event query with a scope, which does not exist).
     int64_t det = 0; std::string last_activity;
-    if (store_ && store_->is_open())
+    if (!confined && store_ && store_->is_open())
         for (const auto& a : store_->rule_activity(format_iso_utc(now_epoch_seconds() - 7 * 86400)))
             if (a.rule_id == guard_id) { det = a.detected; last_activity = a.last_activity; break; }
 
     const std::string sevclass = severity.empty() ? "" : "sev-" + html_escape(severity);
 
     std::string h = "<a class=\"gp-back\" href=\"/guardian\">&larr; All guards</a>";
-    h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>" + html_escape(name) + "</h1>";
-    if (!severity.empty())
-        h += "<span class=\"gp-pill " + sevclass + "\">" + html_escape(severity) + "</span>";
-    h += "<span class=\"gp-pill " + std::string(enforcing ? "enforce" : "observe") + "\">" + mode +
-         "</span><span class=\"gp-pill" + std::string(enabled ? " dep" : "") + "\">" +
-         (enabled ? "&#9679; enabled" : "&#9675; disabled") + "</span></div>"
-         "<div class=\"gp-sub\">Delivered by <b>" + std::to_string(baseline_count) +
-         " Baseline(s)</b> &middot; " + delivered + " &middot; reports on change (heartbeat)</div></div>"
-         "<div class=\"gp-actions\">"
-         "<button class=\"gp-btn accent\" onclick=\"location.reload()\">Refresh</button>"
-         "<button class=\"gp-btn\" onclick=\"gpAction('POST','/fragments/guardian/guard/" +
-         html_escape(guard_id) + "/enabled?value=" + (enabled ? "0" : "1") + "',{confirm:'" +
-         (enabled ? "Disable" : "Enable") +
-         " this Guard? The setting is saved now, but it only reaches agents on the next "
-         "Baseline deploy or reconcile.'})\">" +
-         (enabled ? "Disable" : "Enable") + "</button>";
-    // Edit / Delete: drawn only when the render-time probe passed. Plain data-
-    // attributes; the page shell's delegated handler opens the YuzuDialog (and
-    // hides these buttons when the module did not load).
-    const std::string gp_data = " data-gp-id=\"" + html_escape(guard_id) + "\" data-gp-name=\"" +
-                                html_escape(name) + "\"";
-    if (can_write)
-        h += "<button class=\"gp-btn\" data-gp-act=\"edit\"" + gp_data + " data-gp-severity=\"" +
-             html_escape(severity) + "\" data-gp-enabled=\"" + (enabled ? "1" : "0") +
-             "\" data-gp-mode=\"" + mode + "\">Edit</button>";
-    if (can_delete)
-        h += "<button class=\"gp-btn\" data-gp-act=\"delete\"" + gp_data + ">Delete</button>";
-    h += "</div></div>";
-
-    // What it checks.
-    h += "<div class=\"gp-sech\">What it checks</div>";
-    if (spec_poisoned) {
-        // Distinct from "not available" below: this Guard DOES have a
-        // stored structured spec, but it cannot be safely parsed/displayed
-        // (#2437-class). Must never read as "no spec" or "guard not found".
-        h += "<div class=\"gp-note\">This Guard's stored spec could not be displayed "
-             "(invalid data).</div>";
-    } else if (values_html.empty()) {
-        h += "<div class=\"gp-note\">This Guard's structured spec is not available.</div>";
+    if (confined) {
+        // The reduced page (#4041): the id as title; none of the Guard's definition (name,
+        // severity, mode, enabled state, spec, yaml, the Baselines delivering it), no Edit/Delete
+        // or enable control -- mutations stay global-only -- and a one-line note on the limit.
+        h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>" + html_escape(guard_id) +
+             "</h1></div><div class=\"gp-sub\">Limited to the devices you are permitted to "
+             "see.</div></div><div class=\"gp-actions\"><button class=\"gp-btn accent\" "
+             "onclick=\"location.reload()\">Refresh</button></div></div>";
     } else {
-        h += "<div class=\"gp-spec\"><div class=\"k\">Mode</div><div style=\"color:" + mode_color +
-             ";font-weight:600\">" + mode + "</div><div class=\"k\">OS target</div><div>" + html_escape(os) +
-             "</div>" + values_html + "</div>";
+        h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>" + html_escape(name) + "</h1>";
+        if (!severity.empty())
+            h += "<span class=\"gp-pill " + sevclass + "\">" + html_escape(severity) + "</span>";
+        h += "<span class=\"gp-pill " + std::string(enforcing ? "enforce" : "observe") + "\">" + mode +
+             "</span><span class=\"gp-pill" + std::string(enabled ? " dep" : "") + "\">" +
+             (enabled ? "&#9679; enabled" : "&#9675; disabled") + "</span></div>"
+             "<div class=\"gp-sub\">Delivered by <b>" + std::to_string(baseline_count) +
+             " Baseline(s)</b> &middot; " + delivered + " &middot; reports on change (heartbeat)</div></div>"
+             "<div class=\"gp-actions\">"
+             "<button class=\"gp-btn accent\" onclick=\"location.reload()\">Refresh</button>"
+             "<button class=\"gp-btn\" onclick=\"gpAction('POST','/fragments/guardian/guard/" +
+             html_escape(guard_id) + "/enabled?value=" + (enabled ? "0" : "1") + "',{confirm:'" +
+             (enabled ? "Disable" : "Enable") +
+             " this Guard? The setting is saved now, but it only reaches agents on the next "
+             "Baseline deploy or reconcile.'})\">" +
+             (enabled ? "Disable" : "Enable") + "</button>";
+        // Edit / Delete: drawn only when the render-time probe passed. Plain data-
+        // attributes; the page shell's delegated handler opens the YuzuDialog (and
+        // hides these buttons when the module did not load).
+        const std::string gp_data = " data-gp-id=\"" + html_escape(guard_id) + "\" data-gp-name=\"" +
+                                    html_escape(name) + "\"";
+        if (can_write)
+            h += "<button class=\"gp-btn\" data-gp-act=\"edit\"" + gp_data + " data-gp-severity=\"" +
+                 html_escape(severity) + "\" data-gp-enabled=\"" + (enabled ? "1" : "0") +
+                 "\" data-gp-mode=\"" + mode + "\">Edit</button>";
+        if (can_delete)
+            h += "<button class=\"gp-btn\" data-gp-act=\"delete\"" + gp_data + ">Delete</button>";
+        h += "</div></div>";
+    }
+
+    if (!confined) {
+        // What it checks.
+        h += "<div class=\"gp-sech\">What it checks</div>";
+        if (spec_poisoned) {
+            // Distinct from "not available" below: this Guard DOES have a
+            // stored structured spec, but it cannot be safely parsed/displayed
+            // (#2437-class). Must never read as "no spec" or "guard not found".
+            h += "<div class=\"gp-note\">This Guard's stored spec could not be displayed "
+                 "(invalid data).</div>";
+        } else if (values_html.empty()) {
+            h += "<div class=\"gp-note\">This Guard's structured spec is not available.</div>";
+        } else {
+            h += "<div class=\"gp-spec\"><div class=\"k\">Mode</div><div style=\"color:" + mode_color +
+                 ";font-weight:600\">" + mode + "</div><div class=\"k\">OS target</div><div>" + html_escape(os) +
+                 "</div>" + values_html + "</div>";
+        }
     }
 
     // Fleet compliance hero.
-    h += "<div class=\"gp-sech\">Fleet compliance &mdash; verdict projected by event order "
-         "(uncertain or pending pairs are flagged)</div>";
+    h += std::string("<div class=\"gp-sech\">") +
+         (confined ? "Compliance across your devices" : "Fleet compliance") +
+         " &mdash; verdict projected by event order (uncertain or pending pairs are flagged)</div>";
     if (d_total == 0) {
         h += "<div class=\"gp-note\">No device has reported this Guard's state yet &mdash; states appear as "
              "deployed agents report (on change).</div>";
@@ -2576,12 +2609,16 @@ std::string GuardianRoutes::render_guard_page_fragment(const std::string& guard_
         h += "<div class=\"gp-tiles\">";
         h += tile(std::to_string(d_drift), d_drift ? "warn" : "good", "Agents drifted",
                   "of " + std::to_string(d_total));
-        h += tile(std::to_string(det), det ? "warn" : "mute", "Drift detected", "7d");
-        h += tile(last_activity.empty() ? "&mdash;" : html_escape(last_activity.substr(0, 16)), "", "Last activity", "");
-        h += tile(std::to_string(baseline_count), "info", "Baselines", "delivering this guard");
+        // The activity, last-activity and Baselines tiles are fleet-wide or definition figures: a
+        // confined caller gets only the tile derived from its own visible rows.
+        if (!confined) {
+            h += tile(std::to_string(det), det ? "warn" : "mute", "Drift detected", "7d");
+            h += tile(last_activity.empty() ? "&mdash;" : html_escape(last_activity.substr(0, 16)), "", "Last activity", "");
+            h += tile(std::to_string(baseline_count), "info", "Baselines", "delivering this guard");
+        }
         h += "</div>";
     }
-    if (!enforcing)
+    if (!enforcing && !confined)
         h += "<div class=\"gp-note\"><b>Observe guard</b> &mdash; reports drift, no auto-remediation. Switch "
              "to Enforce and a remediation-effectiveness block appears here.</div>";
 
@@ -2860,27 +2897,64 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
     // target_type=Agent. `target_type="GuaranteedState"` matches every other
     // rule/guard-scoped verb in this file (guaranteed_state.rule.*,
     // guaranteed_state.baseline.*). GuardianRoutes::AuditFn returns a persist bool,
-    // but both calls below deliberately ignore it (set-and-proceed, the idiom of
-    // this file's read fragments): a transient audit hiccup must not blank this
-    // operator's lens, and a denial is not a leak. Mutations differ: they fail
-    // closed (update/delete/enable) per ADR-0033 §9.
+    // and both view rows below proceed whatever it says (set-and-proceed, the idiom
+    // of this file's read fragments): a transient audit hiccup must not blank this
+    // operator's lens, and a denial is not a leak. The confined row goes through
+    // `emit_behavioral_audit`, so its failure sets `Sec-Audit-Failed: true`; the
+    // global row is a direct call whose result is dropped (unchanged by #4041). Mutations
+    // differ: they fail closed (update/delete/enable) per ADR-0033 §9.
+    //
+    // #4041: read admission is the ADR-0017 list-read gate (`list_read_fn_`), the SAME closure
+    // the REST and MCP twins of this read use, and it is the SOLE read gate (never stacked with
+    // `perm_fn_`). A group-only caller is admitted to its own devices and gets the REDUCED page
+    // (see render_guard_page_fragment); a global holder gets the unchanged full page. An unwired
+    // gate is a misconfiguration and fails closed (503), never an ungated render. The Write and
+    // Delete probes below stay on `perm_fn_` (they only decide which buttons are drawn, and a
+    // confined page draws none): mutations stay global-only.
     sink.Get(R"(/fragments/guardian/guard/([A-Za-z0-9._\-]+)/page)",
             [this](const httplib::Request& req, httplib::Response& res) {
                 if (deny_service_scoped_(req, res)) return;
-                if (!perm_fn_(req, res, "GuaranteedState", "Read")) return;
+                if (!list_read_fn_) {
+                    spdlog::error("GET /fragments/guardian/guard/{{id}}/page: list_read_fn_ "
+                                  "unwired -- misconfigured call site; failing closed");
+                    res.status = 503;
+                    res.set_content("<div class=\"gp-note\">Guard page unavailable.</div>",
+                                    "text/html; charset=utf-8");
+                    return;
+                }
+                auto gate = list_read_fn_(req, res, "GuaranteedState", "Read");
+                if (!gate.admitted) return;
                 const std::string guard_id = req.matches[1].str();
-                if (audit_fn_)
-                    audit_fn_(req, "guaranteed_state.rule.view", "success", "GuaranteedState",
-                              guard_id,
-                              "per-guard fleet-wide agent status drilldown via dashboard fragment");
-                // Render-only capability probe, once per page load: a scratch response
-                // absorbs perm_fn_'s 403 so a denial never touches the real one.
-                httplib::Response probe;
-                const bool can_write = perm_fn_(req, probe, "GuaranteedState", "Write");
-                probe = httplib::Response{};
-                const bool can_delete = perm_fn_(req, probe, "GuaranteedState", "Delete");
-                res.set_content(render_guard_page_fragment(guard_id, can_write, can_delete),
-                                "text/html; charset=utf-8");
+                const bool confined = gate.scope.has_value();
+                if (!confined) {
+                    // Unchanged: audit on open, then the full render.
+                    if (audit_fn_)
+                        audit_fn_(req, "guaranteed_state.rule.view", "success", "GuaranteedState",
+                                  guard_id,
+                                  "per-guard fleet-wide agent status drilldown via dashboard fragment");
+                    // Render-only capability probe, once per page load: a scratch response
+                    // absorbs perm_fn_'s 403 so a denial never touches the real one.
+                    httplib::Response probe;
+                    const bool can_write = perm_fn_(req, probe, "GuaranteedState", "Write");
+                    probe = httplib::Response{};
+                    const bool can_delete = perm_fn_(req, probe, "GuaranteedState", "Delete");
+                    res.set_content(render_guard_page_fragment(guard_id, can_write, can_delete),
+                                    "text/html; charset=utf-8");
+                    return;
+                }
+                // Confined: render first (the audit row carries the number of device rows shown),
+                // no controls whatever the caller's global Write/Delete grants say. The row goes
+                // through `emit_behavioral_audit` so a persist failure sets `Sec-Audit-Failed:
+                // true`; the page still renders (set-and-proceed, the HTML posture). The global
+                // branch above keeps its direct call, unchanged.
+                std::size_t shown = 0;
+                auto body = render_guard_page_fragment(guard_id, false, false, gate.scope, &shown);
+                (void)detail::emit_behavioral_audit(
+                    audit_fn_, req, res, "guaranteed_state.rule.view", "success",
+                    "GuaranteedState", guard_id,
+                    "per-guard agent status drilldown via dashboard fragment "
+                    "scope=confined agents=" + std::to_string(shown));
+                res.set_content(std::move(body), "text/html; charset=utf-8");
             });
 
     // -- Baselines list ----------------------------------------------------

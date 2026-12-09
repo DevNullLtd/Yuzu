@@ -1,0 +1,1 @@
+- **`interaction.set_dnd` stores do-not-disturb as one value.** The flag and its expiry are written to the agent's store in one call, so a `set_dnd` that answers `status|error|do-not-disturb setting could not be stored` changes nothing.

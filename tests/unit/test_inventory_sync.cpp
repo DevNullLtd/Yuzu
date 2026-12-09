@@ -1345,6 +1345,7 @@ struct V3Sec {
     std::string duration_ms, bytes_read;
     std::vector<std::string> adds; // `+` bodies, see plus_records
     std::vector<std::string> dels; // `-` row hashes
+    std::vector<std::string> comps; // `comp` bodies (the 8 fields after the tag)
 };
 
 std::vector<V3Sec> sections_of(const std::string& blob) {
@@ -1356,13 +1357,16 @@ std::vector<V3Sec> sections_of(const std::string& blob) {
         const auto f = fields_of(rec);
         if (f[0] == "S") {
             REQUIRE(f.size() == 8);
-            out.push_back({f[1], f[2], f[3], f[4], f[7], f[5], f[6], {}, {}});
+            out.push_back({f[1], f[2], f[3], f[4], f[7], f[5], f[6], {}, {}, {}});
         } else if (f[0] == "+") {
             REQUIRE_FALSE(out.empty());
             out.back().adds.push_back(rec.substr(2));
         } else if (f[0] == "-") {
             REQUIRE_FALSE(out.empty());
             out.back().dels.push_back(f[1]);
+        } else if (f[0] == "comp") {
+            REQUIRE_FALSE(out.empty());
+            out.back().comps.push_back(rec.substr(5));
         }
     }
     return out;
@@ -1462,6 +1466,116 @@ YUZU_FAKE_DESC(kFakeMiddleware, "middleware", kFakeMiddlewareActions, 5);
 YUZU_FAKE_DESC(kFakeHw, "hardware", kFakeHwActions, 6);
 #undef YUZU_FAKE_DESC
 
+// The component_inventory fake: ONE `sweep` answer, built from the request the way the plugin
+// builds it (a status row for the sweep and one per requested kind, then the rows of the requested
+// kinds), and a record of what the sync asked.
+struct FakeComponent {
+    struct Kind {
+        yuzu::shared::StatusLevel level{yuzu::shared::StatusLevel::supported};
+        std::string tokens;             // empty = `-`
+        std::vector<std::string> rows;  // `comp|...` lines
+    };
+    std::atomic<int> calls{0};
+    std::vector<std::string> actions;   // every action dispatched
+    std::vector<std::string> kinds;     // the `kinds` parameter of every call ("" when absent)
+    std::map<std::string, Kind> by_kind; // java python node native
+    std::string sweep_tokens;           // non-empty: the sweep row is constrained with it
+    std::vector<std::string> stray;     // rows appended whatever was requested
+    std::optional<std::string> raw;     // the answer verbatim (a fixture that is not the grammar)
+    int rc{0};
+    // The typed result: derived from the rows unless set (`declared` false = never reported).
+    bool declared{true};
+    std::optional<std::tuple<YuzuResultStatus, YuzuResultCompleteness, std::string>> typed;
+
+    void reset() {
+        calls = 0;
+        actions.clear();
+        kinds.clear();
+        by_kind.clear();
+        for (const char* k : {"java", "python", "node", "native"})
+            by_kind[k] = {};
+        sweep_tokens.clear();
+        stray.clear();
+        raw.reset();
+        rc = 0;
+        declared = true;
+        typed.reset();
+    }
+};
+FakeComponent g_comp;
+
+constexpr std::pair<const char*, const char*> kCompKinds[] = {
+    {"java", "scan"}, {"python", "python"}, {"node", "node"}, {"native", "native"}};
+
+int fake_component_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam* params,
+                           std::size_t param_count) {
+    ++g_comp.calls;
+    g_comp.actions.emplace_back(action);
+    bool asked = false;
+    std::string kinds;
+    for (std::size_t i = 0; i < param_count; ++i) {
+        if (std::string_view{params[i].key} == "kinds") {
+            asked = true;
+            kinds = params[i].value;
+        }
+    }
+    g_comp.kinds.push_back(kinds);
+    using yuzu::shared::StatusLevel;
+    std::string out;
+    bool any_leg = false;
+    bool constrained = !g_comp.sweep_tokens.empty();
+    std::string rows;
+    std::string statuses;
+    for (const auto& [kind, act] : kCompKinds) {
+        if (asked && ("," + kinds + ",").find("," + std::string(kind) + ",") == std::string::npos)
+            continue;
+        const auto& k = g_comp.by_kind[kind];
+        statuses += yuzu::shared::format_status_row(act, k.level, k.tokens) + "\n";
+        any_leg = any_leg || k.level != StatusLevel::unsupported;
+        constrained = constrained || k.level == StatusLevel::constrained;
+        for (const auto& r : k.rows)
+            rows += r + "\n";
+    }
+    out = g_comp.raw ? *g_comp.raw
+                     : yuzu::shared::format_status_row(
+                           "sweep",
+                           g_comp.sweep_tokens.empty() ? StatusLevel::supported
+                                                       : StatusLevel::constrained,
+                           g_comp.sweep_tokens) +
+                           "\n" + statuses + rows;
+    for (const auto& r : g_comp.stray)
+        out += r + "\n";
+    yuzu_ctx_write_output(ctx, out.c_str());
+    if (g_comp.typed)
+        yuzu_ctx_set_result_status(ctx, std::get<0>(*g_comp.typed), std::get<1>(*g_comp.typed),
+                                   std::get<2>(*g_comp.typed).c_str());
+    else if (g_comp.declared && !any_leg)
+        yuzu_ctx_set_result_status(ctx, YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                   "linux:planned");
+    else if (g_comp.declared && constrained)
+        yuzu_ctx_set_result_status(ctx, YUZU_RESULT_STATUS_CONSTRAINED,
+                                   YUZU_RESULT_COMPLETENESS_PARTIAL, "linux:component_inventory:x");
+    else if (g_comp.declared)
+        yuzu_ctx_set_result_status(ctx, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");
+    return g_comp.rc;
+}
+
+const char* const kFakeComponentActions[] = {"scan", "native", "python", "node", "sweep", nullptr};
+const YuzuPluginDescriptor kFakeComponentDesc = {YUZU_PLUGIN_ABI_VERSION,
+                                                 "component_inventory",
+                                                 "1.0.0",
+                                                 "test fake",
+                                                 kFakeComponentActions,
+                                                 nullptr,
+                                                 nullptr,
+                                                 fake_component_execute,
+                                                 nullptr};
+
+SyncPluginMap with_component(SyncPluginMap m) {
+    m["component_inventory"] = &kFakeComponentDesc;
+    return m;
+}
+
 SyncPluginMap all_plugins() {
     return {{"installed_apps", &kFakeIa},
             {"pkg_inventory", &kFakePkg},
@@ -1479,6 +1593,7 @@ void reset_fakes() {
         f.undeclared.clear();
         f.calls = 0;
     }
+    g_comp.reset();
     // runtimes.python, .dotnet and .jvm default to a clean empty read (the sample-shaped runs below
     // pin digests that carry none of their rows); the runtimes cases override them.
     for (const char* a : {"python", "dotnet", "jvm"})
@@ -1524,6 +1639,7 @@ std::size_t msi_sample_mapped_rows() {
 // clock for the cooldown and its own single-flight state. Not movable: the accessors capture `this`.
 struct Collector {
     std::map<std::string, std::string> kv;
+    std::map<std::string, int> writes; // KV writes per key, over the life of this harness
     std::shared_ptr<CollectorWorkers> workers = std::make_shared<CollectorWorkers>();
     // The agent-owned collector switches (fleet settings); empty = every collector on.
     std::shared_ptr<yuzu::agent::CollectorEnabledSet> enabled =
@@ -1550,8 +1666,11 @@ struct Collector {
                 const auto it = kv.find(k);
                 return it == kv.end() ? std::string{} : it->second;
             },
-            [this](const std::string& k, const std::string& v) { kv[k] = v; }, workers,
-            std::move(tuning), enabled);
+            [this](const std::string& k, const std::string& v) {
+                kv[k] = v;
+                ++writes[k];
+            },
+            workers, std::move(tuning), enabled);
     }
 
     std::optional<std::pair<std::string, std::string>> collect() { return src.collect(); }
@@ -1563,6 +1682,18 @@ struct Collector {
         return src.collect();
     }
     void pass_cooldown() { now += yuzu::agent::kPassCooldown + std::chrono::minutes{1}; }
+    // The component facet's one section after its first-cycle hold, acknowledged: one more
+    // collection past the cooldown, which carries that section and nothing else. For a case that
+    // predates the facet and counts the sections of its later passes.
+    void settle_components() {
+        pass_cooldown();
+        const auto got = collect();
+        REQUIRE(got.has_value());
+        const auto secs = sections_of(got->first);
+        REQUIRE(secs.size() == 1); // the table facets are quiet on this pass
+        CHECK(secs[0].facet == "component_inventory");
+        ack();
+    }
 
 private:
     SyncPluginMap plugins_;
@@ -5160,11 +5291,12 @@ TEST_CASE("collector: an unchanged pass writes no section, keeps the report hash
     const auto first = c.collect_forced();
     REQUIRE(first.has_value());
     const auto sent = sections_of(first->first);
-    CHECK(sent.size() == 11); // one section per facet
+    CHECK(sent.size() == 12); // one section per facet, and the component facet's hold (`awaiting_settings`)
     CHECK(find_sec(sent, "msi_packages.list_inventory")->status == "not_collected");
     CHECK(find_sec(sent, "hardware.drivers_inventory")->status == "not_collected");
     CHECK(c.src.wants_blob());
     c.ack();
+    c.settle_components(); // this harness has no component plugin: its `not_loaded` is sent once
 
     c.pass_cooldown(); // past the cooldown: the plugins are dispatched again
     const auto second = c.collect();
@@ -5213,6 +5345,7 @@ TEST_CASE("collector: a status-only section is re-sent only on a change, a nack,
     };
     REQUIRE(c.collect_forced().has_value());
     c.ack();
+    c.settle_components();
 
     SECTION("same status and token: quiet") {
         c.pass_cooldown();
@@ -5296,7 +5429,7 @@ TEST_CASE("collector: a status-only section is re-sent only on a change, a nack,
         CHECK(statuses_only(forced->first) ==
               std::vector<std::string>{"pkg_inventory.store_packages",
                                        "windows_optional_features.list", kMsi,
-                                       "hardware.drivers_inventory"});
+                                       "hardware.drivers_inventory", "component_inventory"});
         CHECK(full_sections(forced->first) == 7);
     }
     SECTION("the facet returning rows is full, and a later status change is sent") {
@@ -5324,6 +5457,7 @@ TEST_CASE("collector: one upgraded row is exactly one delta section with one - a
     const auto before = sections_of(first->first);
     const auto base_hash = yuzu::agent::v3_section_hash(entries_of(*find_sec(before, kFacetApps)));
     c.ack();
+    c.settle_components();
 
     c.pass_cooldown();
     g_fake[0].out["list_inventory"] = "inv|alpha|1.0|Acme\ninv|beta|2.1|Acme\ninv|gamma|3.0|Acme\n";
@@ -5376,6 +5510,7 @@ TEST_CASE("collector: a degraded plugin is status-only, the others still full or
     CHECK(find_sec(s1, kFacetApps)->status == "full");
     CHECK(full_sections(first->first) == 10);
     c.ack();
+    c.settle_components();
 
     // Same degradation, a different token: the held set (and so the report hash) is unchanged, but
     // a section was emitted, so the blob is sent and the server learns the new reason.
@@ -5500,13 +5635,16 @@ TEST_CASE("collector: the acked state survives a restart, and a garbled value is
     fake_all_supported();
     std::map<std::string, std::string> persisted;
     {
-        Collector c(every_plugin());
+        // With a component plugin: its row-bearing section is acknowledged and persisted, so a
+        // restarted source has nothing of that facet to resend (a status-only one is not persisted).
+        Collector c(with_component(every_plugin()));
         REQUIRE(c.collect_forced().has_value());
         c.ack();
+        c.settle_components();
         persisted = c.kv;
     }
     SECTION("a valid value round-trips: the restarted source sends nothing for an unchanged facet") {
-        Collector c(every_plugin());
+        Collector c(with_component(every_plugin()));
         c.kv = persisted;
         const auto got = c.collect();
         REQUIRE(got.has_value());
@@ -5516,7 +5654,7 @@ TEST_CASE("collector: the acked state survives a restart, and a garbled value is
         for (const auto& bad : {std::string("not-a-hash\nabc"),
                                 persisted[acked_key(kFacetApps)].substr(
                                     0, persisted[acked_key(kFacetApps)].size() - 5)}) {
-            Collector c(every_plugin());
+            Collector c(with_component(every_plugin()));
             c.kv = persisted;
             c.kv[acked_key(kFacetApps)] = bad;
             const auto got = c.collect();
@@ -5556,7 +5694,7 @@ TEST_CASE("collector: the acked state survives a restart, and a garbled value is
         CHECK(msi->token == token);
     }
     SECTION("a persisted need_full flag survives a restart") {
-        Collector c(every_plugin());
+        Collector c(with_component(every_plugin()));
         c.kv = persisted;
         c.kv["sync.installed_software.runtimes.python.need_full"] = "1";
         const auto got = c.collect();
@@ -6278,6 +6416,7 @@ TEST_CASE("SyncScheduler + installed_software: a forced send always carries a fu
     REQUIRE(blobs_sent.size() == 1);
     CHECK(full_sections(blobs_sent[0]) == 11); // first contact: every facet in full
 
+    c.settle_components(); // the component facet's one answer after its hold (no plugin here)
     c.pass_cooldown();
     std::int64_t t = live_advance(sched, 1700, 1700 + 86400 + 1, [&] { return blobs_sent.size() == 2; });
     REQUIRE(blobs_sent.size() == 2);
@@ -6829,4 +6968,1172 @@ TEST_CASE("SAM-39: a disabled facet is sent once and then left out while it stay
     const auto second = c.collect();
     REQUIRE(second.has_value());
     CHECK(find_sec(sections_of(second->first), "installed_apps.list_inventory") == nullptr);
+}
+
+// ============================================================================
+// The component facet (`component_inventory`): ONE `sweep` dispatch with the kinds that are on,
+// classified, planned against the acknowledged set and the token the server is known to hold, and
+// behind the first-cycle hold. The fake plugin above answers from fixture rows and records what it
+// was asked; no process, no sleep, no clock assertion.
+// ============================================================================
+
+namespace {
+
+using yuzu::agent::SwComponent;
+
+constexpr const char* kFacetComp = "component_inventory";
+
+std::string comp_key(std::string_view suffix) {
+    return "sync.installed_software.component_inventory." + std::string(suffix);
+}
+const std::string kUnknownTotalKey = "sync.installed_software.completeness_unknown_total";
+
+// One fixture row: the `comp` line the plugin answers, and the record the section must carry for it.
+struct CompFix {
+    std::string kind;
+    std::string name;
+    std::string version{"1.0"};
+    std::int64_t size{100};
+    std::int64_t mtime{200};
+
+    std::string path() const { return "/opt/acme/" + kind + "/" + name; }
+    std::string line() const {
+        return "comp|" + kind + "|" + name + "|" + version + "|manifest|" + path() + "|" +
+               std::to_string(size) + "|" + std::to_string(mtime) + "|acme";
+    }
+    SwComponent row() const { return {kind, name, version, "manifest", path(), size, mtime, "acme"}; }
+    // The canonical record, as it is on the wire after the `comp` tag (no record separator).
+    std::string body() const {
+        std::string rec = yuzu::agent::v3_component_record(*yuzu::agent::v3_component_wire_form(row()));
+        rec.pop_back();
+        return rec;
+    }
+    std::string hash() const {
+        return yuzu::agent::v3_component_row_hash(*yuzu::agent::v3_component_wire_form(row()));
+    }
+};
+
+const CompFix kJar{"java", "core.jar"};
+const CompFix kJar2{"java", "extra.jar"};
+const CompFix kPy{"python", "requests"};
+const CompFix kNode{"node", "left-pad"};
+const CompFix kLib{"native", "libz.so"};
+
+void set_rows(const char* kind, const std::vector<CompFix>& rows) {
+    auto& k = g_comp.by_kind[kind];
+    k.rows.clear();
+    for (const auto& r : rows)
+        k.rows.push_back(r.line());
+}
+
+// Every kind walked in full, one row each (java two).
+void standard_rows() {
+    set_rows("java", {kJar, kJar2});
+    set_rows("python", {kPy});
+    set_rows("node", {kNode});
+    set_rows("native", {kLib});
+}
+
+std::vector<std::string> sorted_bodies(std::vector<std::string> v) {
+    std::sort(v.begin(), v.end());
+    return v;
+}
+std::vector<std::string> bodies(const std::vector<CompFix>& rows) {
+    std::vector<std::string> out;
+    for (const auto& r : rows)
+        out.push_back(r.body());
+    return sorted_bodies(std::move(out));
+}
+
+SyncPluginMap component_plugins() { return with_component(every_plugin()); }
+
+// The table's sections are acknowledged by one pass, then the cooldown passes: the hold is
+// released and the next collect() dispatches.
+void release_hold(Collector& c) {
+    REQUIRE(c.collect_forced().has_value());
+    c.ack();
+    c.pass_cooldown();
+}
+
+struct CompRun {
+    std::optional<V3Sec> comp;
+    std::vector<V3Sec> secs;
+    std::string hash;
+};
+// One collection (past the cooldown unless `fresh`), not acknowledged.
+CompRun run_cycle(Collector& c, bool fresh = false) {
+    if (!fresh)
+        c.pass_cooldown();
+    const auto got = c.collect();
+    REQUIRE(got.has_value());
+    CompRun r;
+    r.secs = sections_of(got->first);
+    r.hash = got->second;
+    if (const V3Sec* s = find_sec(r.secs, kFacetComp))
+        r.comp = *s;
+    return r;
+}
+
+// A baseline: every kind walked in full, acknowledged; the harness is left with its KV.
+CompRun baseline(Collector& c) {
+    standard_rows();
+    release_hold(c);
+    CompRun r = run_cycle(c, /*fresh=*/true);
+    REQUIRE(r.comp.has_value());
+    c.ack();
+    return r;
+}
+
+void check_empty_delta(const std::optional<V3Sec>& s, std::string_view token) {
+    REQUIRE(s.has_value());
+    CHECK(s->status == "delta");
+    CHECK(s->comps.empty());
+    CHECK(s->dels.empty());
+    CHECK_FALSE(s->base.empty());
+    CHECK(s->base == s->expect);
+    CHECK(s->token == token);
+}
+
+} // namespace
+
+TEST_CASE("component facet: one sweep dispatch per collection, with the kinds that are on",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    SECTION("all four kinds on") {
+        Collector c(component_plugins(), must_complete_tuning());
+        release_hold(c);
+        CHECK(g_comp.calls == 0); // the hold: nothing was dispatched
+        run_cycle(c, true);
+        CHECK(g_comp.calls == 1);
+        CHECK(g_comp.actions == std::vector<std::string>{"sweep"});
+        CHECK(g_comp.kinds == std::vector<std::string>{"java,python,node,native"});
+    }
+    SECTION("native switched off") {
+        Collector c(component_plugins(), must_complete_tuning());
+        c.enabled->set({{"component_inventory_native", false}});
+        release_hold(c);
+        run_cycle(c, true);
+        CHECK(g_comp.calls == 1);
+        CHECK(g_comp.actions == std::vector<std::string>{"sweep"});
+        CHECK(g_comp.kinds == std::vector<std::string>{"java,python,node"});
+    }
+}
+
+TEST_CASE("component facet: the first cycle after the hold is one full section; the next sends nothing",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    standard_rows();
+    release_hold(c);
+    const auto first = run_cycle(c, true);
+    REQUIRE(first.comp.has_value());
+    CHECK(first.comp->status == "full");
+    CHECK(first.comp->token.empty());
+    CHECK(sorted_bodies(first.comp->comps) == bodies({kJar, kJar2, kPy, kNode, kLib}));
+    CHECK(c.src.wants_blob());
+    c.ack();
+
+    const auto second = run_cycle(c);
+    CHECK_FALSE(second.comp.has_value());
+    CHECK(second.secs.empty());
+    CHECK(second.hash == first.hash);
+    CHECK_FALSE(c.src.wants_blob());
+}
+
+TEST_CASE("component facet: a removed row is one `-`, a changed version one `-` and one comp",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    baseline(c);
+
+    set_rows("python", {});
+    const auto removed = run_cycle(c);
+    REQUIRE(removed.comp.has_value());
+    CHECK(removed.comp->status == "delta");
+    CHECK(removed.comp->comps.empty());
+    CHECK(removed.comp->dels == std::vector<std::string>{kPy.hash()});
+    c.ack();
+
+    CompFix newer = kJar;
+    newer.version = "2.0";
+    set_rows("java", {newer, kJar2});
+    const auto changed = run_cycle(c);
+    REQUIRE(changed.comp.has_value());
+    CHECK(changed.comp->status == "delta");
+    CHECK(changed.comp->comps == std::vector<std::string>{newer.body()});
+    CHECK(changed.comp->dels == std::vector<std::string>{kJar.hash()});
+}
+
+TEST_CASE("component facet: a kind the walk did not finish sends what it reached, marked part, and "
+          "the rows it no longer reaches are deleted",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    using yuzu::shared::StatusLevel;
+    constexpr const char* kCause = "linux:component_inventory:section_rows";
+    SECTION("a constrained kind with fewer rows than were acknowledged") {
+        Collector c(component_plugins(), must_complete_tuning());
+        baseline(c);
+        g_comp.by_kind["java"].level = StatusLevel::constrained;
+        g_comp.by_kind["java"].tokens = kCause;
+        set_rows("java", {kJar});
+        const auto run = run_cycle(c);
+        REQUIRE(run.comp.has_value());
+        CHECK(run.comp->status == "delta");
+        CHECK(run.comp->token == "java=part");
+        CHECK(run.comp->comps.empty());
+        CHECK(run.comp->dels == std::vector<std::string>{kJar2.hash()});
+    }
+    SECTION("a constrained kind with NO rows is part too; the other kinds' rows are sent") {
+        Collector c(component_plugins(), must_complete_tuning());
+        standard_rows();
+        g_comp.by_kind["java"].level = StatusLevel::constrained;
+        g_comp.by_kind["java"].tokens = kCause;
+        set_rows("java", {});
+        release_hold(c);
+        const auto first = run_cycle(c, true);
+        REQUIRE(first.comp.has_value());
+        CHECK(first.comp->status == "full");
+        CHECK(first.comp->token == "java=part");
+        CHECK(sorted_bodies(first.comp->comps) == bodies({kPy, kNode, kLib}));
+        c.ack();
+        // ...and a kind that reaches nothing deletes what the server holds of it.
+        set_rows("java", {kJar, kJar2});
+        g_comp.by_kind["java"].level = StatusLevel::supported;
+        g_comp.by_kind["java"].tokens.clear();
+        REQUIRE(run_cycle(c).comp.has_value());
+        c.ack();
+        g_comp.by_kind["java"].level = StatusLevel::constrained;
+        set_rows("java", {});
+        const auto gone = run_cycle(c);
+        REQUIRE(gone.comp.has_value());
+        CHECK(gone.comp->token == "java=part");
+        CHECK(gone.comp->dels.size() == 2);
+        CHECK(gone.comp->comps.empty());
+    }
+}
+
+TEST_CASE("component facet: the shared budget adds lim=1; the token alone moves a section",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    for (const char* cause : {"budget_time", "budget_entries"}) {
+        INFO(cause);
+        Collector c(component_plugins(), must_complete_tuning());
+        baseline(c);
+        // The cause is on the sweep row and on a kind that still had work.
+        g_comp.sweep_tokens = std::string("linux:component_inventory:") + cause;
+        g_comp.by_kind["native"].level = yuzu::shared::StatusLevel::constrained;
+        g_comp.by_kind["native"].tokens = g_comp.sweep_tokens;
+        check_empty_delta(run_cycle(c).comp, "native=part,lim=1"); // after the kind markers
+        c.ack();
+        CHECK_FALSE(run_cycle(c).comp.has_value()); // unchanged rows, unchanged token
+        g_comp.sweep_tokens.clear();
+        g_comp.by_kind["native"].level = yuzu::shared::StatusLevel::supported;
+        g_comp.by_kind["native"].tokens.clear();
+        check_empty_delta(run_cycle(c).comp, ""); // the budget holds again: no marker
+    }
+}
+
+TEST_CASE("component facet: an unreadable mount table is status-only and touches nothing",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    baseline(c);
+    const std::string acked_before = c.kv[comp_key("acked")];
+    REQUIRE_FALSE(acked_before.empty());
+    const std::string cause = "linux:component_inventory:mount_table_unreadable";
+    g_comp.sweep_tokens = cause;
+    for (const char* k : {"java", "python", "node", "native"}) {
+        g_comp.by_kind[k].level = yuzu::shared::StatusLevel::constrained;
+        g_comp.by_kind[k].tokens = cause;
+    }
+    const auto run = run_cycle(c);
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->status == "constrained");
+    CHECK(run.comp->token == "mount_table_unreadable");
+    CHECK(run.comp->comps.empty());
+    CHECK(c.kv[comp_key("acked")] == acked_before); // not modified at collection time
+}
+
+namespace {
+
+// A source over installed_apps and the component plugin only, so a runner sees one call for each
+// per pass, apps first.
+SyncPluginMap apps_and_component() {
+    return {{"installed_apps", &kFakeIa}, {"component_inventory", &kFakeComponentDesc}};
+}
+// A runner that ends every second call (the component's) with `outcome`, without running it.
+yuzu::agent::CollectorTuning component_call_ends(yuzu::shared::BoundedCallStatus outcome) {
+    yuzu::agent::CollectorTuning t;
+    auto n = std::make_shared<int>(0);
+    t.runner = [outcome, n](std::chrono::milliseconds,
+                            std::function<yuzu::agent::LocalDispatcher::Result()> fn)
+        -> yuzu::agent::CollectorCallResult {
+        if (++*n % 2 == 0)
+            return {std::nullopt, outcome};
+        return {fn(), yuzu::shared::BoundedCallStatus::Completed};
+    };
+    return t;
+}
+
+std::string sweep_text(std::initializer_list<std::string> lines) {
+    return nl(lines);
+}
+const std::string kOkRow = "status|sweep|supported|-";
+const std::string kScanOk = "status|scan|supported|-";
+const std::string kPyOk = "status|python|supported|-";
+const std::string kNodeOk = "status|node|supported|-";
+const std::string kNativeOk = "status|native|supported|-";
+
+} // namespace
+
+TEST_CASE("component facet: every answer that is not a usable read is status-only and deletes nothing",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    using yuzu::shared::BoundedCallStatus;
+    struct Case {
+        const char* name;
+        std::function<void()> fixture;
+        const char* status;
+        const char* token;
+        std::optional<BoundedCallStatus> ended;
+        bool busy{false};
+        bool native_off{false};
+    };
+    const std::vector<Case> cases = {
+        {"timeout", [] {}, "timeout", "timeout", BoundedCallStatus::TimedOut},
+        {"rejected", [] {}, "timeout", "rejected", BoundedCallStatus::Rejected},
+        {"busy", [] {}, "timeout", "busy", std::nullopt, true},
+        {"rc 1", [] { g_comp.rc = 1; }, "constrained", "rc=1", std::nullopt},
+        {"truncated", [] { g_comp.raw = std::string(yuzu::agent::kInventoryCaptureCap + 64, 'x'); },
+         "constrained", "truncated", std::nullopt},
+        {"no sweep row",
+         [] { g_comp.raw = sweep_text({kScanOk, kPyOk, kNodeOk, kNativeOk}); }, "constrained",
+         "malformed", std::nullopt},
+        {"two sweep rows",
+         [] { g_comp.raw = sweep_text({kOkRow, kOkRow, kScanOk, kPyOk, kNodeOk, kNativeOk}); },
+         "constrained", "malformed", std::nullopt},
+        {"a missing kind row",
+         [] { g_comp.raw = sweep_text({kOkRow, kScanOk, kPyOk, kNodeOk}); }, "constrained",
+         "malformed", std::nullopt},
+        {"a row for a kind that was not requested",
+         [] { g_comp.raw = sweep_text({kOkRow, kScanOk, kPyOk, kNodeOk, kNativeOk}); }, "constrained",
+         "malformed", std::nullopt, false, true},
+        {"an unknown level",
+         [] { g_comp.raw = sweep_text({kOkRow, "status|scan|weird|-", kPyOk, kNodeOk, kNativeOk}); },
+         "constrained", "malformed", std::nullopt},
+    };
+    for (const auto& k : cases) {
+        INFO(k.name);
+        Collector base(apps_and_component(), must_complete_tuning());
+        baseline(base);
+        const std::string acked_before = base.kv[comp_key("acked")];
+
+        g_comp.reset();
+        standard_rows();
+        k.fixture();
+        Collector c(apps_and_component(),
+                    k.ended ? component_call_ends(*k.ended) : must_complete_tuning());
+        c.kv = base.kv;
+        if (k.native_off)
+            c.enabled->set({{"component_inventory_native", false}});
+        if (k.busy)
+            REQUIRE(c.workers->try_begin("component_inventory"));
+        g_fake[0].out["list_inventory"] = "inv|alpha|1.0|Acme\ninv|beta|2.1|Acme\ninv|gamma|3.0|Acme\n";
+        const auto run = run_cycle(c, true);
+        REQUIRE(run.comp.has_value());
+        CHECK(run.comp->status == k.status);
+        CHECK(run.comp->token == k.token);
+        CHECK(run.comp->comps.empty());
+        CHECK(run.comp->dels.empty());
+        CHECK(c.kv[comp_key("acked")] == acked_before);
+        // The other facets of the same blob are unaffected.
+        const V3Sec* apps = find_sec(run.secs, kFacetApps);
+        REQUIRE(apps != nullptr);
+        CHECK(apps->status == "delta");
+        CHECK(apps->adds.size() == 1);
+        if (k.busy)
+            c.workers->end("component_inventory");
+        fake_all_supported();
+    }
+}
+
+TEST_CASE("component facet: a sweep that ended without an answer is never cached",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    using yuzu::shared::BoundedCallStatus;
+    Collector base(apps_and_component(), must_complete_tuning());
+    baseline(base);
+    for (const auto outcome : {BoundedCallStatus::TimedOut, BoundedCallStatus::Rejected}) {
+        g_comp.reset();
+        standard_rows();
+        Collector c(apps_and_component(), component_call_ends(outcome));
+        c.kv = base.kv;
+        const auto first = run_cycle(c, true);
+        REQUIRE(first.comp.has_value());
+        CHECK(first.comp->status == "timeout");
+        CHECK(first.comp->token ==
+              (outcome == BoundedCallStatus::TimedOut ? "timeout" : "rejected"));
+        CHECK(g_comp.calls == 0); // the runner ended the call without running it
+        c.ack();
+        // Inside the cooldown the table facets answer from their cache; the component's answer was
+        // not cached, so its dispatch is the runner's next call, and it completes.
+        const auto second = run_cycle(c, true);
+        CHECK(g_comp.calls == 1);
+        REQUIRE(second.comp.has_value());
+        CHECK(second.comp->status == "full");
+    }
+}
+
+TEST_CASE("component facet: a status-only acknowledgement clears the acked set and the token, "
+          "and the next usable cycle is full, restart or not",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    for (const bool restart : {false, true}) {
+        INFO("restart " << restart);
+        Collector c(component_plugins(), must_complete_tuning());
+        baseline(c);
+        REQUIRE_FALSE(c.kv[comp_key("acked")].empty());
+        REQUIRE(c.kv[comp_key("token")] == "k:");
+        g_comp.rc = 1;
+        const auto bad = run_cycle(c);
+        REQUIRE(bad.comp.has_value());
+        CHECK(bad.comp->status == "constrained");
+        c.ack();
+        CHECK(c.kv[comp_key("acked")].empty());
+        CHECK(c.kv[comp_key("token")].empty());
+
+        g_comp.rc = 0;
+        std::optional<V3Sec> next;
+        if (restart) {
+            Collector again(component_plugins(), must_complete_tuning());
+            again.kv = c.kv;
+            next = run_cycle(again, true).comp;
+        } else {
+            next = run_cycle(c).comp;
+        }
+        REQUIRE(next.has_value());
+        CHECK(next->status == "full"); // never a delta over a facet whose stored status is not full
+        CHECK(next->base.empty());
+        CHECK(next->comps.size() == 5);
+    }
+}
+
+TEST_CASE("component facet: a Windows-shaped answer sets the unsupported kinds aside",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    using yuzu::shared::StatusLevel;
+    Collector c(component_plugins(), must_complete_tuning());
+    standard_rows();
+    for (const char* k : {"python", "node"}) {
+        g_comp.by_kind[k].level = StatusLevel::unsupported;
+        g_comp.by_kind[k].tokens = "windows:planned";
+        set_rows(k, {});
+    }
+    release_hold(c);
+    const auto first = run_cycle(c, true);
+    REQUIRE(first.comp.has_value());
+    CHECK(first.comp->status == "full"); // never an empty full
+    CHECK(first.comp->token == "python=na,node=na");
+    CHECK(sorted_bodies(first.comp->comps) == bodies({kJar, kJar2, kLib}));
+    CHECK(c.kv.count(kUnknownTotalKey) == 0);
+    c.ack();
+
+    // native constrained, typed CONSTRAINED and PARTIAL.
+    g_comp.by_kind["native"].level = StatusLevel::constrained;
+    g_comp.by_kind["native"].tokens = "linux:component_inventory:section_rows";
+    const auto part = run_cycle(c);
+    REQUIRE(part.comp.has_value());
+    CHECK(part.comp->token == "python=na,node=na,native=part");
+    CHECK(c.kv.count(kUnknownTotalKey) == 0);
+}
+
+TEST_CASE("component facet: every requested kind unsupported is not_collected and moves no counter",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    for (const char* k : {"java", "python", "node", "native"}) {
+        g_comp.by_kind[k].level = yuzu::shared::StatusLevel::unsupported;
+        g_comp.by_kind[k].tokens = "macos:planned";
+    }
+    release_hold(c);
+    const auto run = run_cycle(c, true); // typed UNAVAILABLE and UNKNOWN
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->status == "not_collected");
+    CHECK(run.comp->token == "unsupported");
+    CHECK(run.comp->comps.empty());
+    CHECK(c.kv.count(kUnknownTotalKey) == 0);
+}
+
+TEST_CASE("component facet: a typed result that declares nothing is unknown and counted; one that "
+          "contradicts the status rows is malformed",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    SECTION("completeness UNKNOWN") {
+        Collector c(component_plugins(), must_complete_tuning());
+        standard_rows();
+        g_comp.declared = false;
+        release_hold(c);
+        const auto run = run_cycle(c, true);
+        REQUIRE(run.comp.has_value());
+        CHECK(run.comp->status == "constrained");
+        CHECK(run.comp->token == "unknown");
+        CHECK(run.comp->comps.empty());
+        CHECK(c.kv[kUnknownTotalKey] == "1");
+    }
+    SECTION("OK and FULL beside a constrained kind") {
+        Collector c(component_plugins(), must_complete_tuning());
+        standard_rows();
+        g_comp.by_kind["java"].level = yuzu::shared::StatusLevel::constrained;
+        g_comp.typed = {YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, ""};
+        release_hold(c);
+        const auto run = run_cycle(c, true);
+        REQUIRE(run.comp.has_value());
+        CHECK(run.comp->status == "constrained");
+        CHECK(run.comp->token == "malformed");
+        CHECK(c.kv.count(kUnknownTotalKey) == 0);
+    }
+    SECTION("CONSTRAINED and PARTIAL with no constrained row") {
+        Collector c(component_plugins(), must_complete_tuning());
+        standard_rows();
+        g_comp.typed = {YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL, "x"};
+        release_hold(c);
+        const auto run = run_cycle(c, true);
+        REQUIRE(run.comp.has_value());
+        CHECK(run.comp->status == "constrained");
+        CHECK(run.comp->token == "malformed");
+    }
+}
+
+TEST_CASE("component facet: a comp row that is not nine tokens of a requested kind with a name is "
+          "dropped and makes its kind partial",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    struct Case {
+        const char* name;
+        std::string bad;
+        const char* token;
+    };
+    const std::vector<Case> cases = {
+        {"eight tokens", "comp|java|x|1.0|manifest|/opt/acme/java/x|100|200", "java=part"},
+        {"ten tokens", "comp|java|x|1.0|manifest|/opt/acme/java/x|100|200|acme|extra", "java=part"},
+        {"an empty name", "comp|java||1.0|manifest|/opt/acme/java/x|100|200|acme", "java=part"},
+        {"a name the field clamp empties",
+         "comp|java|\x1f|1.0|manifest|/opt/acme/java/x|100|200|acme", "java=part"},
+        {"neither a comp row nor a status row",
+         "Comp|java|x|1.0|manifest|/opt/acme/java/x|100|200|acme",
+         "java=part,python=part,node=part,native=part"},
+        {"a kind that was not requested", kLib.line(), "java=part,python=part,node=part,native=off"},
+    };
+    for (const auto& k : cases) {
+        INFO(k.name);
+        Collector c(component_plugins(), must_complete_tuning());
+        g_comp.reset();
+        set_rows("java", {kJar});
+        g_comp.stray = {k.bad};
+        if (std::string_view{k.name}.starts_with("a kind"))
+            c.enabled->set({{"component_inventory_native", false}});
+        release_hold(c);
+        const auto run = run_cycle(c, true);
+        REQUIRE(run.comp.has_value());
+        CHECK(run.comp->status == "full");
+        CHECK(run.comp->token == k.token);
+        CHECK(run.comp->comps == std::vector<std::string>{kJar.body()}); // never read as nine
+        fake_all_supported();
+    }
+}
+
+TEST_CASE("component facet: the plugin-wide switch, the kind switches and the cache",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    SECTION("component_inventory off: disabled, nothing dispatched") {
+        Collector c(component_plugins(), must_complete_tuning());
+        standard_rows();
+        c.enabled->set({{"component_inventory", false}});
+        const auto run = run_cycle(c, true); // before the hold: the switch is read first
+        REQUIRE(run.comp.has_value());
+        CHECK(run.comp->status == "disabled");
+        CHECK(run.comp->token == "switched_off");
+        c.ack();
+        CHECK_FALSE(run_cycle(c).comp.has_value()); // a disabled section is sent once
+        CHECK(g_comp.calls == 0);
+    }
+    SECTION("native off: the token says so and the acknowledged native rows are deleted") {
+        Collector c(component_plugins(), must_complete_tuning());
+        baseline(c);
+        c.enabled->set({{"component_inventory_native", false}});
+        const auto run = run_cycle(c);
+        REQUIRE(run.comp.has_value());
+        CHECK(run.comp->status == "delta");
+        CHECK(run.comp->token == "native=off");
+        CHECK(run.comp->dels == std::vector<std::string>{kLib.hash()});
+        CHECK(run.comp->comps.empty());
+        c.ack();
+        // Switching it back on, inside the cooldown, drops the cached answer.
+        const int before = g_comp.calls;
+        c.enabled->set({});
+        const auto back = run_cycle(c, true);
+        CHECK(g_comp.calls == before + 1);
+        CHECK(g_comp.kinds.back() == "java,python,node,native");
+        REQUIRE(back.comp.has_value());
+        CHECK(back.comp->comps == std::vector<std::string>{kLib.body()});
+    }
+    SECTION("all four kinds off is disabled") {
+        Collector c(component_plugins(), must_complete_tuning());
+        c.enabled->set({{"component_inventory_scan", false},
+                        {"component_inventory_python", false},
+                        {"component_inventory_node", false},
+                        {"component_inventory_native", false}});
+        const auto run = run_cycle(c, true);
+        REQUIRE(run.comp.has_value());
+        CHECK(run.comp->status == "disabled");
+        CHECK(run.comp->token == "switched_off");
+        c.ack();
+        CHECK_FALSE(run_cycle(c).comp.has_value());
+        CHECK(g_comp.calls == 0);
+    }
+}
+
+TEST_CASE("component facet: no plugin is not_collected:not_loaded", "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(every_plugin(), must_complete_tuning());
+    release_hold(c);
+    const auto run = run_cycle(c, true);
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->status == "not_collected");
+    CHECK(run.comp->token == "not_loaded");
+}
+
+TEST_CASE("component facet: a nack, a whole-source nack and a forced send each make the next section full",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    const auto next_after = [](const std::vector<std::string>& nack, bool forced) {
+        Collector c(component_plugins(), must_complete_tuning());
+        baseline(c);
+        set_rows("python", {});
+        REQUIRE(run_cycle(c).comp->status == "delta");
+        if (!forced) {
+            c.ack(nack);
+            CHECK(c.kv[comp_key("need_full")] == "1");
+        }
+        c.pass_cooldown();
+        if (forced)
+            c.src.on_force_full();
+        const auto got = c.collect();
+        REQUIRE(got.has_value());
+        const auto secs = sections_of(got->first);
+        const V3Sec* s = find_sec(secs, kFacetComp);
+        REQUIRE(s != nullptr);
+        return s->status;
+    };
+    CHECK(next_after({"installed_software:component_inventory"}, false) == "full");
+    CHECK(next_after({"installed_software"}, false) == "full");
+    CHECK(next_after({}, true) == "full");
+}
+
+TEST_CASE("component facet: a section cut at the row cap, once acknowledged, sends nothing next time",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    auto& rows = g_comp.by_kind["java"].rows;
+    for (std::size_t i = 0; i <= yuzu::agent::kV3MaxComponents; ++i)
+        rows.push_back(CompFix{"java", "n" + std::to_string(i)}.line());
+    const auto first = run_cycle(c, true);
+    REQUIRE(first.comp.has_value());
+    CHECK(first.comp->status == "full");
+    CHECK(first.comp->token == "cut=rows");
+    CHECK(first.comp->comps.size() == yuzu::agent::kV3MaxComponents);
+    c.ack();
+    CHECK_FALSE(run_cycle(c).comp.has_value());
+}
+
+TEST_CASE("component facet: rows over the cap in an earlier kind leave the later status rows read",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    // Each kind's status row follows the rows of the kind before it, and java alone is past the
+    // cap: the read goes on, so every status row is found and the planner cuts the section. The
+    // native row stands past what the parser keeps, so native is partial.
+    std::string out = sweep_text({kOkRow, kScanOk});
+    for (std::size_t i = 0; i <= yuzu::agent::kV3MaxComponents; ++i)
+        out += CompFix{"java", "n" + std::to_string(i)}.line() + "\n";
+    out += sweep_text({kPyOk, kNodeOk});
+    out += kLib.line() + "\n";
+    out += kNativeOk + "\n";
+    g_comp.raw = out;
+    const auto run = run_cycle(c, true);
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->status == "full");
+    CHECK(run.comp->token == "native=part,cut=rows");
+    CHECK(run.comp->comps.size() == yuzu::agent::kV3MaxComponents);
+}
+
+TEST_CASE("component facet: a row past the parser cap marks its kind partial when duplicates keep "
+          "the section under the cap",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    auto& rows = g_comp.by_kind["java"].rows;
+    rows.assign(yuzu::agent::kV3MaxComponents + 1, kJar.line());
+    rows.push_back(kJar2.line()); // distinct, and past what the parser keeps
+    const auto run = run_cycle(c, true);
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->status == "full");
+    CHECK(run.comp->token == "java=part"); // and no cut=: one row is left after the duplicates go
+    CHECK(run.comp->comps == std::vector<std::string>{kJar.body()});
+}
+
+TEST_CASE("component facet: a restart reloads acked, need_full and the known token", "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    baseline(c);
+    g_comp.by_kind["java"].level = yuzu::shared::StatusLevel::constrained;
+    REQUIRE(run_cycle(c).comp.has_value()); // java=part: a token change
+    c.ack();
+    CHECK(c.kv[comp_key("token")] == "k:java=part");
+
+    Collector again(component_plugins(), must_complete_tuning());
+    again.kv = c.kv;
+    CHECK_FALSE(run_cycle(again, true).comp.has_value()); // an unchanged host sends nothing
+
+    Collector need(component_plugins(), must_complete_tuning());
+    need.kv = c.kv;
+    need.kv[comp_key("need_full")] = "1";
+    const auto full = run_cycle(need, true);
+    REQUIRE(full.comp.has_value());
+    CHECK(full.comp->status == "full");
+}
+
+TEST_CASE("component facet: an acknowledgement lost over a token-only change is repaired by an empty delta",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    using yuzu::shared::StatusLevel;
+    for (const bool restart : {false, true}) {
+        INFO("restart " << restart);
+        Collector c(component_plugins(), must_complete_tuning());
+        standard_rows();
+        g_comp.by_kind["java"].level = StatusLevel::constrained; // A: java=part
+        release_hold(c);
+        const auto a = run_cycle(c, true);
+        REQUIRE(a.comp.has_value());
+        CHECK(a.comp->token == "java=part");
+        c.ack();
+
+        g_comp.by_kind["java"].level = StatusLevel::supported; // B: complete, the same rows
+        const auto b = run_cycle(c);
+        check_empty_delta(b.comp, "");
+        // ...and its acknowledgement is lost: no ack. The stored token is erased, not left at A.
+        CHECK(c.kv[comp_key("token")].empty());
+
+        std::unique_ptr<Collector> restarted;
+        Collector* live = &c;
+        if (restart) {
+            restarted = std::make_unique<Collector>(component_plugins(), must_complete_tuning());
+            restarted->kv = c.kv;
+            live = restarted.get();
+        }
+        g_comp.by_kind["java"].level = StatusLevel::constrained; // A again
+        const auto again = run_cycle(*live, restart);
+        check_empty_delta(again.comp, "java=part"); // never nothing
+        live->ack();
+        CHECK(live->kv[comp_key("token")] == "k:java=part");
+        CHECK_FALSE(run_cycle(*live).comp.has_value()); // once acknowledged, an identical cycle is quiet
+    }
+}
+
+TEST_CASE("component facet: the token key is written on acknowledgement, erased once per change, "
+          "and an unmarked value costs one empty delta",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    baseline(c);
+    CHECK(c.kv[comp_key("token")] == "k:");
+    CHECK(c.writes[comp_key("token")] == 1);
+
+    // No write on an unchanged acknowledged cycle.
+    REQUIRE_FALSE(run_cycle(c).comp.has_value());
+    c.ack();
+    CHECK(c.writes[comp_key("token")] == 1);
+
+    // A section with a different token is put in the blob: erased once, rewritten on the ack.
+    g_comp.by_kind["java"].level = yuzu::shared::StatusLevel::constrained;
+    REQUIRE(run_cycle(c).comp.has_value());
+    CHECK(c.writes[comp_key("token")] == 2);
+    CHECK(c.kv[comp_key("token")].empty());
+    REQUIRE(c.collect().has_value()); // collected again, still unacknowledged: nothing more to erase
+    CHECK(c.writes[comp_key("token")] == 2);
+    c.ack();
+    CHECK(c.writes[comp_key("token")] == 3);
+    CHECK(c.kv[comp_key("token")] == "k:java=part");
+
+    // Stored values that are not a known token: absent, empty and unmarked each cost one empty delta.
+    g_comp.by_kind["java"].level = yuzu::shared::StatusLevel::supported;
+    Collector good(component_plugins(), must_complete_tuning());
+    baseline(good);
+    for (const std::optional<std::string>& stored :
+         {std::optional<std::string>{}, std::optional<std::string>{""},
+          std::optional<std::string>{"java=part"}}) {
+        const std::string label = stored.value_or("absent");
+        INFO(label);
+        Collector r(component_plugins(), must_complete_tuning());
+        r.kv = good.kv;
+        if (stored)
+            r.kv[comp_key("token")] = *stored;
+        else
+            r.kv.erase(comp_key("token"));
+        check_empty_delta(run_cycle(r, true).comp, "");
+        r.ack();
+        CHECK(r.kv[comp_key("token")] == "k:");
+        CHECK_FALSE(run_cycle(r).comp.has_value());
+    }
+}
+
+TEST_CASE("component facet: the first-cycle hold, a new device", "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    standard_rows();
+    const auto first = run_cycle(c, true);
+    CHECK(g_comp.calls == 0);
+    REQUIRE(first.comp.has_value());
+    CHECK(first.comp->status == "not_collected");
+    CHECK(first.comp->token == "awaiting_settings");
+    CHECK(first.comp->comps.empty());
+    c.ack();
+    // A second pass INSIDE the cooldown stays held: the cached answer, already acknowledged.
+    const auto inside = run_cycle(c, true);
+    CHECK(g_comp.calls == 0);
+    CHECK_FALSE(inside.comp.has_value());
+    // Past it, the hold is released and the components arrive.
+    const auto after = run_cycle(c);
+    CHECK(g_comp.calls == 1);
+    REQUIRE(after.comp.has_value());
+    CHECK(after.comp->status == "full");
+}
+
+TEST_CASE("component facet: the hold is released with native switched off, and no native row ever leaves",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    standard_rows();
+    std::vector<CompRun> blobs;
+    blobs.push_back(run_cycle(c, true));
+    c.ack();
+    c.enabled->set({{"component_inventory_native", false}}); // the settings arrive
+    c.pass_cooldown();
+    blobs.push_back(run_cycle(c, true));
+    CHECK(g_comp.calls == 1);
+    CHECK(g_comp.kinds == std::vector<std::string>{"java,python,node"});
+    REQUIRE(blobs.back().comp.has_value());
+    CHECK(blobs.back().comp->status == "full");
+    CHECK(blobs.back().comp->token == "native=off");
+    for (const auto& b : blobs)
+        if (b.comp)
+            for (const auto& body : b.comp->comps)
+                CHECK_FALSE(body.starts_with("native"));
+}
+
+TEST_CASE("component facet: settings that arrive inside the cooldown release the hold at once",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    standard_rows();
+    REQUIRE(run_cycle(c, true).comp.has_value()); // held, cached
+    c.ack();
+    c.enabled->set({{"component_inventory_native", false}}); // the set of enabled kinds changes
+    const auto run = run_cycle(c, true);
+    CHECK(g_comp.calls == 1);
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->token == "native=off");
+}
+
+TEST_CASE("component facet: an agent that already holds acknowledged state is not held",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    SECTION("an acknowledged set on one table facet") {
+        Collector table(every_plugin(), must_complete_tuning());
+        REQUIRE(table.collect_forced().has_value());
+        table.ack();
+        Collector c(component_plugins(), must_complete_tuning());
+        for (const auto& [k, v] : table.kv)
+            c.kv[k] = k == acked_key(kFacetApps) ? v : (k.ends_with(".acked") ? std::string{} : v);
+        REQUIRE_FALSE(c.kv[acked_key(kFacetApps)].empty());
+        run_cycle(c, true);
+        CHECK(g_comp.calls == 1);
+        CHECK(g_comp.actions == std::vector<std::string>{"sweep"});
+    }
+    SECTION("only the component facet's own acknowledged set") {
+        Collector full(component_plugins(), must_complete_tuning());
+        baseline(full);
+        Collector c(component_plugins(), must_complete_tuning());
+        c.kv = full.kv;
+        for (auto& [k, v] : c.kv)
+            if (k.ends_with(".acked") && k != comp_key("acked"))
+                v.clear();
+        REQUIRE_FALSE(c.kv[comp_key("acked")].empty());
+        const int before = g_comp.calls;
+        run_cycle(c, true);
+        CHECK(g_comp.calls == before + 1);
+    }
+}
+
+TEST_CASE("component facet: an acknowledged status-only section releases the hold too",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    // Only the component plugin is loaded: the eleven table facets are status-only (`not_loaded`),
+    // so no acked set exists anywhere; the acknowledgement of those sections is the release.
+    Collector c({{"component_inventory", &kFakeComponentDesc}}, must_complete_tuning());
+    standard_rows();
+    const auto first = run_cycle(c, true);
+    CHECK(g_comp.calls == 0);
+    REQUIRE(first.comp.has_value());
+    CHECK(first.comp->token == "awaiting_settings");
+    c.ack();
+    const auto next = run_cycle(c);
+    CHECK(g_comp.calls == 1);
+    REQUIRE(next.comp.has_value());
+    CHECK(next.comp->status == "full");
+    // Sync now after that acknowledgement does not hold it again: a forced send clears the
+    // status bookkeeping, not the fact that the server has answered.
+    Collector sync_now({{"component_inventory", &kFakeComponentDesc}}, must_complete_tuning());
+    REQUIRE(run_cycle(sync_now, true).comp.has_value());
+    sync_now.ack();
+    sync_now.pass_cooldown();
+    const int calls_before = g_comp.calls;
+    const auto forced = sync_now.collect_forced();
+    REQUIRE(forced.has_value());
+    CHECK(g_comp.calls == calls_before + 1);
+    const auto forced_secs = sections_of(forced->first); // named: `forced_comp` points into it
+    const V3Sec* forced_comp = find_sec(forced_secs, kFacetComp);
+    REQUIRE(forced_comp != nullptr);
+    CHECK(forced_comp->status == "full");
+    // A nacked first report releases nothing.
+    Collector nacked({{"component_inventory", &kFakeComponentDesc}}, must_complete_tuning());
+    REQUIRE(run_cycle(nacked, true).comp.has_value());
+    nacked.ack({"installed_software"});
+    const int before = g_comp.calls;
+    const auto held = run_cycle(nacked);
+    CHECK(g_comp.calls == before);
+    REQUIRE(held.comp.has_value());
+    CHECK(held.comp->token == "awaiting_settings");
+}
+
+TEST_CASE("component facet: a nack after the release leaves the hold released",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    // Only the component plugin is loaded: no table facet holds an acked set, so the release rests
+    // on the acknowledgement this process has seen.
+    Collector c({{"component_inventory", &kFakeComponentDesc}}, must_complete_tuning());
+    standard_rows();
+    REQUIRE(run_cycle(c, true).comp.has_value()); // held
+    c.ack();
+    const auto released = run_cycle(c);
+    CHECK(g_comp.calls == 1);
+    REQUIRE(released.comp.has_value());
+    CHECK(released.comp->status == "full");
+    // The whole source is nacked: nothing of it is committed, and the hold does not come back.
+    c.ack({"installed_software"});
+    const auto again = run_cycle(c);
+    CHECK(g_comp.calls == 2);
+    REQUIRE(again.comp.has_value());
+    CHECK(again.comp->status == "full");
+}
+
+TEST_CASE("component facet: a restart whose only acknowledgements were status-only is held "
+          "one cycle",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c({{"component_inventory", &kFakeComponentDesc}}, must_complete_tuning());
+    standard_rows();
+    REQUIRE(run_cycle(c, true).comp.has_value());
+    c.ack(); // status-only: the acked sets stay empty and the release lives in memory alone
+    c.reconnect(must_complete_tuning());
+    const auto held = run_cycle(c, true);
+    CHECK(g_comp.calls == 0);
+    REQUIRE(held.comp.has_value());
+    CHECK(held.comp->status == "not_collected");
+    CHECK(held.comp->token == "awaiting_settings");
+    c.ack();
+    const auto next = run_cycle(c);
+    CHECK(g_comp.calls == 1);
+    REQUIRE(next.comp.has_value());
+    CHECK(next.comp->status == "full");
+}
+
+TEST_CASE("component facet: the hold adds no KV key", "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    baseline(c);
+    set_rows("python", {});
+    REQUIRE(run_cycle(c).comp.has_value());
+    c.ack();
+    g_comp.rc = 1;
+    REQUIRE(run_cycle(c).comp.has_value());
+    c.ack();
+    for (const auto& [key, n] : c.writes) {
+        INFO(key);
+        CHECK(n > 0);
+        CHECK(key.starts_with("sync.installed_software."));
+        if (key.find("component_inventory") != std::string::npos) {
+            const std::string_view tail = std::string_view{key}.substr(key.rfind('.') + 1);
+            CHECK((tail == "acked" || tail == "need_full" || tail == "token"));
+        }
+    }
+}
+
+TEST_CASE("component facet: the switches come before the hold, and the hold before the plugin lookup",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    SECTION("the plugin-wide switch off on a new device: disabled, not awaiting_settings") {
+        Collector c(component_plugins(), must_complete_tuning());
+        c.enabled->set({{"component_inventory", false}});
+        const auto run = run_cycle(c, true);
+        REQUIRE(run.comp.has_value());
+        CHECK(run.comp->status == "disabled");
+        CHECK(run.comp->token == "switched_off");
+    }
+    SECTION("no plugin on a new device: awaiting_settings, then not_loaded once the hold releases") {
+        Collector c(every_plugin(), must_complete_tuning());
+        const auto first = run_cycle(c, true);
+        REQUIRE(first.comp.has_value());
+        CHECK(first.comp->status == "not_collected");
+        CHECK(first.comp->token == "awaiting_settings");
+        c.ack();
+        const auto second = run_cycle(c);
+        REQUIRE(second.comp.has_value());
+        CHECK(second.comp->status == "not_collected");
+        CHECK(second.comp->token == "not_loaded");
+    }
+}
+
+TEST_CASE("component sweep: the parser reads ten tokens, unescapes text and reads a non-number as 0",
+          "[sync][component][parse]") {
+    const yuzu::agent::ComponentKindSet all{true, true, true, true};
+    const std::string text = nl({
+        "status|sweep|supported|-",
+        "status|scan|supported|-",
+        "status|python|supported|-",
+        "status|node|supported|-",
+        "status|native|supported|-",
+        "status|elsewhere|supported|-", // another action: not counted
+        "comp|java|a\\|b|1.0|manifest|/opt/x|-|7|acme", // an escaped pipe, a `-` size
+        "comp|java|ten|1.0|manifest|/opt/y|1|2|acme|extra", // ten tokens: dropped, never read as nine
+        "comp|node|n|1|package_json|/opt/n|3|4|", // an empty anchor is a value
+        "comp|bogus|b|1|manifest|/opt/b|1|2|acme", // not a kind: against every requested kind
+    });
+    const auto read = yuzu::agent::parse_component_sweep_output(text, all);
+    CHECK(read.sweep.found == 1);
+    CHECK(read.sweep.level == yuzu::shared::StatusLevel::supported);
+    for (const auto& k : read.kinds)
+        CHECK(k.status.found == 1);
+    REQUIRE(read.kinds[0].rows.size() == 1);
+    CHECK(read.kinds[0].rows[0].name == "a|b");
+    CHECK(read.kinds[0].rows[0].size == 0);
+    CHECK(read.kinds[0].rows[0].mtime == 7);
+    CHECK(read.kinds[0].dropped == 2); // the ten-token row, and the stray kind
+    REQUIRE(read.kinds[2].rows.size() == 1);
+    CHECK(read.kinds[2].dropped == 1); // the stray kind only
+    CHECK(read.kinds[1].dropped == 1);
+    // Not requested: a status row is still counted, a row of that kind is dropped against the others.
+    const auto no_native =
+        yuzu::agent::parse_component_sweep_output(text, {true, true, true, false});
+    CHECK(no_native.kinds[3].status.found == 1);
+    CHECK(no_native.kinds[3].dropped == 0);
+}
+
+TEST_CASE("component sweep: the classification runs in its declared order", "[sync][component][parse]") {
+    using yuzu::agent::classify_component_sweep;
+    using Status = AdaptedRows::Status;
+    const yuzu::agent::ComponentKindSet all{true, true, true, true};
+    const auto call = [](std::string text, int rc, bool truncated, YuzuResultStatus st,
+                         YuzuResultCompleteness comp) {
+        yuzu::agent::LocalDispatcher::Result r;
+        r.captured = std::move(text);
+        r.rc = rc;
+        r.truncated = truncated;
+        r.result_status = st;
+        r.result_completeness = comp;
+        return r;
+    };
+    const std::string ok = nl({"status|sweep|supported|-", "status|scan|supported|-",
+                               "status|python|supported|-", "status|node|supported|-",
+                               "status|native|supported|-"});
+    const std::string mount = nl({"status|sweep|constrained|linux:component_inventory:mount_table_unreadable",
+                                  "status|scan|constrained|x", "status|python|constrained|x",
+                                  "status|node|constrained|x", "status|native|constrained|x"});
+    const std::string planned = nl({"status|sweep|supported|-", "status|scan|unsupported|linux:planned",
+                                    "status|python|unsupported|linux:planned",
+                                    "status|node|unsupported|linux:planned",
+                                    "status|native|unsupported|linux:planned"});
+    constexpr auto kOk = YUZU_RESULT_STATUS_OK;
+    constexpr auto kFull = YUZU_RESULT_COMPLETENESS_FULL;
+    constexpr auto kUnknown = YUZU_RESULT_COMPLETENESS_UNKNOWN;
+    // (b) outranks everything after it: a bad body under a failed call is the call's failure.
+    CHECK(classify_component_sweep(call("junk", 1, true, kOk, kFull), all).token == "rc=1");
+    CHECK(classify_component_sweep(call("junk", 0, true, kOk, kFull), all).token == "truncated");
+    // (c) outranks (d): a malformed answer is malformed whatever its sweep row says.
+    CHECK(classify_component_sweep(call("status|sweep|constrained|a:b:c\n", 0, false, kOk, kFull), all)
+              .token == "malformed");
+    // (c) a kind answered unsupported with a row, or a dropped line, that names it contradicts
+    // itself; a line that names no kind is not counted against it.
+    const std::string one_na = nl({"status|sweep|supported|-", "status|scan|supported|-",
+                                   "status|python|unsupported|linux:planned",
+                                   "status|node|supported|-", "status|native|supported|-"});
+    for (const char* line : {"comp|python|p|1|metadata|/opt/p|1|2|acme", "comp|python|x"}) {
+        INFO(line);
+        CHECK(
+            classify_component_sweep(call(one_na + line + "\n", 0, false, kOk, kFull), all).token ==
+            "malformed");
+    }
+    CHECK(classify_component_sweep(call(one_na + "comp|bogus|b\n", 0, false, kOk, kFull), all)
+              .token == "java=part,python=na,node=part,native=part");
+    // (d) outranks (f): an unreadable mount table keeps what the server holds, and counts nothing.
+    const auto m = classify_component_sweep(call(mount, 0, false, YUZU_RESULT_STATUS_CONSTRAINED, kUnknown), all);
+    CHECK(m.status == Status::constrained);
+    CHECK(m.token == "mount_table_unreadable");
+    CHECK_FALSE(m.completeness_unknown);
+    // (d) a budget cause beside no constrained kind row contradicts itself.
+    const auto no_kind = classify_component_sweep(
+        call(nl({"status|sweep|constrained|linux:component_inventory:budget_time",
+                 "status|scan|supported|-", "status|python|supported|-", "status|node|supported|-",
+                 "status|native|supported|-", "comp|java|a|1.0|manifest|/opt/a|1|2|acme"}),
+             0, false, kOk, kFull),
+        all);
+    CHECK(no_kind.token == "malformed");
+    CHECK(no_kind.rows.empty());
+    // (e) outranks (f): nothing to read when every requested kind has no leg.
+    const auto na = classify_component_sweep(
+        call(planned, 0, false, YUZU_RESULT_STATUS_UNAVAILABLE, kUnknown), all);
+    CHECK(na.status == Status::unsupported);
+    CHECK(na.token == "unsupported");
+    CHECK_FALSE(na.completeness_unknown);
+    // (f) outranks (g): an answer that declares nothing is `unknown`, counted, not `malformed`.
+    const auto u = classify_component_sweep(call(ok, 0, false, YUZU_RESULT_STATUS_UNDECLARED, kUnknown), all);
+    CHECK(u.token == "unknown");
+    CHECK(u.completeness_unknown);
+    // (g) beside a constrained row only CONSTRAINED and PARTIAL is believed.
+    const std::string part =
+        nl({"status|sweep|supported|-", "status|scan|constrained|x", "status|python|supported|-",
+            "status|node|supported|-", "status|native|supported|-",
+            "comp|java|a|1.0|manifest|/opt/a|1|2|acme"});
+    for (const auto& [st, completeness] :
+         {std::pair{YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL},
+          std::pair{YUZU_RESULT_STATUS_PERMISSION_DENIED, kFull}}) {
+        const auto bad = classify_component_sweep(call(part, 0, false, st, completeness), all);
+        CHECK(bad.status == Status::constrained);
+        CHECK(bad.token == "malformed");
+        CHECK(bad.rows.empty());
+    }
+    const auto kept = classify_component_sweep(
+        call(part, 0, false, YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL),
+        all);
+    CHECK(kept.status == Status::ok);
+    CHECK(kept.token == "java=part");
+    CHECK(kept.rows.size() == 1);
+    // (h) a clean read of nothing is an empty row-bearing answer with no marker.
+    const auto clean = classify_component_sweep(call(ok, 0, false, kOk, kFull), all);
+    CHECK(clean.status == Status::ok);
+    CHECK(clean.token.empty());
+    CHECK(clean.rows.empty());
 }

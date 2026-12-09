@@ -177,7 +177,7 @@ FORBIDDEN_LABEL = "vcpkg/, vcpkg_installed/, build-*/, _build/, _build_*/, site/
 # Basenames that identify the Yuzu C++ binaries in an unpacked artifact, by the
 # name each is installed under (see installed_name()).
 SERVER_NAMES = {"yuzu-server", "yuzu-server.exe"}
-AGENT_NAMES = {"yuzu-agent", "yuzu-agent.exe", "yuzu_agent_core.dll"}
+AGENT_NAMES = {"yuzu-agent", "yuzu-agent.exe", "yuzu-session-helper.exe", "yuzu_agent_core.dll"}
 AGENT_PREFIXES = ("libyuzu_agent_core.so", "libyuzu_agent_core.dylib")
 
 # The macOS .pkg payload stages each loose binary under a hidden name that

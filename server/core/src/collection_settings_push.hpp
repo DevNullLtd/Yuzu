@@ -95,7 +95,7 @@ public:
     struct Deps {
         std::function<std::optional<std::vector<StoredDocument>>()> read_docs;
         std::function<std::optional<std::vector<GroupNode>>()> read_tree;
-        /// plugin -> kill-switched, for every kCollectionPlugins entry.
+        /// plugin -> kill-switched, for every kCollectionPlugins entry and every kKillCarried key.
         std::function<std::optional<std::map<std::string, bool>>()> read_killed;
         std::function<std::optional<std::vector<std::string>>(const std::string& agent_id)>
             read_membership;

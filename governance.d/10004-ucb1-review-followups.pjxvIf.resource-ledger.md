@@ -1,0 +1,23 @@
+# UCB-1 review follow-ups Resource Ledger (governance Gate 1, Gate 8 pass 2)
+
+Resources this branch opens or changes, read from the code at 67f9300905 (range `5717abbdc4..67f9300905`). Production files: `agents/core/src/session_helper.cpp`, `agents/plugins/interaction/src/interaction_plugin.cpp`, `agents/plugins/interaction/src/interaction_parsers.hpp`. The fix diff (`3165deab4f..67f9300905`) changes no production resource: it bounds one wait in the test fixture `tests/fixtures/abi5/session_fixture_plugin.cpp` and edits docs, a test comment and the ledger.
+
+## Resource Ledger (C++)
+
+- **Helper worker node and thread (`HelperLoop::spawn`, `agents/core/src/session_helper.cpp:346-369`).**
+  - Owner: a local `std::list<Worker> fresh` holds the new node (`:360`); its `done` flag is a `std::make_shared<std::atomic<bool>>` (`:362`); the `std::thread` is built inside that node (`:363-366`); `workers_.splice(workers_.end(), fresh)` (`:367`) moves the node into `workers_` (`std::list<Worker>`, `:165`), all under `mu_` (`:347`).
+  - Release path: a finished worker is joined and erased by the reap loop in the next `spawn` (`:350-357`); at loop end `HelperLoop::run` joins every finished worker and hands every unfinished `std::thread` to `out.workers` for the caller to join (`:279-285`).
+  - Failure path: if the node allocation, the `done` allocation or the thread start throws, `fresh` is destroyed on unwind; it then holds no running thread (the thread member is assigned only once it has started), so no joinable `std::thread` is destroyed. `splice` neither allocates nor throws. The exception leaves `spawn` and is caught by `read_loop`, which ends the helper as `protocol_error` (a refusal answer is pending item 5, not built here).
+- **Counted-row give-back (`RowCharge`, `session_helper.cpp:546-557`, built at `:579`).**
+  - Owner: a stack guard in `yuzu_stream_emit`, built straight after the row and its bytes are counted against the run's budget under `stream->mu` (`:570-577`); nothing between the count and the guard can throw.
+  - Release path: `~RowCharge` (`:550-556`) gives back one row and `bytes` under `stream.mu` unless `sent` is true; `sent` is set from `send_row`'s answer (`:580`).
+  - Failure path: a `send_row` that returns false or throws leaves `sent` false, so the destructor refunds the count on return or on unwind; the throw is then caught by the C-boundary `catch (...)` (`:582-584`), which answers 1. The destructor takes `stream.mu`, which this thread does not hold at that point. The daemon enforces the same budgets again on its side (`session_stream_state.hpp:269`, `:631`), so a lost refund costs only plugin-side headroom.
+- **Cancel callback registration (`yuzu_stream_on_cancel`, `session_helper.cpp:591-607`).** No new resource: the existing `on_cancel`/`user` pair is set under `stream->mu`; a callback called at once and throwing is caught (`:604-606`) and leaves the pair unset. The deferred call in `YuzuStreamContext::cancel()` (`:63-70`) is unchanged and uncontained (GOV-SG-1, pending item 1).
+- **Do-not-disturb KV key (`interaction` plugin).**
+  - Owner: the agent's KV store, plugin namespace `interaction`, ONE key `dnd_state` (`interaction_parsers.hpp:163`, `kDndStateKey`), declared to the session bridge as the only session storage key (`interaction_plugin.cpp:1184`, `kSessionStorageKeys`). The value is `false` or `true <expires_at>` (`dnd_state_value`, `interaction_parsers.hpp:167-169`), at most a few dozen bytes. This build stores no `dnd_enabled` or `dnd_expires_at` key.
+  - Write path: `set_dnd` makes one `storage_set` (`interaction_plugin.cpp:1424-1428`), so the flag and its expiry change together or not at all.
+  - Read path: one `storage_get` per check (`interaction_plugin.cpp:1194`), parsed by `dnd_active` (`interaction_parsers.hpp:175-185`); in a session helper the key arrives in the bridge's storage snapshot.
+  - Failure path: no store, or a store that refuses the write, answers `status|error|do-not-disturb setting could not be stored` with rc 1 and leaves the stored value as it was; an absent or unparsable value reads as off.
+  - Lifetime: the key persists in the agent's KV store until `set_dnd` overwrites it; it is a fixed-size single value, so no growth.
+- **No** new fd, HANDLE, SOCKET, `FILE*`, sqlite object, OpenSSL object, allocated C string, mapped library, temp path, subprocess, mutex or thread type is acquired in production code.
+- **Tests (harness only).** The `cb_throws` fixture mode waits at most 30 s (`g_releases.wait_past_for`, `session_fixture_plugin.cpp:204`); the `send_throws` mode uses the test `PipeEnd`'s throwing send seam. Both run inside the existing `Run` harness, which joins every worker on teardown.

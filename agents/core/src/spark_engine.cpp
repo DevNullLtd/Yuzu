@@ -2117,9 +2117,9 @@ SparkEngineStats SparkEngine::stats() const {
         // count, not an OS-thread count; hence _units, not _threads).
         s.watcher_units = running_ ? (1 + mechanisms_.size()) : 0;
         // Sum every mechanism's own counters (#1979). mechanisms_ is
-        // structurally stable post-registration and stats() is atomic-only
-        // (never shares a lock with watch/unwatch/stop), so calling it here
-        // under mu_ is safe — no blocking, no reentrancy into the engine.
+        // structurally stable post-registration and stats() reads atomics plus a
+        // monotonic clock read (never shares a lock with watch/unwatch/stop), so
+        // calling it here under mu_ is safe — no blocking, no reentrancy into the engine.
         for (const auto& [type, m] : mechanisms_) {
             const auto ms = m->stats();
             s.mech_retiring += ms.retiring;
@@ -2179,10 +2179,13 @@ SparkEngine::subscription_establishment(SubscriptionId id) const {
     SubscriptionEstablishment out{ait->second.armed_at, ait->second.established_at,
                                   ait->second.coverage};
     // An inert mechanism may have dropped a coverage transition; do not trust the cache.
-    // `.inert` here is deliberately the UNION of boot-inert and runtime-degraded (#4685) -
-    // matching spark_heartbeat.hpp's CSV, not Guardian's narrower boot-inert-only
-    // capability filter (guardian_engine.cpp), since either kind of gap means this
-    // mechanism cannot currently be trusted to have delivered a coverage transition.
+    // `.inert` here is deliberately the UNION of every inert cause (#4685, #8985): boot-inert,
+    // and each runtime cause (a File/Registry failed-pass episode; a File worker stalled inside
+    // a pass; a Service worker that is dead, has lost its bus or is stalled inside a pass) -
+    // matching spark_heartbeat.hpp's CSV,
+    // not Guardian's narrower boot-inert-only capability filter (guardian_engine.cpp), since
+    // any kind of gap means this mechanism cannot currently be trusted to have delivered a
+    // coverage transition.
     if (auto mit = mechanisms_.find(ait->second.spec.type);
         mit != mechanisms_.end() && mit->second->stats().inert)
         out.coverage = SparkCoverage::None;
@@ -2192,8 +2195,8 @@ SparkEngine::subscription_establishment(SubscriptionId id) const {
 std::map<SparkType, SparkMechanismStats> SparkEngine::stats_by_type() const {
     // Same shape as the mech_* sum in stats() (lines above) but the SparkType key
     // is preserved instead of folded away. mu_-only (never shares a lock with
-    // watch/unwatch/stop) and m->stats() is atomic-only, so this cannot block or
-    // reenter the engine — identical safety to the stats() sum loop.
+    // watch/unwatch/stop) and m->stats() reads atomics plus a monotonic clock read, so this
+    // cannot block or reenter the engine — identical safety to the stats() sum loop.
     std::map<SparkType, SparkMechanismStats> out;
     std::lock_guard lk(mu_);
     for (const auto& [type, m] : mechanisms_)

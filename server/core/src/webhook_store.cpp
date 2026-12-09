@@ -3,6 +3,7 @@
 #include "delivery_pool_metrics.hpp"
 
 #include "outbound_destination_guard.hpp"
+#include "outbound_http_client.hpp"
 #include "outbound_url_policy.hpp"
 
 #include "pg/pg_exec.hpp"
@@ -603,7 +604,8 @@ void WebhookStore::deliver_single(const WebhookDeliveryTarget& wh, const std::st
     // addresses that were judged; an address in the never-allowed tier (link-local/metadata,
     // unspecified, multicast, reserved), an unresolvable name and a busy resolver all decline the
     // delivery, record why, and are counted under `refused_total{cause}` (NOT delivery_failed_total).
-    const VettedDestination vetted = vet_delivery_destination(wh.url, std::chrono::seconds(3), lookup_for_test_);
+    const VettedDestination vetted = vet_delivery_destination(
+        wh.url, DestinationPolicy::legacy_delivery(), std::chrono::seconds(3), lookup_for_test_);
     if (vetted.verdict != DestinationVerdict::Allow) {
         const char* cause = destination_cause(vetted.verdict);
         if (metrics_)
@@ -683,31 +685,40 @@ void WebhookStore::deliver_single(const WebhookDeliveryTarget& wh, const std::st
                 metrics_->counter("yuzu_server_delivery_connect_addresses_truncated_total").increment();
             targets.resize(kMaxDeliveryConnectAddresses);
         }
-        httplib::Result result;
+        StatusOnlyOutcome outcome;
         for (const auto& ip : targets) {
             httplib::Client cli(scheme + "://" + host_port);
+            harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
             if (!ip.empty())
                 cli.set_hostname_addr_map({{vetted.host, ip}});
             cli.set_connection_timeout(5);
             cli.set_read_timeout(10);
             cli.set_write_timeout(10);
-            result = cli.Post(path, headers, payload_json, "application/json");
-            if (result)
+            outcome = post_status_only(cli, path, headers, payload_json, "application/json");
+            if (outcome.error == httplib::Error::Success)
                 break;
             // Move to the next vetted address ONLY when no connection was made (the connect failed or
             // the CONNECT timed out: nothing was sent): once the POST may have reached the receiver
             // (a read or write error or timeout) a second POST to another address would deliver the
             // event twice.
-            if (result.error() != httplib::Error::Connection &&
-                result.error() != httplib::Error::ConnectionTimeout)
+            if (outcome.error != httplib::Error::Connection &&
+                outcome.error != httplib::Error::ConnectionTimeout)
                 break;
         }
-        if (result) {
-            status_code = result->status;
+        if (outcome.status != 0) {
+            // The status came from the response head; an answer body over the cap is discarded and
+            // does not turn an accepted delivery into a failed one.
+            status_code = outcome.status;
+            if (outcome.body_discarded)
+                spdlog::warn("WebhookStore: delivery to {} (webhook {}): status {} received, response "
+                             "body discarded (over the {} byte cap, or the read failed): {}",
+                             url_log_host(wh.url), wh.id, outcome.status,
+                             static_cast<std::size_t>(OutboundBodyCap::StatusOnly),
+                             httplib::to_string(outcome.error));
         } else {
             error = "connection_failed";
-            spdlog::warn("WebhookStore: delivery to {} (webhook {}) failed: connection error",
-                         url_log_host(wh.url), wh.id);
+            spdlog::warn("WebhookStore: delivery to {} (webhook {}) failed: {}",
+                         url_log_host(wh.url), wh.id, httplib::to_string(outcome.error));
         }
     } catch (const std::exception& ex) {
         error = ex.what();

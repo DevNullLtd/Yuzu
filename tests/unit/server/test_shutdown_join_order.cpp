@@ -6,8 +6,9 @@
  * containment reconciler, schedule tick).
  *
  * WHY THIS GUARD EXISTS. All four of those threads synchronously call into
- * a gRPC stream write with no bound of its own -- it can stall indefinitely
- * on an HTTP/2 flow-control window. `agent_server_->Shutdown(deadline)` is
+ * a gRPC stream write that can block on an HTTP/2 flow-control window until
+ * the registry's write deadline (stream_write_deadline, up to 32 minutes),
+ * far past stop()'s budget. `agent_server_->Shutdown(deadline)` is
  * the ONLY thing in `stop()` that forcibly cancels such a write. Before
  * #3495, Shutdown(deadline) ran AFTER the joins, so a thread blocked
  * inside a write had no path to unblock: a normal SIGTERM had no in-process
@@ -365,6 +366,27 @@ TEST_CASE("server.cpp: web_thread_.join() runs before schedule_engine_.reset() "
     INFO("web_thread_.join() at server.cpp:" << web_join_line);
     INFO("schedule_engine_.reset() at server.cpp:" << schedule_engine_reset_line);
     CHECK(web_join_line < schedule_engine_reset_line);
+}
+
+/**
+ * The file search job routes hold `FileSearchJobRunner` by raw pointer (their ports) and call it
+ * from web handlers. `web_server_->stop()` only stops accepting, so an admitted handler can still be
+ * running until the listener join, and the runner may be reset only after that join. This pins the
+ * relative source order the way the schedule-engine guard above does (same technique, same limit:
+ * it proves order only, not that the join completes).
+ */
+TEST_CASE("server.cpp: web_thread_.join() runs before file_search_job_runner_.reset() "
+          "(file search job routes)",
+          "[shutdown_order]") {
+    const std::string& text = stripped_source("server.cpp");
+
+    const int web_join_line = require_one_line(text, "web_thread_.join()", "web_thread_.join()");
+    const int runner_reset_line =
+        require_one_line(text, "file_search_job_runner_.reset()", "file_search_job_runner_.reset()");
+
+    INFO("web_thread_.join() at server.cpp:" << web_join_line);
+    INFO("file_search_job_runner_.reset() at server.cpp:" << runner_reset_line);
+    CHECK(web_join_line < runner_reset_line);
 }
 
 /**

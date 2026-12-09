@@ -1,0 +1,3 @@
+- **Failover to a standby is now listed as not covered for live execution updates (#3844).** The high-availability Postgres page, the metrics page and the high-availability ADR say that after a failover to a standby that lost its last transactions, some live updates can be missed without the rewind counter rising (#9106). Read a run to confirm its state.
+- **The `execute_instruction` tool description is complete (#3844).** It now says a final result carries neither count when the run was cancelled or reaped, as well as when the write that finished the run was reported failed.
+- **A repeated warning is quieter (#3844).** The "cross-replica poll failed" log line is written at most once a minute during a database outage. The failure counter still counts every failure.

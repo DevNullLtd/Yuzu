@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstddef>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -77,6 +78,38 @@ inline DnsFlushDecision decide_dns_flush(const std::vector<DnsFlushAttemptOutcom
         // the next candidate, matching the old `||` chain
     }
     return decision;
+}
+
+// ── ping destination choice (#8277) ──────────────────────────────────────────
+//
+// `ping` is handed a VETTED NUMERIC address, never the caller's name, so the tool cannot resolve
+// the name a second time (the DNS-rebinding window). The candidates are the judged answers in
+// connect order (IPv4 first). A platform whose ping tool is IPv4-only (macOS /sbin/ping) takes the
+// first IPv4 candidate; an IPv6-only answer there is an explicit unsupported outcome, never a
+// fallback to the name.
+struct PingCandidate {
+    std::string text; // numeric address text
+    bool is_v6{false};
+};
+
+struct PingTargetChoice {
+    bool ok{false};
+    std::string address;      // set when ok
+    const char* token{""};    // closed refusal token when !ok
+};
+
+inline PingTargetChoice choose_ping_target(const std::vector<PingCandidate>& candidates,
+                                           bool tool_is_ipv4_only) {
+    PingTargetChoice out;
+    for (const auto& c : candidates) {
+        if (tool_is_ipv4_only && c.is_v6)
+            continue;
+        out.ok = true;
+        out.address = c.text;
+        return out;
+    }
+    out.token = candidates.empty() ? "destination_unresolved" : "ping_ipv6_unsupported";
+    return out;
 }
 
 } // namespace yuzu::network_actions

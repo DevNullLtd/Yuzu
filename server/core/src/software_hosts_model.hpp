@@ -14,8 +14,8 @@
 ///    quiet for over 30 days is listed with a null hostname and not matched (tracked by #7790).
 ///  * ROW STATUS: each facet carries the raw stored `status` and the derived `row_status`
 ///    (software_list::derive_status); there is no per-host rollup field.
-///  * CURSOR: `h1:<fp16>:<b64url(length-prefixed {agent_id, skip})>`, bound to `q` and
-///    `last_synced_before`, never to the scope.
+///  * CURSOR: `h1:<fp16>:<b64url(length-prefixed {agent_id, skip})>`, bound to `q`,
+///    `last_synced_before` and the component coverage filter, never to the scope.
 
 #include "software_catalogue_model.hpp"
 #include "software_list_model.hpp"
@@ -43,12 +43,15 @@ inline constexpr std::string_view kSearchTooBroad = "search matches too many dev
 struct HostsRequest {
     std::string q;                       ///< clamped to software_catalog::kSearchMaxBytes
     std::int64_t last_synced_before{0};  ///< epoch seconds; 0 = no filter
+    bool component_incomplete{false};    ///< `component_coverage=incomplete`
+    std::string component_kind;          ///< java | native | python | node; "" = any (needs the above)
     std::int64_t limit{swc::kCatalogueDefaultLimit};
     std::string cursor;
 };
 
-/// Keys: q, last_synced_before, limit, cursor. A repeated key keeps the FIRST value. The error is
-/// the 400 message.
+/// Keys: q, last_synced_before, component_coverage (only `incomplete`), component_kind (needs
+/// component_coverage), limit, cursor. A repeated key keeps the FIRST value. The error is the 400
+/// message.
 [[nodiscard]] std::expected<HostsRequest, std::string> parse_hosts_params(const Params& p);
 
 // ── Search ───────────────────────────────────────────────────────────────────

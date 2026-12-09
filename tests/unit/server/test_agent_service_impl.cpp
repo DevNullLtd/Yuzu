@@ -40,6 +40,7 @@
 #include "certificate_inventory_store.hpp"
 #include "enrollment_token_rejection.hpp"
 #include "event_bus.hpp"
+#include "execution_scope_rules.hpp" // #9163: the record owner stamp and ExecutionOwnerKey::owns
 #include "execution_tracker.hpp"
 #include "gateway_mgmt_stub_pool.hpp" // #4672: build_gateway_forward_terminal_failure
 #include "gateway_service_impl.hpp"
@@ -233,7 +234,7 @@ TEST_CASE("record_command_dispatch: terminal response stamps mapped execution_id
     // HA WS-1(1b): record_command_dispatch routes through ExecutionTracker
     // (PG-backed), so this test needs one wired — mirrors the #872 tests.
     TrackerScope ts{h.svc, pool};
-    h.svc.record_command_dispatch("cmd-A", "echo", "exec-42");
+    h.svc.record_command_dispatch("cmd-A", "echo", "", "exec-42");
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::SUCCESS,
                                                       /*output=*/"", /*exit_code=*/0);
@@ -255,10 +256,10 @@ TEST_CASE("record_command_dispatch: an empty execution_id never erases a recorde
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_command_dispatch("cmd-A", "echo", "exec-42");
+    h.svc.record_command_dispatch("cmd-A", "echo", "", "exec-42");
     // A re-drive of the same occurrence that does not carry the execution id (#4990): the record
     // keeps the correlation, and the plugin stays the first writer's.
-    h.svc.record_command_dispatch("cmd-A", "echo", "");
+    h.svc.record_command_dispatch("cmd-A", "echo", "", "");
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::SUCCESS);
     h.svc.process_gateway_response("agent-1", resp);
@@ -268,6 +269,71 @@ TEST_CASE("record_command_dispatch: an empty execution_id never erases a recorde
     REQUIRE(by_exec->size() == 1);
     CHECK((*by_exec)[0].execution_id == "exec-42");
     CHECK((*by_exec)[0].plugin == "echo");
+}
+
+// #9163: the wrapper threads the dispatch owner to the record, the owner stamped the way
+// `ServerImpl::derive_dispatch_caller` stamps it (`stamp_record_owner`, #9703)
+// binds a poll only for the session that dispatched, and a different owner on the same id changes
+// nothing.
+TEST_CASE("record_command_dispatch: the owner is recorded, binds only its own session, and a "
+          "conflicting owner leaves the record unchanged (#9163)",
+          "[pg][agent_service][executions][owner_key]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+
+    yuzu::server::auth::Session mina;
+    mina.username = "mina";
+    yuzu::server::auth::Session carol;
+    carol.username = "carol";
+    yuzu::server::auth::Session svc_token; // a service-scoped token minted by mina
+    svc_token.username = "mina";
+    svc_token.token_scope_service = "A";
+    const auto stamp = [](const yuzu::server::auth::Session& s) {
+        yuzu::server::DispatchCaller c;
+        yuzu::server::stamp_record_owner(c, s);
+        return c.record_owner;
+    };
+
+    SECTION("an operator dispatch records the owner and only that operator owns the record") {
+        h.svc.record_command_dispatch("echo-own-1", "echo", "sql", "exec-1", nullptr, stamp(mina));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-1");
+        REQUIRE(rec.has_value());
+        CHECK(rec->plugin == "echo");
+        CHECK(rec->action == "sql");
+        CHECK(rec->execution_id == "exec-1");
+        CHECK(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(carol).owns(*rec));
+        // The minting account's service-scoped token owns nothing, even for its minter's record.
+        CHECK_FALSE(yuzu::server::execution_owner_key(svc_token).owns(*rec));
+    }
+    SECTION("a service-scoped session stamps an empty owner: the record is owned by nobody") {
+        CHECK(stamp(svc_token).empty());
+        h.svc.record_command_dispatch("echo-own-2", "echo", "sql", "exec-1", nullptr,
+                                      stamp(svc_token));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-2");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key.empty());
+        CHECK_FALSE(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(svc_token).owns(*rec));
+    }
+    SECTION("a dispatch with no owner argument records an empty owner") {
+        h.svc.record_command_dispatch("echo-own-3", "echo", "sql", "exec-1");
+        const auto rec = ts.tracker->lookup_command_record("echo-own-3");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key.empty());
+        CHECK_FALSE(yuzu::server::execution_owner_key(mina).owns(*rec));
+    }
+    SECTION("a second dispatch of the same id by another operator changes nothing") {
+        h.svc.record_command_dispatch("echo-own-4", "echo", "sql", "exec-1", nullptr, stamp(mina));
+        h.svc.record_command_dispatch("echo-own-4", "echo", "sql", "exec-2", nullptr, stamp(carol));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-4");
+        REQUIRE(rec.has_value());
+        CHECK(rec->execution_id == "exec-1");
+        CHECK(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(carol).owns(*rec));
+    }
 }
 
 // ── process_gateway_response: per-status branches ──────────────────────────
@@ -282,7 +348,7 @@ TEST_CASE("process_gateway_response: RUNNING streaming row carries execution_id"
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_command_dispatch("cmd-stream", "echo", "exec-stream");
+    h.svc.record_command_dispatch("cmd-stream", "echo", "", "exec-stream");
 
     auto running =
         GatewayResponseHarness::make_response("cmd-stream", apb::CommandResponse::RUNNING,
@@ -303,7 +369,7 @@ TEST_CASE("process_gateway_response: FAILURE preserves error_detail and executio
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_command_dispatch("cmd-fail", "echo", "exec-fail");
+    h.svc.record_command_dispatch("cmd-fail", "echo", "", "exec-fail");
 
     auto resp = GatewayResponseHarness::make_response("cmd-fail", apb::CommandResponse::FAILURE,
                                                       /*output=*/"",
@@ -340,7 +406,7 @@ TEST_CASE("process_gateway_response: a #4672 synthetic gateway-forward terminal 
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_command_dispatch("cmd-gwfwd", "echo", "exec-gwfwd");
+    h.svc.record_command_dispatch("cmd-gwfwd", "echo", "", "exec-gwfwd");
 
     auto synth = yuzu::server::build_gateway_forward_terminal_failure(
         "cmd-gwfwd", "gateway_unauthenticated",
@@ -380,7 +446,7 @@ TEST_CASE("process_gateway_response: a command left RUNNING then hit by a #4672 
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_command_dispatch("cmd-stuck", "echo", "exec-stuck");
+    h.svc.record_command_dispatch("cmd-stuck", "echo", "", "exec-stuck");
 
     auto running = GatewayResponseHarness::make_response(
         "cmd-stuck", apb::CommandResponse::RUNNING, /*output=*/"still going");
@@ -491,7 +557,7 @@ TEST_CASE("process_gateway_response: terminal branch does NOT erase mapping "
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_command_dispatch("cmd-fan", "echo", "exec-fan");
+    h.svc.record_command_dispatch("cmd-fan", "echo", "", "exec-fan");
 
     struct AgentTerminal {
         const char* agent;
@@ -532,7 +598,7 @@ TEST_CASE("process_gateway_response: __timing__ sentinel takes the early-return 
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_command_dispatch("cmd-time", "echo", "exec-time");
+    h.svc.record_command_dispatch("cmd-time", "echo", "", "exec-time");
 
     auto timing = GatewayResponseHarness::make_response("cmd-time", apb::CommandResponse::RUNNING,
                                                         /*output=*/"__timing__|elapsed=42");
@@ -559,7 +625,7 @@ TEST_CASE("process_gateway_response: terminal SUCCESS folds into existing RUNNIN
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_command_dispatch("cmd-mix", "echo", "exec-mix");
+    h.svc.record_command_dispatch("cmd-mix", "echo", "", "exec-mix");
 
     auto r1 = GatewayResponseHarness::make_response("cmd-mix", apb::CommandResponse::RUNNING,
                                                     /*output=*/"line-1");
@@ -590,7 +656,7 @@ TEST_CASE("process_gateway_response: terminal frame WITH output still inserts",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_command_dispatch("cmd-direct", "echo", "exec-direct");
+    h.svc.record_command_dispatch("cmd-direct", "echo", "", "exec-direct");
     auto only = GatewayResponseHarness::make_response("cmd-direct", apb::CommandResponse::SUCCESS,
                                                       /*output=*/"final-data");
     h.svc.process_gateway_response("agent-1", only);
@@ -619,12 +685,12 @@ TEST_CASE("process_gateway_response: re-mapping a command_id updates the stamp",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
-    h.svc.record_command_dispatch("cmd-re", "echo", "exec-old");
+    h.svc.record_command_dispatch("cmd-re", "echo", "", "exec-old");
     auto first = GatewayResponseHarness::make_response("cmd-re", apb::CommandResponse::RUNNING,
                                                        /*output=*/"old");
     h.svc.process_gateway_response("agent-1", first);
 
-    h.svc.record_command_dispatch("cmd-re", "echo", "exec-new");
+    h.svc.record_command_dispatch("cmd-re", "echo", "", "exec-new");
     auto second = GatewayResponseHarness::make_response("cmd-re", apb::CommandResponse::SUCCESS);
     h.svc.process_gateway_response("agent-1", second);
 
@@ -785,6 +851,47 @@ TEST_CASE("evaluate_peer_binding: exact match short-circuits to ok (#1128)",
     const std::vector<std::string> wide{"0.0.0.0/0"};
     CHECK(AgentServiceImpl::evaluate_peer_binding(true, "10.0.0.1", "8.8.8.8", false, wide) ==
           O::exact_ok);
+}
+
+// ── ADR-3011 — does the Subscribe peer prove the agent? (stream_identity_bound) ──
+
+TEST_CASE("[stream_identity_bound] no identities is unbound: a plaintext listener and a TLS peer "
+          "with no client certificate both reach here with nothing (ADR-3011)",
+          "[agent_service][stream_identity_bound]") {
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "agent-1", false, false));
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "agent-1", true, true));
+}
+
+TEST_CASE("[stream_identity_bound] identities that do not contain the agent id are unbound "
+          "(a mismatched certificate)",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> other{"agent-2", "yuzu://install/agent/agent-2"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(other, "agent-1", false, false));
+    // The match is exact: a prefix or a different case is a different identity.
+    const std::vector<std::string> near{"agent-10", "AGENT-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(near, "agent-1", false, false));
+}
+
+TEST_CASE("[stream_identity_bound] a matching identity the wired recognizer rejects is unbound "
+          "(a foreign CA with a spoofed name)",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"agent-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(ids, "agent-1", /*recognizer_wired=*/true,
+                                                        /*recognised=*/false));
+}
+
+TEST_CASE("[stream_identity_bound] a matching identity with no recognizer wired, or one the "
+          "recognizer accepts, is bound",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"host.example", "agent-1"};
+    CHECK(AgentServiceImpl::stream_identity_bound(ids, "agent-1", false, false));
+    CHECK(AgentServiceImpl::stream_identity_bound(ids, "agent-1", true, true));
+}
+
+TEST_CASE("[stream_identity_bound] an empty agent id is unbound", "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"", "agent-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(ids, "", false, false));
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "", true, true));
 }
 
 TEST_CASE("evaluate_peer_binding: default (no accommodation) rejects a mismatch (#1128)",
@@ -2903,7 +3010,7 @@ TEST_CASE("notify_exec_tracker: RUNNING maps to status='running' with "
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
     auto exec_id = ts.make_exec();
-    h.svc.record_command_dispatch("cmd-A", "echo", exec_id);
+    h.svc.record_command_dispatch("cmd-A", "echo", "", exec_id);
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::RUNNING,
                                                       /*output=*/"row-1");
@@ -2932,7 +3039,7 @@ TEST_CASE("process_gateway_response: the __keepalive__ sentinel renews the concu
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
     auto exec_id = ts.make_exec();
-    h.svc.record_command_dispatch("cmd-keepalive", "echo", exec_id);
+    h.svc.record_command_dispatch("cmd-keepalive", "echo", "", exec_id);
 
     auto ping = GatewayResponseHarness::make_response("cmd-keepalive", apb::CommandResponse::RUNNING,
                                                        /*output=*/"__keepalive__");
@@ -3057,7 +3164,7 @@ TEST_CASE("notify_exec_tracker: SUCCESS maps to status='success' and stamps "
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
     auto exec_id = ts.make_exec();
-    h.svc.record_command_dispatch("cmd-A", "echo", exec_id);
+    h.svc.record_command_dispatch("cmd-A", "echo", "", exec_id);
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::SUCCESS,
                                                       /*output=*/"", /*exit_code=*/0);
@@ -3078,7 +3185,7 @@ TEST_CASE("notify_exec_tracker: FAILURE preserves error_detail and exit_code",
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
     auto exec_id = ts.make_exec();
-    h.svc.record_command_dispatch("cmd-A", "echo", exec_id);
+    h.svc.record_command_dispatch("cmd-A", "echo", "", exec_id);
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::FAILURE,
                                                       /*output=*/"", /*exit_code=*/3);
@@ -3100,7 +3207,7 @@ TEST_CASE("notify_exec_tracker: TIMEOUT maps to status='timeout'",
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
     auto exec_id = ts.make_exec();
-    h.svc.record_command_dispatch("cmd-A", "echo", exec_id);
+    h.svc.record_command_dispatch("cmd-A", "echo", "", exec_id);
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::TIMEOUT);
     h.svc.process_gateway_response("agent-1", resp);
@@ -3133,7 +3240,7 @@ TEST_CASE("notify_exec_tracker: REJECTED maps to status='rejected'",
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
     auto exec_id = ts.make_exec();
-    h.svc.record_command_dispatch("cmd-A", "echo", exec_id);
+    h.svc.record_command_dispatch("cmd-A", "echo", "", exec_id);
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::REJECTED);
     h.svc.process_gateway_response("agent-1", resp);
@@ -3202,7 +3309,7 @@ TEST_CASE("notify_exec_tracker: non-tracked correlation-id prefixes produce "
          {"polchk-abc123", "bundle-def456", "preflight-run1-check2", "deployment-xyz-stage"}) {
         CAPTURE(execution_id);
         const std::string command_id = "plugin-cmd-" + execution_id;
-        h.svc.record_command_dispatch(command_id, "echo", execution_id);
+        h.svc.record_command_dispatch(command_id, "echo", "", execution_id);
 
         auto resp = GatewayResponseHarness::make_response(command_id, apb::CommandResponse::SUCCESS);
         h.svc.process_gateway_response("agent-1", resp);
@@ -3226,7 +3333,7 @@ TEST_CASE("resolve_response_provenance bumps yuzu_exec_correlation_read_degrade_
     GatewayResponseHarness h(pool);
     TrackerScope ts{h.svc, pool};
 
-    h.svc.record_command_dispatch("cmd-A", "echo", "exec-42"); // a mapping DOES exist...
+    h.svc.record_command_dispatch("cmd-A", "echo", "", "exec-42"); // a mapping DOES exist...
 
     {
         auto lease = pool.acquire();
@@ -3273,7 +3380,7 @@ TEST_CASE("notify_exec_tracker: null tracker pointer is a no-op (shutdown contra
         // ~TrackerScope calls set_execution_tracker(nullptr) before destroying
         // the tracker, leaving svc.execution_tracker_ at nullptr.
     }
-    h.svc.record_command_dispatch("cmd-A", "echo", "exec-42");
+    h.svc.record_command_dispatch("cmd-A", "echo", "", "exec-42");
 
     auto resp = GatewayResponseHarness::make_response("cmd-A", apb::CommandResponse::SUCCESS);
     // Must not crash, must not dereference the destroyed tracker.

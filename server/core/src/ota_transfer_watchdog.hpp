@@ -5,6 +5,14 @@
 /// Deadline enforcement for in-flight OTA `DownloadUpdate` transfers (issue
 /// #911, UP-101).
 ///
+/// SECOND CONSUMER. `AgentRegistry` owns its own instance and registers every
+/// command write on a direct agent Subscribe stream (`AgentRegistry::deliver`),
+/// cancelling the stream when the write is still in flight at its deadline. Its
+/// lifetime rule: the registration is made and destroyed while the session's
+/// `write_mu` is held, and the stream's handler takes `write_mu`
+/// (`AgentRegistry::detach_stream`) before it returns, so the borrowed context
+/// outlives the callback. The OTA notes below describe the first consumer.
+///
 /// WHY THIS EXISTS. `AgentServiceImpl` is a SYNCHRONOUS gRPC service
 /// (`: public pb::AgentService::Service`), and `grpc::ServerWriter::Write` on the
 /// sync API takes no deadline. A peer that collapses its HTTP/2 receive window to

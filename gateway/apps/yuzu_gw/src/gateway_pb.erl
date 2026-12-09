@@ -67,7 +67,8 @@
 -type 'yuzu.gateway.v1.BatchHeartbeatResponse'() ::
       #{acknowledged_count      => integer(),       % = 1, optional, 32 bits
         unknown_session_ids     => [unicode:chardata()], % = 2, repeated
-        unknown_session_ids_truncated => boolean() | 0 | 1 % = 3, optional
+        unknown_session_ids_truncated => boolean() | 0 | 1, % = 3, optional
+        directory_unknown_session_count => non_neg_integer() % = 5, optional, 32 bits
        }.
 
 -type 'yuzu.gateway.v1.StreamStatusNotification'() ::
@@ -340,15 +341,25 @@ encode_msg(Msg, MsgName, Opts) ->
                  end;
              _ -> B1
          end,
+    B3 = case M of
+             #{unknown_session_ids_truncated := F3} ->
+                 begin
+                     TrF3 = id(F3, TrUserData),
+                     if TrF3 =:= false -> B2;
+                        true -> e_type_bool(TrF3, <<B2/binary, 24>>, TrUserData)
+                     end
+                 end;
+             _ -> B2
+         end,
     case M of
-        #{unknown_session_ids_truncated := F3} ->
+        #{directory_unknown_session_count := F4} ->
             begin
-                TrF3 = id(F3, TrUserData),
-                if TrF3 =:= false -> B2;
-                   true -> e_type_bool(TrF3, <<B2/binary, 24>>, TrUserData)
+                TrF4 = id(F4, TrUserData),
+                if TrF4 =:= 0 -> B3;
+                   true -> e_varint(TrF4, <<B3/binary, 40>>, TrUserData)
                 end
             end;
-        _ -> B2
+        _ -> B3
     end.
 
 'encode_msg_yuzu.gateway.v1.StreamStatusNotification'(Msg, TrUserData) -> 'encode_msg_yuzu.gateway.v1.StreamStatusNotification'(Msg, <<>>, TrUserData).
@@ -1982,69 +1993,82 @@ decode_msg_2_doit('yuzu.common.v1.ScopeCombinator', Bin, TrUserData) -> id('deco
 
 'skip_64_yuzu.gateway.v1.BatchHeartbeatRequest'(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> 'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatRequest'(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
 
-'decode_msg_yuzu.gateway.v1.BatchHeartbeatResponse'(Bin, TrUserData) -> 'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Bin, 0, 0, 0, id(0, TrUserData), id([], TrUserData), id(false, TrUserData), TrUserData).
+'decode_msg_yuzu.gateway.v1.BatchHeartbeatResponse'(Bin, TrUserData) -> 'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Bin, 0, 0, 0, id(0, TrUserData), id([], TrUserData), id(false, TrUserData), id(0, TrUserData), TrUserData).
 
-'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<8, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> 'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_acknowledged_count'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData);
-'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<18, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> 'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData);
-'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<24, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) ->
-    'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids_truncated'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData);
-'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<>>, 0, 0, _, F@_1, R1, F@_3, TrUserData) -> #{acknowledged_count => F@_1, unknown_session_ids => lists_reverse(R1, TrUserData), unknown_session_ids_truncated => F@_3};
-'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Other, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> 'dg_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Other, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData).
+'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<8, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) ->
+    'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_acknowledged_count'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
+'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<18, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) ->
+    'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
+'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<24, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) ->
+    'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids_truncated'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
+'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<40, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) ->
+    'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_directory_unknown_session_count'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
+'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<>>, 0, 0, _, F@_1, R1, F@_3, F@_4, TrUserData) ->
+    #{acknowledged_count => F@_1, unknown_session_ids => lists_reverse(R1, TrUserData), unknown_session_ids_truncated => F@_3, directory_unknown_session_count => F@_4};
+'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> 'dg_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData).
 
-'dg_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 32 - 7 ->
-    'dg_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
-'dg_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, TrUserData) ->
+'dg_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData) when N < 32 - 7 ->
+    'dg_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
+'dg_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, F@_4, TrUserData) ->
     Key = X bsl N + Acc,
     case Key of
-        8 -> 'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_acknowledged_count'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, TrUserData);
-        18 -> 'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, TrUserData);
-        24 -> 'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids_truncated'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, TrUserData);
+        8 -> 'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_acknowledged_count'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, TrUserData);
+        18 -> 'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, TrUserData);
+        24 -> 'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids_truncated'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, TrUserData);
+        40 -> 'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_directory_unknown_session_count'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, TrUserData);
         _ ->
             case Key band 7 of
-                0 -> 'skip_varint_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData);
-                1 -> 'skip_64_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData);
-                2 -> 'skip_length_delimited_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData);
-                3 -> 'skip_group_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData);
-                5 -> 'skip_32_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData)
+                0 -> 'skip_varint_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, TrUserData);
+                1 -> 'skip_64_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, TrUserData);
+                2 -> 'skip_length_delimited_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, TrUserData);
+                3 -> 'skip_group_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, TrUserData);
+                5 -> 'skip_32_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, TrUserData)
             end
     end;
-'dg_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<>>, 0, 0, _, F@_1, R1, F@_3, TrUserData) -> #{acknowledged_count => F@_1, unknown_session_ids => lists_reverse(R1, TrUserData), unknown_session_ids_truncated => F@_3}.
+'dg_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(<<>>, 0, 0, _, F@_1, R1, F@_3, F@_4, TrUserData) ->
+    #{acknowledged_count => F@_1, unknown_session_ids => lists_reverse(R1, TrUserData), unknown_session_ids_truncated => F@_3, directory_unknown_session_count => F@_4}.
 
-'d_field_yuzu.gateway.v1.BatchHeartbeatResponse_acknowledged_count'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 57 ->
-    'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_acknowledged_count'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
-'d_field_yuzu.gateway.v1.BatchHeartbeatResponse_acknowledged_count'(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, TrUserData) ->
+'d_field_yuzu.gateway.v1.BatchHeartbeatResponse_acknowledged_count'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData) when N < 57 ->
+    'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_acknowledged_count'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
+'d_field_yuzu.gateway.v1.BatchHeartbeatResponse_acknowledged_count'(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, F@_4, TrUserData) ->
     {NewFValue, RestF} = {begin <<Res:32/signed-native>> = <<(X bsl N + Acc):32/unsigned-native>>, id(Res, TrUserData) end, Rest},
-    'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(RestF, 0, 0, F, NewFValue, F@_2, F@_3, TrUserData).
+    'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(RestF, 0, 0, F, NewFValue, F@_2, F@_3, F@_4, TrUserData).
 
-'d_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 57 ->
-    'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
-'d_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, Prev, F@_3, TrUserData) ->
+'d_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData) when N < 57 ->
+    'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
+'d_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, Prev, F@_3, F@_4, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(RestF, 0, 0, F, F@_1, cons(NewFValue, Prev, TrUserData), F@_3, TrUserData).
+    'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(RestF, 0, 0, F, F@_1, cons(NewFValue, Prev, TrUserData), F@_3, F@_4, TrUserData).
 
-'d_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids_truncated'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 57 ->
-    'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids_truncated'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
-'d_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids_truncated'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, TrUserData) ->
+'d_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids_truncated'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData) when N < 57 ->
+    'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids_truncated'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
+'d_field_yuzu.gateway.v1.BatchHeartbeatResponse_unknown_session_ids_truncated'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, F@_4, TrUserData) ->
     {NewFValue, RestF} = {id(X bsl N + Acc =/= 0, TrUserData), Rest},
-    'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(RestF, 0, 0, F, F@_1, F@_2, NewFValue, TrUserData).
+    'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(RestF, 0, 0, F, F@_1, F@_2, NewFValue, F@_4, TrUserData).
 
-'skip_varint_yuzu.gateway.v1.BatchHeartbeatResponse'(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> 'skip_varint_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData);
-'skip_varint_yuzu.gateway.v1.BatchHeartbeatResponse'(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> 'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData).
+'d_field_yuzu.gateway.v1.BatchHeartbeatResponse_directory_unknown_session_count'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData) when N < 57 ->
+    'd_field_yuzu.gateway.v1.BatchHeartbeatResponse_directory_unknown_session_count'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
+'d_field_yuzu.gateway.v1.BatchHeartbeatResponse_directory_unknown_session_count'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, _, TrUserData) ->
+    {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
+    'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, NewFValue, TrUserData).
 
-'skip_length_delimited_yuzu.gateway.v1.BatchHeartbeatResponse'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 57 ->
-    'skip_length_delimited_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
-'skip_length_delimited_yuzu.gateway.v1.BatchHeartbeatResponse'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) ->
+'skip_varint_yuzu.gateway.v1.BatchHeartbeatResponse'(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> 'skip_varint_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
+'skip_varint_yuzu.gateway.v1.BatchHeartbeatResponse'(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> 'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData).
+
+'skip_length_delimited_yuzu.gateway.v1.BatchHeartbeatResponse'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData) when N < 57 ->
+    'skip_length_delimited_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
+'skip_length_delimited_yuzu.gateway.v1.BatchHeartbeatResponse'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, TrUserData) ->
     Length = X bsl N + Acc,
     <<_:Length/binary, Rest2/binary>> = Rest,
-    'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest2, 0, 0, F, F@_1, F@_2, F@_3, TrUserData).
+    'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest2, 0, 0, F, F@_1, F@_2, F@_3, F@_4, TrUserData).
 
-'skip_group_yuzu.gateway.v1.BatchHeartbeatResponse'(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, TrUserData) ->
+'skip_group_yuzu.gateway.v1.BatchHeartbeatResponse'(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, F@_4, TrUserData) ->
     {_, Rest} = read_group(Bin, FNum),
-    'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, TrUserData).
+    'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, F@_4, TrUserData).
 
-'skip_32_yuzu.gateway.v1.BatchHeartbeatResponse'(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> 'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData).
+'skip_32_yuzu.gateway.v1.BatchHeartbeatResponse'(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> 'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData).
 
-'skip_64_yuzu.gateway.v1.BatchHeartbeatResponse'(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> 'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData).
+'skip_64_yuzu.gateway.v1.BatchHeartbeatResponse'(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> 'dfp_read_field_def_yuzu.gateway.v1.BatchHeartbeatResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData).
 
 'decode_msg_yuzu.gateway.v1.StreamStatusNotification'(Bin, TrUserData) ->
     'dfp_read_field_def_yuzu.gateway.v1.StreamStatusNotification'(Bin,
@@ -4449,10 +4473,15 @@ merge_msgs(Prev, New, MsgName, Opts) ->
              {#{unknown_session_ids := PFunknown_session_ids}, _} -> S2#{unknown_session_ids => PFunknown_session_ids};
              {_, _} -> S2
          end,
+    S4 = case {PMsg, NMsg} of
+             {_, #{unknown_session_ids_truncated := NFunknown_session_ids_truncated}} -> S3#{unknown_session_ids_truncated => NFunknown_session_ids_truncated};
+             {#{unknown_session_ids_truncated := PFunknown_session_ids_truncated}, _} -> S3#{unknown_session_ids_truncated => PFunknown_session_ids_truncated};
+             _ -> S3
+         end,
     case {PMsg, NMsg} of
-        {_, #{unknown_session_ids_truncated := NFunknown_session_ids_truncated}} -> S3#{unknown_session_ids_truncated => NFunknown_session_ids_truncated};
-        {#{unknown_session_ids_truncated := PFunknown_session_ids_truncated}, _} -> S3#{unknown_session_ids_truncated => PFunknown_session_ids_truncated};
-        _ -> S3
+        {_, #{directory_unknown_session_count := NFdirectory_unknown_session_count}} -> S4#{directory_unknown_session_count => NFdirectory_unknown_session_count};
+        {#{directory_unknown_session_count := PFdirectory_unknown_session_count}, _} -> S4#{directory_unknown_session_count => PFdirectory_unknown_session_count};
+        _ -> S4
     end.
 
 -compile({nowarn_unused_function,'merge_msg_yuzu.gateway.v1.StreamStatusNotification'/3}).
@@ -5164,9 +5193,14 @@ verify_msg(Msg, MsgName, Opts) ->
         #{unknown_session_ids_truncated := F3} -> v_type_bool(F3, [unknown_session_ids_truncated | Path], TrUserData);
         _ -> ok
     end,
+    case M of
+        #{directory_unknown_session_count := F4} -> v_type_uint32(F4, [directory_unknown_session_count | Path], TrUserData);
+        _ -> ok
+    end,
     lists:foreach(fun (acknowledged_count) -> ok;
                       (unknown_session_ids) -> ok;
                       (unknown_session_ids_truncated) -> ok;
+                      (directory_unknown_session_count) -> ok;
                       (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
                   end,
                   maps:keys(M)),
@@ -6052,6 +6086,12 @@ v_type_int64(N, _Path, _TrUserData) when is_integer(N), -9223372036854775808 =< 
 v_type_int64(N, Path, _TrUserData) when is_integer(N) -> mk_type_error({value_out_of_range, int64, signed, 64}, N, Path);
 v_type_int64(X, Path, _TrUserData) -> mk_type_error({bad_integer, int64, signed, 64}, X, Path).
 
+-compile({nowarn_unused_function,v_type_uint32/3}).
+-dialyzer({nowarn_function,v_type_uint32/3}).
+v_type_uint32(N, _Path, _TrUserData) when is_integer(N), 0 =< N, N =< 4294967295 -> ok;
+v_type_uint32(N, Path, _TrUserData) when is_integer(N) -> mk_type_error({value_out_of_range, uint32, unsigned, 32}, N, Path);
+v_type_uint32(X, Path, _TrUserData) -> mk_type_error({bad_integer, uint32, unsigned, 32}, X, Path).
+
 -compile({nowarn_unused_function,v_type_bool/3}).
 -dialyzer({nowarn_function,v_type_bool/3}).
 v_type_bool(false, _Path, _TrUserData) -> ok;
@@ -6266,7 +6306,8 @@ get_msg_defs() ->
      {{msg, 'yuzu.gateway.v1.BatchHeartbeatResponse'},
       [#{name => acknowledged_count, fnum => 1, rnum => 2, type => int32, occurrence => optional, opts => []},
        #{name => unknown_session_ids, fnum => 2, rnum => 3, type => string, occurrence => repeated, opts => []},
-       #{name => unknown_session_ids_truncated, fnum => 3, rnum => 4, type => bool, occurrence => optional, opts => []}]},
+       #{name => unknown_session_ids_truncated, fnum => 3, rnum => 4, type => bool, occurrence => optional, opts => []},
+       #{name => directory_unknown_session_count, fnum => 5, rnum => 5, type => uint32, occurrence => optional, opts => []}]},
      {{msg, 'yuzu.gateway.v1.StreamStatusNotification'},
       [#{name => agent_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []},
        #{name => session_id, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []},
@@ -6475,7 +6516,8 @@ find_msg_def('yuzu.gateway.v1.BatchHeartbeatRequest') ->
 find_msg_def('yuzu.gateway.v1.BatchHeartbeatResponse') ->
     [#{name => acknowledged_count, fnum => 1, rnum => 2, type => int32, occurrence => optional, opts => []},
      #{name => unknown_session_ids, fnum => 2, rnum => 3, type => string, occurrence => repeated, opts => []},
-     #{name => unknown_session_ids_truncated, fnum => 3, rnum => 4, type => bool, occurrence => optional, opts => []}];
+     #{name => unknown_session_ids_truncated, fnum => 3, rnum => 4, type => bool, occurrence => optional, opts => []},
+     #{name => directory_unknown_session_count, fnum => 5, rnum => 5, type => uint32, occurrence => optional, opts => []}];
 find_msg_def('yuzu.gateway.v1.StreamStatusNotification') ->
     [#{name => agent_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []},
      #{name => session_id, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []},

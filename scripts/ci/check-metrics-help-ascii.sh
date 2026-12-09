@@ -27,14 +27,13 @@
 #       `describe(` mentioned in a comment or a string literal is masked out
 #       exactly as it is in the .cpp files.
 #
-#   (b) HELP_TABLE_FILES -- every double-quoted string literal in the two
-#       Guardian HELP-table headers (guardian_journal_fleet_tags.hpp,
-#       guardian_health_fleet_tags.hpp), scanned WHOLE. Their table entries
+#   (b) HELP_TABLE_FILES -- every double-quoted string literal in the HELP-table
+#       headers listed in `help_tables` below, scanned WHOLE. Their table entries
 #       (`m.help`) and `kGuardian*Help` constants reach `describe()`
 #       INDIRECTLY, through a loop variable or a named constant, never as a
 #       literal argument to `describe(` itself -- so rule (a)'s per-call
 #       literal scan cannot see them; a name-based / call-site-based match
-#       would silently miss these aggregate initializers. Scanning the two
+#       would silently miss these aggregate initializers. Scanning those
 #       files whole is safe only because they are pure metric-name/HELP
 #       tables with no other prose to false-positive on.
 #
@@ -148,6 +147,7 @@ SCAN_TARGETS = {
         "server/core/src/guardian_health_fleet_tags.hpp",
         "server/core/src/guardian_backend_fleet_tags.hpp",
         "server/core/src/guardian_baseline_fleet_tags.hpp",
+        "server/core/src/spark_file_verify_fleet_tags.hpp",
     ],
     # (c) roots whose apps' src/ and include/ *.erl/*.hrl are scanned for {help, ...} tuples.
     "erl_help_dirs": ["gateway/apps"],

@@ -15,6 +15,11 @@
  *   kinds    files (default), directories or both.
  *   cursor   the token of the previous slice; empty for the first. Its length is bounded here, its
  *            content is decoded (and refused if forged) by the driver, which holds the query hash.
+ *   version  optional: the version filter of file_search_query.hpp (an operator and 1 to 5 components). With
+ *            it, only files whose own header declares a matching version are reported.
+ *   product  optional: a product name, compared ASCII-case-insensitively with the product name a file's header
+ *            declares. Only where the OS shell can answer it (`product_supported`; today Windows only).
+ *            A filter is only for kinds=files.
  *
  * ERROR TOKENS are a closed set: they are what the `search` trailer says on an invalid call, including
  * the three root tokens the driver emits from the leg's answer.
@@ -47,6 +52,10 @@ enum class RequestError {
     pattern_forbidden_byte,
     bad_kinds,
     bad_cursor,
+    bad_version,
+    bad_product,
+    product_unsupported, // the OS this agent runs on cannot answer a product filter
+    filter_kinds,        // a version or product filter with kinds other than files
     // emitted by the driver from the leg's root_state, never by parse_request
     root_is_link,
     root_not_found,
@@ -81,6 +90,14 @@ enum class RequestError {
         return "bad_kinds";
     case RequestError::bad_cursor:
         return "bad_cursor";
+    case RequestError::bad_version:
+        return "bad_version";
+    case RequestError::bad_product:
+        return "bad_product";
+    case RequestError::product_unsupported:
+        return "product_unsupported";
+    case RequestError::filter_kinds:
+        return "filter_kinds";
     case RequestError::root_is_link:
         return "root_is_link";
     case RequestError::root_not_found:
@@ -98,7 +115,7 @@ static_assert(kMaxRequestCursorBytes <= 64 * 1024,
               "could not be passed back on any surface");
 
 struct Request {
-    fsr::Query query;   // pattern (compiled), kinds, root (normalised)
+    fsr::Query query;   // pattern (compiled), kinds, root (normalised), the optional version and product filters
     std::string cursor; // empty for the first slice
 };
 
@@ -130,9 +147,12 @@ struct Request {
 /// The root normaliser of an OS: the POSIX rule above, or the Windows one in file_search_win_rules.hpp.
 using RootNormaliser = std::expected<std::string, RequestError> (*)(std::string_view);
 
+/// `version` and `product` are the raw filter parameters ("" is none). A filter this call refuses costs no
+/// system call, and one valid filter with kinds other than files is refused too (a directory has no header).
 [[nodiscard]] inline std::expected<Request, RequestError>
 parse_request(std::string_view root, std::string_view pattern, std::string_view kinds, std::string_view cursor,
-              const fsr::NameSemantics& semantics, RootNormaliser normalise = &normalise_root) {
+              const fsr::NameSemantics& semantics, RootNormaliser normalise = &normalise_root,
+              std::string_view version = {}, std::string_view product = {}, bool product_supported = false) {
     auto r = normalise(root);
     if (!r)
         return std::unexpected(r.error());
@@ -167,7 +187,23 @@ parse_request(std::string_view root, std::string_view pattern, std::string_view 
     if (cursor.size() > kMaxRequestCursorBytes)
         return std::unexpected(RequestError::bad_cursor);
 
-    return Request{fsr::Query{std::move(*p), k, std::move(*r)}, std::string(cursor)};
+    fsr::Query query{std::move(*p), k, std::move(*r)};
+    if (!version.empty()) {
+        query.version = fsr::VersionFilter::parse(version);
+        if (!query.version)
+            return std::unexpected(RequestError::bad_version);
+    }
+    if (!product.empty()) {
+        if (!fsr::valid_product_filter(product))
+            return std::unexpected(RequestError::bad_product);
+        if (!product_supported)
+            return std::unexpected(RequestError::product_unsupported);
+        query.product = fsr::fold_ascii(product);
+    }
+    if (query.has_filter() && k != fsr::Kinds::files)
+        return std::unexpected(RequestError::filter_kinds);
+
+    return Request{std::move(query), std::string(cursor)};
 }
 
 } // namespace yuzu::file_search

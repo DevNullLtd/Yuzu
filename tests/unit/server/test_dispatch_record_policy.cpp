@@ -160,7 +160,7 @@ TEST_CASE("dispatch record: with the pool exhausted, a latched loop costs one sh
         DispatchRecordLatch latch{"test loop"};
         const auto took = timed([&] {
             for (const auto& id : ids)
-                f.svc.record_command_dispatch(id, kPlugin, "", &latch);
+                f.svc.record_command_dispatch(id, kPlugin, "", "", &latch);
         });
         skipped = latch.skipped();
         // One short wait for the first agent. Unlatched, 20 agents would wait 20 x the fan-out
@@ -181,7 +181,7 @@ TEST_CASE("dispatch record: with the pool exhausted, a latched loop costs one sh
     {
         DispatchRecordLatch next{"next loop"};
         for (std::size_t i = 0; i < kAgents; ++i)
-            f.svc.record_command_dispatch(Fixture::id_of("loopb", i), kPlugin, "", &next);
+            f.svc.record_command_dispatch(Fixture::id_of("loopb", i), kPlugin, "", "", &next);
         CHECK_FALSE(next.tripped());
         CHECK(next.skipped() == 0);
     }
@@ -211,7 +211,7 @@ TEST_CASE("dispatch record: a held table lock costs a latched loop one lock wait
         DispatchRecordLatch latch{"test loop"};
         const auto took = timed([&] {
             for (std::size_t i = 0; i < kAgents; ++i)
-                f.svc.record_command_dispatch(Fixture::id_of("locka", i), kPlugin, "", &latch);
+                f.svc.record_command_dispatch(Fixture::id_of("locka", i), kPlugin, "", "", &latch);
         });
         skipped = latch.skipped();
         // The connection is leased at once, then the upsert waits for the server-side
@@ -225,7 +225,7 @@ TEST_CASE("dispatch record: a held table lock costs a latched loop one lock wait
     // Lock released: the next loop records normally.
     DispatchRecordLatch next{"next loop"};
     for (std::size_t i = 0; i < kAgents; ++i)
-        f.svc.record_command_dispatch(Fixture::id_of("lockb", i), kPlugin, "", &next);
+        f.svc.record_command_dispatch(Fixture::id_of("lockb", i), kPlugin, "", "", &next);
     CHECK_FALSE(next.tripped());
     for (std::size_t i = 0; i < kAgents; ++i)
         CHECK(f.recorded(Fixture::id_of("lockb", i)));
@@ -242,7 +242,7 @@ TEST_CASE("dispatch record: an unlatched (operator) dispatch keeps the ordinary 
     {
         DispatchRecordLatch latch{"test loop"};
         const auto took = timed(
-            [&] { f.svc.record_command_dispatch(Fixture::id_of("opa", 0), kPlugin, "", &latch); });
+            [&] { f.svc.record_command_dispatch(Fixture::id_of("opa", 0), kPlugin, "", "", &latch); });
         CHECK(took >= kFanOutRecordLeaseTimeout - 30ms);
         CHECK(took < 1500ms);
         CHECK(latch.tripped());
@@ -259,7 +259,7 @@ TEST_CASE("dispatch record: an unlatched (operator) dispatch keeps the ordinary 
     while (!release_started)
         std::this_thread::yield();
     const auto took = timed(
-        [&] { f.svc.record_command_dispatch(Fixture::id_of("opb", 0), kPlugin, "", nullptr); });
+        [&] { f.svc.record_command_dispatch(Fixture::id_of("opb", 0), kPlugin, "", "", nullptr); });
     releaser.join();
     CHECK(took > kFanOutRecordLeaseTimeout + 200ms);
     CHECK(took < kOrdinaryBudgetInTest);
@@ -284,7 +284,7 @@ TEST_CASE("dispatch record: a failed or skipped record is counted in the unrecor
         auto held = f.exhaust();
         DispatchRecordLatch latch{"sequence loop"};
         for (std::size_t i = 0; i < kAgents; ++i)
-            f.svc.record_command_dispatch(Fixture::id_of("seqa", i), kPlugin, "", &latch);
+            f.svc.record_command_dispatch(Fixture::id_of("seqa", i), kPlugin, "", "", &latch);
         // One real write attempt failed and the rest were skipped: none was written.
         CHECK(latch.tripped());
         CHECK(latch.skipped() == kAgents - 1);
@@ -299,7 +299,7 @@ TEST_CASE("dispatch record: a failed or skipped record is counted in the unrecor
         CHECK_FALSE(f.recorded(Fixture::id_of("seqa", i)));
 
     // A healthy record moves only the shared term, so a recovered process is not double-counted.
-    f.svc.record_command_dispatch(Fixture::id_of("seqb", 0), kPlugin, "", nullptr);
+    f.svc.record_command_dispatch(Fixture::id_of("seqb", 0), kPlugin, "", "", nullptr);
     const auto p2 = f.tracker->current_dispatch_position();
     REQUIRE(p2.has_value());
     CHECK(p2->shared - p1->shared == 1);
@@ -314,9 +314,70 @@ TEST_CASE("dispatch record: no tracker wired trips the latch and counts every wr
     f.svc.set_execution_tracker(nullptr);
     DispatchRecordLatch latch{"test loop"};
     for (std::size_t i = 0; i < 5; ++i)
-        f.svc.record_command_dispatch(Fixture::id_of("nt", i), kPlugin, "", &latch);
+        f.svc.record_command_dispatch(Fixture::id_of("nt", i), kPlugin, "", "", &latch);
     CHECK(latch.tripped());
     CHECK(latch.skipped() == 4);
     CHECK(f.degrades() == 5.0);
     f.svc.set_execution_tracker(f.tracker.get()); // restored for the destructor's contract
+}
+
+// #9163: an owner-conflict refusal (the id is already recorded for a DIFFERENT non-empty owner) is
+// not a store outage. It must not trip the fan-out latch, must not count as a write degrade (the
+// "check PostgreSQL health" signal), and must leave the next target's record to be written. It is
+// still an unrecorded dispatch for the new execution (the outbox horizon counts it) and the stored
+// record is left exactly as it was.
+TEST_CASE("dispatch record: an owner-conflict refusal neither trips the latch nor counts as a degrade (#9163)",
+          "[pg][server][dispatch_record][owner_bind]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, dispatch_record_tpl);
+    Fixture f(db.dsn());
+    const std::string shared_id = Fixture::id_of("conflict", 0);
+    const std::string other_id = Fixture::id_of("conflict", 1);
+
+    // The first writer owns the id.
+    f.svc.record_command_dispatch(shared_id, kPlugin, "sql", "exec-first", nullptr, "alice");
+    REQUIRE(f.recorded(shared_id));
+    CHECK(f.degrades() == 0.0);
+    const auto before = f.tracker->current_dispatch_position();
+    REQUIRE(before.has_value());
+
+    // A latched loop whose first write is refused by the conflict guard, then a healthy target.
+    {
+        DispatchRecordLatch latch{"conflict loop"};
+        f.svc.record_command_dispatch(shared_id, kPlugin, "sql", "exec-second", &latch, "bob");
+        CHECK_FALSE(latch.tripped());
+        CHECK(latch.skipped() == 0);
+        f.svc.record_command_dispatch(other_id, kPlugin, "sql", "exec-other", &latch, "bob");
+        CHECK_FALSE(latch.tripped());
+        CHECK(latch.skipped() == 0);
+    }
+
+    // Not a store degrade: the write-degrade counter did not move, and the second target's record
+    // was written (the latch did not skip it).
+    CHECK(f.degrades() == 0.0);
+    const auto other = f.tracker->lookup_command_record(other_id);
+    REQUIRE(other.has_value());
+    CHECK(other->owner_key == "bob");
+    CHECK(other->execution_id == "exec-other");
+
+    // The refused write changed nothing: the first writer's owner and execution id stand.
+    const auto kept = f.tracker->lookup_command_record(shared_id);
+    REQUIRE(kept.has_value());
+    CHECK(kept->owner_key == "alice");
+    CHECK(kept->execution_id == "exec-first");
+
+    // It is still an unrecorded dispatch for the new execution; the healthy write moved the shared
+    // sequence once, and the refused one is counted in the unrecorded term only.
+    const auto after = f.tracker->current_dispatch_position();
+    REQUIRE(after.has_value());
+    CHECK(after->unrecorded - before->unrecorded == 1);
+
+    // A genuine outage afterwards still counts and still trips the latch (the guard is narrow).
+    {
+        auto held = f.exhaust();
+        DispatchRecordLatch latch{"outage loop"};
+        f.svc.record_command_dispatch(Fixture::id_of("conflict", 2), kPlugin, "sql", "e3", &latch,
+                                      "bob");
+        CHECK(latch.tripped());
+    }
+    CHECK(f.degrades() == 1.0);
 }

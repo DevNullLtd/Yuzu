@@ -24,6 +24,7 @@
 ///     (with /fragments/dashboard/health).
 
 #include "enablement_store.hpp"
+#include "file_search_job_store.hpp"
 #include "health_routes.hpp"
 #include "http_route_sink.hpp"
 #include "key_provider.hpp"
@@ -114,6 +115,7 @@ struct Harness {
     const std::atomic<std::uint64_t>* leader_loop_errors{nullptr}; // HA WS-11
     NvdDatabase* nvd_db{nullptr}; // null unless a case wires one
     EnablementStore* enablement_store{nullptr}; // null unless a case wires one
+    FileSearchJobStore* file_search_job_store{nullptr}; // null unless a case wires one
     CaStore* ca_store{nullptr}; // #6527: null unless a case wires one
     ExecutionTracker* execution_tracker{nullptr}; // null unless a case wires one
 
@@ -217,6 +219,7 @@ struct Harness {
         deps.server_start_time = std::chrono::steady_clock::now();
         deps.nvd_db = nvd_db;
         deps.enablement_store = enablement_store;
+        deps.file_search_job_store = file_search_job_store;
         deps.ca_store = ca_store;
         deps.execution_tracker = execution_tracker;
         deps.plaintext_probe_sink =
@@ -1062,6 +1065,43 @@ TEST_CASE("health_routes: GET /readyz with a null draining pointer degrades "
     // 503 "not ready" rather than 200, but definitely not the draining body.
     CHECK(r->status != 200);
     CHECK(json::parse(r->body)["status"] != "draining");
+}
+
+// ── the file search job store on /readyz and /health ────────────────────
+
+TEST_CASE("health_routes: a null or not-open file_search_job_store fails /readyz and shows on /health",
+          "[server][routes][health_routes][file_search_job]") {
+    SECTION("null") {
+        Harness h;
+        h.wire();
+        auto r = h.sink.Get("/readyz");
+        REQUIRE(r);
+        CHECK(r->status == 503);
+        const auto failed = json::parse(r->body)["failed_stores"].get<std::vector<std::string>>();
+        CHECK(std::find(failed.begin(), failed.end(), "file_search_job_store") != failed.end());
+    }
+    SECTION("wired but not open: listed on both, and /health reads degraded") {
+        // An unparseable DSN gives an invalid pool, so the store never opens and no
+        // Postgres is needed.
+        yuzu::server::pg::PgPool pool{{.conninfo = "this is not a conninfo string"}};
+        FileSearchJobStore store{pool};
+        REQUIRE_FALSE(store.is_open());
+        Harness h;
+        h.session_present = false;
+        h.file_search_job_store = &store;
+        h.wire();
+        const auto ready = h.sink.Get("/readyz");
+        REQUIRE(ready);
+        CHECK(ready->status == 503);
+        const auto failed =
+            json::parse(ready->body)["failed_stores"].get<std::vector<std::string>>();
+        CHECK(std::find(failed.begin(), failed.end(), "file_search_job_store") != failed.end());
+        const auto health = h.sink.Get("/health");
+        REQUIRE(health);
+        const auto body = json::parse(health->body);
+        CHECK(body["status"] == "degraded");
+        CHECK(body["stores"]["file_search_job_store"] == "error");
+    }
 }
 
 // ── ADR-3006: the enablement store on /readyz and /healthz ──────────────

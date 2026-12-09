@@ -3133,6 +3133,10 @@ struct StepResult {
     std::string reason;  // token on failure
     std::string detail;  // sanitized first line of tool output, optional
     bool partial = false; // applied, but not completely (e.g. rules_not_disabled)
+    /// The step failed before the leg's first write attempt, to the host or to its own stored
+    /// keys. Read only by apply_and_verify, which then refuses without a rollback: there is
+    /// nothing to undo, and a removal would take out a containment this apply did not make.
+    bool untouched = false;
     std::vector<std::string> notes;
 
     [[nodiscard]] static StepResult success() {
@@ -3197,7 +3201,8 @@ public:
     [[nodiscard]] virtual std::optional<std::string> preflight(Deadline& dl) = 0;
     /// Make `next` the effective generation. On failure the previously effective
     /// generation must still be in force (an initial apply may leave partial
-    /// state, which the caller removes with remove()). A leg that cannot meet
+    /// state, which the caller removes with remove() unless the result is
+    /// `untouched`). A leg that cannot meet
     /// that after its commit point (the pf anchor load) reports success with
     /// `partial` for an update (`prev_gen != 0`), so the record and the output
     /// describe what is in force. `prev_gen == 0` means only "the driver rolls an
@@ -4192,7 +4197,9 @@ struct ApplyRequest {
 
 /// `quarantine`. Order matters: validate, preflight, probe the target BEFORE
 /// touching anything, write the `applying` record, only then mutate; verify; on
-/// failure of an initial apply remove our own rules and the record.
+/// failure of an initial apply remove our own rules and the record. The one
+/// exception is a result the leg marks `untouched`: the record goes, the host is
+/// left alone.
 [[nodiscard]] inline Outcome apply_and_verify(Env& env, const ApplyRequest& req, Deadline& dl) {
     std::optional<ProbeTarget> target;
     if (!req.probe_target.empty()) {
@@ -4303,6 +4310,19 @@ struct ApplyRequest {
         return env.store.save(t);
     };
     const auto ap = env.leg.apply(st.allow, st.generation, 0, st.os, dl, persist);
+    if (!ap.ok && ap.untouched) {
+        // Nothing was written, so there is nothing to undo, and the host may already be
+        // contained with its record and restore image lost: a rollback would lift containment
+        // this apply did not make (with no image the Windows removal restores the default
+        // policy). Drop only the record written above. No record is handed on, so no trigger
+        // (the time limit's included) is registered.
+        auto r = refused(ap.reason);
+        if (!ap.detail.empty())
+            r.notes.push_back("detail=" + ap.detail);
+        if (!env.store.erase())
+            r.notes.emplace_back("state_not_erased=1");
+        return r;
+    }
     if (!ap.ok)
         return detail::roll_back(env, st, "apply_failed:" + ap.reason, ap.detail, dl, std::move(o));
     detail::add_notes(o, ap.notes);

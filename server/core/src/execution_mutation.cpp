@@ -144,7 +144,7 @@ ExecutionMutationOutcome apply_execution_mutation(const ExecutionMutationPorts& 
     // 5. The effect, then the outcome row. A throwing effect (std::exception or not) leaves its
     //    outcome UNKNOWN (the write may or may not have landed), so it is a `failure` row and a
     //    distinct status that carries no retry hint: it is never reported as the benign
-    //    "store failed, nothing changed" of kStoreFailed.
+    //    retryable "store failed" of kStoreFailed.
     // Built BEFORE the effect: an allocation failure here happens while nothing has changed yet,
     // and the failure row below then needs no allocation of its own.
     const std::string threw_detail = with_context("effect threw; outcome unknown", req.audit_context);

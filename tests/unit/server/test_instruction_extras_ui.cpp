@@ -77,6 +77,30 @@ TEST_CASE("instruction extras ui: the legacy inline dispatcher refuses to run wi
     CHECK(guard < first_fetch); // refused BEFORE any request is built or sent
 }
 
+TEST_CASE("instruction extras ui: the drawer's degraded notice is styled (#3844)",
+          "[ui][instruction_extras]") {
+    const std::string page(kInstructionPageHtml);
+    CHECK(page.find(".exec-detail .empty-state.result-degrade-banner{") != std::string::npos);
+}
+
+TEST_CASE("instruction extras ui: the drawer schedules its final refresh after stopping live "
+          "updates (#3844)",
+          "[ui][instruction_extras]") {
+    // execStopLiveUpdates clears the pending refresh timer, so a refresh scheduled before it
+    // never runs and the drawer keeps the pre-completion figures.
+    const std::string page(kInstructionPageHtml);
+    const auto from = page.find("es.addEventListener('execution-completed'");
+    REQUIRE(from != std::string::npos);
+    const auto to = page.find("es.addEventListener('heartbeat'", from);
+    REQUIRE(to != std::string::npos);
+    const auto handler = page.substr(from, to - from);
+    const std::string stop = "execStopLiveUpdates(execId);";
+    const std::string refresh = "execScheduleDrawerRefresh(drawerEl, execId);";
+    REQUIRE(count_of(handler, stop) == 1);
+    REQUIRE(count_of(handler, refresh) == 1);
+    CHECK(handler.find(stop) < handler.find(refresh));
+}
+
 TEST_CASE("instruction definition detail: secret_params comes from the shared list, and the "
           "export omits it",
           "[ui][instruction_extras][model]") {

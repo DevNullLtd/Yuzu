@@ -83,6 +83,13 @@ struct Config {
     // the plugin's parse_endpoint decides and reports a typed endpoint_refused row.
     std::string container_runtime_endpoint;
 
+    // Outbound destination guard (#8277): one endpoint-wide opt-in that lets the caller-named
+    // sinks (netprobe icmp/tcp, network_actions.ping, wol.check, content_dist.stage,
+    // discovery.scan_subnet) reach a LOOPBACK address. --allow-loopback-destinations /
+    // YUZU_AGENT_ALLOW_LOOPBACK_DESTINATIONS. Default off. It never opens link-local, cloud
+    // metadata, unspecified, multicast or reserved addresses, and is never a per-call parameter.
+    bool allow_loopback_destinations{false};
+
     // Guardian DEX (Digital Experience) — fleet-wide crash recorder (slice 1)
     bool dex_disable{false}; // --dex-disable / YUZU_AGENT_DEX_DISABLE: deploy-time opt-out;
                              // when set, the crash recorder never arms and no crash
@@ -111,10 +118,13 @@ struct Config {
     // File spark periodic path verification (#5719 item 5, #7877 item 48):
     // --spark-file-path-verify-interval SECONDS /
     // YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL, boot-time. The DEFAULT is 5 (verification
-    // ON, every 5 s) and an unset setting changes nothing. 0 = OFF: the File mechanism then
-    // schedules no verification of any kind, so a renamed, moved or replaced watched
-    // directory stays healthy with no fault reported, and a directory that cannot be verified is no
-    // longer faulted. The setting is per agent and covers every File watch on it. Each
+    // ON, every 5 s) and an unset setting changes nothing. Windows only; the File spark is
+    // not enabled in production. 0 switches off the periodic check only; the parent-directory
+    // watch (#7877 F2) has no setting, opens each watched directory's parent at any interval
+    // including 0 (Security-log audit cost unmeasured), and only --spark-disable removes it;
+    // where the parent watch is not armed (more causes than a network share or a parent the
+    // agent may not list) nothing but the periodic check (which needs a directory file id) applies, and a shelter
+    // has only a 300 s re-confirmation. The setting is per agent and covers every File watch on it. Each
     // check re-opens every idle watched directory by path, and on a directory with an auditing
     // SACL an open can write a Security-log event. A value of 1..4 is raised to 5 s; the CLI
     // refuses a negative or a value above 86400 on every OS (also under --spark-disable).
@@ -138,6 +148,15 @@ struct Config {
     // watch whose first name read succeeds also opens the key a second time to confirm its
     // name (derived: one more event, four with Handle Manipulation on). With it OFF there
     // is no second open: only one name read per establishment, on the handle already held.
+    // A positive value ALSO arms the ancestor event chain (#7877 R3 PR-A; not for HKCR watches or
+    // root keys): a name-only change notification on each ancestor of the path that can be
+    // opened and registered (up to K-1 opens for a path of K components) at every establishment,
+    // re-arm, retry, event verification and fire of the watched key, and at the periodic check of
+    // an Ancestor-mode or partial-chain watch, up to one event verification per watch per 5 s
+    // whatever the interval. A rename away and back CAN be noticed through those ancestors; a
+    // partial chain and a spent wait are not covered (docs/user-manual/guaranteed-state.md). The
+    // Security-log cost of those opens on audited keys is not measured, and the chain has no
+    // switch of its own (0 turns it off together with the check).
     // Leave it at 0 where SACLs audit object access. Rollback: unset or 0 and restart the
     // agent, nothing persists. A value of 1..4 is raised to 5 s; the CLI refuses a negative
     // or a value above 86400. Windows only: accepted and ignored on Linux and macOS, where

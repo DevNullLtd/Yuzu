@@ -1,5 +1,6 @@
 #include "directory_sync.hpp"
 
+#include "outbound_http_client.hpp"
 #include "pg/pg_array.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
@@ -509,6 +510,7 @@ DirectorySync::http_get(const std::string& url, const std::string& bearer_token)
     auto path = (slash != std::string::npos) ? u.substr(slash) : "/";
 
     httplib::Client client(scheme + host);
+    harden_outbound_client(client, OutboundBodyCap::Graph);
     client.set_connection_timeout(15);
     client.set_read_timeout(30);
     client.set_write_timeout(30);
@@ -520,6 +522,10 @@ DirectorySync::http_get(const std::string& url, const std::string& bearer_token)
     auto result = client.Get(path, headers);
     if (!result) {
         return std::unexpected("HTTP GET failed: " + httplib::to_string(result.error()));
+    }
+    // Before any use of the body, on every status: this client does not decode.
+    if (!response_is_identity_encoded(*result)) {
+        return std::unexpected("Graph API response has an unsupported Content-Encoding");
     }
     if (result->status != 200) {
         return std::unexpected("Graph API returned HTTP " +
@@ -539,6 +545,9 @@ DirectorySync::http_get(const std::string& url, const std::string& bearer_token)
 
 std::expected<std::string, std::string>
 DirectorySync::acquire_token(const EntraConfig& config) {
+    // Defence in depth for any caller that reaches the token endpoint without sync_entra.
+    if (!is_valid_entra_tenant_id(config.tenant_id))
+        return std::unexpected("tenant_id is not a valid Entra tenant id");
     auto token_url = "https://login.microsoftonline.com/" + config.tenant_id +
                      "/oauth2/v2.0/token";
 
@@ -648,6 +657,7 @@ DirectorySync::acquire_token(const EntraConfig& config) {
     auto p = (slash != std::string::npos) ? u.substr(slash) : "/";
 
     httplib::Client client("https://" + h);
+    harden_outbound_client(client, OutboundBodyCap::Token);
     client.set_connection_timeout(10);
     client.set_read_timeout(15);
     client.set_write_timeout(15);
@@ -660,6 +670,10 @@ DirectorySync::acquire_token(const EntraConfig& config) {
     if (!result) {
         return std::unexpected("token request failed: " +
                                httplib::to_string(result.error()));
+    }
+    // Before any use of the body, on every status: this client does not decode.
+    if (!response_is_identity_encoded(*result)) {
+        return std::unexpected("token endpoint response has an unsupported Content-Encoding");
     }
     if (result->status != 200) {
         return std::unexpected("token endpoint returned " +
@@ -767,6 +781,12 @@ std::expected<DirectorySync::ApplyCounts, std::string>
 DirectorySync::sync_entra(const EntraConfig& config) {
     if (config.tenant_id.empty() || config.client_id.empty() || config.client_secret.empty()) {
         return std::unexpected("Entra config incomplete: tenant_id, client_id, and client_secret required");
+    }
+    // Authoritative shape check, before the re-entrancy guard, the status write and every log
+    // line that names the tenant (a test hook that replaces acquire_token bypasses the check
+    // there). The value is never echoed.
+    if (!is_valid_entra_tenant_id(config.tenant_id)) {
+        return std::unexpected("Entra config invalid: tenant_id is not a valid Entra tenant id");
     }
 
     // ADR-1007: re-entrancy guard, whole-operation scope. A concurrent

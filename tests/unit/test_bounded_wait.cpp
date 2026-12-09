@@ -207,6 +207,12 @@ TEST_CASE("OutstandingCallGuard: releases the ceiling slot when an exception unw
     using yuzu::shared::detail::g_outstanding_bounded_calls;
     using yuzu::shared::detail::OutstandingCallGuard;
 
+    // Start from zero outstanding calls. The counter is shared by every bounded_call_ex in this
+    // image, and a worker an earlier case left behind gives its slot back a moment after that case
+    // returns (e.g. a completed call's worker, or one a case released as it ended). Sampled into
+    // the baseline, that slot could retire between the baseline and the exact checks below and
+    // read as a slot this case never released or never took. The bound is liveness only.
+    REQUIRE(yuzu::test::spin_until([] { return g_outstanding_bounded_calls.load() == 0; }, 10s));
     const int baseline = g_outstanding_bounded_calls.load();
 
     bool threw = false;
@@ -235,6 +241,12 @@ TEST_CASE("OutstandingCallGuard: move-construction transfers ownership so only t
     using yuzu::shared::detail::g_outstanding_bounded_calls;
     using yuzu::shared::detail::OutstandingCallGuard;
 
+    // Start from zero outstanding calls. The counter is shared by every bounded_call_ex in this
+    // image, and a worker an earlier case left behind gives its slot back a moment after that case
+    // returns (e.g. a completed call's worker, or one a case released as it ended). Sampled into
+    // the baseline, that slot could retire between the baseline and the exact checks below and
+    // read as a slot this case never released or never took. The bound is liveness only.
+    REQUIRE(yuzu::test::spin_until([] { return g_outstanding_bounded_calls.load() == 0; }, 10s));
     const int baseline = g_outstanding_bounded_calls.load();
 
     {
@@ -272,7 +284,11 @@ TEST_CASE("bounded_call_ex: a ceiling rejection is reported as Rejected, never a
     }
 
     // Saturate the ceiling from THIS thread, so the next call is rejected
-    // deterministically rather than by racing real work.
+    // deterministically rather than by racing real work. Start from zero: a slot a worker still
+    // held (the completed call's just above releases a moment after its caller returns, or an
+    // earlier case's) would count towards the saturation, and if that worker gave it back before
+    // the call below, the call would get a slot and run (the bound is liveness only).
+    REQUIRE(yuzu::test::spin_until([] { return g_outstanding_bounded_calls.load() == 0; }, 10s));
     std::vector<OutstandingCallGuard> held;
     while (g_outstanding_bounded_calls.load() <= kMaxOutstandingBoundedCalls) {
         auto g = OutstandingCallGuard::try_acquire();

@@ -333,6 +333,14 @@ struct ZeroReach {
     std::string command_id;
     std::string execution_id;
     std::string message;
+    /// Engaged for ZeroReachCause::Denied: the chokepoint's refusal. The renderers take the status,
+    /// the reason token and the retry flag from `zero_reach_denial(denial->reason)`, so a secret
+    /// denial (ADR-3011: an unknown reference is a 400, a failed read a retryable 500) is never
+    /// answered as a permanent permission verdict.
+    std::optional<detail::DispatchDenial> denial;
+    /// The shared remediation of a non-permission-class denial (`describe_dispatch_denial`);
+    /// empty for every other cause, whose message stands alone.
+    std::string remediation;
     std::string definition_id;
     std::string plugin;
     std::string action;

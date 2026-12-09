@@ -655,8 +655,8 @@ duplicate `10`; the one live cross-reference to the old numbering
     tokens, an engine principal holds one):
     `ApiTokenStore::rotate_token`/`confirm_token_rotation`
     (`api_token_store.hpp:397,417`), serialized on the same
-    `pg_advisory_xact_lock(hashtext(principal_id))` the engine arm and the
-    T12 sweep use, enforcing a ≤2-active ceiling **per `rotation_group`**,
+    `pg_advisory_xact_lock(hashtextextended('api_token_store:principal:' || principal_id, 0))`
+    the engine arm and the T12 sweep use, enforcing a ≤2-active ceiling **per `rotation_group`**,
     never per principal. **Shipped:** the store core, `POST
     /api/v1/tokens/{id}/rotate`/`.../confirm` AND the MCP twins
     (`rotate_api_token`/`confirm_api_token_rotation`) (self-service only,

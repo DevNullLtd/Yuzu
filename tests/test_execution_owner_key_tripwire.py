@@ -303,10 +303,28 @@ INERT_OWNER_KEY_HANDLERS = {
     (_SRC + "hardware_routes.cpp", "/api/v1/hardware/sync/([A-Za-z0-9_-]{1,128})"): 1,
     (_SRC + "workflow_routes.cpp", "/fragments/executions/([A-Za-z0-9_-]{1,128})/detail"): 1,
     (_SRC + "workflow_routes.cpp", "/sse/executions/([A-Za-z0-9_-]{1,128})"): 1,
+    # #9163: the ONE owner-admits closure `record_owner_admits_fn`, `execution_owner_key(sess).owns(rec)`,
+    # built once beside `command_dispatch_caller_fn` and injected into every poll surface that binds an
+    # owner (the Echo tree, hardware CI, DEX perf and the device cards): a second inline copy is a second derivation of the
+    # polling side's key, so the count is frozen at one. The handler id is `<anonymous>` (the lambda
+    # has no string literal in its header).
+    (_SRC + "server.cpp", "<anonymous>"): 1,
+    # #9163/#9703: the record-owner stamp, `record_owner_of(execution_owner_key(sess))`, now lives in
+    # `stamp_record_owner` (execution_scope_rules.hpp), the ONE call both sanctioned derivations in
+    # server.cpp (`derive_dispatch_caller`, `derive_live_dispatch_caller`) go through. Frozen at one;
+    # tests/test_record_owner_read_site_lexical.py pins that it is called from nowhere else.
+    (_SRC + "execution_scope_rules.hpp", "<anonymous>"): 1,
 }
-KEY_FRIENDS = frozenset({"execution_owner_key", "confined_list_scope", "owner_only_filter"})
+KEY_FRIENDS = frozenset({"execution_owner_key", "confined_list_scope", "owner_only_filter",
+                         "record_owner_of"})
 
 _PRED_NAMES = ("execution_visible", "admit_confined_mutation")
+# The calls whose direct argument an `execution_owner_key(` may be and still count as INERT (CHECK 6):
+# the two predicates, plus `record_owner_of` (#9163, the record-owner stamp). An empty key yields the
+# empty owner string, which `ExecutionOwnerKey::owns(CommandRecord)` never matches, so the stamp is
+# inert exactly like `.owns(`. `record_owner_of(` itself is pinned to ONE production use by
+# tests/test_record_owner_read_site_lexical.py.
+_INERT_SINK_NAMES = _PRED_NAMES + ("record_owner_of",)
 
 
 # --- the scanner --------------------------------------------------------------------------------
@@ -1001,7 +1019,7 @@ def _inert_owner_key_use(sc: Scanned, idx: int) -> bool:
         elif ch == "(":
             if depth == 0:
                 m = re.search(r"(\w+)\s*$", sc.masked[max(0, k - 40):k])
-                return bool(m and m.group(1) in _PRED_NAMES)
+                return bool(m and m.group(1) in _INERT_SINK_NAMES)
             depth -= 1
         elif ch in ";{}":
             break

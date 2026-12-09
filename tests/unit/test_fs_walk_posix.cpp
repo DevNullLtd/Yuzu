@@ -1,0 +1,1500 @@
+/**
+ * test_fs_walk_posix.cpp -- tests for the shared POSIX leg of the walker seam (agents/shared/fs_walk_posix.hpp:
+ * PosixFs, the mount-table streams, classify_dirent, make_search_leg). Real syscalls against a real
+ * temporary tree only: no process spawn, no sleeps, no live mount table. The races a link-planting
+ * account could win are staged in two explicit steps (list, replace, then the second call), never by
+ * timing.
+ *
+ * The temporary tree is resolved with realpath-equivalent canonicalisation first: the system temp
+ * directory is itself reached through a link on macOS (/var -> /private/var), and a leg that follows
+ * no link would otherwise refuse the test's own root.
+ *
+ * The mount table is driven through read_mountinfo_stream and read_mount_entries_stream with scripted
+ * reads, so a read that fails part-way (EIO after a chunk of local mounts) is exercised through the same
+ * code the live /proc reader runs.
+ *
+ * MUTATION NOTES (each assertion below FAILS if the named wiring is removed):
+ *  - returning what read_mountinfo_stream has accumulated when a read fails (instead of nullopt) fails
+ *    the part-way-failure cases: a caller would plan against a table missing the network mounts.
+ *  - dropping the total-size guard in read_mountinfo_stream (or checking it with >= instead of >) fails the
+ *    boundary case: a table of exactly max_total passes, one byte more is nullopt, never the part read.
+ *  - length-checking only the unfinished tail of the stream (not each completed line) fails the
+ *    over-limit-line case whose newline arrives in the same read as its last bytes.
+ *  - opening a directory by its joined path instead of hop by hop fails the intermediate-link cases
+ *    (the link is followed and the secret under its target is listed / opened).
+ *  - dropping the network-mount check from classify_dirent() or from the hop loop fails the `log` assertions
+ *    (the mount point is stat'ed or opened) and the typed-network_mount assertions.
+ *  - replacing the descriptor compare in unchanged() with nothing fails the append and time cases.
+ *  - the spare slot: a deep hop that hands back the wrong handle fails the names of the deep-path case; a
+ *    stack that grows past kMaxPositionDepth + 1 descriptors, or a leg that leaks one, fails its counts.
+ */
+#if !defined(_WIN32)
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "test_helpers.hpp"
+
+#include <file_search_position.hpp>
+#include <fs_walk.hpp>
+#include <fs_walk_posix.hpp>
+#include <network_fstype.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <type_traits>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+using namespace yuzu::shared::fs_walk;
+namespace fs_read = yuzu::shared::fs_read;
+namespace fsr = yuzu::shared::file_search;
+using namespace std::chrono_literals;
+using Type = DirEntry::Type;
+
+namespace {
+
+void write_file(const fs::path& p, const std::string& body) {
+    std::ofstream f(p, std::ios::binary);
+    f << body;
+}
+
+struct Tree {
+    yuzu::test::TempDir tmp{"yuzu_test_cfp_"};
+    fs::path root; // canonical: no component of it is a link
+
+    Tree() {
+        REQUIRE(fs::create_directory(tmp.path));
+        root = fs::canonical(tmp.path);
+    }
+};
+
+[[nodiscard]] std::map<std::string, Type> by_name(const ListResult& r) {
+    std::map<std::string, Type> m;
+    for (const auto& e : r.entries)
+        m[e.name] = e.type;
+    return m;
+}
+
+[[nodiscard]] FsOps plain_ops() {
+    return make_fs_ops(std::vector<std::string>{});
+}
+
+constexpr std::size_t kMiB = 1024 * 1024;
+const std::string kLocalMount = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
+const std::string kNfsMount = "40 22 0:40 / /opt/share rw,relatime shared:5 - nfs4 srv:/x rw\n";
+
+// A mount table served in reads of at most `slice` bytes, then end of table (err == 0) or a failed
+// read with errno = err.
+[[nodiscard]] ReadChunk serve(std::string table, std::size_t slice, int err = 0) {
+    return [table = std::move(table), pos = std::size_t{0}, slice, err](char* buf, std::size_t len) mutable -> ssize_t {
+        if (pos >= table.size()) {
+            if (err == 0)
+                return 0;
+            errno = err;
+            return -1;
+        }
+        const std::size_t n = std::min({slice, len, table.size() - pos});
+        std::memcpy(buf, table.data() + pos, n);
+        pos += n;
+        return static_cast<ssize_t>(n);
+    };
+}
+
+struct Fd {
+    int fd;
+    explicit Fd(const fs::path& dir) : fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY)) {}
+    ~Fd() {
+        if (fd >= 0)
+            ::close(fd);
+    }
+    Fd(const Fd&) = delete;
+    Fd& operator=(const Fd&) = delete;
+};
+
+[[nodiscard]] struct dirent entry(const char* name, unsigned char d_type) {
+    struct dirent e {};
+    std::strncpy(e.d_name, name, sizeof e.d_name - 1);
+    e.d_type = d_type;
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("component_legs: read_mountinfo_stream finds the network mounts however the table is cut into reads",
+          "[runtime][component_inventory][legs]") {
+    const std::string table = kLocalMount + kNfsMount;
+    const std::vector<std::string> want{"/opt/share"};
+    CHECK(read_mountinfo_stream(serve(table, 4096)) == want);
+    // A line split across reads, one byte at a time.
+    CHECK(read_mountinfo_stream(serve(table, 1)) == want);
+    // No trailing newline on the last line.
+    CHECK(read_mountinfo_stream(serve(kLocalMount + kNfsMount.substr(0, kNfsMount.size() - 1), 7)) == want);
+    // Only local mounts: readable, and nothing to guard.
+    const auto local = read_mountinfo_stream(serve(kLocalMount, 4096));
+    REQUIRE(local.has_value());
+    CHECK(local->empty());
+
+    // An interrupted read is retried, not a failure.
+    auto inner = serve(table, 4096);
+    bool interrupted = false;
+    const auto eintr_once = [&](char* buf, std::size_t len) -> ssize_t {
+        if (!interrupted) {
+            interrupted = true;
+            errno = EINTR;
+            return -1;
+        }
+        return inner(buf, len);
+    };
+    CHECK(read_mountinfo_stream(eintr_once) == want);
+}
+
+TEST_CASE("component_legs: a mount table that fails part-way is unreadable, never the part read so far",
+          "[runtime][component_inventory][legs]") {
+    // MUTATION: returning the accumulated vector on a failed read hands back a table missing the
+    // network mounts that follow, and the scan would walk into them.
+    SECTION("a chunk of local mounts, then EIO, with an NFS mount still unread") {
+        CHECK_FALSE(read_mountinfo_stream(serve(kLocalMount, 4096, EIO)).has_value());
+    }
+    SECTION("a chunk that already named a network mount, then EIO") {
+        CHECK_FALSE(read_mountinfo_stream(serve(kNfsMount + kLocalMount, 4096, EIO)).has_value());
+    }
+    SECTION("a failure on the very first read") {
+        CHECK_FALSE(read_mountinfo_stream(serve("", 4096, EIO)).has_value());
+    }
+}
+
+TEST_CASE("component_legs: a mount-table line over 1 MiB is a failure however it arrives",
+          "[runtime][component_inventory][legs]") {
+    // MUTATION: checking only the unfinished tail accepts the second case (the newline arrives in the
+    // same read as the last bytes, so the line is complete before any tail check sees it).
+    SECTION("exactly 1 MiB is accepted, and a mount after it is still read") {
+        const auto got = read_mountinfo_stream(serve(std::string(kMiB, 'x') + "\n" + kNfsMount, 64 * 1024));
+        REQUIRE(got.has_value());
+        CHECK(*got == std::vector<std::string>{"/opt/share"});
+    }
+    SECTION("1 MiB + 1 completed by a short final read") {
+        CHECK_FALSE(read_mountinfo_stream(serve(std::string(kMiB + 1, 'x') + "\n", 64 * 1024)).has_value());
+    }
+    SECTION("1 MiB + 1 completed in the middle of a read that carries further lines") {
+        CHECK_FALSE(
+            read_mountinfo_stream(serve(std::string(kMiB + 1, 'x') + "\n" + kLocalMount, 64 * 1024)).has_value());
+    }
+    SECTION("1 MiB + 1 with no newline at all") {
+        CHECK_FALSE(read_mountinfo_stream(serve(std::string(kMiB + 1, 'x'), 64 * 1024)).has_value());
+    }
+}
+
+TEST_CASE("component_legs: a mount table past the total ceiling is a failure, never the part read so far",
+          "[runtime][component_inventory][legs]") {
+    // The ceiling is a defaulted parameter so the boundary is tested at the table's own size.
+    const std::string table = kNfsMount + kLocalMount;
+    // The NFS line is parsed before the last read, so a nullopt here also proves the part read so far
+    // is never returned.
+    const auto at = read_mountinfo_stream(serve(table, 7), table.size());
+    REQUIRE(at.has_value());
+    CHECK(*at == std::vector<std::string>{"/opt/share"});
+    CHECK_FALSE(read_mountinfo_stream(serve(table, 7), table.size() - 1).has_value());
+}
+
+TEST_CASE("component_fs_posix: list types every entry from d_type", "[runtime][component_inventory][fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "d" / "sub"));
+    write_file(t.root / "d" / "a.jar", "a");
+    fs::create_directory_symlink(t.root / "d" / "sub", t.root / "d" / "dir_link");
+    fs::create_symlink(t.root / "d" / "a.jar", t.root / "d" / "file_link");
+    REQUIRE(::mkfifo((t.root / "d" / "pipe").c_str(), 0600) == 0);
+
+    const auto ops = plain_ops();
+    const auto r = ops.list((t.root / "d").string(), 100);
+    CHECK_FALSE(r.error);
+    CHECK_FALSE(r.truncated);
+    CHECK(by_name(r) == std::map<std::string, Type>{{"a.jar", Type::file},
+                                                    {"sub", Type::dir},
+                                                    {"dir_link", Type::link},
+                                                    {"file_link", Type::link},
+                                                    {"pipe", Type::other}});
+
+    // The cap cuts the listing and says so.
+    const auto cut = ops.list((t.root / "d").string(), 2);
+    CHECK_FALSE(cut.error);
+    CHECK(cut.entries.size() == 2);
+    CHECK(cut.truncated);
+}
+
+TEST_CASE("component_fs_posix: list returns entries sorted by name", "[runtime][component_inventory][fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "d"));
+    for (const char* n :
+         {"m.jar", "c.jar", "x.jar", "a.jar", "t.jar", "f.jar", "z.jar", "b.jar", "q.jar", "h.jar", "k.jar"})
+        write_file(t.root / "d" / n, "x");
+
+    const auto r = plain_ops().list((t.root / "d").string(), 100);
+    CHECK_FALSE(r.error);
+    CHECK(r.entries.size() == 11);
+    // MUTATION: without the sort in the listing this fails wherever readdir is not name-ordered (APFS),
+    // and the scan-wide caps would cut different rows on the same tree.
+    CHECK(std::ranges::is_sorted(r.entries, {}, &DirEntry::name));
+}
+
+TEST_CASE("component_fs_posix: list refuses a path that is missing, relative or holds a NUL",
+          "[runtime][component_inventory][fs_posix]") {
+    Tree t;
+    const auto ops = plain_ops();
+    CHECK(ops.list((t.root / "nope").string(), 100).error);
+    CHECK(ops.list("relative/path", 100).error);
+    CHECK(ops.list(std::string("/tmp\0junk", 9), 100).error);
+    CHECK(ops.list("", 100).error);
+    CHECK_FALSE(ops.open_file("relative.jar").has_value());
+    CHECK_FALSE(ops.open_file(std::string("/tmp/a\0b.jar", 12)).has_value());
+    CHECK_FALSE(ops.open_file((t.root / "nope.jar").string()).has_value());
+}
+
+TEST_CASE("component_fs_posix: a directory swapped for a link after its listing is refused",
+          "[runtime][component_inventory][fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "app" / "sub"));
+    REQUIRE(fs::create_directories(t.root / "app" / "inner"));
+    REQUIRE(fs::create_directories(t.root / "elsewhere"));
+    write_file(t.root / "elsewhere" / "secret.jar", "S");
+    write_file(t.root / "app" / "inner" / "kept.jar", "K");
+
+    const auto ops = plain_ops();
+    const auto app = (t.root / "app").string();
+
+    // Step 1: the listing says `sub` is a directory.
+    CHECK(by_name(ops.list(app, 100)).at("sub") == Type::dir);
+
+    // Step 2: the directory is replaced by a link to somewhere else, then listed itself.
+    fs::remove_all(t.root / "app" / "sub");
+    fs::create_directory_symlink(t.root / "elsewhere", t.root / "app" / "sub");
+    const auto swapped = ops.list((t.root / "app" / "sub").string(), 100);
+    CHECK(swapped.error);
+    CHECK(swapped.entries.empty()); // nothing under the link's target
+
+    // A link ABOVE the directory is refused too, at an intermediate component.
+    fs::create_directory_symlink(t.root / "app", t.root / "app_link");
+    const auto via_link = ops.list((t.root / "app_link" / "inner").string(), 100);
+    CHECK(via_link.error);
+    CHECK(via_link.entries.empty());
+    CHECK(ops.list((t.root / "app_link").string(), 100).error); // and at the leaf
+    // Control: the real path still lists.
+    CHECK(by_name(ops.list((t.root / "app" / "inner").string(), 100)).at("kept.jar") == Type::file);
+}
+
+TEST_CASE("component_fs_posix: a file swapped for a link after its listing is not opened",
+          "[runtime][component_inventory][fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "app"));
+    write_file(t.root / "app" / "a.jar", "AAAA");
+    write_file(t.root / "other.jar", "BBBB");
+    fs::create_directory(t.root / "app" / "dir.jar");
+    REQUIRE(::mkfifo((t.root / "app" / "pipe.jar").c_str(), 0600) == 0);
+
+    const auto ops = plain_ops();
+    const auto path = (t.root / "app" / "a.jar").string();
+
+    // Step 1: the listing says `a.jar` is a file, and it opens.
+    CHECK(by_name(ops.list((t.root / "app").string(), 100)).at("a.jar") == Type::file);
+    CHECK(ops.open_file(path).has_value());
+
+    // Step 2: the file is replaced by a link to another file, then opened.
+    fs::remove(t.root / "app" / "a.jar");
+    fs::create_symlink(t.root / "other.jar", t.root / "app" / "a.jar");
+    CHECK_FALSE(ops.open_file(path).has_value());
+
+    // A link above the file is refused, and so are a directory and a FIFO (which must not hang).
+    fs::create_directory_symlink(t.root / "app", t.root / "app_link");
+    CHECK_FALSE(ops.open_file((t.root / "app_link" / "dir.jar").string()).has_value());
+    CHECK_FALSE(ops.open_file((t.root / "app" / "dir.jar").string()).has_value());
+    CHECK_FALSE(ops.open_file((t.root / "app" / "pipe.jar").string()).has_value());
+    // Control: a plain file opens.
+    CHECK(ops.open_file((t.root / "other.jar").string()).has_value());
+}
+
+TEST_CASE("component_fs_posix: read_at serves ranges from one descriptor", "[runtime][component_inventory][fs_posix]") {
+    Tree t;
+    std::string body(40000, '\0');
+    for (std::size_t i = 0; i < body.size(); ++i)
+        body[i] = static_cast<char>('a' + (i * 7) % 26);
+    const auto path = (t.root / "big.bin").string();
+    write_file(path, body);
+
+    const auto ops = plain_ops();
+    auto v = ops.open_file(path);
+    REQUIRE(v.has_value());
+    CHECK(v->size == 40000);
+    CHECK(v->mtime > 0);
+
+    const auto read = [&](std::uint64_t off, std::size_t len) { return v->read_at(off, len); };
+    // A file larger than 16 KiB can have its first 16 KiB read.
+    REQUIRE(read(0, 16384).has_value());
+    CHECK(*read(0, 16384) == body.substr(0, 16384));
+    // A middle range, the tail, and a short read at end of file.
+    CHECK(*read(12345, 678) == body.substr(12345, 678));
+    CHECK(*read(39000, 1000) == body.substr(39000));
+    CHECK(*read(39990, 100) == body.substr(39990)); // 10 bytes, not 100
+    CHECK(read(39990, 100)->size() == 10);
+    // At and past the end: empty, not an error.
+    REQUIRE(read(40000, 10).has_value());
+    CHECK(read(40000, 10)->empty());
+    CHECK(read(50000, 10)->empty());
+    CHECK(read(0, 0)->empty());
+    // An oversized request or an offset no file offset can hold is refused, never cut short: a short
+    // answer means end of file to the caller.
+    CHECK_FALSE(read(0, 16u * 1024 * 1024 + 1).has_value());
+    CHECK_FALSE(read(UINT64_MAX, 1).has_value());
+    CHECK(read(0, 16u * 1024 * 1024)->size() == 40000);
+
+    // The view reads the descriptor it opened: replacing the name afterwards changes nothing.
+    write_file(t.root / "decoy.bin", std::string(40000, 'D'));
+    fs::remove(path);
+    fs::create_symlink(t.root / "decoy.bin", path);
+    CHECK(*read(0, 4) == body.substr(0, 4));
+}
+
+TEST_CASE("component_fs_posix: unchanged() detects an in-place change of size or time",
+          "[runtime][component_inventory][fs_posix]") {
+    Tree t;
+    const auto grown = (t.root / "grown.bin").string();
+    const auto touched = (t.root / "touched.bin").string();
+    write_file(grown, std::string(100, 'x'));
+    write_file(touched, std::string(100, 'x'));
+
+    const auto ops = plain_ops();
+    auto g = ops.open_file(grown);
+    auto m = ops.open_file(touched);
+    REQUIRE(g.has_value());
+    REQUIRE(m.has_value());
+    CHECK(g->unchanged());
+    CHECK(m->unchanged());
+
+    {
+        std::ofstream f(grown, std::ios::binary | std::ios::app);
+        f << "tail";
+    }
+    CHECK_FALSE(g->unchanged()); // size changed
+
+    fs::last_write_time(touched, fs::last_write_time(touched) + 10s);
+    CHECK(fs::file_size(touched) == 100);
+    CHECK_FALSE(m->unchanged()); // same size, new time
+}
+
+TEST_CASE("component_fs_posix: a network mount point is typed from its path and never stat'ed or opened",
+          "[runtime][component_inventory][fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "mnt"));
+    REQUIRE(fs::create_directories(t.root / "plain"));
+    write_file(t.root / "mnt" / "z.jar", "Z");
+    write_file(t.root / "x.jar", "X");
+    const auto mnt = (t.root / "mnt").string();
+
+    const std::vector<std::string> mounts{mnt};
+    std::vector<std::string> log;
+    const auto ops = make_fs_ops(mounts, [&log](const std::string& p) { log.push_back(p); });
+
+    const auto touched_mount = [&] {
+        return std::ranges::any_of(log, [&](const std::string& p) { return p == mnt || p.starts_with(mnt + "/"); });
+    };
+
+    const auto listing = ops.list(t.root.string(), 100);
+    CHECK_FALSE(listing.error);
+    CHECK(by_name(listing) ==
+          std::map<std::string, Type>{{"mnt", Type::network_mount}, {"plain", Type::dir}, {"x.jar", Type::file}});
+    CHECK_FALSE(touched_mount());
+    // The seam is live: the listed directory's own hops were recorded.
+    CHECK(std::ranges::find(log, t.root.string()) != log.end());
+
+    // Asking to enter it directly is refused without a syscall for any path through it.
+    CHECK(ops.list(mnt, 100).error);
+    CHECK_FALSE(ops.open_file(mnt).has_value());
+    CHECK_FALSE(ops.open_file(mnt + "/z.jar").has_value());
+    CHECK_FALSE(touched_mount());
+
+    // Control: a file beside it opens and is recorded.
+    CHECK(ops.open_file((t.root / "x.jar").string()).has_value());
+    CHECK(std::ranges::find(log, (t.root / "x.jar").string()) != log.end());
+    CHECK_FALSE(touched_mount());
+}
+
+TEST_CASE("component_fs_posix: classify_dirent never stats a network mount, whatever d_type says",
+          "[runtime][component_inventory][fs_posix]") {
+    // MUTATION: moving the mount check below the DT_UNKNOWN fstatat fails the first two checks (the
+    // mount point is stat'ed, which can block on a dead server or trigger an automount).
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "mnt"));
+    const Fd dir{t.root};
+    REQUIRE(dir.fd >= 0);
+    const std::unordered_set<std::string> mounts{(t.root / "mnt").string()};
+    std::vector<std::string> log;
+    const AccessLog on_access = [&log](const std::string& p) { log.push_back(p); };
+    const auto root = t.root.string();
+
+    CHECK(classify_dirent(dir.fd, root, entry("mnt", DT_UNKNOWN), mounts, on_access) == Type::network_mount);
+    CHECK(classify_dirent(dir.fd, root, entry("mnt", DT_DIR), mounts, on_access) == Type::network_mount);
+    CHECK(classify_dirent(dir.fd, root, entry("mnt", DT_LNK), mounts, on_access) == Type::network_mount);
+    CHECK(log.empty()); // nothing stat'ed or recorded
+}
+
+TEST_CASE("component_fs_posix: classify_dirent resolves DT_UNKNOWN with a no-follow stat",
+          "[runtime][component_inventory][fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "d"));
+    write_file(t.root / "f.jar", "x");
+    fs::create_directory_symlink(t.root / "d", t.root / "lnk");
+    REQUIRE(::mkfifo((t.root / "pipe").c_str(), 0600) == 0);
+    const Fd dir{t.root};
+    REQUIRE(dir.fd >= 0);
+    const std::unordered_set<std::string> none;
+    std::vector<std::string> log;
+    const AccessLog on_access = [&log](const std::string& p) { log.push_back(p); };
+    const auto root = t.root.string();
+    const auto type_of = [&](const char* name) {
+        return classify_dirent(dir.fd, root, entry(name, DT_UNKNOWN), none, on_access);
+    };
+
+    CHECK(type_of("d") == Type::dir);
+    CHECK(type_of("f.jar") == Type::file);
+    CHECK(type_of("lnk") == Type::link); // not followed: a link to a directory is still a link
+    CHECK(type_of("pipe") == Type::other);
+    CHECK(std::ranges::find(log, (t.root / "d").string()) != log.end()); // the seam saw the stat
+
+    // An entry that vanished between readdir and the stat is `other`, not a failed listing.
+    CHECK(type_of("gone") == Type::other);
+
+    // Any other failure to learn the type fails the listing: here a descriptor that is not open.
+    CHECK_FALSE(classify_dirent(-1, root, entry("d", DT_UNKNOWN), none, on_access).has_value());
+}
+
+// ---- the on-demand file search leg ----
+
+namespace {
+
+using shared_mount = yuzu::shared::MountEntry;
+
+[[nodiscard]] std::uint64_t device_of(const struct stat& st) {
+    return static_cast<std::uint64_t>(static_cast<std::make_unsigned_t<decltype(st.st_dev)>>(st.st_dev));
+}
+
+[[nodiscard]] SearchLeg search_leg(std::vector<std::string> prune = {}, AccessLog log = {}, SearchHooks hooks = {},
+                                   ReadDirFn read_dir = {}) {
+    return make_search_leg(std::move(prune), std::move(log), std::move(hooks), std::move(read_dir));
+}
+
+// Restores a directory's permissions so the temporary tree can be removed.
+struct ModeGuard {
+    fs::path p;
+    ~ModeGuard() { ::chmod(p.c_str(), 0700); }
+};
+
+[[nodiscard]] bool equal_entry(const shared_mount& a, const shared_mount& b) {
+    return a.mount_point == b.mount_point && a.root == b.root && a.fstype == b.fstype && a.source == b.source &&
+           a.dev_major == b.dev_major && a.dev_minor == b.dev_minor;
+}
+
+} // namespace
+
+TEST_CASE("component_fs_posix: list fills the device and inode of the directory and the inode of every entry",
+          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "d" / "sub"));
+    write_file(t.root / "d" / "a.jar", "a");
+    fs::create_symlink(t.root / "d" / "a.jar", t.root / "d" / "lnk");
+
+    const std::string dir = (t.root / "d").string();
+    const auto r = plain_ops().list(dir, 100);
+    REQUIRE_FALSE(r.error);
+    struct stat st {};
+    REQUIRE(::stat(dir.c_str(), &st) == 0);
+    CHECK(r.dev != 0);
+    CHECK(r.dev == device_of(st));
+    CHECK(r.file_id == static_cast<std::uint64_t>(st.st_ino));
+    REQUIRE(r.entries.size() == 3);
+    for (const auto& e : r.entries) {
+        struct stat es {};
+        REQUIRE(::lstat((t.root / "d" / e.name).c_str(), &es) == 0);
+        CHECK(e.file_id != 0);
+        CHECK(e.file_id == static_cast<std::uint64_t>(es.st_ino));
+    }
+    // a directory that cannot be reached has no identity and no pretence of one
+    const auto missing = plain_ops().list((t.root / "nope").string(), 100);
+    CHECK(missing.error);
+    CHECK(missing.dev == 0);
+    CHECK(missing.file_id == 0);
+}
+
+TEST_CASE("fs_walk_posix: a listing reports the owner of the listed directory, whole or paged, and none for a failed one",
+          "[fs_walk][fs_posix]") {
+    // a real directory: the only proof that the uid of the opened directory's own fstat reaches the listing
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "d"));
+    write_file(t.root / "d" / "a.txt", "a");
+    write_file(t.root / "d" / "b.txt", "b");
+    const std::string dir = (t.root / "d").string();
+    struct stat st {};
+    REQUIRE(::stat(dir.c_str(), &st) == 0);
+    const auto whole = plain_ops().list(dir, 100);
+    REQUIRE_FALSE(whole.error);
+    CHECK(whole.owner == static_cast<std::uint64_t>(st.st_uid));
+    CHECK(whole.owner == static_cast<std::uint64_t>(::geteuid())); // the test made the directory
+    const auto page = plain_ops().list_page(dir, {}, 100, {});
+    REQUIRE_FALSE(page.error);
+    CHECK(page.owner == whole.owner);
+    // a directory that cannot be listed has no owner, and a cut listing still has one
+    CHECK_FALSE(plain_ops().list((t.root / "nope").string(), 100).owner.has_value());
+    const auto cut = plain_ops().list(dir, 1);
+    CHECK(cut.truncated);
+    CHECK(cut.owner == whole.owner);
+}
+
+TEST_CASE("component_fs_posix: a directory the account may not open is a permission_denied listing",
+          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+    if (::geteuid() == 0) {
+        WARN("running as root: a mode 000 directory is still readable, the refusal cannot be staged here");
+        return;
+    }
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "locked"));
+    REQUIRE(fs::create_directories(t.root / "open"));
+    const ModeGuard guard{t.root / "locked"};
+    REQUIRE(::chmod((t.root / "locked").c_str(), 0000) == 0);
+
+    const auto denied = plain_ops().list((t.root / "locked").string(), 100);
+    CHECK(denied.error);
+    CHECK(denied.cause == ListError::permission_denied);
+    const auto gone = plain_ops().list((t.root / "nope").string(), 100);
+    CHECK(gone.error);
+    CHECK(gone.cause == ListError::unreadable); // missing is not a refusal
+    CHECK_FALSE(plain_ops().list((t.root / "open").string(), 100).error);
+    CHECK(plain_ops().list((t.root / "open").string(), 100).cause == ListError::none);
+}
+
+TEST_CASE("component_fs_posix: with the descriptor stack on, sibling and child listings open only the missing components",
+          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "a" / "b" / "c"));
+    REQUIRE(fs::create_directories(t.root / "a" / "b" / "d"));
+    REQUIRE(fs::create_directories(t.root / "a" / "e"));
+    write_file(t.root / "a" / "b" / "x.jar", "x");
+    write_file(t.root / "a" / "b" / "c" / "y.jar", "y");
+    const auto p = [&](const char* rel) { return (t.root / rel).string(); };
+
+    std::vector<std::string> log;
+    const auto leg = search_leg({}, [&log](const std::string& s) { log.push_back(s); });
+    const auto plain = plain_ops();
+
+    const auto same_as_plain = [&](const std::string& dir) {
+        const auto a = leg.ops.list(dir, 100);
+        const auto b = plain.list(dir, 100);
+        CHECK_FALSE(a.error);
+        CHECK(by_name(a) == by_name(b));
+        CHECK(a.dev == b.dev);
+        CHECK(a.file_id == b.file_id);
+        return a;
+    };
+
+    same_as_plain(p("a/b"));
+    CHECK(std::ranges::find(log, "/") != log.end()); // the first listing opened every hop
+    CHECK(std::ranges::find(log, p("a/b")) != log.end());
+    log.clear();
+
+    same_as_plain(p("a/b/c")); // a child: one hop
+    CHECK(log == std::vector<std::string>{p("a/b/c")});
+    log.clear();
+    same_as_plain(p("a/b/d")); // a sibling: the old leaf is dropped, one hop opened
+    CHECK(log == std::vector<std::string>{p("a/b/d")});
+    log.clear();
+    const auto again = same_as_plain(p("a/b")); // an ancestor: nothing is opened, the stream is read from its start
+    CHECK(log.empty());
+    CHECK(by_name(again).count("x.jar") == 1);
+    same_as_plain(p("a/e")); // an uncle: one hop
+    CHECK(log == std::vector<std::string>{p("a/e")});
+    log.clear();
+    same_as_plain(p("a/b/c")); // back down: a/b is gone from the stack, so a/b and a/b/c are opened again
+    CHECK(log == (std::vector<std::string>{p("a/b"), p("a/b/c")}));
+}
+
+TEST_CASE("component_fs_posix: with the stack on, a directory swapped for a link after its parent was cached is refused",
+          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "app" / "sub"));
+    REQUIRE(fs::create_directories(t.root / "app" / "inner"));
+    REQUIRE(fs::create_directories(t.root / "elsewhere"));
+    write_file(t.root / "elsewhere" / "secret.jar", "S");
+    write_file(t.root / "app" / "inner" / "kept.jar", "K");
+    const auto leg = search_leg();
+    const auto app = (t.root / "app").string();
+
+    CHECK(by_name(leg.ops.list(app, 100)).at("sub") == Type::dir); // `app` is now held
+
+    fs::remove_all(t.root / "app" / "sub");
+    fs::create_directory_symlink(t.root / "elsewhere", t.root / "app" / "sub");
+    const auto swapped = leg.ops.list((t.root / "app" / "sub").string(), 100);
+    CHECK(swapped.error);
+    CHECK(swapped.entries.empty()); // nothing under the link's target
+    CHECK(leg.root_state((t.root / "app" / "sub").string()) == RootState::is_link);
+
+    // the failure left the stack sound: the real sibling still lists, a link above is refused
+    CHECK(by_name(leg.ops.list((t.root / "app" / "inner").string(), 100)).at("kept.jar") == Type::file);
+    fs::create_directory_symlink(t.root / "app", t.root / "app_link");
+    CHECK(leg.ops.list((t.root / "app_link" / "inner").string(), 100).error);
+}
+
+namespace {
+
+// The descriptors this process holds, counted through /dev/fd (the iterator's own descriptor is in every count, so
+// a difference of two counts is exact).
+[[nodiscard]] std::size_t open_fd_count() {
+    std::error_code ec;
+    std::size_t n = 0;
+    for (const auto& e : fs::directory_iterator("/dev/fd", ec)) {
+        (void)e;
+        ++n;
+    }
+    return n;
+}
+
+[[nodiscard]] std::vector<std::string> listed_names(const SearchLeg& leg, const fs::path& dir) {
+    const auto r = leg.ops.list(dir.string(), 1000);
+    CHECK_FALSE(r.error);
+    std::vector<std::string> names;
+    for (const auto& e : r.entries)
+        names.push_back(e.name);
+    std::ranges::sort(names);
+    return names;
+}
+
+} // namespace
+
+TEST_CASE("component_fs_posix: with the stack on, a path deeper than the held stack still lists the right directories "
+          "and holds a bounded number of descriptors",
+          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+    // The stack holds kMaxPositionDepth directories (the root and the first components of the path); every
+    // deeper hop rolls through ONE spare slot, so the leg holds at most kMaxPositionDepth + 1 descriptors.
+    // The spare branch hands back a different handle than the stack top: a regression there is a wrong
+    // listing presented as the right one, which only the names can show.
+    constexpr std::size_t kStack = yuzu::shared::file_search::kMaxPositionDepth;
+    Tree t;
+    const std::size_t root_depth = static_cast<std::size_t>(std::ranges::count(t.root.string(), '/'));
+    REQUIRE(root_depth + 2 < kStack);
+    const std::size_t leaf_depth = kStack + 6 - root_depth;     // total depth kStack + 6: the last 7 hops use the spare
+    const std::size_t capped_depth = kStack - 1 - root_depth;   // total depth kStack - 1: the deepest directory held
+    const auto dir_at = [&](std::size_t depth) {
+        fs::path p = t.root;
+        for (std::size_t i = 1; i <= depth; ++i)
+            p /= "d" + std::to_string(i);
+        return p;
+    };
+    REQUIRE(fs::create_directories(dir_at(leaf_depth)));
+    write_file(dir_at(leaf_depth) / "leaf.txt", "L");
+    write_file(dir_at(leaf_depth - 1) / "mid.txt", "M");
+    write_file(dir_at(capped_depth) / "cap.txt", "C");
+    const auto child_of = [](std::size_t depth) { return "d" + std::to_string(depth + 1); };
+    using Names = std::vector<std::string>;
+
+    const std::size_t before = open_fd_count();
+    {
+        const auto leg = search_leg();
+        CHECK(listed_names(leg, dir_at(leaf_depth)) == Names{"leaf.txt"});
+        const std::size_t held = open_fd_count() - before;
+        CHECK(held > 0);
+        CHECK(held <= kStack + 1);
+        CHECK(listed_names(leg, dir_at(leaf_depth - 1)) == Names{child_of(leaf_depth - 1), "mid.txt"});
+        CHECK(listed_names(leg, dir_at(capped_depth)) == Names{"cap.txt", child_of(capped_depth)});
+        CHECK(listed_names(leg, dir_at(leaf_depth)) == Names{"leaf.txt"}); // back down through the spare
+        CHECK(open_fd_count() - before <= kStack + 1);
+    }
+    CHECK(open_fd_count() == before); // destroying the leg closes everything it held
+}
+
+TEST_CASE("component_fs_posix: a pruned mount point is never passed to stat or open, never listed, and costs no gap",
+          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "mnt"));
+    REQUIRE(fs::create_directories(t.root / "plain"));
+    write_file(t.root / "mnt" / "z.jar", "Z");
+    write_file(t.root / "x.jar", "X");
+    write_file(t.root / "plain" / "p.jar", "P");
+    const std::string mnt = (t.root / "mnt").string();
+
+    std::vector<std::string> log;
+    const auto leg = search_leg({mnt}, [&log](const std::string& s) { log.push_back(s); });
+    const auto touched = [&] {
+        return std::ranges::any_of(log, [&](const std::string& p) { return p == mnt || p.starts_with(mnt + "/"); });
+    };
+
+    // the listing does not name it
+    CHECK(by_name(leg.ops.list(t.root.string(), 100)) ==
+          std::map<std::string, Type>{{"plain", Type::dir}, {"x.jar", Type::file}});
+    CHECK_FALSE(touched());
+
+    // and a walk over the leg sees neither the mount point nor anything below it, counts it nowhere
+    std::vector<std::string> visits;
+    const auto res = walk_ordered(t.root.string(), {}, WalkLimits{}, leg.ops, std::chrono::steady_clock::now() + 1h,
+                                  [&visits](const std::string& d, const DirEntry& e, std::uint64_t) {
+                                      visits.push_back(walk_detail::join(d, e.name));
+                                      return true;
+                                  });
+    CHECK(res.stop == Stop::complete);
+    CHECK(res.stats.mounts_skipped == 0);
+    CHECK(res.gaps.empty());
+    CHECK(visits == (std::vector<std::string>{(t.root / "plain").string(), (t.root / "plain" / "p.jar").string(),
+                                              (t.root / "x.jar").string()}));
+    CHECK_FALSE(touched());
+
+    // asking for it directly is refused without a syscall for any path through it
+    CHECK(leg.ops.list(mnt, 100).error);
+    CHECK_FALSE(leg.facts(mnt, "z.jar").opened);
+    CHECK_FALSE(leg.facts(t.root.string(), "mnt").opened);
+    CHECK(leg.root_state(mnt + "/anything") != RootState::ok);
+    CHECK_FALSE(touched());
+
+    // the leg never opens a file through FsOps
+    CHECK_FALSE(leg.ops.open_file((t.root / "x.jar").string()).has_value());
+}
+
+TEST_CASE("component_fs_posix: a root whose ancestor is a mount point is acquired when the prune set holds only descendants",
+          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "mnt" / "inner" / "deep"));
+    write_file(t.root / "mnt" / "inner" / "f.jar", "F");
+    const std::string mnt = (t.root / "mnt").string();
+    const std::string inner = (t.root / "mnt" / "inner").string();
+    const std::string deep = (t.root / "mnt" / "inner" / "deep").string();
+
+    // the mount point `mnt` is an ancestor of the root: not in the prune set, so the walk reaches the root
+    const auto ok = search_leg({deep});
+    const auto r = ok.ops.list(inner, 100);
+    CHECK_FALSE(r.error);
+    CHECK(by_name(r) == std::map<std::string, Type>{{"f.jar", Type::file}}); // `deep` is erased
+    CHECK(ok.root_state(inner) == RootState::ok);
+
+    // the rule is real: put the ancestor in the prune set and the root cannot be reached at all
+    const auto refused = search_leg({mnt});
+    CHECK(refused.ops.list(inner, 100).error);
+    CHECK(refused.root_state(inner) != RootState::ok);
+}
+
+TEST_CASE("component_fs_posix: every lookup runs inside around_lookup and nothing else does",
+          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "d" / "sub"));
+    write_file(t.root / "d" / "f.bin", "abc");
+    fs::create_directory_symlink(t.root / "d", t.root / "lnk");
+    const std::string d = (t.root / "d").string();
+
+    int depth = 0;
+    int enters = 0;
+    bool extents_inside = false;
+    int extents_calls = 0;
+    std::vector<std::string> outside; // every access-logged lookup made while the hook was not held
+    std::vector<std::string> logged;
+    SearchHooks hooks;
+    hooks.around_lookup = [&](const std::function<void()>& lookup) {
+        ++depth;
+        ++enters;
+        lookup();
+        --depth;
+    };
+    hooks.read_extents = [&](int, const struct stat&) {
+        extents_inside = extents_inside || depth != 0;
+        ++extents_calls;
+    };
+    // every entry is reported untyped, so classify_dirent stats it: that stat must be inside the hook too
+    const ReadDirFn untyped = [](DIR* dir) {
+        struct dirent* e = ::readdir(dir);
+        if (e != nullptr)
+            e->d_type = DT_UNKNOWN;
+        return e;
+    };
+    const auto leg = search_leg(
+        {},
+        [&](const std::string& p) {
+            logged.push_back(p);
+            if (depth == 0)
+                outside.push_back(p);
+        },
+        hooks, untyped);
+
+    int before = enters;
+    const auto listing = leg.ops.list(d, 100);
+    CHECK(enters - before == 2); // the acquisition and the enumeration
+    CHECK(by_name(listing) == std::map<std::string, Type>{{"f.bin", Type::file}, {"sub", Type::dir}});
+    CHECK(std::ranges::find(logged, (t.root / "d" / "f.bin").string()) != logged.end()); // the untyped stat ran
+
+    before = enters;
+    const auto facts = leg.facts(d, "f.bin");
+    CHECK(enters - before == 2); // the acquisition (cached) and the leaf open
+    CHECK(facts.opened);
+    CHECK(extents_calls == 1);
+    CHECK_FALSE(extents_inside); // the extent read is not a lookup
+
+    before = enters;
+    CHECK(leg.root_state(d) == RootState::ok);
+    CHECK(enters - before == 1);
+    CHECK(leg.root_state((t.root / "lnk").string()) == RootState::is_link); // the link probe is a lookup too
+
+    CHECK(outside.empty());
+    CHECK(depth == 0);
+}
+
+TEST_CASE("component_fs_posix: root_state tells a link at any component, a missing path and a non-directory apart",
+          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "d" / "sub"));
+    write_file(t.root / "d" / "f.txt", "f");
+    fs::create_directory_symlink(t.root / "d", t.root / "lnk");
+    fs::create_symlink(t.root / "d" / "f.txt", t.root / "flnk");
+    const auto leg = search_leg();
+    const auto st = [&](const std::string& p) { return leg.root_state(p); };
+
+    CHECK(st((t.root / "d").string()) == RootState::ok);
+    CHECK(st((t.root / "d" / "sub").string()) == RootState::ok);
+    CHECK(st("/") == RootState::ok);
+    CHECK(st((t.root / "lnk").string()) == RootState::is_link);                // at the leaf
+    CHECK(st((t.root / "lnk" / "sub").string()) == RootState::is_link);        // at an intermediate component
+    CHECK(st((t.root / "flnk").string()) == RootState::is_link);               // a link to a file
+    CHECK(st((t.root / "d" / "missing").string()) == RootState::not_found);
+    CHECK(st((t.root / "nope" / "deeper").string()) == RootState::not_found);
+    CHECK(st((t.root / "d" / "f.txt").string()) == RootState::not_a_directory);
+    CHECK(st((t.root / "d" / "f.txt" / "x").string()) == RootState::not_a_directory);
+    CHECK(st("relative") == RootState::other);
+}
+
+TEST_CASE("component_fs_posix: facts opens the leaf under the cached parent, follows no link, waits on no FIFO",
+          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "d" / "sub"));
+    write_file(t.root / "d" / "f.bin", "abc");
+    fs::create_symlink(t.root / "d" / "f.bin", t.root / "d" / "lnk");
+    REQUIRE(::mkfifo((t.root / "d" / "pipe").c_str(), 0600) == 0);
+    const std::string d = (t.root / "d").string();
+
+    std::vector<std::pair<std::uint64_t, bool>> seen; // size from the descriptor's own stat, descriptor valid
+    SearchHooks hooks;
+    hooks.read_extents = [&](int fd, const struct stat& st) {
+        seen.emplace_back(static_cast<std::uint64_t>(st.st_size), ::fcntl(fd, F_GETFD) != -1);
+    };
+    std::vector<std::string> log;
+    const auto leg = search_leg({}, [&log](const std::string& s) { log.push_back(s); }, hooks);
+
+    const auto f = leg.facts(d, "f.bin");
+    CHECK(f.opened);
+    CHECK(f.size == 3);
+    struct stat st {};
+    REQUIRE(::stat((t.root / "d" / "f.bin").c_str(), &st) == 0);
+    CHECK(f.mtime == static_cast<std::int64_t>(st.st_mtime));
+    REQUIRE(seen.size() == 1);
+    CHECK(seen[0].first == 3);
+    CHECK(seen[0].second);
+    CHECK(std::ranges::find(log, (t.root / "d" / "f.bin").string()) != log.end());
+
+    const auto link = leg.facts(d, "lnk");
+    CHECK_FALSE(link.opened);
+    const auto pipe = leg.facts(d, "pipe"); // opened without blocking, then refused as not regular
+    CHECK_FALSE(pipe.opened);
+    const auto dir = leg.facts(d, "sub");
+    CHECK_FALSE(dir.opened);
+    const auto gone = leg.facts(d, "missing");
+    CHECK_FALSE(gone.opened);
+    CHECK_FALSE(leg.facts(d, "a/b").opened); // not a single component
+    CHECK_FALSE(leg.facts(d, "").opened);
+    CHECK_FALSE(leg.facts((t.root / "nope").string(), "x").opened);
+    CHECK(seen.size() == 1); // the extent reader saw the one regular file and nothing else
+}
+
+TEST_CASE("component_legs: read_mount_entries_stream equals mount_entries on the whole text however it is read",
+          "[runtime][component_inventory][legs][component_fs_posix]") {
+    const std::string text = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                             "30 22 8:2 /@home /home rw,relatime shared:2 - btrfs /dev/sda2 rw\n"
+                             "40 22 0:40 / /mnt/nfs rw shared:5 - nfs4 srv:/x rw\n"
+                             "41 22 0:41 / /tmp rw - tmpfs  rw\n";
+    const auto whole = yuzu::shared::mount_entries(text);
+    REQUIRE(whole.malformed == 0);
+    for (const std::size_t slice : {std::size_t{1}, std::size_t{7}, std::size_t{4096}}) {
+        INFO("slice " << slice);
+        const auto got = read_mount_entries_stream(serve(text, slice), {});
+        REQUIRE(got.has_value());
+        REQUIRE(got->entries.size() == whole.entries.size());
+        for (std::size_t i = 0; i < whole.entries.size(); ++i)
+            CHECK(equal_entry(got->entries[i], whole.entries[i]));
+        CHECK(got->malformed == 0);
+    }
+    // no trailing newline on the last line
+    const auto cut = read_mount_entries_stream(serve(text.substr(0, text.size() - 1), 5), {});
+    REQUIRE(cut.has_value());
+    CHECK(cut->entries.size() == whole.entries.size());
+}
+
+TEST_CASE("component_legs: read_mount_entries_stream keeps what the filter keeps, a later entry covers an earlier, malformed lines add up",
+          "[runtime][component_inventory][legs][component_fs_posix]") {
+    const std::string text = "1 0 8:1 / / rw - ext4 /dev/a rw\n"
+                             "2 1 8:2 / /data rw - ext4 /dev/b rw\n"
+                             "not a mount line\n"
+                             "3 1 8:3 / /skip rw - ext4 /dev/c rw\n"
+                             "4 2 0:7 / /data rw - tmpfs tmpfs rw\n"
+                             "also not a mount line\n";
+    const MountKeep keep = [](const shared_mount& e) { return e.mount_point != "/skip"; };
+    for (const std::size_t slice : {std::size_t{1}, std::size_t{4096}}) {
+        INFO("slice " << slice);
+        const auto got = read_mount_entries_stream(serve(text, slice), keep);
+        REQUIRE(got.has_value());
+        REQUIRE(got->entries.size() == 2);
+        CHECK(got->entries[0].mount_point == "/");
+        CHECK(got->entries[1].mount_point == "/data");
+        CHECK(got->entries[1].fstype == "tmpfs"); // the later mount of the point covers the earlier
+        CHECK(got->malformed == 2);
+    }
+}
+
+TEST_CASE("component_legs: read_mount_entries_stream fails closed, never returning the part it had read",
+          "[runtime][component_inventory][legs][component_fs_posix]") {
+    const std::string line = "1 0 8:1 / / rw - ext4 /dev/a rw\n";
+    const std::string table = line + "2 1 8:2 / /data rw - ext4 /dev/b rw\n" + "3 1 8:3 / /more rw - ext4 /dev/c rw\n";
+
+    // a read that fails after some of the table was parsed
+    CHECK_FALSE(read_mount_entries_stream(serve(table, line.size(), EIO), {}).has_value());
+    // an interrupted read is retried, not a failure
+    auto inner = serve(table, 4096);
+    bool interrupted = false;
+    const auto eintr_once = [&](char* buf, std::size_t len) -> ssize_t {
+        if (!interrupted) {
+            interrupted = true;
+            errno = EINTR;
+            return -1;
+        }
+        return inner(buf, len);
+    };
+    REQUIRE(read_mount_entries_stream(eintr_once, {}).has_value());
+
+    // a table over the total ceiling: exactly the ceiling passes, one byte more does not
+    CHECK(read_mount_entries_stream(serve(table, 16), {}, table.size()).has_value());
+    CHECK_FALSE(read_mount_entries_stream(serve(table, 16), {}, table.size() - 1).has_value());
+
+    // a line over 1 MiB, however it arrives
+    const std::string huge = "1 0 8:1 / / rw - ext4 /dev/a " + std::string(kMiB + 16, 'x') + "\n";
+    CHECK_FALSE(read_mount_entries_stream(serve(huge + line, 64 * 1024), {}).has_value());
+    CHECK_FALSE(read_mount_entries_stream(serve(huge, 7 * 1024 + 1), {}).has_value());
+
+    // more than max_kept distinct mount points; re-mounting a point does not count again
+    CHECK(read_mount_entries_stream(serve(table, 4096), {}, kMaxMountTable, 3).has_value());
+    CHECK_FALSE(read_mount_entries_stream(serve(table, 4096), {}, kMaxMountTable, 2).has_value());
+    const std::string remount = line + "2 1 8:2 / / rw - tmpfs tmpfs rw\n" + "3 1 8:3 / / rw - xfs /dev/c rw\n";
+    CHECK(read_mount_entries_stream(serve(remount, 4096), {}, kMaxMountTable, 1).has_value());
+    // entries the filter drops do not count either
+    const MountKeep only_root = [](const shared_mount& e) { return e.mount_point == "/"; };
+    CHECK(read_mount_entries_stream(serve(table, 4096), only_root, kMaxMountTable, 1).has_value());
+}
+// ---- the content open: why a file did not open, and the stamp of an open descriptor ----
+
+TEST_CASE("fs_walk_posix: open_checked says why a file did not open, and open_file answers as before",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    Tree t;
+    write_file(t.root / "plain.txt", "plain");
+    REQUIRE(fs::create_directories(t.root / "dir" / "inner"));
+    write_file(t.root / "dir" / "inner" / "deep.txt", "deep");
+    fs::create_symlink(t.root / "plain.txt", t.root / "link_leaf");
+    fs::create_directory_symlink(t.root / "dir", t.root / "link_dir");
+    const auto fifo = (t.root / "pipe").string();
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    const auto refused_mount = (t.root / "dir" / "inner").string();
+
+    const PosixFs fs_plain;
+    const PosixFs fs_mounts{std::vector<std::string>{refused_mount}};
+    const auto reason = [](const PosixFs& fs, const fs::path& p) -> ReadStatus {
+        const auto opened = fs.open_checked(p.string());
+        return opened ? ReadStatus::ok : opened.error();
+    };
+
+    CHECK(reason(fs_plain, t.root / "plain.txt") == ReadStatus::ok);
+    CHECK(reason(fs_plain, t.root / "link_leaf") == ReadStatus::link);                  // a link leaf
+    CHECK(reason(fs_plain, t.root / "link_dir" / "inner" / "deep.txt") == ReadStatus::link); // a link at an ancestor
+    CHECK(reason(fs_plain, fifo) == ReadStatus::not_regular);                           // opened non-blocking, never waited on
+    CHECK(reason(fs_plain, t.root / "dir") == ReadStatus::not_regular);                 // a directory
+    CHECK(reason(fs_plain, "/dev/null") == ReadStatus::not_regular);                    // a device node, typed before it is opened
+    CHECK(reason(fs_plain, t.root / "nope.txt") == ReadStatus::not_found);
+    CHECK(reason(fs_plain, t.root / "plain.txt" / "below") == ReadStatus::not_found);    // a file used as a directory
+    CHECK(reason(fs_mounts, t.root / "dir" / "inner" / "deep.txt") == ReadStatus::mount_refused); // under the mount
+    CHECK(reason(fs_mounts, refused_mount) == ReadStatus::mount_refused);               // the mount point itself
+    CHECK(reason(fs_plain, "relative/path") == ReadStatus::invalid);
+    CHECK(reason(fs_plain, t.root / "dir" / "") == ReadStatus::invalid);                // no leaf
+    CHECK(fs_plain.open_checked(std::string("/tmp/x\0y", 8)).error() == ReadStatus::invalid);
+
+    // open_file refuses exactly what open_checked refuses, and opens what it opens.
+    for (const char* name : {"plain.txt", "link_leaf", "pipe", "dir", "nope.txt"}) {
+        INFO(name);
+        CHECK(fs_plain.open_file((t.root / name).string()).has_value() ==
+              fs_plain.open_checked((t.root / name).string()).has_value());
+    }
+    CHECK(fs_plain.open_file((t.root / "plain.txt").string()).has_value());
+    CHECK_FALSE(fs_mounts.open_file(refused_mount + "/deep.txt").has_value());
+}
+
+TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anything is opened (GOV-B1)",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "dir" / "inner"));
+    write_file(t.root / "dir" / "inner" / "deep.txt", "deep");
+    write_file(t.root / "dir" / "outer.txt", "outer");
+    const std::string mount = (t.root / "dir" / "inner").string();
+    const std::string deep = (t.root / "dir" / "inner" / "deep.txt").string();
+    const std::string outer = (t.root / "dir" / "outer.txt").string();
+    REQUIRE(deep.find("/inner/") != std::string::npos);
+
+    std::vector<std::string> accessed;
+    const auto reason = [&](const std::vector<std::string>& mounts, const std::string& path) {
+        accessed.clear();
+        const PosixFs fs{mounts, [&accessed](const std::string& p) { accessed.push_back(p); }};
+        const auto opened = fs.open_checked(path);
+        return opened ? ReadStatus::ok : opened.error();
+    };
+
+    CHECK(reason({mount}, outer) == ReadStatus::ok); // control: a sibling of the mount is read
+    CHECK(reason({mount + "x"}, deep) == ReadStatus::ok); // a name that merely starts like the mount is not it
+
+    SECTION("the plain spelling") {
+        CHECK(reason({mount}, deep) == ReadStatus::mount_refused);
+        CHECK(reason({mount}, mount + "/deep.txt") == ReadStatus::mount_refused);
+        CHECK(accessed.empty()); // judged before any directory was opened
+    }
+    SECTION("a doubled slash inside the path, or at its start") {
+        std::string doubled = deep;
+        doubled.insert(doubled.find("/inner/"), "/");
+        CHECK(reason({mount}, doubled) == ReadStatus::mount_refused);
+        CHECK(reason({mount}, "/" + deep) == ReadStatus::mount_refused);
+        CHECK(accessed.empty());
+    }
+    SECTION("a refused entry with a trailing slash, a doubled slash or a dot in it") {
+        std::string doubled = mount;
+        doubled.insert(doubled.find("/inner"), "/");
+        for (const std::string& entry : {mount + "/", mount + "//", doubled, mount + "/."}) {
+            INFO(entry);
+            CHECK(reason({entry}, deep) == ReadStatus::mount_refused);
+            CHECK(reason({entry}, mount + "/deep.txt") == ReadStatus::mount_refused);
+            CHECK(accessed.empty());
+        }
+    }
+    SECTION("a \"/\" entry refuses every path before the root is opened") {
+        for (const std::string& entry : {std::string{"/"}, std::string{"//"}}) {
+            CHECK(reason({entry}, deep) == ReadStatus::mount_refused);
+            CHECK(reason({entry}, outer) == ReadStatus::mount_refused);
+            CHECK(accessed.empty());
+        }
+    }
+    SECTION("case: folded on macOS, exact elsewhere") {
+        std::string upper = mount;
+        for (char& c : upper)
+            if (c >= 'a' && c <= 'z')
+                c = static_cast<char>(c - 'a' + 'A');
+        REQUIRE(upper != mount);
+#if defined(__APPLE__)
+        CHECK(reason({upper}, deep) == ReadStatus::mount_refused);
+        CHECK(accessed.empty());
+#else
+        CHECK(reason({upper}, deep) == ReadStatus::ok); // a case-sensitive filesystem: a different name
+#endif
+    }
+    SECTION("a \"..\" in the middle is refused before anything is opened, whatever it reaches") {
+        // /root/dir/outer.txt/../inner/deep.txt names the refused mount's file through a component that is not a
+        // directory; /root/dir/../dir/inner/deep.txt names it through a real one. Neither may open a hop.
+        const std::string through_file = (t.root / "dir" / "outer.txt").string() + "/../inner/deep.txt";
+        const std::string through_dir = (t.root / "dir").string() + "/../dir/inner/deep.txt";
+        CHECK(reason({mount}, through_file) == ReadStatus::invalid);
+        CHECK(accessed.empty());
+        CHECK(reason({mount}, through_dir) == ReadStatus::invalid);
+        CHECK(accessed.empty());
+        CHECK(reason({}, through_dir) == ReadStatus::invalid); // no refused mount: still refused, never walked
+        CHECK(accessed.empty());
+        CHECK(reason({mount}, (t.root / "dir").string() + "/inner/../outer.txt") == ReadStatus::invalid);
+        CHECK(accessed.empty());
+    }
+    SECTION("a name that merely contains dots is not a \"..\"") {
+        write_file(t.root / "dir" / "..hidden", "x");
+        write_file(t.root / "dir" / "a..b", "y");
+        CHECK(reason({mount}, (t.root / "dir" / "..hidden").string()) == ReadStatus::ok);
+        CHECK(reason({mount}, (t.root / "dir" / "a..b").string()) == ReadStatus::ok);
+    }
+    SECTION("a dot as the leaf is invalid, never typed or opened") {
+        CHECK(reason({}, (t.root / "dir" / "inner").string() + "/.") == ReadStatus::invalid);
+        CHECK(reason({}, (t.root / "dir" / "inner").string() + "/..") == ReadStatus::invalid);
+        CHECK(accessed.empty());
+    }
+#if defined(__linux__)
+    SECTION("the leg itself answers for a pseudo-filesystem file as before; the content read refuses it by descriptor") {
+        CHECK(reason({}, "/proc/version") == ReadStatus::ok);
+    }
+#endif
+}
+
+TEST_CASE("fs_walk_posix: open_checked says permission_denied for a file the account may not read",
+          "[fs_walk][fs_posix]") {
+    if (::geteuid() == 0)
+        SKIP("running as root: a mode 000 file is still readable, the refusal cannot be staged here");
+    Tree t;
+    write_file(t.root / "locked.txt", "secret");
+    REQUIRE(::chmod((t.root / "locked.txt").c_str(), 0000) == 0);
+    const ModeGuard guard{t.root / "locked.txt"};
+    const auto opened = PosixFs{}.open_checked((t.root / "locked.txt").string());
+    REQUIRE_FALSE(opened.has_value());
+    CHECK(opened.error() == fs_read::ReadStatus::permission_denied);
+}
+
+TEST_CASE("fs_walk_posix: content_stamp reports the owner and the link count of the open file", "[fs_walk][fs_posix]") {
+    // a real file: this is the only proof that the uid and the link count of the descriptor's own fstat reach the stamp
+    Tree t;
+    const fs::path file = t.root / "linked.bin";
+    write_file(file, "abc");
+    const auto first = PosixFs{}.open_checked(file.string());
+    REQUIRE(first.has_value());
+    const auto one = content_stamp(first->file.fd());
+    REQUIRE(one.has_value());
+    CHECK(one->owner == static_cast<std::uint64_t>(::geteuid()));
+    CHECK(one->links == 1);
+    const fs::path second_name = t.root / "linked-again.bin";
+    REQUIRE(::link(file.c_str(), second_name.c_str()) == 0);
+    const auto after = content_stamp(first->file.fd());
+    REQUIRE(after.has_value());
+    CHECK(after->links == 2);
+    CHECK(after->owner == one->owner);
+    const auto again = PosixFs{}.open_checked(second_name.string());
+    REQUIRE(again.has_value());
+    CHECK(content_stamp(again->file.fd())->links == 2); // either name reads the same count
+}
+
+TEST_CASE("fs_walk_posix: content_stamp under stamped_chunk shows a file that moved during the read (P1)",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    Tree t;
+    const fs::path file = t.root / "growing.bin";
+    write_file(file, std::string(100, 'x'));
+    const auto opened = PosixFs{}.open_checked(file.string());
+    REQUIRE(opened.has_value());
+    const int fd = opened->file.fd();
+    const auto stamp = [fd] { return content_stamp(fd); };
+    const auto read = [fd](std::size_t asked) { return [fd, asked] { return pread_range(fd, 0, asked); }; };
+
+    SECTION("an untouched file is ok, with eof on a short read") {
+        const fs_read::Chunk short_read = fs_read::stamped_chunk(stamp, read(4096), 4096);
+        CHECK(short_read.status == ReadStatus::ok);
+        CHECK(short_read.bytes.size() == 100);
+        CHECK(short_read.eof);
+        CHECK(short_read.stamp == *content_stamp(fd));
+        CHECK(short_read.stamp.size == 100);
+        const fs_read::Chunk exact = fs_read::stamped_chunk(stamp, read(100), 100);
+        CHECK(exact.status == ReadStatus::ok);
+        CHECK_FALSE(exact.eof);
+    }
+    SECTION("the stamp carries the descriptor's status-change time, and two stamps of an untouched file agree") {
+        struct stat st {};
+        REQUIRE(::fstat(fd, &st) == 0);
+        const struct timespec ct = yuzu::shared::ctime_of(st);
+        const auto first = content_stamp(fd);
+        REQUIRE(first.has_value());
+        CHECK(first->ctime_s == static_cast<std::int64_t>(ct.tv_sec));
+        CHECK(first->ctime_ns == static_cast<std::int64_t>(ct.tv_nsec));
+        CHECK(first->ctime_s > 0);
+        CHECK(content_stamp(fd) == first);
+    }
+    SECTION("a file appended to inside the read is changed with no bytes, also when the read reached the end") {
+        for (const std::size_t asked : {std::size_t{100}, std::size_t{4096}}) {
+            const auto append_during_read = [&]() -> std::optional<std::string> {
+                auto bytes = pread_range(fd, 0, asked);
+                std::ofstream(file, std::ios::binary | std::ios::app) << "more";
+                return bytes;
+            };
+            const fs_read::Chunk c = fs_read::stamped_chunk(stamp, append_during_read, asked);
+            INFO("asked " << asked);
+            CHECK(c.status == ReadStatus::changed);
+            CHECK(c.bytes.empty());
+        }
+    }
+}
+
+// ---- the paged listing ----
+
+namespace {
+
+/// `n` empty files named n00, n01, ... (the width grows past 99) under `dir`.
+void make_files(const fs::path& dir, std::size_t n, const char* prefix = "n") {
+    REQUIRE(fs::create_directories(dir));
+    for (std::size_t i = 0; i < n; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "%s%06zu", prefix, i);
+        write_file(dir / name, "");
+    }
+}
+
+[[nodiscard]] std::vector<std::string> names_of(const ListResult& r) {
+    std::vector<std::string> out;
+    for (const auto& e : r.entries)
+        out.push_back(e.name);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("fs_walk_posix: list_page pages a real directory in sorted, disjoint pages that together equal list()",
+          "[fs_walk][fs_posix]") {
+    Tree t;
+    make_files(t.root / "d", 30);
+    const auto ops = make_fs_ops(std::vector<std::string>{});
+    const std::string dir = (t.root / "d").string();
+    const ListResult whole = ops.list(dir, 1000);
+    REQUIRE_FALSE(whole.error);
+    REQUIRE(whole.entries.size() == 30);
+    REQUIRE(whole.file_id != 0);
+
+    std::vector<std::string> joined;
+    ListFloor floor;
+    for (std::size_t pages = 0;; ++pages) {
+        REQUIRE(pages < 10);
+        const ListResult page = ops.list_page(dir, floor, 8, {});
+        REQUIRE_FALSE(page.error);
+        CHECK(page.dev == whole.dev);         // the identity of the opened directory, as list() reports it
+        CHECK(page.file_id == whole.file_id);
+        CHECK(page.entries.size() <= 8);
+        const auto names = names_of(page);
+        CHECK(std::ranges::is_sorted(names));
+        for (const auto& n : names)
+            CHECK((floor.name.empty() || n > floor.name)); // disjoint: everything is above the floor
+        joined.insert(joined.end(), names.begin(), names.end());
+        if (!page.truncated)
+            break;
+        REQUIRE_FALSE(names.empty());
+        floor = {names.back(), false};
+    }
+    CHECK(joined == names_of(whole));
+}
+
+TEST_CASE("fs_walk_posix: list_page asks the stop hook on the first name and every kStopPollNames names, and a "
+          "true answer is an interrupted page with nothing else",
+          "[fs_walk][fs_posix][interrupted]") {
+    Tree t;
+    make_files(t.root / "small", 30);
+    make_files(t.root / "big", 2 * kStopPollNames + 1); // names 0, 1024 and 2048 are asked
+    const auto ops = make_fs_ops(std::vector<std::string>{});
+    const std::string small = (t.root / "small").string();
+    const std::string big = (t.root / "big").string();
+
+    int asked = 0;
+    const auto never = [&asked] {
+        ++asked;
+        return false;
+    };
+    // Positive control: a hook that never fires leaves the page whole, and a small directory is asked once.
+    const ListResult whole = ops.list_page(small, {}, 100, never);
+    CHECK_FALSE(whole.interrupted);
+    CHECK_FALSE(whole.error);
+    CHECK(whole.entries.size() == 30);
+    CHECK(asked == 1);
+    asked = 0;
+    CHECK(ops.list_page(big, {}, 10, never).entries.size() == 10);
+    CHECK(asked == 3);
+    CHECK(ops.list_page(small, {}, 100, {}).entries.size() == 30); // an empty hook is never asked
+
+    const ListResult cut = ops.list_page(small, {}, 100, [] { return true; });
+    CHECK(cut.interrupted);
+    CHECK_FALSE(cut.error);
+    CHECK_FALSE(cut.truncated);
+    CHECK(cut.entries.empty());
+
+    // The poll counts every name, wanted or not: a floor above all of them still asks, and a hook that fires on its
+    // second ask cuts the big directory part-way.
+    asked = 0;
+    const ListResult above = ops.list_page(big, {"zzz", false}, 10, never);
+    CHECK(above.entries.empty());
+    CHECK(asked == 3);
+    asked = 0;
+    CHECK(ops.list_page(big, {}, 10, [&asked] { return ++asked == 2; }).interrupted);
+    CHECK(asked == 2);
+}
+
+TEST_CASE("fs_walk_posix: a page whose floor refuses a name builds no entry for it and makes no lookup for it",
+          "[fs_walk][fs_posix][interrupted]") {
+    // ADR-3010 D8: the page builds no entry for a name it cannot take. Every entry is reported untyped (DT_UNKNOWN), so each
+    // name the page takes costs one logged no-follow stat, and a name it refuses costs none.
+    Tree t;
+    make_files(t.root / "d", 30);
+    const std::string dir = (t.root / "d").string();
+    PosixFsOptions opts;
+    opts.read_dir = [](DIR* d) {
+        struct dirent* e = ::readdir(d);
+        if (e != nullptr)
+            e->d_type = DT_UNKNOWN;
+        return e;
+    };
+    std::vector<std::string> log;
+    const PosixFs fs{std::vector<std::string>{}, [&log](const std::string& p) { log.push_back(p); }, opts};
+    const auto name_lookups = [&] { // the lookups of the page's own names (the directory's hops are logged too)
+        return static_cast<std::size_t>(std::ranges::count_if(log, [&](const std::string& p) { return p.starts_with(dir + "/"); }));
+    };
+
+    // the control: with no floor every name is taken, and each is looked up once
+    const ListResult all = fs.list_page(dir, {}, 100, {});
+    REQUIRE_FALSE(all.error);
+    CHECK(all.entries.size() == 30);
+    CHECK(name_lookups() == 30);
+
+    // a floor at the 20th name: the 20 names at or below it are refused and never looked up, the 10 above it are
+    log.clear();
+    const ListResult above = fs.list_page(dir, {"n000019", false}, 100, {});
+    CHECK(names_of(above).front() == "n000020");
+    CHECK(above.entries.size() == 10);
+    CHECK(name_lookups() == 10);
+    for (const auto& p : log)
+        if (p.starts_with(dir + "/"))
+            CHECK(p > dir + "/n000019");
+
+    // a floor above every name refuses all of them: the directory is read and nothing is looked up
+    log.clear();
+    CHECK(fs.list_page(dir, {"zzz", false}, 100, {}).entries.empty());
+    CHECK(name_lookups() == 0);
+}
+
+TEST_CASE("fs_walk_posix: a directory of exactly kStopPollNames names is asked once, one more name is asked again, "
+          "and an empty directory is never asked",
+          "[fs_walk][fs_posix][interrupted]") {
+    Tree t;
+    make_files(t.root / "empty", 0);
+    make_files(t.root / "d", kStopPollNames);
+    const auto ops = make_fs_ops(std::vector<std::string>{});
+    int asked = 0;
+    const auto never = [&asked] {
+        ++asked;
+        return false;
+    };
+
+    const auto none = ops.list_page((t.root / "empty").string(), {}, 10, never);
+    CHECK_FALSE(none.error);
+    CHECK(none.entries.empty());
+    CHECK(asked == 0); // `.` and `..` are not names the hook is asked about
+
+    // Names 0 to 1,023: the hook is asked on name 0 only.
+    const std::string dir = (t.root / "d").string();
+    CHECK(ops.list_page(dir, {}, 10, never).entries.size() == 10);
+    CHECK(asked == 1);
+
+    // Name 1,024 is the next one asked: one more file, one more ask.
+    write_file(t.root / "d" / "zzz", "");
+    asked = 0;
+    CHECK(ops.list_page(dir, {}, 10, never).entries.size() == 10);
+    CHECK(asked == 2);
+}
+
+TEST_CASE("fs_walk_posix: the search leg pages nothing: its ops carry no list_page, the generic ops do",
+          "[fs_walk][fs_posix]") {
+    // file_search stays off the paged mode (its limits leave paged_dirs false); a leg that never offers list_page
+    // is the second lock on that, and a search leg that gained one would be paged the day a limit enabled it.
+    CHECK_FALSE(search_leg().ops.list_page);
+    CHECK(make_fs_ops(std::vector<std::string>{}).list_page);
+}
+
+TEST_CASE("fs_walk_posix: list_page never stats or opens a refused mount point and types it from its path",
+          "[fs_walk][fs_posix]") {
+    Tree t;
+    make_files(t.root / "d", 6);
+    REQUIRE(fs::create_directories(t.root / "d" / "n000003x"));
+    const std::string mount = (t.root / "d" / "n000003x").string();
+    std::vector<std::string> log;
+    const auto ops = make_fs_ops(std::vector<std::string>{mount}, [&log](const std::string& p) { log.push_back(p); });
+    const ListResult page = ops.list_page((t.root / "d").string(), {}, 100, {});
+    REQUIRE_FALSE(page.error);
+    const auto type_of = [&](const std::string& name) {
+        const auto it = std::ranges::find(page.entries, name, &DirEntry::name);
+        REQUIRE(it != page.entries.end());
+        return it->type;
+    };
+    CHECK(type_of("n000003x") == Type::network_mount);
+    CHECK(type_of("n000001") == Type::file);
+    CHECK(std::ranges::none_of(log, [&](const std::string& p) { return p == mount || p.starts_with(mount + "/"); }));
+}
+
+TEST_CASE("fs_walk_posix: a directory replaced between two slices of a paged walk is walked again from its start (P2)",
+          "[fs_walk][fs_posix]") {
+    Tree t;
+    make_files(t.root / "d", 30);
+    const auto ops = make_fs_ops(std::vector<std::string>{});
+    const std::string root = (t.root / "d").string();
+    std::vector<std::string> visits;
+    const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
+        visits.push_back(walk_detail::join(dir, e.name));
+        return true;
+    };
+    WalkLimits lim;
+    lim.paged_dirs = true;
+    lim.max_dir_entries = 8;
+    lim.max_rows = 8; // the first slice ends after the first page
+
+    const auto first = walk_ordered(root, {}, lim, ops, std::chrono::steady_clock::now() + 1h, visit);
+    REQUIRE(first.stop == Stop::section_rows);
+    REQUIRE(visits.size() == 8);
+    REQUIRE(first.position.after == "n000007");
+    REQUIRE(first.position.root_file_id != 0);
+
+    // Between the slices the directory is renamed away and a new one, whose names all sort below the floor, takes its place.
+    fs::rename(t.root / "d", t.root / "d_old");
+    make_files(t.root / "d", 30, "a");
+
+    visits.clear();
+    lim.max_rows = 1000;
+    const auto second = walk_ordered(root, first.position, lim, ops, std::chrono::steady_clock::now() + 1h, visit);
+    CHECK(second.stop == Stop::complete);
+    CHECK(second.restarted);
+    REQUIRE(visits.size() == 30); // every name of the new directory, though all are below the stale floor
+    CHECK(visits.front() == root + "/a000000");
+    CHECK(visits.back() == root + "/a000029");
+}
+
+TEST_CASE("fs_walk_posix: a 50,001-entry directory is walked completely across slices (real host)",
+          "[.fs_walk_bigdir]") {
+    Tree t;
+    make_files(t.root / "big", 50001);
+    const auto ops = make_fs_ops(std::vector<std::string>{});
+    const std::string root = (t.root / "big").string();
+    std::vector<std::string> visits;
+    const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
+        visits.push_back(walk_detail::join(dir, e.name));
+        return true;
+    };
+    WalkLimits lim;
+    lim.paged_dirs = true;
+    lim.max_rows = 100000;
+    lim.max_entries = 20000;
+    fsr::Position pos;
+    std::size_t slices = 0;
+    for (;; ++slices) {
+        REQUIRE(slices < 10);
+        const auto res = walk_ordered(root, pos, lim, ops, std::chrono::steady_clock::now() + 10min, visit);
+        if (res.stop == Stop::complete)
+            break;
+        REQUIRE(res.advanced);
+        CHECK_FALSE(res.restarted);
+        pos = res.position;
+    }
+    CHECK(visits.size() == 50001);
+    CHECK(std::set<std::string>(visits.begin(), visits.end()).size() == 50001); // every name once
+    CHECK(std::ranges::is_sorted(visits));
+}
+
+#endif // !_WIN32

@@ -3,9 +3,11 @@
 /// @file approval_denial_audit.hpp
 /// The audit half of "a kPrecondition denial gets an audit row plus a counter"
 /// (#6062). Only a redeemer that supplies a precondition can produce a denial, and
-/// today that is the MCP recall alone (every approval-gated tool supplies the request match;
+/// today those are the MCP recall (every approval-gated tool supplies the request match;
 /// `confirm_engine_rotation` adds its rotation-state check), which ALSO writes its
-/// own `mcp.*` audit row: an MCP denial therefore leaves two rows. `ApprovalManager` counts the denial itself and calls the observer built
+/// own `mcp.*` audit row (an MCP denial therefore leaves two rows), and the spend of
+/// `POST /api/v1/file-search/jobs` (its request match), whose own row is the job
+/// runner's `denied` row. `ApprovalManager` counts the denial itself and calls the observer built
 /// here; this header owns what the audit row says, so server.cpp wires one line and a
 /// unit test can drive the real row against a real `AuditStore`.
 ///

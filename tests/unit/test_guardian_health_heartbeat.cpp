@@ -13,8 +13,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <new>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace yuzu::agent;
 
@@ -453,4 +456,156 @@ TEST_CASE("health heartbeat: GuardianHealthAgeStats emits each age under its OWN
     REQUIRE(tags.size() == 2);
     CHECK(tags.at(kGuardianDisarmPendingAgeTag) == "7");
     CHECK(tags.at(kGuardianCompensationPendingAgeTag) == "9");
+}
+
+// -------------------------------------------------------------------------------------------------
+// #7658: the two engine-owned routine tallies (sparse, SUM) and the three Spark runtime catch
+// counters (presence-gated, count-of-agents).
+// -------------------------------------------------------------------------------------------------
+
+TEST_CASE("health heartbeat: rules_skipped and rules_rebuilt_unhealthy emit their own pinned keys "
+          "when non-zero and nothing when zero (#7658)",
+          "[guardian][health][heartbeat][7658]") {
+    CHECK(std::string(kGuardianRulesSkippedTag) == "yuzu.guardian_rules_skipped");
+    CHECK(std::string(kGuardianRulesRebuiltUnhealthyTag) ==
+          "yuzu.guardian_rules_rebuilt_unhealthy");
+
+    std::map<std::string, std::string> skipped;
+    emit_guardian_health_heartbeat_tags(skipped, GuardianHealthStats{.rules_skipped = 5});
+    REQUIRE(skipped.size() == 1);
+    CHECK(skipped.at("yuzu.guardian_rules_skipped") == "5");
+
+    std::map<std::string, std::string> rebuilt;
+    emit_guardian_health_heartbeat_tags(rebuilt, GuardianHealthStats{.rules_rebuilt_unhealthy = 6});
+    REQUIRE(rebuilt.size() == 1);
+    CHECK(rebuilt.at("yuzu.guardian_rules_rebuilt_unhealthy") == "6");
+
+    // Distinct values in one struct: a swap between the two emitter lines is a wrong value.
+    std::map<std::string, std::string> both;
+    emit_guardian_health_heartbeat_tags(
+        both, GuardianHealthStats{.rules_skipped = 7, .rules_rebuilt_unhealthy = 8});
+    REQUIRE(both.size() == 2);
+    CHECK(both.at("yuzu.guardian_rules_skipped") == "7");
+    CHECK(both.at("yuzu.guardian_rules_rebuilt_unhealthy") == "8");
+
+    std::map<std::string, std::string> none;
+    emit_guardian_health_heartbeat_tags(none, GuardianHealthStats{});
+    CHECK(none.empty()); // sparse: 0 is never published
+}
+
+TEST_CASE("health heartbeat: the Spark fault trio is emitted including 0 when present and "
+          "nothing for nullopt (#7658)",
+          "[guardian][health][heartbeat][7658]") {
+    CHECK(std::string(kGuardianHealthProbeFailuresTag) == "yuzu.guardian_health_probe_failures");
+    CHECK(std::string(kGuardianSweepSnapshotFailuresTag) ==
+          "yuzu.guardian_sweep_snapshot_failures");
+    CHECK(std::string(kGuardianSweepHealthQueryFailuresTag) ==
+          "yuzu.guardian_sweep_health_query_failures");
+
+    // nullopt (prefer_spark false or no runtime): not measured, so no tag at all.
+    std::map<std::string, std::string> absent;
+    emit_guardian_spark_fault_tags(absent, std::nullopt);
+    CHECK(absent.empty());
+
+    // Present and all zero: measured clean. The three tags MUST exist with value 0.
+    std::map<std::string, std::string> zero;
+    emit_guardian_spark_fault_tags(zero, GuardianSparkFaultStats{});
+    REQUIRE(zero.size() == 3);
+    CHECK(zero.at("yuzu.guardian_health_probe_failures") == "0");
+    CHECK(zero.at("yuzu.guardian_sweep_snapshot_failures") == "0");
+    CHECK(zero.at("yuzu.guardian_sweep_health_query_failures") == "0");
+
+    // Distinct values: a swap between any two emitter lines is a wrong value, not a key-set change.
+    std::map<std::string, std::string> vals;
+    emit_guardian_spark_fault_tags(vals, GuardianSparkFaultStats{.health_probe_failures = 3,
+                                                                 .sweep_snapshot_failures = 4,
+                                                                 .sweep_health_query_failures = 5});
+    REQUIRE(vals.size() == 3);
+    CHECK(vals.at("yuzu.guardian_health_probe_failures") == "3");
+    CHECK(vals.at("yuzu.guardian_sweep_snapshot_failures") == "4");
+    CHECK(vals.at("yuzu.guardian_sweep_health_query_failures") == "5");
+}
+
+namespace {
+
+/// A tag sink that records INSERTION ORDER (std::map hides it) and can throw on the Nth insertion,
+/// so the emitter's write order and its behaviour on a mid-write failure are observable. Models
+/// the one operation the emitter uses on a TagMap: `tags[key] = value`.
+struct OrderedTagSink {
+    std::vector<std::pair<std::string, std::string>> rows;
+    std::size_t throw_on_insert{
+        static_cast<std::size_t>(-1)}; // 0-based index of the insert to fail
+
+    std::string& operator[](const std::string& key) {
+        if (rows.size() == throw_on_insert)
+            throw std::bad_alloc{};
+        rows.emplace_back(key, std::string{});
+        return rows.back().second;
+    }
+    [[nodiscard]] bool has(const std::string& key) const {
+        for (const auto& r : rows)
+            if (r.first == key)
+                return true;
+        return false;
+    }
+};
+
+} // namespace
+
+TEST_CASE("health heartbeat: the Spark fault trio writes the PRESENCE tag LAST, so a write that "
+          "fails midway never ships the presence tag without its siblings (#7658 F2/C-1)",
+          "[guardian][health][heartbeat][7658]") {
+    // Observed insertion order: the two siblings first, the presence tag (the one the fleet reader
+    // counts an agent on) last.
+    OrderedTagSink ordered;
+    emit_guardian_spark_fault_tags(ordered,
+                                   GuardianSparkFaultStats{.health_probe_failures = 3,
+                                                           .sweep_snapshot_failures = 4,
+                                                           .sweep_health_query_failures = 5});
+    REQUIRE(ordered.rows.size() == 3);
+    CHECK(ordered.rows[0].first == "yuzu.guardian_sweep_snapshot_failures");
+    CHECK(ordered.rows[1].first == "yuzu.guardian_sweep_health_query_failures");
+    CHECK(ordered.rows[2].first == "yuzu.guardian_health_probe_failures");
+    CHECK(ordered.rows[2].second == "3");
+
+    // A failure on ANY insertion: the presence tag is never present unless all three landed.
+    for (std::size_t fail_at = 0; fail_at < 3; ++fail_at) {
+        OrderedTagSink sink;
+        sink.throw_on_insert = fail_at;
+        CHECK_THROWS_AS(emit_guardian_spark_fault_tags(sink, GuardianSparkFaultStats{}),
+                        std::bad_alloc);
+        INFO("failed at insert " << fail_at);
+        CHECK_FALSE(sink.has(kGuardianHealthProbeFailuresTag));
+    }
+}
+
+namespace {
+
+/// A stand-in with the three GuardianSparkRuntime accessors guardian_spark_fault_stats reads, each
+/// returning its OWN distinct value (see FakeClaimRuntime for why). The three real accessors have
+/// the same names and return types, bound at compile time by GuardianEngine::spark_fault_stats.
+struct FakeFaultRuntime {
+    std::uint64_t health_probe_failures() const noexcept { return 201; }
+    std::uint64_t sweep_snapshot_failures() const noexcept { return 202; }
+    std::uint64_t sweep_health_query_failures() const noexcept { return 203; }
+};
+
+} // namespace
+
+TEST_CASE("health heartbeat: guardian_spark_fault_stats binds every runtime accessor to its own "
+          "field, including the two near-identical sweep counters (#7658)",
+          "[guardian][health][heartbeat][7658]") {
+    const auto s = guardian_spark_fault_stats(FakeFaultRuntime{});
+    CHECK(s.health_probe_failures == 201);
+    CHECK(s.sweep_snapshot_failures == 202);
+    CHECK(s.sweep_health_query_failures == 203);
+
+    // Through the emitter: each value lands under its own key (a swapped pair in either the
+    // mapping or the emitter shows as a wrong value here).
+    std::map<std::string, std::string> tags;
+    emit_guardian_spark_fault_tags(tags, s);
+    REQUIRE(tags.size() == 3);
+    CHECK(tags.at("yuzu.guardian_health_probe_failures") == "201");
+    CHECK(tags.at("yuzu.guardian_sweep_snapshot_failures") == "202");
+    CHECK(tags.at("yuzu.guardian_sweep_health_query_failures") == "203");
 }

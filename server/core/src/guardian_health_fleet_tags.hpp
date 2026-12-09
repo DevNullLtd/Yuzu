@@ -10,18 +10,22 @@
 /// no accessor, no heartbeat tag, and no fleet visibility; #5403 added the 8th row, the
 /// pending-Spark-Disarm deadline count, plus the separate MAX-rollup age table below;
 /// #4472 added the 9th row, the compensating-teardown deadline count, and the second age row;
-/// #5404 added rows 10-20, the Spark claim-lifecycle counters and the retained-tombstone count).
+/// #5404 added rows 10-20, the Spark claim-lifecycle counters and the retained-tombstone count;
+/// #7658 added the two routine Spark-path volume rows (`rules_skipped`, `rules_rebuilt_unhealthy`)
+/// and, in a THIRD table, the labelled COUNT-OF-AGENTS family for the three Spark runtime catch
+/// counters, `kGuardianSparkFaultMetrics`, bound to the agent's `GuardianSparkFaultStats`).
 /// Single source of truth for the `yuzu.guardian_*` heartbeat tag keys this rollup consumes,
 /// the `yuzu_fleet_guardian_*` gauge names they roll up into, their HELP text, and the
 /// forged-value-safe parse of the agent-supplied values.
 ///
-/// The writer is agents/core/src/guardian_health_heartbeat.hpp (`emit_guardian_health_heartbeat_tags`
-/// with `GuardianHealthStats`; the #5403 and #4472 ages share one struct and one emitter,
-/// `GuardianHealthAgeStats` and `emit_guardian_health_age_tags`). Both sides are bound by
-/// tests/unit/server/test_guardian_health_fleet_tags.cpp, which emits through the agent's REAL
-/// emitters and asserts every key produced is one a table here recognises. That test is the
-/// drift guard: a rename on either side without the other is a red test, not a silently-dead
-/// gauge.
+/// The writer is agents/core/src/guardian_health_heartbeat.hpp
+/// (`emit_guardian_health_heartbeat_tags` with `GuardianHealthStats`; the #5403 and #4472 ages
+/// share one struct and one emitter, `GuardianHealthAgeStats` and `emit_guardian_health_age_tags`;
+/// the #7658 fault trio is `GuardianSparkFaultStats` and `emit_guardian_spark_fault_tags`). Both
+/// sides are bound by tests/unit/server/test_guardian_health_fleet_tags.cpp, which emits through
+/// the agent's REAL emitters and asserts every key produced is one a table here recognises. That
+/// test is the drift guard: a rename on either side without the other is a red test, not a
+/// silently-dead gauge.
 ///
 /// The keys are duplicated here rather than `#include`d from the agent header ON
 /// PURPOSE - same rationale as the guardian-journal sibling this file mirrors: server
@@ -33,23 +37,28 @@
 /// spark and journal pins when that hoist lands - do not let a future two-family sweep
 /// leave this one behind.
 ///
-/// SHAPE: flat and unlabelled. `kGuardianHealthMetrics` is plain sparse rows (cumulative
-/// counters, plus the #5404 retained-tombstone current count) rolled up as a fleet SUM; the
-/// table, not this comment, is authoritative for how many. `kGuardianHealthAgeMetrics`
-/// (#5403, #4472) is the one exception: re-statable AGEs rolled up as the fleet MAX, in their
-/// own table for the reasons the journal sibling's age table gives (a sum of ages is
-/// meaningless, and the op lives in the consumer). Name rule, asserted by the pin test, for
-/// the counter table: `gauge` == "yuzu_fleet_" + `tag` with its "yuzu." heartbeat-namespace
-/// prefix stripped; the age table appends "_max". The age table is pinned to the agent's
-/// `GuardianHealthAgeStats` by a sizeof static_assert in the pin test, so an age added on
-/// either side without the other is a build break.
+/// SHAPE: three tables. `kGuardianHealthMetrics` is plain sparse rows (cumulative counters, the
+/// #5404 retained-tombstone current count, and the two #7658 volume rows), unlabelled, rolled up
+/// as a fleet SUM; the table, not this comment, is authoritative for how many.
+/// `kGuardianHealthAgeMetrics` (#5403, #4472) is re-statable AGEs rolled up as the fleet MAX, in
+/// their own table for the reasons the journal sibling's age table gives (a sum of ages is
+/// meaningless, and the op lives in the consumer). `kGuardianSparkFaultMetrics` (#7658) is the
+/// exception to "flat and unlabelled": a COUNT OF AGENTS per `os`, with two `{os}` meta gauges.
+/// Name rule, asserted by the pin test, for the counter table: `gauge` == "yuzu_fleet_" + `tag`
+/// with its "yuzu." heartbeat-namespace prefix stripped; the age table appends "_max"; the fault
+/// table uses "yuzu_fleet_agents_" instead of "yuzu_fleet_". The age table is pinned to the agent's
+/// `GuardianHealthAgeStats` and the fault table to `GuardianSparkFaultStats` by sizeof
+/// static_asserts in the pin test, so a field added on either side without the other is a build
+/// break.
 ///
 /// WHAT ABSENCE MEANS, MECHANICALLY (same posture as the journal family - stated once
 /// there, not re-derived here beyond the mechanics): the writer is SPARSE, a counter
 /// that is 0 ships no tag. `AgentHealthStore::recompute_metrics` clears every gauge
-/// family in these tables at the top of every sweep and re-publishes only those at least
-/// one retained agent reported this cycle. An absent family means: no retained agent's
-/// latest heartbeat carried a value for it that PASSED the forged-value parse.
+/// family in the SUM and AGE tables at the top of every sweep and re-publishes only those at
+/// least one retained agent reported this cycle. An absent family means: no retained agent's
+/// latest heartbeat carried a value for it that PASSED the forged-value parse. The fault family
+/// is re-published per `os` (see its table below): its two meta gauges publish for every `os` the
+/// sweep saw, including 0.
 
 #include <charconv>
 #include <cstddef>
@@ -65,6 +74,19 @@ namespace yuzu::server::detail {
 /// fleet SUM accumulated into a double, so a single agent reporting near-UINT64_MAX
 /// would make every honest agent's contribution a no-op in IEEE-754.
 inline constexpr unsigned long long kMaxPlausibleGuardianHealthCount = 1'000'000'000ULL;
+
+/// #7658: the bound on the two cumulative VOLUME rows (`kNGuardianHealthVolumeRows`, the last rows
+/// of kGuardianHealthMetrics). They count routine healthy events, not faults, so a long-lived
+/// Spark-path agent legitimately passes the 1e9 fault plausibility ceiling above (10k rules and a
+/// reconnect push every 30 s reach it in about 35 days); rejecting such a value would drop the
+/// busiest agent from the sum and read as a malformed-telemetry alarm. 2^53 - 1 is the largest
+/// integer a double gauge holds exactly. Above it a value is rejected, never clamped, same as every
+/// other row. The fleet sum of these rows saturates at the same ceiling (it never wraps, and is
+/// monotonic in the agent set). Every OTHER row keeps the 1e9 ceiling.
+inline constexpr unsigned long long kMaxGuardianHealthVolumeCount = (1ULL << 53) - 1ULL;
+/// Digits of kMaxGuardianHealthVolumeCount (9007199254740991): the O(1) length gate for a volume
+/// value, the counterpart of kMaxHealthTokenDigits.
+inline constexpr std::size_t kMaxHealthVolumeTokenDigits = 16;
 
 /// One health telemetry signal: the agent's heartbeat tag key, the fleet gauge it sums
 /// into, and the gauge's Prometheus HELP text. Same row shape as
@@ -155,8 +177,7 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
      "family (not itself monotonic) - per-agent durability is what survives a RESTART, not "
      "what the fleet aggregate does across a sweep. MONITOR-ONLY, same posture as "
      "the rest of this family"},
-    {"yuzu.guardian_legacy_sink_dropped_unwired",
-     "yuzu_fleet_guardian_legacy_sink_dropped_unwired",
+    {"yuzu.guardian_legacy_sink_dropped_unwired", "yuzu_fleet_guardian_legacy_sink_dropped_unwired",
      "Fleet sum of Guardian legacy-sink events dropped because emit_guard_event() ran "
      "before the event sink was wired (governance follow-up to #4783) - the pre-network-"
      "arm drop, a routine window on every agent boot, before agent.cpp's post-Subscribe "
@@ -193,7 +214,8 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
     {"yuzu.guardian_compensation_deadline_elapsed",
      "yuzu_fleet_guardian_compensation_deadline_elapsed",
      "Fleet sum of compensating teardowns an agent observed outstanding past the claim's own "
-     "compensation deadline (#4472; 5 s after the compensation became owed, fixed in production and "
+     "compensation deadline (#4472; 5 s after the compensation became owed, fixed in production "
+     "and "
      "changed only by tests; the pending-Disarm threshold, by contrast, is a fixed 30 s from "
      "claim creation), counted once per claim. The count is observed at the next heartbeat "
      "maintenance pass (about 30 s, only while prefer_spark is on), so it can lag the 5 s "
@@ -226,7 +248,8 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
      "Fleet sum of Spark Disarm claims an agent's expiry reaper queued for an orphan key (#5404). "
      "Steady state 0. A nonzero value means a release took the last rule off a subscription "
      "key without a teardown being queued (the key's reference count reached zero unnoticed) "
-     "and the reaper recovered it by queuing one. The backend disarm itself runs afterwards and off-lock; this "
+     "and the reaper recovered it by queuing one. The backend disarm itself runs afterwards and "
+     "off-lock; this "
      "counter does not say it completed (see yuzu_fleet_guardian_disarm_pending_age_seconds_max "
      "and yuzu_fleet_guardian_disarm_deadline_elapsed). Cumulative per agent process (resets on "
      "restart); the exported fleet sum is rebuilt every sweep. MONITOR-ONLY, same posture as the "
@@ -264,7 +287,8 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
     {"yuzu.guardian_claim_drain_failures", "yuzu_fleet_guardian_claim_drain_failures",
      "Fleet sum of Spark claim bookkeeping steps that threw and were contained (#5404). It "
      "counts contained throws, not claims, and does not by itself say what became of the "
-     "affected claim. Steady state 0. A nonzero value means inspect the agent log. Cumulative per agent process (resets on restart). "
+     "affected claim. Steady state 0. A nonzero value means inspect the agent log. Cumulative per "
+     "agent process (resets on restart). "
      "MONITOR-ONLY, same posture as the rest of this family"},
     {"yuzu.guardian_retained_tombstones", "yuzu_fleet_guardian_retained_tombstones",
      "Fleet sum of retained tombstones (#5404): dead, never-started Arm claims that still hold "
@@ -291,8 +315,7 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
      "(yuzu_fleet_guardian_detach_sweep_left_residue) increments both. Steady state 0. "
      "Cumulative per agent process (resets on restart). MONITOR-ONLY, same posture as the rest "
      "of this family"},
-    {"yuzu.guardian_detach_post_commit_failures",
-     "yuzu_fleet_guardian_detach_post_commit_failures",
+    {"yuzu.guardian_detach_post_commit_failures", "yuzu_fleet_guardian_detach_post_commit_failures",
      "Fleet sum of post-mutation steps of a Spark detach that threw and were contained (#5404): "
      "the non-durable outbox drop, or the synchronous backend disarm of an inline-type "
      "mechanism, whose swallowed throw can leave that engine subscription live and unowned. A "
@@ -311,15 +334,63 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
      "(#5404): the heartbeat thread's ack-drain and generation-advance tick (which includes the "
      "runtime's expiry and reaper pass; this source is live only while prefer_spark is on), and "
      "the content-hash, push-rule indexing (duplicate-id check) and begin-application "
-     "steps of applying a push (not gated on prefer_spark). Steady state 0. A caught throw skips the rest of that tick's ack drain, "
+     "steps of applying a push (not gated on prefer_spark). Steady state 0. A caught throw skips "
+     "the rest of that tick's ack drain, "
      "and one that recurs every tick repeats the skip. Cumulative per agent process "
      "(resets on restart). MONITOR-ONLY, same posture as the rest of this family"},
+    // ---- #7658: the two routine Spark-path volume counters (SUM, graph-only) ----
+    // Sparse (0 omits the tag) and structurally ABSENT while prefer_spark_ is false: the skip and
+    // rebuild decisions exist only on the Spark path. They carry the VOLUME bound
+    // (kMaxGuardianHealthVolumeCount, 2^53 - 1, a saturating sum) instead of the 1e9 fault ceiling,
+    // and are NOT counted in yuzu_fleet_guardian_health_reporting (see
+    // is_guardian_health_volume_row). The three should-stay-0 Spark runtime catch counters are NOT
+    // here: they are a count of agents, in kGuardianSparkFaultMetrics below.
+    {"yuzu.guardian_rules_skipped", "yuzu_fleet_guardian_rules_skipped",
+     "Fleet sum of rules a push (full or delta) or the boot re-arm left alone because the agent "
+     "confirmed their arm healthy and "
+     "unchanged (#7658). A NORMAL healthy event: the value is volume, not a fault signal, and a "
+     "high or rising value is not bad news by itself. A skip whose identical arm is still in "
+     "flight is not counted. Cumulative per agent process (resets on restart), sparse (an agent "
+     "omits it at 0), and absent while prefer_spark is false (the skip decision exists only on "
+     "the Spark path), so absent here is not a measurement. The exported fleet sum is rebuilt "
+     "every sweep per core replica (sum across replicas). No per-agent axis. MONITOR-ONLY, same "
+     "posture as the rest of this family"},
+    {"yuzu.guardian_rules_rebuilt_unhealthy", "yuzu_fleet_guardian_rules_rebuilt_unhealthy",
+     "Fleet sum of rebuild attempts (tear down and re-arm; the attempt may still fail "
+     "afterwards) a push or the boot re-arm made on a rule because its existing arm was "
+     "unhealthy or could not "
+     "be shown healthy (#7658): the faulted_key, dead_key, health_unknown and unknown_episode "
+     "rebuild reasons, decided on the reason the agent finally used. Not subscription_replaced, "
+     "first_attach, key_busy, content_changed, the baseline reasons or other. Rebuilding a rule "
+     "on a faulted or dead watch is the designed recovery, so a nonzero value is expected on a "
+     "Spark-path fleet: volume, not a fault signal. Cumulative per agent process (resets on "
+     "restart), sparse, and absent while prefer_spark is false. The exported fleet sum is "
+     "rebuilt every sweep per core replica (sum across replicas). No per-agent axis. "
+     "MONITOR-ONLY, same posture as the rest of this family"},
 };
 
 /// Derived with std::size, never a literal - see the sibling table's comment in
 /// guardian_journal_fleet_tags.hpp for why a hardcoded count is a governance finding
 /// waiting to happen.
 inline constexpr std::size_t kNGuardianHealthMetrics = std::size(kGuardianHealthMetrics);
+
+/// The last `kNGuardianHealthVolumeRows` rows of kGuardianHealthMetrics are the #7658 cumulative
+/// VOLUME rows (kMaxGuardianHealthVolumeCount bound, saturating sum, and NOT counted in
+/// kGuardianHealthReportingGauge: an agent that reports only routine volume is not an agent with a
+/// problem, the same exclusion the age rows carry). The static_assert below fails the build if a
+/// row is appended after them or they are reordered, so this positional rule cannot silently drift.
+inline constexpr std::size_t kNGuardianHealthVolumeRows = 2;
+static_assert(kNGuardianHealthMetrics >= kNGuardianHealthVolumeRows);
+static_assert(std::string_view{kGuardianHealthMetrics[kNGuardianHealthMetrics - 2].tag} ==
+                      "yuzu.guardian_rules_skipped" &&
+                  std::string_view{kGuardianHealthMetrics[kNGuardianHealthMetrics - 1].tag} ==
+                      "yuzu.guardian_rules_rebuilt_unhealthy",
+              "the last two rows of kGuardianHealthMetrics must be the #7658 volume rows; a row "
+              "added after them would silently take the volume bound and the reporting exclusion");
+
+[[nodiscard]] constexpr bool is_guardian_health_volume_row(std::size_t row) noexcept {
+    return row >= kNGuardianHealthMetrics - kNGuardianHealthVolumeRows;
+}
 
 /// #5403, #4472: the AGE family - a SEPARATE, MAX-rollup table, same reasoning as
 /// kGuardianJournalAgeMetrics (guardian_journal_fleet_tags.hpp). Not rows of the table above:
@@ -416,8 +487,11 @@ inline constexpr std::size_t kNGuardianHealthAgeMetrics = std::size(kGuardianHea
 /// yuzu.guardian_unhealthy_*/guardian_priority_demoted/guardian_outbox_backpressure_drops/
 /// guardian_legacy_sink_events_lost/guardian_legacy_sink_gap_rules/
 /// guardian_legacy_sink_dropped_unwired/guardian_disarm_deadline_elapsed/
-/// guardian_compensation_deadline_elapsed tag or any of the #5404 Spark claim-lifecycle tags
-/// (the #5403 and #4472 pending-age tags do not count here; see kGuardianHealthAgeMetrics).
+/// guardian_compensation_deadline_elapsed tag, or any of the #5404 Spark claim-lifecycle tags (the
+/// #5403 and #4472 pending-age tags and the two #7658 volume tags guardian_rules_skipped /
+/// guardian_rules_rebuilt_unhealthy do not count here: see kGuardianHealthAgeMetrics and
+/// is_guardian_health_volume_row; the #7658 fault trio is a separate count-of-agents family with
+/// its own `_reporting{os}`).
 inline constexpr const char* kGuardianHealthReportingGauge = "yuzu_fleet_guardian_health_reporting";
 inline constexpr const char* kGuardianHealthReportingHelp =
     "Agents whose latest heartbeat carried at least one parseable "
@@ -427,9 +501,10 @@ inline constexpr const char* kGuardianHealthReportingHelp =
     "(#4783), yuzu.guardian_disarm_deadline_elapsed (#5403), "
     "yuzu.guardian_compensation_deadline_elapsed (#4472), or any #5404 Spark "
     "claim-lifecycle tag in this table (yuzu.guardian_orphan_disarms_started through "
-    "yuzu.guardian_ack_maint_exceptions) (the "
-    "yuzu.guardian_disarm_pending_age_seconds and "
-    "yuzu.guardian_compensation_pending_age_seconds age tags do not count here) - the "
+    "yuzu.guardian_ack_maint_exceptions); the routine #7658 yuzu.guardian_rules_skipped / "
+    "yuzu.guardian_rules_rebuilt_unhealthy volume tags and the "
+    "yuzu.guardian_disarm_pending_age_seconds "
+    "and yuzu.guardian_compensation_pending_age_seconds age tags do not count here - the "
     "coverage denominator for this "
     "family. Published every sweep INCLUDING 0, unlike the counters above. READ 0 "
     "CAREFULLY: because the writer is SPARSE (a 0 counter emits no tag), this counts "
@@ -443,7 +518,9 @@ inline constexpr const char* kGuardianHealthTagRejectedGauge =
 inline constexpr const char* kGuardianHealthTagRejectedHelp =
     "Guardian health tags PRESENT on a heartbeat this sweep but rejected by the "
     "forged-value parse (non-numeric, negative, over 10 digits, or above the "
-    "plausibility ceiling), including the #5403 pending-Disarm and #4472 compensation age tags. "
+    "1000000000 plausibility ceiling; the two cumulative volume rows of #7658 instead reject "
+    "over 16 digits or above 9007199254740991), including the #5403 pending-Disarm and #4472 "
+    "compensation age tags. "
     "An EMPTY value is skipped before the parse and is NOT counted here (the agent never writes "
     "one, so it can only come from a hand-forged heartbeat). Published every "
     "sweep INCLUDING 0. Without it a rejected "
@@ -451,6 +528,156 @@ inline constexpr const char* kGuardianHealthTagRejectedHelp =
     "goes absent and absent reads as clean. > 0 means some agent is shipping malformed "
     "Guardian health telemetry - investigate that agent, and re-check the ceiling "
     "before raising it";
+
+// ---- #7658: the Spark runtime catch-counter fault trio, a COUNT OF AGENTS (its own table) ----
+//
+// NOT rows of kGuardianHealthMetrics: that table is pinned 1:1 to the agent's GuardianHealthStats
+// (sparse uint64 counters, SUM). These three are should-stay-0 fault counters, and a fleet SUM of
+// per-process counters that reset on restart has no churn-robust alert form and cannot be read
+// as "how many endpoints". The shape is the dedup family's (dedup_fleet_tags.hpp) with two
+// differences: a count row is OMITTED for an `os` whose `_reporting` is 0 (dedup publishes its
+// counts every sweep), and the denominator is the presence row (row 0) read together with both
+// siblings, not "any parseable row". They live in the agent's GuardianSparkFaultStats, pinned to
+// THIS table by a sizeof static_assert in tests/unit/server/test_guardian_health_fleet_tags.cpp.
+//
+// EMISSION (writer: emit_guardian_spark_fault_tags): ALL THREE tags ship INCLUDING 0 while the
+// agent's Spark path is live (prefer_spark_ true with a wired runtime) and NOTHING otherwise. The
+// emitter builds all three values first and inserts the presence tag (row 0) LAST, so a throw can
+// leave siblings without the presence tag but never the presence tag without its siblings. An agent
+// that predates the export, or runs the legacy path (every released agent today), ships none and is
+// simply not measured.
+//
+// MEASURED (the denominator): an agent is counted in `_reporting{os}` and in the count rows ONLY
+// if the presence tag (row kGuardianSparkFaultPresenceIndex) parsed AND both sibling tags are
+// present. Per agent, per sweep:
+//   - none of the three present: skipped (not measured, not rejected);
+//   - any present but the set is not measured (presence absent or refused, or a sibling absent):
+//     counted once in `_tag_rejected{os}`, NOT in `_reporting`, in no count. A half-written or
+//     forged set is a loud rejection, never a clean 0 for a counter nobody sent;
+//   - measured, but a sibling VALUE refused: counted once in `_tag_rejected` AND in `_reporting`;
+//     its valid rows still count, the refused row does not (never clamped).
+// So a count never exceeds `_reporting` for the same `os`.
+//
+// STRICT, BY DESIGN: "measured" requires exactly kNGuardianSparkFaultMetrics (3) tags present. So
+// ADDING A FOURTH fault row is a wire-breaking change for deployed agents: every agent that still
+// ships three tags would read as a partial set and land in `_tag_rejected`, never `_reporting`.
+// Roll the agents first (so the fleet ships four before the server counts four), or version the
+// trio (a new presence tag), never widen this table in a server-first release.
+//
+// PUBLISH CONTRACT, per `os`: for every `os` the sweep saw, `_reporting{os}` and
+// `_tag_rejected{os}` publish every sweep INCLUDING 0. A count row publishes (including 0) for an
+// `os` only where
+// `_reporting{os}` is above 0, and is ABSENT elsewhere: an OS with no measured agent has no count
+// series, so no series means "not measured", never "clean". All five families carry the `os` label
+// (the closed normalize_os set: windows, linux, darwin, other, unknown, so agent bytes never reach
+// a label) and are cleared immediately before they are republished, inside the one sweep hold.
+//
+// SEMANTICS: each count is "agents whose value is above 0 since THAT AGENT'S last restart", not a
+// current condition (the runtime counters latch for the process). Per core replica (sum across
+// replicas), over the agents with a heartbeat in the last 90 s. An agent that fails over between
+// replicas can be counted by two replicas for up to 90 s (the old one's heartbeat has not aged
+// out yet), so a cross-replica sum can briefly double-count it. No per-agent axis; no alert
+// reads these (docs/observability-conventions.md records why).
+//
+// Name rule, asserted by the pin test: gauge == "yuzu_fleet_agents_" + the tag with its "yuzu."
+// prefix stripped. The two meta gauges are named ..._spark_fault_reporting /
+// ..._spark_fault_tag_rejected (the family qualifier keeps them from being read as fleet-wide
+// Guardian meta). HELP text is 7-bit ASCII (scripts/ci/check-metrics-help-ascii.sh).
+inline constexpr GuardianHealthMetric kGuardianSparkFaultMetrics[] = {
+    {"yuzu.guardian_health_probe_failures", "yuzu_fleet_agents_guardian_health_probe_failures",
+     "Agents that had their Spark runtime's backend health query throw at least once while a "
+     "push (or the boot re-arm) was deciding whether to keep a rule, since that agent's last "
+     "restart, not "
+     "currently "
+     "(heartbeat tag yuzu.guardian_health_probe_failures > 0, #7658). The affected rule was "
+     "treated as not healthy and rebuilt although it may have been fine (tallied health_unknown "
+     "on the agent's rebuild line, which has other causes too); the throw itself is not logged. "
+     "A latched count for the life of the agent process: an agent leaves it when it restarts, when "
+     "it has no "
+     "heartbeat for more than 90 s, or when a later heartbeat no longer carries a valid, complete "
+     "fault tag set. Counts "
+     "only agents counted in yuzu_fleet_agents_guardian_spark_fault_reporting for the same os, "
+     "published "
+     "every sweep including 0 where that is above 0. Per core replica (sum across replicas). An "
+     "agent that fails over can be counted by "
+     "two replicas for up to 90 s. No per-agent axis: the gauge names no agent. No alert reads it"},
+    {"yuzu.guardian_sweep_snapshot_failures", "yuzu_fleet_agents_guardian_sweep_snapshot_failures",
+     "Agents that had their Spark key-health sweep fail at least once to take its snapshot of "
+     "the armed keys (any exception, in practice an allocation failure), since that agent's last "
+     "restart, not currently "
+     "(heartbeat tag yuzu.guardian_sweep_snapshot_failures > 0, #7658). The sweep was skipped for "
+     "that one call and nothing else changed: a dead key was not reported on that poll tick, or "
+     "a push's kept rules were not refreshed from the backend; a later push or poll tick repairs "
+     "it, so a nonzero value is a memory-pressure hint more than an outage. A latched count for "
+     "the life of the agent process: an agent leaves it when it restarts, when it has no "
+     "heartbeat for more than 90 s, or when a later heartbeat no longer carries a valid, complete "
+     "fault tag set. Counts only agents counted in "
+     "yuzu_fleet_agents_guardian_spark_fault_reporting for the same os, published every sweep "
+     "including 0 "
+     "where that is above 0. Per core replica (sum across replicas). An agent that fails over can "
+     "be counted by "
+     "two replicas for up to 90 s. No per-agent axis: the "
+     "gauge names no agent. No alert reads it"},
+    {"yuzu.guardian_sweep_health_query_failures",
+     "yuzu_fleet_agents_guardian_sweep_health_query_failures",
+     "Agents that had the backend health query throw for at least one key during a Spark "
+     "key-health sweep, since that agent's last restart, not currently (heartbeat tag "
+     "yuzu.guardian_sweep_health_query_failures > 0, #7658). The key counted as unhealthy for "
+     "that sweep (a push's scoped detach tore its rules down and re-armed them) or was ignored by "
+     "the poll backstop (not reported dead on that tick). A latched count for the life of the "
+     "agent process: an agent leaves it when it restarts, when it has no "
+     "heartbeat for more than 90 s, or when a later heartbeat no longer carries a valid, complete "
+     "fault tag set. Counts only agents counted in "
+     "yuzu_fleet_agents_guardian_spark_fault_reporting for the same os, published every sweep "
+     "including 0 "
+     "where that is above 0. Per core replica (sum across replicas). An agent that fails over can "
+     "be counted by "
+     "two replicas for up to 90 s. No per-agent axis: the "
+     "gauge names no agent. No alert reads it"},
+};
+
+inline constexpr std::size_t kNGuardianSparkFaultMetrics = std::size(kGuardianSparkFaultMetrics);
+
+/// Row 0 is the PRESENCE tag: every Spark-path agent ships it (0 included), and the emitter writes
+/// it LAST, so a valid presence tag together with both siblings is "this agent is measured". A
+/// count is only taken from such an agent (see the MEASURED rule above).
+inline constexpr std::size_t kGuardianSparkFaultPresenceIndex = 0;
+static_assert(kGuardianSparkFaultPresenceIndex < kNGuardianSparkFaultMetrics,
+              "the presence row must exist in the table");
+
+/// The one label on all five families below. Its VALUES come from the server's normalize_os
+/// allowlist (windows, linux, darwin, other, unknown), never from agent bytes.
+inline constexpr const char* kGuardianSparkFaultLabelOs = "os";
+
+inline constexpr const char* kGuardianSparkFaultReportingGauge =
+    "yuzu_fleet_agents_guardian_spark_fault_reporting";
+inline constexpr const char* kGuardianSparkFaultReportingHelp =
+    "Agents of that os with a heartbeat in the last 90 s whose latest heartbeat carried a valid "
+    "yuzu.guardian_health_probe_failures tag AND both other yuzu.guardian_*_failures fault tags, "
+    "i.e. the Spark-path agents the yuzu_fleet_agents_guardian_*_failures counts are measuring "
+    "(#7658). An agent that predates the tags, runs with prefer_spark off (every released agent "
+    "today), or sent a partial set (the presence tag missing or invalid, or either sibling "
+    "missing) is not counted here; an agent whose set is complete but has a sibling VALUE the "
+    "server refused IS counted here (and in the tag_rejected gauge), with the refused row left "
+    "out of its count. So a 0 in those counts is "
+    "only reassuring when this is non-zero and close to the number of Spark-path agents you "
+    "expect. Per core replica (sum across replicas). An agent that fails over between "
+    "replicas can be counted by two replicas for up to 90 s, so a sum can briefly "
+    "double-count it. Published every sweep including 0, for each os the sweep saw";
+inline constexpr const char* kGuardianSparkFaultTagRejectedGauge =
+    "yuzu_fleet_agents_guardian_spark_fault_tag_rejected";
+inline constexpr const char* kGuardianSparkFaultTagRejectedHelp =
+    "Agents of that os whose latest heartbeat carried at least one of the three "
+    "yuzu.guardian_*_failures Spark fault tags but not a valid, complete set: a value the server "
+    "rejected (non-numeric, empty, negative, longer than 10 digits, or above the 1000000000 "
+    "plausibility ceiling), or the presence tag yuzu.guardian_health_probe_failures missing, or "
+    "one "
+    "of the other two missing (#7658). A rejected value is dropped, never clamped, and an agent "
+    "is counted once however many of its tags are bad; an agent whose set is partial, or whose "
+    "presence tag was rejected, is counted in none of the yuzu_fleet_agents_guardian_*_failures "
+    "counts and not in yuzu_fleet_agents_guardian_spark_fault_reporting. >0 means an agent is "
+    "sending malformed, partial or forged fault telemetry. Per core replica (sum across "
+    "replicas). Published every sweep including 0, for each os the sweep saw";
 
 /// Max digits accepted before the value is rejected unread. Checked FIRST in the parse
 /// so an implausible token is refused in O(1) without being scanned - runs under
@@ -491,6 +718,59 @@ inline std::optional<double> parse_guardian_health_count(std::string_view s) {
     if (v > kMaxPlausibleGuardianHealthCount)
         return std::nullopt; // implausible -> "did not report", never poison the sum
     return static_cast<double>(v);
+}
+
+static_assert(kMaxGuardianHealthVolumeCount <
+                      detail_pow10_health::pow10(kMaxHealthVolumeTokenDigits) &&
+                  kMaxGuardianHealthVolumeCount >=
+                      detail_pow10_health::pow10(kMaxHealthVolumeTokenDigits - 1),
+              "kMaxGuardianHealthVolumeCount no longer has exactly kMaxHealthVolumeTokenDigits "
+              "digits - adjust both together.");
+
+/// The volume-row counterpart of parse_guardian_health_count: same full-token, digits-only,
+/// never-clamped parse, with the volume bound (at most kMaxHealthVolumeTokenDigits digits, at most
+/// kMaxGuardianHealthVolumeCount). nullopt means "did not report", never 0.
+inline std::optional<double> parse_guardian_health_volume_count(std::string_view s) {
+    if (s.empty() || s.size() > kMaxHealthVolumeTokenDigits)
+        return std::nullopt;
+    unsigned long long v = 0;
+    const char* begin = s.data();
+    const char* end = s.data() + s.size();
+    auto [ptr, ec] = std::from_chars(begin, end, v);
+    if (ec != std::errc{} || ptr != end)
+        return std::nullopt;
+    if (v > kMaxGuardianHealthVolumeCount)
+        return std::nullopt;
+    return static_cast<double>(v);
+}
+
+/// Fleet-sum accumulate for a volume row: saturates at kMaxGuardianHealthVolumeCount, so the sum
+/// is monotonic in the agent set and never exceeds what a double gauge holds exactly.
+[[nodiscard]] inline double add_guardian_health_volume(double acc, double v) noexcept {
+    const double cap = static_cast<double>(kMaxGuardianHealthVolumeCount);
+    const double sum = acc + v;
+    return sum > cap ? cap : sum;
+}
+
+/// Verdict for one agent's value against one row of kGuardianSparkFaultMetrics.
+enum class GuardianSparkFaultVerdict {
+    kRejected, ///< malformed / forged / empty: counted once in tag_rejected, contributes to nothing
+    kNotCounted, ///< a valid 0: measured clean, not in the count
+    kCounted,    ///< a valid value above 0: the agent is in the count
+};
+
+/// Classify one PRESENT tag value. Same strict parse as every other health tag
+/// (parse_guardian_health_count: digits only, at most kMaxHealthTokenDigits characters, at most
+/// kMaxPlausibleGuardianHealthCount, never clamped). An EMPTY value is REJECTED here (the agent
+/// writes std::to_string and never an empty string, so it can only be a hand-forged heartbeat,
+/// and this family has no sparse "empty means nothing to report" reading). An ABSENT tag never
+/// reaches this function: the caller skips it.
+[[nodiscard]] inline GuardianSparkFaultVerdict
+classify_guardian_spark_fault_value(std::string_view raw) {
+    const auto v = parse_guardian_health_count(raw);
+    if (!v)
+        return GuardianSparkFaultVerdict::kRejected;
+    return *v > 0.0 ? GuardianSparkFaultVerdict::kCounted : GuardianSparkFaultVerdict::kNotCounted;
 }
 
 } // namespace yuzu::server::detail

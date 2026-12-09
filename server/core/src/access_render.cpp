@@ -3,6 +3,7 @@
 #include "access_render.hpp"
 
 #include "plural.hpp"
+#include "rbac_assignable_principal.hpp"
 #include "web_utils.hpp"
 
 #include <algorithm>
@@ -287,15 +288,20 @@ std::string assign_button(const AssignmentsView& v) {
 }
 
 std::string assignment_action(const PrincipalRole& g, const AssignmentsView& v) {
-    // Removal is a path-segment request: only a user principal whose id and role are plain
-    // segments (the DELETE route's own charset, minus dot-only names) is ever offered it.
-    const bool removable = g.principal_type == "user" && is_addressable_name(g.principal_id) &&
+    // Removal goes through DELETE .../assignments/{principal_id} for a plain username, or
+    // .../assignments?principal_id= for an SSO id (a path segment cannot carry ':' or '#'). Both
+    // address exactly the ids the A2 helper accepts; the ROLE is always a path segment, so it must
+    // stay a plain one (the route's own charset, minus dot-only names).
+    const bool removable = g.principal_type == "user" &&
+                           is_rbac_assignable_principal(g.principal_id) &&
                            is_addressable_name(g.role_name);
     if (!removable)
         return std::string("<span class=\"hint\" title=\"") +
-               (g.principal_type == "group" ? "Group grants are not removable through this route"
-                                            : "The removal route accepts local usernames only "
-                                              "(letters, digits, dot, dash, underscore)") +
+               (g.principal_type == "group"
+                    ? "Group grants are not removable through this route"
+                    : "Only a user grant for a local username or an oidc: or "
+                      "saml: sign-in id, with a plain role name, can be "
+                      "removed here") +
                "\">Not removable here</span>";
     if (!v.can_assign)
         return {};

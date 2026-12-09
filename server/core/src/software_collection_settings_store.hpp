@@ -28,7 +28,9 @@
 /// trimmed inside the write transaction (no wall-clock cutoff; see docs/clock-guarded-retention.md).
 ///
 /// Group ids carry no foreign key (cross-schema foreign keys are banned, ADR-0024 D4): a deleted
-/// group's row is orphaned. `list_all` returns it and it counts toward `kListRowCap`; the resolver
+/// group's row is orphaned until `CollectionSettingsOrphanOwner` removes it (#7274: its settings
+/// row and its history, after a group delete, after a settings write that may have raced one, and
+/// at boot). Until then `list_all` returns it and it counts toward `kListRowCap`; the resolver
 /// and the list route ignore a document whose group is not in the tree.
 ///
 /// Read rule (the stored row is configuration, never silently defaulted): a row whose
@@ -121,11 +123,18 @@ public:
     /// Test seam: shorten the bounded lease wait. Not for production use.
     void set_acquire_timeout_for_test(std::chrono::milliseconds t) noexcept { timeout_ = t; }
 
+    /// Test seam: the next `put`s really COMMIT, then report the acknowledgement as lost
+    /// (`Error::Kind::OutcomeUnknown`). Not for production use.
+    void set_report_unconfirmed_after_commit_for_test(bool on) noexcept {
+        report_unconfirmed_for_test_ = on;
+    }
+
 private:
     static constexpr std::chrono::milliseconds kAcquireTimeout{3000};
     std::chrono::milliseconds timeout_{kAcquireTimeout};
     pg::PgPool& pool_;
     bool open_{false};
+    bool report_unconfirmed_for_test_{false};
 };
 
 } // namespace yuzu::server

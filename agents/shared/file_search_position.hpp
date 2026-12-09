@@ -53,7 +53,11 @@ enum class GapCause {
     match_cap,
     // an entry whose reparse tag is not one the leg understands (or a directory whose kind the leg will
     // not enter): not searched
-    reparse_unknown
+    reparse_unknown,
+    // a file whose name matched but whose header could not be read to a verdict while a version or product
+    // filter was set (denied, changed, a placeholder, a bound hit, malformed, or a read that did not
+    // complete): neither reported nor ruled out
+    version_unreadable
 };
 
 [[nodiscard]] constexpr const char* to_token(GapCause c) noexcept {
@@ -82,6 +86,8 @@ enum class GapCause {
         return "match_cap";
     case GapCause::reparse_unknown:
         return "reparse_unknown";
+    case GapCause::version_unreadable:
+        return "version_unreadable";
     }
     return "unknown";
 }

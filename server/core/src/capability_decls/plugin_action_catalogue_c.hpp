@@ -10,7 +10,8 @@
 /// PR1.9 data C: the command-capability catalogue fragment for the 12
 /// network/security agent plugins (PR1.10 group C) — network_config,
 /// netprobe, netstat, network_diag, network_actions, discovery,
-/// wifi, wol, http_client, certificates, firewall, rdp_control.
+/// wifi, wol, http_client, firewall, rdp_control (certificates moved to its own
+/// fragment, `plugin_action_catalogue_certificates.hpp`).
 /// (sockwho retired into netstat's `attribution` action, #3403 -- was its
 /// own plugin group member here, now a second netstat row below.)
 /// One row per action, grouped by plugin below (each group cites the
@@ -41,7 +42,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 35> kPluginActionCatalogueC{{
+inline constexpr std::array<CommandCapability, 32> kPluginActionCatalogueC{{
     // ── network_config (agents/plugins/network_config/src/network_config_plugin.cpp) ──
     // All seven actions only report existing adapter/DNS/proxy/route configuration —
     // no local or remote state is ever changed.
@@ -321,41 +322,6 @@ inline constexpr std::array<CommandCapability, 35> kPluginActionCatalogueC{{
         .operation = authz::Operation::Read,
         .risk_tier = authz::RiskTier::Low,
         .execute_gate = ExecuteGate::None,
-    },
-
-    // ── certificates (agents/plugins/certificates/src/certificates_plugin.cpp) ──
-    {
-        .plugin = "certificates",
-        .action = "list",
-        .dispatch_class = DispatchClass::ReadOnly,
-        .mutability = Mutability::None,
-        .securable = "Security",
-        .operation = authz::Operation::Read,
-        .risk_tier = authz::RiskTier::Low,
-        .execute_gate = ExecuteGate::None,
-    },
-    {
-        .plugin = "certificates",
-        .action = "details",
-        .dispatch_class = DispatchClass::ReadOnly,
-        .mutability = Mutability::None,
-        .securable = "Security",
-        .operation = authz::Operation::Read,
-        .risk_tier = authz::RiskTier::Low,
-        .execute_gate = ExecuteGate::None,
-    },
-    {
-        .plugin = "certificates",
-        .action = "delete",
-        // Removes a certificate from a system/user store or keychain; this
-        // plugin has no "restore" action and does not retain the deleted
-        // cert's bytes anywhere, so a deletion cannot be undone through it.
-        .dispatch_class = DispatchClass::Destructive,
-        .mutability = Mutability::Irreversible,
-        .securable = "Security",
-        .operation = authz::Operation::Delete,
-        .risk_tier = authz::RiskTier::High,
-        .execute_gate = ExecuteGate::AdminOrApproval,
     },
 
     // ── firewall (agents/plugins/firewall/src/firewall_plugin.cpp) ──

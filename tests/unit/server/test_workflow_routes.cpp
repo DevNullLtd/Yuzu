@@ -54,6 +54,7 @@
 #include <nlohmann/json.hpp>
 
 #include "../test_helpers.hpp"
+#include "test_policy_fragment_helper.hpp"
 
 #include <algorithm>
 #include <array>
@@ -164,6 +165,11 @@ struct ExecHarness {
     yuzu::server::detail::StreamBudget* stream_budget{nullptr};
     /// The server's draining state, read by the synchronous workflow-run routes (unset = never).
     std::function<bool()> draining;
+    /// WP06 F4: the authorise-an-instruction closure a pack's PolicyFragment install asks, set by a
+    /// test after construction. Only reached when the harness was built with
+    /// `wire_authorize_instruction`; left unwired (the default) the route refuses a pack whose
+    /// fragment names an instruction, as production does without the closure.
+    yuzu::server::AuthorizeInstructionFn authorize_instruction_fn;
 
     fs::path instr_db, wf_db;
     std::unique_ptr<ExecutionTracker> tracker;
@@ -267,6 +273,8 @@ struct ExecHarness {
     /// PR #3939 review fix round: exercises the new scope_parse_error ->
     /// invalid_scope branch this route gained.
     std::optional<std::string> dispatch_scope_parse_error_override;
+    /// ADR-3011: a build-time chokepoint refusal the stub's outcome carries (`denied`).
+    std::optional<yuzu::server::detail::DispatchDenial> dispatch_denied_override;
     /// PR 4 audit-coverage regression net: captures every audit_fn call
     /// the routes layer makes so tests can assert the SSE handler's
     /// audit-on-success / audit-absence-on-denied policy (qe-S4).
@@ -381,7 +389,10 @@ struct ExecHarness {
                          // #7110: opt-in real ApprovalManager so a `role-gated` definition
                          // reaches the legacy execute handler's post-row approval-mode recheck
                          // (with none wired, any non-auto definition is 503 at entry).
-                         bool with_approval_manager = false)
+                         bool with_approval_manager = false,
+                         // WP06 F4: hand the route the authorise-an-instruction closure (the
+                         // member `authorize_instruction_fn`, which a test sets).
+                         bool wire_authorize_instruction = false)
         : stream_budget(budget),
           instr_db(uniq("wf-routes-inst")),
           wf_db(uniq("wf-routes-wf")) {
@@ -533,7 +544,8 @@ struct ExecHarness {
                    .unknown_plugin_count = dispatch_unknown_plugin_count_override,
                    .kill_switched_os_count = dispatch_kill_switched_os_count_override,
                    .os_gate_unreadable = dispatch_os_gate_unreadable_override,
-                   .route_unreadable = dispatch_route_unreadable_override};
+                   .route_unreadable = dispatch_route_unreadable_override,
+                   .denied = dispatch_denied_override};
         };
 
         // PR 2.5 (#670): deps-struct refactor. WorkflowRoutes::register_routes
@@ -619,6 +631,18 @@ struct ExecHarness {
         wf_deps.metrics = &metrics;            // #2500 targeting-refusal counter
         wf_deps.capability_registry = &capability_registry; // BR-001 targeting gate
         wf_deps.param_validators = std::move(param_validators_override);
+        if (wire_authorize_instruction) {
+            wf_deps.authorize_instruction_fn =
+                [this](const httplib::Request& req,
+                       const std::string& id) -> yuzu::server::InstructionAuthority {
+                if (authorize_instruction_fn)
+                    return authorize_instruction_fn(req, id);
+                yuzu::server::InstructionAuthority unset;
+                unset.status = 503;
+                unset.message = "test authoriser not set";
+                return unset;
+            };
+        }
         routes.register_routes(sink, std::move(wf_deps));
         // A browser sends these on every same-origin write; execute refuses a cookie-session
         // dispatch without them (the cross-site tests clear or override them).
@@ -1286,6 +1310,193 @@ TEST_CASE("executions page detail: a confined devices slot hides the dispatched 
     // Total is the visible count (1), never the stored targeted 3.
     CHECK(res->body.find("<div class=\"v exec-kpi-value\">1</div><div class=\"l\">Total</div>") !=
           std::string::npos);
+}
+
+TEST_CASE("executions drawer: a device the server gave up on is counted and listed as failed "
+          "(#3844)",
+          "[pg][workflow][executions][detail][confinement]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool);
+    h.make_def("def-G", "G def");
+    const auto eid = h.make_exec("def-G", "completed", 3, 1, 0, 1735689600, "carol");
+    h.agent_status(eid, "agent-in", "success");
+    h.agent_status(eid, "agent-running", "running");
+    REQUIRE(h.tracker->record_dispatch_targets(
+        eid,
+        {{"agent-in", yuzu::server::TargetDisposition::Contacted},
+         {"agent-silent", yuzu::server::TargetDisposition::Contacted},
+         {"agent-lost", yuzu::server::TargetDisposition::Contacted},
+         {"agent-running", yuzu::server::TargetDisposition::Contacted},
+         {"agent-out", yuzu::server::TargetDisposition::Contacted}},
+        /*connected_only=*/false));
+    // What the deadline sweep stores for a device it gives up on: an outcome on the target,
+    // with no agent row (silent, lost, out) or over a stored `running` one.
+    exec_sql(db.dsn(), "UPDATE execution_tracker.execution_target SET outcome = 'timed_out' "
+                       "WHERE agent_id IN ('agent-silent', 'agent-running', 'agent-out')");
+    exec_sql(db.dsn(), "UPDATE execution_tracker.execution_target SET outcome = 'unknown' "
+                       "WHERE agent_id = 'agent-lost'");
+
+    const auto failed_kpi = [](int n) {
+        return "exec-kpi-value--err\">" + std::to_string(n) + "</div>";
+    };
+    auto all = h.sink.Get("/fragments/executions/" + eid + "/detail");
+    REQUIRE(all);
+    REQUIRE(all->status == 200);
+    CHECK(all->body.find(failed_kpi(4)) != std::string::npos);
+    CHECK(occurrences(all->body, "status-failed\">timed_out</span>") == 3);
+    CHECK(occurrences(all->body, "status-failed\">unknown</span>") == 1);
+    // Exit code and duration are both dashed, also over the stored running row.
+    CHECK(occurrences(all->body, "<td class=\"per-agent-exit-code\">—</td><td>—</td>") == 4);
+    CHECK(occurrences(all->body, "agent-cell agent-cell--failed") == 4);
+    CHECK(all->body.find("data-given-up-unread") == std::string::npos);
+
+    // Confined: only the in-scope silent device is added, and the total counts what is shown.
+    h.fleet_read_scope = yuzu::server::authz::VisibleSet{
+        std::unordered_set<std::string>{"agent-in", "agent-silent"}};
+    auto scoped = h.sink.Get("/fragments/executions/" + eid + "/detail");
+    REQUIRE(scoped);
+    REQUIRE(scoped->status == 200);
+    CHECK(scoped->body.find(failed_kpi(1)) != std::string::npos);
+    CHECK(scoped->body.find("exec-kpi-value\">2</div><div class=\"exec-kpi-label\">Total</div>") !=
+          std::string::npos);
+    CHECK(occurrences(scoped->body, "status-failed\">timed_out</span>") == 1);
+    CHECK(scoped->body.find("agent-out") == std::string::npos);
+
+    // The extra read fails: the stored rows are still served, with a notice, not a 503.
+    h.fleet_read_scope = std::nullopt;
+    exec_sql(db.dsn(),
+             "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden_3844");
+    auto degraded = h.sink.Get("/fragments/executions/" + eid + "/detail");
+    exec_sql(db.dsn(),
+             "ALTER TABLE execution_tracker.target_hidden_3844 RENAME TO execution_target");
+    REQUIRE(degraded);
+    CHECK(degraded->status == 200);
+    CHECK(degraded->body.find("data-given-up-unread=\"true\"") != std::string::npos);
+    CHECK(degraded->body.find("agent-in") != std::string::npos);
+    CHECK(degraded->body.find("agent-silent") == std::string::npos);
+
+    // The same failure for a confined viewer: the notice, and still only in-scope rows.
+    h.fleet_read_scope = yuzu::server::authz::VisibleSet{
+        std::unordered_set<std::string>{"agent-in", "agent-silent"}};
+    exec_sql(db.dsn(),
+             "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden_3844");
+    auto confined = h.sink.Get("/fragments/executions/" + eid + "/detail");
+    exec_sql(db.dsn(),
+             "ALTER TABLE execution_tracker.target_hidden_3844 RENAME TO execution_target");
+    REQUIRE(confined);
+    CHECK(confined->status == 200);
+    CHECK(confined->body.find("data-given-up-unread=\"true\"") != std::string::npos);
+    CHECK(confined->body.find("agent-in") != std::string::npos);
+    CHECK(confined->body.find("agent-running") == std::string::npos);
+}
+
+TEST_CASE("executions drawer: a given-up device sorts as failed, stays out of the duration "
+          "figures and adds no response rows (#3844)",
+          "[pg][workflow][executions][detail]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool);
+    h.make_def("def-D", "D def");
+    const auto eid = h.make_exec("def-D", "completed", 5, 1, 1, 1735689600, "carol");
+    h.agent_status(eid, "agent-ok", "success");                        // 60 s
+    h.agent_status(eid, "agent-failed", "failure", 1, {}, 1735689610); // 10 s
+    // Answered an hour after dispatch, after the server had given up on it.
+    h.agent_status(eid, "agent-late", "success", 0, {}, 1735693200);
+    // The server's UNKNOWN outcome with a stored finish time (30 s): it is a given-up device too.
+    h.agent_status(eid, "agent-unknown", "success", 0, {}, 1735689630);
+    REQUIRE(h.tracker->record_dispatch_targets(
+        eid,
+        {{"agent-ok", yuzu::server::TargetDisposition::Contacted},
+         {"agent-failed", yuzu::server::TargetDisposition::Contacted},
+         {"agent-late", yuzu::server::TargetDisposition::Contacted},
+         {"agent-unknown", yuzu::server::TargetDisposition::Contacted},
+         {"agent-silent", yuzu::server::TargetDisposition::Contacted}},
+        /*connected_only=*/false));
+    exec_sql(db.dsn(), "UPDATE execution_tracker.execution_target SET outcome = 'timed_out' "
+                       "WHERE agent_id IN ('agent-late', 'agent-silent')");
+    exec_sql(db.dsn(), "UPDATE execution_tracker.execution_target SET outcome = 'unknown' "
+                       "WHERE agent_id = 'agent-unknown'");
+    // Untagged rows are joined on the devices that reported a status: agent-silent never
+    // reported, so its stored response is left out.
+    h.store_response("def-D", "agent-ok", "from-ok", "", 1735689610, "os_info");
+    h.store_response("def-D", "agent-silent", "from-silent", "", 1735689610, "os_info");
+
+    auto res = h.sink.Get("/fragments/executions/" + eid + "/detail");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto& body = res->body;
+    const auto row = [&](const std::string& agent) {
+        return body.find("per-agent-row-" + eid + "-" + agent);
+    };
+    REQUIRE(row("agent-ok") != std::string::npos);
+    CHECK(row("agent-late") < row("agent-ok"));
+    CHECK(row("agent-silent") < row("agent-ok"));
+    CHECK(row("agent-unknown") < row("agent-ok"));
+    // Among the failed, a shown duration sorts ahead of the given-up device's hour.
+    CHECK(row("agent-failed") < row("agent-late"));
+    CHECK(row("agent-failed") < row("agent-unknown"));
+    // Counted by the server's outcome, not the stored answer: the unknown device is failed, so
+    // the one success is agent-ok and the four failures are failed, late, unknown and silent.
+    CHECK(body.find("exec-kpi-value--ok\">1</div><div class=\"exec-kpi-label\">Succeeded") !=
+          std::string::npos);
+    CHECK(body.find("exec-kpi-value--err\">4</div><div class=\"exec-kpi-label\">Failed") !=
+          std::string::npos);
+    // Only the 10 s and 60 s rows count: with the hour included both figures would read 1m 0s,
+    // and with the unknown device's 30 s included both would read 30.0 s.
+    CHECK(body.find("exec-kpi-value\">10.0 s</div><div class=\"exec-kpi-label\">p50 duration") !=
+          std::string::npos);
+    CHECK(body.find("exec-kpi-value\">10.0 s</div><div class=\"exec-kpi-label\">p95 duration") !=
+          std::string::npos);
+    // The 60 s row fills the bar scale.
+    CHECK(body.find("duration-bar--succeeded\" style=\"width:100%\" role=\"img\" "
+                    "aria-label=\"60000 ms\"") != std::string::npos);
+    CHECK(body.find("title=\"agent-late · timed_out\"") != std::string::npos);
+    // No duration is shown for it, though its stored finish time would give 30000 ms.
+    CHECK(body.find("title=\"agent-unknown · unknown\"") != std::string::npos);
+    CHECK(body.find("30000 ms") == std::string::npos);
+    CHECK(body.find("title=\"agent-ok · success · 60000 ms\"") != std::string::npos);
+    CHECK(body.find("Show responses (1)") != std::string::npos);
+    CHECK(body.find("from-silent") == std::string::npos);
+}
+
+TEST_CASE("executions drawer: given-up devices count as failed in the over-1024 buckets (#3844)",
+          "[pg][workflow][executions][detail]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool);
+    h.make_def("def-B", "B def");
+    const auto eid = h.make_exec("def-B", "completed", 1100, 0, 0, 1735689600, "carol");
+    std::vector<yuzu::server::DispatchTarget> targets;
+    for (int i = 0; i < 1100; ++i)
+        targets.push_back({"agent-" + std::to_string(10000 + i),
+                           yuzu::server::TargetDisposition::Contacted});
+    REQUIRE(h.tracker->record_dispatch_targets(eid, targets, /*connected_only=*/false));
+    exec_sql(db.dsn(), "UPDATE execution_tracker.execution_target SET outcome = 'timed_out'");
+
+    auto res = h.sink.Get("/fragments/executions/" + eid + "/detail");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(occurrences(res->body, "agent-cell agent-cell--bucket agent-cell--failed") == 10);
+    CHECK(res->body.find("Decile 1: 0 succeeded / 110 failed / 0 running / 0 pending") !=
+          std::string::npos);
+}
+
+TEST_CASE("executions list: Enter or Space clicks the row, so the drawer loads (#3844)",
+          "[pg][workflow][executions][list]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool);
+    h.make_def("def-K", "K def");
+    h.make_exec("def-K", "succeeded", 1, 1, 0);
+    auto res = h.sink.Get("/fragments/executions");
+    REQUIRE(res);
+    // The load is `hx-trigger="click once"`: calling the toggle alone would never fetch it.
+    // A held key repeats keydown: only the first one may click, or the drawer flickers open and
+    // shut (tests/test_exec_drawer_behaviour.py runs this handler).
+    CHECK(res->body.find("{event.preventDefault();if(!event.repeat)this.click();}") !=
+          std::string::npos);
+    CHECK(res->body.find("preventDefault();toggleExecDetail(this)") == std::string::npos);
 }
 
 TEST_CASE("executions page detail: the responses list is scope-filtered before the total and "
@@ -3254,6 +3465,39 @@ TEST_CASE("instruction execute: a plugin absent from every target's inventory re
     auto body = nlohmann::json::parse(res->body);
     CHECK(body["error"]["reason"] == "plugin_not_found");
     CHECK(body["error"]["retry_after_ms"].is_null());
+}
+
+// ADR-3011: a build-time refusal (a secret reference that is not configured) is answered with its
+// denial's reason and the shared wording, not as the generic no-agents 503.
+TEST_CASE("instruction execute: a build-time secret denial answers its own reason and the shared "
+          "text, not the generic no-agents 503",
+          "[pg][workflow][executions][execute][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool);
+    h.make_def("def-SD", "SD");
+    h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::SecretNotConfigured, "PluginSecret",
+        yuzu::server::authz::Operation::Read};
+    auto res = h.sink.Post("/api/instructions/def-SD/execute", R"({"agent_ids":["agent-1"]})");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    auto body = nlohmann::json::parse(res->body);
+    CHECK(body["error"]["reason"] == "secret_not_configured");
+    CHECK(body["error"]["retry_after_ms"].is_null());
+    CHECK(body["error"]["message"].get<std::string>().find("no deliverable secret is configured") !=
+          std::string::npos);
+    CHECK(res->body.find("no agents reached") == std::string::npos);
+
+    h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::SecretUnavailable, "PluginSecret",
+        yuzu::server::authz::Operation::Read};
+    auto res2 = h.sink.Post("/api/instructions/def-SD/execute", R"({"agent_ids":["agent-1"]})");
+    REQUIRE(res2);
+    CHECK(res2->status == 500);
+    auto body2 = nlohmann::json::parse(res2->body);
+    CHECK(body2["error"]["reason"] == "secret_unavailable");
+    CHECK(body2["error"]["retry_after_ms"] == 5000);
 }
 
 TEST_CASE("instruction execute: every target on a switched-off OS reports "
@@ -6939,7 +7183,7 @@ TEST_CASE("M2-2: a pack's own policy fragment still used by a policy blocks the 
                 def_id = *id;
             return id;
         }
-        return policies.create_fragment(fragment_naming(def_id, "own-frag-used"));
+        return yuzu::test::create_fragment_for_test(policies, fragment_naming(def_id, "own-frag-used"));
     };
     auto installed = h.product_pack_store->install(bundle.yaml, install_fn);
     REQUIRE(installed.has_value());
@@ -7009,7 +7253,7 @@ std::string install_def_fragment_pack(ExecHarness& h, PolicyStore& policies,
             return id;
         }
         if (kind == "PolicyFragment")
-            return policies.create_fragment(fragment_naming(def_id, fragment_id));
+            return yuzu::test::create_fragment_for_test(policies, fragment_naming(def_id, fragment_id));
         auto pid = policies.create_policy(policy_using(fragment_id));
         if (pid)
             policy_id = *pid;
@@ -7275,7 +7519,7 @@ TEST_CASE("N4-2: a policy-held fragment of a pack with no definition is still to
                                "name: held-frag\n";
     auto install_fn = [&](const std::string&,
                           const std::string&) -> std::expected<std::string, std::string> {
-        return policies.create_fragment(fragment_naming("no-such-definition", "held-frag"));
+        return yuzu::test::create_fragment_for_test(policies, fragment_naming("no-such-definition", "held-frag"));
     };
     auto installed = h.product_pack_store->install(bundle, install_fn);
     REQUIRE(installed.has_value());
@@ -7305,7 +7549,7 @@ TEST_CASE("N4-2b: a failed delete of a pack's own policy aborts the uninstall an
     REQUIRE(policies.is_open());
     ExecHarness h(pool, true, nullptr, true, /*with_workflow_engine=*/true, true,
                   /*with_product_pack_store=*/true, {}, {}, false, {}, {}, {}, {}, {}, &policies);
-    REQUIRE(policies.create_fragment(fragment_naming("no-such-definition", "frag-for-pol"))
+    REQUIRE(yuzu::test::create_fragment_for_test(policies, fragment_naming("no-such-definition", "frag-for-pol"))
                 .has_value());
     std::string policy_id;
     const std::string bundle = "apiVersion: yuzu.io/v1alpha1\nkind: ProductPack\nname: policy-only\n"
@@ -7990,7 +8234,7 @@ TEST_CASE("7921: sixty own fragments: the used one names its first three policie
                 def_id = *id;
             return id;
         }
-        return policies.create_fragment(fragment_naming(def_id, "frag-" + std::to_string(fragment_n++)));
+        return yuzu::test::create_fragment_for_test(policies, fragment_naming(def_id, "frag-" + std::to_string(fragment_n++)));
     };
     auto installed = h.product_pack_store->install(yaml, install_fn);
     REQUIRE(installed.has_value());
@@ -8046,11 +8290,11 @@ TEST_CASE("7921: the batched referrer reads match any id of the list, once, and 
     auto w_o = workflows.create_workflow(workflow_naming("def-other", "w-other"));
     REQUIRE((w_ab && w_c && w_o));
     // a fragment naming "a" and "b" (check and fix), one naming "c"
-    auto f_ab = policies.create_fragment(
+    auto f_ab = yuzu::test::create_fragment_for_test(policies,
         "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\nid: frag-ab\ndisplayName: frag-ab\n"
         "spec:\n  check:\n    instruction: def-a\n    compliance: \"true\"\n"
         "  fix:\n    instruction: def-b\n");
-    auto f_c = policies.create_fragment(fragment_naming("def-c", "frag-c"));
+    auto f_c = yuzu::test::create_fragment_for_test(policies, fragment_naming("def-c", "frag-c"));
     REQUIRE((f_ab && f_c));
 
     const std::vector<std::string> ids{"def-a", "def-b", "def-c"};
@@ -8323,13 +8567,13 @@ TEST_CASE("7921: hostile definition ids are matched exactly by the batched reads
     const std::string hostile = "a b\"c,d{e}f\\g";
     auto s = schedules.create_schedule(schedule_naming(hostile));
     auto w = workflows.create_workflow(workflow_naming_quoted(hostile, "hostile-wf"));
-    auto f = policies.create_fragment(fragment_naming_quoted(hostile, "frag-hostile"));
+    auto f = yuzu::test::create_fragment_for_test(policies, fragment_naming_quoted(hostile, "frag-hostile"));
     REQUIRE((s && w && f));
     // decoys: the pieces a naive split would produce
     REQUIRE(schedules.create_schedule(schedule_naming("a b")).has_value());
     REQUIRE(schedules.create_schedule(schedule_naming("c")).has_value());
     REQUIRE(workflows.create_workflow(workflow_naming_quoted("d{e}f\\g", "decoy-wf")).has_value());
-    REQUIRE(policies.create_fragment(fragment_naming_quoted("c,d", "frag-decoy")).has_value());
+    REQUIRE(yuzu::test::create_fragment_for_test(policies, fragment_naming_quoted("c,d", "frag-decoy")).has_value());
 
     auto many = fn.lookup_many({hostile, "plain-id"}, {}, 100);
     CHECK(referrer_keys(many) == ReferrerKey{{"schedule", *s}, {"workflow", *w},
@@ -8362,8 +8606,8 @@ TEST_CASE("7921: the one-id and batch forms of the production closure answer the
     auto s2 = schedules.create_schedule(schedule_naming("def-a"));
     auto w1 = workflows.create_workflow(workflow_naming("def-a", "wf-a"));
     auto w2 = workflows.create_workflow(workflow_naming("def-b", "wf-b"));
-    auto f1 = policies.create_fragment(fragment_naming("def-a", "frag-a"));
-    auto f2 = policies.create_fragment(fragment_naming("def-b", "frag-b"));
+    auto f1 = yuzu::test::create_fragment_for_test(policies, fragment_naming("def-a", "frag-a"));
+    auto f2 = yuzu::test::create_fragment_for_test(policies, fragment_naming("def-b", "frag-b"));
     REQUIRE((s1 && s2 && w1 && w2 && f1 && f2));
 
     yuzu::server::DefinitionReferrerExclusions none, exclude_some;
@@ -8506,7 +8750,7 @@ TEST_CASE("7921: the blocked DELETE costs the same leases for 5 and for 60 own f
                     def_id = *id;
                 return id;
             }
-            return policies.create_fragment(
+            return yuzu::test::create_fragment_for_test(policies,
                 fragment_naming(def_id, prefix + "frag-" + std::to_string(n++)));
         };
         auto installed = h.product_pack_store->install(yaml, install_fn);
@@ -8606,7 +8850,7 @@ TEST_CASE("7921: the batch route lists schedule, then workflow, then policy frag
                   yuzu::server::make_definition_referrers_fn(&schedules, &workflows, &policies),
                   &policies);
     const auto [pack_id, def_id] = install_one_definition_pack(h);
-    auto frag = policies.create_fragment(fragment_naming(def_id, "foreign-frag"));
+    auto frag = yuzu::test::create_fragment_for_test(policies, fragment_naming(def_id, "foreign-frag"));
     auto wf = workflows.create_workflow(workflow_naming(def_id, "foreign-wf"));
     auto sched = schedules.create_schedule(schedule_naming(def_id));
     REQUIRE((frag && wf && sched));
@@ -8676,4 +8920,333 @@ TEST_CASE("POST /api/instructions/:id/execute: a params key with a NUL or contro
               .counter("yuzu_server_dispatch_target_rejected_total",
                        {{"route", "instruction_execute"}, {"reason", "param_key_invalid"}})
               .value() == 2.0);
+}
+
+// ── WP06 F4 on G01 (D5, D8): pack install authorises a fragment's instructions ───────────────────
+//
+// A pack's PolicyFragment is stored through the same authoriser as POST /api/policy-fragments: the
+// installing principal must be authorised for every instruction it names, and the answers are
+// stored as the snapshot (two fields each). Unwired refuses (503). The refusal keeps its class
+// through the pack's string-typed error: 403 refused, 503 unavailable, and an UNKNOWN instruction
+// stays a plain 400 (a validation error, not an authorisation one).
+
+namespace {
+
+constexpr const char* kPackFragmentNamingPreExisting =
+    "apiVersion: yuzu.io/v1alpha1\n"
+    "kind: ProductPack\n"
+    "name: pack-fragment-only\n"
+    "version: 1.0.0\n"
+    "description: pack containing one policy fragment\n"
+    "---\n"
+    "apiVersion: yuzu.io/v1alpha1\n"
+    "kind: PolicyFragment\n"
+    "id: pack-frag\n"
+    "displayName: pack-frag\n"
+    "spec:\n"
+    "  check:\n"
+    "    instruction: pre.existing\n"
+    "    compliance: \"true\"\n";
+
+constexpr const char* kPackFragmentNamingNothing =
+    "apiVersion: yuzu.io/v1alpha1\n"
+    "kind: ProductPack\n"
+    "name: pack-fragment-none\n"
+    "version: 1.0.0\n"
+    "description: pack containing a fragment that names no instruction\n"
+    "---\n"
+    "apiVersion: yuzu.io/v1alpha1\n"
+    "kind: PolicyFragment\n"
+    "id: pack-frag-none\n"
+    "displayName: pack-frag-none\n";
+
+// An instruction that exists before the pack: a pack cannot name its OWN definition (the pack's
+// InstructionDefinition arm never sets an id, so the store generates one).
+void define_pre_existing(ExecHarness& h) {
+    InstructionDefinition d;
+    d.id = "pre.existing";
+    d.name = d.id;
+    d.version = "1.0.0";
+    d.type = "question";
+    d.plugin = "os_info";
+    d.action = "os_name";
+    d.enabled = true;
+    REQUIRE(h.instructions->create_definition(d).has_value());
+}
+
+yuzu::server::InstructionAuthority pack_authority_refused(int status, std::string message) {
+    yuzu::server::InstructionAuthority a;
+    a.ok = false;
+    a.status = status;
+    a.message = std::move(message);
+    return a;
+}
+
+} // namespace
+
+#define WP06_PACK_FRAGMENT_HARNESS(h, policies)                                                   \
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);                                                \
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};                                               \
+    PolicyStore policies{pool};                                                                   \
+    REQUIRE(policies.is_open());                                                                  \
+    ExecHarness h(pool, true, nullptr, true, /*with_workflow_engine=*/false, true,                \
+                  /*with_product_pack_store=*/true, {}, {}, false, {}, {}, {}, {}, {}, &policies, \
+                  false, /*wire_authorize_instruction=*/true);                                    \
+    define_pre_existing(h)
+
+TEST_CASE("POST /api/product-packs (D5): a fragment naming an unknown instruction is a 400, not a "
+          "403, and nothing is stored",
+          "[pg][workflow][product_pack][authoring][d5]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string& id) {
+        return pack_authority_refused(400, "unknown instruction (or one with no plugin.action): " + id);
+    };
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(res->body.find("unknown instruction") != std::string::npos);
+    auto frag = policies.get_fragment("pack-frag");
+    REQUIRE(frag.has_value());
+    CHECK_FALSE(frag->has_value());
+}
+
+TEST_CASE("POST /api/product-packs (D5): a principal the authoriser refuses gets 403 and nothing "
+          "is stored",
+          "[pg][workflow][product_pack][authoring][d5]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string&) {
+        return pack_authority_refused(403, "instruction pre.existing (os_info.os_name): refused");
+    };
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("refused") != std::string::npos);
+    CHECK(res->body.find("authz_denied") == std::string::npos); // the marker is never shown
+    auto frag = policies.get_fragment("pack-frag");
+    REQUIRE(frag.has_value());
+    CHECK_FALSE(frag->has_value());
+}
+
+TEST_CASE("POST /api/product-packs (fjarvis-3): a refusal by the dispatch gate is worded by its "
+          "reason, never as the installer lacking authority",
+          "[pg][workflow][product_pack][authoring][d5]") {
+    const auto post_refused = [](std::string reason) {
+        WP06_PACK_FRAGMENT_HARNESS(h, policies);
+        h.authorize_instruction_fn = [reason](const httplib::Request&, const std::string&) {
+            auto a = pack_authority_refused(403, "instruction pre.existing (os_info.os_name): gate");
+            a.denial_reason = reason;
+            return a;
+        };
+        auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        return res->body;
+    };
+    constexpr std::string_view kGrantWording = "is not authorized for the installing principal";
+    SECTION("approval_required") {
+        const auto body = post_refused("approval_required");
+        CHECK(body.find(kGrantWording) == std::string::npos);
+        CHECK(body.find("needs an approval") != std::string::npos);
+    }
+    SECTION("kill_switched") {
+        const auto body = post_refused("kill_switched");
+        CHECK(body.find(kGrantWording) == std::string::npos);
+        CHECK(body.find("switched off") != std::string::npos);
+    }
+    SECTION("unclassified") {
+        const auto body = post_refused("unclassified");
+        CHECK(body.find(kGrantWording) == std::string::npos);
+        CHECK(body.find("not an action policy evaluation can dispatch") != std::string::npos);
+    }
+    SECTION("forbidden keeps the authority wording") {
+        CHECK(post_refused("forbidden").find(kGrantWording) != std::string::npos);
+    }
+}
+
+TEST_CASE("POST /api/product-packs (D5): an authoriser that cannot answer is a 503",
+          "[pg][workflow][product_pack][authoring][d5]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string&) {
+        return pack_authority_refused(503, "instruction store degraded, try again");
+    };
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("authz_unavailable") == std::string::npos);
+}
+
+TEST_CASE("POST /api/product-packs (C-g8-4): a 503 a retry cannot clear (an answer with no pair, or "
+          "no authoriser wired) carries no retry hint",
+          "[pg][workflow][product_pack][authoring][outage]") {
+    {
+        WP06_PACK_FRAGMENT_HARNESS(h, policies);
+        h.authorize_instruction_fn = [](const httplib::Request&, const std::string&) {
+            yuzu::server::InstructionAuthority a;
+            a.ok = true;
+            a.status = 200;
+            a.plugin = "os_info"; // no action
+            return a;
+        };
+        auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(nlohmann::json::parse(res->body).at("error").at("retry_after_ms").is_null());
+        CHECK(res->body.find("authz_") == std::string::npos); // no marker is ever shown
+    }
+    {
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        PolicyStore policies{pool};
+        REQUIRE(policies.is_open());
+        ExecHarness h(pool, true, nullptr, true, /*with_workflow_engine=*/false, true,
+                      /*with_product_pack_store=*/true, {}, {}, false, {}, {}, {}, {}, {}, &policies,
+                      false, /*wire_authorize_instruction=*/false);
+        define_pre_existing(h);
+        auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(nlohmann::json::parse(res->body).at("error").at("retry_after_ms").is_null());
+    }
+}
+
+namespace {
+
+const ExecHarness::AuditCall* find_audit(const std::vector<ExecHarness::AuditCall>& calls,
+                                         const std::string& action) {
+    for (const auto& c : calls)
+        if (c.action == action)
+            return &c;
+    return nullptr;
+}
+
+} // namespace
+
+TEST_CASE("POST /api/product-packs (WP06 F4, C-1): an authoriser that cannot answer is an error in "
+          "the audit, never a denial, and the 503 carries a retry hint",
+          "[pg][workflow][product_pack][authoring][outage]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string&) {
+        return pack_authority_refused(503, "authorization could not be checked, try again");
+    };
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body.at("error").at("retry_after_ms") == 5000);
+
+    const auto* pack = find_audit(h.audit_calls, "product_pack.install");
+    REQUIRE(pack != nullptr);
+    CHECK(pack->result == "error");
+    // The refused fragment has its own row, named by the fragment, with the fragment route's token.
+    const auto* frag = find_audit(h.audit_calls, "policy_fragment.create");
+    REQUIRE(frag != nullptr);
+    CHECK(frag->result == "error");
+    CHECK(frag->target_id == "pack-frag");
+    CHECK(frag->detail.find("reason=authorization_unavailable") != std::string::npos);
+    CHECK(frag->detail.find("source=product_pack") != std::string::npos);
+}
+
+TEST_CASE("POST /api/product-packs (WP06 F4, comp-3): each refused fragment is audited by name "
+          "with the denial reason, and an unknown instruction is told apart from a refusal",
+          "[pg][workflow][product_pack][authoring][audit]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string&) {
+        auto a = pack_authority_refused(403, "instruction pre.existing (os_info.os_name): refused");
+        a.denial_reason = "forbidden";
+        return a;
+    };
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    {
+        const auto* frag = find_audit(h.audit_calls, "policy_fragment.create");
+        REQUIRE(frag != nullptr);
+        CHECK(frag->result == "denied");
+        CHECK(frag->target_id == "pack-frag");
+        CHECK(frag->detail ==
+              "reason=instruction_not_authorized role=check dispatch_reason=forbidden "
+              "source=product_pack");
+        const auto* pack = find_audit(h.audit_calls, "product_pack.install");
+        REQUIRE(pack != nullptr);
+        CHECK(pack->result == "denied");
+    }
+
+    h.audit_calls.clear();
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string& id) {
+        return pack_authority_refused(400, "unknown instruction: " + id);
+    };
+    auto unknown = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(unknown);
+    CHECK(unknown->status == 400);
+    const auto* frag = find_audit(h.audit_calls, "policy_fragment.create");
+    REQUIRE(frag != nullptr);
+    CHECK(frag->result == "denied");
+    CHECK(frag->detail == "reason=instruction_unknown role=check source=product_pack");
+}
+
+TEST_CASE("POST /api/product-packs (D5): with no authoriser wired, a fragment that names an "
+          "instruction is refused 503, never admitted",
+          "[pg][workflow][product_pack][authoring][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore policies{pool};
+    REQUIRE(policies.is_open());
+    ExecHarness h(pool, true, nullptr, true, false, true, /*with_product_pack_store=*/true, {}, {},
+                  false, {}, {}, {}, {}, {}, &policies, false,
+                  /*wire_authorize_instruction=*/false);
+    define_pre_existing(h);
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    auto frag = policies.get_fragment("pack-frag");
+    REQUIRE(frag.has_value());
+    CHECK_FALSE(frag->has_value());
+}
+
+TEST_CASE("POST /api/product-packs (D5, D8): an authorised fragment installs and its snapshot is "
+          "the pair the instruction resolves to, two fields",
+          "[pg][workflow][product_pack][authoring][d5][d8]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    h.authorize_instruction_fn = [&h](const httplib::Request&, const std::string& id) {
+        yuzu::server::InstructionAuthority a;
+        auto def = h.instructions->get_definition(id);
+        if (!def || !*def)
+            return pack_authority_refused(400, "unknown instruction: " + id);
+        a.ok = true;
+        a.status = 200;
+        a.plugin = (*def)->plugin;
+        a.action = (*def)->action;
+        return a;
+    };
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(res);
+    REQUIRE(res->status == 201);
+    auto frag = policies.get_fragment("pack-frag");
+    REQUIRE(frag.has_value());
+    REQUIRE(frag->has_value());
+    const auto snapshot = nlohmann::json::parse((*frag)->instruction_pairs, nullptr, false);
+    CHECK(snapshot ==
+          nlohmann::json{{"pre.existing", {{"plugin", "os_info"}, {"action", "os_name"}}}});
+    // comp-2: stored in the name of the installing principal.
+    CHECK((*frag)->approved_by == "tester");
+    CHECK((*frag)->approved_at > 0);
+}
+
+TEST_CASE("POST /api/product-packs (D5): a fragment that names no instruction installs with no "
+          "authoriser and no snapshot",
+          "[pg][workflow][product_pack][authoring][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore policies{pool};
+    REQUIRE(policies.is_open());
+    ExecHarness h(pool, true, nullptr, true, false, true, /*with_product_pack_store=*/true, {}, {},
+                  false, {}, {}, {}, {}, {}, &policies, false,
+                  /*wire_authorize_instruction=*/false);
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingNothing, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 201);
+    auto frag = policies.get_fragment("pack-frag-none");
+    REQUIRE(frag.has_value());
+    REQUIRE(frag->has_value());
+    CHECK((*frag)->instruction_pairs.empty());
 }

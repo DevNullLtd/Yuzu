@@ -128,13 +128,14 @@ TEST_CASE("kReservedPluginNames covers the exact reserved set",
     // this test is the deliberate trip-wire reminding authors to update
     // docs/cpp-conventions.md and docs/user-manual/metrics.md (the
     // reserved_name rejection-reason row) to match.
-    REQUIRE(yuzu::agent::kReservedPluginNames.size() == 6);
+    REQUIRE(yuzu::agent::kReservedPluginNames.size() == 7);
     REQUIRE(yuzu::agent::kReservedPluginNames[0] == "__guard__");
     REQUIRE(yuzu::agent::kReservedPluginNames[1] == "__system__");
     REQUIRE(yuzu::agent::kReservedPluginNames[2] == "__update__");
     REQUIRE(yuzu::agent::kReservedPluginNames[3] == "__guardian_journal__");
     REQUIRE(yuzu::agent::kReservedPluginNames[4] == "__guardian__");
     REQUIRE(yuzu::agent::kReservedPluginNames[5] == "__sync__");
+    REQUIRE(yuzu::agent::kReservedPluginNames[6] == "__bridge__");
 }
 
 TEST_CASE("agent-internal kv_store namespaces are reserved plugin names",
@@ -146,7 +147,8 @@ TEST_CASE("agent-internal kv_store namespaces are reserved plugin names",
     // state, the arm/disarm audit journal, or the daily-sync scheduler state.
     // Each name is otherwise well-formed, so is_valid_plugin_name alone does
     // NOT stop it - only the reserved-name check does. Both halves are asserted.
-    for (const auto* ns : {"__guardian_journal__", "__guardian__", "__sync__"}) {
+    for (const auto* ns :
+         {"__guardian_journal__", "__guardian__", "__sync__", "__bridge__"}) {
         INFO("namespace: " << ns);
         REQUIRE(yuzu::agent::is_valid_plugin_name(ns)); // well-formed identifier
         REQUIRE(yuzu::agent::is_reserved_plugin_name(ns)); // ...but reserved
@@ -429,7 +431,7 @@ TEST_CASE("PluginLoader rejects a second file declaring an already-loaded name",
         REQUIRE(plugin->descriptor() != nullptr);
         REQUIRE(plugin->descriptor()->name != nullptr);
         REQUIRE(std::string_view{plugin->descriptor()->name} == "abi4_declared_fixture");
-        REQUIRE(plugin->descriptor()->abi_version == 4);
+        REQUIRE(plugin->descriptor()->abi_version == YUZU_PLUGIN_ABI_VERSION);
     }
 
     auto result = yuzu::agent::PluginLoader::scan(tmp.path);
@@ -816,4 +818,117 @@ TEST_CASE("sync_master_config_to_plugins is a no-op on empty plugin set", "[agen
     // Must not throw or trip UB on empty target.
     yuzu::agent::detail::sync_master_config_to_plugins(master, plugins);
     REQUIRE(plugins.empty());
+}
+
+// ── Session bridge declarations (ABI v5) and listed loading ─────────────────
+
+namespace {
+
+/// A copy of a compiled fixture in `dir`, so a scan sees only what a case put there.
+fs::path stage_fixture(std::string_view base_name, const fs::path& dir) {
+    const auto fixture = require_fixture_plugin(base_name);
+    const auto staged = dir / fixture.filename();
+    std::error_code ec;
+    fs::copy_file(fixture, staged, fs::copy_options::overwrite_existing, ec);
+    REQUIRE_FALSE(ec);
+    return staged;
+}
+
+} // namespace
+
+TEST_CASE("PluginLoader rejects a plugin with an invalid session declaration",
+          "[plugin_loader][session_declaration]") {
+    yuzu::test::TempDir tmp{"yuzu_test_session_decl_plugin_"};
+    fs::create_directories(tmp.path);
+    const auto invalid = stage_fixture("session_invalid_fixture_plugin", tmp.path);
+    const auto valid = stage_fixture("session_fixture_plugin", tmp.path);
+
+    auto result = yuzu::agent::PluginLoader::scan(tmp.path);
+
+    REQUIRE(result.loaded.size() == 1);
+    CHECK(std::string_view{result.loaded.front().descriptor()->name} == "session_fixture");
+    REQUIRE(result.errors.size() == 1);
+    CHECK(result.errors.front().path == invalid.string());
+    CHECK(result.errors.front().reason.starts_with(
+        yuzu::agent::kInvalidSessionDeclarationReason));
+}
+
+TEST_CASE("PluginLoader records the path and hash a session helper needs",
+          "[plugin_loader][session_declaration]") {
+    yuzu::test::TempDir tmp{"yuzu_test_session_hash_plugin_"};
+    fs::create_directories(tmp.path);
+    const auto session = stage_fixture("session_fixture_plugin", tmp.path);
+    const auto plain = stage_fixture("abi3_fixture_plugin", tmp.path);
+    const auto expected = yuzu::agent::sha256_file(session);
+    REQUIRE(expected.size() == 64);
+
+    auto result = yuzu::agent::PluginLoader::scan(tmp.path);
+
+    REQUIRE(result.errors.empty());
+    REQUIRE(result.loaded.size() == 2);
+    for (const auto& handle : result.loaded) {
+        CHECK(handle.source_path().is_absolute());
+        if (std::string_view{handle.descriptor()->name} == "session_fixture") {
+            CHECK(handle.source_path() == session);
+            CHECK(handle.sha256() == expected);
+        } else {
+            CHECK(handle.source_path() == plain);
+            CHECK(handle.sha256().empty()); // declares nothing for this OS
+        }
+    }
+}
+
+TEST_CASE("PluginLoader::load_listed loads the listed file only, and only with its hash",
+          "[plugin_loader][load_listed]") {
+    yuzu::test::TempDir tmp{"yuzu_test_listed_plugin_"};
+    fs::create_directories(tmp.path);
+    const auto listed = stage_fixture("session_fixture_plugin", tmp.path);
+    (void)stage_fixture("abi3_fixture_plugin", tmp.path); // beside it, never listed
+    const auto sha = yuzu::agent::sha256_file(listed);
+
+    SECTION("matching hash") {
+        const std::vector<yuzu::agent::ListedPlugin> list{{listed, sha}};
+        auto result = yuzu::agent::PluginLoader::load_listed(list);
+        REQUIRE(result.errors.empty());
+        REQUIRE(result.loaded.size() == 1);
+        CHECK(std::string_view{result.loaded.front().descriptor()->name} == "session_fixture");
+        CHECK(result.loaded.front().sha256() == sha);
+        CHECK(result.loaded.front().source_path() == listed);
+    }
+    SECTION("mismatched or empty hash") {
+        for (const auto& wrong : {std::string(64, '0'), std::string{}}) {
+            const std::vector<yuzu::agent::ListedPlugin> list{{listed, wrong}};
+            auto result = yuzu::agent::PluginLoader::load_listed(list);
+            CHECK(result.loaded.empty());
+            REQUIRE(result.errors.size() == 1);
+            CHECK(result.errors.front().reason.starts_with("SHA-256 hash mismatch"));
+        }
+    }
+    SECTION("a relative path, a wrong extension or a missing file") {
+        auto renamed = listed;
+        renamed.replace_extension(".bin");
+        std::error_code ec;
+        fs::copy_file(listed, renamed, ec);
+        REQUIRE_FALSE(ec);
+        const std::vector<yuzu::agent::ListedPlugin> list{
+            {listed.filename(), sha},
+            {renamed, sha},
+            {tmp.path / (std::string{"absent"} + kPluginExt), sha}};
+        auto result = yuzu::agent::PluginLoader::load_listed(list);
+        CHECK(result.loaded.empty());
+        REQUIRE(result.errors.size() == 3);
+        CHECK(result.errors[0].reason.starts_with("a listed plugin path must be absolute"));
+        CHECK(result.errors[1].reason.starts_with("a listed plugin path must be absolute"));
+        CHECK(result.errors[2].reason == "listed plugin is not a regular file");
+    }
+    SECTION("an invalid session declaration") {
+        const auto invalid = stage_fixture("session_invalid_fixture_plugin", tmp.path);
+        const std::vector<yuzu::agent::ListedPlugin> list{
+            {invalid, yuzu::agent::sha256_file(invalid)}};
+        auto result = yuzu::agent::PluginLoader::load_listed(list);
+        CHECK(result.loaded.empty());
+        REQUIRE(result.errors.size() == 1);
+        CHECK(result.errors.front().reason.starts_with(
+            yuzu::agent::kInvalidSessionDeclarationReason));
+    }
 }

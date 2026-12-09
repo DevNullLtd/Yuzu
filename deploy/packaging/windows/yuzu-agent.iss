@@ -86,6 +86,10 @@ Name: "plugins\advanced"; Description: "Advanced (discovery, IOC, vuln scan)"; T
 Source: "{#BuildDir}\msvc-runtime\*.dll"; DestDir: "{app}\bin"; Components: core; Flags: ignoreversion
 Source: "{#BuildDir}\agents\core\yuzu-agent.exe"; DestDir: "{app}\bin"; Components: core; Flags: ignoreversion
 Source: "{#BuildDir}\agents\core\*.dll"; DestDir: "{app}\bin"; Components: core; Flags: ignoreversion
+; The user-session helper (docs/user-session-bridge.md): the program a scheduled task starts in a
+; signed-in user's session. A GUI-subsystem stub over yuzu_agent_core.dll, so it is placed after the
+; glob above that installs the DLL, and next to it, where the loader finds it.
+Source: "{#BuildDir}\agents\core\yuzu-session-helper.exe"; DestDir: "{app}\bin"; Components: core; Flags: ignoreversion
 ; Third-party attribution, including the Microsoft Visual C++ runtime above.
 Source: "{#BuildDir}\NOTICE"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 
@@ -229,6 +233,13 @@ Name: "{commonappdata}\Yuzu\agent-certs"; Permissions: admins-full system-full
 
 ; Register and start the service after install
 Filename: "{app}\bin\yuzu-agent.exe"; Parameters: "--install-service"; StatusMsg: "Registering Yuzu Agent service..."; Flags: runhidden waituntilterminated
+; Register the task the agent starts in a signed-in user's session to run yuzu-session-helper.exe
+; (no triggers; its access list lets the agent's service run it). It runs after --install-service
+; because the access list names the service's own security identifier. Inno ignores [Run]
+; exit codes, so a failed registration is silent here: the agent then answers
+; status|not_reachable with provenance windows:session_task_missing for every action that must run
+; in a user's session, and pre-release.yml's install-windows job asserts the task exists.
+Filename: "{app}\bin\yuzu-agent.exe"; Parameters: "--register-session-task"; StatusMsg: "Registering the user-session helper task..."; Flags: runhidden waituntilterminated
 ; #1468: `binPath=` takes a SINGLE value -- sc.exe consumes only the next token, so the
 ; whole "exe + arguments" string must be one quoted token with the inner quotes escaped
 ; (\" -- written \"" here, since "" is a literal quote in an Inno parameters string).
@@ -283,6 +294,11 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Com
 ; cmd.exe /c one-liner isn't worth the added scripting risk for that saving
 ; (Gate 4 unhappy-path + consistency-auditor finding, governance re-run).
 Filename: "cmd.exe"; Parameters: "/c sc stop YuzuAgent >nul 2>&1 & for /l %i in (1,1,15) do (sc query YuzuAgent | find ""STOPPED"" >nul && exit /b 0 || timeout /t 1 /nobreak >nul)"; Flags: runhidden waituntilterminated; RunOnceId: "StopService"
+; A helper exits by itself when the agent's pipe closes (the service stop above); this is the
+; backstop, so no file the uninstaller deletes is held by a live helper. Its result is ignored.
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM yuzu-session-helper.exe"; Flags: runhidden waituntilterminated; RunOnceId: "StopSessionHelper"
+; Remove the helper's task while the agent executable that knows how still exists.
+Filename: "{app}\bin\yuzu-agent.exe"; Parameters: "--unregister-session-task"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterSessionTask"
 Filename: "{app}\bin\yuzu-agent.exe"; Parameters: "--remove-service"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveService"
 ; Tear down the boot AutoLogger + its .etl on uninstall. Remove-AutologgerConfig
 ; drops only the boot-start config — it does NOT stop a session already running
@@ -1312,6 +1328,7 @@ var
   Stopped: Boolean;
   i: Integer;
   Token: string;
+  HelperKillCode: Integer;
 begin
   { Establish the OTA trust-anchor directory and prove it, BEFORE any file is
     copied -- and before the service is stopped, so a refusal leaves a running
@@ -1412,6 +1429,12 @@ begin
           '(CloseApplications=force will handle a still-locked executable).');
   end;
 
+  { End any user-session helper still running, so no yuzu_agent_core.dll or plugin DLL the file
+    copy replaces is held by one. A helper exits by itself when the stopped service's pipe closes;
+    this is the backstop, run whatever the service state was, and its result is ignored (taskkill
+    exits non-zero when there is no helper, which is the usual case). }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM yuzu-session-helper.exe', '', SW_HIDE,
+       ewWaitUntilTerminated, HelperKillCode);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

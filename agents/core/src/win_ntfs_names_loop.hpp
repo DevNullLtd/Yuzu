@@ -94,6 +94,9 @@ inline constexpr std::uint64_t kNtfsRecordNumberMask = 0x0000FFFFFFFFFFFFULL;
 /// is the parent path alone, since the parent is the file itself. That is keyed on the ids, never
 /// on the self link's name ".", so another file given that name does not read as its parent. A
 /// link whose parent path is empty is dropped and sets `entry.truncated`: a path is never guessed.
+/// So is a link whose own name holds a backslash: the answer joins components with one, so its
+/// reader could not tell that name from two. (A parent's stored name holding one is already joined
+/// into `parent_path_of`'s answer and cannot be told here.)
 /// Before each link after the first it asks stop_now(); once true the remaining links are dropped
 /// and `entry.truncated` is set, so one file with many links cannot run past the budget. The first
 /// link is always resolved, the same rule as resolve_names.
@@ -113,6 +116,8 @@ void append_link_paths(const std::vector<yuzu::shared::ntfs::FileLink>& links,
         }
         if (((links[i].parent_id ^ own_id) & kNtfsRecordNumberMask) == 0)
             entry.paths.push_back(dir);
+        else if (links[i].name.find(u'\\') != std::u16string::npos)
+            entry.truncated = true;
         else
             entry.paths.push_back(dir.back() == u'\\' ? dir + links[i].name
                                                       : dir + u'\\' + links[i].name);

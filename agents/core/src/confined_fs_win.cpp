@@ -40,7 +40,9 @@
  * every directory, and on a handle that can read or enumerate it is not a barrier (a read through such a
  * handle hydrated the file, and enumerating such a directory handle populated it). What keeps a file
  * from being recalled is that open_file_attributes_at asks for no data right (FILE_READ_ATTRIBUTES |
- * SYNCHRONIZE only), so its handle can neither read nor hydrate. open_dir_at admits ONE reparse family,
+ * SYNCHRONIZE only), so its handle can neither read nor hydrate. open_file_read_at is the ONE open that adds
+ * FILE_READ_DATA; its caller judges the file through the attribute-only open first (confined_fs.hpp).
+ * open_dir_at admits ONE reparse family,
  * a populated cloud directory, and only for a caller that opts in (ReparseDirs); the admission is the
  * pure rule reparse_dir_open_allowed applied to the attributes and tag of the opened handle, before the
  * caller can enumerate it.
@@ -470,6 +472,60 @@ OpenFileResult open_file_attributes_at(HANDLE parent, const std::string& name, c
     }
     if (info.dwVolumeSerialNumber != root_id.volume_serial) {
         spdlog::warn("confined_fs::open_file_attributes_at: volume boundary rejected for '{}'", name);
+        result.reason = Reason::DeviceBoundary;
+        return result;
+    }
+    result.attributes = info.dwFileAttributes;
+    result.size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    result.mtime = filetime_to_unix_seconds(static_cast<std::int64_t>(
+        (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+        info.ftLastWriteTime.dwLowDateTime));
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        FILE_ATTRIBUTE_TAG_INFO tag_info{};
+        if (GetFileInformationByHandleEx(opened.handle.get(), FileAttributeTagInfo, &tag_info,
+                                         sizeof(tag_info)) != 0)
+            result.reparse_tag = tag_info.ReparseTag;
+    }
+
+    result.h = std::move(opened.handle);
+    result.reason = Reason::None;
+    return result;
+}
+
+// The data-right open (confined_fs.hpp says who may call it and what must be judged first): the same open as
+// open_file_attributes_at with FILE_READ_DATA added, and the same facts read from the new handle.
+OpenFileResult open_file_read_at(HANDLE parent, const std::string& name, const FileIdentity& root_id) {
+    OpenFileResult result;
+
+    std::wstring wide;
+    if (const auto invalid = validate_name(name, wide)) {
+        result.reason = *invalid;
+        return result;
+    }
+
+    NtOpenResult opened = nt_open_relative(parent, wide, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, kFileOpen,
+                                           kFileNonDirectoryFile | kFileOpenReparsePoint |
+                                               kFileSynchronousIoNonalert);
+
+    if (opened.reason == Reason::Unsupported || opened.reason == Reason::InvalidName) {
+        result.reason = opened.reason;
+        return result;
+    }
+    if (opened.reason == Reason::OsError) {
+        result.reason = Reason::OsError;
+        result.os_error = map_ntstatus_to_os_error(opened.status);
+        return result;
+    }
+
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(opened.handle.get(), &info)) {
+        result.reason = Reason::OsError;
+        result.os_error = static_cast<int>(GetLastError());
+        return result;
+    }
+    if (info.dwVolumeSerialNumber != root_id.volume_serial) {
+        spdlog::warn("confined_fs::open_file_read_at: volume boundary rejected for '{}'", name);
         result.reason = Reason::DeviceBoundary;
         return result;
     }

@@ -244,8 +244,10 @@ disconnect(Pid) ->
 %% `wire_capabilities`/`stream_home_id` through the existing, session-
 %% guarded `NotifyStreamStatus` -> `set_gateway_route` path. This is the
 %% mechanism that converges the server's in-memory placement after
-%% `ProxyRegister` (which always installs a brand-new `AgentSession`,
-%% wiping that trio — see gateway_service_impl.cpp's ProxyRegister) —
+%% `ProxyRegister` where it installs a brand-new `AgentSession` and wipes
+%% that trio (a reclaim, a re-enrol or a replica that did not hold the
+%% session; a replay of a live session the replica already holds is a
+%% no-op there that keeps it — see gateway_service_impl.cpp's ProxyRegister) —
 %% NOT a new state or a second `CONNECTED` for a DIFFERENT home; the
 %% `streaming` clause below only acts when `SessionId` still matches this
 %% process's OWN session, so a superseded/dead process ignores it (a cast

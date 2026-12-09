@@ -489,7 +489,11 @@ Decision numbers are stable, since other documents cite them.
     *(Update 2026-11-16, #6352: the cascade now covers **ten** stores. `ManagementGroupStore` (schema
     `management_group_store`, public key `management_group_memberships`) joined, registered last: its
     `delete_agent` removes the device's rows in every management group (static, dynamic and the root group) in
-    one statement and reports which groups it left. Its read securable is `ManagementGroup:Read`. Only
+    one transaction of two statements (amended 2026-12-06, #8703: the first locks the group rows the device
+    belongs to, ascending by id, the second deletes the device's rows in exactly those groups, so a group the
+    device joined after the lock is not covered; it is bounded by 2 s lock, 3 s statement and 15 s
+    idle-in-transaction limits, and a COMMIT the database did not acknowledge reports failure although the rows
+    may be gone) and reports which groups it left. Its read securable is `ManagementGroup:Read`. Only
     `management_group_members` is touched: the groups, their role assignments, the device's tags and its
     enrolment row are not. Decommission therefore still does not unenrol, so the same agent id is accepted
     again on the approved re-register fast path and its next Register attempts (best effort) to add it back to

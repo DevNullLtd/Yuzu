@@ -188,6 +188,15 @@ message HeartbeatResponse {
 
 // ── Commands ──────────────────────────────────────────────────────────────────
 
+// One operator-configured secret delivered with a single command (ADR-3011).
+// `key` is the reference the dispatcher named; `value` is the secret bytes
+// (string secrets only today: a value holding a NUL byte is never sent).
+// A message, not a bare map entry, so a type or version field can be added later.
+message DeliveredSecret {
+  string key   = 1;
+  bytes  value = 2;
+}
+
 message CommandRequest {
   string command_id = 1;  // Unique per invocation
   string plugin     = 2;  // Target plugin name (e.g. "inventory", "patch")
@@ -236,6 +245,16 @@ message CommandRequest {
   // "command_dispatch_tag_v1" — that capability is this gateway's proof it
   // carries this field end-to-end.
   string dispatch_tag = 9;
+
+  // Secrets for THIS command only (ADR-3011). The server writes a non-empty
+  // `secrets` only to a direct stream whose TLS peer presented the agent's own
+  // verified client certificate; the agent keeps them for the plugin call alone
+  // and wipes them afterwards.
+  // GATEWAY: this field is deliberately NOT mirrored into the gateway's vendored
+  // agent.proto (either copy) or agent_pb.erl. gpb 4.21.7 drops fields absent from
+  // its copy, so a gateway cannot forward a secret even by accident (ADR-3011 D4).
+  // Mirroring it is a separate decision with its own threat model.
+  repeated DeliveredSecret secrets = 10;
 }
 
 message CommandResponse {

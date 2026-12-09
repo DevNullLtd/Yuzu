@@ -41,7 +41,7 @@ the Windows event log shows one of these, and they mean different things:
 | `SecretCodec::init() failed` … `kek_orphaned: stored secret blobs reference KEK version(s) […] absent from kek_meta` | A stored secret blob (for example one account's TOTP secret) names a key-encryption-key version that is not registered in `secrets.kek_meta` | [Stored secret names an unregistered KEK version](#stored-secret-names-an-unregistered-kek-version) |
 | `AuthDB: the MFA factor-generation trigger (auth.users_mfa_factor_gen) is missing, not ENABLE ALWAYS, or altered - auth store disabled`, followed by `Failed to open the Postgres auth store (migration or MFA trigger check failed; see the preceding AuthDB log line)` | The trigger that binds an MFA proof to the account's factor generation is not in force | [MFA binding enforcement failed](#mfa-binding-enforcement-failed) |
 | `SessionStore: sessions_mfa_rebind_guard is missing, not ENABLE ALWAYS, or altered; refusing to open …`, followed by `[PG] Refusing to start: session store migration/open failed` | The session rebind guard trigger is not in force | [MFA binding enforcement failed](#mfa-binding-enforcement-failed) |
-| `PgMigrationRunner: migration v3 failed for auth: …`, `PgMigrationRunner: migration v4 failed for auth: …` or `PgMigrationRunner: migration v3 failed for session_store: …`, ending `canceling statement due to lock timeout` (SQLSTATE `55P03`), followed by the refusal line for that store; or the same line printed by the first `yuzu-server --mfa-reset` | The migration could not get its table lock within 3 seconds because another session holds a lock on `auth.users` or `session_store.sessions`; it rolled back whole and changed nothing | [Migration lock timeout](#migration-lock-timeout) |
+| `PgMigrationRunner: migration v3 failed for auth: …`, `PgMigrationRunner: migration v4 failed for auth: …`, `PgMigrationRunner: migration v5 failed for auth: …` or `PgMigrationRunner: migration v3 failed for session_store: …`, ending `canceling statement due to lock timeout` (SQLSTATE `55P03`), followed by the refusal line for that store; or the same line printed by the first `yuzu-server --mfa-reset` | The migration could not get its table lock within 3 seconds because another session holds a lock on `auth.users` or `session_store.sessions`; it rolled back whole and changed nothing | [Migration lock timeout](#migration-lock-timeout) |
 | `[auth] Refusing to start: the 'engine:' namespace …` | An `engine:`-prefixed principal collides with the reserved namespace | `docs/ops-runbooks/engine-principal-store-recovery.md` |
 
 A server that refuses to start serves no `/metrics`, so the two binding gauges below cannot report this
@@ -155,7 +155,7 @@ opened. Usual causes, in likelihood order:
 
 ### Migration lock timeout
 
-The `PgMigrationRunner` line above means another session held a lock on `auth.users` (the `auth` v3 or v4 migration) or
+The `PgMigrationRunner` line above means another session held a lock on `auth.users` (the `auth` v3, v4 or v5 migration) or
 `session_store.sessions` (the `session_store` v3 migration) for longer than the migration's 3 second wait. Nothing
 was applied. Find the holder:
 
@@ -467,7 +467,7 @@ Step 3 is the one people skip. It is the only cheap check that distinguishes
 "restored correctly" from "restored, and every MFA user will be locked out the
 moment they try to log in".
 
-**Enrolled accounts at generation 0 (#6079).** An enrolled account whose factor generation is not positive (`SELECT username FROM auth.users WHERE mfa_enrolled_at IS NOT NULL AND mfa_factor_gen <= 0;`) is refused `503` (audit `reason=mfa_proof_unavailable`) on the 42 step-up routes and on the 3 JIT-elevation routes (they probe the same factor state) until `yuzu-server --mfa-reset <user>` clears its factor (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in). The 42 are the 40 ordinary rows, approve and reject among them, and the 2 factor-credential routes (Settings recovery-code regeneration, `POST /api/settings/mfa/recovery-codes`, and MFA disable, `POST /api/settings/mfa/disable`). The 40 ordinary routes refuse only while `--mfa-step-up-window-secs` is above 0 (at 0 they pass without reading the store); approve and reject, the 2 factor-credential routes and the elevation routes refuse regardless. The command needs a host shell, the Postgres DSN and the keys directory, so an affected user cannot recover on their own. An administrator API token is no substitute for the reset: such a token is refused `403` on the two factor-credential routes, cannot approve or reject, and a generation-0 administrator cannot mint one while the window is above 0 (creating a token is itself an ordinary step-up row).
+**Enrolled accounts at generation 0 (#6079).** An enrolled account whose factor generation is not positive (`SELECT username FROM auth.users WHERE mfa_enrolled_at IS NOT NULL AND mfa_factor_gen <= 0;`) is refused `503` (audit `reason=mfa_proof_unavailable`) on the 43 step-up routes and on the 3 JIT-elevation routes (they probe the same factor state) until `yuzu-server --mfa-reset <user>` clears its factor (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in). The 43 are the 41 ordinary rows, approve and reject among them, and the 2 factor-credential routes (Settings recovery-code regeneration, `POST /api/settings/mfa/recovery-codes`, and MFA disable, `POST /api/settings/mfa/disable`). The 41 ordinary routes refuse only while `--mfa-step-up-window-secs` is above 0 (at 0 they pass without reading the store); approve and reject, the 2 factor-credential routes and the elevation routes refuse regardless. The command needs a host shell, the Postgres DSN and the keys directory, so an affected user cannot recover on their own. An administrator API token is no substitute for the reset: such a token is refused `403` on the two factor-credential routes, cannot approve or reject, and a generation-0 administrator cannot mint one while the window is above 0 (creating a token is itself an ordinary step-up row).
 
 ## Sessions are durable
 
@@ -664,8 +664,8 @@ as an auth-store outage (see the store sections above), not a wrong code.
 
 **Pinned worker pool with no `429`s.** If `/metrics`, `/livez` or `/readyz` time out while the process is alive and no `yuzu_auth_pbkdf2_budget_rejected_total` series moves, the HTTP worker pool may be saturated by requests the budget does not count (requests waiting on a stripe or a database connection, or a stalled store). Check: (1) the rate of `yuzu_http_requests_total{status="401",principal_class="none"}` against baseline, (2) `yuzu_auth_login_stripe_waiters` (an instantaneous 15 s sample: zero does not rule it out), (3) login failure audit rows per second by source, (4) Postgres pool lease waits; the pool size is `yuzu_http_worker_pool_size` and there is no worker-busy gauge yet. Mitigate at the edge with per-source or /64 rate limits and request-body limits.
 
-**v4 migration did not apply** ("Migration lock timeout" above): the `ALTER TABLE` uses a 3 s
-`lock_timeout` and the next boot retries it. Until it applies the auth store does not open and the server refuses to start (fail closed).
+**An auth migration (v3, v4 or v5) did not apply** ("Migration lock timeout" above): the
+migration's DDL uses a 3 s `lock_timeout` and the next boot retries it. Until it applies the auth store does not open and the server refuses to start (fail closed).
 
 ## Password reset
 
@@ -790,22 +790,29 @@ available next time.
 
 **There is no break-glass.** While the session store is degraded a deprovision cannot complete. Do not disable the identity provider connector's retry. Wait for Postgres to recover, then let the connector retry or run the deprovision again (for the dashboard, delete the user again). Until it completes, treat the person's Yuzu sessions as live.
 
-**Finding the affected accounts.** `YuzuSessionStoreDegraded` is `increase(yuzu_auth_session_store_degrade_total[10m]) > 0` held `for: 10m`, with no `op` filter (any operation counts), so a short outage may never fire it. The audit rows are the interim signal. This query lists the last seven days of deprovisions that did not complete:
+**Finding the affected accounts.** `YuzuSessionStoreDegraded` is `increase(yuzu_auth_session_store_degrade_total[10m]) > 0` held `for: 10m`, with no `op` filter (any operation counts), so a short outage may never fire it. The audit rows are the interim signal. This query lists the last seven days of deprovisions that did not complete: a failed token or session leg, a second sweep that did not persist, a SCIM mapping delete that failed after the account was removed, a mirror re-read that failed after the conditional mapping delete matched no row, a SCIM mirror write that failed after the account was deactivated (a `PATCH` or `PUT` of the user, a `POST /Users` with `active:false`, or a `DELETE` of an active user whose mapping re-read or removal failed too), a `DELETE` whose failed mirror write was answered `204` by removing the mapping instead, a `DELETE` that stopped because a concurrent reactivation made the resource active again, and a failed durable session wipe. No alert fires for any of these shapes (the only alert in this area, `YuzuSessionStoreDegraded`, is the caveat above and covers the session store alone), so this query is the only signal, and an empty result is not proof that nothing is outstanding: the audit row is best effort (it is written to the database that may be failing, and a crash between the account deactivation and the mirror write leaves no row), so after a database outage or a crash during a deprovision also list the SCIM resources that read inactive while their account is still active (`scim_store.scim_resources` with `active = false`, joined on `username` to `auth.users` with `is_active = TRUE`), and re-send `active:false` from the identity provider (the SCIM provisioning guide describes this check):
 
 ```bash
 psql -q "$YUZU_POSTGRES_DSN" -c \
   "SELECT to_timestamp(timestamp) AT TIME ZONE 'UTC' AS at_utc, principal, action, result, target_id, detail
      FROM audit_store.audit_events
     WHERE action IN ('scim.user.deactivated', 'scim.user.deleted', 'scim.user.provisioned', 'user.delete')
-      AND ((result = 'partial' AND (detail LIKE '%sessions_db_error=true%' OR detail LIKE '%api_tokens_db_error=true%'))
+      AND ((result = 'partial' AND (detail LIKE '%sessions_db_error=true%' OR detail LIKE '%api_tokens_db_error=true%'
+                                    OR detail LIKE '%post_removal_sweep_not_persisted=true%'))
+           OR (action = 'scim.user.deleted' AND result = 'failure' AND detail LIKE 'account_removed=true mapping_delete_failed=true%')
+           OR (action = 'scim.user.deleted' AND result = 'failure' AND detail LIKE 'account_removed=true mapping_delete_raced=true%')
            OR detail LIKE '%durable session wipe failed%'
+           OR detail LIKE '%scim_resource mirror write failed%'
+           OR detail LIKE 'reactivated_during_delete=true%'
+           OR detail LIKE 'mirror_reread_failed=true%'
+           OR detail LIKE 'mirror_write_failed=true mapping_removed_instead=true%'
            OR detail LIKE 'account_state=unknown%'
            OR detail LIKE 'store_failure%')
       AND timestamp >= extract(epoch FROM now() - interval '7 days')
     ORDER BY timestamp DESC;"
 ```
 
-`target_id` is the username for `user.delete` and the SCIM id for the three SCIM actions; the username is in `scim_store.scim_resources` (`SELECT username FROM scim_store.scim_resources WHERE scim_id = '<target_id>';`). A `scim.user.provisioned` row is a `POST /Users` with `active:false`: the account already exists and the IdP's retry meets `409`, so deactivate it by a `PATCH` with `active:false` (or from the dashboard) once the store has recovered. A `scim.user.provisioned` `success` row with `session_leg_backstopped=true` is not a failure: the account removal's own session wipe covered the delete. A `failure` row with `account deactivated; durable session wipe failed` means the account is down and its session row may survive; the row is not served once each replica's generation poll has run (a session whose local account is inactive is rejected at validation: about one second after the deactivation commits on a healthy poll, at most about 30 seconds while a replica's poll fails), and you can remove it with `DELETE /api/v1/sessions?username=<name>`. `yuzu_auth_session_account_inactive_total` counts those refusals; it is not evidence of a failed wipe, because a healthy deactivation can increment it too. That call writes to the same session store, so it works only once PostgreSQL is healthy; it needs `UserManagement:Write` and asks for an MFA step-up only when the caller is a session whose account has an enrolled factor (see "Ending the sessions by hand" below).
+`target_id` is the username for `user.delete` and for a `scim.user.provisioned` `failure` row, and the SCIM id for the other SCIM rows; for those the username is in `scim_store.scim_resources` (`SELECT username FROM scim_store.scim_resources WHERE scim_id = '<target_id>';`), except when the row carries `mapping_removed=true` (below): that resource row is gone, so the lookup returns nothing, and the username comes from the server error log line `the post-removal credential sweep did not persist ... for '<username key token>' (scim_id=<target_id>)` or from the identity provider. A `partial` row with `post_removal_sweep_not_persisted=true` means the account is already deactivated and the second credential sweep did not persist (the `500` text `account deactivated; failed to revoke <API tokens | sessions | API tokens and sessions> minted during the deprovision` names the legs). The retry status tells the two `partial` cases apart: without `mapping_removed=true` the mapping stays, the mirror reads inactive and the retry converges (`204`); with `mapping_removed=true` (a `DELETE` whose mirror write failed and whose mapping is gone) the retry answers `404`, nothing converges, and the leftover token needs the remedy below. A `scim.user.deleted` `failure` row whose detail starts `account_removed=true mapping_delete_failed=true` means the account was removed and its credentials revoked but the SCIM mapping delete failed (`500` `failed to remove the SCIM resource mapping`; the revoke summary follows the two tokens, and is absent when the user was already deactivated); the SCIM resource reads inactive, so its retry runs the sweep again and removes the mapping. A `failure` row whose detail starts `account_removed=true mapping_delete_raced=true` (the same `500`) means the delete did not fail: it matched no row, and the re-read found the resource present and inactive again (a reactivation and a second deactivation interleaved around it). Nothing was removed, the mapping stays, no erasure ran from this request, and the retry converges through the already-inactive branch, which runs the erasure then. A `failure` row whose detail starts `mirror_reread_failed=true` (`500` `failed to remove the SCIM resource mapping`) means the conditional mapping delete matched no row and the re-read of the mirror then failed: the account is removed and no erasure ran from this request: the row was either deleted by a concurrent `DELETE`, which runs its own erasure, or made active again. Check the SCIM resource with a `GET`: a `404` means the removal completed, an active resource means the user was revived, and the `DELETE` can be sent again if it should still be removed. A row whose detail contains `scim_resource mirror write failed` (the detail starts `auth account deactivated but scim_resource mirror write failed;` and the first revoke's detail follows) means the account was deactivated but the SCIM resource still reads `active=true`; it is on the request's own action (`scim.user.deactivated` for a `PATCH` or `PUT`, `scim.user.deleted` for a `DELETE`, or `scim.user.provisioned` for a `POST /Users` with `active:false`), and the `500` text is `failed to persist the deactivated state`. A `DELETE` of an active user whose mirror write fails re-reads the mapping: when the mirror reads inactive after all (the write committed and only its acknowledgement was lost) it keeps the mapping and goes on to the second sweep, and a `500` `partial` there converges on retry; when the mapping is already gone (a duplicate `DELETE` finished first) it goes on; otherwise it removes the mapping itself (an error-level log line, and a `204` success row whose detail starts `mirror_write_failed=true mapping_removed_instead=true`), runs the second sweep and answers `204` when that persists. The `500` `failed to persist the deactivated state` row means that re-read or removal failed too, and its retry answers `404`. The final mapping delete is conditional on the mirror reading inactive, so a reactivation that lands after the last check cannot remove a live mapping. A `scim.user.deleted` `failure` row whose detail starts `reactivated_during_delete=true` (`409` `resource was reactivated during the delete`) means a concurrent `PUT`/`PATCH` `active:true` made the resource active again before the mapping delete; the mapping and the user stay, and nothing needs repair unless the user should still be removed (send the `DELETE` again). A retry of a `PATCH`/`PUT` `active:false`, or of a `DELETE` (this covers the mapping-delete failure above), runs the sweep again; a retry of a `POST /Users` with `active:false` does not (it answers `409`), and neither does a failure after the account is removed that stopped the call before the second sweep (a lost commit acknowledgement, `503`; the mirror write failing on a `PATCH`/`PUT`/`POST`; a failed durable session wipe; a `DELETE` whose mapping re-read or removal failed too; the retry answers `404`, or `404` `resource not found` once a `DELETE` removed the mapping but its second sweep did not persist, the `mapping_removed=true` row). The owner flag and the erasure hook run after every failed mirror write once the account is down (a `POST /Users` runs the hook alone). A process kill between the writes leaves the same states and writes no audit row. For those, an administrator deletes each leftover token by id (`DELETE /api/v1/tokens/{token_id}`; the ids are on the dashboard Settings API-tokens list; the route needs an administrator or elevated session, and the MFA step-up does not challenge an API-token session, so an administrator API token is the simplest way to run the remedy: a local cookie session needs a fresh proof only if its account has an enrolled factor, an OIDC cookie session needs the identity provider's `amr` proof, and a SAML cookie session is refused; a step-up window of 0 or less (`--mfa-step-up-window-secs`) turns the gate off), and ends any session the `500` named with `DELETE /api/v1/sessions?username=<principal>` (`UserManagement:Write`, the same step-up; an `oidc:` or `saml:` principal id is accepted). A `scim.user.provisioned` row is a `POST /Users` with `active:false`: the account already exists and the IdP's retry meets `409`, so deactivate it by a `PATCH` with `active:false` (or from the dashboard) once the store has recovered. A `scim.user.provisioned` `success` row with `session_leg_backstopped=true` is not a failure: the account removal's own session wipe covered the delete. A `failure` row with `account deactivated; durable session wipe failed` means the account is down and its session row may survive; the row is not served once each replica's generation poll has run (a session whose local account is inactive is rejected at validation: about one second after the deactivation commits on a healthy poll, at most about 30 seconds while a replica's poll fails), and you can remove it with `DELETE /api/v1/sessions?username=<name>`. `yuzu_auth_session_account_inactive_total` counts those refusals; it is not evidence of a failed wipe, because a healthy deactivation can increment it too. That call writes to the same session store, so it works only once PostgreSQL is healthy; it needs `UserManagement:Write` and asks for an MFA step-up only of a cookie session (see "Ending the sessions by hand" below).
 
 A `failure` row whose detail starts `account_state=unknown` (SCIM, `503`) or `store_failure` (dashboard `user.delete`, `503`) means the guarded deactivation did not complete and the account may still be active; the response does not tell you why. Besides a lock wait on the `rbac_enabled`, grant or account rows, the cause can be the deactivation's own write of the session write-generation: the transaction takes the fleet-shared `session_store.session_meta` row last, and it aborts (the account stays active) when that row cannot be locked within the 2000 ms lifecycle lock timeout (a stuck or slow-committing session writer holds it) or when the session store cannot be reached from the owner's pool. That cause cannot be told apart from a lock timeout in the response. Retry once the store is healthy. While it persists, deactivations keep failing; a session writer's transaction sets no timeout of its own and runs under the pool's default lock timeout (10 seconds unless the DSN sets its own) and statement timeout (30 seconds).
 
@@ -978,9 +985,10 @@ enrols again; once they have, end the sessions with `DELETE /api/v1/sessions?use
 
 **Ending the sessions by hand.** `DELETE /api/v1/sessions?username=<name>` needs
 `UserManagement:Write`. Calling it on your own username is permitted (the audit row
-is `session.revoke_all.self`). It asks for an MFA step-up only when the caller is a
-session whose account has an enrolled factor; an API-token caller and a session whose
-account has no enrolled factor skip the step-up. A sole administrator who has just
+is `session.revoke_all.self`). It asks for an MFA step-up only of a cookie session: a local
+session needs a fresh proof only if its account has an enrolled factor, an OIDC session needs
+the identity provider's `amr` proof, and a SAML session is refused; an API-token caller (an
+administrator API token is the simplest way to run it) is not challenged. A sole administrator who has just
 cleared their own factor cannot use their own session for this (the clear deleted it), so they need an API
 token or another administrator. A
 sole-administrator lockout where no administrator session or token is left is covered
@@ -1829,7 +1837,7 @@ one of the two paths above.
 
 ## Step-up returns 503 while the authentication store is unavailable
 
-The 42 routes that need a fresh MFA step-up (token, session, engine-principal,
+The 43 routes that need a fresh MFA step-up (token, session, engine-principal,
 RBAC and Guardian writes, password reset and the others listed in the
 [REST API reference](../user-manual/rest-api.md#step-up-envelope-on-high-risk-endpoints))
 check the caller's MFA state before the route runs. Other mutating routes and all
@@ -2068,8 +2076,8 @@ keeps the [direct SQL fallback](#fallback-direct-sql) for a corrupt blob header.
 ### Last resort: disable the proof requirement fleet-wide
 
 `--mfa-step-up-window-secs 0` (or less) makes the check pass without reading the
-enrollment, so one of the 40 ordinary gated routes runs again for a local session. It is a deliberate
-security reduction for those 40 routes and every account (see
+enrollment, so one of the 41 ordinary gated routes runs again for a local session. It is a deliberate
+security reduction for those 41 routes and every account (see
 [Locked out by MFA enforcement misconfiguration](#locked-out-by-mfa-enforcement-misconfiguration)
 for the other recovery lever), so use it only when you cannot restore the
 authentication store or reset the affected account. Know its limits:
@@ -2089,13 +2097,13 @@ authentication store or reset the affected account. Know its limits:
   read. The two factor-credential routes (`POST /api/settings/mfa/recovery-codes` and
   `/disable`) ignore it too, with a window of at most 300 s.
 - **It also switches the binding check off, and does not fix a binding fault.** At a window of `0` or
-  less the 40 ordinary routes do not read the stored proof, so the factor-generation binding is not
+  less the 41 ordinary routes do not read the stored proof, so the factor-generation binding is not
   applied to them either; that stops them answering `503` for a failing binding only by turning the
   control off for them. Approvals, the two factor-credential routes and JIT elevation still answer
   `503` in that state, so the lever is not a remedy for
   [MFA binding enforcement failed](#mfa-binding-enforcement-failed): repair the trigger instead.
 - **SAML sessions pass too.** The window check precedes the SAML denial, so while
-  the window is `0` or less a SAML session reaches the 40 ordinary central routes instead of
+  the window is `0` or less a SAML session reaches the 41 ordinary central routes instead of
   getting its `403` (the two factor-credential routes, recovery-code regeneration and MFA disable,
   ignore the lever and refuse every non-local session), except approve and reject (`POST /api/approvals/{id}/approve` and
   `/reject`), which keep their own gate whatever this value is (next bullet).
@@ -2351,6 +2359,99 @@ ALTER TABLE session_store.sessions ENABLE ALWAYS TRIGGER sessions_mfa_rebind_gua
 COMMIT;
 SQL
 ```
+
+## OIDC sign-ins refused: auth store write failed
+
+**Symptom.** OIDC users finish the identity provider's steps and land on `/login?error=sso_failed`. The identity
+provider is healthy and the same users' earlier sign-ins worked. Local-password sign-in and sessions already open are
+unaffected. The server log carries `OIDC callback refused after the session was minted: the identity fact for '<user>'
+could not be written`.
+
+**What it is.** Every OIDC sign-in writes the administrator-group record on the principal's `auth.users` row. If that
+write fails, the sign-in is refused: the session just minted is ended by its own token (the user's other sessions are
+left alone) and no cookie is set.
+
+**Where to look.**
+
+- Audit: `auth.oidc_login_failed` rows with `detail=reason=identity_fact_write_failed` (`;db_persisted=false` is
+  appended when the delete of the session just minted also failed).
+- Metric: `yuzu_auth_sso_admin_fact_write_total{result="failed"}` rising (also counted under `result="error"` in
+  `yuzu_auth_oidc_login_total`).
+- Alert: `YuzuOidcSignInAuthStoreWriteFailed` (warning). A single refused sign-in fires it after its 2 minute hold.
+
+**Triage.**
+
+1. Check that the auth database is reachable and that the connection pool is not exhausted: see "Postgres substrate
+   unreachable" above, and `yuzu_auth_session_store_degrade_total` in `/metrics` (it rises when a durable session
+   operation finds the store degraded).
+2. Tell one principal from the whole fleet. In the audit rows, count the distinct principals on the refused rows. Many
+   different principals refused over the same minutes point to an outage of the auth store: recover it through the
+   sections above. One principal refused every time while others sign in points to that principal's own row
+   rather than an outage; keep the audit rows for that principal and its
+   `auth.users` row as they are and escalate with them. A refusal can also be a lock wait: the write waits at
+   most 2 seconds for the principal's `auth.users` row, so a long transaction holding that row (a deactivation or
+   role change in progress) refuses that principal's sign-in until it ends. To tell the two apart, read the server
+   log line `upsert_sso_identity failed for '<principal>' (sqlstate <code|none>)`. `55P03` means the 2 second row
+   wait expired (the Postgres server log then says `canceling statement due to lock timeout`): another transaction
+   holds that principal's `auth.users` row, so find the holder in `pg_stat_activity` and `pg_locks`; the refusal
+   clears once it ends, with no repair. Any other code, or `none`, points to the row or the store.
+3. Do not edit `auth.users` by hand to clear the alert. Nothing needs repairing afterwards.
+
+**Recovery.** There is no `auth.users` state to repair. When group provisioning applied, the refused sign-in has already synced this user's identity-provider group memberships (additions and removals), which is correct and needs no repair. Sign-ins succeed again as soon as the write can land, and each refused user
+only needs to sign in again. The alert clears once no refusal has occurred for 10 minutes.
+
+## The last-Administrator guard counts a departed SSO administrator
+
+**Symptom.** An `Administrator` grant held by a signed-in-through-OIDC principal (`oidc:...`) is counted by the
+last-Administrator guard, and removing the last other administrator's grant is allowed, or
+`PUT /api/v1/rbac/enforcement` reports a `post_transition_administrators` that includes a person who has left
+the identity provider. Either way the guard is counting an account nobody can sign in to as an administrator.
+
+**Cause.** The guard counts every `Administrator` grant whose `principal_id` names an active `auth.users` row. An
+OpenID Connect sign-in provisions that row, and no product path deactivates it: SCIM deprovisioning revokes the
+API tokens and sessions of the linked identity and denies its login, but leaves the row active. A SAML principal has no row and is
+never counted. Nothing removes the grant either: a grant is deleted only by an explicit unassign.
+
+**Find the principal.** List every account row that holds the `Administrator` grant (SSO rows have a `username` starting `oidc:`), and compare them with the identity provider:
+
+```bash
+psql "$YUZU_POSTGRES_DSN" -c \
+  "SELECT u.username, u.is_active, u.last_seen_at
+     FROM rbac_store.principal_roles pr
+     JOIN auth.users u ON u.username = pr.principal_id
+    WHERE pr.role_name = 'Administrator' AND pr.principal_type = 'user'
+    ORDER BY u.username;"
+```
+
+**Remedies, in the order to prefer them.**
+
+1. **In-band, while a counted administrator you trust remains.** Unassign the departed person's grant with the query
+   form (`DELETE /api/v1/rbac/roles/Administrator/assignments?principal_id=<percent-encoded id>`, or the
+   `unassign_rbac_role` MCP tool) and check that `removed` is `true`, then revoke the person's API tokens. This
+   removes the grant; it does not deactivate the row, but a row with no grant counts for nothing.
+2. **No trusted administrator is left (or enforcement is on and only SSO administrators remain).** Arm the
+   break-glass account (see [Break-glass arm](#break-glass-arm-idp-outage-under---auth-modesso-only)) and sign in as
+   it. With enforcement on, the assignment routes also need the caller's own `Administrator` grant on an active
+   account, and a local `role=admin` account without that grant is refused with `403`. Insert the grant directly (see
+   "If the guard refuses an action you intend" in [RBAC](../user-manual/rbac.md)), then grant `Administrator` to a
+   local user and do remedy 1.
+3. **Direct SQL, when neither is possible.** First check that another counted administrator, or a local `role=admin`
+   account, will remain: deactivating the departed row can leave none. Then deactivate the departed principal's row so
+   the guard stops counting it:
+
+   ```bash
+   psql "$YUZU_POSTGRES_DSN" -c \
+     "UPDATE auth.users SET is_active = FALSE, updated_at = now()
+       WHERE username = '<the oidc: principal id>';"
+   ```
+
+   Like the other direct SQL here this writes no audit row: record who ran it, when, why and who approved it. It does
+   not end live sessions or API tokens (see [Sessions of deactivated accounts](#sessions-of-deactivated-accounts));
+   revoke the tokens too. It does not remove the grant, so unassign it as well: a grant on a deactivated row counts for
+   nothing but stays on record, and goes live again if the row is ever reactivated.
+
+A grant is also never cleaned up when an identity provider reuses a subject, or a SAML NameID is reused: the new
+holder inherits the old grant. Unassign it when the person leaves.
 
 ## What you cannot recover from
 

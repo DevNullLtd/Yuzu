@@ -37,17 +37,21 @@
 
 #include "sync_scheduler.hpp"
 
+#include "bounded_collectors.hpp" // CollectorWorkers, CollectorRunner: the shared bounded-call seam
 #include "local_dispatcher.hpp"
 
-#include <bounded_wait.hpp> // BoundedCallResult: the collector's bounded-call seam
-#include <yuzu/plugin.h>    // YuzuPluginDescriptor (C ABI) — typedef, so include not fwd-decl
+#include <inventory_status_row.hpp> // StatusLevel: a component status row's level
+#include <yuzu/plugin.h>            // YuzuPluginDescriptor (C ABI) — typedef, so include not fwd-decl
 
+#include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -89,6 +93,19 @@ struct SwEntry {
     std::string attributes;
     std::string package_id;
     std::string source; // "<plugin>.<action>" that produced the row
+};
+
+/// One component row of the component facet. Member order == the wire/hash field order; the wire
+/// form, the record and the hashes are in installed_software_v3.hpp.
+struct SwComponent {
+    std::string kind;
+    std::string name;
+    std::string version;
+    std::string version_source; ///< filename|pom|manifest|metadata|package_json|pe|elf|macho|unreadable
+    std::string path;
+    std::int64_t size{0};
+    std::int64_t mtime{0};
+    std::string anchor_app;
 };
 
 /// Loaded plugins by `descriptor->name`, as the collector consumes them.
@@ -229,6 +246,114 @@ YUZU_EXPORT AdaptedRows parse_hardware_drivers_inventory_output(const std::strin
 YUZU_EXPORT std::vector<std::tuple<std::string_view, std::string_view, std::chrono::seconds>>
 installed_software_actions();
 
+// ── The component facet (`component_inventory`) ──────────────────────────────────────────
+// ONE more section beside the table's: built from ONE dispatch of the plugin's `sweep` action per
+// collection, never from its scan / native / python / node actions. It is not a table row (its
+// answer is a set of SwComponent rows, not SwEntry rows), so it has its own accessors below.
+
+/// The component kinds the sweep walks, in wire order; each has a switch of its own.
+inline constexpr std::size_t kComponentKindCount = 4;
+/// Which of the kinds a sweep is asked for, indexed as component_inventory_kinds().
+using ComponentKindSet = std::array<bool, kComponentKindCount>;
+
+/// The single dispatch of the facet, (plugin, action, time limit) = (component_inventory, sweep,
+/// 60 s): the hard stop of the sync thread for a walk whose own budget is 45 s. For the descriptor
+/// pin test (test_inventory_sync_action_table.cpp).
+YUZU_EXPORT std::tuple<std::string_view, std::string_view, std::chrono::seconds>
+component_inventory_dispatch();
+
+/// The kind table in order, (kind, action): `kind` is the `comp` row's kind column and the word in
+/// the `kinds` parameter, `action` the kind's own status-row action and the suffix of its switch
+/// (`component_inventory_<action>`). For the descriptor pin test.
+YUZU_EXPORT std::vector<std::pair<std::string_view, std::string_view>> component_inventory_kinds();
+
+/// The two causes of the sweep row that mean "the shared budget ended the walk": the rows it
+/// reached are kept and the token carries `lim=1`. Pinned against the plugin's to_token(Stop).
+inline constexpr std::string_view kComponentBudgetTime = "budget_time";
+inline constexpr std::string_view kComponentBudgetEntries = "budget_entries";
+
+/// A status row as read: how many rows of the action the answer held, and the first one's level
+/// (nullopt: a level outside the vocabulary) and tokens.
+struct ComponentStatusRead {
+    std::size_t found{0};
+    std::optional<yuzu::shared::StatusLevel> level;
+    std::string tokens;
+};
+/// One kind as read: its status row, its rows, and the lines (a `comp` row, or one that is neither
+/// a `comp` nor a status row) dropped against it.
+struct ComponentKindRead {
+    ComponentStatusRead status;
+    std::vector<SwComponent> rows;
+    std::size_t dropped{0};
+};
+/// A sweep answer as read; `kinds` is indexed as component_inventory_kinds(). A status row is
+/// counted for every kind, requested or not.
+struct ComponentSweepRead {
+    ComponentStatusRead sweep;
+    std::array<ComponentKindRead, kComponentKindCount> kinds;
+};
+
+/// What one sweep answers: `ok` = rows (the token lists the kinds that are partial, switched off or
+/// unsupported, then `lim=1`); `unsupported` = every requested kind has no leg on this OS
+/// (`not_collected`); `constrained` = a status-only `constrained` section, `token` its reason.
+struct ComponentAnswer {
+    AdaptedRows::Status status{AdaptedRows::Status::constrained};
+    std::string token;
+    std::vector<SwComponent> rows; ///< ok only
+    /// The answer declared no completeness: the collector counts it, as it does for a table row.
+    bool completeness_unknown{false};
+};
+
+/// Parse a `sweep` answer. Every line is split with the pipe escape on at most ten tokens (a
+/// ten-token row is never read as nine). The sweep's own status row and each kind's, whether the
+/// kind was requested or not, are read with yuzu::shared::parse_status_row. A `comp` row of exactly
+/// nine tokens, of a requested kind, with a name the field clamp leaves non-empty becomes an
+/// SwComponent (`comp|kind|name|version|version_source|path|size|mtime|anchor_app`; a size or mtime
+/// that is not a number, `-` included, reads 0). Any other `comp` row, and any line that is neither
+/// a `comp` nor a status row, is dropped: it is counted against its kind when it is a `comp` row of
+/// a requested one, else against every requested kind whose status level is not `unsupported`. A
+/// status line is never counted. At most kV3MaxComponents + 1 rows are kept, so the planner sees an
+/// over-cap host and cuts it; a row past that is counted as dropped against its kind. The read goes
+/// on to the end of the capture, so a status row is read wherever it stands.
+YUZU_EXPORT ComponentSweepRead parse_component_sweep_output(const std::string& captured,
+                                                            const ComponentKindSet& requested);
+
+/// The row-bearing answer of a read that has passed every check: rows are the complete and the
+/// partial kinds' in table order; a kind is complete when its level is supported and no row was
+/// dropped against it, else partial (`<kind>=part`, whatever its row count, none included: a kind
+/// that reached a bound before any of its files must not block the others). The token lists, per
+/// kind in table order, `=part`, `=off` (not requested) or `=na` (unsupported), then `lim=1` when
+/// `limited`.
+YUZU_EXPORT ComponentAnswer compose_component_answer(ComponentSweepRead read,
+                                                     const ComponentKindSet& requested,
+                                                     bool limited);
+
+/// Classify a finished call, in this order: (b) rc not 0 -> `constrained`, `rc=<n>`; a truncated
+/// capture -> `constrained`, `truncated`; (c) not exactly one sweep row, not exactly one status row
+/// per requested kind, a status row for a kind not requested, an unknown level, a sweep row that is
+/// `unsupported`, or a requested kind that is `unsupported` with a row, kept or dropped ->
+/// `constrained`, `malformed`; (d) the sweep row constrained with a cause other than
+/// kComponentBudgetTime / kComponentBudgetEntries (the text after the last colon of its token; the
+/// unreadable mount table is one: nothing was walked) -> `constrained` with that cause, so the
+/// server keeps what it holds, and a budget cause beside no constrained requested kind row ->
+/// `constrained`, `malformed`; (e) every requested kind unsupported -> `unsupported` (the typed
+/// result is not read); (f) completeness UNKNOWN -> `constrained`, `unknown`,
+/// `completeness_unknown`; (g) a typed result other than CONSTRAINED and PARTIAL beside a
+/// constrained sweep or kind row, or other than OK and FULL beside none -> `constrained`,
+/// `malformed`; (h) compose_component_answer. A busy, rejected or timed-out call never reaches
+/// here.
+YUZU_EXPORT ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
+                                                     const ComponentKindSet& requested);
+
+/// The per-call capture cap of every dispatch: the 13-field rows (~200 B each raw) would saturate the
+/// shared 2 MiB default around ~14k packages, turning a dense host into a permanently oversize facet.
+/// 3.5 MiB re-aligns the capture ceiling with the 3 MiB blob cap (a ~17k-row facet is ~3 MiB; raw rows
+/// are larger than their canonical form). The shared default stays 2 MiB. A facet whose rows fill this
+/// is `truncated`, and one whose FULL section would exceed the blob is `oversize`. The sweep's own
+/// row-text budget (3 MiB) plus its status rows stays under it (pinned in
+/// test_inventory_sync_action_table.cpp).
+inline constexpr std::size_t kInventoryCaptureCap = 3'670'016; // 3.5 MiB
+
 /// Origin-label prefix of a publisher the source does not declare (`via:<ecosystem>`). MUST equal
 /// the server's kOriginLabelPrefix (product_normalize.hpp), which treats it as "no vendor"; the
 /// test_inventory_sync and test_product_normalize cases pin both to "via:".
@@ -241,60 +366,6 @@ inline constexpr std::string_view kOriginLabelPrefix = "via:";
 /// (plan_section) to every row it plans, after the field step, so no `+` record has an empty
 /// slot 3; the pure hash functions hash the publisher as given.
 YUZU_EXPORT void vendor_or_origin(SwEntry& e);
-
-/// The in-flight state of the collector's detached workers: ONE object owned by the agent for
-/// its whole life (AgentImpl), never by the SyncSource. The source is rebuilt on every
-/// reconnect while a worker abandoned at its time limit may still be inside a plugin, so the
-/// single-flight flags and the outstanding count must outlive any one source. There is ONE flag
-/// per PLUGIN (every action of `pkg_inventory` or `runtimes` shares one): a plugin is one object
-/// with shared state, so a worker of any of its actions that is still inside it keeps every
-/// other action of that plugin from starting a second thread there. A flag is held from the
-/// moment a plugin's bounded call is admitted until the worker physically returns (not until
-/// its caller stops waiting); outstanding() is the number of plugins with a worker in flight.
-class YUZU_EXPORT CollectorWorkers {
-public:
-    /// One plugin's admission, RAII. The flag is held from `admit` until the LAST copy of the
-    /// ticket is destroyed, so no path between admission and the worker can leave it set: the
-    /// collector moves the one copy into the worker lambda and, at the worker's entry, into a
-    /// local of the call, so the flag ends when the worker returns or throws; a lambda never
-    /// invoked (the bounded call was Rejected, or building it threw) ends it when the closure
-    /// is destroyed. Copyable only because std::function demands it; nothing copies it.
-    class Ticket {
-    public:
-        Ticket() = default;
-        /// Engaged iff the plugin was admitted.
-        [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(hold_); }
-
-    private:
-        friend class CollectorWorkers;
-        explicit Ticket(std::shared_ptr<void> hold) noexcept : hold_(std::move(hold)) {}
-        std::shared_ptr<void> hold_;
-    };
-    /// Admit a worker of `plugin`: an engaged ticket iff no worker of it is in flight. `self`
-    /// must own this object; the ticket keeps it alive until the flag ends. Nothing is
-    /// allocated between the flag being set and the ticket owning it.
-    [[nodiscard]] static Ticket admit(std::shared_ptr<CollectorWorkers> self,
-                                      std::string_view plugin);
-    /// True and the plugin marked busy iff no worker of it is in flight (the primitive under
-    /// `admit`; the barrier tests drive it directly).
-    [[nodiscard]] bool try_begin(std::string_view plugin);
-    /// Release a plugin (what a ticket's last copy does).
-    void end(std::string_view plugin) noexcept;
-    /// Plugins with a worker in flight now (callable from any thread).
-    [[nodiscard]] std::size_t outstanding() const;
-
-private:
-    mutable std::mutex mu_;
-    std::set<std::string, std::less<>> busy_;
-};
-
-/// The teardown barrier: wait up to `grace` for `workers` to reach zero. True when drained. When
-/// not, `on_stuck(outstanding)` runs (the agent logs and hard-exits there: a plugin must never
-/// be shut down or unloaded under a worker still inside it) and false is returned if it
-/// returns. Polling, so there is no lock held while waiting.
-YUZU_EXPORT bool drain_collector_workers(const CollectorWorkers& workers,
-                                         std::chrono::milliseconds grace,
-                                         const std::function<void(std::size_t)>& on_stuck);
 
 /// The collector switches the fleet settings carry (`plugin.<name>=0|1`, collection_settings_agent.hpp):
 /// ONE object owned by the agent for its whole life (like CollectorWorkers), written by the
@@ -310,8 +381,19 @@ public:
     }
     [[nodiscard]] bool enabled(std::string_view plugin) const {
         std::lock_guard<std::mutex> lk(mu_);
-        const auto it = plugins_.find(std::string{plugin});
-        return it == plugins_.end() || it->second;
+        return is_on(plugins_, plugin);
+    }
+    /// The whole set under one lock: a reader that decides several switches together reads one
+    /// document through it, never a mix of two.
+    [[nodiscard]] std::map<std::string, bool> snapshot() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return plugins_;
+    }
+    /// A switch in a snapshot; a plugin with no entry is on.
+    [[nodiscard]] static bool is_on(const std::map<std::string, bool>& set,
+                                    std::string_view plugin) {
+        const auto it = set.find(std::string{plugin});
+        return it == set.end() || it->second;
     }
 
 private:
@@ -326,13 +408,6 @@ inline constexpr std::chrono::minutes kPassCooldown{10};
 
 /// Time source for the cooldown; tests inject a fake.
 using CollectorClock = std::function<std::chrono::steady_clock::time_point()>;
-
-/// One action's bounded call, as agents/shared/bounded_wait.hpp bounded_call_ex returns it.
-/// The collector's only use of a detached worker goes through this seam so a test can drive the
-/// Completed / TimedOut / Rejected outcomes without a real thread or a real wait.
-using CollectorCallResult = yuzu::shared::BoundedCallResult<std::function<LocalDispatcher::Result()>>;
-using CollectorRunner = std::function<CollectorCallResult(
-    std::chrono::milliseconds, std::function<LocalDispatcher::Result()>)>;
 
 /// Test seams of the collector; production passes none (every member defaulted).
 struct CollectorTuning {
@@ -353,7 +428,8 @@ struct CollectorTuning {
 ///     declared no completeness at all, `no_rows` from installed_apps),
 ///     `timeout` (`timeout`, `busy` while an earlier worker of ANY action of that plugin is still
 ///     inside it, `rejected` when no worker could be started), `oversize` (`rows=<n>` / `bytes=<n>`),
-///     `not_collected` (`not_loaded`, or the plugin's own `unsupported` answer).
+///     `not_collected` (`not_loaded`, or the plugin's own `unsupported` answer, or
+///     `awaiting_settings`, the component facet's first-cycle hold below).
 /// A status-only section is sent when its {status, token} differs from the one the server last
 /// acknowledged for that facet, and again after a forced send (Sync now), a nack, a reconnect or
 /// restart, a send whose response was lost, and once the facet has carried rows; not while it stays
@@ -375,6 +451,40 @@ struct CollectorTuning {
 /// status-only section `disabled` (token `switched_off`) in its place; switching it back on
 /// collects afresh. A collector that is on but whose plugin is not loaded still reports
 /// `not_collected`.
+///
+/// The component facet (`component_inventory`) is one more section beside the table's, with its own
+/// state (`component_inventory.acked` / `.need_full` / `.token` beside the table's). It is built from
+/// ONE dispatch of the plugin's `sweep` action with the parameter `kinds` (the kinds whose switch
+/// `component_inventory_<scan|python|node|native>` is on; an absent switch reads as on), never from
+/// the four kind actions. Its answer is classified in this order: busy / rejected / timed out
+/// (`timeout`); rc not 0 or a truncated capture, an answer that is not exactly one sweep row and one
+/// status row per requested kind, a sweep row constrained for any cause but the shared budget (an
+/// unreadable mount table is one), a typed completeness of UNKNOWN (counted, as for a table row) or
+/// a typed result that contradicts the status rows (`constrained`); every requested kind unsupported
+/// (`not_collected`, `unsupported`). Each of those is a status-only section and deletes nothing: the
+/// server keeps its rows. Anything else is a row-bearing section: a kind that was walked in full
+/// sends what it found, and a kind the walk did not finish sends what it reached and is marked
+/// `<kind>=part` in the token, whatever its row count; the rows of a partial kind that the walk no
+/// longer reaches are deleted (the agent holds acknowledged hashes only and cannot vouch for a row
+/// it did not read), and the server reads the device's components as unconfirmed. The token also
+/// lists `<kind>=off` (switched off) and `<kind>=na` (no leg on this OS), then `lim=1` when the
+/// shared time or entry budget ended the walk. `component_inventory=0` writes `disabled`
+/// (`switched_off`) and dispatches nothing, as does every kind being off. The planner
+/// (plan_component_section) compares the token as well as the rows; the token the server holds is
+/// kept in `component_inventory.token` as `k:<token>` only while it is KNOWN, and is erased as a
+/// section with a different token leaves, so an acknowledgement lost over a token-only change is
+/// repaired by an empty delta on the next cycle, across a restart too.
+///
+/// FIRST-CYCLE HOLD: a newly enrolled agent holds no settings document, so an absent switch reads as
+/// on and its first collection could walk native libraries on an endpoint where `native` is off. The
+/// component facet therefore dispatches nothing until some installed-software section of this agent
+/// has been acknowledged (a facet has an acknowledged set, or a section was acknowledged in this
+/// process, a status-only one included; Sync now and a nack do not undo it): it sends
+/// `not_collected`, `awaiting_settings`, cached like any answer for kPassCooldown, so the
+/// components arrive at the device's SECOND cycle. LIMIT: that covers the window only when one
+/// heartbeat reaches a healthy server between the first acknowledgement and the second cycle; the
+/// root fix (the switches delivered at registration) is a protocol change, #9054. The
+/// plugin-wide switch and an all-kinds-off state come before the hold.
 YUZU_EXPORT SyncSource make_installed_software_source(
     SyncPluginMap plugins, SyncScheduler::KvGetFn kv_get, SyncScheduler::KvSetFn kv_set,
     std::shared_ptr<CollectorWorkers> workers, CollectorTuning tuning = {},

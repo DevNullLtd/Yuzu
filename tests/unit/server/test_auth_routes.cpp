@@ -488,6 +488,22 @@ TEST_CASE("AuthRoutes::resolve_session — a non-scoped token from an admin stil
     CHECK(fix.counter("yuzu_auth_service_token_role_capped_total") == 0.0);
 }
 
+TEST_CASE("AuthRoutes::resolve_session: a token session carries its own token id "
+          "(the token issuance caller identity)",
+          "[pg][auth_routes][token][issuance]") {
+    AuthRoutesFixture fix;
+    auto raw = fix.mint_token();
+    auto row = fix.api_tokens->validate_token(raw);
+    REQUIRE(row.has_value());
+    auto req = request_with_header("Authorization", "Bearer " + raw);
+
+    auto session = fix.ar->resolve_session(req);
+    REQUIRE(session.has_value());
+    CHECK(session->auth_source == "api_token");
+    CHECK(session->api_token_id == row->token_id);
+    CHECK_FALSE(session->api_token_id.empty());
+}
+
 TEST_CASE("AuthRoutes::resolve_session — a service-scoped token from a plain "
           "user-role creator resolves to the user floor (no double-application)",
           "[pg][auth_routes][scope]") {

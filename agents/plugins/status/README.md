@@ -18,7 +18,7 @@
 
 The other five actions — `plugins`, `modules`, `connection`, `switch`, `config` — all read the agent's in-process config map through one helper, `cfg()`, which forwards to `yuzu_ctx_get_config()` against a raw context pointer captured in `init()`. That map is a snapshot: the agent copies its master config into every plugin's own context once, right after every plugin finishes loading, so these five actions only ever see the config as it stood at that moment (see Caveats).
 
-The plugin deliberately does not call `yuzu_ctx_get_secret()` (always returns `nullptr` on this agent build) and does not shell out, open a socket, or mutate anything — `execute()` is a flat action-name dispatch with no side effects beyond the one `init_time_` timestamp.
+The plugin deliberately does not call `yuzu_ctx_get_secret()` (no `status` action names a secret, and a secret is delivered only with a command that names one for its own plugin) and does not shell out, open a socket, or mutate anything — `execute()` is a flat action-name dispatch with no side effects beyond the one `init_time_` timestamp.
 
 ```mermaid
 flowchart LR

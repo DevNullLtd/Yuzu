@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -284,6 +285,124 @@ TEST_CASE("file_search query_hash: pinned serialisation vectors", "[file_search]
           "3004794b182618fbb2b77104aaa0f15d");
     CHECK(hex(fs::query_hash(q("abc*", fs::Kinds::both, "", fs::ascii_case_fold()))) ==
           "8d705f7e091a232521fbb710036e127d");
+}
+
+namespace {
+using Version = std::vector<std::uint32_t>;
+std::optional<fs::VersionFilter> vf(std::string_view text) {
+    return fs::VersionFilter::parse(text);
+}
+bool vmatch(std::string_view filter, const Version& declared) {
+    const auto f = vf(filter);
+    REQUIRE(f.has_value());
+    return f->matches(declared);
+}
+fs::Query filtered(std::optional<fs::VersionFilter> version, std::string product = "", std::string root = "/var") {
+    fs::Query out = q("*.dll", fs::Kinds::files, std::move(root));
+    out.version = std::move(version);
+    out.product = std::move(product);
+    return out;
+}
+} // namespace
+
+TEST_CASE("file_search version filter: each operator parses and an unknown one is refused", "[file_search][query]") {
+    CHECK(vf("10.0")->op == fs::VersionOp::eq);
+    CHECK(vf("=10.0")->op == fs::VersionOp::eq);
+    CHECK(vf(">=10.0")->op == fs::VersionOp::ge);
+    CHECK(vf("<=10.0")->op == fs::VersionOp::le);
+    CHECK(vf(">10.0")->op == fs::VersionOp::gt);
+    CHECK(vf("<10.0")->op == fs::VersionOp::lt);
+    CHECK(vf(">=10.0.19041.1")->components == Version{10, 0, 19041, 1});
+    for (const std::string_view bad : {"==1", "=>1", "=<1", "!=1", "~1", "^1", "> =1", "<>1", ">=>1", "%1"})
+        CHECK_FALSE(vf(bad).has_value());
+}
+
+TEST_CASE("file_search version filter: the grammar refuses everything else", "[file_search][query]") {
+    CHECK(vf("0").has_value());
+    CHECK(vf("1.2.3.4.5").has_value()); // five components
+    CHECK(vf("4294967295").has_value());
+    CHECK(vf("007.01").has_value());
+    CHECK(vf("007.01")->canonical() == "=7.1");
+    for (const std::string_view bad : {"", "=", ">=", ".", "1.", ".1", "1..2", "1.2.3.4.5.6", "4294967296",
+                                       "99999999999999999999999", "1.x", "x", "1 .2", " 1", "1 ", "1,2", "-1", "+1",
+                                       "1e3", "0x10"})
+        CHECK_FALSE(vf(bad).has_value());
+    CHECK_FALSE(vf(std::string_view("1.2\0", 4)).has_value()); // an embedded NUL is a non-digit
+    CHECK_FALSE(vf(std::string(fs::kMaxVersionFilterBytes + 1, '0')).has_value()); // one byte too long
+    CHECK(vf(std::string(fs::kMaxVersionFilterBytes, '0')).has_value());           // 64 zeros are the number 0
+    CHECK_FALSE(vf(std::string(fs::kMaxVersionFilterBytes - 1, '1')).has_value()); // a number over 2^32 - 1
+}
+
+TEST_CASE("file_search version filter: = compares the components given", "[file_search][query]") {
+    CHECK(vmatch("=10.0", {10, 0, 19041, 1}));
+    CHECK(vmatch("10.0", {10, 0}));
+    CHECK(vmatch("10", {10, 7, 7}));
+    CHECK_FALSE(vmatch("=10.0", {10, 1}));
+    CHECK_FALSE(vmatch("=10.0.19041", {10, 0, 19042, 0}));
+    CHECK(vmatch("=3.0", {3}));          // the declared version is zero-padded
+    CHECK_FALSE(vmatch("=3.1", {3}));
+    CHECK(vmatch("=1.2.3.4.5", {1, 2, 3, 4, 5}));
+}
+
+TEST_CASE("file_search version filter: the ordered operators compare after zero-padding", "[file_search][query]") {
+    CHECK(vmatch(">=10.0", {10, 0, 19041, 1}));
+    CHECK(vmatch(">=10.0", {10, 0}));
+    CHECK(vmatch(">=10.0", {11}));
+    CHECK_FALSE(vmatch(">=10.0", {9, 99}));
+    CHECK(vmatch(">10.0", {10, 0, 0, 1}));
+    CHECK_FALSE(vmatch(">10.0", {10, 0}));
+    CHECK_FALSE(vmatch(">10.0", {10, 0, 0, 0, 0}));
+    CHECK(vmatch("<=10.0.19041", {10, 0, 19041}));
+    CHECK(vmatch("<=10.0.19041", {10, 0, 19040, 99}));
+    CHECK_FALSE(vmatch("<=10.0.19041", {10, 0, 19041, 1}));
+    CHECK(vmatch("<10.0.19041", {10, 0, 19040, 99}));
+    CHECK_FALSE(vmatch("<10.0.19041", {10, 0, 19041}));
+    CHECK_FALSE(vmatch("<10.0.19041", {10, 0, 19041, 1}));
+    CHECK(vmatch("<=0", {}));            // nothing declared pads to zeros (the driver never asks it of an absent version)
+    CHECK(vmatch(">=4294967295", {4294967295u}));
+    CHECK_FALSE(vmatch(">4294967295", {4294967295u}));
+}
+
+TEST_CASE("file_search product filter: grammar and comparison", "[file_search][query]") {
+    CHECK(fs::valid_product_filter("Microsoft Windows"));
+    CHECK(fs::valid_product_filter("caf\xC3\xA9 \xE2\x98\x83"));
+    CHECK(fs::valid_product_filter(std::string(fs::kMaxProductFilterBytes, 'p')));
+    CHECK_FALSE(fs::valid_product_filter(""));
+    CHECK_FALSE(fs::valid_product_filter(std::string(fs::kMaxProductFilterBytes + 1, 'p')));
+    CHECK_FALSE(fs::valid_product_filter(std::string("a\tb")));
+    CHECK_FALSE(fs::valid_product_filter(std::string("a\0b", 3)));
+    CHECK_FALSE(fs::valid_product_filter("a\x7f"));
+    CHECK_FALSE(fs::valid_product_filter("\xff\xfe"));
+    CHECK_FALSE(fs::valid_product_filter("a\xc3"));
+    // ASCII-case-insensitive equality: the filter is held folded, the declared name is folded to compare
+    CHECK(fs::fold_ascii("Microsoft(R) Windows") == "microsoft(r) windows");
+    CHECK(fs::fold_ascii("A\xC3\x89Z") == "a\xC3\x89z"); // only A-Z fold; every other byte is untouched
+    CHECK(fs::fold_ascii("Yuzu Fixture") == fs::fold_ascii("YUZU fixture"));
+    CHECK(fs::fold_ascii("Yuzu Fixture") != fs::fold_ascii("Yuzu Fixture 2"));
+}
+
+TEST_CASE("file_search query_hash: a query with no filter keeps the v1 bytes, a filter binds the cursor",
+          "[file_search][query]") {
+    // The pinned v1 vectors above stand untouched: an unfiltered query is hashed exactly as before.
+    const auto plain = fs::query_hash(q("*.dll", fs::Kinds::files, "/var"));
+    CHECK(plain == fs::query_hash(filtered(std::nullopt)));
+    CHECK_FALSE(filtered(std::nullopt).has_filter());
+
+    const auto with_version = fs::query_hash(filtered(vf(">=10.0")));
+    const auto with_product = fs::query_hash(filtered(std::nullopt, "10.0"));
+    CHECK(with_version != plain); // a filter added
+    CHECK(with_product != plain);
+    CHECK(with_version != fs::query_hash(filtered(vf(">=10.1")))); // another filter
+    CHECK(with_version != fs::query_hash(filtered(vf(">10.0"))));  // another operator
+    CHECK(with_version != fs::query_hash(filtered(vf(">=10.0"), "windows"))); // a filter more
+    CHECK(fs::query_hash(filtered(vf("=10.0"))) != with_product); // a version filter against a product of the same text
+    CHECK(fs::query_hash(filtered(std::nullopt, "=10.0")) != fs::query_hash(filtered(vf("=10.0")))); // fields are positional
+    CHECK(fs::query_hash(filtered(vf("10.0"))) == fs::query_hash(filtered(vf("=10.0")))); // one spelling per filter
+    CHECK(fs::query_hash(filtered(vf("010.00"))) == fs::query_hash(filtered(vf("=10.0"))));
+    CHECK(with_version == fs::query_hash(filtered(vf(">=10.0")))); // stable
+    // the product is length-prefixed: it cannot be moved into the version slot or the root
+    CHECK(fs::query_hash(filtered(std::nullopt, "windows", "/var")) !=
+          fs::query_hash(filtered(std::nullopt, "indows", "/varw")));
 }
 
 TEST_CASE("file_search matcher: differential against an exhaustive reference",

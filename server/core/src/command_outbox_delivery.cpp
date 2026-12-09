@@ -4,6 +4,7 @@
 
 #include "audit_store.hpp"
 #include "command_outbox_store.hpp"
+#include "dispatch_zero_reach.hpp" // zero_reach_denial: the class of a chokepoint refusal (ADR-3011)
 #include "execution_tracker.hpp"
 #include "leader_elector.hpp" // kServerBackgroundLeaderLock, LeaderElector::epoch()
 #include "schedule_arming_params.hpp" // decode_arming_parameters (sg10)
@@ -92,7 +93,9 @@ CommandOutboxDelivery::CommandOutboxDelivery(Deps deps) : d_(std::move(deps)) {
             "answering - `containment_unreadable` (quarantine/containment read) or "
             "`route_unreadable` (GatewayRouteStore directory read) or `os_gate_unreadable` (#5294: "
             "agent presence read while a per-OS kill switch is OFF) or `target_resolution_failed` "
-            "(#2673: the target list could not be read). Any cause reschedules the "
+            "(#2673: the target list could not be read) or `secret_unavailable` (ADR-3011: the "
+            "stored secret a secret-taking action names could not be read at send time). Any "
+            "cause reschedules the "
             "WHOLE occurrence with back-off, even when some sends already succeeded.",
             "counter");
         d_.metrics->counter("yuzu_server_command_outbox_deliver_retry_cause_total",
@@ -103,6 +106,8 @@ CommandOutboxDelivery::CommandOutboxDelivery(Deps deps) : d_(std::move(deps)) {
                             {{"cause", "os_gate_unreadable"}});
         d_.metrics->counter("yuzu_server_command_outbox_deliver_retry_cause_total",
                             {{"cause", "target_resolution_failed"}});
+        d_.metrics->counter("yuzu_server_command_outbox_deliver_retry_cause_total",
+                            {{"cause", "secret_unavailable"}});
         // #3678: pre-seed so the first dead-letter is a visible step from 0, not a series that
         // appears already at 1 (the lone-incident reason above).
         d_.metrics->describe(
@@ -244,11 +249,16 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
                 auto outcome = decline_or_cancel_exec(c.execution_id, c.principal,
                                                       c.occurrence_id, "authority_denied");
                 // governance Gate 8 re-review (unhappy-path + cpp-safety, SHOULD):
-                // kCancelFailed must annotate too — mark_cancelled itself failing
-                // leaves the execution 'running' exactly like the two declined
-                // cases, and this audit row is the ONLY compliance evidence this
-                // occurrence ever gets; leaving it bare here would silently
-                // misrepresent a failed cancel as a clean one.
+                // kCancelFailed must annotate too — this audit row is the ONLY
+                // compliance evidence this occurrence ever gets, and leaving it
+                // bare would silently misrepresent an unconfirmed cancel as a
+                // clean one.
+                //
+                // #3844: kCancelFailed means NOT CONFIRMED, not "still running":
+                // the execution is usually left 'running', but is 'cancelled' if
+                // only the COMMIT acknowledgement was lost. The detail token
+                // exec_not_cancelled=mark_cancelled_failed is kept as it was for
+                // consumers; docs/user-manual/audit-log.md says how to read it.
                 //
                 // switch, no `default:` (cpp-safety fix-round SHOULD, PR #5226
                 // review round 2): -Werror=switch then makes a future 6th
@@ -495,8 +505,22 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
     //    instead of re-driving them.
     // #2673: a target list that could not be read reached nobody for a reason that can clear,
     // like the three below: re-drive it, never settle it as "no agents reached".
+    //
+    // ADR-3011: a chokepoint denial that is a failed READ of the secret store
+    // (`zero_reach_denial(...).retryable`, today `secret_unavailable` only) is the same kind of
+    // transient: the schedule's stored parameters name a secret the creator was allowed to name
+    // at arming (`schedule_arming_permitted` judges the same escalated securable), and the store
+    // being down at THIS tick says nothing about the occurrence. It is re-driven with back-off
+    // until the secret can be read, never recorded as a missed occurrence. Like the other
+    // unreadable-gate causes it has no time or attempts cap (#4167): the redelivery horizon
+    // (#3678) bounds only a re-delivery after a possibly-sent attempt, and this attempt sent
+    // nothing, so the R4 clear below resets the stamp. A permanent denial (an unknown
+    // reference, a catalogue race) stays terminal below.
+    const bool denial_retryable =
+        outcome.denied && zero_reach_denial(outcome.denied->reason).retryable;
     if (outcome.containment_unreadable || outcome.route_unreadable ||
-        outcome.os_gate_unreadable || (outcome.resolution_failed && outcome.sent == 0)) {
+        outcome.os_gate_unreadable || (outcome.resolution_failed && outcome.sent == 0) ||
+        denial_retryable) {
         // The existing unlabeled retry counter keeps firing for EITHER cause
         // (dashboards/alerts already key on it); the cause-labeled counter is
         // additive so a route-store degradation is separately countable
@@ -509,6 +533,8 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
                                     : outcome.route_unreadable        ? "route_unreadable"
                                     : outcome.os_gate_unreadable
                                         ? "os_gate_unreadable"
+                                    : denial_retryable
+                                        ? std::string(detail::to_string(outcome.denied->reason))
                                         : "target_resolution_failed"}})
                 .increment();
         spdlog::warn("command_outbox_delivery: occurrence '{}' {} — rescheduling",
@@ -516,7 +542,8 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
                      outcome.containment_unreadable ? "containment unreadable"
                      : outcome.route_unreadable     ? "gateway route directory unreadable"
                      : outcome.resolution_failed    ? "target list unreadable"
-                                                    : "agent presence unreadable (per-OS kill switch set)");
+                     : denial_retryable ? "dispatch denied, retryable (a secret could not be read)"
+                                        : "agent presence unreadable (per-OS kill switch set)");
         // R4 (#3678): when THIS call wrote the stamp and the attempt provably reached no agent
         // (`sent == 0`), no earlier attempt can have sent either, so the stamp guards nothing:
         // clear it in the same fenced write and let the next attempt re-stamp. Otherwise a row
@@ -643,11 +670,18 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
                   " execution_id=" + c.execution_id);
     } else {
         count("yuzu_server_command_outbox_deliver_no_agents_total");
-        spdlog::info("command_outbox_delivery: occurrence '{}' reached no agents (command_id={} "
+        // A PERMANENT chokepoint denial (ADR-3011: an unknown secret reference, a catalogue race)
+        // reached nobody for a reason that will not clear: it names its own token after the
+        // `no_agents_reached` prefix, so a reader of the row can tell it from an offline fleet.
+        const std::string denial_token =
+            outcome.denied ? " reason=" + std::string(detail::to_string(outcome.denied->reason))
+                           : std::string{};
+        spdlog::info("command_outbox_delivery: occurrence '{}' reached no agents{} (command_id={} "
                      "execution_id={}) — recorded and skipped (fire-and-advance)",
-                     c.occurrence_id, c.command_id, c.execution_id);
+                     c.occurrence_id, denial_token, c.command_id, c.execution_id);
         audit(c, "failure",
-              "no_agents_reached command_id=" + c.command_id + " execution_id=" + c.execution_id);
+              "no_agents_reached" + denial_token + " command_id=" + c.command_id +
+                  " execution_id=" + c.execution_id);
     }
 }
 
@@ -691,7 +725,8 @@ CommandOutboxDelivery::ExecCancelOutcome CommandOutboxDelivery::decline_or_cance
         return ExecCancelOutcome::kAlreadyTerminal;
     case ExecutionTracker::MarkCancelledOutcome::kFailed:
         spdlog::error("command_outbox_delivery: mark_cancelled failed for execution_id={} "
-                      "occurrence='{}' ({})",
+                      "occurrence='{}' ({}) — the cancel is not confirmed and may have been "
+                      "stored; check the execution's status",
                       execution_id, occurrence_id, context);
         if (d_.metrics)
             d_.metrics

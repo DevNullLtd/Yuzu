@@ -507,11 +507,14 @@ TEST_CASE("ApprovalManager: origin round-trips through its column text",
     CHECK(std::string_view(to_string(ApprovalOrigin::kInstruction)) == "instruction");
     CHECK(std::string_view(to_string(ApprovalOrigin::kSchedule)) == "schedule");
     CHECK(std::string_view(to_string(ApprovalOrigin::kMcp)) == "mcp");
+    CHECK(std::string_view(to_string(ApprovalOrigin::kFileSearchJob)) == "file_search_job");
     CHECK(std::string_view(to_string(ApprovalOrigin::kUnspecified)).empty());
 
     CHECK(approval_origin_from_string("instruction") == ApprovalOrigin::kInstruction);
     CHECK(approval_origin_from_string("schedule") == ApprovalOrigin::kSchedule);
     CHECK(approval_origin_from_string("mcp") == ApprovalOrigin::kMcp);
+    CHECK(approval_origin_from_string("file_search_job") == ApprovalOrigin::kFileSearchJob);
+    CHECK(approval_origin_from_string("FILE_SEARCH_JOB") == ApprovalOrigin::kUnrecognised);
     // Empty is an undeclared mint — genuinely "no declared origin". It is not
     // the pre-column row: v7 rewrote those to the sentinel. Anything
     // unrecognised is NOT the same thing and must not decode as it.
@@ -2170,6 +2173,35 @@ TEST_CASE("ApprovalManager: a store failure is not reported as spent in the mess
 
     // And the kind agrees with the message.
     CHECK(flat.error().kind == ConsumeFailure::kStoreError);
+}
+
+TEST_CASE("ApprovalManager: a file search job ticket is unbound and redeemable only as its own surface",
+          "[pg][approval_manager][approval][security]") {
+    // The pure predicates: a concrete surface, equal to itself and to no other.
+    CHECK(origin_redeemable_as(ApprovalOrigin::kFileSearchJob, ApprovalOrigin::kFileSearchJob));
+    for (const auto other : {ApprovalOrigin::kInstruction, ApprovalOrigin::kSchedule,
+                             ApprovalOrigin::kMcp, ApprovalOrigin::kGuardianDeploy,
+                             ApprovalOrigin::kUnspecified, ApprovalOrigin::kUnrecognised}) {
+        CHECK_FALSE(origin_redeemable_as(ApprovalOrigin::kFileSearchJob, other));
+        CHECK_FALSE(origin_redeemable_as(other, ApprovalOrigin::kFileSearchJob));
+    }
+    CHECK_FALSE(requires_bound_request(ApprovalOrigin::kFileSearchJob));
+
+    yuzu::test::ApprovalManagerPg mgr_bundle;
+    ApprovalManager& mgr = *mgr_bundle;
+    auto id = mgr.submit("file_search_job.create", "operator1", "subject", "",
+                         ApprovalOrigin::kFileSearchJob);
+    REQUIRE(id.has_value());
+    CHECK(mgr.get(*id)->origin == ApprovalOrigin::kFileSearchJob);
+    REQUIRE(mgr.approve(*id, "admin1", "").has_value());
+
+    // Another surface's redemption is refused and consumes nothing; its own surface redeems it.
+    auto foreign = mgr.consume_ticket(*id, "operator1", ApprovalOrigin::kMcp, {});
+    REQUIRE_FALSE(foreign.has_value());
+    CHECK(foreign.error().kind == ConsumeFailure::kForeignOrigin);
+    CHECK(mgr.get(*id)->consumed_at == 0);
+    CHECK(mgr.consume_ticket(*id, "operator1", ApprovalOrigin::kFileSearchJob, {}).has_value());
+    CHECK(mgr.get(*id)->consumed_at != 0);
 }
 
 TEST_CASE("ApprovalManager: an unrecognised origin column value is refused, not exempted",

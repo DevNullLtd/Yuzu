@@ -404,6 +404,31 @@ public:
         inject_loop_tail_throw_.store(true, std::memory_order_relaxed);
     }
 
+    /// TEST-ONLY (#5766): arm a ONE-SHOT throw inside one of wrapped_send()'s three fail-open read
+    /// arms. 1 = the blocker read (the other lane's front seq, then its in-flight snapshot; fails
+    /// open and is counted in blocker_read_faults). 2 = the epoch check on an armed hold (fails
+    /// toward clearing: the hold clock and the allowance are reset). 3 = the epoch sample at an
+    /// episode's first denial (the previous sample is kept). 0 = off. Any other value never fires
+    /// and stays pending. The point is consumed once, by compare-exchange, and only when that arm
+    /// is reached; a point whose arm is not reached stays pending (see the getter). A second call
+    /// overwrites the first. Nothing in production can make these reads throw except
+    /// std::mutex::lock's own std::system_error, which is why a seam exists (the same reason as
+    /// inject_loop_tail_throw_for_test). Set before start(), or between hand-fed
+    /// wrapped_send_for_test() calls on the calling thread. Relaxed atomic: no lock is taken and
+    /// there is no mtx_ contact. At each arm the throw fires with no leaf lock held (not
+    /// outbox_mu_, not an executor lock, never the engine mtx_) and is caught by that arm's own
+    /// catch (...), so it never unwinds through the caller's drain_mu_ guard. Behaviourally inert
+    /// while unset: one relaxed load per arm reached. No production caller.
+    void set_hold_read_fault_point_for_test(int point) noexcept {
+        hold_read_fault_point_for_test_.store(point, std::memory_order_relaxed);
+    }
+    /// TEST-ONLY (#5766): the point still armed (0 once consumed, cleared or never set). Lets a
+    /// test prove the fault fired: arms 2 and 3 count nothing of their own, so without this a
+    /// fired-and-swallowed fault and a never-reached arm look the same. No production caller.
+    [[nodiscard]] int hold_read_fault_pending_for_test() const noexcept {
+        return hold_read_fault_point_for_test_.load(std::memory_order_relaxed);
+    }
+
     /// Deterministic test seam (also the worker thread's own loop body): run the
     /// maintenance passes named by `ops` synchronously on the caller's thread. Holds no
     /// timer state of its own, so unlike a cadence-owning variant it is safe to call
@@ -703,6 +728,12 @@ private:
     /// TEST-ONLY one-shot: make loop()'s tail throw once (item 13). Consumed by exchange, so it
     /// arms a single throw. Default false = inert in production (one relaxed load per cycle).
     std::atomic<bool> inject_loop_tail_throw_{false};
+    /// Seam body for set_hold_read_fault_point_for_test(): throws once if `point` is armed.
+    /// Called only as the first statement inside wrapped_send()'s three try blocks. Out of line
+    /// so the header needs no <stdexcept>.
+    void hold_read_fault_here_for_test(int point);
+    /// TEST-ONLY; see set_hold_read_fault_point_for_test(). 0 = off = inert in production.
+    std::atomic<int> hold_read_fault_point_for_test_{0};
     /// Test seams (loop_cycles_for_test / last_computed_wait_ms_for_test). Written only by the
     /// worker thread, read by anyone, relaxed.
     std::atomic<std::uint64_t> loop_cycles_{0};

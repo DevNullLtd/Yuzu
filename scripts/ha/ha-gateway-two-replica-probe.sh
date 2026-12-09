@@ -7,15 +7,22 @@
 # attached to that node be dispatched to through each of two server replicas, including the replica
 # that does not hold its session? A pass is evidence for this rig only and removes no known gap.
 #
+# `converge` and `settletime` measure a second thing: the ADR-2002 §7g registration-reconcile criterion (#5649).
+#
 # Rig: the 13.0 spike rig (deploy/docker/docker-compose.ha-gateway-failover.yml) plus the overlay
 # deploy/docker/docker-compose.ha-gateway-two-replica.yml = TWO server replicas on one Postgres and one
-# CA, three clustered gateways each dialling ONE upstream endpoint (an L4 VIP over both replicas, so a
-# gateway has one holder replica), HAProxy, CoreDNS and N real agents, all over real TLS. The images are
+# CA, three clustered gateways, HAProxy, CoreDNS and N real agents, all over real TLS. The gateways dial
+# ONE upstream endpoint (an L4 VIP over both replicas, so a gateway has one holder replica; `up --upstream vip`,
+# the default, slice 13.6) or BOTH replicas as two endpoints of one channel (`up --upstream pair`, #5649). `pair`
+# is a MEASUREMENT shape, not a sizing-supported one: the channel's stream-permit sizing assumes one endpoint (#6057). The images are
 # built by the caller from the commit under test (`up --tag`); this script builds nothing.
 #
-#   ha-gateway-two-replica-probe.sh up --tag <image-tag> [--agents N]
+#   ha-gateway-two-replica-probe.sh up --tag <image-tag> [--agents N] [--upstream vip|pair]
 #   ha-gateway-two-replica-probe.sh scenario NOFAULT|F3-2r [--victim gateway-N] [--sample K]
 #                                    [--window SECS] [--recovery SECS]
+#   ha-gateway-two-replica-probe.sh converge [--runs N=5] [--settle SECS=1200] [--window SECS=600] [--sample K=20]
+#                                    (#5649; needs --upstream pair; --window at least 60)
+#   ha-gateway-two-replica-probe.sh settletime [--runs N=6] [--max SECS=1800] [--step SECS=10]   (needs --upstream pair)
 #   ha-gateway-two-replica-probe.sh scale N | status | holders | restore | down
 #
 # F3-2r = the spike's F3 on two replicas: in the victim gateway's network namespace DROP tcp traffic
@@ -115,10 +122,12 @@ login() { # login URL COOKIEJAR
 
 # ---- up ----------------------------------------------------------------------
 cmd_up() {
-    local tag="" agents=20
+    local tag="" agents=20 upstream=vip
     while [ $# -gt 0 ]; do case "$1" in
         --tag) tag="$2"; shift 2;; --agents) agents="$2"; shift 2;;
+        --upstream) upstream="$2"; shift 2;;
         *) die "up: unknown arg $1";; esac; done
+    case "$upstream" in vip|pair) ;; *) die "up: --upstream must be vip (one VIP endpoint, one holder replica per gateway; slice 13.6) or pair (both replicas as two endpoints of the gateway channel, calls round-robin; #5649)";; esac
     [ -n "$tag" ] || die "up: --tag <image tag> required (images yuzu-spike-{server,gateway,agent}:<tag>)"
     for i in server gateway agent; do docker image inspect "yuzu-spike-$i:$tag" >/dev/null 2>&1 || die "missing image yuzu-spike-$i:$tag"; done
     docker image inspect yuzu-postgres:local >/dev/null 2>&1 || die "missing image yuzu-postgres:local (docker build -f deploy/docker/Dockerfile.postgres)"
@@ -151,8 +160,24 @@ PY
     chmod 644 "$STATE/yuzu-server.cfg"
     # The gateways' sys.config = the shipped reference with ONE change: the upstream endpoint host is the
     # L4 VIP over both replicas (gw-srv.ha.test), so each gateway has one upstream connection (pool_size 1).
-    sed 's|{https, "server", 50055|{https, "gw-srv.ha.test", 50055|' "$REPO_ROOT/deploy/docker/reference-gateway-sys.config" > "$STATE/gateway-sys.config"
-    grep -q '"gw-srv.ha.test", 50055' "$STATE/gateway-sys.config" || die "could not point the gateway sys.config at gw-srv.ha.test (the reference file changed shape)"
+    if [ "$upstream" = pair ]; then
+        # #5649: the stated production shape (ADR-2002 7g): the channel lists BOTH replicas, so the channel
+        # picks a replica per call and a gateway's register, replay, re-announce and heartbeat verdict can each
+        # land on a different one. The second endpoint is the first one's stanza with the host swapped.
+        python3 -I - "$REPO_ROOT/deploy/docker/reference-gateway-sys.config" > "$STATE/gateway-sys.config" <<'PY' || die "could not build the two-endpoint gateway sys.config (the reference file changed shape)"
+import sys
+s = open(sys.argv[1]).read()
+a = s.index('{https, "server", 50055,')
+b = s.index(']}], #{}}', a) + 2
+blk = s[a:b]
+assert s.count('{https, "server", 50055,') == 1 and blk.count('{https,') == 1
+sys.stdout.write(s[:b] + ",\n            " + blk.replace('"server"', '"server-2"', 1) + s[b:])
+PY
+        [ "$(grep -c '{https, "server' "$STATE/gateway-sys.config")" = 2 ] || die "the two-endpoint gateway sys.config does not list two endpoints"
+    else
+        sed 's|{https, "server", 50055|{https, "gw-srv.ha.test", 50055|' "$REPO_ROOT/deploy/docker/reference-gateway-sys.config" > "$STATE/gateway-sys.config"
+        grep -q '"gw-srv.ha.test", 50055' "$STATE/gateway-sys.config" || die "could not point the gateway sys.config at gw-srv.ha.test (the reference file changed shape)"
+    fi
     chmod 644 "$STATE/gateway-sys.config"
     local ncpu; ncpu="$(nproc)"; [ "$ncpu" -ge 4 ] || die "need at least 4 CPUs (found $ncpu)"
     local infra_cpus="0-$((ncpu / 2 - 1))" agent_cpus="$((ncpu / 2))-$((ncpu - 1))"
@@ -172,9 +197,10 @@ YUZU_DB_PASSWORD=$(openssl rand -hex 24)
 YUZU_GW_COOKIE=$(openssl rand -hex 32)
 SPIKE_ENROLL_TOKEN=pending
 SPIKE_SERVER_ADDR=gw-vip.ha.test:50051
+TWOREP_UPSTREAM=$upstream
 EOF
     chmod 600 "$STATE/env"; load_state
-    say "rig up (tag $tag, two replicas, upstream VIP gw-srv.ha.test:50055) state=$STATE"
+    say "rig up (tag $tag, two replicas, upstream $upstream) state=$STATE"
     compose up -d postgres coredns || die "compose up postgres failed"
     # server-2 depends_on server healthy, so the first replica migrates the schema alone first
     compose up -d server server-2 ca-export "${GATEWAYS[@]}" haproxy || die "compose up infra failed"
@@ -469,6 +495,227 @@ cmd_scenario() {
     fi
 }
 
+# ---- converge: #5649 (ADR-2002 7g), the registration reconcile on two replicas ----------------------------
+# One run = churn the fleet through BOTH replicas (restart the agents, then each gateway in turn, so every
+# registration, replay, re-announce and heartbeat verdict goes through the two-endpoint channel), wait the
+# settle time, then over the window require on EVERY replica:
+#   increase(yuzu_server_gateway_route_desync_total{op="renew_leases",outcome="unknown_session"}) == 0
+#   increase(yuzu_server_gateway_route_desync_total{op="batch_heartbeat",outcome="replay_no_delivery_path"}) == 0
+# (the ADR's gate signature; the second counter is the one a session held with no delivery path shows up in),
+# and that a read-only probe command is delivered to every sampled agent through BOTH replicas. It needs a rig
+# made with `up --upstream pair`: on the one-VIP rig each gateway has one holder replica, which is the case #5649
+# is NOT about. A pass is evidence for this rig and this run count only; the gate stays unlifted.
+metric_val() { # metric_val URL COOKIES OP OUTCOME -> the summed counter, "absent" (scraped, no such series) or "unreadable" (scrape failed)
+    local body
+    body="$(curl -ksf --max-time 10 -b "$2" "$1/metrics")" || { echo unreadable; return 0; }
+    printf '%s\n' "$body" | awk -v op="$3" -v oc="$4" '
+        index($0, "yuzu_server_gateway_route_desync_total{") == 1 && index($0, "op=\"" op "\"") && index($0, "outcome=\"" oc "\"") { s += $NF; f = 1 }
+        END { if (f) print s + 0; else print "absent" }'
+}
+converge_scrape() { # converge_scrape FILE : one line "replica metric value" per replica and gate counter
+    local f="$1" r
+    : > "$f"
+    for r in 1 2; do
+        local u c rn; case "$r" in 1) u="$URL1"; rn=server;; *) u="$URL2"; rn=server-2;; esac; c="$STATE/cookies$r"
+        echo "$r unknown_session $(metric_val "$u" "$c" renew_leases unknown_session)"                 >> "$f"
+        echo "$r replay_no_delivery_path $(metric_val "$u" "$c" batch_heartbeat replay_no_delivery_path)" >> "$f"
+        echo "$r replay_noop $(metric_val "$u" "$c" proxy_register replay_noop)"                          >> "$f"
+        echo "$r started $(docker inspect -f '{{.State.StartedAt}}' "$(cname "$rn")" 2>/dev/null || echo unreadable)" >> "$f"
+    done
+}
+converge_churn() { # restart every agent, then each gateway in turn, and wait for the fleet to be registered again
+    local total="$1" g s
+    settle_fleet || return 1
+    for g in "${GATEWAYS[@]}"; do
+        say "churn: restarting $g (its sessions replay through the two-endpoint channel)"
+        docker restart -t 5 "$(cname "$g")" >/dev/null 2>&1 || { fail "could not restart $g"; return 1; }
+        wait_for "$g /readyz" 90 gw_http "$g" http://127.0.0.1:8081/readyz || { fail "churn: $g did not become ready after its restart"; return 1; }
+        s=$(date +%s)
+        until [ "$(connected_count)" = "$total" ]; do
+            [ $(( $(date +%s) - s )) -ge 300 ] && { fail "churn: only $(connected_count)/$total registered 300s after restarting $g"; return 1; }
+            sleep 2
+        done
+    done
+}
+
+# The run count (5) and the settle (1200 s) are SET HERE, as ADR-2002 §7g leaves them to the scenario. The settle
+# was measured on ONE 20-agent pair rig: over 9 runs the last rise of replay_no_delivery_path came 228-859 s after
+# the fleet re-registered (6 runs watched for 900 s, 3 for 1800 s; nothing rose after 538 s in those three; 859 s
+# came from a run capped at 900 s, so it is a lower bound), and
+# 5 of 5 runs passed at settle 1200 / window 600. That is an empirical lab default for 20 agents on one host: not
+# an SLO, not a production convergence bound, and settle time plausibly grows with fleet size, so re-check it on a larger fleet. Both
+# replicas stay up throughout: a replica restart or rejoin is NOT exercised (a replica restart INSIDE a window
+# invalidates the run: the container start stamp is compared).
+relogin() { login "$URL1" "$STATE/cookies1" && login "$URL2" "$STATE/cookies2"; }
+cmd_converge() {
+    local runs=5 settle=1200 window=600 sample=20
+    while [ $# -gt 0 ]; do case "$1" in
+        --runs) runs="$2"; shift 2;; --settle) settle="$2"; shift 2;;
+        --window) window="$2"; shift 2;; --sample) sample="$2"; shift 2;;
+        *) die "converge: unknown arg $1";; esac; done
+    for v in "$runs" "$settle" "$window" "$sample"; do
+        case "$v" in ''|*[!0-9]*|0|0[0-9]*) die "converge: --runs, --settle, --window and --sample must be positive integers without a leading zero (got '$v')";; esac
+    done
+    [ "$window" -ge 60 ] || die "converge: --window must be at least 60 (a shorter window proves nothing)"
+    trap 'scenario_cleanup' EXIT
+    trap 'scenario_cleanup; exit 130' INT TERM
+    load_state; need_rest
+    [ "${TWOREP_UPSTREAM:-vip}" = pair ] || die "converge needs a rig made with 'up --upstream pair' (this one is '${TWOREP_UPSTREAM:-vip}': each gateway has one holder replica, which is not the case #5649 is about)"
+    login "$URL1" "$STATE/cookies1" && login "$URL2" "$STATE/cookies2" || die "login failed"
+    local total; total="$(compose ps -q agent | wc -l)"
+    [ "$total" = "${SPIKE_AGENTS:-$total}" ] || die "converge: $total agent container(s) are running but the rig was made with ${SPIKE_AGENTS} (an agent has died; refusing to measure a smaller fleet than stated)"
+    local need="$sample"; [ "$need" -le "$total" ] || need="$total"
+    local out; out="$STATE/converge-$(date +%H%M%S)"; mkdir -p "$out"
+    echo "interrupted or unfinished: no summary was written" > "$out/INVALID"   # removed only when the whole command finishes
+    echo "runs=$runs settle=$settle window=$window sample=$sample agents=$total tag=$SPIKE_TAG script_sha=$(git -C "$REPO_ROOT" hash-object "${BASH_SOURCE[0]}" 2>/dev/null | cut -c1-12) client_sha=$(git -C "$REPO_ROOT" hash-object "$CLIENT" 2>/dev/null | cut -c1-12) load=$(cut -d' ' -f1-3 /proc/loadavg)" > "$out/meta.txt"
+    # what was measured: the commit of the harness, whether the tree was dirty, and the IMAGE IDs behind the free-text tag
+    echo "head=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null) dirty_paths=$(git -C "$REPO_ROOT" status --porcelain -- scripts/ha deploy/docker 2>/dev/null | wc -l) image_ids=$(for i in server gateway agent; do docker image inspect --format '{{.Id}}' "yuzu-spike-$i:$SPIKE_TAG" 2>/dev/null | cut -c1-19; done | tr '\n' ',')" >> "$out/meta.txt"
+    say "converge: $runs runs, settle ${settle}s, window ${window}s, $total agents -> $out"
+    local r passed=0 consecutive=0 best=0
+    for r in $(seq 1 "$runs"); do
+        local run="$out/run-$r"; mkdir -p "$run"; RUN_ACTIVE="$run"
+        local before=$FAILS ok_run=1
+        say "run $r/$runs"
+        converge_churn "$total" || ok_run=0
+        login "$URL1" "$STATE/cookies1" && login "$URL2" "$STATE/cookies2" || { fail "login failed after churn"; ok_run=0; }
+        if [ "$ok_run" = 1 ]; then
+            note "settling ${settle}s"; sleep "$settle"
+            relogin || { fail "run $r: login failed after the settle (session expired?)"; ok_run=0; }
+            converge_scrape "$run/metrics-before.txt"
+            psql_q "SELECT agent_id || ',clean,' FROM gateway_route_store.agent_routes WHERE session_id IS NOT NULL AND lease_until > now() ORDER BY agent_id LIMIT $sample" > "$run/sample.txt"
+            [ "$(wc -l < "$run/sample.txt")" -ge "$need" ] || { fail "run $r: only $(wc -l < "$run/sample.txt") of $need agents to sample are registered"; ok_run=0; }
+        fi
+        if [ "$ok_run" = 1 ]; then
+            echo 0 > "$run/fault_ms"
+            note "window ${window}s: delivery probes through both replicas at the start, middle and end"
+            PROBE_DEADLINE=30 probe "$run" start
+            sleep $(( window / 2 )); PROBE_DEADLINE=30 probe "$run" middle
+            sleep $(( window - window / 2 )); PROBE_DEADLINE=30 probe "$run" end
+            relogin || { fail "run $r: login failed before the closing scrape"; ok_run=0; }
+            converge_scrape "$run/metrics-after.txt"
+            python3 -I "$CLIENT" resolve --run "$run" --url1 "$URL1" --url2 "$URL2" --cookies1 "$STATE/cookies1" --cookies2 "$STATE/cookies2" \
+                || { fail "run $r: resolve failed"; ok_run=0; }
+            local rep metric b a
+            while read -r rep metric b; do
+                a="$(awk -v r="$rep" -v m="$metric" '$1 == r && $2 == m {print $3}' "$run/metrics-after.txt")"
+                if [ "$metric" = started ]; then
+                    if [ "$a" != "$b" ] || [ "$b" = unreadable ]; then fail "run $r: replica $rep restarted (or its start time was unreadable) during the run (started $b, then $a): its counters reset, so the run proves nothing"; ok_run=0; fi
+                    continue
+                fi
+                if [ "$b" = absent ] || [ "$a" = absent ] || [ "$b" = unreadable ] || [ "$a" = unreadable ]; then
+                    case "$metric" in replay_noop) ;; *) fail "run $r: replica $rep $metric could not be read (before=$b after=$a: 'absent' = an image without the #5649 counters, 'unreadable' = the scrape failed)"; ok_run=0;; esac
+                    continue
+                fi
+                case "$metric" in
+                    replay_noop) note "replica $rep replay_noop: +$(( a - b )) (informational: replays that took the no-op path)";;
+                    *) if [ "$(( a - b ))" -ne 0 ]; then fail "run $r: replica $rep $metric rose by $(( a - b )) over the ${window}s window (must be 0)"; ok_run=0
+                       else note "replica $rep $metric: +0"; fi;;
+                esac
+            done < "$run/metrics-before.txt"
+            python3 -I "$CLIENT" recovered --run "$run" >/dev/null 2>&1 \
+                && note "every sampled agent was dispatchable through both replicas at the end" \
+                || { fail "run $r: a sampled agent was NOT dispatchable through both replicas at the end of the window"; ok_run=0; }
+            # no live route may be missing its gateway node
+            local noplace; noplace="$(psql_q "SELECT count(*) FROM gateway_route_store.agent_routes WHERE session_id IS NOT NULL AND lease_until > now() AND coalesce(gateway_node,'') = ''")"
+            [ "${noplace:-x}" = 0 ] || { fail "run $r: ${noplace:-?} live route(s) have no gateway_node"; ok_run=0; }
+        fi
+        [ "$FAILS" -eq "$before" ] || ok_run=0
+        if [ "$ok_run" = 1 ]; then
+            passed=$((passed + 1)); consecutive=$((consecutive + 1)); [ "$consecutive" -gt "$best" ] && best="$consecutive"
+            echo PASS > "$run/RESULT"; ok "run $r passed"
+        else
+            consecutive=0; echo FAIL > "$run/RESULT"
+            local lc; for lc in server server-2 gateway-1 gateway-2 gateway-3; do docker logs --tail 3000 "$(cname "$lc")" > "$run/log-$lc.txt" 2>&1 || true; done
+        fi
+        RUN_ACTIVE=""
+    done
+    { cat "$out/meta.txt"; echo "runs=$runs passed=$passed longest_consecutive=$best"
+      echo "lab rig, $total agents, one host: this does not lift the #5649 / ADR-2002 §7g gate; the run count and settle are this script's own defaults"; } | tee "$out/summary.txt"
+    echo "meta: $out/meta.txt"
+    rm -f "$out/INVALID"
+    # COMPLETE seals a manifest of every result file (RESULT, meta, metrics, probes, summary), not just the summary line.
+    # SHA-256 with no signature is evidence against an accidental edit, not against an adversary: this is a lab artefact.
+    if [ "$passed" -eq "$runs" ]; then
+        (cd "$out" && find . -type f ! -name COMPLETE ! -name INVALID ! -name manifest.sha256 ! -name 'log-*' | LC_ALL=C sort | xargs sha256sum) > "$out/manifest.sha256"
+        sha256sum "$out/manifest.sha256" | cut -d' ' -f1 > "$out/COMPLETE"; RUN_FINISHED=1
+    else echo "$((runs - passed)) of $runs runs failed" > "$out/INVALID"; fi
+}
+
+# settletime: how long after the churn do the two gate counters stop moving? Per run: churn (as converge), then
+# scrape both replicas' gate counters every STEP seconds for up to MAX seconds and record, per counter, the seconds
+# after the fleet was registered again at which it last rose (0 = it never rose). One CSV line per run.
+# still_rising=1 means the last rise came within two steps of the end of the observation: the cap, not the counter,
+# ended it, so that figure is only a LOWER bound. COMPLETE seals times.csv as the run finished cleanly; it does not
+# say every row is a bound, so read the still_rising column.
+cmd_settletime() {
+    local runs=6 max=1800 step=10
+    while [ $# -gt 0 ]; do case "$1" in
+        --runs) runs="$2"; shift 2;; --max) max="$2"; shift 2;; --step) step="$2"; shift 2;;
+        *) die "settletime: unknown arg $1";; esac; done
+    for v in "$runs" "$max" "$step"; do
+        case "$v" in ''|*[!0-9]*|0|0[0-9]*) die "settletime: --runs, --max and --step must be positive integers without a leading zero (got '$v')";; esac
+    done
+    [ "$max" -ge $(( step * 3 )) ] || die "settletime: --max must be at least three steps"
+    trap 'scenario_cleanup' EXIT
+    trap 'scenario_cleanup; exit 130' INT TERM
+    load_state; need_rest
+    [ "${TWOREP_UPSTREAM:-vip}" = pair ] || die "settletime needs a rig made with 'up --upstream pair'"
+    local total; total="$(compose ps -q agent | wc -l)"
+    [ "$total" = "${SPIKE_AGENTS:-$total}" ] || die "settletime: $total agent container(s) are running but the rig was made with ${SPIKE_AGENTS} (an agent has died)"
+    local out; out="$STATE/settletime-$(date +%H%M%S)"; mkdir -p "$out"
+    echo "interrupted or unfinished" > "$out/INVALID"
+    echo "run,unknown_session_last_rise_s,replay_no_delivery_path_last_rise_s,unknown_session_total,replay_no_delivery_path_total,still_rising" > "$out/times.csv"
+    local r bad=0
+    for r in $(seq 1 "$runs"); do
+        say "settletime run $r/$runs"
+        local before=$FAILS
+        converge_churn "$total" || { fail "run $r: churn failed"; echo "$r,INVALID,INVALID,,," | tee -a "$out/times.csv"; bad=1; continue; }
+        relogin || { fail "run $r: login failed"; echo "$r,INVALID,INVALID,,," | tee -a "$out/times.csv"; bad=1; continue; }
+        local t0 el prev_u prev_n u n lu=0 ln=0 u0 n0 ok_run=1
+        t0=$(date +%s)
+        converge_scrape "$out/s.txt"
+        # every gate counter must be a number on both replicas: an unreadable or absent one must never be summed as 0
+        if grep -E ' (unknown_session|replay_no_delivery_path) ' "$out/s.txt" | awk '$3 !~ /^[0-9]+$/ {bad=1} END{exit !bad}'; then
+            fail "run $r: a gate counter could not be read at the start"; ok_run=0
+        fi
+        if grep -q ' started unreadable$' "$out/s.txt"; then fail "run $r: a replica's start time could not be read, so a restart could not be detected"; ok_run=0; fi
+        prev_u=$(awk '$2=="unknown_session"{s+=$3} END{print s+0}' "$out/s.txt"); prev_n=$(awk '$2=="replay_no_delivery_path"{s+=$3} END{print s+0}' "$out/s.txt")
+        u0=$prev_u; n0=$prev_n; cp "$out/s.txt" "$out/s0.txt"
+        local lastlogin=$t0
+        while [ "$ok_run" = 1 ]; do
+            el=$(( $(date +%s) - t0 )); [ "$el" -ge "$max" ] && break
+            sleep "$step"
+            if [ $(( $(date +%s) - lastlogin )) -ge 300 ]; then   # a 1800 s observation must not depend on one cookie's lifetime
+                relogin || { fail "run $r: login failed during the observation"; ok_run=0; break; }
+                lastlogin=$(date +%s)
+            fi
+            converge_scrape "$out/s.txt"; el=$(( $(date +%s) - t0 ))
+            if grep -E ' (unknown_session|replay_no_delivery_path) ' "$out/s.txt" | awk '$3 !~ /^[0-9]+$/ {bad=1} END{exit !bad}'; then
+                fail "run $r: a gate counter could not be read at +${el}s; the sample is discarded and the run is invalid"; ok_run=0; break
+            fi
+            if [ "$(awk '$2=="started"{print $1":"$3}' "$out/s.txt" | sort | tr '\n' ' ')" != "$(awk '$2=="started"{print $1":"$3}' "$out/s0.txt" 2>/dev/null | sort | tr '\n' ' ')" ] && [ -f "$out/s0.txt" ]; then
+                fail "run $r: a replica restarted during the measurement at +${el}s; its counters reset"; ok_run=0; break
+            fi
+            u=$(awk '$2=="unknown_session"{s+=$3} END{print s+0}' "$out/s.txt"); n=$(awk '$2=="replay_no_delivery_path"{s+=$3} END{print s+0}' "$out/s.txt")
+            [ "$u" -ge "$prev_u" ] && [ "$n" -ge "$prev_n" ] || { fail "run $r: a gate counter went DOWN at +${el}s (a replica restarted)"; ok_run=0; break; }
+            [ "$u" -gt "$prev_u" ] && lu=$el; [ "$n" -gt "$prev_n" ] && ln=$el
+            prev_u=$u; prev_n=$n
+        done
+        [ "$FAILS" -eq "$before" ] || ok_run=0
+        if [ "$ok_run" = 1 ]; then
+            # still rising: the last rise came within two steps of the end of the observation, so the cap, not the
+            # counter, ended the measurement and the figure is only a lower bound
+            local sr=0; [ "$lu" -gt $(( el - 2 * step )) ] && [ "$lu" -gt 0 ] && sr=1; [ "$ln" -gt $(( el - 2 * step )) ] && [ "$ln" -gt 0 ] && sr=1
+            echo "$r,$lu,$ln,$((prev_u - u0)),$((prev_n - n0)),$sr" | tee -a "$out/times.csv"
+        else
+            echo "$r,INVALID,INVALID,,," | tee -a "$out/times.csv"; bad=1
+        fi
+    done
+    rm -f "$out/INVALID"
+    if [ "$bad" = 0 ] && [ "$FAILS" -eq 0 ]; then sha256sum "$out/times.csv" | cut -d' ' -f1 > "$out/COMPLETE"; RUN_FINISHED=1
+    else echo "one or more runs were invalid; see the log" > "$out/INVALID"; fi
+}
+
 # One command at a time per rig: a second scenario, a `down` or a `scale` against a rig that is mid-run would
 # invalidate it without a trace. The lock is held on fd 9 for the life of the command; the sampler and the other
 # background children close it (`exec 9>&-`) so an orphan can never block the next command.
@@ -485,10 +732,12 @@ take_lock() {
 
 main() {
     local sub="${1:-}"; shift || true
-    case "$sub" in up|scenario|scale|restore|down|holders) take_lock;; esac
+    case "$sub" in up|scenario|converge|settletime|scale|restore|down|holders) take_lock;; esac
     case "$sub" in
         up) cmd_up "$@";;
         scenario) cmd_scenario "$@";;
+        converge) cmd_converge "$@";;
+        settletime) cmd_settletime "$@";;
         scale) load_state; ramp "${1:-}";;
         status) cmd_status;;
         holders) load_state; need_rest; login "$URL1" "$STATE/cookies1"; login "$URL2" "$STATE/cookies2"; mkdir -p "$STATE/holders-$$"; holders "$STATE/holders-$$"; cat "$STATE/holders-$$/holders.csv";;

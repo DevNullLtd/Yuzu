@@ -1,6 +1,6 @@
 /**
  * test_file_search_resume_contract.cpp -- the resume contract of the on-demand file search, proven with
- * its pieces TOGETHER: walk_ordered (component_walk.hpp), the cursor and its transition validator
+ * its pieces TOGETHER: walk_ordered (fs_walk.hpp), the cursor and its transition validator
  * (file_search_cursor.hpp), the slice governor (file_search_governor.hpp) and the coverage envelope
  * (file_search_coverage.hpp). Each of them passes its own unit tests alone; this file exists because a
  * legitimate restart (a directory replaced between slices) was once refused by the validator while every
@@ -26,7 +26,7 @@
  *  - case 5 (restart loop): record_slice not counting restarts, or not making unstable sticky, fails the
  *    health sequence; max_restarts not consulted fails the unstable-at-the-third-restart step.
  *  - case 6 (stall): record_slice counting a stall only on some slices, or not making stalled sticky,
- *    fails the health sequence. (The walker's zero-budget rule is pinned in test_component_walk_ordered.cpp.)
+ *    fails the health sequence. (The walker's zero-budget rule is pinned in test_fs_walk_ordered.cpp.)
  *  - case 7 (coverage carried): CoverageEnvelope::complete() ignoring prior_gaps, or next_cursor dropping
  *    the slice's gap count (or its saturating sum), makes the final envelope read complete.
  *  - case 1b (completing slice): the driver validating a cursor on the slice that completes the walk fails
@@ -39,8 +39,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
-#include "component_fixture_tree.hpp"
-#include "component_walk.hpp"
+#include "fs_walk_fixture_tree.hpp"
+#include <fs_walk.hpp>
 
 #include <file_search_coverage.hpp>
 #include <file_search_cursor.hpp>
@@ -59,8 +59,8 @@
 #include <utility>
 #include <vector>
 
-using namespace yuzu::component_inventory;
-using namespace yuzu::component_inventory::fixture;
+using namespace yuzu::shared::fs_walk;
+using namespace yuzu::shared::fs_walk::fixture;
 using namespace std::chrono_literals;
 namespace fsr = yuzu::shared::file_search;
 using T = DirEntry::Type;

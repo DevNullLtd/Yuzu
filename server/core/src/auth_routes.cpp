@@ -482,6 +482,7 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
         synth.auth_source = api_token.mcp_tier.empty() ? "api_token" : "mcp_token";
         synth.token_scope_service = api_token.scope_service;
         synth.mcp_tier = api_token.mcp_tier;
+        synth.api_token_id = api_token.token_id;
         synth.principal_kind = "human";
 
         if (!api_token.scope_service.empty()) {
@@ -538,6 +539,7 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
     synth.auth_source = "engine_token"; // sixth auth_source value, see auth.hpp
     synth.token_scope_service = api_token.scope_service;
     synth.mcp_tier = api_token.mcp_tier;
+    synth.api_token_id = api_token.token_id;
     synth.principal_kind = "engine";
     // Legacy Role enum is pinned to the floor — real authority comes from
     // RBAC assignments resolved elsewhere (§4), never from this field for an
@@ -4836,6 +4838,10 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         auto& claims = result.value();
         auto email = claims.email.empty() ? claims.preferred_username : claims.email;
         auto display = claims.name.empty() ? email : claims.name;
+        // The display name is an IdP-controlled label that matches and authorises nothing. A NUL
+        // byte in it cannot be bound to a Postgres text parameter (the durable session write and
+        // the identity write would both refuse the sign-in), so it is dropped here, once.
+        std::erase(display, '\0');
         // #1837 — the STABLE authorization principal, not the mutable
         // display name: `sub` is only guaranteed unique per-issuer (RFC
         // 7519), so it must be scoped by `iss`. Two SSO users who happen to
@@ -5067,6 +5073,18 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             mfa_at = (asserted > now) ? now : asserted; // clamp a future iat to "now"
         }
 
+        // The administrator-group fact this sign-in records (#5182): the configured group when
+        // the groups claim resolves admin (the same function and inputs the session is minted
+        // from just below), else empty. An absent groups claim, or an overage pointer in place
+        // of the list, reaches here with an empty list, so it resolves user and records
+        // nothing. A list of more than `RbacStore::kMaxIdpGroupsPerLogin` groups is refused
+        // earlier when an `rbac_store_` exists; without one it reaches here and is compared
+        // in full.
+        const std::string idp_admin_group =
+            auth::resolve_role_from_groups(claims.groups, admin_gid) == auth::Role::admin
+                ? admin_gid
+                : std::string{};
+
         auto session_token = auth_mgr_.create_oidc_session(display, email, claims.sub, claims.iss,
                                                            claims.groups, admin_gid, mfa_at);
 
@@ -5139,10 +5157,39 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // called HERE, outside `create_oidc_session` — that method holds
         // `mu_` for the in-memory session map, and this performs
         // independent auth.db I/O that must not serialize behind it.
-        // Fail-soft: a provisioning error is logged and swallowed by
-        // `provision_sso_identity` itself; the session minted above is
-        // never un-minted because of it (a login must not fail here).
-        auth_mgr_.provision_sso_identity(username, claims.iss, claims.sub, display);
+        //
+        // #5182: the same write records the administrator-group fact of THIS sign-in
+        // (`idp_admin_group`, empty when it resolved user). A failed write refuses the
+        // sign-in: a demoting sign-in whose write failed would otherwise leave an earlier
+        // administrator record in place. The session just minted is invalidated by its own
+        // token (never `invalidate_user_sessions`, which would end the user's unrelated
+        // sessions) and no cookie is set. An id the store cannot hold has no row, so the
+        // sign-in proceeds as before.
+        // Only the two outcomes below let the sign-in proceed; any other value refuses it, so
+        // an outcome added later fails closed.
+        const auto provisioned = auth_mgr_.provision_sso_identity(username, claims.iss, claims.sub,
+                                                                  display, idp_admin_group);
+        if (provisioned != auth::SsoProvisionOutcome::kOk &&
+            provisioned != auth::SsoProvisionOutcome::kInvalidPrincipal) {
+            const bool persisted = auth_mgr_.invalidate_session(session_token);
+            spdlog::warn("OIDC callback refused after the session was minted: the identity "
+                         "fact for '{}' could not be written{}",
+                         ::yuzu::log_key_token(username),
+                         persisted ? "" : " (the durable session delete failed)");
+            audit_log_for_principal(req, "auth.oidc_login_failed", "failure", username, "user", "",
+                                    "",
+                                    std::string("reason=identity_fact_write_failed") +
+                                        (persisted ? "" : ";db_persisted=false"));
+            emit_event("auth.oidc_login_failed", req,
+                       {{"source_ip", req.remote_addr}, {"error", "identity_fact_write_failed"}},
+                       {}, Severity::kWarn);
+            if (auto* m = auth_mgr_.metrics_registry()) {
+                m->counter("yuzu_auth_oidc_login_total", {{"result", "error"}, {"role", "none"}})
+                    .increment();
+            }
+            res.set_redirect("/login?error=sso_failed");
+            return;
+        }
 
         // ADR-2001 §2/D2 — form a durable SCIM identity link (if the
         // configured link-claim value matches EXACTLY ONE active SCIM

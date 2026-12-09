@@ -30,8 +30,10 @@
  * identifier alone cannot tell the pooled `consume_ticket` overload from the held one; the
  * shape check below does that for the one production call.
  *
- * THE POOLED CALL SHAPE. The one production `consume_ticket` call, in `mcp_server.cpp`, is
- * additionally pinned by the text of its argument list (kCallShapes): the pooled overload takes
+ * THE POOLED CALL SHAPE. The two production `consume_ticket` calls, in `mcp_server.cpp` and in
+ * `file_search_job_routes.cpp` (the file search job create route's one spend, through its
+ * production port binding), are additionally pinned by the text of their argument lists
+ * (kCallShapes): the pooled overload takes
  * four arguments and the caller-held one a connection first, so replacing the call with a held
  * one changes the list and fails with a message naming the call and both lists, although the
  * identifier count is unchanged. This is still LEXICAL: it compares text, so a different
@@ -405,10 +407,13 @@ using Rules = std::map<std::string, std::map<std::string, Allow>>;
 const Rules kRules = {
     // The store declares and defines it; nothing calls it.
     {"submit_bound", {{"approval_manager.hpp", {1, 1}}, {"approval_manager.cpp", {1, 1}}}},
-    // Two overloads, each declared once and defined once. The one production caller is the MCP
-    // recall's pooled consume.
+    // Two overloads, each declared once and defined once. The production callers are the MCP
+    // recall's pooled consume and the file search job route's pooled spend.
     {"consume_ticket",
-     {{"approval_manager.hpp", {2, 2}}, {"approval_manager.cpp", {2, 2}}, {"mcp_server.cpp", {1, 1}}}},
+     {{"approval_manager.hpp", {2, 2}},
+      {"approval_manager.cpp", {2, 2}},
+      {"mcp_server.cpp", {1, 1}},
+      {"file_search_job_routes.cpp", {1, 1}}}},
     // The origin exists in the store (declaration plus its string conversions), and one metric
     // pre-seed names it.
     {"kGuardianDeploy",
@@ -436,6 +441,7 @@ const Expected kExpected[] = {
     {"consume_ticket", "approval_manager.hpp", 2},
     {"consume_ticket", "approval_manager.cpp", 2},
     {"consume_ticket", "mcp_server.cpp", 1},
+    {"consume_ticket", "file_search_job_routes.cpp", 1},
     {"kGuardianDeploy", "approval_manager.hpp", 1},
     {"kGuardianDeploy", "approval_manager.cpp", 4},
     {"kGuardianDeploy", "server.cpp", 1},
@@ -461,6 +467,8 @@ struct CallShape {
 const CallShape kCallShapes[] = {
     {"consume_ticket", "mcp_server.cpp",
      "supplied_id, session->username, ApprovalOrigin::kMcp, precondition"},
+    {"consume_ticket", "file_search_job_routes.cpp",
+     "approval_id, consumed_by, ApprovalOrigin::kFileSearchJob, precondition"},
 };
 
 // One entry per violation, in a stable order, each naming the identifier and the place.
@@ -580,11 +588,14 @@ void write_expected_tree(const fs::path& root, const Expected* skip = nullptr,
             --n;
         if (&e == extra)
             ++n;
+        // A use of a call-shape-pinned identifier is planted with its pinned argument list.
+        const CallShape* shape = nullptr;
+        for (const auto& pinned : kCallShapes)
+            if (std::string(pinned.id) == e.id && std::string(pinned.file) == e.file)
+                shape = &pinned;
         for (int k = 0; k < n; ++k) {
-            if (std::string(e.id) == "consume_ticket" && std::string(e.file) == "mcp_server.cpp")
-                files[e.file] +=
-                    "void use() { x.consume_ticket(supplied_id, session->username, "
-                    "ApprovalOrigin::kMcp, precondition); }\n";
+            if (shape != nullptr)
+                files[e.file] += std::string("void use() { x.") + e.id + "(" + shape->args + "); }\n";
             else
                 files[e.file] += std::string("void use() { x.") + e.id + "(); }\n";
         }
@@ -1023,9 +1034,25 @@ TEST_CASE("the tripwire lexes every file that is not listed as non-source, and p
                       "pooled shape");
     }
     SECTION("the shape is pinned to this literal, not only to the table it is read from") {
-        REQUIRE(std::size(kCallShapes) == 1);
+        REQUIRE(std::size(kCallShapes) == 2);
         CHECK(std::string(kCallShapes[0].id) == "consume_ticket");
         CHECK(std::string(kCallShapes[0].file) == "mcp_server.cpp");
         CHECK(std::string(kCallShapes[0].args) == expected_args);
+        // The file search job route's spend: the pooled overload, the job surface's origin.
+        CHECK(std::string(kCallShapes[1].id) == "consume_ticket");
+        CHECK(std::string(kCallShapes[1].file) == "file_search_job_routes.cpp");
+        CHECK(std::string(kCallShapes[1].args) ==
+              "approval_id, consumed_by, ApprovalOrigin::kFileSearchJob, precondition");
+    }
+    SECTION("the file search job spend is held to its own shape") {
+        write_expected_tree(tmp.path);
+        write(tmp.path / "file_search_job_routes.cpp",
+              "void use() { x.consume_ticket(held_conn, approval_id, consumed_by, "
+              "ApprovalOrigin::kFileSearchJob, precondition); }\n");
+        const auto v = violations(scan_tree(tmp.path), kRules);
+        REQUIRE(v.size() == 1);
+        CHECK(v[0].starts_with("`consume_ticket` call at file_search_job_routes.cpp:1 has arguments `"
+                               "held_conn, approval_id, consumed_by, ApprovalOrigin::kFileSearchJob, "
+                               "precondition`"));
     }
 }

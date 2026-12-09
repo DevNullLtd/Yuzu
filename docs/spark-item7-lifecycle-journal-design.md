@@ -135,7 +135,8 @@ first producer in #2818, see §Scope) pop on gRPC `Write()==true` (`guardian_spa
 > **persisted**, an event survives a process crash/restart and is **re-sent on every reconnect/restart -
 > regardless of any possible prior acceptance (acceptance is unknowable, there is no ack) - until it ages out
 > of retention.** A local `Write()` is **never** delivery confirmation. **Retention eviction and quarantine
-> are the only deletion paths**; every removal is counted.
+> are the only deletion paths**; every removal is counted. (Two Windows exceptions are recorded in
+> the Guardian design document, in the section this statement is copied from.)
 
 Backing: WAL + effective `synchronous=FULL` (no `PRAGMA synchronous`; vcpkg port overrides neither default -
 Fable-verified; **implementation MUST confirm `PRAGMA synchronous;` on the built binary**) → committed batches

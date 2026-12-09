@@ -1279,17 +1279,19 @@ template <typename Req>
 }
 
 /// The answer an UNAUTHENTICATED request gets from server.cpp's pre-routing handler (one copy;
-/// extend, never fork). Machine clients (`/api/*`, `/events`, `/mcp/*`, and the Prometheus
-/// scrape of `/metrics`) get a 401 JSON body: a scraper that is sent a 302 to the HTML sign-in
-/// page follows it and parses HTML. An htmx panel request gets a 401 with `HX-Redirect`, and
+/// extend, never fork). Machine clients (`/api`, `/api/*`, `/events`, `/mcp`, `/mcp/*`, and the
+/// Prometheus scrape of `/metrics`) get a 401 JSON body: a scraper that is sent a 302 to the HTML
+/// sign-in page follows it and parses HTML. An htmx panel request gets a 401 with `HX-Redirect`, and
 /// everything else is redirected to the sign-in page. The 401 branch is tested BEFORE the htmx
 /// branch, so a request that carries `HX-Request` to a machine path still reads as a 401 JSON.
 enum class UnauthenticatedAnswer { Json401, HtmxRedirect401, SignInRedirect };
 
 [[nodiscard]] inline UnauthenticatedAnswer
 unauthenticated_answer(std::string_view path, bool has_hx_request) noexcept {
-    if (path.starts_with("/api/") || path == "/events" || path.starts_with("/mcp/") ||
-        path == "/metrics")
+    // `/api` and `/mcp` are named exactly as well: without the trailing slash they miss the
+    // prefix tests, and a machine caller must not be sent to the HTML sign-in page.
+    if (path.starts_with("/api/") || path == "/api" || path == "/events" ||
+        path.starts_with("/mcp/") || path == "/mcp" || path == "/metrics")
         return UnauthenticatedAnswer::Json401;
     if (has_hx_request)
         return UnauthenticatedAnswer::HtmxRedirect401;

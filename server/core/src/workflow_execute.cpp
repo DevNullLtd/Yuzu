@@ -577,8 +577,10 @@ std::string_view workflow_run_outcome_token(WorkflowRunOutcome outcome) {
 namespace {
 
 /// The zero-reach causes a workflow step's dispatch can note (`classify_zero_reach` minus
-/// `invalid_scope`: a workflow names its agents, so the dispatch never parses a scope).
-constexpr std::array<std::string_view, 10> kStepZeroReachCauses{
+/// `invalid_scope`: a workflow names its agents, so the dispatch never parses a scope), and the
+/// four chokepoint denials that are not permission refusals, each under its own reason token
+/// (`zero_reach_denial`).
+constexpr std::array<std::string_view, 14> kStepZeroReachCauses{
     zero_reach_token(ZeroReachCause::Denied),
     zero_reach_token(ZeroReachCause::ContainmentUnreadable),
     zero_reach_token(ZeroReachCause::RouteUnreadable),
@@ -588,7 +590,11 @@ constexpr std::array<std::string_view, 10> kStepZeroReachCauses{
     zero_reach_token(ZeroReachCause::PluginNotFound),
     zero_reach_token(ZeroReachCause::KillSwitchedOs),
     zero_reach_token(ZeroReachCause::NoTargets),
-    zero_reach_token(ZeroReachCause::TargetResolutionFailed)};
+    zero_reach_token(ZeroReachCause::TargetResolutionFailed),
+    detail::to_string(detail::DispatchDenialReason::Unclassified),
+    detail::to_string(detail::DispatchDenialReason::Ambiguous),
+    detail::to_string(detail::DispatchDenialReason::SecretNotConfigured),
+    detail::to_string(detail::DispatchDenialReason::SecretUnavailable)};
 
 constexpr std::string_view kReasonDeadlineExceeded = "deadline_exceeded";
 constexpr std::string_view kReasonServerShutdown = "server_shutdown";
@@ -1370,9 +1376,19 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
                                                                                   def.action));
             note.reason = std::string(zero_reach_token(cause));
             note.retryable = zero_reach_retryable(cause);
+            // A chokepoint denial is noted by its class (`zero_reach_denial`): a permission
+            // refusal is `dispatch_denied` and permanent, a secret reference that is not
+            // configured is its own permanent reason, and a secret that could not be read is its
+            // own RETRYABLE reason, so the step's retry policy tries again instead of failing the
+            // run for a store fault.
+            if (out.denied) {
+                const auto denial = zero_reach_denial(out.denied->reason);
+                note.reason = std::string(denial.token);
+                note.retryable = denial.retryable;
+            }
             notes.push_back(note);
             // The step's retry policy follows the cause's own flag: a permanent cause (a
-            // chokepoint refusal, quarantine, an absent plugin, a per-OS kill switch) is not
+            // permission refusal, quarantine, an absent plugin, a per-OS kill switch) is not
             // retried, so the run reports that cause and never a later deadline_exceeded.
             return std::unexpected(StepDispatchError{
                 "no agents reached for " + instruction_id + " (" + note.reason + ")",

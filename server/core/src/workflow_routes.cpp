@@ -4,6 +4,7 @@
 #include "command_capability.hpp"        // CommandCapability / ClassificationError / CommandCapabilityRegistry
 #include "compliance_eval.hpp"
 #include "query_int_parse.hpp" // strict_stoi/strict_stoll (#4644)
+#include "dispatch_denial_text.hpp" // describe_dispatch_denial: the shared wording of a build-time denial (ADR-3011)
 #include "dispatch_destructive_gate.hpp" // BR-001: evaluate_destructive_targeting / requires_explicit_targets
 #include "dispatch_target_shape.hpp" // check_targeting_shape — the omitted-vs-supplied rule (#2500)
 #include "dispatch_zero_reach.hpp"   // #2673: the shared no-targets wording
@@ -64,6 +65,19 @@ namespace {
 constexpr std::size_t kYamlEnvelopeMaxJsonValues = 1'000;
 constexpr const char* kParamRejectRoute = "instruction_execute";
 constexpr const char* kParamRejectReasons[] = {"shape", "violation", "schema_invalid"};
+
+// A status the server decided itself when it gave up on a device (#2673), even if an answer
+// arrived later. Only `ExecutionTracker::overlay_server_outcomes` puts one in a list; the
+// drawer shows no exit code or duration for it.
+[[nodiscard]] bool drawer_server_outcome(std::string_view status) {
+    return status == "timed_out" || status == "unknown";
+}
+
+// What the executions drawer colours and counts as failed.
+[[nodiscard]] bool drawer_counts_as_failed(std::string_view status) {
+    return status == "failure" || status == "timeout" || status == "rejected" ||
+           drawer_server_outcome(status);
+}
 
 // The Workflows page fragments answer every refusal and degrade as a 200 note (htmx drops
 // 4xx/5xx bodies); nothing from the gate's own body reaches the fragment.
@@ -674,7 +688,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     "\" "
                     "onclick=\"toggleExecDetail(this)\" "
                     "onkeydown=\"if(event.key==='Enter'||event.key===' ')"
-                    "{event.preventDefault();toggleExecDetail(this);}\" "
+                    "{event.preventDefault();if(!event.repeat)this.click();}\" "
                     "hx-get=\"/fragments/executions/" +
                     html_escape(e.id) +
                     "/detail\" "
@@ -985,16 +999,32 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return;
             }
 
+            // #2673/#3844: the deadline sweep writes no agent row for a device it gave up on.
+            // Add those outcomes before counting, as the include=agents reads do, or the
+            // re-read that follows `execution-completed` drops them. `agents` keeps the stored
+            // rows for the responses section below.
+            auto shown = agents;
+            bool given_up_unread = false;
+            {
+                std::optional<std::vector<std::string>> visible;
+                if (gate.scope)
+                    visible.emplace(gate.scope->begin(), gate.scope->end());
+                // On failure `shown` keeps the stored rows and the drawer says so. A 503 here
+                // would not be swapped in, and the row's one-time load would stay "Loading…".
+                given_up_unread =
+                    !execution_tracker->overlay_server_outcomes(exec.id, shown, visible);
+            }
+
             // -- Per-agent metrics: bucket counts + duration vector ----------
             int succeeded = 0, failed = 0, running = 0, pending = 0;
             int64_t max_dur_ms = 0;
             std::vector<int64_t> durations_ms;
-            durations_ms.reserve(agents.size());
+            durations_ms.reserve(shown.size());
             bool any_running = false;
-            for (const auto& a : agents) {
+            for (const auto& a : shown) {
                 if (a.status == "success")
                     ++succeeded;
-                else if (a.status == "failure" || a.status == "timeout" || a.status == "rejected")
+                else if (drawer_counts_as_failed(a.status))
                     ++failed;
                 else if (a.status == "running") {
                     ++running;
@@ -1002,9 +1032,13 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 } else
                     ++pending;
 
+                // A given-up device may have answered later; its row shows no duration, so
+                // it feeds no duration figure either. The REST and MCP KPI figures
+                // (`compute_execution_kpi`) DO include that late device's duration, so the
+                // drawer's p50/p95 can differ from theirs for the same run.
                 int64_t dispatched = a.dispatched_at;
                 int64_t completed = a.completed_at;
-                if (dispatched > 0 && completed > dispatched) {
+                if (!drawer_server_outcome(a.status) && dispatched > 0 && completed > dispatched) {
                     int64_t dur = (completed - dispatched) * 1000; // → ms
                     durations_ms.push_back(dur);
                     if (dur > max_dur_ms)
@@ -1037,6 +1071,12 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
             std::string html;
             html.reserve(8192);
+            if (given_up_unread)
+                html += "<div class=\"empty-state result-degrade-banner\" "
+                        "data-given-up-unread=\"true\"><b>Figures may be incomplete.</b> "
+                        "The outcomes for the devices the server gave up on could not be "
+                        "read, so only stored device results are counted. Reload the page and "
+                        "open the run again.</div>";
             html += "<div class=\"exec-detail-grid\">";
 
             // KPI strip — id-tagged for the SSE drawer (#exec-kpi-{id}). PR 3
@@ -1056,7 +1096,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // guards against by recomputing total_agent_count post-filter.
             html += std::format("<div class=\"exec-kpi\"><div class=\"exec-kpi-value\">{}</div>"
                                 "<div class=\"exec-kpi-label\">Total</div></div>",
-                                gate.scope ? agents.size() : static_cast<std::size_t>(exec.agents_targeted));
+                                gate.scope ? shown.size()
+                                           : static_cast<std::size_t>(exec.agents_targeted));
             html += std::format(
                 "<div class=\"exec-kpi\"><div class=\"exec-kpi-value exec-kpi-value--ok\">{}</div>"
                 "<div class=\"exec-kpi-label\">Succeeded</div></div>",
@@ -1079,7 +1120,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             html += "<div class=\"agent-grid\" id=\"agent-grid-" + html_escape(exec.id) + "\">";
 
             constexpr std::size_t kBucketThreshold = 1024;
-            if (agents.size() > kBucketThreshold) {
+            if (shown.size() > kBucketThreshold) {
                 // Decile bucketing — render 10 buckets per status.
                 // Keeps DOM bounded for huge fan-outs while preserving the
                 // proportional-area read.
@@ -1087,15 +1128,14 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     int succeeded{0}, failed{0}, running{0}, pending{0};
                 };
                 Bucket buckets[10] = {};
-                for (std::size_t i = 0; i < agents.size(); ++i) {
-                    std::size_t b = i * 10 / agents.size();
+                for (std::size_t i = 0; i < shown.size(); ++i) {
+                    std::size_t b = i * 10 / shown.size();
                     if (b >= 10)
                         b = 9;
-                    const auto& a = agents[i];
+                    const auto& a = shown[i];
                     if (a.status == "success")
                         ++buckets[b].succeeded;
-                    else if (a.status == "failure" || a.status == "timeout" ||
-                             a.status == "rejected")
+                    else if (drawer_counts_as_failed(a.status))
                         ++buckets[b].failed;
                     else if (a.status == "running")
                         ++buckets[b].running;
@@ -1118,12 +1158,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                     dom_status, html_escape(label), html_escape(label), total);
                 }
             } else {
-                for (const auto& a : agents) {
+                for (const auto& a : shown) {
                     std::string dom_status;
                     if (a.status == "success")
                         dom_status = "succeeded";
-                    else if (a.status == "failure" || a.status == "timeout" ||
-                             a.status == "rejected")
+                    else if (drawer_counts_as_failed(a.status))
                         dom_status = "failed";
                     else if (a.status == "running")
                         dom_status = "running";
@@ -1134,7 +1173,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     if (a.dispatched_at > 0 && a.completed_at > a.dispatched_at) {
                         dur_ms = (a.completed_at - a.dispatched_at) * 1000;
                     }
-                    auto title = std::format("{} · {} · {} ms", a.agent_id, a.status, dur_ms);
+                    const auto title =
+                        drawer_server_outcome(a.status)
+                            ? std::format("{} · {}", a.agent_id, a.status)
+                            : std::format("{} · {} · {} ms", a.agent_id, a.status, dur_ms);
                     // Bind agent_id and exec_id via data-* attributes rather
                     // than interpolating into a JS string literal in an
                     // onclick handler. html_escape converts ' to &#39; which
@@ -1161,11 +1203,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     "<th>Agent</th><th>Status</th><th>Exit</th><th>Duration</th>"
                     "<th>Error</th></tr></thead><tbody>";
 
-            std::vector<AgentExecStatus> sorted_agents = agents;
+            std::vector<AgentExecStatus> sorted_agents = shown;
             std::sort(sorted_agents.begin(), sorted_agents.end(),
                       [](const AgentExecStatus& l, const AgentExecStatus& r) {
                           auto rank = [](const std::string& s) {
-                              if (s == "failure" || s == "timeout" || s == "rejected")
+                              if (drawer_counts_as_failed(s))
                                   return 0;
                               if (s == "running")
                                   return 1;
@@ -1176,18 +1218,18 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                           int rl = rank(l.status), rr = rank(r.status);
                           if (rl != rr)
                               return rl < rr;
-                          int64_t dl = (l.dispatched_at > 0 && l.completed_at > l.dispatched_at)
-                                           ? (l.completed_at - l.dispatched_at)
-                                           : -1;
-                          int64_t dr = (r.dispatched_at > 0 && r.completed_at > r.dispatched_at)
-                                           ? (r.completed_at - r.dispatched_at)
-                                           : -1;
-                          return dl > dr;
+                          auto shown_duration = [](const AgentExecStatus& a) -> int64_t {
+                              return !drawer_server_outcome(a.status) && a.dispatched_at > 0 &&
+                                             a.completed_at > a.dispatched_at
+                                         ? a.completed_at - a.dispatched_at
+                                         : -1;
+                          };
+                          return shown_duration(l) > shown_duration(r);
                       });
 
             for (const auto& a : sorted_agents) {
-                // Wire vocabulary for `a.status`: success / failure /
-                // timeout / rejected / running / pending. DOM/CSS
+                // Wire vocabulary for `a.status`: success / failure / timeout / rejected /
+                // running / pending, plus the server's own timed_out / unknown. DOM/CSS
                 // vocabulary is a separate set: succeeded / failed /
                 // running / pending. Previous code emitted
                 // `"status-" + a.status` — producing `.status-success` /
@@ -1205,7 +1247,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 std::string dom_status;
                 if (a.status == "success")
                     dom_status = "succeeded";
-                else if (a.status == "failure" || a.status == "timeout" || a.status == "rejected")
+                else if (drawer_counts_as_failed(a.status))
                     dom_status = "failed";
                 else if (a.status == "running")
                     dom_status = "running";
@@ -1235,11 +1277,17 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 // status-class on this span without re-rendering the row.
                 html += "<td><span class=\"status-badge per-agent-status " + status_cls + "\">" +
                         html_escape(a.status) + "</span></td>";
-                html +=
-                    "<td class=\"per-agent-exit-code\">" + std::to_string(a.exit_code) + "</td>";
-                html += "<td>" + render_duration_bar_html(dur_ms, max_dur_ms, dom_status) +
-                        std::format(" <span class=\"duration-text\">{} ms</span>", dur_ms) +
-                        "</td>";
+                // No exit code or duration for a server-decided outcome, even if an answer
+                // arrived later. Where none did, a "0" would read as a clean exit.
+                if (drawer_server_outcome(a.status)) {
+                    html += "<td class=\"per-agent-exit-code\">—</td><td>—</td>";
+                } else {
+                    html += "<td class=\"per-agent-exit-code\">" + std::to_string(a.exit_code) +
+                            "</td>";
+                    html += "<td>" + render_duration_bar_html(dur_ms, max_dur_ms, dom_status) +
+                            std::format(" <span class=\"duration-text\">{} ms</span>", dur_ms) +
+                            "</td>";
+                }
                 html += "<td title=\"" + html_escape(a.error_detail) + "\">" +
                         html_escape(err_short) + "</td></tr>";
             }
@@ -4000,6 +4048,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         std::optional<std::size_t> intended_count;
         bool resolution_failed = false;
         std::optional<std::string> scope_parse_error;
+        // ADR-3011: mirrors the fields above. The chokepoint refused at BUILD time (a secret
+        // reference that is not configured, a secret that could not be read); this cascade used
+        // to read that as the generic no-agents answer below.
+        std::optional<detail::DispatchDenial> build_denial;
         try {
             // #2500: NAME the broadcast rather than expressing it as "both
             // fields happen to be empty". The shape check above guarantees that
@@ -4095,6 +4147,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             intended_count = dispatch_outcome.intended_count;
             resolution_failed = dispatch_outcome.resolution_failed;
             scope_parse_error = dispatch_outcome.scope_parse_error;
+            build_denial = dispatch_outcome.denied;
         } catch (const std::exception& e) {
             spdlog::error("instruction dispatch failed: {}", e.what());
             // Pattern C / hardening regression close: the pre-created
@@ -4122,6 +4175,30 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // excluded by an already-open concurrency claim rather than being
             // unreachable at all — check yuzu_server_dispatch_concurrency_skipped_total
             // too, same as before, folded into the generic catch-all below.
+            if (build_denial) {
+                // The shared classifier's entry 0 (`dispatch_zero_reach.hpp`): worded by
+                // describe_dispatch_denial, never by hand, with the machine-readable reason. A
+                // failed read is retryable; every other reason is a refusal that will not change.
+                const auto text = describe_dispatch_denial(build_denial->reason, def.plugin,
+                                                           def.action, *build_denial,
+                                                           DenialSurface::kRest);
+                const bool internal = zero_reach_denial(build_denial->reason).retryable;
+                const int denial_status = denial_http_status(text.cls);
+                res.status = denial_status;
+                res.set_content(
+                    nlohmann::json(
+                        {{"error",
+                          {{"code", denial_status},
+                           {"message", text.message},
+                           {"remediation", text.remediation},
+                           {"reason", std::string(detail::to_string(build_denial->reason))},
+                           {"retry_after_ms", internal ? nlohmann::json(5000) : nlohmann::json(nullptr)},
+                           {"correlation_id", detail::ensure_correlation_id(res)}}},
+                         {"meta", {{"api_version", "v1"}}}})
+                        .dump(),
+                    "application/json");
+                return;
+            }
             if (scope_parse_error) {
                 // #3424/#3511 PR review fix round: this route accepts a
                 // scope expression (dispatch_scope, above) and reaches the
@@ -4373,8 +4450,9 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     });
 
     // POST /api/product-packs -- install product pack from YAML bundle
-    sink.Post("/api/product-packs", [perm_fn, audit_fn, emit_fn, product_pack_store,
-                                     instruction_store, policy_store, workflow_engine](
+    sink.Post("/api/product-packs", [auth_fn, perm_fn, audit_fn, emit_fn, product_pack_store,
+                                     instruction_store, policy_store, workflow_engine,
+                                     authorize_instruction_fn = deps.authorize_instruction_fn](
                                         const httplib::Request& req, httplib::Response& res) {
         if (!perm_fn(req, res, "ProductPack", "Write"))
             return;
@@ -4416,8 +4494,20 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         }
 
         // Install callback: delegate each document to the appropriate store
+        // comp-2: a fragment's snapshot is stored in the name of the installing principal. With
+        // no session lookup wired the installer stays empty: a pack with no snapshot installs as
+        // before, and the store refuses any fragment snapshot that has no approver (fail closed),
+        // never a call through an empty function.
+        std::string installer;
+        if (auth_fn) {
+            if (const auto sess = auth_fn(req, res))
+                installer = sess->username;
+            else
+                return; // auth_fn answered 401
+        }
         auto install_fn =
-            [instruction_store, policy_store, workflow_engine](
+            [instruction_store, policy_store, workflow_engine, authorize_instruction_fn, &audit_fn,
+             &installer, &req](
                 const std::string& kind,
                 const std::string& yaml_source) -> std::expected<std::string, std::string> {
             if (kind == "InstructionDefinition") {
@@ -4455,7 +4545,71 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             } else if (kind == "PolicyFragment") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
-                return policy_store->create_fragment(yaml_source);
+                // WP06 F4: a pack's PolicyFragment is authorized exactly like
+                // POST /api/policy-fragments: the installing principal must be authorized for the
+                // pair of every instruction it names (resolved NOW, so an instruction that exists
+                // is seen), and the answers are stored as the snapshot, two fields each. Unwired
+                // is refused. The error's prefix carries the HTTP class through the pack's
+                // string-typed error (product_pack_error_status): 403 refused, 503 unavailable,
+                // and an UNKNOWN instruction (400) is a plain validation error, never 403.
+                nlohmann::json pairs = nlohmann::json::object();
+                const auto named = PolicyStore::peek_fragment_instructions(yaml_source);
+                // Every refused fragment leaves its own audit row, named by the fragment, with the
+                // same result and reason token the fragment route records (an outage is `error`,
+                // never `denied`). The pack's own row only counts the failures.
+                const auto audit_refused = [&](std::string_view result, const std::string& detail) {
+                    if (audit_fn)
+                        audit_fn(req, "policy_fragment.create", std::string(result),
+                                 "policy_fragment", PolicyStore::peek_fragment_name(yaml_source),
+                                 detail + " source=product_pack");
+                };
+                if (!named.empty() && !authorize_instruction_fn) {
+                    audit_refused("error", "reason=authorize_unwired");
+                    return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                           "instruction authorization is not available");
+                }
+                for (const auto& n : named) {
+                    if (pairs.contains(n.id))
+                        continue; // one id named by two sections is authorized once
+                    const auto a = authorize_instruction_fn(req, n.id);
+                    if (!a.ok) {
+                        const std::string what =
+                            "policy fragment " + n.role + " instruction " + n.id;
+                        const std::string reason = a.message.empty() ? "refused" : a.message;
+                        const auto cls = classify_authority_refusal(a.status == 0 ? 403 : a.status);
+                        std::string detail =
+                            "reason=" + std::string(cls.reason) + " role=" + n.role;
+                        if (!a.denial_reason.empty())
+                            detail += " dispatch_reason=" + audit_token(a.denial_reason);
+                        audit_refused(cls.result, detail);
+                        if (a.status == 503)
+                            return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                                   what + " could not be authorized: " + reason);
+                        if (a.status == 400) // unknown instruction: validation, not authorization
+                            return std::unexpected(what + ": " + reason);
+                        // fjarvis-3: word the refusal by its dispatch reason. Only `forbidden`
+                        // (or no reason) is about the installer's grants; a gate refusal is not.
+                        const char* why = " is not authorized for the installing principal: ";
+                        if (a.denial_reason == "approval_required")
+                            why = " needs an approval this install does not carry: ";
+                        else if (a.denial_reason == "kill_switched")
+                            why = " is switched off by its kill switch: ";
+                        else if (a.denial_reason == "unclassified" || a.denial_reason == "ambiguous")
+                            why = " is not an action policy evaluation can dispatch: ";
+                        return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) + what +
+                                               why + reason);
+                    }
+                    if (a.plugin.empty() || a.action.empty()) {
+                        audit_refused("error", "reason=authorize_no_pair role=" + n.role);
+                        return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                               "instruction authorization returned no plugin and "
+                                               "action for " + n.id);
+                    }
+                    pairs[n.id] = nlohmann::json{{"plugin", a.plugin}, {"action", a.action}};
+                }
+                return policy_store->create_fragment(yaml_source,
+                                                     pairs.empty() ? std::string{} : pairs.dump(),
+                                                     installer);
             } else if (kind == "Policy") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
@@ -4505,13 +4659,22 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // "denied" even on an infrastructure failure, misclassifying an outage as an
             // access decision (the exact vocabulary bug commit 849cf6a34 fixed at 7 other
             // sites, missed here).
-            audit_fn(req, "product_pack.install",
-                     yuzu::server::is_generic_db_error(result.error()) ? "error" : "denied",
+            // WP06 F4: an authoriser outage is an `error` too, never an access decision.
+            const bool outage =
+                yuzu::server::is_generic_db_error(result.error()) ||
+                std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix) ||
+                std::string_view(result.error()).starts_with(kProductPackAuthzMisconfiguredPrefix);
+            audit_fn(req, "product_pack.install", outage ? "error" : "denied",
                      "ProductPack", "",
                      yuzu::server::genericize_db_error("product_pack.install", result.error()));
             res.status = product_pack_error_status(result.error());
-            res.set_content(detail::a4_error(res, product_pack_client_message(
-                                                       "POST /api/product-packs", result.error())),
+            detail::A4ErrorOpts opts;
+            if (std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix))
+                opts.retry_after_ms = kAuthorizationRetryAfterMs;
+            res.set_content(detail::a4_error(res,
+                                             product_pack_client_message("POST /api/product-packs",
+                                                                         result.error()),
+                                             opts),
                             "application/json");
             return;
         }

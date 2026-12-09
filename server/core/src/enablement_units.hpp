@@ -169,6 +169,10 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"certificates", "list", kWin | kLin | kMac},
     {"certificates", "details", kWin | kLin | kMac},
     {"certificates", "delete", kWin | kLin | kMac},
+    {"certificates", "discover", kWin | kLin | kMac},
+    {"certificates", "protocols", kWin | kLin | kMac},
+    {"certificates", "scan", kWin | kLin | kMac},
+    {"certificates", "walk", kWin | kLin | kMac},
     {"chargen", "chargen_start", kWin | kLin | kMac},
     {"chargen", "chargen_stop", kWin | kLin | kMac},
     {"component_inventory", "scan", kWin | kLin | kMac},
@@ -198,6 +202,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"event_logs", "query", kWin | kLin | kMac},
     {"example", "ping", kWin | kLin | kMac},
     {"example", "echo", kWin | kLin | kMac},
+    {"example", "secret_check", kWin | kLin | kMac},
     {"execution_artifacts", "shimcache", kWin},
     {"execution_artifacts", "amcache", kWin},
     {"execution_artifacts", "prefetch", kWin},
@@ -253,6 +258,8 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"interaction", "input", kWin | kLin | kMac},
     {"interaction", "survey", kWin | kLin | kMac},
     {"interaction", "set_dnd", kWin | kLin | kMac},
+    {"interaction", "survey_result", kWin | kLin | kMac},
+    {"interaction", "survey_cancel", kWin | kLin | kMac},
     {"ioc", "check", kWin | kLin | kMac},
     {"license_scan", "list", kWin | kLin | kMac},
     {"license_scan", "surfaces", kWin | kLin | kMac},
@@ -336,10 +343,13 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"services", "set_start_mode", kWin | kLin | kMac},
     // remote_access_audit: Linux is constrained, macOS supported, Windows `planned` (applicable).
     {"remote_access_audit", "list", kWin | kLin | kMac},
-    // process_introspect: Linux and macOS are constrained, Windows `planned` (applicable).
+    // process_introspect: constrained on Linux, macOS and Windows (applicable on all three).
     {"process_introspect", "inspect", kWin | kLin | kMac},
-    // file_search: constrained on Linux, macOS and Windows (applicable on all three).
+    // file_search: search is constrained on Linux, macOS and Windows; package_files is constrained on
+    // Linux, and macOS and Windows are `planned` (applicable on all three: a planned leg is still
+    // dispatchable and answers unsupported).
     {"file_search", "search", kWin | kLin | kMac},
+    {"file_search", "package_files", kWin | kLin | kMac},
     // shares: Linux, Windows and macOS are all supported.
     {"shares", "list", kWin | kLin | kMac},
     {"software_actions", "list_upgradable", kWin | kLin | kMac},
@@ -358,6 +368,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"storage", "list", kWin | kLin | kMac},
     {"storage", "clear", kWin | kLin | kMac},
     {"system_hardening", "posture", kWin | kLin | kMac},
+    {"system_hardening", "trace_sessions", kWin},
     {"tags", "set", kWin | kLin | kMac},
     {"tags", "get", kWin | kLin | kMac},
     {"tags", "get_all", kWin | kLin | kMac},

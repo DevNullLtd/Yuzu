@@ -1,0 +1,431 @@
+/**
+ * file_search_volume_plan.hpp -- the volume plan of an on-demand disk search and the path rules it shares with the
+ * rows of a search. Pure: it reads a mount table the caller already parsed, never the filesystem. It lives in
+ * agents/shared so a second plugin that walks local disks plans them with the same rule; the file_search plugin
+ * re-exports every name (file_search_rows.hpp, file_search_volumes.hpp) and keeps its own fsv1 cursor, which binds
+ * a search to the plan's hashes.
+ *
+ * A search walks ONE ROOT but may cross many mounts. The plan decides, from the mount table alone, which
+ * mounts are searched (UNITS), which are not and why (REFUSED rows), and which mount points each unit's
+ * walk must never enter (its PRUNE set). One slice searches one unit.
+ *
+ * PATH TESTS. Every path test here is on a component boundary (under()): /home2 is not under /home.
+ *
+ * WINDOWS. A Windows walk never crosses a volume (a mount point is a reparse entry and is skipped), so its
+ * mount table is the ONE volume that holds the root: mount_point is the label `/C:` or `/Volume{guid}`,
+ * root_field the volume GUID path, fstype the filesystem name of a fixed drive or a drive-type token that
+ * the allow-list refuses. The volume GUID path is part of the unit's hash, so a drive letter re-pointed
+ * between slices ends the search (mount_table_changed). Its `source` is kNtfsEnumSource when the volume is to
+ * be searched through its NTFS file records; that choice is part of the hash too, so a choice that changes
+ * between slices answers source_changed (retryable) before anything is searched, and the previous cursor
+ * stands.
+ *
+ * WHAT THE PLAN READS. The mounts at or under the root, plus the mounts that contain the root; a later
+ * entry for a mount point covers an earlier one (the plan does that itself, so it never depends on the
+ * reader). The mount that contains the root is the longest of the latter.
+ * Without one the table does not describe the root and the plan is not valid.
+ *
+ * IDENTITY. A mount is its device label ("major:minor") and its root field. Two in-scope mounts with
+ * EQUAL identity are one subtree mounted twice: one stays (the mount containing the root if it is one of
+ * them, else the first by mount-point bytes) and the other is not_searched/duplicate_mount. Mounts that
+ * share a label but differ in root are separate units (btrfs subvolume mounts, a ReadWritePaths
+ * self-bind, a directory bind), each walked from its own mount point. Containment is deliberately NOT
+ * used: a walk cannot cross a btrfs subvolume boundary (other_device in fs_walk.hpp), so a mount
+ * contained in another is not reachable through it.
+ *
+ * WHICH MOUNTS ARE SEARCHED. The allow-list (is_searchable_local_fstype). Every other in-scope mount is a
+ * refused row with its own reason, decided in this order: network type -> network_mount; a /tmp or
+ * /var/tmp bind from a private namespace -> private_namespace; not on the allow-list ->
+ * fstype_not_allowed; macOS data volume under a root of "/" -> firmlinks_only (the system volume reaches
+ * it through its firmlinks; walking its mount point too would find everything twice); beneath a network
+ * mount -> behind_network_mount (reaching it would open a directory on that mount); equal identity to a
+ * kept mount -> duplicate_mount. A mount that is only an ANCESTOR of a unit and is of another refused type
+ * (tmpfs, overlay) never blocks it: it is crossed by one no-follow open per hop and never listed.
+ *
+ * PRUNING. A unit's prune set is every in-scope mount point strictly BELOW its walk root, refused and
+ * dropped mounts included, never an ancestor. The walk never lists them and reports nothing for them: the
+ * plan's rows are the one record of a pruned mount, a nested unit by its own volume row and a refused
+ * mount by its own refused row (not_searched, or partial for firmlinks_only). So a mount point's own
+ * directory name is not a match candidate.
+ *
+ * CAPS. At most kMaxVolumes volumes are planned, units first and then refused rows; the rest are counted
+ * in volumes_dropped and make the verdict partial. A mount point longer than kMaxVolumePathBytes cannot
+ * be a row and is counted the same way. Prune sets are computed before the cap.
+ */
+#pragma once
+
+#include <file_search_coverage.hpp>
+#include <network_fstype.hpp>
+#include <sha256.hpp>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace yuzu::shared::file_search {
+
+/// The platform a leg runs on; it picks the name rule, the user-directory rule and the mount rules.
+enum class Os { linux_os, macos, windows };
+
+/// Volumes (units, then refused rows) one search plans; the rest are counted, never silently lost.
+inline constexpr std::size_t kMaxVolumes = 64;
+
+/// Bounds on what a plan can name: a mount point and a filesystem type.
+inline constexpr std::size_t kMaxVolumePathBytes = 4'096;
+inline constexpr std::size_t kMaxFstypeBytes = 64;
+
+// ---- path tests ----
+
+/// `path` is `prefix` or below it, on a component boundary. Both are absolute and have no trailing slash
+/// ("/" is the prefix of everything). The ONE component-boundary test every path rule here uses.
+[[nodiscard]] constexpr bool under(std::string_view path, std::string_view prefix) noexcept {
+    if (prefix == "/")
+        return !path.empty() && path.front() == '/';
+    return path.size() >= prefix.size() && path.substr(0, prefix.size()) == prefix &&
+           (path.size() == prefix.size() || path[prefix.size()] == '/');
+}
+
+// ASCII-only case folding: a Windows label compares `Users` and the volume's profile names this way and no
+// further (the rule is a path rule, not a lookup). user_profile_model.hpp's iequals_ascii is not reused: it goes
+// through std::tolower (locale-dependent, not constexpr) and the label rules here are constexpr.
+[[nodiscard]] constexpr char ascii_lower(char c) noexcept {
+    return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+[[nodiscard]] constexpr bool ascii_ieq(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (ascii_lower(a[i]) != ascii_lower(b[i]))
+            return false;
+    return true;
+}
+
+/// A Windows label `/<volume>/Users/<name>[/...]`: <volume> is the label's first component in either form
+/// (`C:` or `Volume{guid}`), `Users` and the excluded names compare ASCII-case-insensitively, and the
+/// shared profile directories (Public, Default, Default User, All Users) are system.
+[[nodiscard]] constexpr bool is_windows_user_profile_path(std::string_view path) noexcept {
+    if (path.empty() || path.front() != '/')
+        return false;
+    path.remove_prefix(1);
+    const auto component = [&path](std::string_view& out) {
+        if (path.empty())
+            return false;
+        const std::size_t slash = path.find('/');
+        out = path.substr(0, slash);
+        path = slash == std::string_view::npos ? std::string_view{} : path.substr(slash + 1);
+        return true;
+    };
+    std::string_view volume, users, name;
+    if (!component(volume) || volume.empty() || !component(users) || !ascii_ieq(users, "Users") ||
+        !component(name) || name.empty())
+        return false;
+    for (const std::string_view shared : {"Public", "Default", "Default User", "All Users"})
+        if (ascii_ieq(name, shared))
+            return false;
+    return true;
+}
+
+/// A user profile directory or anything below one. Linux: /home/<name> and /root, and the same layout's
+/// spellings /var/home/<name> and /var/roothome (on an ostree-based system /home is a link the walk never
+/// follows, so every home is reached as /var/home/<name>). macOS: /Users/<name> except /Users/Shared, and
+/// /private/var/root (/var is a link there, so /var/root is never walked into and is not tagged); a path
+/// below /System/Volumes/Data (the root of a complete data-volume search) is read without that prefix. A
+/// home relocated elsewhere, or spelled in another case, is NOT tagged: the tag is a path rule, not a lookup.
+/// Windows: /<volume>/Users/<name> (is_windows_user_profile_path), in either label form; a profile kept
+/// elsewhere is reached through the unit's user roots (under_user_root).
+[[nodiscard]] constexpr bool is_user_profile_path(std::string_view path, Os os) noexcept {
+    if (os == Os::windows)
+        return is_windows_user_profile_path(path);
+    if (os == Os::linux_os)
+        return (path.size() > 6 && path.substr(0, 6) == "/home/") || (path.size() > 10 && path.substr(0, 10) == "/var/home/") ||
+               under(path, "/root") || under(path, "/var/roothome");
+    constexpr std::string_view kDataVolume = "/System/Volumes/Data";
+    if (under(path, kDataVolume))
+        path.remove_prefix(kDataVolume.size());
+    if (under(path, "/private/var/root"))
+        return true;
+    return path.size() > 7 && path.substr(0, 7) == "/Users/" && !under(path, "/Users/Shared");
+}
+
+/// `path` is one of `roots`, or below one, on a component boundary. `roots` are labels in the walked
+/// unit's own namespace, and only the Windows shell supplies any (the POSIX one returns none), so the
+/// comparison is the Windows label rule: ASCII-folded, on a component boundary.
+[[nodiscard]] inline bool under_user_root(std::string_view path, std::span<const std::string> roots) noexcept {
+    for (const std::string& root : roots) {
+        if (root.empty())
+            continue; // an empty prefix would read every path as user
+        if (path.size() >= root.size() && ascii_ieq(path.substr(0, root.size()), root) &&
+            (path.size() == root.size() || path[root.size()] == '/'))
+            return true;
+    }
+    return false;
+}
+
+
+/// Strictly below: under() and not equal.
+[[nodiscard]] inline bool strictly_under(std::string_view path, std::string_view prefix) noexcept {
+    return path != prefix && under(path, prefix);
+}
+
+// ---- the plan ----
+
+/// The token a Windows mount entry's `source` carries when its volume is to be searched through the NTFS file
+/// records (file_search_win_rules.hpp, enum_source_token); the volume row names it too. Read on Windows only:
+/// on POSIX `source` is the mounted device, whatever it is called.
+inline constexpr std::string_view kNtfsEnumSource = "ntfs_enum";
+
+/// How a unit is searched.
+enum class UnitSource { walk, ntfs_enum };
+
+/// One mount the search walks, from its own mount point (or, for the mount that contains the root, from
+/// the root).
+struct Unit {
+    std::string mount_point;
+    std::string fstype;
+    std::string label;      // "major:minor"
+    std::string root_field; // the mount's root inside its filesystem
+    std::string walk_root;
+    std::vector<std::string> prune; // mount points strictly below walk_root, in byte order
+    UnitSource source{UnitSource::walk};
+
+    /// The key an abandoned worker is recorded under: the volume's identity, never the spelling of its mount
+    /// point (a Windows volume is reached as `/C:` or as `/Volume{guid}`, and one hung volume must not take a
+    /// stalled slot per spelling). It is the identity build_plan already uses for one subtree mounted twice
+    /// (label and root field), plus the type, plus the source when it is not the walk. units_hash below covers
+    /// the fields itself, mount point included, and does not go through key().
+    [[nodiscard]] std::string key() const {
+        std::string out = label + '\x1f' + root_field + '\x1f' + fstype;
+        if (source == UnitSource::ntfs_enum)
+            out.append(1, '\x1f').append(kNtfsEnumSource);
+        return out;
+    }
+};
+
+struct Refused {
+    std::string mount_point;
+    std::string fstype; // cut at kMaxFstypeBytes
+    Reason reason{Reason::fstype_not_allowed};
+};
+
+struct VolumePlan {
+    bool valid{false}; // false: no mount in the table contains the root
+    std::vector<Unit> units;
+    std::vector<Refused> refused;
+    std::size_t volumes_dropped{0};
+    std::string units_hash;   // 16 lowercase hex digits
+    std::string other_source_hash; // units_hash with every unit's source swapped (walk <-> NTFS file records)
+    std::string refused_hash; // 16 lowercase hex digits
+};
+
+namespace detail {
+
+[[nodiscard]] inline std::string label_of(const yuzu::shared::MountEntry& e) {
+    return std::to_string(e.dev_major) + ":" + std::to_string(e.dev_minor);
+}
+
+/// A /tmp or /var/tmp mount that a service manager bound in from a private per-service directory. The
+/// root field is relative to the SOURCE filesystem, so what precedes the directory depends on the layout
+/// (/tmp/..., /..., /@/tmp/... on a subvolume): the rule reads the last two components only. The root's
+/// last component is `tmp` and the one before it starts with `systemd-private-`.
+[[nodiscard]] inline bool is_private_tmp_bind(const yuzu::shared::MountEntry& e) {
+    if (e.mount_point != "/tmp" && e.mount_point != "/var/tmp")
+        return false;
+    std::string_view r = e.root;
+    constexpr std::string_view kTail = "/tmp";
+    if (!r.ends_with(kTail))
+        return false;
+    r.remove_suffix(kTail.size());
+    const auto slash = r.rfind('/');
+    return slash != std::string_view::npos && r.substr(slash + 1).starts_with("systemd-private-");
+}
+
+inline constexpr const char* kMacosDataVolume = "/System/Volumes/Data";
+
+[[nodiscard]] inline std::string hash16(std::string_view domain, const std::vector<std::string>& parts) {
+    std::string buf(domain);
+    for (const auto& p : parts) {
+        const auto n = static_cast<std::uint32_t>(p.size());
+        for (int i = 0; i < 4; ++i)
+            buf.push_back(static_cast<char>((n >> (8 * i)) & 0xFFu));
+        buf += p;
+    }
+    return yuzu::shared::sha256_hex(buf).substr(0, 16);
+}
+
+} // namespace detail
+
+/// Covers the units only: mount point, label, root field and fstype of each, in order, and the source of a
+/// unit that is not walked (so a cursor is bound to the source that issued it, and a walk-only plan hashes as
+/// it did before there was a second source). Nothing about a refused mount changes it.
+[[nodiscard]] inline std::string units_hash(const std::vector<Unit>& units) {
+    std::vector<std::string> parts;
+    for (const auto& u : units) {
+        for (const auto* f : {&u.mount_point, &u.label, &u.root_field, &u.fstype})
+            parts.push_back(*f);
+        if (u.source == UnitSource::ntfs_enum)
+            parts.emplace_back(kNtfsEnumSource);
+    }
+    return detail::hash16("yuzu.file_search.units.v1", parts);
+}
+
+/// The hash a plan would have had under the OTHER source for every unit: the same mounts, the choice between
+/// the walk and the NTFS file records flipped. A cursor whose hash equals it was issued for these mounts and
+/// is refused only because that choice differs now (`source_changed`, retryable), not because a mount changed.
+/// Exact for a one-unit plan, which is the only Windows plan (a root is one volume); a plan with several units
+/// where only some flip matches neither hash and stays terminal `mount_table_changed`. Two sources only: a third
+/// would need this swap rewritten.
+[[nodiscard]] inline std::string other_source_hash(std::vector<Unit> units) {
+    for (auto& u : units)
+        u.source = u.source == UnitSource::ntfs_enum ? UnitSource::walk : UnitSource::ntfs_enum;
+    return units_hash(units);
+}
+
+/// Covers the refused rows: mount point and reason of each, in order.
+[[nodiscard]] inline std::string refused_hash(const std::vector<Refused>& refused) {
+    std::vector<std::string> parts;
+    for (const auto& r : refused) {
+        parts.push_back(r.mount_point);
+        parts.emplace_back(to_token(r.reason));
+    }
+    return detail::hash16("yuzu.file_search.refused.v1", parts);
+}
+
+/// The `fstype` a Windows volume carries when its drive is a network drive (file_search_win_rules.hpp
+/// fstype_token): not on the allow-list, and the one drive-type token the plan reads as a network mount.
+inline constexpr std::string_view kWindowsRemoteDrive = "remote";
+
+/// Plans the search of `root` over `table`. `root` is absolute and normalised (request parser).
+[[nodiscard]] inline VolumePlan build_plan(const yuzu::shared::MountTable& table, const std::string& root, Os os) {
+    using yuzu::shared::MountEntry;
+    VolumePlan plan;
+
+    // In scope: at or under the root, or containing it. One entry per mount point, the last one wins.
+    std::map<std::string, const MountEntry*> by_point; // byte order
+    for (const auto& e : table.entries) {
+        if (e.mount_point.empty() || e.mount_point.front() != '/' || e.mount_point.find('\0') != std::string::npos)
+            continue;
+        if (under(e.mount_point, root) || under(root, e.mount_point))
+            by_point[e.mount_point] = &e;
+    }
+
+    const MountEntry* containing = nullptr;
+    for (const auto& point : by_point)
+        if (under(root, point.first) &&
+            (containing == nullptr || point.first.size() > containing->mount_point.size()))
+            containing = point.second;
+    if (containing == nullptr)
+        return plan; // the table does not describe the root
+    plan.valid = true;
+
+    const auto behind_network = [&](const MountEntry& m) {
+        for (const auto& point : by_point)
+            if (strictly_under(m.mount_point, point.first) && yuzu::shared::is_network_mount_fstype(point.second->fstype))
+                return true;
+        return false;
+    };
+
+    std::vector<const MountEntry*> candidates; // searchable so far
+    std::vector<Refused> refused;
+    for (const auto& point : by_point) {
+        const std::string& mp = point.first;
+        const MountEntry* e = point.second;
+        const bool is_containing = e == containing;
+        if (!under(mp, root) && !is_containing)
+            continue; // an ancestor of the root that does not contain it: never searched, never reported
+        if (mp.size() > kMaxVolumePathBytes) {
+            ++plan.volumes_dropped;
+            continue;
+        }
+        const auto refuse = [&refused, &mp, e](Reason why) {
+            refused.push_back({mp, e->fstype.substr(0, kMaxFstypeBytes), why});
+        };
+        if (yuzu::shared::is_network_mount_fstype(e->fstype) ||
+            (os == Os::windows && e->fstype == kWindowsRemoteDrive))
+            refuse(Reason::network_mount);
+        else if (detail::is_private_tmp_bind(*e))
+            refuse(Reason::private_namespace);
+        else if (!yuzu::shared::is_searchable_local_fstype(e->fstype))
+            refuse(Reason::fstype_not_allowed);
+        else if (os == Os::macos && root == "/" && mp == detail::kMacosDataVolume)
+            refuse(Reason::firmlinks_only);
+        else if (behind_network(*e))
+            refuse(Reason::behind_network_mount);
+        else
+            candidates.push_back(e);
+    }
+
+    // Equal identity is one subtree mounted twice: keep the mount containing the root, else the first.
+    std::vector<const MountEntry*> kept;
+    std::unordered_map<std::string, const MountEntry*> by_identity;
+    const auto identity_of = [](const MountEntry& e) { return detail::label_of(e) + '\x1f' + e.root; };
+    for (const auto* e : candidates) { // byte order of the mount point
+        const auto [it, inserted] = by_identity.try_emplace(identity_of(*e), e);
+        if (!inserted && e == containing)
+            it->second = e; // the containing mount wins over an earlier twin
+    }
+    for (const auto* e : candidates) {
+        if (by_identity.at(identity_of(*e)) == e)
+            kept.push_back(e);
+        else
+            refused.push_back({e->mount_point, e->fstype.substr(0, kMaxFstypeBytes), Reason::duplicate_mount});
+    }
+
+    // The mount containing the root first, walked from the root; the others by mount point.
+    std::ranges::stable_sort(kept, [&](const MountEntry* a, const MountEntry* b) {
+        if ((a == containing) != (b == containing))
+            return a == containing;
+        return a->mount_point < b->mount_point;
+    });
+    for (const auto* e : kept) {
+        Unit u;
+        u.mount_point = e->mount_point;
+        u.fstype = e->fstype;
+        u.label = detail::label_of(*e);
+        u.root_field = e->root;
+        u.walk_root = e == containing ? root : e->mount_point;
+        if (os == Os::windows && e->source == kNtfsEnumSource)
+            u.source = UnitSource::ntfs_enum;
+        for (const auto& point : by_point)
+            if (strictly_under(point.first, u.walk_root))
+                u.prune.push_back(point.first);
+        plan.units.push_back(std::move(u));
+    }
+    std::ranges::sort(refused, {}, &Refused::mount_point);
+
+    // The cap: units first, then refused rows; whatever does not fit is counted.
+    if (plan.units.size() > kMaxVolumes) {
+        plan.volumes_dropped += plan.units.size() - kMaxVolumes + refused.size();
+        plan.units.resize(kMaxVolumes);
+        refused.clear();
+    } else if (plan.units.size() + refused.size() > kMaxVolumes) {
+        const std::size_t room = kMaxVolumes - plan.units.size();
+        plan.volumes_dropped += refused.size() - room;
+        refused.resize(room);
+    }
+    plan.refused = std::move(refused);
+    plan.units_hash = units_hash(plan.units);
+    plan.other_source_hash = other_source_hash(plan.units);
+    plan.refused_hash = refused_hash(plan.refused);
+    return plan;
+}
+
+/// The unit a path belongs to: the one with the longest mount point on a component boundary above it.
+[[nodiscard]] inline std::optional<std::size_t> volume_for(const VolumePlan& plan, std::string_view path) {
+    std::optional<std::size_t> best;
+    for (std::size_t i = 0; i < plan.units.size(); ++i)
+        if (under(path, plan.units[i].mount_point) &&
+            (!best || plan.units[i].mount_point.size() > plan.units[*best].mount_point.size()))
+            best = i;
+    return best;
+}
+
+} // namespace yuzu::shared::file_search

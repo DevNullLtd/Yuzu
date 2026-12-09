@@ -596,6 +596,22 @@ public:
                                       const std::string& securable_type,
                                       const std::string& operation, const std::string& agent_id);
 
+    /// The ITServiceOwner CEILING over ONE (securable, operation) pair, for a caller that decides
+    /// the pair itself rather than through a gate: the per-device live read, whose per-kind pair is
+    /// dispatched as the MINTER (the dispatch chokepoint never sees the token's scope). A session
+    /// that is not service-scoped is `Admitted` (no ceiling applies; the caller's own grants decide).
+    /// Otherwise it runs `authz::service_ceiling_check`: `Admit` is `Admitted`; a definitive `Deny`
+    /// is `Denied`; a failed read, or a null RBAC store, is `Unavailable` (fail CLOSED, never an
+    /// admit). With `write_response` a refusal writes the response and the audit row: `Denied` a 403
+    /// A4 body with `reason` `dispatch_denied` and no `.permission` (routed-concern clause 5),
+    /// `Unavailable` the shared retryable 503 of `respond_ceiling_degraded`. Without it nothing is
+    /// written (a pair whose refusal only omits optional data). Extend, never fork: this is the one
+    /// reader of the ceiling for a pair a route dispatches.
+    [[nodiscard]] ScopedGateOutcome
+    service_ceiling_pair(const httplib::Request& req, httplib::Response& res,
+                         const auth::Session& session, const std::string& securable_type,
+                         const std::string& operation, bool write_response);
+
     /// The transport-layer ADR-0017 admit-then-filter list-read gate — the
     /// SOLE authorization gate for a list/fan-out route reading per-agent
     /// data under management-group confinement. Replicates the SAME

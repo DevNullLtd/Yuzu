@@ -68,6 +68,12 @@ using ArmingResult = std::expected<bool, std::string>;
 /// evidently down, a tick that kept asking per held schedule would starve everything behind it
 /// (and the outbox delivery sharing that thread). The remaining occurrences stay due: nothing is
 /// advanced, denied or lost; the next tick asks the ones not currently held.
+/// The count is per TICK, not per streak, in both consumers (the outbox delivery loop and the
+/// schedule runner): an available answer does not reset it, so a flaky read that alternates
+/// answers still stops the tick at this many unavailable ones, and the rows behind are left for
+/// the next tick. The two differ only in how an asked row is kept from being asked at once again
+/// (the outbox reschedules it with a back-off; the runner holds it for `kArmingHoldSeconds`). A
+/// per-row attempt ceiling is a separate decision.
 inline constexpr int kMaxArmingUnavailablePerTick = 3;
 
 /// How long a scheduled occurrence whose arming answer was UNAVAILABLE is left alone before it is
@@ -78,7 +84,9 @@ inline constexpr std::int64_t kArmingHoldSeconds = 90;
 
 /// The creator's CURRENT legacy admin role, evaluated LAZILY (only when the decision needs it:
 /// RBAC off, a non-Read pair, a non-engine principal), so the auth store is not read for a Read
-/// pair or under enforced RBAC. `unexpected` = the store could not answer.
+/// pair or under enforced RBAC. `unexpected` = the store could not answer. Also the input of
+/// `resolve_forensics_visible_stored` (forensics_visibility_stored.hpp), which needs it with
+/// RBAC off for the floored Forensics:Read pair.
 using LegacyAdminFn = std::function<ArmingResult()>;
 
 /// The arming answer for a creator whose auth-store lookup FAILED with `e`. An account that does
@@ -89,6 +97,27 @@ using LegacyAdminFn = std::function<ArmingResult()>;
     if (e == AuthDBError::UserNotFound || e == AuthDBError::InvalidUsername)
         return false;
     return std::unexpected(std::string("auth store error"));
+}
+
+/// One auth-store read of a stored username. An EMPTY function means no auth store is wired.
+using StoredUserRead = std::function<std::expected<auth::UserEntry, AuthDBError>(const std::string&)>;
+
+/// The CURRENT administrator answer for a stored creator, from ONE auth-store read (#9239). The
+/// schedule arming check, the dispatch-caller derivation and the file search job tick all answer
+/// through it, so the three cannot drift. `unwired` is the answer when no auth store is wired
+/// (the arming check denies; the job tick holds); an empty name is a denial and reads nothing.
+/// Pure with respect to its inputs: the read is the caller's.
+[[nodiscard]] inline ArmingResult stored_creator_is_admin(const std::string& username,
+                                                          const StoredUserRead& read_user,
+                                                          const ArmingResult& unwired) {
+    if (!read_user)
+        return unwired;
+    if (username.empty())
+        return false;
+    const auto user = read_user(username);
+    if (user)
+        return user->role == auth::Role::admin;
+    return legacy_admin_lookup_failure(user.error());
 }
 
 /// Decide whether `principal` may still arm `plugin.action` with `parameters`. `rbac` may be

@@ -10,7 +10,10 @@
 // deliberately not refactored onto this header (routed concern "Dispatch
 // zero-reach cause discrimination"): mcp_server.cpp (`execute_instruction`),
 // command_routes.cpp (`/api/command`), server.cpp (legacy forward),
-// workflow_routes.cpp and dashboard_routes.cpp. This header changes none of them.
+// workflow_routes.cpp and dashboard_routes.cpp. Each keeps its own cascade; the ADR-3011
+// secret denial is read in four of them (see "denied" below) and worded by the one shared
+// `describe_dispatch_denial`, and `zero_reach_denial` is the one class-to-answer mapping for
+// the denied arm on every surface.
 //
 // Pure: no I/O, no logging, no store access. Reads only a
 // `ConfinedDispatchOutcome` and one bool.
@@ -21,7 +24,7 @@
 // by line number); entry 0 (`dispatch_denied`, #7114) is this classifier's own
 // and that cascade does not have it:
 //
-//   0. dispatch_denied          outcome.denied set (#7114)        permanent
+//   0. dispatch_denied          outcome.denied set (#7114)        by class: see zero_reach_denial
 //   1. invalid_scope            outcome.scope_parse_error set     permanent
 //   1b. target_resolution_failed outcome.resolution_failed        retryable
 //   2. containment_unreadable   outcome.containment_unreadable    retryable
@@ -41,6 +44,16 @@
 //
 // `dispatch_denied` ranks first: the chokepoint refused before targeting, so no
 // other outcome signal is set alongside it.
+//
+// A denial is NOT always permanent and NOT always an authorization verdict. The dry run
+// every pre-send surface runs passes no parameters, so the refusals that depend on one
+// (ADR-3011: a secret reference that is not configured, a secret that could not be read)
+// arrive ONLY here. `zero_reach_denial(reason)` maps the refusal's ONE class
+// (`dispatch_denial_class`) to the answer: a permission-class refusal is 403 with the token
+// `dispatch_denied` and is permanent; a caller-mistake refusal is 400 with the denial's own
+// reason token and is permanent; a server-fault refusal is 500 with its own token and is
+// retryable. Every `Denied` arm reads it, and for the two non-permission classes takes its
+// message and remediation from `describe_dispatch_denial` (`dispatch_denial_text.hpp`).
 //
 // `> 0`, not "== every target": a mixed failure (some quarantined, some
 // offline) is still not "just offline", and understating a permanent cause as
@@ -78,16 +91,18 @@
 //     workflow_routes.cpp answer with no `reason`; command_routes.cpp and
 //     server.cpp also carry no `retry_after_ms`; dashboard_routes.cpp keeps a
 //     plain message. The retryable flag below follows the MCP site.
-//   - denied (#7114): the classifier reads it first. Of the five legacy cascades
-//     only dashboard_routes.cpp checks `outcome.denied` (the exec console, the
-//     Echo re-enable and purge arms, and the echo-execute and echo.status scan
-//     arms), because it runs no pre-send dry run; mcp_server.cpp,
-//     command_routes.cpp and server.cpp run the dry run, so a denial there is
-//     only a race; workflow_routes.cpp runs no dry run and reads no cause, so a
-//     denial there is the generic no-agents 503. See
+//   - denied (#7114): the classifier reads it first. Of the five legacy cascades,
+//     dashboard_routes.cpp checks `outcome.denied` (the exec console, the Echo re-enable and
+//     purge arms, and the echo-execute and echo.status scan arms) because it runs no pre-send
+//     dry run. mcp_server.cpp (`execute_instruction`) and workflow_routes.cpp (the legacy
+//     execute) read it too, for the refusals the dry run cannot see (ADR-3011); the first runs a
+//     dry run, so any other reason there is only a race. command_routes.cpp (`/api/command`) and
+//     server.cpp's legacy forward read none: `/api/command` builds the command itself and answers
+//     its denial from that build step, through the same wording. See
 //     `ConfinedDispatchOutcome::denied`.
 
 #include "dispatch_confined_arms.hpp"
+#include "dispatch_denial.hpp" // DispatchDenialClass, dispatch_denial_class, denial_http_status
 
 #include <string_view>
 
@@ -182,7 +197,10 @@ enum class ZeroReachCause {
 /// with `retry_after_ms` 5000); false when the cause is a caller error or a
 /// permanent policy withhold (the MCP site pairs these with `retry_after_ms`
 /// null). Generic is retryable, matching MCP: it mixes an offline device
-/// (retryable) with a residual approval-denial race (permanent).
+/// (retryable) with a residual approval-denial race (permanent). `Denied` is
+/// false here, which is the permission-class answer only: a surface that reads a
+/// denial takes its retry flag from `zero_reach_denial(reason).retryable`, because
+/// a failed secret read is a retryable denial.
 [[nodiscard]] constexpr bool zero_reach_retryable(ZeroReachCause cause) noexcept {
     switch (cause) {
     case ZeroReachCause::TargetResolutionFailed:
@@ -200,6 +218,25 @@ enum class ZeroReachCause {
         return false;
     }
     return false;
+}
+
+/// How a `ZeroReachCause::Denied` answers, decided by the refusal's ONE class
+/// (`dispatch_denial_class`). Pure and total: a new `DispatchDenialReason` is a build failure in
+/// that function, never a silent 403 here.
+struct ZeroReachDenial {
+    DispatchDenialClass cls;
+    int status;               ///< 403 permission, 400 invalid params, 500 internal
+    bool retryable;           ///< true only for the internal class (a failed read can succeed later)
+    std::string_view token;   ///< `dispatch_denied` for the permission class, else the denial's own token
+};
+
+[[nodiscard]] constexpr ZeroReachDenial
+zero_reach_denial(detail::DispatchDenialReason reason) noexcept {
+    const DispatchDenialClass cls = dispatch_denial_class(reason);
+    return {cls, denial_http_status(cls), cls == DispatchDenialClass::kInternal,
+            cls == DispatchDenialClass::kPermissionDenied
+                ? zero_reach_token(ZeroReachCause::Denied)
+                : detail::to_string(reason)};
 }
 
 } // namespace yuzu::server

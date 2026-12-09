@@ -3,9 +3,11 @@
 
 #include "software_collection_settings_api.hpp"
 
+#include "collection_settings_orphan_owner.hpp"
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth
 #include "web_utils.hpp"   // audit_token
 
+#include <algorithm>
 #include <expected>
 #include <limits>
 #include <map>
@@ -329,6 +331,15 @@ Reply put(const Stores& s, const std::string& group_id, const std::string& body,
         return finish(Reply{.kind = Kind::Forbidden, .message = "forbidden"});
     }
 
+    // After a write that may have landed (success, or a COMMIT that did not confirm), remove the
+    // rows of a group that is no longer there: the group can be deleted between the read above and
+    // this write. Best effort, after the outcome row; it never changes the reply or the audit rows
+    // (the owner never throws), and a failure is the owner's own log line and counter.
+    const auto cleanup_after_put = [&] {
+        if (s.orphan_owner != nullptr)
+            (void)s.orphan_owner->reap_group(group_id);
+    };
+
     const auto put_result =
         s.store->put(group_id, parsed.settings, parsed.expected_version, username);
     if (put_result) {
@@ -339,6 +350,7 @@ Reply put(const Stores& s, const std::string& group_id, const std::string& body,
                                          : std::nullopt) +
                     " after=" + cs::canonical_text(put_result->stored.settings, true, ';') +
                     " version=" + put_result->stored.version);
+        cleanup_after_put();
         json data = document_json(put_result->stored);
         data["previous_version"] =
             put_result->previous ? json(put_result->previous->version) : json(nullptr);
@@ -363,6 +375,7 @@ Reply put(const Stores& s, const std::string& group_id, const std::string& body,
         return finish(bad_request(e.message));
     case SettingsError::Kind::OutcomeUnknown:
         outcome("failure", "outcome unknown; the write may have landed; verify with GET");
+        cleanup_after_put();
         return finish(Reply{.kind = Kind::Unavailable,
                             .message = "outcome unknown; GET the document to verify",
                             .retry_after_ms = 2000,
@@ -390,21 +403,30 @@ Reply effective(const Stores& s, const std::string& agent_id) {
         return store_unavailable(docs.error());
     // A read route: a degraded kill-switch read is a 503, never a document that reports every
     // collector off.
-    std::map<std::string, bool> killed;
+    const auto killed =
+        cs::fold_kill_switches([&s](std::string_view plugin, std::string_view action) {
+            return s.plugin_config_store->get_kill_switch(plugin, action);
+        });
+    if (!killed)
+        return unavailable("kill-switch read unavailable");
+    // Listed: the collection plugins, then each carried key once (the collector key appears twice
+    // in kKillCarried).
     json kill_list = json::array();
     for (const auto p : cs::kCollectionPlugins) {
-        const auto ks = s.plugin_config_store->get_kill_switch(p, "");
-        if (!ks)
-            return unavailable("kill-switch read unavailable");
-        killed[std::string{p}] = !ks->enabled;
-        if (!ks->enabled)
+        if (killed->at(std::string{p}))
             kill_list.push_back(std::string{p});
+    }
+    for (const auto& c : cs::kKillCarried) {
+        const std::string key{c.key};
+        if (killed->at(key) &&
+            std::find(kill_list.begin(), kill_list.end(), key) == kill_list.end())
+            kill_list.push_back(key);
     }
     std::vector<cs::GroupNode> tree;
     tree.reserve(groups->size());
     for (const auto& g : *groups)
         tree.push_back(cs::GroupNode{g.id, g.parent_id, g.created_at});
-    const auto resolved = cs::resolve(*member_groups, tree, *docs, killed);
+    const auto resolved = cs::resolve(*member_groups, tree, *docs, *killed);
     if (!resolved)
         return unavailable("settings could not be resolved");
     return ok({{"agent_id", agent_id},
