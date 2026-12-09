@@ -203,7 +203,8 @@ nobody, so ending it costs no call.
 **The frames.** One XPC message carries one whole wire frame as one data value under one key; the one
 shared decoder reads it and no field of the message is read any other way (one fuzz target). A frame
 is sent with a reply expected, and the receiver answers with an empty reply once the frame is in its
-bounded inbox (two frames), waiting for room first. `send` answers ok on that reply, closed on an error
+bounded inbox (two frames), waiting for room first, for at most 10 s: an inbox that stays full that long
+means the reader is wedged, and the channel is closed. `send` answers ok on that reply, closed on an error
 reply and timeout at the caller's deadline; one frame per direction is unacknowledged at a time, so a
 peer that stops reading costs its sender one frame and its deadline and never an unbounded queue in the
 XPC library. A reply that is neither empty nor an error, and a message of any other shape, closes the
@@ -244,7 +245,7 @@ interface, no impersonation and no user token held by the daemon.
 
 **Linux.** Linux declares no session work. It gets its own backend on this seam in a later change (a
 different start and a different peer check; the premise in ADR-3003 about `/run/user/<uid>` is
-restated there). Until then the Linux legs of every plugin are exactly what they are.
+restated there). On Linux a plugin's own leg runs in the agent daemon.
 
 ## 4. Which sessions a call reaches
 
@@ -281,21 +282,21 @@ A call reaches every active session.
 **macOS.** One bounded read, `read_gui_sessions` (5 s, ADR-3008), copies the SystemConfiguration
 dynamic-store value `State:/Users/ConsoleUser` and its `SessionInfo` array: per row the user id, the <!-- personal-data-ok: a SystemConfiguration key name, not a home path -->
 audit session id, the short account name, and whether the session is on the console and the login is
-done. A row that is missing a key or has a key of the wrong type, a read that did not complete and an
-array over 256 rows each make the list **unknown**, never an empty list; an unknown list reaches
-nobody (`not_reachable`, fail closed). From a usable list:
+done. A row that is missing a key or has a key of the wrong type, an account name in **any** row that is
+empty, over 256 bytes or not printable text (whether or not that session is on the console), a read
+that did not complete and an array over 256 rows each make the list **unknown**, never an empty list;
+an unknown list reaches nobody (`not_reachable`, fail closed). From a usable list:
 
-1. a session is a **target** only when it is on the console, its login is done, its user id is not
-   0 and its account name is printable text of at most 256 bytes. The login window, a session in the
-   background under fast user switching and root are not targets, so one signed-in console user is
-   the one target;
+1. a session is a **target** only when it is on the console, its login is done and its user id is not
+   0. The login window, a session in the background under fast user switching and root are not
+   targets, so one signed-in console user is the one target;
 2. the bridge's **session id** is the audit session id, and the account's identity in portable code is
    one string, the account key `uid:<decimal>` (the stored survey record keeps its JSON key `user_sid`;
    its value on macOS is the account key). `session_user` is the short account name, compared without
    regard to ASCII case, and reaches no other key. The `user|` row of a stored result is the short
    name and the `session|` row the audit session id;
 3. a user id seen in two audit sessions is one survey member, asked once;
-4. more than 32 target rows answer `status|error|too many sessions (limit 32)`, as on Windows.
+4. more than 32 on-console rows answer `status|error|too many sessions (limit 32)`, as on Windows.
 
 The five-minute relist that starts a waiting survey member is the only way a user who signs in later
 is reached: there is no session-change notification on macOS, so a survey for a user who is not signed
