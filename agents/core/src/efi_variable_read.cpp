@@ -59,7 +59,8 @@ constexpr std::size_t kAttributeBytes = 4;
 [[nodiscard]] EfiVariableRead judge(EfiOsFacts&& f) {
     EfiVariableRead out;
     if (!f.opened) {
-        out.variable = detail::classify_open_failure(f.open_errno, f.efi_dir_exists, f.efivars_is_efivarfs);
+        out.variable = detail::classify_open_failure(f.open_errno, f.efi_dir_exists, f.efivars_is_efivarfs,
+                                                     f.firmware_is_sysfs);
         return out;
     }
     if (!is_efivarfs(f.fs_type)) {
@@ -83,8 +84,11 @@ constexpr std::size_t kAttributeBytes = 4;
 
 #if defined(__linux__)
 
+constexpr const char* kFirmwareDir = "/sys/firmware";
 constexpr const char* kEfiDir = "/sys/firmware/efi";
 constexpr const char* kEfivarsDir = "/sys/firmware/efi/efivars";
+/// SYSFS_MAGIC (linux/magic.h): the filesystem /sys/firmware is when the kernel's own firmware tree is visible.
+constexpr std::uint32_t kSysfsMagic = 0x62656572;
 
 /// The real calls. A function writes through its out-parameter only when it succeeds.
 const EfiSyscalls kRealSyscalls{
@@ -126,11 +130,13 @@ const EfiSyscalls kRealSyscalls{
     const ScopedFd fd{raw}; // the statement after the open: nothing below closes it by hand
     if (!fd) {
         f.open_errno = errno; // ScopedFd's constructor makes no call: this is the open's errno, taken before any probe
-        if (f.open_errno == ENOENT) { // the only errno the two probes matter for (classify_open_failure)
+        if (f.open_errno == ENOENT) { // the only errno the probes matter for (classify_open_failure)
             std::uint32_t magic = 0;
             f.efi_dir_exists = sys.fs_type_of_path(kEfiDir, &magic) == 0;
             f.efivars_is_efivarfs =
                 f.efi_dir_exists && sys.fs_type_of_path(kEfivarsDir, &magic) == 0 && is_efivarfs(magic);
+            f.firmware_is_sysfs =
+                !f.efi_dir_exists && sys.fs_type_of_path(kFirmwareDir, &magic) == 0 && magic == kSysfsMagic;
         }
         return f;
     }

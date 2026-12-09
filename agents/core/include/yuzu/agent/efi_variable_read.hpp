@@ -20,7 +20,7 @@
  * Rejected are four causes, not one timeout: ADR-3008 D4). `variable` and `data` mean something only when `status`
  * is Completed; a call that did not complete carries `variable` failed and no data, never an empty ok.
  *
- * WHAT IS ANSWERED. A failed open is classified by detail::classify_open_failure from the open's errno and two
+ * WHAT IS ANSWERED. A failed open is classified by detail::classify_open_failure from the open's errno and three
  * probes. A descriptor is judged before it is read: fstatfs must report efivarfs (a bind mount, a container's /sys or
  * another filesystem answering at that path is `surface_unavailable`) and fstat must report a regular file. The read
  * is one whole-variable read into a buffer capped at kMaxEfiVariableBytes of data (plus the four attribute octets
@@ -31,11 +31,11 @@
  *
  * `variable`, when status is Completed:
  *   ok                  the whole variable, attribute octets removed (it may be empty)
- *   absent              no firmware interface, or no such variable
+ *   absent              no firmware interface (no `efi` directory under a sysfs /sys/firmware), or no such variable
  *   permission_denied   the open was refused (EACCES, EPERM)
- *   surface_unavailable UEFI firmware whose variables this process cannot read as efivarfs: the efivars directory is
- *                       not an efivarfs mount (a container, an unmounted one), or the descriptor is on another
- *                       filesystem
+ *   surface_unavailable variables this process cannot read as efivarfs: the efivars directory is not an efivarfs
+ *                       mount (a container, an unmounted one), /sys/firmware is not sysfs (a container runtime that
+ *                       masks it) or cannot be examined, or the descriptor is on another filesystem
  *   too_large           more than kMaxEfiVariableBytes of data
  *   failed              any other failure of the open, a descriptor that is not a regular file, a failed read, or a
  *                       file too short to hold the attribute octets
@@ -100,21 +100,25 @@ namespace detail {
     return {};
 }
 
-/// What a FAILED open means for the variable, from the open's errno (captured before any probe) and two probes that
-/// matter for ENOENT only: whether /sys/firmware/efi exists, and whether /sys/firmware/efi/efivars is mounted as
-/// efivarfs (a failed statfs counts as not mounted). EACCES and EPERM are permission_denied. ENOENT with no firmware
-/// directory is absent (the firmware is not UEFI as this process sees it). ENOENT with the directory present and
-/// efivars not an efivarfs mount is surface_unavailable, never absent: UEFI firmware whose variables this process
-/// cannot see is not "no such variable" (the defect platform_security_linux.cpp records). ENOENT on a mounted
-/// efivarfs is absent: that variable is not set. Any other errno is failed.
-/// RESIDUAL: a process whose /sys has no firmware/efi directory at all (a container that does not mount it) reads
-/// absent on UEFI firmware too, and nothing inside that namespace can tell the two apart.
+/// What a FAILED open means for the variable, from the open's errno (captured before any probe) and three probes
+/// that matter for ENOENT only: whether /sys/firmware/efi exists, whether /sys/firmware/efi/efivars is mounted as
+/// efivarfs, and whether /sys/firmware is sysfs (a failed statfs counts as no for each). EACCES and EPERM are
+/// permission_denied. ENOENT with the efi directory present is absent when efivars is an efivarfs mount (that
+/// variable is not set) and surface_unavailable when it is not: variables this process cannot see are not "no such
+/// variable" (the defect platform_security_linux.cpp records). ENOENT with no efi directory is absent when
+/// /sys/firmware is sysfs (the kernel shows no efi interface: no UEFI firmware as this process sees it) and
+/// surface_unavailable when it is not or cannot be examined (a container runtime that masks /sys/firmware with its
+/// own filesystem). Any other errno is failed.
+/// RESIDUAL: `absent` takes the kernel's word: a sysfs /sys/firmware with no `efi` directory.
 [[nodiscard]] constexpr EfiVariableStatus classify_open_failure(int open_errno, bool efi_dir_exists,
-                                                                bool efivars_is_efivarfs) noexcept {
+                                                                bool efivars_is_efivarfs,
+                                                                bool firmware_is_sysfs) noexcept {
     if (open_errno == EACCES || open_errno == EPERM)
         return EfiVariableStatus::permission_denied;
-    if (open_errno == ENOENT)
-        return !efi_dir_exists || efivars_is_efivarfs ? EfiVariableStatus::absent : EfiVariableStatus::surface_unavailable;
+    if (open_errno == ENOENT) {
+        const bool kernel_says_absent = efi_dir_exists ? efivars_is_efivarfs : firmware_is_sysfs;
+        return kernel_says_absent ? EfiVariableStatus::absent : EfiVariableStatus::surface_unavailable;
+    }
     return EfiVariableStatus::failed;
 }
 
@@ -126,6 +130,7 @@ struct EfiOsFacts {
     int open_errno = 0;               ///< not opened: the open's errno, taken before any probe (0: none given)
     bool efi_dir_exists = false;      ///< not opened with ENOENT: /sys/firmware/efi exists
     bool efivars_is_efivarfs = false; ///< ... and efivars is an efivarfs mount (a failed statfs: not mounted)
+    bool firmware_is_sysfs = false;   ///< ... with no efi directory: /sys/firmware is sysfs (a failed statfs: not sysfs)
     std::uint32_t fs_type = 0;        ///< opened: the filesystem magic of the descriptor (0: not answered)
     std::uint32_t mode = 0;           ///< opened: st_mode of the descriptor (0: not answered)
     bool read_failed = false;         ///< opened: a read failed

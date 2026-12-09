@@ -28,10 +28,11 @@
  *  - the cap (`> kMaxEfiVariableBytes`) and the buffer one octet past it: "the cap" (both the verdict and how many
  *    octets the worker asks for).
  *  - the attribute octets being dropped: "an ok answer".
- *  - classify_open_failure: its five cases, one per row. Deleting the `!efi_dir_exists` probe fails "ENOENT with no
- *    efi directory is absent"; deleting the `efivars_is_efivarfs` probe fails "ENOENT on a mounted efivarfs is
- *    absent" and "efi directory present and efivars not mounted is surface_unavailable, never absent".
- *  - read_os's two probes (the directory, then the mount's magic): "the open's failures".
+ *  - classify_open_failure: its ENOENT rows, one per combination of the three probes. Deleting the
+ *    `firmware_is_sysfs` probe fails "ENOENT with no efi directory under a sysfs /sys/firmware is absent" and "... masked
+ *    or unanswered is surface_unavailable, never absent"; deleting the `efivars_is_efivarfs` probe fails "ENOENT on a mounted efivarfs is absent" and "efi directory present and
+ *    efivars not mounted is surface_unavailable, never absent".
+ *  - read_os's three probes (the efi directory, the mount's magic, the magic of /sys/firmware): "the open's failures".
  *  - a failed open or read being `failed`, and a default value failing closed: "failures", "the open's failures".
  *  - the driver's BoundedStatus reaching `status` unchanged, never folded into one timeout: "a spent deadline is
  *    TimedOut", "is Busy" and "a call behind it is Abandoned". Rejected (the outstanding-call ceiling, or a thread
@@ -172,6 +173,8 @@ struct FakeOs {
     bool efi_dir = false;         // /sys/firmware/efi exists
     bool vars_dir = true;         // statfs of the efivars directory answers (with efi_dir)
     std::uint32_t vars_dir_type = kEfivarfs;
+    bool firmware_dir = true;     // statfs of /sys/firmware answers
+    std::uint32_t firmware_dir_type = kSysfs; // ... with this filesystem (kTmpfs: a runtime's mask over it)
     // what the worker did
     std::string path;             // the open's path and flags, as last given
     int flags = 0;
@@ -194,6 +197,8 @@ struct FakeOs {
         efi_dir = false;
         vars_dir = true;
         vars_dir_type = kEfivarfs;
+        firmware_dir = true;
+        firmware_dir_type = kSysfs;
         path.clear();
         flags = 0;
         pos = 0;
@@ -275,6 +280,10 @@ int fake_fs_type_of_path(const char* path, std::uint32_t* magic) {
     }
     if (g_os.efi_dir && g_os.vars_dir && p == "/sys/firmware/efi/efivars") {
         *magic = g_os.vars_dir_type;
+        return 0;
+    }
+    if (g_os.firmware_dir && p == "/sys/firmware") {
+        *magic = g_os.firmware_dir_type;
         return 0;
     }
     errno = ENOENT;
@@ -380,44 +389,59 @@ TEST_CASE("efi variable read: a variable shorter than its four-byte attribute pr
     CHECK(answer(f).variable == EfiVariableStatus::failed);
 }
 
-// The classifier of a failed open, called directly, one case per row. The probes are the two booleans: deleting
-// either from the ENOENT branch fails a case named here.
-static_assert(agent::detail::classify_open_failure(ENOENT, true, false) == EfiVariableStatus::surface_unavailable,
+// The classifier of a failed open, called directly, one case per row. The probes are the three booleans, in the
+// order dir, efivars, sysfs: deleting any from the ENOENT branch fails a case named here.
+static_assert(agent::detail::classify_open_failure(ENOENT, true, false, false) == EfiVariableStatus::surface_unavailable,
               "the classifier is constexpr");
 
-TEST_CASE("classify_open_failure: ENOENT with no efi directory is absent", "[efi][efi_variable_read]") {
+TEST_CASE("classify_open_failure: ENOENT with no efi directory under a sysfs /sys/firmware is absent",
+          "[efi][efi_variable_read]") {
     using agent::detail::classify_open_failure;
-    CHECK(classify_open_failure(ENOENT, false, false) == EfiVariableStatus::absent); // not UEFI as this process sees it
-    CHECK(classify_open_failure(ENOENT, false, true) == EfiVariableStatus::absent);  // no directory: the mount means nothing
+    CHECK(classify_open_failure(ENOENT, false, false, true) == EfiVariableStatus::absent); // the kernel shows no efi
+    CHECK(classify_open_failure(ENOENT, false, true, true) == EfiVariableStatus::absent);  // no directory: the mount means nothing
+}
+
+TEST_CASE("classify_open_failure: ENOENT with no efi directory under a /sys/firmware that is masked or unanswered is "
+          "surface_unavailable, never absent",
+          "[efi][efi_variable_read]") {
+    using agent::detail::classify_open_failure;
+    CHECK(classify_open_failure(ENOENT, false, false, false) == EfiVariableStatus::surface_unavailable);
+    CHECK(classify_open_failure(ENOENT, false, true, false) == EfiVariableStatus::surface_unavailable);
 }
 
 TEST_CASE("efi directory present and efivars not mounted is surface_unavailable, never absent",
           "[efi][efi_variable_read]") {
-    CHECK(agent::detail::classify_open_failure(ENOENT, true, false) == EfiVariableStatus::surface_unavailable);
+    using agent::detail::classify_open_failure;
+    CHECK(classify_open_failure(ENOENT, true, false, false) == EfiVariableStatus::surface_unavailable);
+    CHECK(classify_open_failure(ENOENT, true, false, true) == EfiVariableStatus::surface_unavailable); // sysfs does not matter
 }
 
 TEST_CASE("classify_open_failure: ENOENT on a mounted efivarfs is absent", "[efi][efi_variable_read]") {
-    CHECK(agent::detail::classify_open_failure(ENOENT, true, true) == EfiVariableStatus::absent); // that variable is not set
+    using agent::detail::classify_open_failure;
+    CHECK(classify_open_failure(ENOENT, true, true, false) == EfiVariableStatus::absent); // that variable is not set
+    CHECK(classify_open_failure(ENOENT, true, true, true) == EfiVariableStatus::absent);
 }
 
 TEST_CASE("classify_open_failure: EACCES and EPERM are permission_denied, whatever the probes say", "[efi][efi_variable_read]") {
     using agent::detail::classify_open_failure;
     for (const int err : {EACCES, EPERM})
         for (const bool dir : {false, true})
-            for (const bool mounted : {false, true}) {
-                INFO("errno " << err << " dir " << dir << " mounted " << mounted);
-                CHECK(classify_open_failure(err, dir, mounted) == EfiVariableStatus::permission_denied);
-            }
+            for (const bool mounted : {false, true})
+                for (const bool sysfs : {false, true}) {
+                    INFO("errno " << err << " dir " << dir << " mounted " << mounted << " sysfs " << sysfs);
+                    CHECK(classify_open_failure(err, dir, mounted, sysfs) == EfiVariableStatus::permission_denied);
+                }
 }
 
 TEST_CASE("classify_open_failure: any other errno is failed, whatever the probes say", "[efi][efi_variable_read]") {
     using agent::detail::classify_open_failure;
     for (const int err : {EIO, ELOOP, EMFILE, 0})
         for (const bool dir : {false, true})
-            for (const bool mounted : {false, true}) {
-                INFO("errno " << err << " dir " << dir << " mounted " << mounted);
-                CHECK(classify_open_failure(err, dir, mounted) == EfiVariableStatus::failed);
-            }
+            for (const bool mounted : {false, true})
+                for (const bool sysfs : {false, true}) {
+                    INFO("errno " << err << " dir " << dir << " mounted " << mounted << " sysfs " << sysfs);
+                    CHECK(classify_open_failure(err, dir, mounted, sysfs) == EfiVariableStatus::failed);
+                }
 }
 
 TEST_CASE("efi variable read: a failed open reaches the verdict through the classifier", "[efi][efi_variable_read]") {
@@ -426,8 +450,11 @@ TEST_CASE("efi variable read: a failed open reaches the verdict through the clas
     CHECK(answer(f).variable == EfiVariableStatus::failed);
 
     f.open_errno = ENOENT;
-    CHECK(answer(f).variable == EfiVariableStatus::absent); // no /sys/firmware/efi at all
+    CHECK(answer(f).variable == EfiVariableStatus::surface_unavailable); // /sys/firmware not seen to be sysfs
+    f.firmware_is_sysfs = true;
+    CHECK(answer(f).variable == EfiVariableStatus::absent); // a sysfs /sys/firmware with no efi directory
     f.efi_dir_exists = true;
+    f.firmware_is_sysfs = false;
     CHECK(answer(f).variable == EfiVariableStatus::surface_unavailable);
     f.efivars_is_efivarfs = true;
     CHECK(answer(f).variable == EfiVariableStatus::absent);
@@ -452,6 +479,7 @@ TEST_CASE("efi variable read: each EfiVariableStatus arrives unchanged in the an
     };
     Facts absent;
     absent.open_errno = ENOENT;
+    absent.firmware_is_sysfs = true;
     Facts denied;
     denied.open_errno = EACCES;
     Facts unavailable;
@@ -684,9 +712,15 @@ TEST_CASE("efi variable read (OS calls): the open's failures", "[efi][efi_variab
         bool vars_dir;
         std::uint32_t vars_dir_type;
         EfiVariableStatus want;
+        bool firmware_dir = true;                 // /sys/firmware answers to statfs
+        std::uint32_t firmware_dir_type = kSysfs; // ... as this filesystem
     };
     const Failure failures[] = {
         {"no firmware interface", ENOENT, false, false, 0, EfiVariableStatus::absent},
+        {"no firmware interface: /sys/firmware is another filesystem", ENOENT, false, false, 0,
+         EfiVariableStatus::surface_unavailable, true, kTmpfs},
+        {"no firmware interface: /sys/firmware did not answer", ENOENT, false, false, 0,
+         EfiVariableStatus::surface_unavailable, false, 0},
         {"efivarfs without the variable", ENOENT, true, true, kEfivarfs, EfiVariableStatus::absent},
         {"efivars is another filesystem", ENOENT, true, true, kTmpfs, EfiVariableStatus::surface_unavailable},
         {"efivars did not answer", ENOENT, true, false, 0, EfiVariableStatus::surface_unavailable},
@@ -704,6 +738,8 @@ TEST_CASE("efi variable read (OS calls): the open's failures", "[efi][efi_variab
         g_os.efi_dir = failure.efi_dir;
         g_os.vars_dir = failure.vars_dir;
         g_os.vars_dir_type = failure.vars_dir_type;
+        g_os.firmware_dir = failure.firmware_dir;
+        g_os.firmware_dir_type = failure.firmware_dir_type;
         const auto r = agent::read_efi_variable(EfiVar::mok_list, kPatient);
         CHECK(r.status == BoundedStatus::Completed);
         CHECK(r.variable == failure.want);

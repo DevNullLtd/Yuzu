@@ -31,7 +31,8 @@
 //   ok, more than kMaxSigListCerts certificates         partial, `walk_budget`; the first kMaxSigListCerts are kept
 //   absent                                              no row and no gap
 //   permission_denied                                   inaccessible, `permission_denied`
-//   surface_unavailable (efivars is not efivarfs)       inaccessible, `not_readable`
+//   surface_unavailable (efivars is not efivarfs, or /sys/firmware is not sysfs or cannot be examined)
+//                                                       inaccessible, `not_readable`
 //   failed                                              inaccessible, `read_failed`
 //   too_large (over the read's cap)                     partial, `walk_budget`; no row of that variable
 //   unsupported (a read this OS does not have)          unsupported, `not_supported_here`
