@@ -41,8 +41,9 @@
 // less, so the bytes delivered never pass the bound; a file longer than its cap is dropped unread and charged that cap.
 // Every listing is asked for kListCap names; a cut listing is a gap. At most
 // kMaxLayersPerStore roots are kept, the lowest keys of what the bounds let the walk collect. Reaching a bound keeps
-// the roots resolved from complete metadata. `stop` is asked before every call; a true answer ends the resolve with
-// `interrupted` and no root, because a cut resolve is retried whole and never used in part.
+// the roots resolved from complete metadata. `stop` is asked before every call, and a read it cuts (ReadState::stopped)
+// ends the resolve the same way: a true answer ends it with `interrupted` and no root and notes no reason, because a cut
+// resolve is retried whole and never used in part.
 //
 // SECRETS. The metadata buffers are wiped when each read is done (cd::WipeOnExit). The image configuration is read
 // through a SAX handler that keeps `rootfs.diff_ids` only, so no environment value is built into a document;
@@ -78,7 +79,8 @@ inline constexpr std::size_t kListCap = 4'096;                           ///< na
 inline constexpr int kMaxJsonDepth = 16;
 inline constexpr std::size_t kMaxNameBytes = 256;
 
-enum class ReadState { ok, absent, permission_denied, failed };
+/// `stopped`: the action's stop (or the resolve's time budget) cut the read; only `read_small` answers it.
+enum class ReadState { ok, absent, permission_denied, failed, stopped };
 
 /// A whole small regular file. `owner` and `links` are the stamp of the read that delivered `bytes`; an unknown value
 /// is nullopt. `over`: the file is longer than the cap it was asked for, and no byte of it is delivered.
@@ -320,7 +322,7 @@ public:
             return answer("complete", "absent");
         if (probe.state == ReadState::permission_denied)
             return answer("inaccessible", "permission_denied");
-        if (probe.state != ReadState::ok)
+        if (probe.state != ReadState::ok) // a listing is never cut by the stop: `stopped` is not answered by list_dir
             return answer("partial", "read_failed");
         if (!root_owned(probe.owner))
             return answer("inaccessible", "owner_or_link_refused");
@@ -346,7 +348,8 @@ private:
         case ReadState::ok: break;
         case ReadState::absent: return answer("partial", "format_unsupported"); // not a store of this driver
         case ReadState::permission_denied: return answer("partial", "permission_denied");
-        case ReadState::failed: return answer("partial", "read_failed");
+        case ReadState::failed:
+        case ReadState::stopped: return answer("partial", "read_failed");
         }
         if (!root_owned(dir.owner))
             return answer("inaccessible", "owner_or_link_refused");
@@ -426,6 +429,9 @@ private:
             return Got::absent;
         case ReadState::permission_denied: note("permission_denied"); return Got::unusable;
         case ReadState::failed: note("read_failed"); return Got::unusable;
+        case ReadState::stopped: // the stop cut the read: the resolve is interrupted, and no reason is noted for it
+            interrupted_ = true;
+            return Got::unusable;
         }
         return Got::unusable;
     }
@@ -475,7 +481,8 @@ private:
                 note("format_unsupported");
             return std::nullopt;
         case ReadState::permission_denied: note("permission_denied"); return std::nullopt;
-        case ReadState::failed: note("read_failed"); return std::nullopt;
+        case ReadState::failed:
+        case ReadState::stopped: note("read_failed"); return std::nullopt;
         }
         return std::nullopt;
     }

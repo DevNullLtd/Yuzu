@@ -492,6 +492,32 @@ bool has_reason(const cl::Layers& l, std::string_view reason) {
     return false;
 }
 
+TEST_CASE("a read the stop cut ends the resolve as interrupted and notes no read_failed [stop]",
+          "[certificates][container_layers]") {
+    const std::string docker_base = std::string{kDocker} + "/image/overlay2";
+    for (const std::string& cut : {docker_base + "/repositories.json", docker_base + "/imagedb/content/sha256/" + kImgA,
+                                   docker_base + "/layerdb/sha256/" + kChainA + "/diff",
+                                   docker_base + "/layerdb/mounts/" + kContainer + "/mount-id"}) {
+        INFO(cut);
+        FakeFs f = docker_fixture();
+        f.read_state[cut] = cl::ReadState::stopped;
+        const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(out.interrupted);
+        CHECK(out.roots.empty()); // a cut resolve is resolved again, never used in part
+        CHECK_FALSE(has_reason(out, "read_failed"));
+        CHECK(out.more.empty());
+        CHECK(f.reads.back() == cut); // nothing is asked after the cut read
+    }
+    FakeFs s = storage_fixture();
+    const std::string layers = std::string{kStorage} + "/overlay-layers/layers.json";
+    s.read_state[layers] = cl::ReadState::stopped;
+    const auto out = cl::resolve_layers(s.fs(), kStorage, cl::StoreKind::containers_storage);
+    CHECK(out.interrupted);
+    CHECK(out.roots.empty());
+    CHECK_FALSE(has_reason(out, "read_failed"));
+    CHECK(s.reads.back() == layers);
+}
+
 TEST_CASE("layer count over the bound is partial|walk_budget with the lowest keys [bound]",
           "[certificates][container_layers]") {
     static_assert(cl::kMaxLayersPerStore == 1'024);

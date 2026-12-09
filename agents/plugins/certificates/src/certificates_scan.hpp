@@ -1128,7 +1128,8 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
                         : read.status == cd::rd::ReadStatus::permission_denied ? layers::ReadState::permission_denied
                                                                                 : layers::ReadState::failed;
             break;
-        default: break; // a stop or the deadline: the header reads it as a failed read, or as its own stop
+        case cd::rd::ReadStop::stopped:
+        case cd::rd::ReadStop::budget_time: out.state = layers::ReadState::stopped; break; // cut: the header ends the resolve
         }
         return out;
     };

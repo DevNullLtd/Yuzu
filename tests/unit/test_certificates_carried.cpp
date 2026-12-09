@@ -68,6 +68,7 @@
 namespace cd = yuzu::certificates_discover;
 namespace cw = yuzu::certificates_walk;
 namespace keystore = yuzu::certificates_keystore;
+namespace layers = yuzu::certificates_layers;
 namespace scan = yuzu::certificates_scan;
 namespace sc = yuzu::shared::cert;
 namespace corpus = yuzu::test::certcorpus;
@@ -1949,6 +1950,23 @@ TEST_CASE("carried layers: a cut resolve is an interrupted chunk at the same pos
     CHECK(cut_again.end_position == position);
     CHECK(cut_again.items.empty());
     CHECK(tree.listings == 1);
+}
+
+TEST_CASE("carried layers: a metadata read the stop cuts is delivered as stopped, never as a failed read",
+          "[certificates_carried][layers]") {
+    Tree tree;
+    as_root(tree);
+    const std::string file = "/var/lib/docker/image/overlay2/repositories.json";
+    tree.files[file] = "{\"Repositories\":{}}";
+    const auto read = [&](bool stop_now) {
+        const layers::StoreFs fs = scan::layer_store_fs(tree.leg(), [stop_now] { return stop_now; });
+        return fs.read_small(file, layers::kMaxReadBytes);
+    };
+    CHECK(read(true).state == layers::ReadState::stopped);
+    const layers::ReadSmall whole = read(false); // the control: the same read, not cut
+    CHECK(whole.state == layers::ReadState::ok);
+    CHECK_FALSE(whole.over);
+    CHECK(whole.bytes == tree.files[file]);
 }
 
 TEST_CASE("carried layers: a resolve that spends its time budget moves nowhere, and the engine says so",
