@@ -27,6 +27,7 @@
  *    kty oct or an unknown kty fails "kty oct and an unknown kty skip that entry only".
  *  - bounded_text: "jwk occurrence identifiers" (the C1 control, non-ASCII and over-bound cases).
  *  - Preflight::element, the `kMaxKeys` count: "jwk counts the keys as they are read" and "hostile input".
+ *  - Preflight::element, the `kMaxValues` count: "jwk counts every value as it is read".
  *  - Preflight::open, the `kMaxDepth` test: "jwk hostile input" (nesting) and "jwk bounds nesting at 16 levels".
  *  - the scan running before the document is built (parse_bounded calling preflight first): the unfinished-value
  *    cases of "jwk refuses a private member by name, before its value is read" read `malformed`, not
@@ -792,6 +793,49 @@ TEST_CASE("jwk counts the keys as they are read", "[cert][jwk]") {
         CHECK_FALSE(r.ok);
         CHECK_FALSE(r.private_seen);
         CHECK(empty_result(r));
+    }
+}
+
+TEST_CASE("jwk counts every value as it is read", "[cert][jwk]") {
+    using jwk::detail::Refusal;
+    // {"keys":[<ed key>],"pad":[0,0,...]} holds six values before the zeros: the keys array, the key object with its
+    // three members, and the pad array
+    constexpr std::size_t kFixed = 6;
+    const auto zeros = [](std::size_t n) {
+        std::string out;
+        for (std::size_t i = 0; i < n; ++i)
+            out += i ? ",0" : "0";
+        return out;
+    };
+    const auto file = [&](std::size_t values) {
+        return "{\"keys\":[" + ed_key() + "],\"pad\":[" + zeros(values - kFixed) + "]}";
+    };
+    SECTION("kMaxValues values are read, one more refuses the file") {
+        CHECK(jwk::detail::preflight(file(jwk::kMaxValues)) == Refusal::none);
+        const auto at_bound = jwk::parse_jwk_file(file(jwk::kMaxValues));
+        CHECK(at_bound.ok);
+        CHECK(at_bound.keys.size() == 1);
+        const std::string over = file(jwk::kMaxValues + 1);
+        CHECK(jwk::detail::preflight(over) == Refusal::too_large);
+        const auto refused = jwk::parse_jwk_file(over);
+        CHECK_FALSE(refused.ok);
+        CHECK_FALSE(refused.private_seen);
+        CHECK(empty_result(refused));
+    }
+    SECTION("the scan stops at the value over the count: a syntax error after it is never reached") {
+        const std::string head = "{\"keys\":[" + ed_key() + "],\"pad\":[";
+        CHECK(jwk::detail::preflight(head + zeros(jwk::kMaxValues - kFixed + 1) + ",!") == Refusal::too_large);
+        CHECK(jwk::detail::preflight(head + zeros(jwk::kMaxValues - kFixed) + ",!") == Refusal::malformed);
+    }
+    SECTION("a value of any type counts") {
+        const std::string head = "{\"pad\":[";
+        for (const std::string_view each : {"null", "true", "1.5", "\"s\"", "[]", "{}"}) {
+            std::string body;
+            for (std::size_t i = 0; i <= jwk::kMaxValues; ++i) // one more than the bound, the pad array itself counted
+                body += (i ? "," : "") + std::string(each);
+            INFO(each);
+            CHECK(jwk::detail::preflight(head + body + "]}") == Refusal::too_large);
+        }
     }
 }
 

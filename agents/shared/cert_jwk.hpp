@@ -24,16 +24,17 @@
  * decoded, as certificate DER for the X.509 path, in the `x5c` of its own key.
  *
  * BOUNDS. The same scan bounds the text before anything is built: its size (kMaxFileBytes), its nesting
- * (kMaxDepth levels) and the entries of each `keys` member of the file's own object (kMaxKeys, counted as they
- * are read, so the scan stops at the first over-count and builds nothing of the rest). Past the scan a
- * document of at most kMaxFileBytes is built; the members of a file other than `keys` are bounded by that
- * size only. A file that breaks a bound of the file (not an object, bad JSON, too deep, too large, a `keys`
- * that is not an array or holds too many entries) is not ok and yields nothing. A key member is bounded at
- * kMaxMemberChars and an `x5c` entry at kMaxObjectBytes decoded. An entry of kty `oct` or of an unknown kty is no
- * public key this build reads: it yields no key and leaves the rest of the file as it is. An entry that is not an
- * object or names no kty, an RSA, EC or OKP entry with a missing or malformed member, and an `x5c` that is not an
- * array or holds an entry that is malformed or over its bound, are left out and set `dropped`: the keys and
- * certificates that did read are still yielded, and the caller reports the file as partial.
+ * (kMaxDepth levels), the values it holds (kMaxValues, every scalar, array and object counted) and the entries of
+ * each `keys` member of the file's own object (kMaxKeys, both counted as they are read, so the scan stops at the
+ * first over-count and builds nothing of the rest). Past the scan a document of at most kMaxFileBytes and
+ * kMaxValues values is built, so the memory it takes is bounded by those two; the members of a file other than
+ * `keys` are bounded by them only. A file that breaks a bound of the file (not an object, bad JSON, too deep, too
+ * large, too many values, a `keys` that is not an array or holds too many entries) is not ok and yields nothing. A
+ * key member is bounded at kMaxMemberChars and an `x5c` entry at kMaxObjectBytes decoded. An entry of kty `oct` or
+ * of an unknown kty is no public key this build reads: it yields no key and leaves the rest of the file as it is.
+ * An entry that is not an object or names no kty, an RSA, EC or OKP entry with a missing or malformed member, and an
+ * `x5c` that is not an array or holds an entry that is malformed or over its bound, are left out and set `dropped`:
+ * the keys and certificates that did read are still yielded, and the caller reports the file as partial.
  *
  * Nothing here verifies a signature or a certificate chain, and no exception leaves either function.
  */
@@ -63,6 +64,9 @@ inline constexpr std::size_t kMaxFileBytes = kSliceBytes;
 inline constexpr std::size_t kMaxDepth = 16;
 /// The most entries one `keys` member of a JWKS holds.
 inline constexpr std::size_t kMaxKeys = 1024;
+/// The most values (scalars, arrays and objects) one file holds: kMaxKeys keys of 64 values each. A document is built
+/// as a tree whose size follows the count of its values, not the length of its text.
+inline constexpr std::size_t kMaxValues = 65'536;
 /// The longest base64url member of a key, in characters (an RSA modulus of 32 Kibit is 5,462).
 inline constexpr std::size_t kMaxMemberChars = 8192;
 
@@ -131,10 +135,11 @@ enum class Refusal { none, private_member, too_large, too_deep, too_many_keys, r
 
 /// One SAX pass over the text that decides, from structure and member NAMES, everything that must be known
 /// before a value is built: that the file is one object nested at most kMaxDepth levels, that no member is
-/// named like a private one (at any depth), that no object repeats a member name, and that no `keys` member of the
-/// file's own object holds more than kMaxKeys entries. It stops at the first breach: at a private member's name,
-/// before the lexer reads its value; at a repeated name, before its value; at entry kMaxKeys + 1, before the next
-/// one. It keeps no value: the frames of the open containers, each with the names its object has seen.
+/// named like a private one (at any depth), that no object repeats a member name, that no `keys` member of the
+/// file's own object holds more than kMaxKeys entries and that the file holds at most kMaxValues values. It stops at
+/// the first breach: at a private member's name, before the lexer reads its value; at a repeated name, before its
+/// value; at entry kMaxKeys + 1 or value kMaxValues + 1, before the next one. It keeps no value: the frames of the
+/// open containers, each with the names its object has seen.
 class Preflight final : public nlohmann::json_sax<json> {
   public:
     Refusal refusal{Refusal::none};
@@ -176,10 +181,13 @@ class Preflight final : public nlohmann::json_sax<json> {
         return false;
     }
 
-    // a value: the file's own value must be an object, and an entry of a `keys` array counts against kMaxKeys
+    // a value: the file's own value must be an object, every value below it counts against kMaxValues, and an entry
+    // of a `keys` array counts against kMaxKeys
     bool element() {
         if (depth_ == 0)
             return stop(Refusal::malformed);
+        if (++values_ > kMaxValues)
+            return stop(Refusal::too_large);
         Frame& top = stack_[depth_ - 1];
         if (top.keys && ++top.elements > kMaxKeys)
             return stop(Refusal::too_many_keys);
@@ -205,6 +213,7 @@ class Preflight final : public nlohmann::json_sax<json> {
 
     std::array<Frame, kMaxDepth> stack_{};
     std::size_t depth_{0};
+    std::size_t values_{0};
     bool key_is_keys_{false};
 };
 
