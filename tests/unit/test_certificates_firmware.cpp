@@ -496,7 +496,7 @@ TEST_CASE("firmware sources: a repeat under one owner whose first copy is remove
     const cd::Chunk whole = read(boot);
     REQUIRE(whole.items.size() == 3);
 
-    // the first A is removed: the variable is B, A, and the second A is now A#0, which the position does not name
+    // the first A is removed: the variable is B, A, and the second A sits at A#0, which the position does not name
     fake.set(EfiVar::db, ok(x509_variable({8, 7})));
     const cd::Chunk now = read(boot);
     REQUIRE(now.items.size() == 2);
