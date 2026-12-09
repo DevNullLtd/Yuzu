@@ -1186,6 +1186,19 @@ TEST_CASE("carried jwk: a public JWKS yields jwk objects whose id is the thumbpr
     CHECK(any_row_has(rows, "|jwk.kid|text|ec-1|"));
 }
 
+TEST_CASE("carried jwk: a kid over the property bound is a `-` row with its length, and the source is partial prop_over_bound",
+          "[certificates_carried][jwk]") {
+    const std::size_t n = yuzu::shared::cert::kMaxPropBytes + 1;
+    const std::string marker = "OVERBOUNDKIDMARKER";
+    Tree tree;
+    tree.files["/r/keys.jwks"] = jwks_of({ec_jwk("," + member("kid", marker + std::string(n, 'k')))});
+    const std::vector<std::string> rows = scan_rows(tree);
+    CHECK(any_row_has(rows, "|jwk.kid|text|-|" + std::to_string(n + marker.size())));
+    CHECK(any_row_has(rows, "prop_over_bound:jwk.kid"));
+    CHECK(coverage_row_has(rows, "|partial|prop_over_bound|"));
+    CHECK_FALSE(any_row_has(rows, marker)); // no byte of the value is in any row
+}
+
 TEST_CASE("carried jwk: two keys with one thumbprint are two occurrences, each with its own kid and certificate",
           "[certificates_carried][jwk]") {
     Tree tree;

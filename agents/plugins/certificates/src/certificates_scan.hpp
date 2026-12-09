@@ -431,11 +431,15 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
         o.kind = shc::Kind::jwk;
         o.offset.reset();
         o.index = index++;
-        for (const auto& [name, value] : {std::pair{kJwkKidKey, std::string_view(key.kid)},
-                                          std::pair{kJwkUseKey, std::string_view(key.use)},
-                                          std::pair{kJwkAlgKey, std::string_view(key.alg)}})
-            if (!value.empty())
+        const auto add = [&o](std::string_view name, std::string_view value, std::size_t over) {
+            if (over != 0) // over the bound: the row says so and carries no byte (ADR-3010 D7)
+                o.props.push_back({std::string(name), shc::FieldType::text, {}, over, true});
+            else if (!value.empty())
                 o.props.push_back(keystore::text_prop(std::string(name), value));
+        };
+        add(kJwkKidKey, key.kid, key.kid_over);
+        add(kJwkUseKey, key.use, key.use_over);
+        add(kJwkAlgKey, key.alg, key.alg_over);
         out.objects.push_back(std::move(o));
     }
     for (const jwk::JwkKey& key : file.keys) {

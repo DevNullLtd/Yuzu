@@ -18,7 +18,8 @@
  * kty, x), in lexicographic order, no whitespace, the member values exactly as the file spells them. The object
  * id is therefore the SHA-256 of the key's RFC 7638 thumbprint input. Two entries with the same canonical bytes
  * are two results. A member that is not part of the canonical form is not in the bytes: `kid`, `use` and
- * `alg` are copied when they are printable ASCII strings of at most kMaxPropBytes and are empty otherwise;
+ * `alg` are copied when they are printable ASCII strings of at most kMaxPropBytes; a string over kMaxPropBytes
+ * is not copied and `kid_over`, `use_over` or `alg_over` carries its real length; any other value is empty;
  * `x5u` is never read and nothing is fetched. Each `x5c` entry (standard base64 of one certificate) is returned
  * decoded, as certificate DER for the X.509 path, in the `x5c` of its own key.
  *
@@ -67,6 +68,7 @@ inline constexpr std::size_t kMaxMemberChars = 8192;
 struct JwkKey {
     std::string canonical;          ///< the RFC 7638 canonical bytes
     std::string kid, use, alg;      ///< the members of that name; empty when absent, not text, not printable or over kMaxPropBytes
+    std::size_t kid_over{0}, use_over{0}, alg_over{0}; ///< the real length of that member when over kMaxPropBytes (its bytes are never copied), else 0
     std::vector<std::string> x5c;   ///< certificate DER of each `x5c` entry of this key that decodes within its bound
 };
 
@@ -307,10 +309,13 @@ struct KeyFacts {
 }
 
 /// A `kid`, `use` or `alg` of one key: the member's text when it is a string of at most kMaxPropBytes that is printable
-/// ASCII, and empty otherwise. The rule is by byte, so no control character of any width (C0, DEL, or C1 as UTF-8)
+/// ASCII, and empty otherwise. A string over kMaxPropBytes is empty and its real length is set in `over`, whatever its
+/// bytes (none is copied). The rule is by byte, so no control character of any width (C0, DEL, or C1 as UTF-8)
 /// reaches a row.
-[[nodiscard]] inline std::string bounded_text(const json& key, const char* member) {
+[[nodiscard]] inline std::string bounded_text(const json& key, const char* member, std::size_t& over) {
     const std::string* v = string_member(key, member);
+    if (v && v->size() > kMaxPropBytes)
+        over = v->size();
     if (!v || v->size() > kMaxPropBytes ||
         !std::ranges::all_of(*v, [](unsigned char c) { return c >= 0x20 && c < 0x7f; }))
         return {};
@@ -347,9 +352,9 @@ struct KeyFacts {
                 continue;
             JwkKey& out_key = out.keys.emplace_back();
             out_key.canonical = facts->canonical;
-            out_key.kid = detail::bounded_text(*key, "kid");
-            out_key.use = detail::bounded_text(*key, "use");
-            out_key.alg = detail::bounded_text(*key, "alg");
+            out_key.kid = detail::bounded_text(*key, "kid", out_key.kid_over);
+            out_key.use = detail::bounded_text(*key, "use", out_key.use_over);
+            out_key.alg = detail::bounded_text(*key, "alg", out_key.alg_over);
 
             const auto chain = key->find("x5c");
             if (chain == key->end() || !chain->is_array())

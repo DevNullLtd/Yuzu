@@ -480,11 +480,27 @@ TEST_CASE("jwk occurrence identifiers", "[cert][jwk]") {
         REQUIRE(edges.keys.size() == 1);
         CHECK(edges.keys[0].kid == " ~");
     }
-    SECTION("a value over kMaxPropBytes is left empty") {
-        const std::string big(yuzu::shared::cert::kMaxPropBytes + 1, 'k');
-        const auto r = jwk::parse_jwk_file(rsa_key({member("kid", big)}));
+    SECTION("a value over kMaxPropBytes is not copied and carries its real length, whatever its bytes") {
+        const std::size_t n = yuzu::shared::cert::kMaxPropBytes + 1;
+        const std::string big(n, 'k');
+        std::string escaped;
+        for (std::size_t i = 0; i < n; ++i)
+            escaped += "\\u0001";
+        const auto r = jwk::parse_jwk_file(
+            rsa_key({member("kid", big), "\"use\":\"" + escaped + "\"", member("alg", big)}));
         REQUIRE(r.keys.size() == 1);
         CHECK(r.keys[0].kid.empty());
+        CHECK(r.keys[0].kid_over == n);
+        CHECK(r.keys[0].use.empty());
+        CHECK(r.keys[0].use_over == n);
+        CHECK(r.keys[0].alg.empty());
+        CHECK(r.keys[0].alg_over == n);
+    }
+    SECTION("a value in bound has no over-bound length") {
+        const auto r = jwk::parse_jwk_file(rsa_key({member("kid", "k"), "\"use\":\"a\\u0001b\""}));
+        REQUIRE(r.keys.size() == 1);
+        CHECK(r.keys[0].kid_over == 0);
+        CHECK(r.keys[0].use_over == 0);
     }
     SECTION("a value at kMaxPropBytes is kept") {
         const std::string edge(yuzu::shared::cert::kMaxPropBytes, 'k');
