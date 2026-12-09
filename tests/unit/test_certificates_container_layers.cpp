@@ -27,7 +27,10 @@
  *    metadata file (or its single-link test) fails the case named for it; each refusal case holds content no reader
  *    would accept, so a refused file that is parsed shows as format_unsupported.
  *  - [stop]: asking `stop` after a call instead of before it, or ending the walk without the interrupted flag, or
- *    returning the roots met so far, fails the cancellation case.
+ *    returning the roots met so far, fails the cancellation case. Dropping the poll per image or per step of a parent
+ *    chain in the join (both stores) fails the in-loop cases, which answer true only at an ask no call precedes.
+ *  - [join]: ending the join at one step more or fewer than kMaxStoreJoinSteps, keeping no root when it ends, or
+ *    counting a layer visit without its tags fails the bound case.
  *  - [coverage]: the coverage mappings (an absent store, a refusal on the store root and below it, a first reason in
  *    state/reason with each further one in `more`) and the depth check fail their cases; accepting an image
  *    configuration whose shape is not object/rootfs object/diff_ids array of strings, or a layer whose parent is
@@ -43,6 +46,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -89,6 +93,7 @@ struct FakeFs {
     std::size_t delivered{};       ///< the bytes the reads handed back, summed
     std::size_t stops{};       ///< how many times `stop` was asked
     std::size_t stop_before{}; ///< n > 0: `stop` is true when it is asked before call n (n - 1 calls were made)
+    std::size_t stop_at_ask{}; ///< n > 0: `stop` is true at its n-th ask only, whatever the calls made, and false otherwise
     bool throw_on_read{};
 
     void file(const std::string& path, std::string content) { files[path] = std::move(content); }
@@ -158,7 +163,7 @@ struct FakeFs {
         };
         out.stop = [this] {
             ++stops;
-            return stop_before != 0 && calls() + 1 == stop_before;
+            return (stop_before != 0 && calls() + 1 == stop_before) || (stop_at_ask != 0 && stops == stop_at_ask);
         };
         return out;
     }
@@ -436,7 +441,7 @@ TEST_CASE("stop is asked before every call; true ends the resolve with no roots 
     REQUIRE(full.roots.size() == 4);
     REQUIRE(total > 4);
     CHECK_FALSE(full.interrupted);
-    CHECK(whole.stops == total); // asked once before each call, never in between
+    CHECK(whole.stops >= total); // asked before each call; the join asks again per image (the in-loop cases below)
 
     // before the first call, in the middle, and before the last call (three roots are resolved by then)
     for (const std::size_t n : {std::size_t{1}, total / 2, total}) {
@@ -445,8 +450,8 @@ TEST_CASE("stop is asked before every call; true ends the resolve with no roots 
         const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
         CHECK(out.interrupted);
         CHECK(out.roots.empty()); // a cut resolve is retried whole, never used in part
-        CHECK(f.calls() == n - 1);
-        CHECK(f.stops == n);
+        CHECK(f.calls() == n - 1); // nothing is called once the stop has answered true
+        CHECK(f.stops >= n);
     }
 
     FakeFs s = storage_fixture();
@@ -492,6 +497,138 @@ bool has_reason(const cl::Layers& l, std::string_view reason) {
         if (m.second == reason)
             return true;
     return false;
+}
+
+namespace {
+
+/// A containers_storage store of `layers` layers in one chain (the bottom has no parent) and `images` images, each of which
+/// has the top layer as its own, so each image visits every layer. `id_of(i)` is the id of image i and `names_of(i)` its
+/// names; a container is not part of it.
+FakeFs storage_chain(unsigned layers, unsigned images, const std::function<std::string(unsigned)>& id_of,
+                     const std::function<std::string(unsigned)>& names_of = [](unsigned) { return std::string{}; }) {
+    FakeFs f;
+    f.dir(kStorage, {"overlay", "overlay-layers", "overlay-images"});
+    std::vector<std::string> ids;
+    std::string chain = "[";
+    for (unsigned i = 0; i < layers; ++i) {
+        ids.push_back(hex64(0x1000 + i));
+        chain += std::string{i == 0 ? "" : ","} + "{\"id\":\"" + ids.back() + "\"" +
+                 (i == 0 ? "" : ",\"parent\":\"" + ids[i - 1] + "\"") + "}";
+    }
+    f.dir(std::string{kStorage} + "/overlay", ids);
+    f.file(std::string{kStorage} + "/overlay-layers/layers.json", chain + "]");
+    std::string list = "[";
+    for (unsigned i = 0; i < images; ++i)
+        list += std::string{i == 0 ? "" : ","} + "{\"id\":\"" + id_of(i) + "\",\"layer\":\"" + ids.back() + "\"" +
+                names_of(i) + "}";
+    f.file(std::string{kStorage} + "/overlay-images/images.json", list + "]");
+    return f;
+}
+
+/// A docker store of `images` images that all list one layer, which has one chain.
+FakeFs docker_shared(unsigned images) {
+    FakeFs f;
+    const std::string base = std::string{kDocker} + "/image/overlay2";
+    f.dir(kDocker, {"image", "overlay2"});
+    f.dir(std::string{kDocker} + "/overlay2", {kCacheBase});
+    f.dir(base, {"imagedb", "layerdb"});
+    f.file(base + "/repositories.json", "{\"Repositories\":{}}");
+    std::vector<std::string> configs;
+    for (unsigned i = 0; i < images; ++i) {
+        configs.push_back(hex64(0x70000 + i));
+        f.file(base + "/imagedb/content/sha256/" + configs.back(),
+               "{\"rootfs\":{\"diff_ids\":[\"sha256:" + kDiffBase + "\"]}}");
+    }
+    f.dir(base + "/imagedb/content/sha256", configs);
+    f.dir(base + "/layerdb/sha256", {kChainBase});
+    add_docker_chain(f, kChainBase, kDiffBase, kCacheBase);
+    return f;
+}
+
+} // namespace
+
+TEST_CASE("the stop is asked in the join, once per image and per chain step, and true ends the resolve [stop]",
+          "[certificates][container_layers]") {
+    SECTION("containers_storage: an ask no call precedes cuts the walk of an image's chain") {
+        const auto id_of = [](unsigned i) { return hex64(0x4000 + i); };
+        FakeFs control = storage_chain(8, 16, id_of);
+        const auto whole = cl::resolve_layers(control.fs(), kStorage, cl::StoreKind::containers_storage);
+        REQUIRE(whole.state == "complete");
+        REQUIRE(whole.roots.size() == 8);
+        // four calls (both listings and both documents), then a poll per image and per step of its chain: 9 per image
+        REQUIRE(control.calls() == 5); // and the containers document, which is absent
+        CHECK(control.stops == 4 + 16 * 9 + 1);
+
+        FakeFs f = storage_chain(8, 16, id_of);
+        f.stop_at_ask = 4 + 2 * 9 + 3; // the third image, in its second chain step
+        const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(out.interrupted);
+        CHECK(out.roots.empty()); // a cut resolve is resolved again, never used in part
+        CHECK(f.calls() == 4);    // nothing is asked of the store after the stop
+        CHECK(f.stops == f.stop_at_ask); // and the stop is not asked again once it has answered true
+    }
+    SECTION("docker_overlay2: an ask no call precedes cuts the loop over the images that list a layer") {
+        constexpr unsigned kImages = 64;
+        FakeFs control = docker_shared(kImages);
+        const auto whole = cl::resolve_layers(control.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        REQUIRE(whole.state == "complete");
+        REQUIRE(whole.roots.size() == 1);
+        const std::size_t before_join = control.calls() - 1; // the container listing comes after the join
+
+        FakeFs f = docker_shared(kImages);
+        f.stop_at_ask = before_join + 1 + kImages / 2;
+        const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(out.interrupted);
+        CHECK(out.roots.empty());
+        CHECK(f.calls() == before_join);
+        CHECK(f.stops == f.stop_at_ask);
+    }
+}
+
+TEST_CASE("a join of more than 1,048,576 steps ends as partial|walk_budget and keeps the roots met [join]",
+          "[certificates][container_layers]") {
+    static_assert(cl::kMaxStoreJoinSteps == 1'048'576);
+    static_assert(cl::kMaxLayersPerStore == 1'024);
+    // 1,024 layers in one chain, every image visiting all of them with no tag: an image costs 1,024 steps, so 1,024
+    // images are exactly the bound. The images share one id, so a set insert costs no memory.
+    const std::string shared = hex64(0x4040);
+    const auto id_of = [&](unsigned) { return shared; };
+    FakeFs exact = storage_chain(1'024, 1'024, id_of);
+    const auto full = cl::resolve_layers(exact.fs(), kStorage, cl::StoreKind::containers_storage);
+    CHECK(full.state == "complete");
+    CHECK(full.reason.empty());
+    CHECK(full.roots.size() == 1'024);
+
+    // one image more: its first layer visit is step 1,048,577, so the join ends there. That image has the lowest id, so
+    // the roots show whether it was visited: they still name the shared id.
+    const std::string lowest = hex64(0x4020);
+    FakeFs over = storage_chain(1'024, 1'025, [&](unsigned i) { return i < 1'024 ? shared : lowest; });
+    const auto cut = cl::resolve_layers(over.fs(), kStorage, cl::StoreKind::containers_storage);
+    CHECK(cut.state == "partial");
+    CHECK(cut.reason == "walk_budget");
+    CHECK(cut.more.empty());
+    CHECK_FALSE(cut.interrupted);
+    REQUIRE(cut.roots.size() == 1'024); // the roots met so far are kept
+    for (const auto& root : cut.roots)
+        CHECK(root.image_id == shared);
+    CHECK(over.calls() == 4); // and no document after the join is read
+}
+
+TEST_CASE("each tag a join inserts counts a step, so tags reach the bound sooner [join]", "[certificates][container_layers]") {
+    // 1,024 layers, images with 3 names each: an image costs 1,024 x (1 + 3) steps, so 256 images are the bound
+    const auto id_of = [](unsigned i) { return hex64(0x4100 + i); };
+    const auto names = [](unsigned i) {
+        const std::string n = std::to_string(i);
+        return std::string{",\"names\":[\"a/b:" + n + "x\",\"a/b:" + n + "y\",\"a/b:" + n + "z\"]"};
+    };
+    FakeFs over = storage_chain(1'024, 257, id_of, names);
+    const auto out = cl::resolve_layers(over.fs(), kStorage, cl::StoreKind::containers_storage);
+    CHECK(out.state == "partial");
+    CHECK(out.reason == "walk_budget");
+    REQUIRE(out.roots.size() == 1'024);
+    // image 257 (index 256) is not visited: its names reach no root
+    for (const auto& root : out.roots)
+        CHECK(root.image_refs == 256 * 3);
 }
 
 TEST_CASE("a read the stop cut ends the resolve as interrupted and notes no read_failed [stop]",

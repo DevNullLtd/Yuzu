@@ -43,10 +43,13 @@
 // A file the boundary assembled from more than one chunk call is read a second time and compared (ADR-3010 D10f), and
 // the store is charged for both reads, so the bytes read can pass the bound by at most the last read.
 // Every listing is asked for kListCap names; a cut listing is a gap. At most
-// kMaxLayersPerStore roots are kept, the lowest keys of what the bounds let the walk collect. Reaching a bound keeps
-// the roots resolved from complete metadata. `stop` is asked before every call, and a read it cuts (ReadState::stopped)
-// ends the resolve the same way: a true answer ends it with `interrupted` and no root and notes no reason, because a cut
-// resolve is retried whole and never used in part.
+// kMaxLayersPerStore roots are kept, the lowest keys of what the bounds let the walk collect. The join of images to
+// layers is bounded as a whole: each layer an image visits and each tag it inserts count one step against
+// kMaxStoreJoinSteps, and the step that would pass it ends the join (walk_budget) with the roots joined so far. Reaching
+// a bound keeps the roots resolved from complete metadata. `stop` is asked before every call, once per image and once
+// per step of a parent chain in the join, and a read it cuts (ReadState::stopped) ends the resolve the same way: a true
+// answer ends it with `interrupted` and no root and notes no reason, because a cut resolve is retried whole and never
+// used in part.
 //
 // SECRETS. The metadata buffers are wiped when each read is done (cd::WipeOnExit). The image configuration is read
 // through a SAX handler that keeps `rootfs.diff_ids` only, so no environment value is built into a document;
@@ -79,6 +82,7 @@ inline constexpr std::size_t kMaxStoreMetaCalls = 8'192;                 ///< bo
 inline constexpr std::size_t kMaxStoreMetaBytes = std::size_t{64} << 20; ///< metadata bytes per store: 64 MiB
 inline constexpr std::size_t kMaxReadBytes = static_cast<std::size_t>(cd::kFileWindowBytes); ///< most one read delivers
 inline constexpr std::size_t kListCap = 4'096;                           ///< names every listing is asked for
+inline constexpr std::size_t kMaxStoreJoinSteps = 1'048'576;             ///< layer visits and tag inserts of one store's join
 inline constexpr int kMaxJsonDepth = 16;
 inline constexpr std::size_t kMaxNameBytes = 256;
 
@@ -370,18 +374,26 @@ private:
     /// resolve's time budget): the answer is the interrupted one. Or the store has used its calls: the roots resolved
     /// from complete metadata are kept and the store is partial (walk_budget).
     [[nodiscard]] bool admit() {
-        if (interrupted_ || spent_)
+        if (!poll())
             return false;
-        if (fs_.stop && fs_.stop()) {
-            interrupted_ = true;
-            return false;
-        }
         if (calls_ >= kMaxStoreMetaCalls) {
             note("walk_budget");
             spent_ = true;
             return false;
         }
         ++calls_;
+        return true;
+    }
+
+    /// The stop asked between calls, once per image and once per step of a parent chain of the join: false when the
+    /// resolve has ended, or when the stop is true (`interrupted_`). It makes no call and counts none.
+    [[nodiscard]] bool poll() {
+        if (interrupted_ || spent_)
+            return false;
+        if (fs_.stop && fs_.stop()) {
+            interrupted_ = true;
+            return false;
+        }
         return true;
     }
 
@@ -518,8 +530,18 @@ private:
     }
 
     /// Adds the image to the root; a root that is not among the lowest keys is dropped, one kept still takes the image.
+    /// The layer visit and each tag are counted against kMaxStoreJoinSteps before anything is inserted; past it the
+    /// join ends (walk_budget) and the roots resolved so far are kept.
     void add_image(const std::string& root_id, const std::string& layer, const std::string& image_id,
                    const std::set<std::string>& names) {
+        if (ended())
+            return;
+        if (join_steps_ + 1 + names.size() > kMaxStoreJoinSteps) {
+            note("walk_budget");
+            spent_ = true;
+            return;
+        }
+        join_steps_ += 1 + names.size();
         Acc* a = slot(root_id);
         if (a == nullptr)
             return;
@@ -650,6 +672,8 @@ private:
             if (!cache)
                 continue;
             for (const auto& image : joined->second) {
+                if (!poll())
+                    return; // the stop, or the join bound: the answer is made by the caller of this walk
                 const auto t = tags.find(image);
                 static const std::set<std::string> kNone;
                 add_image(*cache, *diff, image, t == tags.end() ? kNone : t->second);
@@ -700,6 +724,8 @@ private:
                 return;
             }
             for (const auto& im : doc) {
+                if (!poll())
+                    return;
                 const auto id = string_member(im, "id");
                 const auto top = string_member(im, "layer");
                 if (!id || !is_id(*id) || !top || !is_id(*top)) {
@@ -717,6 +743,8 @@ private:
                 }
                 std::set<std::string> seen;
                 for (std::string cur = *top; !cur.empty();) {
+                    if (!poll())
+                        return;
                     const auto p = parents.find(cur);
                     if (p == parents.end() || !seen.insert(cur).second) {
                         note("format_unsupported"); // a layer layers.json does not hold, or a parent cycle
@@ -769,6 +797,7 @@ private:
     std::vector<std::string> reasons_; ///< the partial reasons met, each once, in order
     std::size_t calls_{};
     std::size_t bytes_{};
+    std::size_t join_steps_{};
     bool spent_{};    ///< the calls or the bytes are used up: nothing more is read
     bool interrupted_{};
 };
