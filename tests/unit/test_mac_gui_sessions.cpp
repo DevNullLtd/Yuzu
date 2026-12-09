@@ -34,7 +34,7 @@ TEST_CASE("read_gui_sessions_for_test returns the injected rows", "[bounded_os_c
     const auto r = read_gui_sessions_for_test(5000ms, [] {
         GuiSessionsRead out;
         out.well_formed = true;
-        out.sessions.push_back(GuiSession{501, 100015, "alex", true, true});
+        out.sessions.push_back(GuiSession{501, 100015, "kim", true, true});
         return out;
     });
     REQUIRE(r.status == BoundedStatus::Completed);
@@ -42,7 +42,7 @@ TEST_CASE("read_gui_sessions_for_test returns the injected rows", "[bounded_os_c
     REQUIRE(r.sessions.size() == 1);
     CHECK(r.sessions[0].uid == 501);
     CHECK(r.sessions[0].asid == 100015);
-    CHECK(r.sessions[0].user == "alex");
+    CHECK(r.sessions[0].user == "kim");
 }
 
 TEST_CASE("a never-returning reader times out, then Abandoned, then recovers",

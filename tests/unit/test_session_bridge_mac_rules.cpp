@@ -76,17 +76,17 @@ TEST_CASE("mac rules: the user key round trips and is strict", "[session_bridge]
 }
 
 TEST_CASE("mac rules: one on-console login-done user is the one target", "[session_bridge][mac_rules]") {
-    const auto r = resolve_mac_sessions(read_of({session(501, 100015, "alex")}));
+    const auto r = resolve_mac_sessions(read_of({session(501, 100015, "kim")}));
     REQUIRE(r.state == ListingState::usable);
     REQUIRE(r.targets.size() == 1);
     CHECK(r.targets[0].session_id == 100015);
-    CHECK(r.targets[0].account == "alex");
+    CHECK(r.targets[0].account == "kim");
     CHECK(r.targets[0].user_key == "uid:501");
 }
 
 TEST_CASE("mac rules: a session that is not a target is not one", "[session_bridge][mac_rules]") {
     const auto r = resolve_mac_sessions(read_of({
-        session(501, 100015, "alex", /*on_console=*/false),
+        session(501, 100015, "kim", /*on_console=*/false),
         session(502, 100016, "sam", true, /*login_done=*/false),
         session(0, 100017, "root"),
         session(503, 100018, "kit"),
@@ -102,7 +102,7 @@ TEST_CASE("mac rules: an unknown list is unavailable, never an empty usable one"
     SECTION("a read that did not complete") {
         for (const auto status : {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned,
                                   BoundedStatus::Rejected}) {
-            auto read = read_of({session(501, 100015, "alex")});
+            auto read = read_of({session(501, 100015, "kim")});
             read.status = status;
             const auto r = resolve_mac_sessions(read);
             CHECK(r.state == ListingState::unavailable);
@@ -110,7 +110,7 @@ TEST_CASE("mac rules: an unknown list is unavailable, never an empty usable one"
         }
     }
     SECTION("a row with a key missing") {
-        auto read = read_of({session(501, 100015, "alex")});
+        auto read = read_of({session(501, 100015, "kim")});
         read.well_formed = false;
         const auto r = resolve_mac_sessions(read);
         CHECK(r.state == ListingState::unavailable);

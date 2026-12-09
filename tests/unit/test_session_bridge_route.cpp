@@ -272,8 +272,8 @@ TEST_CASE("select_targets: session_user matches the macOS short name by ASCII fo
     // name (ASCII case folded) and nothing else: not a prefix, not another account's key.
     SessionListing mac;
     mac.state = ListingState::usable;
-    mac.targets = {{100015, "alex", "uid:501"}, {100031, "sam", "uid:502"}};
-    const auto named = select_targets(mac, "ALEX");
+    mac.targets = {{100015, "kim", "uid:501"}, {100031, "sam", "uid:502"}};
+    const auto named = select_targets(mac, "KIM");
     REQUIRE(named);
     REQUIRE(named->size() == 1);
     CHECK(named->front().session_id == 100015);
