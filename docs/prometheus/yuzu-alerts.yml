@@ -3751,14 +3751,18 @@ groups:
             this ONE budget (MCP GET and streamed POST, /api/v1/events, the dashboard
             executions drawer, the legacy /events stream, POST /api/v1/workflows/{id}/execute,
             MCP execute_workflow and the legacy POST /api/workflows/{id}/execute, and for
-            live reads POST /api/v1/dex/devices/{id}/live, MCP get_device_live and the
-            confirmation wait of DELETE /api/v1/quarantine/{agent_id}), and each lease pins
+            live reads POST /api/v1/dex/devices/{id}/live and MCP get_device_live, the two
+            per-device DEX reads POST /api/v1/dex/devices/{id}/perf-live and /procperf-live
+            with their MCP tools get_dex_device_perf_live and get_dex_device_procperf_live,
+            and the confirmation wait of DELETE /api/v1/quarantine/{agent_id}), and each lease pins
             one HTTP worker thread. At 100% the next stream or workflow run is refused with a 429
             (yuzu_server_workflow_run_refused_total{reason="global_stream_cap"} for a
             workflow run). Read yuzu_server_workflow_runs_in_flight for the workflow
             share (a run holds its slot for up to 60 seconds, at most 2 per caller),
-            yuzu_server_live_in_flight for the live read share (at most 4 per server
-            process, 2 per caller), and yuzu_mcp_streams_active /
+            yuzu_server_live_in_flight for the live read share, which counts all of those
+            holders together (at most 4 per server process, 2 per caller; the two DEX reads
+            are counted in yuzu_server_dex_device_read_requests_total, not in
+            yuzu_server_live_requests_total), and yuzu_mcp_streams_active /
             yuzu_mcp_post_streams_active for the MCP share. These gauges are sampled on the server's maintenance tick (about every 15
             seconds), so a burst shorter than that can be missed; the 5 minute window is
             a level, not a count. The remedy is a higher --max-sse-streams (the worker
@@ -4831,6 +4835,31 @@ groups:
           severity: critical
         annotations:
           summary: "Secret blob failed GCM authentication (tamper signal)"
+
+      # ADR-3011: a dispatch that names a secret was refused because the secret could not be READ
+      # (the store was closed or timed out, a statement failed, the sealed blob was empty or failed
+      # to decrypt, or the plugin_secret.deliver evidence row could not be stored). It is the
+      # operator-facing twin of the two decrypt alerts above: those say the codec failed, this says
+      # a delivery was refused because of it (or because the store itself is down). A reference
+      # that is merely not configured is `secret_not_configured`, a caller mistake that never
+      # pages. The series is pre-seeded to 0 at boot, so `increase()` sees the first refusal.
+      - alert: YuzuSecretDeliveryUnavailable
+        expr: |
+          sum by (job) (increase(yuzu_server_dispatch_denied_total{reason="secret_unavailable"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dispatches naming a secret are being refused: the secret could not be read"
+          description: >-
+            Over the last 5 minutes, {{ $value }} dispatch(es) that name a plugin secret were
+            refused with reason secret_unavailable: the server could not read the secret (the
+            plugin config store is unavailable, the sealed value is empty or does not decrypt,
+            or the plugin_secret.deliver audit row could not be stored). Nothing was sent to any
+            agent. Check the yuzu-postgres alerts first, then YuzuSecretDecryptKekUnresolvable
+            and YuzuSecretDecryptTamperSignal and the secret.decrypt_failure audit rows for the
+            plugin_config_store. A reference with no configured secret is a different refusal
+            (secret_not_configured) and does not raise this alert.
 
       # ── #2530 KEK rotation-runaway hardening ────────────────────────────
       # yuzu_server_kek_op_lock_held is sampled every 15s off
@@ -7209,9 +7238,10 @@ groups:
             with it fixed); pool_acquire_timeout and query_error correlate with
             yuzu_pg_* saturation or outage; outcome_unknown means the connection was
             lost after the DELETE was sent (the row may or may not be gone - check);
-            link_read_failed means an already-inactive SCIM user's linked oidc:/saml:
-            identities could not be read, so only the user name's row was erased (a
-            linked principal's row may remain - check).
+            link_read_failed means a second read of an already-inactive SCIM user's linked
+            oidc:/saml: identities failed on a PUT/PATCH active:false replay after the
+            sweep's own read succeeded, so only the identities the sweep resolved were
+            erased (an identity linked since may keep its row - check).
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/crypto.md#deprovision-erasure"
       - alert: YuzuMgmtGroupReadDegraded
         # A CONFINEMENT-feeding management-group read (ancestors / descendants /
@@ -7284,6 +7314,75 @@ groups:
             an audit row with action auth.scoped_permission_required whose
             detail ends "(read degraded: mgmt_group_store)".
           runbook_url: "https://docs.yuzu.io/runbooks/management-groups"
+      - alert: YuzuCollectionSettingsBootSweepFailed
+        # The collection-settings orphan sweep (#7274) ran at boot and either failed or
+        # REFUSED. result="failed": the pass did not complete, so the settings and history
+        # rows of deleted groups stay until a later pass succeeds (nothing is lost).
+        # result="would_wipe": a boot pass declined to reap a suspiciously large
+        # orphan set (a restore of the groups table from an old backup, or a partial loss,
+        # looks exactly like that), so nothing was reaped on purpose.
+        # RAW value, deliberately NOT increase(): the boot pass runs BEFORE the listener
+        # opens, so the first scrape already reads the series at 1 and an increase() over a
+        # window never sees a step (the same blind spot YuzuEchoDbCorruptionDetected case 5
+        # records). A restart zeroes the counter, so the alert clears once a boot pass
+        # succeeds; a failing boot keeps it firing. The two results are SUMMED, so a silenced
+        # would_wipe also hides a later boot failed on the same instance: read the log line.
+        expr: |
+          sum by (instance) (yuzu_server_collection_settings_orphan_sweep_total{trigger="boot",result=~"failed|would_wipe"}) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Collection-settings boot sweep failed or declined on {{ $labels.instance }}"
+          description: >-
+            The boot pass of the collection-settings orphan sweep ended failed or
+            would_wipe on {{ $labels.instance }}. failed means the settings and
+            history rows of deleted management groups stay until a later pass
+            succeeds; nothing is lost. would_wipe means the pass REFUSED to reap a
+            suspiciously large orphan set: confirm the management groups are intact
+            (GET /api/v1/management-groups) and do not restart repeatedly, and do
+            not delete groups until the groups are verified. Follow the runbook
+            before restarting or deleting any group. The two results are summed, so a
+            silenced would_wipe also hides a later start-up failed: read the start-up
+            log lines, not only the alert.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/management-groups.md#when-the-collection-settings-cleanup-fails"
+      - alert: YuzuCollectionSettingsSweepFailing
+        # The request-path collection-settings orphan sweep (#7274) keeps failing or keeps
+        # REFUSING: after a group delete (group_delete), after a settings write (put_recheck)
+        # or on a delete retry (delete_retry). result="failed" loses nothing (the rows stay for
+        # a later pass). result="would_wipe" is the pass after a group delete declining to
+        # reap a suspiciously large orphan set (a partial loss or an older per-schema restore
+        # of the groups table looks exactly like that, as does a legitimate delete of a very
+        # large subtree); nothing was deleted, and only group_delete can report it (the
+        # put_recheck and delete_retry statements name one group and carry no would-wipe
+        # verdict, so would_wipe is matched for group_delete ONLY). Failed and would_wipe
+        # passes of one trigger count together; the alert needs three in a day. Boot is a
+        # separate rule because its counter cannot be read with increase(). ok, capped and
+        # guard_declined never match.
+        expr: |
+          sum by (instance, trigger) (increase(yuzu_server_collection_settings_orphan_sweep_total{trigger=~"group_delete|put_recheck|delete_retry",result="failed"}[1d]) or increase(yuzu_server_collection_settings_orphan_sweep_total{trigger="group_delete",result="would_wipe"}[1d])) >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Collection-settings cleanup failing after {{ $labels.trigger }} on {{ $labels.instance }}"
+          description: >-
+            At least three collection-settings orphan sweeps with trigger
+            {{ $labels.trigger }} failed (or, for group_delete, declined as would_wipe)
+            in the last day on {{ $labels.instance }}; the two results are summed. After
+            a failure the settings and history rows of deleted groups stay until a later
+            pass succeeds; nothing is lost. Read the log line
+            "CollectionSettingsOrphanOwner: ... pass failed: reason=... sqlstate=..."
+            and check the Postgres pool first. A would_wipe on group_delete means the
+            pass REFUSED to reap a suspiciously large orphan set and deleted nothing:
+            the set is retained for as long as the rule holds, not queued, and every
+            later group delete is declined too. This alert resolves itself a day after
+            the last decline while the set may still be retained, and the rule can stop
+            holding with the passage of time alone, after which the next pass removes
+            the set irreversibly. Confirm the management groups are intact
+            (GET /api/v1/management-groups) and do not delete groups until they are
+            verified. Follow the runbook.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/management-groups.md#when-the-collection-settings-cleanup-fails"
       - alert: YuzuAnalyticsStoreNotOpen
         # AnalyticsEventStore (ADR-0049) failed to open at boot and is
         # DEGRADED FOR THE ENTIRE PROCESS UPTIME — is_open() is latched
@@ -8284,10 +8383,11 @@ groups:
   #     #     enable within the first hour after a fleet-wide prefer_spark flip - or
   #     #     widen the threshold / `for:` for that window. Measure the real cold-pass
   #     #     time in the flip validation stage (CH-C) before picking final numbers.
-  #     #  2. Suspend/resume: steady_clock behaviour across sleep is per-OS (Windows
-  #     #     counts suspended time, Linux does not), so a morning wake-wave of laptops
-  #     #     can transiently breach the threshold across many endpoints at once with
-  #     #     no worker fault. `for: 10m` absorbs a single machine, not a wave.
+  #     #  2. Suspend/resume: steady_clock behaviour across sleep is per-OS (Linux
+  #     #     does not count suspended time; Windows is not measured here), so a
+  #     #     morning wake-wave of laptops can transiently breach the threshold across many
+  #     #     endpoints at once with no worker fault. `for: 10m` absorbs a single machine,
+  #     #     not a wave.
   #     #  3. Slow-but-alive: a fleet under moderate KV contention (passes ~minutes,
   #     #     phase-staggered) can hold the MAX above threshold continuously while
   #     #     every worker is healthy. Confirm via maint_exceptions (flat = hung or
@@ -8555,6 +8655,35 @@ groups:
             is `no_store`/`pool_acquire_timeout`/`query_error`, never a bad-input
             case). Usually PostgreSQL pool saturation / failover — correlate
             with the pool metrics.
+      # OIDC sign-in refused because the administrator-group record could not be
+      # written to auth.users (#5182). yuzu_auth_sso_admin_fact_write_total is
+      # pre-seeded to 0 for every result, so increase() is meaningful from the first
+      # scrape. A single refusal keeps the 10m increase above zero for the whole
+      # window, so one refused sign-in fires after the 2m hold; that is deliberate:
+      # the user was locked out and the auth store is the cause. A server with no
+      # auth store (config-file mode) writes and counts nothing here.
+      - alert: YuzuOidcSignInAuthStoreWriteFailed
+        expr: |
+          sum by (instance) (
+            increase(yuzu_auth_sso_admin_fact_write_total{result="failed"}[10m])
+          ) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OIDC sign-ins refused on {{ $labels.instance }}: the auth store write failed"
+          description: >-
+            yuzu_auth_sso_admin_fact_write_total{result="failed"} increased on
+            {{ $labels.instance }}: OIDC sign-ins are being refused (the user lands on
+            /login?error=sso_failed, no cookie is set, the session just minted is ended)
+            because the administrator-group record could not be written to auth.users.
+            The identity provider is not the cause. Check the auth database's
+            reachability and connection pool, the `auth.oidc_login_failed` audit rows
+            with reason=identity_fact_write_failed, and
+            yuzu_auth_session_store_degrade_total. A refusal can also be a lock wait
+            (a 2 s wait for that principal's auth.users row expired). Sign-ins
+            succeed again as soon as the write can land.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/ops-runbooks/auth-db-recovery.md#oidc-sign-ins-refused-auth-store-write-failed"
       # MFA step-up chokepoint (docs/auth-architecture.md "MFA step-up
       # chokepoint"). `unavailable` is a 503 on a step-up route: the auth store
       # could not be read, an enrolled account's second factor could not be
@@ -8614,9 +8743,9 @@ groups:
             that raises no alert while the latch is set.
       # The window gauge is the configured --mfa-step-up-window-secs. 0 or less
       # is the documented recovery lever (it disables the stale-proof requirement
-      # on the 40 ordinary step-up routes, and also lets SAML sessions through
+      # on the 41 ordinary step-up routes, and also lets SAML sessions through
       # them and skips the store read there; engine denials and the unwired-store
-      # 503 still apply; approve and reject are two of the 40, and the central
+      # 503 still apply; approve and reject are two of the 41, and the central
       # check passes them at 0 but the approver gate still refuses for them; the
       # two factor-credential rows and the JIT-elevation routes keep their own
       # windows); it must not be left on.
@@ -8630,11 +8759,11 @@ groups:
           summary: "MFA step-up stale-proof requirement is disabled (--mfa-step-up-window-secs <= 0)"
           description: >-
             The server was started with --mfa-step-up-window-secs 0 (or less),
-            so the stale-proof requirement is disabled on the 40 ordinary
+            so the stale-proof requirement is disabled on the 41 ordinary
             step-up routes: no stale proof is refused (so none is recorded),
             and SAML sessions and the authentication-store read are skipped
             too, while engine denials and unwired-store refusals still apply
-            and are recorded. Approval approve and reject are two of the 40:
+            and are recorded. Approval approve and reject are two of the 41:
             the central check passes them at 0, but the approver gate still
             refuses a stale proof, a SAML session and an unenrolled account.
             The two factor-credential rows and the JIT-elevation routes keep
@@ -9709,6 +9838,41 @@ groups:
             yuzu_server_revocation_source_resolver_in_flight: a value of 16 means every slot is
             in use.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/server-admin.md#registering-a-crl-source"
+  - name: yuzu-token-issuance
+    # Creating or rotating an API token for an oidc: or saml: principal first asks the SCIM
+    # principal-state gate whether the account is still active. When the gate cannot decide (a
+    # SCIM read or pool lease failure, or the gate threw) the issuance is refused with a retryable
+    # 503 and yuzu_server_token_issuance_gate_unavailable_total is incremented once per refusal.
+    # While it keeps rising, token creation and rotation answer 503 for every SSO principal,
+    # so rotation stops and bearer-only automation lapses at its expiry.
+    #
+    # The counter is the server's cumulative count, published about every 15 seconds. The rule
+    # reads the increase over 5 minutes and holds it for 10: the increase must stay above zero
+    # for 10 minutes, so refusals must keep arriving. One refusal, or a burst shorter than about
+    # 8 minutes, clears first and never pages; a longer run of refusals does.
+    #
+    # Known blind spots: a degraded gate while nobody creates or rotates a token raises nothing
+    # (that is not an outage anyone feels); the series is published from the first maintenance
+    # tick, so a counter born above 0 contributes no increase; the count is per replica.
+    rules:
+      - alert: YuzuTokenIssuanceGateUnavailable
+        expr: |
+          sum by (instance) (
+            increase(yuzu_server_token_issuance_gate_unavailable_total[5m])
+          ) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API token creation and rotation are failing for SSO accounts"
+          description: >-
+            yuzu_server_token_issuance_gate_unavailable_total has been increasing on
+            {{ $labels.instance }} for 10 minutes: token creation and rotation for oidc: and
+            saml: principals are answered 503 because the principal-state check could not read
+            the SCIM store or lease a connection. Nothing was issued and nothing was admitted
+            unchecked. Check /readyz and the SCIM schema, then pool exhaustion on this server.
+            Callers retry; rotation and bearer-only automation resume once the check can decide.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#api-token-issuance-hardening-metrics"
   - name: yuzu-metrics-scrape
     # /metrics requires authentication from every peer unless the server runs with
     # --metrics-no-auth or the opt-in --metrics-trust-loopback. A scrape job that sends no

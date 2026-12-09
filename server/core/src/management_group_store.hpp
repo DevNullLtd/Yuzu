@@ -33,7 +33,9 @@
 
 #include "management_group_types.hpp"
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -150,6 +152,54 @@ public:
     /// Most passes the delete's subtree lock statement may take before the delete is refused.
     static constexpr int kMaxSubtreeLockPasses = 4;
 
+    // ── Timeouts for the membership-delete transactions (`delete_agent`, `remove_member`) ──
+    /// `lock_timeout` ends ONE lock wait; `statement_timeout` ends one statement, waits included.
+    /// A statement can wait in two stages, so some waits end as 57014 before 55P03. These are
+    /// server-side bounds on an established, responsive connection: about 6 s of statement time
+    /// for `delete_agent` (lock statement + DELETE), 3 s for `remove_member`. They are NOT a
+    /// bound on the worker: add the lease wait (`kWriteTimeout` 4 s; a connect started just
+    /// inside that deadline can run to the pool's 10 s connect timeout) and the BEGIN,
+    /// `set_config` and COMMIT round trips, which no statement timeout covers. Postgres 16 is the
+    /// floor, so `transaction_timeout` is not available. Before this change the same paths could
+    /// wait the pool's 30 s per statement. Both are set per transaction with `set_config(...,
+    /// true)`, so they reset at COMMIT or ROLLBACK and never leak to the pooled connection, and
+    /// they REPLACE a DSN or pool value for these transactions (the idle-in-transaction bound
+    /// below keeps a lower non-zero one). The group delete's own lock waits are unchanged (they
+    /// wait the pool default).
+    static constexpr std::chrono::milliseconds kMemberLockTimeout{2000};
+    static constexpr std::chrono::milliseconds kMemberStatementTimeout{3000};
+    /// The idle-in-transaction bound of the same transactions (also transaction-local): a
+    /// holder that stops sending statements (a vanished client mid-transaction) is cut after
+    /// this long, so a zombie backend cannot hold `FOR KEY SHARE` on the agent's groups and block
+    /// a group delete indefinitely. A lock WAIT is not idle time. A lower non-zero value already
+    /// in force (an operator's DSN or role setting) is KEPT, never raised. The server terminates
+    /// the connection when it fires; the store usually reports reason `other` (a cut first met at
+    /// the COMMIT reads as `commit_unconfirmed`).
+    static constexpr std::chrono::milliseconds kMemberIdleInTxnTimeout{15000};
+
+    /// The closed `reason` set of `yuzu_server_mgmt_group_member_write_fault_total` (pre-seeded
+    /// in `server.cpp`). `lock_timeout` is SQLSTATE 55P03, `deadlock` 40P01, `query_canceled`
+    /// 57014 (a statement timeout OR an operator cancel), `other` any other SQLSTATE or none (a
+    /// lost connection), `no_connection` a transaction that never began (no lease within
+    /// `kWriteTimeout`, or BEGIN failed), `commit_unconfirmed` a COMMIT that was not
+    /// acknowledged after every statement succeeded (the delete may have landed).
+    static constexpr std::array<std::string_view, 6> kMemberFaultReasons = {
+        "lock_timeout", "deadlock", "query_canceled", "other", "no_connection",
+        "commit_unconfirmed"};
+    /// The closed `method` set of the same metric.
+    static constexpr std::array<std::string_view, 2> kMemberWriteMethods = {"delete_agent",
+                                                                            "remove_member"};
+
+    /// TEST-ONLY: replace the three bounds above on this instance (atomics, so a call racing a
+    /// request is defined). No production code calls it.
+    void set_member_timeouts_for_test(
+        std::chrono::milliseconds lock, std::chrono::milliseconds statement,
+        std::chrono::milliseconds idle = kMemberIdleInTxnTimeout) noexcept {
+        member_lock_timeout_ms_.store(lock.count());
+        member_statement_timeout_ms_.store(statement.count());
+        member_idle_timeout_ms_.store(idle.count());
+    }
+
     /// How a `delete_group_recording_grants` whose transaction reached COMMIT ended.
     enum class DeleteOutcome {
         /// The group is deleted and the grants below are what the cascade removed: COMMIT was
@@ -232,7 +282,10 @@ public:
     /// succeeds. `kEmptyXid`: behave as if no transaction id had been captured.
     enum class XactStatusFaultForTest { kNone, kSkip, kBreak, kBreakOnce, kEmptyXid };
 
-    /// TEST-ONLY fault injection into `delete_group_recording_grants` and `update_group`, off by
+    /// TEST-ONLY fault injection into `delete_group_recording_grants` and `update_group` (and,
+    /// for `kRollBackAfterDelete`, `kReportUnconfirmedAfterCommit` and `kThrowAfterDelete` only,
+    /// into `delete_agent` and `remove_member`: after the delete statement, the transaction is
+    /// rolled back, or committed and reported unconfirmed, or a throw is raised), off by
     /// default (`kNone`), so a test can reach outcomes the pool gives no way to produce on
     /// demand. `kRollBackAfterDelete`: do everything, then roll back and report the COMMIT as
     /// not acknowledged (the group is still there, the transaction aborted).
@@ -265,42 +318,101 @@ public:
         commit_fault_.store(fault);
     }
 
+    /// TEST-ONLY: run `hook` inside `delete_agent`'s transaction, after the group rows are locked
+    /// and before the member rows are deleted, so a test can hold the transaction idle (a
+    /// vanished client) past `kMemberIdleInTxnTimeout` and watch the server cut it. A throw is a
+    /// fault like any other. Guarded by the same mutex as the commit-fault hook; no production
+    /// code calls it.
+    void set_member_mid_txn_hook_for_test(std::function<void()> hook) {
+        std::lock_guard lk{commit_fault_mu_};
+        member_mid_txn_hook_ = std::move(hook);
+    }
+
     // ── Membership ───────────────────────────────────────────────────────
     std::expected<void, std::string> add_member(const std::string& group_id,
                                                 const std::string& agent_id);
     /// Idempotent: an absent member is a success. The value is true when a static member row was
     /// removed and false when none matched (an absent member or group, or a dynamic member, which
     /// this call never removes).
+    ///
+    /// One short transaction under the bounds of `kMemberLockTimeout` and
+    /// `kMemberStatementTimeout` (see "Timeouts" above). The value is published only after the
+    /// COMMIT is acknowledged. Every fault answers `remove_member failed: <reason>`, where
+    /// `<reason>` is one of `kMemberFaultReasons` (the message is a store fault by
+    /// `mgmt_group_error_is_store_fault`; the REST route answers 503 on any error from this
+    /// call), and is counted on
+    /// `yuzu_server_mgmt_group_member_write_fault_total{method="remove_member",reason}`. A
+    /// `commit_unconfirmed` fault means the row may or may not be gone: the call is idempotent, so
+    /// the caller retries.
     std::expected<bool, std::string> remove_member(const std::string& group_id,
                                                    const std::string& agent_id);
     /// Decommission erasure (#6352, `AgentDecommissionStores::management_group_memberships`):
-    /// removes the agent from EVERY group in one statement, whatever the `source` (static or
-    /// dynamic) and including the root group, unlike `remove_member`, which is one group and
-    /// `source = 'static'` only. Returns true iff the DELETE committed (zero rows included, so an
-    /// unknown id and a re-issued decommission stay idempotent); false on an empty id, a store that
-    /// is not open, no lease within `kWriteTimeout`, or any SQL failure (a deadlock or lock timeout
-    /// included), so the cascade records `Failed`, never a false erasure. It touches ONLY
-    /// `management_group_members`: groups, group role assignments, tags and the enrolment row are
-    /// untouched, so decommission still does not un-enrol the agent and its next Register attempts to
-    /// add the ROOT group back (best effort: Register ignores the result of that write) and no other.
+    /// removes the agent from the groups it belongs to, whatever the `source` (static or dynamic)
+    /// and including the root group, unlike `remove_member`, which is one group and
+    /// `source = 'static'` only. Returns true iff the COMMIT was acknowledged (zero rows
+    /// included, so an unknown id and a re-issued decommission stay idempotent); false on an empty
+    /// id, a store that is not open, no connection, any SQL failure (a deadlock or lock timeout
+    /// included) or a COMMIT that was not acknowledged, so the cascade records `Failed`, never a
+    /// false erasure. A `false` means "not confirmed committed", NOT "nothing was deleted": the
+    /// delete is rolled back on every fault except an unacknowledged COMMIT, whose outcome is
+    /// unknown (the rows may be gone). The call is idempotent, so the caller retries. It touches
+    /// ONLY `management_group_members`: groups, group role assignments, tags and the enrolment
+    /// row are untouched, so decommission still does not un-enrol the agent and its next Register
+    /// attempts to add the ROOT group back (best effort: Register ignores the result of that
+    /// write) and no other.
     ///
-    /// POINT-IN-TIME, not a tombstone. `true` means a DELETE committed, not that no membership
-    /// exists afterwards: `add_member` and `refresh_dynamic_membership` are `INSERT ... ON CONFLICT
-    /// DO NOTHING` with no agent-existence check, so an operator add (or a later refresh of a dynamic
-    /// group, which no production code calls today; PR-5b / PR-4' own whether it is removed or
-    /// kept) can insert the id again after this statement has committed, with no race needed.
+    /// POINT-IN-TIME, not a tombstone. `true` means a COMMIT was acknowledged, not that no
+    /// membership exists afterwards: `add_member` and `refresh_dynamic_membership` are `INSERT ...
+    /// ON CONFLICT DO NOTHING` with no agent-existence check, so an operator add (or a later
+    /// refresh of a dynamic group, which no production code calls today; PR-5b / PR-4' own
+    /// whether it is removed or kept) can insert the id again after this transaction has
+    /// committed, with no race needed.
     ///
-    /// The statement is `DELETE ... WHERE agent_id = $1 RETURNING group_id` (no `source` filter). When
-    /// `removed_group_ids` is non-null it is cleared and, when the copy succeeds, filled, on success only, with the ids of the
-    /// groups the agent was removed from, so the caller can record WHICH scopes the device left (the
-    /// decommission audit evidence); on any failure it is left empty. A failure is logged at warn
-    /// level with the reason.
+    /// Shape: one short transaction under the bounds of `kMemberLockTimeout` and
+    /// `kMemberStatementTimeout`. (1) `SELECT ... FOR KEY SHARE` on the group rows the agent
+    /// belongs to, ascending by id, in ONE statement. (2) `DELETE` of the agent's member rows in
+    /// exactly those groups, `RETURNING group_id`. A group the agent joined after step 1's
+    /// snapshot is not in that set and its member row is NOT removed by this call; a member row
+    /// added in a locked group before step 2 IS removed.
     ///
-    /// Once the DELETE has committed nothing here may report failure: `removed_count`, when non-null,
-    /// receives the number of rows removed (set before any allocation; 0 on a `false` return), and
-    /// the copy into `removed_group_ids` is best effort. If it throws (out of memory) the id vector is
-    /// left EMPTY while `removed_count` is still the true count and the call still returns true, so a
-    /// caller detects incomplete evidence by `removed_group_ids->size() != *removed_count`.
+    /// LOCK ORDER (what this does and does not guarantee). `delete_agent` takes `FOR KEY SHARE` on
+    /// the group rows the agent belongs to, ascending by id, then deletes only the member rows of
+    /// those groups. This NARROWS the deadlocks that involve a member row, it does not remove
+    /// them: the decommission touches member rows only under groups it holds, and the group
+    /// delete's cascade cannot reach a group while that lock is held.
+    ///
+    /// It does NOT make the pair deadlock-free. Group-row locks are ordered only within one
+    /// statement. The cycle is with a GROUP DELETE, whose subtree lock is `FOR UPDATE` and so
+    /// conflicts with `FOR KEY SHARE`: `delete_group_recording_grants` repeats its lock statement
+    /// (up to `kMaxSubtreeLockPasses`) and keeps earlier locks, so a group that joins the subtree
+    /// while a pass waits is locked out of id order, and a decommission holding that group's KEY
+    /// SHARE lock while waiting for a higher id forms a cycle. `update_group` locks `FOR NO KEY
+    /// UPDATE`, which is compatible with `FOR KEY SHARE` (its one exception, the moved group's own
+    /// row when the same update also changes the name, takes `FOR UPDATE`). Postgres aborts one
+    /// side (SQLSTATE 40P01) when its `deadlock_timeout` elapses before the lock timeout (2 s for
+    /// a member write, 1 s for the settings sweep); with a longer `deadlock_timeout` both sides
+    /// can instead surface as `lock_timeout`. Either way both sides report a retryable fault and
+    /// leave memberships and groups consistent.
+    ///
+    /// Also not ordered: the cascade's own member and role row order; `add_member`;
+    /// `refresh_dynamic_membership` (no production caller; it takes member rows before the group
+    /// row's KEY SHARE, the reverse order).
+    ///
+    /// Faults are classified from the first failing statement's SQLSTATE (`kMemberFaultReasons`),
+    /// logged at warn level with a fixed reason token and counted on
+    /// `yuzu_server_mgmt_group_member_write_fault_total{method="delete_agent",reason}`. On a
+    /// `commit_unconfirmed` fault the ids the transaction removed are logged, labelled
+    /// PROVISIONAL (first 50 and the total): they are what the DELETE returned, not a confirmed
+    /// erasure.
+    ///
+    /// `removed_group_ids`, when non-null, is cleared and, on a true return only, filled with the
+    /// ids of the groups the agent was removed from, so the caller can record WHICH scopes the
+    /// device left (the decommission audit evidence); `removed_count`, when non-null, receives the
+    /// number of rows removed (0 on a false return). Both are published only after the COMMIT
+    /// was acknowledged. The id list is built inside the transaction, so an out-of-memory
+    /// condition while building it rolls the delete back (a false return) instead of leaving a
+    /// committed delete with missing evidence; the cascade still compares the two for the
+    /// defensive case.
     [[nodiscard]] bool delete_agent(std::string_view agent_id,
                                     std::vector<std::string>* removed_group_ids = nullptr,
                                     std::size_t* removed_count = nullptr);
@@ -469,6 +581,11 @@ private:
     std::atomic<XactStatusFaultForTest> xact_status_fault_{XactStatusFaultForTest::kNone};
     std::mutex commit_fault_mu_;
     std::function<void()> commit_fault_hook_; // guarded by commit_fault_mu_
+    std::function<void()> member_mid_txn_hook_; // guarded by commit_fault_mu_
+    // The membership-delete bounds in effect, milliseconds (kMember* in production).
+    std::atomic<std::int64_t> member_lock_timeout_ms_{kMemberLockTimeout.count()};
+    std::atomic<std::int64_t> member_statement_timeout_ms_{kMemberStatementTimeout.count()};
+    std::atomic<std::int64_t> member_idle_timeout_ms_{kMemberIdleInTxnTimeout.count()};
 
     /// How an unacknowledged COMMIT of the delete transaction `xact_id` for group `id` ended.
     DeleteOutcome resolve_unconfirmed_delete(const std::string& id, const std::string& xact_id);

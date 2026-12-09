@@ -198,6 +198,54 @@ history:
     a false drift for a `service-running` rule on a reachable bus with no systemd). The shared
     `systemd_error_name_is_absence` still lists `ServiceUnknown`; only a call addressed to
     `org.freedesktop.systemd1` is carved out.
+  - 2026-12-04 - #8985 Stage 2 (the File mechanism on Windows; no design change): the File worker now
+    reports a stalled pass through `inert`, using the same `stalled` field and the same 180 s stall
+    deadline as the Service mechanisms. The worker's thread is marked active from its wake from the
+    completion-port wait until it next waits on it, so the interval covers the pass, the pass's tail
+    after it releases the lock, and any wait of that thread for the mechanism's lock. A worker that stays
+    in that interval past the deadline reads inert, so `file` leaves `yuzu.spark_mechs` and the shipped
+    `YuzuSparkFileMechanismInert` rule (a deficit rule that names no cause) can fire after its 10 minute
+    hold. It clears by itself when the pass ends, and the worker then logs one warning-level line
+    (unless the agent is stopping: the loop exits first and nothing is logged),
+    `spark_file: worker ran one pass for N ms (stall deadline M ms): the file mechanism read inert from
+    the deadline until the pass ended`. Nothing is logged when the stall begins, because a stuck thread
+    cannot log. `boot_inert` is untouched: Guardian still treats the mechanism as armable (a rule is not
+    reclassified Unsupported). If the mechanism's lock is held across the stalled interval, either by
+    the worker's own pass or by a caller thread the worker is waiting on, `watch()` waits for the lock
+    rather than failing and is neither refused nor completed until the lock is released. The File worker has no death path to report (it leaves its loop only
+    when stopped), so `worker_dead` stays false. Accepted limits (owner rulings): a worker parked in its idle
+    wait that dies or wedges is not detected, nor is a hung operating system call on the detached probe,
+    verify or re-arm lanes; the wire carries no cause (#8987); on Windows a pass in flight across a long
+    suspend can read stalled on wake; forced native thread termination is not proven covered. Also not
+    covered, and not an owner ruling: a worker whose passes keep completing but starve an obligation (the
+    pulse measures an interval, not progress), so a listed `file` is not proof the worker is serving. The
+    Registry sweeper still has no hang detection (a later stage).
+  - 2026-12-05 - #7877 R3 PR-A and #8848 (Windows only; the Registry mechanism is not enabled in
+    production, `prefer_spark_` is false, and the factory path-verification interval is 0) - the
+    Registry mechanism can also hold a name-only change notification on each ancestor of a watched
+    key that it can open and register (the ancestor event chain), armed only by a positive
+    path-verification interval. A signal stages one event verification per watch per 5 s on the
+    verification lane, and a decided answer settles the chain debt (only when the install ran:
+    otherwise the snapshot is voided and the debt stays owed) and, for a Target watch, sends the
+    watch's synthetic fire (an Ancestor watch has no key to have changed and stages none): that is
+    how a parent renamed away and back inside one interval is noticed, through an ancestor the chain
+    holds. Two rules go beyond the original plan. The repair pull: when a re-arm replaces a
+    complete chain with a partial one for a transient cause, the periodic check can be pulled
+    forward to about one floor (5 s) after the install, once per partial episode. The unnamed-watch
+    strike: an event verification of a watch that recorded no key name cannot
+    decide, so a decided answer is counted as a strike and three strikes fault the watch; any
+    signal counts, so unrelated sibling churn can fault an unnamed watch after about three floors
+    (15 s), once per unnamed episode (a residual in the flip-gate register). A parent renamed away and back
+    is not noticed through a level a partial chain does not watch, while the one-shot wait is spent
+    (up to about 15 s after a signal when the verification lane has room, and longer while launches are refused; derived), for a re-pointed registry link, for the ancestors of
+    an `HKCR` watch, or for a root-sheltered watch after a hive reload (no notification is promised to
+    recover that one, only the sampled check does; with the check off it stays deaf until the next change among the names under the HKU root, with it on the deaf window is bounded by the interval (at least 5 s) plus the sweep wake, probe latency and back-off; a bounded post-reload recheck for root-sheltered watches is a recorded follow-up, #9650). The chain has no switch of its own, and no rate bound is enforced on commits or
+    confirming opens. The per-watch Registry warnings (seven kinds: the last two, a partial chain and owed chain work that stayed unlaunched for three floors while the watch was Idle, are new here) gain a one-hour hold-off per watch and kind. The seventh, the starvation warn, prints a threshold ("for at least N s", 15 at the 5 s floor), gives the cause as "the verification lane had no room, or the sweeper did not reach the watch in time", is not repeated within a starvation episode and is logged at most once an hour per watch; a line the hold-off held off waits until the hour is over, and a line that was never emitted (a failed staging, or a log call that threw and was given back whole) is staged again on the next Idle visit. A launch the lane declines parks the watch Deferred, and that ends the episode, so a persistent launch refusal does not produce the line and is seen only in the test-only counters `chain_verify_refused` and `verify_admission_rejected` (residual (5) in the flip-gate register).
+    The chain's cost (handles, thread-pool waits, Security-log events) is not measured. Handles and
+    kernel registrations grow with the number of watches times (K-1) ancestors (K path components);
+    the pool waits are two per watch and the waiter threads about one per 64 waits, and neither
+    depends on the path depth. The ADR-0021 amendment is owed (#9658): the opt-in cost is no longer
+    O(mechanisms) threads. (#7877 was closed 2026-12-05; the live tracker is #9604.)
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -342,11 +390,27 @@ Verified safe to change now:
   additive `boot_inert` field rather than the union `inert`, so a rule reconciled during a
   transient runtime-degraded episode stays Arm/Committed instead - the delta this bullet used to
   document no longer exists for that case. The same holds for the runtime states the Service
-  mechanisms gained in #8985 (worker thread dead, system bus lost on Linux, pass stalled): they fold into `inert`
+  mechanisms gained in #8985 (worker thread dead, system bus lost on Linux, pass stalled) and for a File worker
+  stalled inside a pass (#8985 Stage 2): they fold into `inert`
   and never into `boot_inert`, so its rules stay supported rather than `Unsupported`; a dead
-  thread then refuses new watches (a failed arm, not an unsupported rule). Where Guardian records
-  such a refused arm, and whether a later reconcile retries it, has not been verified: a check for
-  the flip.
+  Service thread then refuses new watches (a failed arm, not an unsupported rule), while a stalled worker is
+  never refused as unsupported (if the mechanism lock is held across a File stall, by the worker's own pass or
+  by a caller thread the worker is waiting on, `watch()` waits for the lock rather than failing, and
+  is neither refused nor completed until the lock is released).
+  Where Guardian records such a refused arm, and whether a later reconcile retries it, has not
+  been verified: a check for the flip.
+  At the Guardian layer (dormant while `prefer_spark_` is false) a lock-held stall is not seen as
+  a refused arm. The engine's arm is the non-waiting attach (`attach_rule(NonWaiting{}, ...)`,
+  `guardian_engine.cpp`), so the backend call runs on a detached runtime worker. A claim still
+  unresolved after `backend_op_deadline` (5 s by default, `guardian_spark_runtime.hpp`) is
+  abandoned as Wedged by the maintenance pass on the next heartbeat tick: it is counted as a failed
+  resolution in the arm-acknowledgment ledger, the policy generation is held and not acknowledged,
+  an identical re-push is Suppressed for up to `kWedgeSuppressMaxDecisions` (10) decisions, and a
+  forced Reapply after that does not unstick the wedged claim (`guardian_arm_ack.hpp`). The claim
+  is released only when the blocked worker returns: a late success is adopted, a late failure lets
+  the next push re-arm the rule. The blocked worker also holds the engine's per-type
+  mechanism-operations mutex (`spark_engine.cpp`), so other File arms and disarms queue behind it.
+  This is read from the code and comments and was not measured with a stalled worker.
 - **Nothing server-side breaks.** The Guardian status surface is still mock/placeholder
   (§Health/status surface), so no server code validates status tokens yet. This is the
   cheapest moment to introduce one; rung 4 owns its wiring.
@@ -1802,7 +1866,8 @@ sweeper-failure and File worker-failure cases, and only once the flag has flippe
 does not cover a dropped report. `subscription_establishment()` itself reports
 `coverage = None` while the type's mechanism `stats().inert` is true; `established_at` is left
 untouched. Since #8985 the same overlay applies to the Service mechanisms while they read inert for a
-dead worker thread, a lost system bus (Linux) or a stalled pass, so `None` there can also sit over a watch that
+dead worker thread, a lost system bus (Linux) or a stalled pass, and to the File mechanism while its worker
+reads stalled, so `None` there can also sit over a watch that
 is still established (a stall is a measured interval, not proof of a deadlock). That overlay is a conservative snapshot, not a coherent one: `inert` is read beside the
 cached value, so `None` can coexist with a newer staged `Notification`, and a stale `Notification`
 can be read once `inert` has cleared. It leaves two windows open. Before the flip, at the default
@@ -1909,6 +1974,10 @@ consumer of `inert` needs and two further recorded limits.
    Since #8985 the Service mechanisms add runtime causes to that union, each with its
    own field (`worker_dead`, `backend_down` on Linux only, `stalled`); none sets `boot_inert`. `stalled` is an
    active-interval measurement (one pass of the poll or SCM thread past 180 s), not proof of a deadlock.
+   Since #8985 Stage 2 the File worker adds `stalled` too (one pass of its thread, its tail, or a wait of
+   that thread for the mechanism's lock, past the same 180 s); it is the third, derived cause beside
+   `boot_inert_` and `degraded_` and has no writer in the pass-outcome code, so a recovery pass neither sets
+   nor clears it. `worker_dead` and `backend_down` stay false for File.
 3. File and Registry differ:
    - Retry wake. File's wake IS its retry: an open episode always has a retry scheduled, at the
      backoff deadline or at once if that deadline has already passed, so an otherwise idle worker
@@ -2022,9 +2091,46 @@ consumer of `inert` needs and two further recorded limits.
    the wire carries no cause, so the fleet series cannot tell dead from stalled from bus-lost
    (#8987); a dead Service worker is log-only for Guardian (the rule stays supported while `watch()`
    refuses, and where a refused arm lands is a flip-time check); on Windows (and, unverified, macOS) a
-   pass in flight across a long suspend can read stalled on wake, because the steady clock counts
-   sleep there, and on Linux a non-suspend pause past the deadline can do the same; forced native thread termination is not proven covered. This change does not resolve the
+   pass in flight across a long suspend can read stalled on wake, because the steady clock is taken to count
+   sleep there (an owner premise, not measured), and on Linux a non-suspend pause past the deadline can do the same; forced native thread termination is not proven covered. This change does not resolve the
    remainder for any other mechanism.
+   **Status (2026-12-04, #8985 Stage 2, the File mechanism on Windows).** The File mechanism now leaves
+   `yuzu.spark_mechs` while one pass of its worker thread, the pass's tail after it releases the lock, or a
+   wait of that thread for the mechanism's lock has lasted longer than 180 s. A stalled worker is inert but
+   not boot-inert, so Guardian still treats it as armable (a rule is not reclassified Unsupported); if the
+   mechanism's lock is held across the stalled interval, by the worker's own pass or by a caller thread
+   the worker is waiting on, `watch()` waits for the lock rather than failing, neither refused nor
+   completed until the lock is released.
+   At the Guardian layer (dormant while `prefer_spark_` is false) a lock-held stall is not seen as a
+   refused arm: the engine's arm is the non-waiting attach, so the backend call runs on a detached
+   runtime worker, and a claim unresolved after `backend_op_deadline` (5 s by default) is abandoned
+   as Wedged on the next heartbeat maintenance tick (counted as a failed resolution, the generation
+   held and not acknowledged, identical re-pushes Suppressed for a bounded number of decisions; a
+   forced Reapply does not unstick it). The claim is released only when the blocked worker returns,
+   a late success being adopted and a late failure re-armed on the next push, and the blocked worker
+   holds the engine's per-type mechanism-operations mutex (`spark_engine.cpp`), so other File arms
+   and disarms queue behind it. This is read from the code and comments and was not measured with a
+   stalled worker.
+   The state clears by itself when the pass ends, and the worker then logs one warning-level line, unless the agent is stopping (`spark_file: worker ran
+   one pass for N ms (stall deadline M ms): the file mechanism read inert from the deadline until the pass
+   ended`). Nothing is logged at onset, so a stall that never ends shows only as `file` missing with no
+   start error and no `worker pass failed` lines; only an agent restart clears it, and a stop waits for the
+   stuck worker with no bound of its own, so that stop is ended by the 20 s `ShutdownDeadlineGuard` (exit
+   code 4), not completed cleanly. `YuzuSparkFileMechanismInert`
+   reads the deficit of the `file` series whatever the cause, so it can fire for a stall after its 10
+   minute hold with no rule change. The File worker has no death path to report: it leaves its loop only
+   when stopped. A listed `file` means the mechanism registered, bound its OS facility at start and is not
+   in a failed-pass episode, and its worker has not been seen inside one pass longer than 180 s; it is not
+   proof the worker is serving. Two known cases read as listed although the worker is not making progress:
+   a worker deaf in its idle wait (owner ruling 67) and a worker whose passes keep completing but starve
+   an obligation (the pulse measures an interval, not progress, so repeated passes just under the deadline,
+   or a storm of short passes, never read stalled; spark_worker_pulse.hpp states this). Accepted limits
+   (owner rulings): a worker that dies or wedges while parked in its idle wait
+   is not detected, nor is a hung operating system call on the detached probe, verify or re-arm lanes; the
+   wire carries no cause (#8987); on Windows a pass in flight across a long suspend can read stalled on
+   wake, because the steady clock is taken to count sleep there; forced native thread termination is not
+   proven covered. The Registry sweeper still has no hang detection, so the liveness remainder is not
+   resolved for it.
 
 **R5.7 as implemented (rung 9c PR-6 item 2, 2026-09-19)**: the re-measurement this section
 calls for is built and run. T2 is a new runtime-side log line at the LAST statement of
@@ -2792,10 +2898,10 @@ distinguishes them; **owned by rung 1** (observe-only), not left open. (sre F3.)
 > every `watch()` would be refused: "looks healthy, can detect nothing".
 >
 > Rung 1 therefore ships an `inert` bit on `SparkMechanismStats`, set at `start()` by
-> each mechanism (File and Registry can also raise it at runtime, R5.7 (b), and the Service mechanisms for their runtime causes, #8985), and
+> each mechanism (File and Registry can also raise it at runtime, R5.7 (b), and the Service mechanisms and, for a stalled pass, the File worker for their runtime causes, #8985), and
 > **excludes inert mechanisms from the `yuzu.spark_mechs` capability
 > CSV** — so `yuzu_fleet_spark_mechanisms{os,mechanism}` now counts only mechanisms that
-> are registered **and functional**. Inert mechanisms still report their counters;
+> are registered and not reported inert (listed is not proof the worker is serving, see the 2026-12-04 Stage 2 status above). Inert mechanisms still report their counters;
 > inertness suppresses the capability *claim*, not the telemetry.
 >
 > Deferred to rung 2 under #2084 when this note was written (current status below): the
@@ -2810,8 +2916,10 @@ distinguishes them; **owned by rung 1** (observe-only), not left open. (sre F3.)
 > `yuzu_fleet_spark_armed_faulted` gauge ships; its alert is still commented out. Liveness is
 > partial: Service worker death was not reported through `inert`; that remainder moved to a
 > follow-up issue (#8985), and for the Service mechanisms a dead worker thread, a lost system bus
-> (Linux) and a pass past 180 s are now reported through `inert` (R5.7 (g)(5)). A File worker wedged inside a
-> callback also still reads healthy (`spark_file.cpp`). Owner ruling (Dave, 2026-11-29): this liveness remainder, a
+> (Linux) and a pass past 180 s are now reported through `inert` (R5.7 (g)(5)), and so is a File worker
+> stalled inside a pass past 180 s (#8985 Stage 2, `spark_file.cpp`); a File worker parked in its idle wait,
+> the detached File lanes, a File worker whose passes keep completing but starve an obligation (the pulse
+> measures an interval, not progress) and the whole Registry sweeper are not covered by that. Owner ruling (Dave, 2026-11-29): this liveness remainder, a
 > dead or wedged Spark worker that is not reported, still blocks the `prefer_spark` flip and
 > must be resolved or explicitly accepted before it. The fleet series also cannot tell an
 > unsupported mechanism from one that failed to register, failed at start or is degraded at

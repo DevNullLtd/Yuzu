@@ -33,13 +33,13 @@ SliceAnswer judge(std::vector<std::string> rows, bool terminal = true, bool satu
 }
 
 DeviceView in_flight(std::string cursor = {}, int stalls = 0, int restarts = 0,
-                     std::string reason = {}) {
-    return {DeviceState::in_flight, std::move(cursor), stalls, restarts, std::move(reason)};
+                     std::string reason = {}, int busy = 0) {
+    return {DeviceState::in_flight, std::move(cursor), stalls, restarts, std::move(reason), busy};
 }
 
 /// The view the store would hold after `step`.
 DeviceView stored(const DeviceStep& s) {
-    return {s.next_state, s.cursor, s.stalls, s.restarts, s.reason};
+    return {s.next_state, s.cursor, s.stalls, s.restarts, s.reason, s.busy};
 }
 
 SliceAnswer answer_of(SliceOutcome outcome, std::string reason = "none", std::string cursor = {}) {
@@ -78,6 +78,16 @@ void check_unknown(const SliceAnswer& a, std::string_view reason) {
 }
 
 } // namespace
+
+TEST_CASE("the tick budget is spent at its length and not before", "[file_search_job]") {
+    // Zero is a valid reading of a monotonic clock, so a start of zero spends nothing early.
+    CHECK_FALSE(tick_budget_spent(0, 0));
+    CHECK_FALSE(tick_budget_spent(0, kTickBudgetMs - 1));
+    CHECK(tick_budget_spent(0, kTickBudgetMs));
+    CHECK(tick_budget_spent(0, kTickBudgetMs + 1));
+    CHECK_FALSE(tick_budget_spent(7'000, 7'000 + kTickBudgetMs - 1));
+    CHECK(tick_budget_spent(7'000, 7'000 + kTickBudgetMs));
+}
 
 TEST_CASE("state tokens round-trip and refuse anything else", "[file_search_job]") {
     // The store's status CHECK and the runner's string comparisons depend on these spellings.
@@ -204,8 +214,10 @@ TEST_CASE("an answer the server cut is unknown", "[file_search_job]") {
         const std::vector<StoredChunk> before_trailer{{1, 0, cut}, {2, 1, tail}};
         check_unknown(read_slice_answer(assemble_answer(before_trailer, true, false), 0),
                       "answer_too_large");
-        // On the trailer's own chunk the marker is the last row.
-        check_unknown(judge({trailer("ok"), std::string(marker)}), "no_search_row");
+        // The server's cut is judged before the trailer, so the marker as the last row, or as the
+        // only row, is still the server's cut and not a missing trailer (#9240).
+        check_unknown(judge({trailer("ok"), std::string(marker)}), "answer_too_large");
+        check_unknown(judge({std::string(marker)}), "answer_too_large");
     }
     // A file merely named like a marker sits mid-row and changes nothing.
     const std::string named = "match|/tmp/" + std::string(kServerRowCapMarker) + "|file|-|1|2|user";
@@ -266,6 +278,125 @@ TEST_CASE("busy retries the same cursor without a stall", "[file_search_job]") {
     CHECK(step->cursor == "c");
     CHECK(step->stalls == 2);
     CHECK(step->reason == "device_busy");
+}
+
+TEST_CASE("the 120th busy answer in a row ends the device, and any other answer resets the count",
+          "[file_search_job]") {
+    const SliceAnswer busy = answer_of(SliceOutcome::busy, "device_busy");
+    DeviceView view = in_flight("c");
+    for (int n = 1; n < kMaxDeviceBusy; ++n) {
+        const auto step = next_device_step(view, busy);
+        REQUIRE(step);
+        REQUIRE(step->next_state == DeviceState::pending);
+        CHECK(step->busy == n);
+        CHECK(step->stalls == 0);
+        CHECK(step->cursor == "c");
+        view = stored(*step);
+        view.state = DeviceState::in_flight;
+    }
+    REQUIRE(view.busy == kMaxDeviceBusy - 1);
+
+    // The 119th busy answer left it pending; a different answer starts the count again.
+    const auto other = next_device_step(view, answer_of(SliceOutcome::unknown, "answer_timeout"));
+    REQUIRE(other);
+    CHECK(other->busy == 0);
+    CHECK(other->next_state == DeviceState::pending);
+    const auto ok = next_device_step(view, answer_of(SliceOutcome::ok, "none", "d"));
+    REQUIRE(ok);
+    CHECK(ok->busy == 0);
+    const auto restart = next_device_step(in_flight("c", 0, 0, "", 119),
+                                          answer_of(SliceOutcome::invalid, "bad_cursor"));
+    REQUIRE(restart);
+    CHECK(restart->busy == 0);
+
+    const auto last = next_device_step(view, busy);
+    REQUIRE(last);
+    CHECK(last->next_state == DeviceState::unknown);
+    CHECK(last->reason == kReasonBusyLimit);
+    CHECK(last->busy == kMaxDeviceBusy);
+    CHECK(last->cursor == "c");
+    CHECK(last->stalls == 0);
+}
+
+TEST_CASE("a match row over the byte bound makes the answer unknown, nothing read",
+          "[file_search_job]") {
+    // The bound and the token are the literals the column CHECK and the reader contract spell.
+    CHECK(kMaxMatchRowBytes == 196'608u);
+    CHECK(kReasonMatchRowTooLarge == "match_row_too_large");
+
+    const std::string prefix = "match|";
+    const auto row_of = [&](std::size_t bytes) {
+        return prefix + std::string(bytes - prefix.size(), 'x');
+    };
+    const std::string over = row_of(kMaxMatchRowBytes + 1);
+    const std::string exact = row_of(kMaxMatchRowBytes);
+
+    // No match and no cursor is read out of an answer that holds one: the match and the cursor
+    // rows sit before the over-bound row, so each is already read when the row is reached.
+    const SliceAnswer refused = judge({kMatch, "cursor|c", over, trailer("ok")});
+    check_unknown(refused, "match_row_too_large");
+    CHECK(refused.cursor.empty());
+    const SliceAnswer kept = judge({exact, "cursor|c", trailer("ok")});
+    CHECK(kept.outcome == SliceOutcome::ok);
+    CHECK(kept.matches == std::vector<std::string>{exact});
+    CHECK(kept.cursor == "c");
+
+    // Only a match row is judged: a long row of another kind changes nothing.
+    const std::string gap = "gap|" + std::string(kMaxMatchRowBytes + 1, 'x');
+    CHECK(judge({gap, trailer("ok")}).outcome == SliceOutcome::ok);
+
+    // The server's cut and a missing trailer are judged first.
+    check_unknown(judge({over, std::string(kServerTruncationMarker)}), "answer_too_large");
+    check_unknown(judge({over, trailer("ok")}, true, true), "answer_too_large");
+    check_unknown(judge({over}), "no_search_row");
+
+    // The device counts a stall; the third ends it `unknown` with this reason.
+    const SliceAnswer too_large = judge({over, trailer("ok")});
+    DeviceView view = in_flight("c");
+    for (int stall = 1; stall <= kMaxDeviceStalls; ++stall) {
+        const auto step = next_device_step(view, too_large);
+        REQUIRE(step);
+        CHECK(step->stalls == stall);
+        CHECK(step->next_state ==
+              (stall < kMaxDeviceStalls ? DeviceState::pending : DeviceState::unknown));
+        view = stored(*step);
+        view.state = DeviceState::in_flight;
+    }
+    CHECK(view.reason == "match_row_too_large");
+}
+
+TEST_CASE("an ok answer that returns the cursor it was sent is a stall, not progress",
+          "[file_search_job]") {
+    const SliceAnswer same = answer_of(SliceOutcome::ok, "none", "c");
+    DeviceView view = in_flight("c");
+    for (int stall = 1; stall <= kMaxDeviceStalls; ++stall) {
+        const auto step = next_device_step(view, same);
+        REQUIRE(step);
+        CHECK(step->stalls == stall);
+        CHECK(step->cursor == "c");
+        CHECK(step->reason == kReasonCursorNotAdvancing);
+        CHECK(step->coverage.empty());
+        CHECK(step->next_state ==
+              (stall < kMaxDeviceStalls ? DeviceState::pending : DeviceState::unknown));
+        view = stored(*step);
+        view.state = DeviceState::in_flight;
+    }
+
+    // A cursor that moved is progress and resets the count; so is the first page, which was sent no
+    // cursor, and a final answer, which carries none.
+    const auto moved =
+        next_device_step(in_flight("c", 2), answer_of(SliceOutcome::ok, "none", "d"));
+    REQUIRE(moved);
+    CHECK(moved->next_state == DeviceState::pending);
+    CHECK(moved->stalls == 0);
+    CHECK(moved->cursor == "d");
+    const auto first = next_device_step(in_flight(), same);
+    REQUIRE(first);
+    CHECK(first->stalls == 0);
+    CHECK(first->cursor == "c");
+    const auto done = next_device_step(in_flight("c", 2), answer_of(SliceOutcome::ok));
+    REQUIRE(done);
+    CHECK(done->next_state == DeviceState::done);
 }
 
 TEST_CASE("the third stall ends the device, and progress resets the count", "[file_search_job]") {
@@ -341,11 +472,15 @@ TEST_CASE("the trial passes, fails or waits", "[file_search_job]") {
     REQUIRE(stalled_out.state == DeviceState::unknown);
     const DeviceView refused = view_after({answer_of(SliceOutcome::invalid, "pattern_too_long")});
     REQUIRE(refused.state == DeviceState::failed);
+    const DeviceView no_root = view_after({answer_of(SliceOutcome::invalid, "root_not_found")});
+    REQUIRE(no_root.state == DeviceState::failed);
+    REQUIRE_FALSE(has_answered(no_root));
 
     const CanaryVerdict hold{CanaryAction::hold, {}};
     const CanaryVerdict running{CanaryAction::running, {}};
     const CanaryVerdict silent{CanaryAction::fail, "canary_no_answer"};
     const CanaryVerdict too_long{CanaryAction::fail, "pattern_too_long"};
+    const CanaryVerdict no_such_root{CanaryAction::fail, "root_not_found"};
     struct Row {
         std::vector<DeviceView> views;
         CanaryVerdict open;   ///< window not passed
@@ -357,6 +492,12 @@ TEST_CASE("the trial passes, fails or waits", "[file_search_job]") {
         {{busy_only, busy_only}, hold, silent},    {{busy_only, finished}, hold, running},
         {{stalled_out, waiting}, hold, silent},    {{stalled_out, finished}, hold, running},
         {{finished, refused}, too_long, too_long}, {{waiting, refused}, too_long, too_long},
+        // Owner ruling 2026-12-06 (#9235): a missing root fails its device, not the job, until
+        // every trial device has it.
+        {{finished, no_root}, running, running},   {{no_root, no_root}, no_such_root, no_such_root},
+        {{waiting, no_root}, hold, silent},        {{busy_only, no_root}, hold, silent},
+        {{paged, no_root, waiting}, hold, running},
+        {{no_root, refused}, too_long, too_long},
     };
     for (std::size_t i = 0; i < table.size(); ++i) {
         for (const bool window_passed : {false, true}) {
@@ -427,15 +568,96 @@ TEST_CASE("an answered device is told from the stored columns and never forgotte
     CHECK(has_answered(capped));
 }
 
-TEST_CASE("a job is done when every device is terminal", "[file_search_job]") {
-    std::vector<DeviceView> views;
-    CHECK_FALSE(job_done(views));
-    for (const DeviceState s :
-         {DeviceState::done, DeviceState::capped, DeviceState::unknown, DeviceState::failed})
-        views.push_back({s, "", 0, 0, ""});
-    CHECK(job_done(views));
-    views.push_back({DeviceState::pending, "", 0, 0, ""});
-    CHECK_FALSE(job_done(views));
-    views.back().state = DeviceState::in_flight;
-    CHECK_FALSE(job_done(views));
+TEST_CASE("validate_spec accepts the plugin's kinds tokens and an empty kinds, and refuses any other",
+          "[file_search_job]") {
+    for (const std::string_view kinds : {"", "files", "directories", "both"})
+        CHECK(validate_spec("/srv", "*.log", kinds) == SpecDecision::ok);
+    for (const std::string_view kinds : {"file", "Files", "all", " files", "files ", "directories,files"})
+        CHECK(validate_spec("/srv", "*.log", kinds) == SpecDecision::invalid_kinds);
+}
+
+TEST_CASE("validate_spec bounds the root: non-empty, at most 4,096 bytes, plain text",
+          "[file_search_job]") {
+    CHECK(kMaxRootBytes == 4096);
+    CHECK(validate_spec("", "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec(std::string(4096, 'a'), "*.log", "") == SpecDecision::ok);
+    CHECK(validate_spec(std::string(4097, 'a'), "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec(std::string("/sr\0v", 5), "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec("/sr\x1f" "v", "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec("/sr\x7f" "v", "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec("/sr\nv", "*.log", "") == SpecDecision::invalid_root);
+    // UTF-8 bytes (all above 0x7F) are plain text; the byte count is what the cap measures.
+    CHECK(validate_spec("/srv/caf\xc3\xa9", "*.log", "") == SpecDecision::ok);
+    CHECK(validate_spec(std::string(2049, '\xc3') + std::string(2048, 'a'), "*.log", "") ==
+          SpecDecision::invalid_root);
+}
+
+TEST_CASE("validate_spec bounds the pattern: non-empty, at most 128 bytes, plain text",
+          "[file_search_job]") {
+    CHECK(kMaxPatternBytes == 128);
+    CHECK(validate_spec("/srv", "", "") == SpecDecision::invalid_pattern);
+    CHECK(validate_spec("/srv", std::string(128, 'a'), "") == SpecDecision::ok);
+    CHECK(validate_spec("/srv", std::string(129, 'a'), "") == SpecDecision::invalid_pattern);
+    CHECK(validate_spec("/srv", std::string("*.l\0g", 5), "") == SpecDecision::invalid_pattern);
+    CHECK(validate_spec("/srv", "*.l\x01g", "") == SpecDecision::invalid_pattern);
+}
+
+TEST_CASE("validate_spec names the first defect in the order root, pattern, kinds",
+          "[file_search_job]") {
+    CHECK(validate_spec("", "", "nope") == SpecDecision::invalid_root);
+    CHECK(validate_spec("/srv", "", "nope") == SpecDecision::invalid_pattern);
+    CHECK(validate_spec("/srv", "*.log", "nope") == SpecDecision::invalid_kinds);
+    CHECK(to_token(SpecDecision::invalid_root) == "invalid_root");
+    CHECK(to_token(SpecDecision::invalid_pattern) == "invalid_pattern");
+    CHECK(to_token(SpecDecision::invalid_kinds) == "invalid_kinds");
+}
+
+TEST_CASE("approval_subject is equal for equal inputs and differs when any input differs",
+          "[file_search_job]") {
+    const std::string digest(64, 'a');
+    const std::string base = approval_subject("/srv", "*.log", "files", 3, digest);
+    CHECK(base == approval_subject("/srv", "*.log", "files", 3, digest));
+    CHECK(base != approval_subject("/srv2", "*.log", "files", 3, digest));
+    CHECK(base != approval_subject("/srv", "*.txt", "files", 3, digest));
+    CHECK(base != approval_subject("/srv", "*.log", "both", 3, digest));
+    CHECK(base != approval_subject("/srv", "*.log", "files", 4, digest));
+    CHECK(base != approval_subject("/srv", "*.log", "files", 3, std::string(64, 'b')));
+}
+
+TEST_CASE("approval_subject length prefixes keep one text split two ways distinct",
+          "[file_search_job]") {
+    const std::string digest(64, 'c');
+    CHECK(approval_subject("a", "bc", "files", 1, digest) !=
+          approval_subject("ab", "c", "files", 1, digest));
+    CHECK(approval_subject("/s", "p", "", 1, digest) != approval_subject("/s", "", "p", 1, digest));
+    // A value that holds the format's own separators cannot pass for the next field.
+    CHECK(approval_subject("/s\npattern=1:p", "x", "files", 1, digest) !=
+          approval_subject("/s", "p", "files", 1, digest));
+}
+
+TEST_CASE("the approval subject's window marker is the job window", "[file_search_job]") {
+    const std::string subject = approval_subject("/srv", "*.log", "files", 3, std::string(64, 'a'));
+    CHECK(subject.starts_with("file_search_job window_s=" + std::to_string(kJobWindowMs / 1000) + "\n"));
+    CHECK(kJobWindowMs / 1000 == 86'400);
+}
+
+TEST_CASE("an approval id is a bounded token and its definition id is fixed", "[file_search_job]") {
+    CHECK(kApprovalDefinitionId == "file_search_job.create");
+    CHECK(kMaxApprovalIdBytes == 128);
+    CHECK(is_valid_approval_id("a"));
+    CHECK(is_valid_approval_id(std::string(128, 'x')));
+    CHECK(is_valid_approval_id("~!ticket-1_ABC"));
+    CHECK_FALSE(is_valid_approval_id(""));
+    CHECK_FALSE(is_valid_approval_id(std::string(129, 'x')));
+    CHECK_FALSE(is_valid_approval_id("with space"));
+    CHECK_FALSE(is_valid_approval_id("tab\tid"));
+    CHECK_FALSE(is_valid_approval_id(std::string("nul\0id", 6)));
+    CHECK_FALSE(is_valid_approval_id("del\x7f"));
+    CHECK_FALSE(is_valid_approval_id("caf\xc3\xa9"));
+}
+
+TEST_CASE("targets_digest_input ends every id with a newline", "[file_search_job]") {
+    CHECK(targets_digest_input(std::vector<std::string>{}) == "");
+    CHECK(targets_digest_input(std::vector<std::string>{"a"}) == "a\n");
+    CHECK(targets_digest_input(std::vector<std::string>{"a", "bc"}) == "a\nbc\n");
 }

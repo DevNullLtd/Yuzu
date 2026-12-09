@@ -4,7 +4,9 @@
  * the 5th/6th - legacy-sink loss visibility, same shape, unrelated feature; a #4783
  * governance follow-up added the 7th - the pre-network-arm legacy-sink drop, wired to
  * fleet visibility for the first time; #5403 added the 8th, #4472 the 9th, #5404 the 10th to
- * 20th - the Spark claim-lifecycle counters and the retained-tombstone count).
+ * 20th - the Spark claim-lifecycle counters and the retained-tombstone count; #7658 added the 21st
+ * and 22nd, the routine Spark-path volume counters, and the separate count-of-agents fault-trio
+ * table `kGuardianSparkFaultMetrics`, pinned to `GuardianSparkFaultStats` below).
  *
  * Mirrors test_guardian_journal_fleet_tags.cpp's four-way bind for the health family
  * (the counter table is plain sparse cumulative counters; the #5403 pending-Disarm and #4472
@@ -41,8 +43,11 @@
 namespace detail = yuzu::server::detail;
 using yuzu::agent::emit_guardian_health_age_tags;
 using yuzu::agent::emit_guardian_health_heartbeat_tags;
+using yuzu::agent::emit_guardian_spark_fault_tags;
+using yuzu::agent::guardian_spark_fault_stats;
 using yuzu::agent::GuardianHealthAgeStats;
 using yuzu::agent::GuardianHealthStats;
+using yuzu::agent::GuardianSparkFaultStats;
 using yuzu::agent::kGuardianCompensationDeadlineElapsedTag;
 using yuzu::agent::kGuardianCompensationPendingAgeTag;
 using yuzu::agent::kGuardianDisarmDeadlineElapsedTag;
@@ -79,6 +84,18 @@ static_assert(sizeof(GuardianHealthAgeStats) ==
               "age gauge was added or removed without its fleet MAX row. Add/remove the matching "
               "row in server/core/src/guardian_health_fleet_tags.hpp.");
 
+// The #7658 fault trio gets the SAME structural pin against ITS OWN table: GuardianSparkFaultStats
+// is a separate struct (a COUNT-OF-AGENTS family, emitted including 0 while the Spark path is
+// live), so a field added to it without a kGuardianSparkFaultMetrics row is a build break here,
+// and must never be "fixed" by squeezing the field into the SUM table.
+static_assert(sizeof(GuardianSparkFaultStats) ==
+                  detail::kNGuardianSparkFaultMetrics * sizeof(std::uint64_t),
+              "GuardianSparkFaultStats field count != kGuardianSparkFaultMetrics row count - a "
+              "Spark fault counter was added or removed without its fleet count row. Add/remove "
+              "the matching row in server/core/src/guardian_health_fleet_tags.hpp.");
+static_assert(std::has_unique_object_representations_v<GuardianSparkFaultStats>,
+              "GuardianSparkFaultStats gained padding - sizeof/8 is no longer its field count.");
+
 namespace {
 
 /// The age family's field count, derived from the struct (never a hand-typed literal).
@@ -110,6 +127,8 @@ GuardianHealthStats all_nonzero_stats() {
     s.detach_post_commit_failures = 17;    // #5404
     s.claims_dropped_at_stop = 18;         // #5404
     s.ack_maint_exceptions = 19;           // #5404
+    s.rules_skipped = 21;                  // #7658
+    s.rules_rebuilt_unhealthy = 22;        // #7658
     return s;
 }
 
@@ -143,10 +162,10 @@ TEST_CASE("guardian health: agent emit keys bind exactly to the server table",
         {"yuzu.guardian_unhealthy_refreshed", "2"},
         {"yuzu.guardian_priority_demoted", "3"},
         {"yuzu.guardian_outbox_backpressure_drops", "4"},
-        {"yuzu.guardian_legacy_sink_events_lost", "5"},    // #4783
-        {"yuzu.guardian_legacy_sink_gap_rules", "6"},      // #4783
-        {"yuzu.guardian_legacy_sink_dropped_unwired", "7"}, // #4783 governance follow-up
-        {"yuzu.guardian_disarm_deadline_elapsed", "8"},     // #5403
+        {"yuzu.guardian_legacy_sink_events_lost", "5"},        // #4783
+        {"yuzu.guardian_legacy_sink_gap_rules", "6"},          // #4783
+        {"yuzu.guardian_legacy_sink_dropped_unwired", "7"},    // #4783 governance follow-up
+        {"yuzu.guardian_disarm_deadline_elapsed", "8"},        // #5403
         {"yuzu.guardian_compensation_deadline_elapsed", "20"}, // #4472
         {"yuzu.guardian_orphan_disarms_started", "9"},         // #5404
         {"yuzu.guardian_dead_watchers_erased_on_lost", "10"},  // #5404
@@ -159,6 +178,8 @@ TEST_CASE("guardian health: agent emit keys bind exactly to the server table",
         {"yuzu.guardian_detach_post_commit_failures", "17"},   // #5404
         {"yuzu.guardian_claims_dropped_at_stop", "18"},        // #5404
         {"yuzu.guardian_ack_maint_exceptions", "19"},          // #5404
+        {"yuzu.guardian_rules_skipped", "21"},                 // #7658
+        {"yuzu.guardian_rules_rebuilt_unhealthy", "22"},       // #7658
     };
     // Per-key, NOT `CHECK(tags == expected)` - see the guardian-journal pin test's
     // comment for why a whole-map compare hides which key drifted.
@@ -467,4 +488,205 @@ TEST_CASE("guardian health ages: a quiescent agent emits no age tag, each age is
     emit_guardian_health_age_tags(one, GuardianHealthAgeStats{.compensation_pending_age_seconds = 3});
     REQUIRE(one.size() == 1);
     CHECK(one.count(kGuardianCompensationPendingAgeTag) == 1);
+}
+
+// ---- #7658: the Spark runtime catch-counter fault trio (count of agents, its own table) ------
+
+namespace {
+
+/// Distinct non-zero values per field, so a swapped pair in the emitter or the mapper is visible.
+GuardianSparkFaultStats distinct_fault_stats() {
+    GuardianSparkFaultStats s;
+    s.health_probe_failures = 31;
+    s.sweep_snapshot_failures = 62;
+    s.sweep_health_query_failures = 93;
+    return s;
+}
+
+/// A stand-in for GuardianSparkRuntime's three accessors. Each returns a distinct value (7, 8, 9)
+/// so a swapped pair in the mapper under test shows up as a wrong number in the struct.
+struct FakeSparkRuntime {
+    std::uint64_t health_probe_failures() const { return 7; }
+    std::uint64_t sweep_snapshot_failures() const { return 8; }
+    std::uint64_t sweep_health_query_failures() const { return 9; }
+};
+
+} // namespace
+
+TEST_CASE("guardian spark fault: agent emit keys bind exactly to the server count table",
+          "[guardian][health][fleet][spark_fault]") {
+    std::set<std::string> table_keys;
+    for (const auto& m : detail::kGuardianSparkFaultMetrics)
+        table_keys.insert(m.tag);
+    REQUIRE(table_keys.size() == detail::kNGuardianSparkFaultMetrics); // no duplicated tag
+
+    std::map<std::string, std::string> tags;
+    emit_guardian_spark_fault_tags(tags,
+                                   std::optional<GuardianSparkFaultStats>{distinct_fault_stats()});
+
+    // FIELD -> KEY: each key carries its OWN field's value (a swap leaves the key set identical).
+    const std::map<std::string, std::string> expected{
+        {"yuzu.guardian_health_probe_failures", "31"},
+        {"yuzu.guardian_sweep_snapshot_failures", "62"},
+        {"yuzu.guardian_sweep_health_query_failures", "93"},
+    };
+    for (const auto& [key, want] : expected) {
+        INFO("tag " << key);
+        REQUIRE(tags.count(key) == 1);
+        CHECK(tags.at(key) == want);
+    }
+    CHECK(tags.size() == expected.size());
+    // WRITER -> READER: nothing the agent emits may be unknown to the count table.
+    for (const auto& [key, val] : tags) {
+        INFO("emitted key not recognised by the server count table: " << key);
+        CHECK(table_keys.count(key) == 1);
+    }
+    // READER -> WRITER: every row is emitted (else its gauge is permanently absent).
+    for (const auto& m : detail::kGuardianSparkFaultMetrics) {
+        INFO("count table key never emitted by the agent: " << m.tag);
+        CHECK(tags.count(m.tag) == 1);
+    }
+    CHECK(tags.size() == detail::kNGuardianSparkFaultMetrics);
+    // The presence row is the presence tag name the agent documents.
+    CHECK(std::string_view(
+              detail::kGuardianSparkFaultMetrics[detail::kGuardianSparkFaultPresenceIndex].tag) ==
+          "yuzu.guardian_health_probe_failures");
+    // No fault tag may ALSO be a row of the SUM or age tables (it would be summed or maxed).
+    for (const auto& f : detail::kGuardianSparkFaultMetrics) {
+        for (const auto& m : detail::kGuardianHealthMetrics)
+            CHECK(std::string_view(m.tag) != std::string_view(f.tag));
+        for (const auto& m : detail::kGuardianHealthAgeMetrics)
+            CHECK(std::string_view(m.tag) != std::string_view(f.tag));
+    }
+}
+
+TEST_CASE("guardian spark fault: the emitter ships all three INCLUDING 0 when engaged, nothing on "
+          "nullopt",
+          "[guardian][health][fleet][spark_fault]") {
+    // Tag presence is the denominator: a nullopt (prefer_spark off, or no runtime) is "not
+    // measured" and emits NOTHING; an engaged all-zero stats is "measured clean" and emits 0s.
+    std::map<std::string, std::string> none;
+    emit_guardian_spark_fault_tags(none, std::optional<GuardianSparkFaultStats>{});
+    CHECK(none.empty());
+
+    std::map<std::string, std::string> zeros;
+    emit_guardian_spark_fault_tags(
+        zeros, std::optional<GuardianSparkFaultStats>{GuardianSparkFaultStats{}});
+    REQUIRE(zeros.size() == detail::kNGuardianSparkFaultMetrics);
+    for (const auto& m : detail::kGuardianSparkFaultMetrics) {
+        INFO("tag " << m.tag);
+        REQUIRE(zeros.count(m.tag) == 1);
+        CHECK(zeros.at(m.tag) == "0");
+    }
+}
+
+TEST_CASE("guardian spark fault: the runtime-to-struct mapper reads each accessor into its own "
+          "field",
+          "[guardian][health][fleet][spark_fault]") {
+    const auto s = guardian_spark_fault_stats(FakeSparkRuntime{});
+    CHECK(s.health_probe_failures == 7);
+    CHECK(s.sweep_snapshot_failures == 8);
+    CHECK(s.sweep_health_query_failures == 9);
+}
+
+TEST_CASE("guardian spark fault: gauge names follow the mechanical rule, HELP states the limits",
+          "[guardian][health][fleet][spark_fault]") {
+    constexpr std::string_view kTagNs = "yuzu.";
+    std::set<std::string> gauges;
+    for (const auto& m : detail::kGuardianSparkFaultMetrics) {
+        const std::string_view tag{m.tag};
+        INFO("tag not in the yuzu. heartbeat namespace: " << m.tag);
+        REQUIRE(tag.substr(0, kTagNs.size()) == kTagNs);
+        const std::string expected = "yuzu_fleet_agents_" + std::string(tag.substr(kTagNs.size()));
+        INFO("tag " << m.tag << " should map to gauge " << expected);
+        CHECK(std::string_view(m.gauge) == expected);
+        gauges.insert(m.gauge);
+
+        const std::string_view help{m.help};
+        // Count rows start "Agents that ..." and must tell on-call what a LATCHED, per-replica,
+        // unattributed count is:
+        CHECK(help.substr(0, 11) == "Agents that");
+        CHECK(help.find("since that agent's last restart, not currently") !=
+              std::string_view::npos);
+        CHECK(help.find("Per core replica (sum across replicas)") != std::string_view::npos);
+        CHECK(help.find("more than 90 s") != std::string_view::npos);
+        CHECK(help.find("No per-agent axis") != std::string_view::npos);
+        CHECK(help.find("No alert reads it") != std::string_view::npos);
+        // HELP is 7-bit ASCII (scripts/ci/check-metrics-help-ascii.sh).
+        for (const char c : help)
+            CHECK(static_cast<unsigned char>(c) < 0x80);
+    }
+    CHECK(gauges.size() == detail::kNGuardianSparkFaultMetrics); // no duplicated gauge
+    // The two meta gauges are distinct from the rows and from each other, and non-empty HELP.
+    CHECK(gauges.count(detail::kGuardianSparkFaultReportingGauge) == 0);
+    CHECK(gauges.count(detail::kGuardianSparkFaultTagRejectedGauge) == 0);
+    CHECK(std::string_view(detail::kGuardianSparkFaultReportingGauge) !=
+          std::string_view(detail::kGuardianSparkFaultTagRejectedGauge));
+    CHECK(std::string_view(detail::kGuardianSparkFaultReportingHelp).size() > 0);
+    CHECK(std::string_view(detail::kGuardianSparkFaultTagRejectedHelp).size() > 0);
+    CHECK(std::string_view(detail::kGuardianSparkFaultLabelOs) == "os");
+}
+
+TEST_CASE("guardian spark fault: the classifier is strict - rejected, never clamped",
+          "[guardian][health][fleet][spark_fault]") {
+    using detail::classify_guardian_spark_fault_value;
+    using detail::GuardianSparkFaultVerdict;
+    CHECK(classify_guardian_spark_fault_value("0") == GuardianSparkFaultVerdict::kNotCounted);
+    CHECK(classify_guardian_spark_fault_value("1") == GuardianSparkFaultVerdict::kCounted);
+    CHECK(classify_guardian_spark_fault_value("1000000000") == GuardianSparkFaultVerdict::kCounted);
+    for (const char* bad : {"", "abc", "-1", "1.5", " 1", "1 ", "+1", "1000000001", "12345678901",
+                            "18446744073709551617", "inf", "nan"}) {
+        INFO("value " << bad);
+        CHECK(classify_guardian_spark_fault_value(bad) == GuardianSparkFaultVerdict::kRejected);
+    }
+}
+
+TEST_CASE("guardian spark fault: the two meta gauges keep their spark_fault-qualified names",
+          "[guardian][health][fleet][spark_fault]") {
+    CHECK(std::string_view(detail::kGuardianSparkFaultReportingGauge) ==
+          "yuzu_fleet_agents_guardian_spark_fault_reporting");
+    CHECK(std::string_view(detail::kGuardianSparkFaultTagRejectedGauge) ==
+          "yuzu_fleet_agents_guardian_spark_fault_tag_rejected");
+}
+
+TEST_CASE("guardian volume rows: own 2^53-1 bound, digits-only, never clamped; others keep 1e9",
+          "[guardian][health][fleet][spark_fault]") {
+    using detail::parse_guardian_health_count;
+    using detail::parse_guardian_health_volume_count;
+    CHECK(detail::kMaxGuardianHealthVolumeCount == 9007199254740991ULL);
+    CHECK(detail::kMaxHealthVolumeTokenDigits == 16);
+    for (const char* ok :
+         {"0", "999999999", "1000000000", "1000000001", "2000000000", "9007199254740991"}) {
+        INFO("volume value " << ok);
+        CHECK(parse_guardian_health_volume_count(ok).has_value());
+    }
+    CHECK(*parse_guardian_health_volume_count("9007199254740991") == 9007199254740991.0);
+    for (const char* bad : {"", "abc", "-1", "+1", "1.5", " 1", "1 ", "9007199254740992",
+                            "10000000000000000", "18446744073709551617"}) {
+        INFO("volume value " << bad);
+        CHECK_FALSE(parse_guardian_health_volume_count(bad).has_value());
+    }
+    // The plain parse is untouched: 1e9 ceiling, 10 digits.
+    CHECK(parse_guardian_health_count("1000000000").has_value());
+    CHECK_FALSE(parse_guardian_health_count("1000000001").has_value());
+    CHECK_FALSE(parse_guardian_health_count("12345678901").has_value());
+}
+
+TEST_CASE("guardian volume rows: only the last two SUM rows are volume, and the sum saturates",
+          "[guardian][health][fleet][spark_fault]") {
+    std::size_t volume_rows = 0;
+    for (std::size_t i = 0; i < detail::kNGuardianHealthMetrics; ++i) {
+        if (!detail::is_guardian_health_volume_row(i))
+            continue;
+        ++volume_rows;
+        const std::string_view tag{detail::kGuardianHealthMetrics[i].tag};
+        CHECK((tag == "yuzu.guardian_rules_skipped" ||
+               tag == "yuzu.guardian_rules_rebuilt_unhealthy"));
+    }
+    CHECK(volume_rows == detail::kNGuardianHealthVolumeRows);
+    CHECK(detail::add_guardian_health_volume(1.0, 2.0) == 3.0);
+    const double cap = 9007199254740991.0;
+    CHECK(detail::add_guardian_health_volume(cap, 1.0) == cap);
+    CHECK(detail::add_guardian_health_volume(cap, cap) == cap);
+    CHECK(detail::add_guardian_health_volume(cap - 1.0, 1.0) == cap);
 }

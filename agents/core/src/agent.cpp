@@ -47,6 +47,7 @@ __declspec(allocate(".CRT$XCB"))
 #include "plugin_config_sync.hpp"
 #include "plugin_heartbeat_tags.hpp" // #1567 plugin heartbeat.* KV -> status tags
 #include "local_dispatcher.hpp"
+#include "session_bridge.hpp"     // route_execute: session actions go to the user-session bridge
 #include <wire_utf8.hpp>        // F70: yuzu::shared::scrub_wire_bytes at the plugin-output seam
 #include "ctx_slot.hpp"         // CtxSlot / cancel_ctx_slot (unit-tested, #2182)
 #include "command_frames.hpp"   // make_output_frame / make_final_frame (CommandResponse.action)
@@ -56,6 +57,7 @@ __declspec(allocate(".CRT$XCB"))
 #include "log_handoff.hpp"               // drain_log_bounded: breadcrumb before that hard_exit
 #include "command_dedup_decision.hpp"            // dedup claim/replay decision core (pure, unit-tested)
 #include "command_params.hpp"                    // command_params_have_nul (sg10 / UP-1)
+#include "command_secrets.hpp"                   // per-command secret delivery (ADR-3011)
 #include "command_start_gate.hpp"                // command_may_start/command_may_stagger: protective actions run at teardown
 #include "interruptible_wait.hpp"                 // sleep_interruptible: a stagger never outlives a reconnect or stop
 #include "collection_settings_agent.hpp"       // __sync__.settings decision core (pure, unit-tested)
@@ -331,6 +333,9 @@ struct CommandContextImpl {
     // cmd.action() itself (command_frames.hpp; proto CommandResponse.action)
     std::string action;
     std::chrono::steady_clock::time_point start_time;
+    // When the host stops waiting for this command (yuzu_ctx_time_left_ms). Set only for a call a
+    // session helper runs; no daemon dispatch has one.
+    std::optional<std::chrono::steady_clock::time_point> deadline{};
     std::atomic<bool> first_output_sent{false};
 
     // Buffered output — flushed once after execute(), or when buffer exceeds threshold
@@ -577,6 +582,38 @@ pb::CommandResponse::PluginResultStatus to_proto_result_status(YuzuResultStatus 
     return pb::CommandResponse::PLUGIN_RESULT_UNDECLARED;
 }
 
+// The ONE caller of a plugin's execute() (tests/test_session_route_wiring_lexical.py). A session
+// action of this OS is never run by the daemon: it goes to the user-session bridge, whose rows and
+// typed result land on the same context as a plugin's own, and without a bridge it answers
+// not_reachable. Pre: ctx is the context execute() would be given. Throws what execute() throws.
+int route_execute(const YuzuPluginDescriptor* descriptor, CommandContextImpl& ctx,
+                  const char* action, const YuzuParam* params, std::size_t param_count,
+                  RouteMode mode, std::string_view origin_command_id) {
+    auto* raw_ctx = reinterpret_cast<YuzuCommandContext*>(&ctx);
+    const std::string_view action_name = action ? action : "";
+    const bool has_window = std::any_of(params, params + param_count, [](const YuzuParam& p) {
+        return p.key && kParamAnswerWindow == p.key;
+    });
+    const RouteKind kind =
+        decide_route(descriptor, action_name, has_window, kHostSessionOs, mode);
+    if (kind == RouteKind::in_process)
+        return descriptor->execute(raw_ctx, action, params, param_count);
+
+    RouteReply reply;
+    if (auto refusal = refusal_for(kind))
+        reply = std::move(*refusal);
+    else if (auto* router = session_router())
+        reply = router->route(
+            {kind, descriptor, action_name, {params, param_count}, origin_command_id});
+    else
+        reply = not_reachable_reply("bridge:no_backend");
+    for (const auto& line : reply.lines)
+        yuzu_ctx_write_output(raw_ctx, line.c_str());
+    yuzu_ctx_set_result_status(raw_ctx, reply.status, reply.completeness,
+                               reply.provenance.empty() ? nullptr : reply.provenance.c_str());
+    return reply.rc;
+}
+
 } // anonymous namespace
 
 // CC-07: derive the "effective" typed status for a finished command — the
@@ -604,13 +641,17 @@ YUZU_EXPORT YuzuResultStatus derive_effective_result_status(YuzuResultStatus rep
 // carries gRPC-typed streaming fields that would force local_dispatcher.cpp
 // to pull in grpcpp; this shim is the narrow boundary that contains that
 // coupling.
-int dispatch_with_capture(const YuzuPluginDescriptor* descriptor, const char* action,
-                          const YuzuParam* params, std::size_t param_count,
-                          std::string* capture_out, bool* truncated_out, std::size_t capture_cap,
-                          YuzuResultStatus* result_status_out,
-                          YuzuResultCompleteness* result_completeness_out,
-                          std::string* result_provenance_out) {
+namespace {
+
+int capture_dispatch(const YuzuPluginDescriptor* descriptor, const char* action,
+                     const YuzuParam* params, std::size_t param_count, std::string* capture_out,
+                     bool* truncated_out, std::size_t capture_cap,
+                     YuzuResultStatus* result_status_out,
+                     YuzuResultCompleteness* result_completeness_out,
+                     std::string* result_provenance_out, RouteMode mode,
+                     std::optional<std::chrono::steady_clock::time_point> deadline) {
     CommandContextImpl ctx_impl{};
+    ctx_impl.deadline = deadline;
     ctx_impl.command_id = "__local_dispatch__";
     ctx_impl.start_time = std::chrono::steady_clock::now();
     ctx_impl.capture = capture_out;
@@ -624,8 +665,7 @@ int dispatch_with_capture(const YuzuPluginDescriptor* descriptor, const char* ac
                   yuzu::agent::LocalDispatcher::kCaptureMaxBytes);
     ctx_impl.capture_max_bytes = capture_cap;
 
-    auto* raw_ctx = reinterpret_cast<YuzuCommandContext*>(&ctx_impl);
-    int rc = descriptor->execute(raw_ctx, action, params, param_count);
+    int rc = route_execute(descriptor, ctx_impl, action, params, param_count, mode, {});
     ctx_impl.flush_output(); // no-op in capture mode
     ctx_impl.apply_output_drop();
     if (ctx_impl.output_dropped.load(std::memory_order_relaxed)) {
@@ -648,6 +688,33 @@ int dispatch_with_capture(const YuzuPluginDescriptor* descriptor, const char* ac
     if (result_provenance_out)
         *result_provenance_out = ctx_impl.result_provenance;
     return rc;
+}
+
+} // namespace
+
+int dispatch_with_capture(const YuzuPluginDescriptor* descriptor, const char* action,
+                          const YuzuParam* params, std::size_t param_count,
+                          std::string* capture_out, bool* truncated_out, std::size_t capture_cap,
+                          YuzuResultStatus* result_status_out,
+                          YuzuResultCompleteness* result_completeness_out,
+                          std::string* result_provenance_out) {
+    return capture_dispatch(descriptor, action, params, param_count, capture_out, truncated_out,
+                            capture_cap, result_status_out, result_completeness_out,
+                            result_provenance_out, RouteMode::daemon, std::nullopt);
+}
+
+// The session helper's dispatch (session_helper.cpp, its only caller): the same capture, run in
+// helper mode so a session action executes here, with the time the daemon still allows the call.
+int dispatch_in_session_helper(const YuzuPluginDescriptor* descriptor, const char* action,
+                               const YuzuParam* params, std::size_t param_count,
+                               std::string* capture_out, bool* truncated_out,
+                               std::size_t capture_cap, YuzuResultStatus* result_status_out,
+                               YuzuResultCompleteness* result_completeness_out,
+                               std::string* result_provenance_out,
+                               std::chrono::steady_clock::time_point deadline) {
+    return capture_dispatch(descriptor, action, params, param_count, capture_out, truncated_out,
+                            capture_cap, result_status_out, result_completeness_out,
+                            result_provenance_out, RouteMode::helper, deadline);
 }
 
 // StandalonePluginContext (local_dispatcher.hpp): the one way a non-daemon
@@ -728,6 +795,17 @@ YUZU_EXPORT void yuzu_ctx_report_progress(YuzuCommandContext* ctx, int percent) 
     spdlog::debug("Plugin progress: {}%", percent);
 }
 
+YUZU_EXPORT int64_t yuzu_ctx_time_left_ms(YuzuCommandContext* ctx) {
+    if (!ctx)
+        return -1;
+    const auto* impl = reinterpret_cast<const CommandContextImpl*>(ctx);
+    if (!impl->deadline)
+        return -1;
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        *impl->deadline - std::chrono::steady_clock::now());
+    return left.count() > 0 ? static_cast<int64_t>(left.count()) : 0;
+}
+
 YUZU_EXPORT void yuzu_ctx_set_result_status(YuzuCommandContext* ctx, YuzuResultStatus status,
                                             YuzuResultCompleteness completeness,
                                             const char* provenance) {
@@ -782,9 +860,12 @@ YUZU_EXPORT const char* yuzu_ctx_get_config(YuzuPluginContext* ctx, const char* 
 }
 
 YUZU_EXPORT const char* yuzu_ctx_get_secret(YuzuPluginContext* ctx, const char* key) {
-    (void)ctx;
-    (void)key;
-    return nullptr;
+    if (!ctx || !key)
+        return nullptr;
+    auto* impl = reinterpret_cast<PluginContextImpl*>(ctx);
+    // ADR-3011: answered only for the command being executed on THIS thread, and only to the
+    // plugin it was dispatched to (a context named for another plugin gets NULL).
+    return yuzu::agent::current_command_secret(impl->plugin_name, key);
 }
 
 // ── KV Storage C ABI (ABI v2) ────────────────────────────────────────────────
@@ -968,6 +1049,11 @@ public:
                           "plugin would read a truncated name); refused before the dedup claim",
                           "counter");
         metrics_.counter("yuzu_agent_commands_refused_nul_params_total");
+        metrics_.describe("yuzu_agent_commands_refused_bad_secret_total",
+                          "Commands refused because a delivered secret was malformed (NUL, empty "
+                          "key, over a size or count limit); refused before the dedup claim",
+                          "counter");
+        metrics_.counter("yuzu_agent_commands_refused_bad_secret_total");
         metrics_.describe("yuzu_agent_commands_rejected_closing_total",
                           "Ordinary commands answered REJECTED without running because the command pool "
                           "was closing for a reconnect or the agent was stopping (claim released); "
@@ -984,6 +1070,8 @@ public:
                           "(allocation failure) and the result was marked constrained",
                           "counter");
         metrics_.describe("yuzu_agent_plugins_loaded", "Number of loaded plugins", "gauge");
+        metrics_.describe(std::string{kBridgeEventsMetric},
+                          "User-session bridge events by kind", "counter");
         metrics_.describe("yuzu_agent_plugin_rejected_total",
                           "Plugins rejected at load time, labeled by reason", "counter");
         metrics_.describe("yuzu_agent_dex_observer_armed",
@@ -1460,6 +1548,8 @@ public:
             // down: a task still queued in the pool would otherwise start against a plugin
             // whose shutdown() has run (only protective commands may start while closing).
             command_pool_closing_.store(true, std::memory_order_release);
+            // Before any plugin shutdown(): release the calls waiting on a session helper.
+            stop_session_bridge();
             // Guardian BEFORE SparkEngine, on EVERY run() exit - not just the
             // externally-triggered Agent::stop() path (handler_ex / the shutdown
             // watcher / the console handler). A run() exit that never went
@@ -1554,7 +1644,7 @@ public:
             // universal backstop. The reconnect-loop final teardown repeats the
             // pump join to order it ahead of plugins_.clear() on the normal path.
             quiesce_run_workers();
-            // No plugin is shut down or unloaded under a detached installed-software worker.
+            // No plugin is shut down or unloaded under a detached collector worker.
             drain_detached_collectors_or_exit();
             // Stop the trigger engine FIRST — before plugins are torn down —
             // so an in-flight interval/file/service trigger can't dispatch
@@ -1618,6 +1708,9 @@ public:
             startup_failed_ = true;
             return;
         }
+
+        // After the exit guard above, which stops it, and the command pool, whose threads call it.
+        start_session_bridge();
 
         // SparkEngine (ADR-0021 Stage-2, rung 1 — INSTANTIATE + OBSERVE).
         //
@@ -1769,13 +1862,21 @@ public:
                                                ? "; the configured value was raised to the floor"
                                                : "";
                         spdlog::info("SparkEngine: Registry path verification: every {} ms "
-                                     "(opt-in; floor {} ms){}; each check re-opens every watched "
+                                     "(opt-in; floor {} ms){}; not enabled in any shipped agent "
+                                     "today: no Registry spark watch is armed, so this setting "
+                                     "currently changes nothing; each check re-opens every watched "
                                      "Registry key, duplicates the held handle and reads canonical "
                                      "names, and every establishment, re-arm and retry of a "
                                      "non-root Target watch whose first name read succeeds opens "
-                                     "the key a second time to confirm its name; on an audited "
-                                     "key these write Security-log events (see docs/user-manual/"
-                                     "guaranteed-state.md)",
+                                     "the key a second time to confirm its name; the interval "
+                                     "also arms the ancestor event chain (not for HKCR watches "
+                                     "or root keys), which opens up to K-1 ancestors (K path "
+                                     "components) at every establishment, re-arm, retry, event "
+                                     "verification and fire of the watched key and at the "
+                                     "periodic check of an Ancestor-mode or partial-chain watch "
+                                     "(not measured, and with no switch of its own); on an "
+                                     "audited key these write Security-log events (see "
+                                     "docs/user-manual/guaranteed-state.md)",
                                      registry_path_verify.count(), floor_ms, note);
 #else
                         spdlog::info("SparkEngine: Registry path verification: every {} ms "
@@ -2949,10 +3050,13 @@ public:
                         // ADR-0016 device-CI inventory: stable hardware/OS identity (CMDB
                         // CI record). Idles unless the four identity plugins are loaded;
                         // disk_actions is optional (its sections report plugin_not_loaded).
+                        // Its seven section actions run on `collector_workers_`, the same
+                        // agent-lifetime object as installed_software's.
                         scheduler.add_source(make_device_ci_source(hw_descriptor, devid_descriptor,
                                                                    osinfo_descriptor,
                                                                    netcfg_descriptor,
-                                                                   diskact_descriptor));
+                                                                   diskact_descriptor,
+                                                                   collector_workers_));
                         // SLE (ADR-0024): detected software licences. Idles when the
                         // license_scan plugin isn't loaded (null descriptor). The
                         // per-user user_ref knob (Decision 11) and its persisted
@@ -3113,6 +3217,7 @@ public:
                             kHbGuardianGeneration,
                             kHbGuardianTags,
                             kHbGuardianSparkHealth,
+                            kHbGuardianSparkFaults,
                             kHbGuardianBaseline,
                             kHbGuardianGroupCount
                         };
@@ -3341,7 +3446,7 @@ public:
                             // generation 0 — so an agent that has never received a
                             // push still converges once rules exist server-side.
                             if (guardian_) {
-                              // The Guardian emit block is six independently contained
+                              // The Guardian emit block is seven independently contained
                               // groups (#4472 hardening; the kHbGuardian* slot enum above
                               // is the authoritative list): a bad_alloc / system_error from
                               // a guardian accessor or a tag insert must never terminate the
@@ -3351,9 +3456,10 @@ public:
                               // (heartbeat_ingestion.cpp reads it to decide whether to run
                               // the M5 missed-push reconcile, so it must survive an A
                               // throw), C the older tags, then the newer monitor-only
-                              // gauges LAST, in order: D the Spark claim-health gauges, D2
-                              // the #4045 baseline-persist aggregate, so a fault in them
-                              // cannot drop the older signals (nor D2 a D). A throw skips
+                              // gauges LAST, in order: D the Spark claim-health gauges, D1
+                              // the #7658 Spark fault counters, D2 the #4045
+                              // baseline-persist aggregate, so a fault in them cannot drop
+                              // the older signals (nor D2 a D or D1). A throw skips
                               // only the rest of its own group for this tick; the next tick
                               // retries. Never logs tag text.
                               // None of this has a unit test (no fault-injection seam in the
@@ -3514,6 +3620,18 @@ public:
                                                       "Guardian heartbeat claim-health gauges "
                                                       "failed (the claim-health tags were "
                                                       "skipped this tick)");
+                              }
+                              // Group D1 (#7658, its own try): the three Spark runtime catch
+                              // counters. Present (zeros included) only on a prefer_spark agent
+                              // with a wired runtime; nothing otherwise.
+                              try {
+                                  yuzu::agent::emit_guardian_spark_fault_tags(
+                                      tags, guardian_->spark_fault_stats());
+                              } catch (...) {
+                                  hb_guardian_contain(kHbGuardianSparkFaults,
+                                                      "Guardian heartbeat Spark fault counters "
+                                                      "failed (the fault tags were skipped this "
+                                                      "tick)");
                               }
                               // Group D2 (after D, its own try so it can neither drop an older
                               // tag nor be dropped by one): #4045, the Spark baseline-persist
@@ -3729,7 +3847,9 @@ public:
                             // silent zero-reporting. Counters ship SPARSELY (only when >0):
                             // fleet-scale, and every counter is 0 at rung 1 (no consumer
                             // armed), so a quiescent agent ships just the two always-present
-                            // capability keys.
+                            // capability keys, except the closed verification sets (#7658),
+                            // which ship every row including 0 while their mechanism is
+                            // engaged.
                             //
                             // The FOUR postures are DISTINGUISHABLE on the wire (see
                             // spark_heartbeat.hpp): RUNNING reports spark_running=1; FAILED and
@@ -3783,9 +3903,12 @@ public:
                                     emit_spark_absent_tags(tags, /*disabled=*/false);
                                 }
                             } catch (...) {
-                                // Best-effort telemetry: drop this beat's spark tags rather
-                                // than kill the agent. The server reads the absence as
-                                // "did not report", never as 0.
+                                // Best-effort telemetry: do not kill the agent over it. Tags
+                                // written before the throw stay in the map for this beat (there
+                                // is no rollback), so a beat can carry a partial set, which the
+                                // server counts as rejected rather than as a report; a beat
+                                // that threw before writing anything reads as "did not report",
+                                // never as 0.
                             }
 
                             // PR 10: attach pushed fleet snapshot if the
@@ -4005,12 +4128,45 @@ public:
                 // per-connection reset here.
                 pb::CommandRequest cmd;
                 while (stream->Read(&cmd)) {
+                    // ADR-3011: take any delivered secrets out of the message BEFORE anything
+                    // that can leave the iteration (the stop check, a refusal, a dedup replay, a
+                    // full queue), so a value is never left behind in the message, and wiped by
+                    // the bag's own destructor on every exit. The owner is a local until the
+                    // task is submitted: a throw while making its shared owner still wipes it.
+                    CommandSecrets taken;
+                    const bool secrets_well_formed =
+                        cmd.secrets_size() == 0 || take_command_secrets(cmd, taken);
+
                     if (stop_requested_.load(std::memory_order_acquire))
                         break;
 
                     // True only when THIS delivery's claim() succeeded — gates the
                     // queue-full release so it never deletes a concurrent owner's row.
                     bool claimed_here = false;
+
+                    // A refusal before the dedup claim: answered REJECTED, nothing claimed,
+                    // nothing dispatched.
+                    const auto refuse_unclaimed = [&](const char* output) {
+                        pb::CommandResponse refused;
+                        refused.set_command_id(cmd.command_id());
+                        refused.set_status(pb::CommandResponse::REJECTED);
+                        refused.set_output(output);
+                        refused.mutable_sent_at()->set_millis_epoch(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count());
+                        std::lock_guard lock(stream_write_mu_);
+                        stream->Write(refused, grpc::WriteOptions());
+                    };
+
+                    if (!secrets_well_formed) {
+                        spdlog::warn("Command {} refused: a delivered secret is malformed",
+                                     cmd.command_id());
+                        metrics_.counter("yuzu_agent_commands_refused_bad_secret_total")
+                            .increment();
+                        refuse_unclaimed("command refused: a delivered secret is malformed");
+                        continue;
+                    }
 
                     // sg10 / UP-1: a parameter key or value with a NUL byte would be truncated by
                     // `c_str()` and read by a plugin as a different name. Refused BEFORE the
@@ -4020,16 +4176,7 @@ public:
                                      "byte",
                                      cmd.command_id());
                         metrics_.counter("yuzu_agent_commands_refused_nul_params_total").increment();
-                        pb::CommandResponse refused;
-                        refused.set_command_id(cmd.command_id());
-                        refused.set_status(pb::CommandResponse::REJECTED);
-                        refused.set_output("command refused: a parameter holds a NUL byte");
-                        refused.mutable_sent_at()->set_millis_epoch(
-                            std::chrono::duration_cast<std::chrono::milliseconds>(
-                                std::chrono::system_clock::now().time_since_epoch())
-                                .count());
-                        std::lock_guard lock(stream_write_mu_);
-                        stream->Write(refused, grpc::WriteOptions());
+                        refuse_unclaimed("command refused: a parameter holds a NUL byte");
                         continue;
                     }
 
@@ -4108,7 +4255,21 @@ public:
                                                  "answering RUNNING",
                                                  cmd.command_id());
                             }
+                            // A command that created a stream answered with handle rows that never
+                            // reach the dedup store: say them again, in ONE frame, before the
+                            // terminal answer.
+                            std::string handle_rows;
+                            if (session_bridge_)
+                                for (const auto& row : session_bridge_->replay_rows(
+                                         cmd.command_id(),
+                                         decision.action == DedupAction::ReplayStored))
+                                    handle_rows += (handle_rows.empty() ? "" : "\n") + row;
                             std::lock_guard lock(stream_write_mu_);
+                            if (!handle_rows.empty())
+                                stream->Write(yuzu::agent::make_output_frame(
+                                                  cmd.command_id(), cmd.action(),
+                                                  std::move(handle_rows)),
+                                              grpc::WriteOptions());
                             stream->Write(dup_resp, grpc::WriteOptions());
                             continue;
                         }
@@ -4317,7 +4478,12 @@ public:
                     // but never reaches the pool: it is answered inline in this loop, above.
                     const bool protective_lane =
                         yuzu::protective::is_protective_action(cmd.plugin(), cmd.action());
-                    bool submitted = thread_pool_->submit([this, target, cmd, stream, claimed_here]() {
+                    // ADR-3011: the one shared owner the task copies; null when the command
+                    // carried no secret. Made only here, so every earlier exit wipes `taken`.
+                    std::shared_ptr<CommandSecrets> secrets;
+                    if (!taken.empty())
+                        secrets = std::make_shared<CommandSecrets>(std::move(taken));
+                    bool submitted = thread_pool_->submit([this, target, cmd, stream, claimed_here, secrets]() {
                         // Outer exception firewall (#2037). The ThreadPool worker
                         // already contains any escaped exception so the agent
                         // process survives; catching here additionally lets the
@@ -4325,7 +4491,7 @@ public:
                         // its own timeout for a command whose dispatch task threw
                         // outside the plugin execute() guard.
                         try {
-                            execute_command_task(target, cmd, stream, claimed_here);
+                            execute_command_task(target, cmd, stream, claimed_here, secrets.get());
                         } catch (const std::exception& e) {
                             spdlog::error("Command {} dispatch failed outside plugin execute: {}",
                                           cmd.command_id(), e.what());
@@ -4398,6 +4564,11 @@ public:
                 // the queue, waits for in-flight tasks, and joins all worker threads,
                 // ensuring no task holds a dangling stream pointer.
                 command_pool_closing_.store(true, std::memory_order_release);
+                // Parked session calls stop waiting; a final stop also stops the bridge.
+                if (session_bridge_)
+                    session_bridge_->release_calls();
+                if (stop_requested_.load(std::memory_order_acquire))
+                    stop_session_bridge();
                 thread_pool_.reset();
 
                 // Stop and join the OTA update thread
@@ -4466,9 +4637,11 @@ public:
                     // for every early-return/exception exit, and re-invoking the
                     // helper there is a joinable()-guarded no-op.
                     quiesce_run_workers();
-                    // No plugin is shut down or unloaded under a detached installed-software
-                    // worker (the ScopeExit above makes the same call).
+                    // No plugin is shut down or unloaded under a detached collector worker
+                    // (the ScopeExit above makes the same call).
                     drain_detached_collectors_or_exit();
+                    // Before the plugin shutdown loop (a stop requested after the check above).
+                    stop_session_bridge();
                     // Stop the TRIGGER ENGINE before the plugin shutdown loop, for the same
                     // reason the ScopeExit does (:766) — its workers dispatch into plugins_
                     // from their own threads, so shutting plugins down (and clearing the
@@ -4867,7 +5040,8 @@ private:
     }
 
     void execute_command_task(const YuzuPluginDescriptor* target, const pb::CommandRequest& cmd,
-                              const std::shared_ptr<SubscribeStream>& stream, bool claimed_here) {
+                              const std::shared_ptr<SubscribeStream>& stream, bool claimed_here,
+                              CommandSecrets* secrets) {
         // A task still queued (or about to sleep) when the pool closes never starts, EXCEPT a protective
         // action (ADR-2005): a containment queued ahead of a teardown still runs, so the
         // close can never strand it (a rule push is answered inline and is never queued). The same single predicate chooses the reserved lane at submit.
@@ -4949,7 +5123,6 @@ private:
             .action = cmd.action(),
             .start_time = std::chrono::steady_clock::now(),
         };
-        auto* raw_ctx = reinterpret_cast<YuzuCommandContext*>(&ctx_impl);
 
         // Convert protobuf parameter map -> C ABI YuzuParam array
         // Direct construction: single vector of YuzuParam pointing at proto map
@@ -4973,8 +5146,21 @@ private:
         // this catch is so the next plugin's mistake
         // doesn't have the same blast radius.
         int rc;
+        // ADR-3011: the command's secrets are readable by THIS plugin, on this thread, for the
+        // plugin call only. The scope ends (and the previous one is restored) and the owner is
+        // wiped the moment the call returns, before the output is flushed or any response is
+        // written: the wipe guard is declared first, so it runs last in this block, after the
+        // scope, and on every way out of it. The bag has been in memory since the command
+        // arrived, through any queue wait and stagger or delay (up to 600 s above): the window
+        // ends here, it does not begin here.
+        {
+        const WipeCommandSecretsOnExit wipe_secrets{secrets};
+        std::optional<ScopedCommandSecrets> secret_scope;
+        if (secrets != nullptr)
+            secret_scope.emplace(target->name, *secrets);
         try {
-            rc = target->execute(raw_ctx, cmd.action().c_str(), params.data(), params.size());
+            rc = route_execute(target, ctx_impl, cmd.action().c_str(), params.data(),
+                               params.size(), RouteMode::daemon, cmd.command_id());
         } catch (const std::exception& e) {
             spdlog::error("Plugin {} action {} threw std::exception: {}", cmd.plugin(),
                           cmd.action(), e.what());
@@ -4987,6 +5173,7 @@ private:
                           cmd.action());
             ctx_impl.append_output("plugin threw non-std exception");
             rc = 1;
+        }
         }
 
         // Flush any buffered output before sending timing/status
@@ -5193,6 +5380,57 @@ private:
         }
     }
 
+    /// The user-session bridge: session actions run in a helper process in the user's session.
+    /// Built only on a platform with a session backend and with the KV store open; otherwise those
+    /// actions answer not_reachable. A failure to build it never stops the agent.
+    void start_session_bridge() noexcept {
+        try {
+            auto backend = make_platform_session_backend();
+            if (!backend)
+                return;
+            if (!kv_store_) {
+                spdlog::warn("session bridge not started: the agent KV store is unavailable");
+                return;
+            }
+            std::vector<BridgePlugin> listed;
+            for (const auto& handle : plugins_)
+                if (!handle.sha256().empty()) // declares a session entry for this OS
+                    listed.push_back({{handle.source_path(), std::string{handle.sha256()}},
+                                      handle.descriptor()});
+            // The bridge's one reach into the dedup store: it resolves the claim a crash left on a
+            // stream-owning command. It runs only on the bridge thread, which stop() joins; and
+            // command_dedup_ is declared before session_bridge_, so the store outlives the bridge.
+            ClaimRecorder recorder;
+            if (command_dedup_)
+                recorder = [store = command_dedup_.get()](std::string_view command_id,
+                                                          std::string_view response) {
+                    return store->record_terminal(command_id, response);
+                };
+            auto env = system_bridge_env(std::move(recorder));
+            env.store_reset = kv_store_->moved_aside_at_open();
+            session_bridge_ = std::make_unique<SessionBridge>(
+                std::move(listed), std::move(backend), *kv_store_, metrics_, std::move(env));
+            set_session_router(session_bridge_.get());
+        } catch (const std::exception& e) {
+            spdlog::error("session bridge not started: {}", e.what());
+        } catch (...) {
+            spdlog::error("session bridge not started");
+        }
+    }
+
+    /// Fails the calls waiting on a helper and ends the helpers. Called on every path before a
+    /// plugin is shut down; safe to call again. The object lives on for any command thread still in
+    /// it (it is declared before thread_pool_).
+    void stop_session_bridge() noexcept {
+        // The store's busy budget drops to the stop budget first (#5604, as GuardianEngine::stop()
+        // does), so a bridge write waiting on a locked store ends in time. Terminal: every caller
+        // is a final stop.
+        if (kv_store_)
+            kv_store_->set_busy_timeout(kKvStoreStopBusyTimeout);
+        if (session_bridge_)
+            session_bridge_->stop();
+    }
+
     // #1420 / #1434 — single quiesce-and-join chokepoint for the three
     // `this`-capturing worker threads Run() spawns: the Run()-lifetime snapshot
     // pump, the per-connection heartbeat, and the OTA-updater thread. Every one
@@ -5313,14 +5551,15 @@ private:
     std::mutex peer_intern_mu_;
     std::vector<std::unique_ptr<const std::string>> peer_interned_; // append-only, never freed
 
-    // The teardown barrier for the installed-software collector. Its actions run on bounded
-    // DETACHED workers (agents/shared/bounded_wait.hpp): a caller that gave up at the time limit
-    // leaves the worker inside a plugin's dispatcher. Call this AFTER quiesce_run_workers() (the
-    // sync thread, the only thing that starts such a worker, is joined by then) and BEFORE any
-    // plugin shutdown() or dlclose: wait the F3 orphan-drain grace for the count to reach zero,
-    // and if it does not, hard_exit(3) (hard_exit.hpp) rather than race shutdown against code the
-    // worker is executing. Same contract as main.cpp's Guardian orphan check; the supervisor
-    // restarts the agent. A plugin that never returns therefore makes that restart a hard exit.
+    // The teardown barrier for the collector workers of installed_software and device_ci. Their
+    // plugin actions run on bounded DETACHED workers (agents/shared/bounded_wait.hpp): a caller
+    // that gave up at the time limit leaves the worker inside a plugin's dispatcher. Call this
+    // AFTER quiesce_run_workers() (the sync thread, the only thing that starts such a worker, is
+    // joined by then) and BEFORE any plugin shutdown() or dlclose: wait the F3 orphan-drain grace
+    // for the count to reach zero, and if it does not, hard_exit(3) (hard_exit.hpp) rather than
+    // race shutdown against code the worker is executing. Same contract as main.cpp's Guardian
+    // orphan check; the supervisor restarts the agent. A plugin that never returns therefore makes
+    // that restart a hard exit.
     void drain_detached_collectors_or_exit() noexcept {
         try {
             drain_collector_workers(*collector_workers_,
@@ -5329,7 +5568,7 @@ private:
                                     [](std::size_t n) {
                                         try {
                                             spdlog::critical(
-                                                "{} installed-software collector worker(s) still "
+                                                "{} collector worker(s) still "
                                                 "inside a plugin {}s after shutdown began - forcing "
                                                 "process exit rather than unload a plugin under "
                                                 "them",
@@ -5528,6 +5767,19 @@ private:
     std::unique_ptr<ISignalObserver> dex_observer_;
     // Declared BEFORE thread_pool_ (it outlives every pool and is read by the heartbeat thread).
     std::shared_ptr<PoolGauge> pool_gauge_ = std::make_shared<PoolGauge>();
+    // HA WS-0 (ADR-2002): durable command replay protection + terminal-outcome
+    // replay. Replaces the former in-memory double-buffer dedup sets (cleared on
+    // every reconnect, no outcome memory). Nullable — if the store fails to open
+    // the agent runs with replay protection degraded (logged at boot). Set once
+    // during startup and never reassigned, so the reader thread and the dispatch
+    // workers read the pointer freely; the store serialises its own access.
+    // Declared BEFORE session_bridge_: the bridge's claim recorder holds a raw pointer to it, so the
+    // store must be destroyed after the bridge, whatever path ended the run.
+    std::unique_ptr<CommandDedupStore> command_dedup_;
+    // Declared BEFORE thread_pool_: command threads wait inside it (stop_session_bridge() releases
+    // them), so it must outlive every pool. Uses metrics_, kv_store_ and command_dedup_, declared
+    // above.
+    std::unique_ptr<SessionBridge> session_bridge_;
     std::unique_ptr<ThreadPool> thread_pool_;
     // F3 orphan-exit accounting for mechanism-internal detached workers
     // (#2012/#3840 plan, "F3 orphan-exit accounting - Route A (corrected)").
@@ -5668,9 +5920,9 @@ private:
     std::atomic<bool> ota_bundle_probe_logged_{false};
     std::thread heartbeat_thread_;
     std::thread sync_thread_; // ADR-0016 daily-sync thread (per-connection)
-    // The installed-software collector's single-flight flags and outstanding-worker count
-    // (sync_source_installed_software.hpp). Agent-lifetime, NOT per-connection: see the factory
-    // call and drain_detached_collectors_or_exit().
+    // The single-flight flags and outstanding-worker count of the collector workers that
+    // installed_software and device_ci share (bounded_collectors.hpp). Agent-lifetime, NOT
+    // per-connection: see the factory calls and drain_detached_collectors_or_exit().
     std::shared_ptr<CollectorWorkers> collector_workers_ = std::make_shared<CollectorWorkers>();
     // The fleet collection settings last applied (`__sync__.settings`, collection_settings_agent.hpp)
     // and the collector switches they carry. Agent-lifetime like the workers: written by start-up
@@ -5698,13 +5950,6 @@ private:
     std::string latest_snapshot_;                  // last JSON produced by pump
     std::atomic<uint64_t> latest_snapshot_seq_{0}; // monotonically increases on each new snapshot
 
-    // HA WS-0 (ADR-2002): durable command replay protection + terminal-outcome
-    // replay. Replaces the former in-memory double-buffer dedup sets (cleared on
-    // every reconnect, no outcome memory). Nullable — if the store fails to open
-    // the agent runs with replay protection degraded (logged at boot). Set once
-    // during startup and never reassigned, so the reader thread and the dispatch
-    // workers read the pointer freely; the store serialises its own access.
-    std::unique_ptr<CommandDedupStore> command_dedup_;
     /// Set just before the command pool is destroyed on a reconnect (cleared when a pool is created):
     /// tasks that have not started their plugin reject instead of starting or sleeping a stagger.
     std::atomic<bool> command_pool_closing_{false};

@@ -43,6 +43,7 @@
 #include "guardian_arm_ack.hpp" // kWedgeSuppressMaxDecisions
 #include "guardian_arm_heartbeat.hpp"
 #include "guardian_convergence_scheduler.hpp" // sweep_lane (#5718 S6)
+#include "guardian_health_heartbeat.hpp"      // GuardianSparkFaultStats (#7658)
 #include "guardian_baseline_persister.hpp"
 #include "guardian_outbox.hpp"
 #include "guardian_spark_bridge.hpp" // spark_spec_from_rule / rule_assertion_from_rule (#5718 A3.7)
@@ -2248,6 +2249,15 @@ constexpr std::array<GuardianRebuildReason, 11> kAllRebuildReasons{
     GuardianRebuildReason::BaselineEmpty,   GuardianRebuildReason::BaselineDiffers,
     GuardianRebuildReason::Other};
 
+// Every non-None enumerator is listed above: Other is the last enumerator and None is 0, so the
+// list size must equal Other's value. A new enumerator (or one dropped from the list) fails the
+// build here, because is_unhealthy_reason's -Wswitch is only a warning in this build.
+static_assert(static_cast<std::size_t>(GuardianRebuildReason::Other) == kAllRebuildReasons.size(),
+              "kAllRebuildReasons must list every non-None GuardianRebuildReason (Other last)");
+// NOTE: the guard above only holds while Other stays the LAST enumerator. An enumerator added
+// AFTER Other is not counted by it (Other's value would not change), so it would not be caught:
+// keep Other last, and add any new reason before it.
+
 bool is_count_only(GuardianRebuildReason r) {
     return r == GuardianRebuildReason::FirstAttach || r == GuardianRebuildReason::ContentChanged;
 }
@@ -2431,6 +2441,38 @@ TEST_CASE("#5719 C1: rebuild reason tokens are unique and free of space, comma a
     }
     CHECK(seen.size() == 11);
     CHECK(yuzu::agent::guardian_rebuild_reason_token(GuardianRebuildReason::None) == "none");
+}
+
+// #7658: every enumerator is classified by hand, so a new reason added to the enum without a
+// decision here is red (the switch in is_unhealthy_reason has no default and also draws -Wswitch).
+// Mutations: return true for SubscriptionReplaced (that CHECK goes red); drop UnknownEpisode from
+// the true arm (red); make None true (red).
+TEST_CASE("#7658: is_unhealthy_reason classifies every GuardianRebuildReason, SubscriptionReplaced "
+          "and None are false",
+          "[spark][guardian][reconcile][4415prA][5719][7658]") {
+    using yuzu::agent::is_unhealthy_reason;
+    // The four that mean "the existing arm was observed unhealthy or could not be shown healthy".
+    CHECK(is_unhealthy_reason(GuardianRebuildReason::KeyFaulted));
+    CHECK(is_unhealthy_reason(GuardianRebuildReason::KeyDead));
+    CHECK(is_unhealthy_reason(GuardianRebuildReason::HealthUnknown));
+    CHECK(is_unhealthy_reason(GuardianRebuildReason::UnknownEpisode));
+    // Everything else, named so a reader sees the whole table.
+    CHECK_FALSE(is_unhealthy_reason(GuardianRebuildReason::None));
+    CHECK_FALSE(is_unhealthy_reason(GuardianRebuildReason::KeyBusy));
+    CHECK_FALSE(is_unhealthy_reason(GuardianRebuildReason::FirstAttach));
+    CHECK_FALSE(is_unhealthy_reason(GuardianRebuildReason::SubscriptionReplaced));
+    CHECK_FALSE(is_unhealthy_reason(GuardianRebuildReason::ContentChanged));
+    CHECK_FALSE(is_unhealthy_reason(GuardianRebuildReason::BaselineEmpty));
+    CHECK_FALSE(is_unhealthy_reason(GuardianRebuildReason::BaselineDiffers));
+    CHECK_FALSE(is_unhealthy_reason(GuardianRebuildReason::Other));
+    // Coverage: kAllRebuildReasons is the 11 non-None enumerators; exactly four are unhealthy.
+    std::size_t n = 0;
+    for (const auto r : kAllRebuildReasons)
+        n += is_unhealthy_reason(r) ? 1 : 0;
+    CHECK(n == 4);
+    // constexpr: usable in a static_assert.
+    static_assert(is_unhealthy_reason(GuardianRebuildReason::KeyDead));
+    static_assert(!is_unhealthy_reason(GuardianRebuildReason::SubscriptionReplaced));
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -3365,6 +3407,336 @@ TEST_CASE("#5719 engine: a kept rule on a faulted key is reported faulted_key wi
     }
 }
 
+// #7658. The engine's two lock-free cumulative counters. rules_skipped counts the CONFIRMED skip
+// (an Armed outcome) only; rules_rebuilt_unhealthy counts a rebuild whose EFFECTIVE reason (the
+// scoped detach's recorded cause, else attach_rule's) is unhealthy. Neither is reset by a push.
+// Mutations: also count the pending skip (the pending-skip case goes red); decide on
+// res->rebuild_reason instead of the effective reason (the faulted-key case reads 0: red);
+// count every rebuild (the content-change and first-attach checks go red); reset the counters
+// with the per-push tally (the survival checks go red).
+TEST_CASE(
+    "#7658: rules_skipped counts confirmed skips only, accumulates across pushes, and is zero "
+    "on the legacy path",
+    "[spark][guardian][reconcile][4415prA][7658]") {
+    SECTION(
+        "identical re-pushes: each skips every rule and the total survives the per-push reset") {
+        Rig r;
+        r.open();
+        const auto p0 = r.make_file("k0"), p1 = r.make_file("k1"), p2 = r.make_file("k2");
+        const std::string bytes =
+            push_bytes({file_rule("k0", p0), file_rule("k1", p1), file_rule("k2", p2)}, kGen);
+
+        CHECK(r.engine->rules_skipped() == 0);
+        CHECK(r.engine->rules_rebuilt_unhealthy() == 0);
+        r.dispatch(bytes);
+        REQUIRE(r.wait_armed(3));
+        REQUIRE(r.wait_compliant({"k0", "k1", "k2"}));
+        REQUIRE(r.wait_generation(kGen));
+        REQUIRE(r.settle());
+        CHECK(r.engine->rules_skipped() == 0); // first attach is a build, not a skip
+
+        r.dispatch(bytes);
+        REQUIRE(r.settle());
+        CHECK(r.engine->last_full_sync_preserved_line_for_test() ==
+              "Guardian: full_sync preserved 3 rule(s) (skipped re-arm) ids=[k0,k1,k2] more=0");
+        CHECK(r.engine->rules_skipped() == 3);
+
+        // The per-push tally restarts at zero on this push; the engine counter does not.
+        r.dispatch(bytes);
+        REQUIRE(r.settle());
+        CHECK(r.engine->rules_skipped() == 6);
+        CHECK(r.engine->rules_rebuilt_unhealthy() == 0);
+
+        // The Group D accessor sees the same values, filled outside the engine lock.
+        const auto hs = r.engine->spark_claim_health_stats();
+        CHECK(hs.rules_skipped == 6);
+        CHECK(hs.rules_rebuilt_unhealthy == 0);
+    }
+    SECTION("a skip that is still pending is not counted") {
+        Rig r;
+        r.open();
+        const auto p0 = r.make_file("s0"), p1 = r.make_file("s1");
+        r.sm->hang_next_watch(); // the Service arm parks mid-watch(): its claim stays Pending
+        r.dispatch(push_bytes(
+            {service_rule("h", "yuzu-7658-hung"), file_rule("s0", p0), file_rule("s1", p1)}, kGen));
+        REQUIRE(r.sm->wait_entered_hang(10s));
+        REQUIRE(r.wait_armed(2));
+        REQUIRE(r.wait_compliant({"s0", "s1"}));
+        CHECK(r.engine->rules_skipped() == 0);
+
+        const auto p2 = r.make_file("s2");
+        r.dispatch(push_bytes({service_rule("h", "yuzu-7658-hung"), file_rule("s0", p0),
+                               file_rule("s1", p1), file_rule("s2", p2)},
+                              kGen));
+        CHECK(r.settle());
+        // Premise (the same line as PR-A (10c)): two committed skips and one pending
+        // re-observation.
+        CHECK(r.engine->last_full_sync_preserved_line_for_test() ==
+              "Guardian: full_sync preserved 2 rule(s) (skipped re-arm) ids=[s0,s1] more=0 "
+              "pending_reused 1 ids=[h] more=0");
+        CHECK(r.engine->rules_skipped() == 2); // s0 and s1 only: h's pending skip is not counted
+    }
+    SECTION("the legacy path (prefer_spark=false) never counts and reports no fault stats") {
+        Rig r;
+        r.prefer_spark = false;
+        r.open();
+        const auto p0 = r.make_file("d0");
+        const std::string bytes = push_bytes({file_rule("d0", p0)}, kGen);
+        r.dispatch(bytes);
+        REQUIRE(r.wait_generation(kGen));
+        r.dispatch(bytes);
+        CHECK(r.engine->rules_skipped() == 0);
+        CHECK(r.engine->rules_rebuilt_unhealthy() == 0);
+        CHECK_FALSE(
+            r.engine->spark_fault_stats().has_value()); // not measured, not "measured clean"
+    }
+}
+
+TEST_CASE("#7658: rules_rebuilt_unhealthy counts a faulted-key rebuild by its EFFECTIVE (forced) "
+          "reason, and neither a content change nor a first attach",
+          "[spark][guardian][reconcile][4415prA][5719][7658]") {
+    SECTION("a kept rule on a faulted key: the forced faulted_key cause counts, once") {
+        Rig r;
+        r.open();
+        const auto p0 = r.make_file("s0"), p1 = r.make_file("s1"), p2 = r.make_file("s2");
+        const std::string k1 = file_key(p1);
+        const std::string bytes =
+            push_bytes({file_rule("s0", p0), file_rule("s1", p1), file_rule("s2", p2)}, kGen);
+        r.dispatch(bytes);
+        REQUIRE(r.wait_armed(3));
+        REQUIRE(r.wait_compliant({"s0", "s1", "s2"}));
+        REQUIRE(r.wait_generation(kGen));
+        REQUIRE(r.settle());
+        CHECK(r.engine->rules_rebuilt_unhealthy() == 0);
+
+        r.fm->fire_fault(k1, true, "handle went deaf");
+        REQUIRE(yuzu::test::spin_until(
+            [&] { return r.health_events("s1", /*healthy=*/false) >= 1; }, 15s));
+        r.dispatch(bytes);
+        CHECK(r.settle());
+        // Premise: the reported reason is faulted_key. The attach path itself reports key_busy or
+        // first_attach after the scoped detach, so counting here proves the FORCED reason decided.
+        CHECK(r.engine->last_full_sync_rebuild_line_for_test() ==
+              expected_rebuild_line({{"s1", GuardianRebuildReason::KeyFaulted}}));
+        CHECK(r.engine->rules_rebuilt_unhealthy() == 1);
+        CHECK(r.engine->rules_skipped() == 2); // s0 and s2 preserved
+
+        // An identical re-push after the rebuild: the per-push rebuild tally is empty again, the
+        // engine counters keep their totals, and all three healthy rules now skip (2 + 3 = 5).
+        r.dispatch(bytes);
+        REQUIRE(r.settle());
+        CHECK(r.engine->last_full_sync_rebuild_line_for_test() ==
+              golden_spark_all_zero_rebuild_line());
+        CHECK(r.engine->rules_rebuilt_unhealthy() == 1);
+        CHECK(r.engine->rules_skipped() == 5);
+
+        const auto hs = r.engine->spark_claim_health_stats();
+        CHECK(hs.rules_rebuilt_unhealthy == 1);
+        CHECK(hs.rules_skipped == 5);
+    }
+    SECTION("a rule retargeted off its faulted key is a first attach and is not counted") {
+        Rig r;
+        r.open();
+        const auto p0 = r.make_file("s0"), p1 = r.make_file("s1"), p3 = r.make_file("s3");
+        const std::string k1 = file_key(p1);
+        REQUIRE(file_key(p3) != k1);
+        r.dispatch(push_bytes({file_rule("s0", p0), file_rule("s1", p1)}, kGen));
+        REQUIRE(r.wait_armed(2));
+        REQUIRE(r.wait_compliant({"s0", "s1"}));
+        REQUIRE(r.wait_generation(kGen));
+        REQUIRE(r.settle());
+
+        r.fm->fire_fault(k1, true, "handle went deaf");
+        REQUIRE(yuzu::test::spin_until(
+            [&] { return r.health_events("s1", /*healthy=*/false) >= 1; }, 15s));
+        r.dispatch(push_bytes({file_rule("s0", p0), file_rule("s1", p3)}, kGen));
+        CHECK(r.settle());
+        CHECK(r.engine->last_full_sync_rebuild_line_for_test() ==
+              expected_rebuild_line({{"s1", GuardianRebuildReason::FirstAttach}}));
+        CHECK(r.engine->rules_rebuilt_unhealthy() == 0);
+    }
+    SECTION("a content change is a rebuild but not an unhealthy one") {
+        Rig r;
+        r.open();
+        const auto p0 = r.make_file("c0"), p1 = r.make_file("c1");
+        r.dispatch(push_bytes({file_rule("c0", p0), file_rule("c1", p1)}, kGen));
+        REQUIRE(r.wait_armed(2));
+        REQUIRE(r.wait_compliant({"c0", "c1"}));
+        REQUIRE(r.wait_generation(kGen));
+        REQUIRE(r.settle());
+
+        r.dispatch(push_bytes({file_rule("c0", p0, "renamed-c0"), file_rule("c1", p1)}, kGen));
+        REQUIRE(r.settle());
+        CHECK(r.engine->last_full_sync_rebuild_line_for_test() ==
+              expected_rebuild_line({{"c0", GuardianRebuildReason::ContentChanged}}));
+        CHECK(r.engine->rules_rebuilt_unhealthy() == 0);
+        CHECK(r.engine->rules_skipped() == 1); // c1
+    }
+}
+
+TEST_CASE("#7658: spark_fault_stats is engaged (zeros) on a live prefer_spark engine and absent "
+          "without one",
+          "[spark][guardian][reconcile][7658]") {
+    Rig r;
+    r.open();
+    const auto stats = r.engine->spark_fault_stats();
+    REQUIRE(stats.has_value()); // measured clean, not "not measured"
+    CHECK(stats->health_probe_failures == 0);
+    CHECK(stats->sweep_snapshot_failures == 0);
+    CHECK(stats->sweep_health_query_failures == 0);
+}
+
+// prefer_spark true but NO runtime ever wired: the `!spark_runtime_` arm of spark_fault_stats (the
+// legacy-path case above covers the `!prefer_spark_` arm). Mutation: drop the `!spark_runtime_`
+// check (a null dereference, or a fabricated measured-clean reading).
+TEST_CASE("#7658: spark_fault_stats is absent on a prefer_spark engine with no runtime wired",
+          "[spark][guardian][reconcile][7658]") {
+    yuzu::test::TempDbFile db{unique_kv_path()};
+    fs::create_directories(db.path.parent_path());
+    auto opened = KvStore::open(db.path);
+    REQUIRE(opened.has_value());
+    KvStore kv = std::move(*opened);
+    GuardianEngine engine(&kv, "agent-7658-unwired", /*prefer_spark=*/true, /*boot_epoch=*/0);
+    CHECK_FALSE(engine.spark_fault_stats().has_value());
+    // The engine counters are engine state, zero and readable with no runtime.
+    CHECK(engine.rules_skipped() == 0);
+    CHECK(engine.rules_rebuilt_unhealthy() == 0);
+}
+
+// SparkFailed with prefer_spark_ true reads as NOT MEASURED, never "measured clean": the fleet
+// reader must see no fault tags from an agent whose Spark wiring failed (it is detecting on
+// neither backend). Two routes: a null SparkEngine (no runtime is ever built) and a wiring that
+// fails AFTER the runtime is built (consumer registration refused by a stopped SparkEngine), where
+// rollback_spark_wiring_locked resets spark_runtime_. Mutation: engage on `prefer_spark_` alone
+// (the second section dereferences or reads a dead runtime: red).
+TEST_CASE("#7658: spark_fault_stats is absent when the Spark wiring failed (SparkFailed with "
+          "prefer_spark true)",
+          "[spark][guardian][reconcile][7658]") {
+    yuzu::test::TempDbFile db{unique_kv_path()};
+    fs::create_directories(db.path.parent_path());
+    auto opened = KvStore::open(db.path);
+    REQUIRE(opened.has_value());
+    KvStore kv = std::move(*opened);
+    const auto sink = [](const OutboxEntry&) {
+        return SendResult::Sent;
+    };
+
+    SECTION("null SparkEngine: no runtime is ever built") {
+        GuardianEngine engine(&kv, "agent-7658-failed-a", /*prefer_spark=*/true, /*boot_epoch=*/0);
+        engine.wire_spark_engine(nullptr, /*spark_disabled_by_config=*/false, sink);
+        REQUIRE(engine.spark_availability() == GuardianEngine::SparkAvailability::SparkFailed);
+        CHECK_FALSE(engine.spark_fault_stats().has_value());
+    }
+    SECTION("wiring fails after the runtime is built: the rollback resets spark_runtime_") {
+        SparkEngine spark;
+        spark.start();
+        spark.stop(); // register_consumer now refuses ("engine is stopped")
+        GuardianEngine engine(&kv, "agent-7658-failed-b", /*prefer_spark=*/true, /*boot_epoch=*/0);
+        engine.wire_spark_engine(&spark, /*spark_disabled_by_config=*/false, sink);
+        REQUIRE(engine.spark_availability() == GuardianEngine::SparkAvailability::SparkFailed);
+        CHECK(engine.spark_runtime_for_test() == nullptr); // premise: the runtime was reset
+        CHECK_FALSE(engine.spark_fault_stats().has_value());
+    }
+}
+
+// A DELTA push also reaches reconcile_rule_locked, so a confirmed skip there counts (the counters
+// are not full_sync-only). Mutation: move the increment out of reconcile_rule_locked into the
+// full_sync-only preserved-line code (the delta total stays 0: red).
+TEST_CASE("#7658: rules_skipped also counts on a delta push",
+          "[spark][guardian][reconcile][4415prA][7658]") {
+    Rig r;
+    r.open();
+    const auto p0 = r.make_file("d0"), p1 = r.make_file("d1"), p2 = r.make_file("d2");
+    const auto rules = std::vector{file_rule("d0", p0), file_rule("d1", p1), file_rule("d2", p2)};
+    r.dispatch(push_bytes(rules, kGen));
+    REQUIRE(r.wait_armed(3));
+    REQUIRE(r.wait_compliant({"d0", "d1", "d2"}));
+    REQUIRE(r.wait_generation(kGen));
+    REQUIRE(r.settle());
+    CHECK(r.engine->rules_skipped() == 0);
+
+    // An identical delta naming two of the three rules: both are confirmed skips.
+    r.dispatch(push_bytes({rules[0], rules[1]}, kGen + 1, /*full_sync=*/false));
+    REQUIRE(r.settle());
+    CHECK(r.engine->rules_skipped() == 2);
+    CHECK(r.engine->rules_rebuilt_unhealthy() == 0);
+}
+
+// The lock-free counters and the mtx_-taking accessors are read from the heartbeat thread while
+// the apply path writes them and stop() runs. Pins what must hold under ANY interleaving (a
+// TSan run is what gives the data-race half teeth): the readers never crash or deadlock, the
+// cumulative counters never move backwards, and after stop() the Spark-engaged answer is still
+// well-formed. Catch2 assertions stay on the case thread; the reader only counts.
+TEST_CASE("#7658: a reader polling the counters and spark_fault_stats races pushes and stop()",
+          "[spark][guardian][reconcile][4415prA][7658][concurrency]") {
+    Rig r;
+    r.open();
+    const auto p0 = r.make_file("c0"), p1 = r.make_file("c1");
+    const std::string full = push_bytes({file_rule("c0", p0), file_rule("c1", p1)}, kGen);
+    const std::string delta =
+        push_bytes({file_rule("c0", p0), file_rule("c1", p1)}, kGen + 1, /*full_sync=*/false);
+
+    std::atomic<bool> quit{false};
+    std::atomic<std::uint64_t> reads{0};
+    std::atomic<std::uint64_t> backwards{0}; // a cumulative counter that decreased
+    std::atomic<std::uint64_t> malformed{0}; // a fault read that was nullopt on a live Spark engine
+    std::atomic<std::uint64_t> pushes{0};    // pushes the sender has fully applied
+    std::thread reader;
+    std::thread sender;
+    const yuzu::test::ScopeExit join_workers([&] {
+        quit.store(true, std::memory_order_release);
+        if (sender.joinable())
+            sender.join();
+        if (reader.joinable())
+            reader.join();
+    });
+    reader = std::thread([&] {
+        std::uint64_t last_skipped = 0, last_rebuilt = 0;
+        while (!quit.load(std::memory_order_acquire)) {
+            const auto skipped = r.engine->rules_skipped();
+            const auto rebuilt = r.engine->rules_rebuilt_unhealthy();
+            if (skipped < last_skipped || rebuilt < last_rebuilt)
+                backwards.fetch_add(1, std::memory_order_relaxed);
+            last_skipped = skipped;
+            last_rebuilt = rebuilt;
+            if (!r.engine->spark_fault_stats().has_value())
+                malformed.fetch_add(1, std::memory_order_relaxed);
+            (void)r.engine->spark_claim_health_stats();
+            reads.fetch_add(1, std::memory_order_release);
+            std::this_thread::yield();
+        }
+    });
+    sender = std::thread([&] {
+        for (std::uint64_t i = 0; !quit.load(std::memory_order_acquire); ++i) {
+            (void)yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.engine,
+                                                                     (i % 2 == 0) ? full : delta);
+            pushes.fetch_add(1, std::memory_order_release);
+        }
+    });
+
+    // stop() only once the sender has applied enough pushes (an unchanged re-push is a skip), so
+    // the counters the reader polled were genuinely moving, not read at rest.
+    const bool overlapped = yuzu::test::spin_until(
+        [&] {
+            return reads.load(std::memory_order_acquire) >= 16 &&
+                   pushes.load(std::memory_order_acquire) >= 8;
+        },
+        30s);
+    r.engine->stop();
+    const auto reads_at_stop = reads.load(std::memory_order_acquire);
+    const bool read_after_stop = yuzu::test::spin_until(
+        [&] { return reads.load(std::memory_order_acquire) >= reads_at_stop + 4; }, 30s);
+    quit.store(true, std::memory_order_release);
+    sender.join();
+    reader.join();
+
+    CHECK(overlapped);
+    CHECK(read_after_stop); // the reader is not wedged behind the stopped engine
+    CHECK(backwards.load() == 0);
+    CHECK(malformed.load() == 0);
+    CHECK(r.engine->rules_skipped() > 0); // the pushes did move a counter the reader was polling
+}
+
 // (c) An Unknown-eval episode and an empty persisted baseline are reported under their own tokens,
 // with the id, and the healthy siblings are preserved (recipes 5a and 4b).
 // Mutations: map UnknownEpisode or BaselineEmpty to Other, or to another token in the runtime's
@@ -4102,6 +4474,8 @@ TEST_CASE("#5718 A3.7: the boot re-arm walk skips an armed rule without marking 
         }
     }
     CHECK(rt.keys_with_forced_verdict().empty());
+    // #7658: the engine's confirmed-skip counter saw exactly the boot walk's skips (one per rule).
+    CHECK(r.engine->rules_skipped() == f.ids.size());
     CHECK(r.engine->last_verdict_resync_marked_for_test() == 0);
     CHECK(r.engine->census_resync_line_count_for_test() == 0);
     CHECK(quiet_no_tick_5718(r));

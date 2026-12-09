@@ -52,6 +52,7 @@
 #include "capability_decls/plugin_action_catalogue_process_introspect.hpp"
 #include "capability_decls/plugin_action_catalogue_certificates.hpp"
 #include "capability_decls/plugin_action_catalogue_file_search.hpp"
+#include "capability_decls/plugin_action_catalogue_interaction.hpp"
 #include "approval_continuation.hpp"
 #include "command_capability.hpp"
 #include "forensics_plugin_set.hpp"
@@ -66,6 +67,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility> // std::pair in kReversibleDestructive
 #include <vector>
 
@@ -182,6 +184,7 @@ struct LabeledSpan {
         {"remote_access_audit", capdecls::plugin_action_catalogue_remote_access_audit(), false},
         {"process_introspect", capdecls::plugin_action_catalogue_process_introspect(), false},
         {"file_search", capdecls::plugin_action_catalogue_file_search(), false},
+        {"interaction", capdecls::plugin_action_catalogue_interaction(), false},
         {"middleware", capdecls::plugin_action_catalogue_middleware(), false},
         {"virtualization", capdecls::plugin_action_catalogue_virtualization(), false},
         {"certificates", capdecls::plugin_action_catalogue_certificates(), false},
@@ -226,6 +229,7 @@ struct LabeledSpan {
         capdecls::plugin_action_catalogue_remote_access_audit(),
         capdecls::plugin_action_catalogue_process_introspect(),
         capdecls::plugin_action_catalogue_file_search(),
+        capdecls::plugin_action_catalogue_interaction(),
         capdecls::plugin_action_catalogue_middleware(),
         capdecls::plugin_action_catalogue_virtualization(),
         capdecls::plugin_action_catalogue_certificates(),
@@ -790,16 +794,18 @@ TEST_CASE("capability catalogue: file_search.search and .package_files pin their
 /// is an ordinary `Security:Read` row like `list` and declares no continuation parameter (its sealed
 /// cursor is the agent's, never retained by the server). `scan` is a read at Medium risk gated
 /// AdminOrApproval (it opens files nobody named) and declares no continuation parameter either: a spent
-/// ticket covers one dispatch, a resumed slice is another.
+/// ticket covers one dispatch, a resumed slice is another. `walk` reads every local disk after those places, is
+/// gated AdminOrApproval at High risk, and is the one certificates row that declares `cursor` as its continuation
+/// parameter: one approval covers the slices of one walk.
 /// The generic invariants accept ANY stored-row tier, so without this pin a dropped flag on one
 /// row would only surface as a boot refusal.
 TEST_CASE("capability catalogue: the certificates rows pin their exact classification and tier",
           "[server][dispatch][capability][forensics]") {
     const auto rows = capdecls::plugin_action_catalogue_certificates();
-    REQUIRE(rows.size() == 6);
+    REQUIRE(rows.size() == 7);
     const auto check_row = [](const CommandCapability& r, std::string_view action, DispatchClass dc,
                               Mutability m, authz::Operation op, authz::RiskTier risk,
-                              ExecuteGate gate) {
+                              ExecuteGate gate, std::string_view continuation = {}) {
         INFO("action=" << action);
         CHECK(r.plugin == "certificates");
         CHECK(r.action == action);
@@ -810,14 +816,17 @@ TEST_CASE("capability catalogue: the certificates rows pin their exact classific
         CHECK(r.risk_tier == risk);
         CHECK(r.execute_gate == gate);
         CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
-        CHECK(r.continuation_param.empty());
+        CHECK(r.continuation_param == continuation);
         CHECK_FALSE(r.system_reserved);
     };
     auto registry = build_registry(all_labeled_sources());
     for (const auto& r : rows) {
         const auto classified = registry.classify(r.plugin, r.action);
         REQUIRE(classified.has_value());
-        if (r.action == "list" || r.action == "details" || r.action == "discover" || r.action == "protocols")
+        if (r.action == "walk")
+            check_row(*classified, r.action, DispatchClass::ReadOnly, Mutability::None, authz::Operation::Read,
+                      authz::RiskTier::High, ExecuteGate::AdminOrApproval, "cursor");
+        else if (r.action == "list" || r.action == "details" || r.action == "discover" || r.action == "protocols")
             check_row(*classified, r.action, DispatchClass::ReadOnly, Mutability::None,
                       authz::Operation::Read, authz::RiskTier::Low, ExecuteGate::None);
         else if (r.action == "scan")
@@ -829,6 +838,78 @@ TEST_CASE("capability catalogue: the certificates rows pin their exact classific
     }
 }
 
+/// Exact-row pins for the `interaction` plugin's seven rows, each in the stored-row tier and none in
+/// fragment d; `survey_result` is a read and `survey_cancel` needs Infrastructure Write and no
+/// approval (owner decisions). Every row is in the Forensics read tier, because the tier is per
+/// plugin and the answers name the
+/// account that gave them. The generic invariants accept ANY seeded securable, gate and tier, so
+/// without this pin a dropped flag (answers readable at Response:Read) or a re-typed gate ships
+/// green. Checked on the fragment AND as the composed registry classifies each row.
+TEST_CASE("capability catalogue: the interaction rows pin their exact classification and read tier",
+          "[server][dispatch][capability]") {
+    struct Expected {
+        std::string_view action;
+        DispatchClass dispatch_class;
+        Mutability mutability;
+        authz::Operation operation;
+        authz::RiskTier risk_tier;
+        ExecuteGate gate;
+    };
+    constexpr Expected kExpected[] = {
+        {"notify", DispatchClass::Mutating, Mutability::Reversible, authz::Operation::Write,
+         authz::RiskTier::Medium, ExecuteGate::AdminOrApproval},
+        {"message_box", DispatchClass::Mutating, Mutability::Reversible, authz::Operation::Write,
+         authz::RiskTier::Medium, ExecuteGate::AdminOrApproval},
+        {"input", DispatchClass::Mutating, Mutability::Reversible, authz::Operation::Write,
+         authz::RiskTier::Medium, ExecuteGate::AdminOrApproval},
+        {"survey", DispatchClass::Mutating, Mutability::Reversible, authz::Operation::Write,
+         authz::RiskTier::Medium, ExecuteGate::AdminOrApproval},
+        {"set_dnd", DispatchClass::Mutating, Mutability::Reversible, authz::Operation::Write,
+         authz::RiskTier::Medium, ExecuteGate::AdminOrApproval},
+        {"survey_result", DispatchClass::ReadOnly, Mutability::None, authz::Operation::Read,
+         authz::RiskTier::Medium, ExecuteGate::None},
+        {"survey_cancel", DispatchClass::Mutating, Mutability::Irreversible,
+         authz::Operation::Write, authz::RiskTier::Medium, ExecuteGate::None},
+    };
+
+    const auto rows = capdecls::plugin_action_catalogue_interaction();
+    REQUIRE(rows.size() == std::size(kExpected));
+    const auto registry = build_registry(all_labeled_sources());
+    const auto check_row = [](const CommandCapability& r, const Expected& e) {
+        CHECK(r.plugin == "interaction");
+        CHECK(r.action == e.action);
+        CHECK(r.dispatch_class == e.dispatch_class);
+        CHECK(r.mutability == e.mutability);
+        // Dispatch stays on Infrastructure, never the single-target Forensics securable, so a
+        // dialog or a survey stays launchable at a group or the fleet.
+        CHECK(r.securable == "Infrastructure");
+        CHECK(r.securable != kForensicsSecurable);
+        CHECK(r.operation == e.operation);
+        CHECK(r.risk_tier == e.risk_tier);
+        CHECK(r.execute_gate == e.gate);
+        CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
+        CHECK_FALSE(r.system_reserved);
+    };
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        INFO("action=" << kExpected[i].action);
+        check_row(rows[i], kExpected[i]);
+        const auto classified = registry.classify("interaction", kExpected[i].action);
+        REQUIRE(classified.has_value());
+        check_row(*classified, kExpected[i]);
+    }
+
+    // The tier is per plugin: the registry that composes these rows is sound, and interaction is
+    // in the set derived from it.
+    CHECK_FALSE(forensics_catalogue_defect(registry).has_value());
+    const auto set = derive_forensics_plugin_set(registry);
+    REQUIRE(set.has_value());
+    CHECK(set->contains("interaction"));
+
+    // Fragment d holds no interaction row: a second copy would be Ambiguous.
+    for (const auto& row : capdecls::plugin_action_catalogue_d())
+        CHECK(row.plugin != "interaction");
+}
+
 /// The continuation declaration is an authority: a row that declares one lets a single approval
 /// admit more than one dispatch. It is therefore pinned to exactly the one row that needs it (a new
 /// declaring row must be acknowledged HERE), every declaring row must be one `covered_param`
@@ -836,8 +917,8 @@ TEST_CASE("capability catalogue: the certificates rows pin their exact classific
 /// AlwaysApproval row would be dead text that reads as a promise), and every declared parameter
 /// must be one the server never retains (`kUnretainedInstructionParamKeys`), so a request copy
 /// never holds a resume token.
-TEST_CASE("capability catalogue: only file_search.search declares a continuation parameter, and every "
-          "declaring row is one the cover honours and the server never retains",
+TEST_CASE("capability catalogue: only file_search.search and certificates.walk declare a continuation parameter, "
+          "and every declaring row is one the cover honours and the server never retains",
           "[server][dispatch][capability]") {
     std::size_t declaring = 0;
     for (const auto& source : all_labeled_sources()) {
@@ -847,15 +928,134 @@ TEST_CASE("capability catalogue: only file_search.search declares a continuation
             ++declaring;
             INFO("source=" << source.label << " plugin=" << row.plugin << " action=" << row.action
                            << " continuation_param=" << row.continuation_param);
-            CHECK(row.plugin == "file_search");
-            CHECK(row.action == "search");
+            CHECK(((row.plugin == "file_search" && row.action == "search") ||
+                   (row.plugin == "certificates" && row.action == "walk")));
             CHECK(approval_continuation::covered_param(row) == row.continuation_param);
             CHECK(is_unretained_instruction_param_key(row.continuation_param));
             // Never a secret key: a resume token must not make a form mask its field.
             CHECK_FALSE(is_redacted_instruction_param_key(row.continuation_param));
         }
     }
-    CHECK(declaring == 1);
+    CHECK(declaring == 2);
+}
+
+/// ADR-3011: a row that takes a delivered secret declares `secret_param`, and every such row must
+/// carry the approval gate and the PluginSecret escalation on that same parameter. The compile-time
+/// sweep already refuses a malformed one; this pins it at run time across every source (so a
+/// fragment that skipped the sweep is still caught) and pins the reference consumer.
+TEST_CASE("capability catalogue: every row with a secret_param is well formed, and "
+          "example.secret_check is the reference consumer",
+          "[server][dispatch][capability][dispatch_secrets]") {
+    std::size_t declaring = 0;
+    for (const auto& source : all_labeled_sources()) {
+        for (const auto& row : source.rows) {
+            if (row.secret_param.empty())
+                continue;
+            ++declaring;
+            INFO("source=" << source.label << " plugin=" << row.plugin << " action=" << row.action
+                           << " secret_param=" << row.secret_param);
+            CHECK(secret_row_well_formed(row));
+            CHECK((row.execute_gate == ExecuteGate::AdminOrApproval ||
+                   row.execute_gate == ExecuteGate::AlwaysApproval));
+            CHECK(row.param_escalation_key == row.secret_param);
+            CHECK(row.param_escalation_securable == "PluginSecret");
+        }
+    }
+    CHECK(declaring >= 1);
+
+    auto registry = build_registry(all_labeled_sources());
+    auto ref = registry.classify("example", "secret_check");
+    REQUIRE(ref.has_value());
+    CHECK(ref->execute_gate == ExecuteGate::AdminOrApproval);
+    CHECK(ref->secret_param == "secret_ref");
+    CHECK(ref->dispatch_class == DispatchClass::ReadOnly);
+}
+
+/// ADR-3011 D5 for `certificates.scan`: the one keystore password is a delivered secret named by
+/// `keystore_secret_ref`. The row keeps its gate, base securable and operation, and a dispatch that names the
+/// reference is judged under PluginSecret:Read; one that does not is judged under Security:Read.
+TEST_CASE("capability catalogue: certificates.scan takes its keystore password as a delivered secret, and only it and "
+          "example.secret_check do",
+          "[server][dispatch][capability][dispatch_secrets]") {
+    auto registry = build_registry(all_labeled_sources());
+    const auto scan = registry.classify("certificates", "scan");
+    REQUIRE(scan.has_value());
+    CHECK(scan->secret_param == "keystore_secret_ref");
+    CHECK(scan->param_escalation_key == "keystore_secret_ref");
+    CHECK(scan->param_escalation_securable == "PluginSecret");
+    CHECK(scan->execute_gate == ExecuteGate::AdminOrApproval);
+    CHECK(scan->securable == "Security");
+    CHECK(scan->operation == authz::Operation::Read);
+    CHECK(scan->dispatch_class == DispatchClass::ReadOnly);
+    CHECK(secret_row_well_formed(*scan));
+    using Params = std::unordered_map<std::string, std::string>;
+    const Params none, blank{{"keystore_secret_ref", ""}}, other{{"cursor", "x"}}, named{{"keystore_secret_ref", "it_ks"}};
+    CHECK(effective_securable(*scan, nullptr) == "Security"); // the parameters are unknown: the row's own securable
+    CHECK(effective_securable(*scan, &none) == "Security");
+    CHECK(effective_securable(*scan, &blank) == "Security");
+    CHECK(effective_securable(*scan, &other) == "Security");
+    CHECK(effective_securable(*scan, &named) == "PluginSecret");
+    // the other certificates actions take no secret
+    for (const char* action : {"list", "details", "discover", "protocols", "walk", "delete"}) {
+        const auto row = registry.classify("certificates", action);
+        REQUIRE(row.has_value());
+        CHECK(row->secret_param.empty());
+    }
+    // exactly two rows in the catalogue declare a secret parameter
+    std::vector<std::string> declaring;
+    for (const auto& source : all_labeled_sources())
+        for (const auto& row : source.rows)
+            if (!row.secret_param.empty())
+                declaring.push_back(std::string(row.plugin) + "." + std::string(row.action));
+    std::ranges::sort(declaring);
+    CHECK(declaring == std::vector<std::string>{"certificates.scan", "example.secret_check"});
+}
+
+/// ADR-3011 D5 / the secret-row invariant: a row that takes a delivered secret is judged under
+/// `PluginSecret:Read` and nothing else. Synthetic rows, each broken in exactly one way.
+TEST_CASE("capability catalogue: secret_row_well_formed pins PluginSecret:Read, the gate and the key",
+          "[server][dispatch][capability][dispatch_secrets]") {
+    constexpr CommandCapability good{
+        .plugin = "synthetic",
+        .action = "take_secret",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Medium,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::AdminOrApproval,
+        .param_escalation_key = "ref",
+        .param_escalation_securable = "PluginSecret",
+        .secret_param = "ref",
+    };
+    STATIC_REQUIRE(secret_row_well_formed(good));
+    const auto verdict = [&](auto mutate) {
+        CommandCapability r = good;
+        mutate(r);
+        return secret_row_well_formed(r);
+    };
+    CHECK(verdict([](CommandCapability& r) { r.execute_gate = ExecuteGate::AlwaysApproval; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.operation = authz::Operation::Write; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.operation = authz::Operation::Execute; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.securable = "PluginSecret"; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.execute_gate = ExecuteGate::None; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.param_escalation_key = "other"; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.param_escalation_securable = "Inventory"; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.secret_param = {}; }));
+
+    // The dispatch-time copy of a row has its securable REPLACED by the escalation, so the attach
+    // step judges it with secret_cap_well_formed: it accepts that copy and still refuses the
+    // other defects, while the catalogue-row predicate refuses a base securable of PluginSecret.
+    CommandCapability escalated = good;
+    escalated.securable = "PluginSecret";
+    CHECK(secret_cap_well_formed(escalated));
+    CHECK_FALSE(secret_row_well_formed(escalated));
+    escalated.operation = authz::Operation::Write;
+    CHECK_FALSE(secret_cap_well_formed(escalated));
+    escalated.operation = authz::Operation::Read;
+    escalated.execute_gate = ExecuteGate::None;
+    CHECK_FALSE(secret_cap_well_formed(escalated));
 }
 
 TEST_CASE("capability catalogue: classify() resolves every declared plugin.action across every "
@@ -1185,14 +1385,15 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
     // change for anyone who holds Response:Read but not Forensics:Read.
     // Plus the unresolved-provenance sentinel (#4990): a response whose command id has no server
     // dispatch record is stored under it and is Forensics-tier everywhere.
-    // `file_search` and `certificates` are Forensics-tier through the stored-row flag on their rows
-    // (their dispatch securables are FileRetrieval and Security, so they are not among the
-    // `forensics_rows` counted above). Every certificates result, already stored ones included, is
-    // read under the tier from this build on: docs/user-manual/upgrading.md records it.
+    // `file_search`, `interaction` and `certificates` are Forensics-tier through the stored-row flag on
+    // their rows (their dispatch securables are FileRetrieval, Infrastructure and Security, so none is
+    // one of the `forensics_rows` counted above). Every certificates result, already stored ones
+    // included, is read under the tier from this build on: docs/user-manual/upgrading.md records it.
     CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory", "certificates",
                                                    "execution_artifacts", "file_search",
-                                                   "privacy_permissions", "process_introspect",
-                                                   "remote_access_audit", "~unverified"});
+                                                   "interaction", "privacy_permissions",
+                                                   "process_introspect", "remote_access_audit",
+                                                   "~unverified"});
     CHECK(set->contains(kUnverifiedProvenanceLabel));
 
     // Every plugin whose row asks for the Forensics read tier is in the set too, and its dispatch
@@ -1211,7 +1412,9 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    CHECK(flagged_rows == 8); // file_search.search and .package_files, and the six certificates rows
+    // file_search.search and .package_files (2), the seven certificates rows and the seven interaction
+    // rows (the tier is per plugin).
+    CHECK(flagged_rows == 16);
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only

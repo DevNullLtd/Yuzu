@@ -12,8 +12,11 @@
 #include "dex_api_local.hpp"
 #include "dex_read_builders.hpp" // dex_device_score -- dex_routes.hpp no longer re-exports it (WS-A4 PR-1 F1 fix)
 #include "dex_routes.hpp"
+#include "execution_scope_rules.hpp" // execution_owner_key: the owner-admits closure server.cpp builds
 #include "guaranteed_state_store.hpp"
+#include "live_outcome.hpp"
 #include "pg/pg_pool.hpp"
+#include "poll_record_degrade_metric.hpp" // the real degrade callback, so the counter is asserted
 #include "test_dex_api_double.hpp"
 #include "test_dex_perf_api_double.hpp"
 #include "test_route_sink.hpp"
@@ -22,6 +25,7 @@
 #include "../test_log_capture.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <nlohmann/json.hpp>
 
@@ -2136,14 +2140,403 @@ TEST_CASE("DEX device fragment embeds the CLICK-to-load perf panel", "[pg][dex][
     CHECK(busy.find("hx-trigger=\"load\"") == std::string::npos);
 }
 
+// -- Owner binding of the perf/procperf result polls (#9163). --------------------------------------
+// The three seams server.cpp hands DexRoutes, wired as it wires them: a record lookup over a fake
+// command_execution table, the REAL owner-admits closure (`execution_owner_key(session).owns`: empty
+// for a service-scoped session and for an empty username) and the REAL degrade counter.
+namespace {
+
+constexpr const char* kDexPollCmd = "echo-deadbeef";
+
+struct DexPollSeams {
+    yuzu::MetricsRegistry metrics;
+    std::unordered_map<std::string, CommandRecord> records; ///< command id -> its dispatch record
+    std::unordered_map<std::string, std::string> degrade;   ///< command id -> degrade reason (no record)
+    std::vector<std::string> lookups;                       ///< every id handed to the lookup, in order
+
+    /// The record a dispatch by `owner` of the canned echo.sql writes.
+    void own(const std::string& id, const std::string& owner) {
+        records[id] = CommandRecord{.plugin = "echo", .execution_id = "", .action = "sql",
+                                    .owner_key = owner};
+    }
+    void wire(DexRoutes& r) {
+        r.set_command_record_fn(
+            [this](const std::string& id, std::string* reason) -> std::optional<CommandRecord> {
+                lookups.push_back(id);
+                if (const auto d = degrade.find(id); d != degrade.end()) {
+                    if (reason)
+                        *reason = d->second;
+                    return std::nullopt;
+                }
+                if (const auto it = records.find(id); it != records.end())
+                    return it->second;
+                return std::nullopt;
+            });
+        r.set_record_owner_admits_fn([](const auth::Session& s, const CommandRecord& rec) {
+            return execution_owner_key(s).owns(rec);
+        });
+        r.set_poll_record_degrade_fn(live::make_poll_record_degrade_fn(&metrics));
+    }
+    double degrades(const char* surface, const char* reason) {
+        return metrics
+            .counter(live::kPollRecordLookupDegradedMetric,
+                     {{"surface", surface}, {"reason", reason}})
+            .value();
+    }
+    /// The degraded-record counter summed over every surface and reason.
+    double total_degrades() {
+        double n = 0;
+        for (const auto surface : live::kPollRecordDegradeSurfaces)
+            for (const auto reason : live::kRecordLookupDegradeReasons)
+                n += metrics
+                         .counter(live::kPollRecordLookupDegradedMetric,
+                                  {{"surface", std::string(surface)},
+                                   {"reason", std::string(reason)}})
+                         .value();
+        return n;
+    }
+};
+
+const char* const kPerfData = "__schema__|hour_ts|cpu_avg|mem_avg|read_lat_us_avg|write_lat_us_avg\n"
+                              "3600|33|44|0|0\n";
+const char* const kProcPerfData =
+    "__schema__|name|samples|instances_max|cpu_avg|cpu_max|ws_avg|ws_max|hours\n"
+    "chrome.exe|10|3|25.5|40.0|1000000|2000000|5\n";
+
+/// One DexRoutes with the perf and procperf routes wired over fakes, a settable operator, and no
+/// store (the perf routes need none, so these cases run without Postgres).
+struct DexPollHarness {
+    DexPollSeams seams;
+    std::string user = "alice";
+    std::string service_scope; ///< non-empty: the session is a service-scoped token
+    int auth_calls_left = -1;  ///< 0: every authentication fails (an expired session)
+    std::vector<DexAgentResponse> rows;
+    int response_reads = 0;
+    int dispatched = 0;
+    std::string dispatched_for; ///< username of the session the last dispatch received
+    std::vector<std::string> audited;
+    bool audit_ok = true;      ///< false: the audit writer reports a row it could not store
+    bool audit_throws = false; ///< true: the audit writer throws after recording the row
+    DexRoutes routes;
+    yuzu::server::test::TestRouteSink sink; // after `routes`: its handlers capture `this`
+
+    DexPollHarness() {
+        seams.own(kDexPollCmd, user);
+        auto auth_fn = [this](const httplib::Request&, httplib::Response& res)
+            -> std::optional<auth::Session> {
+            if (auth_calls_left == 0) {
+                res.status = 401; // what a real auth_fn writes for a session that has expired
+                return std::nullopt;
+            }
+            auth::Session s;
+            s.username = user;
+            s.token_scope_service = service_scope;
+            return std::optional<auth::Session>(std::move(s));
+        };
+        auto perm = [](const httplib::Request&, httplib::Response&, const std::string&,
+                       const std::string&) { return true; };
+        auto audit = [this](const httplib::Request&, const std::string& action,
+                            const std::string& result, const std::string&,
+                            const std::string& target_id, const std::string& detail) -> bool {
+            audited.push_back(action + "|" + result + "|" + target_id + "|" + detail);
+            if (audit_throws)
+                throw std::runtime_error("audit DB write blew up");
+            return audit_ok;
+        };
+        auto dispatch = [this](const auth::Session& sess, const std::string&, const std::string&,
+                               const std::vector<std::string>&, const std::string&,
+                               const std::unordered_map<std::string, std::string>&)
+            -> ConfinedDispatchOutcome {
+            ++dispatched;
+            dispatched_for = sess.username;
+            return {.sent = 1, .command_id = kDexPollCmd};
+        };
+        auto responses = [this](const std::string&, const std::string&) {
+            ++response_reads;
+            return rows;
+        };
+        routes.register_routes(sink, auth_fn, perm, /*store=*/nullptr, /*fleet_fn=*/{}, audit,
+                               dispatch, responses);
+        seams.wire(routes);
+    }
+    DexPollHarness(const DexPollHarness&) = delete;
+    DexPollHarness& operator=(const DexPollHarness&) = delete;
+};
+
+struct DexPollCard {
+    const char* name;
+    std::string run_url;
+    std::string result_url;
+    const char* data;     ///< a stored answer that renders
+    const char* rendered; ///< text the rendered panel carries
+    const char* audit_verb;
+};
+
+std::vector<DexPollCard> dex_poll_cards() {
+    const std::string id = kDexPollCmd;
+    return {
+        {"perf", "/fragments/dex/device/perf?agent_id=WS-1",
+         "/fragments/dex/device/perf/result?command_id=" + id + "&agent_id=WS-1&n=1", kPerfData,
+         "<svg", "dex.device.perf.query"},
+        {"procperf", "/fragments/dex/device/procperf?agent_id=WS-1",
+         "/fragments/dex/device/procperf/result?command_id=" + id + "&agent_id=WS-1&n=1",
+         kProcPerfData, "chrome.exe", "dex.device.procperf.query"},
+    };
+}
+
+DexAgentResponse dex_poll_answer(const char* data) {
+    return DexAgentResponse{"WS-1", 0, data, ""};
+}
+
+} // namespace
+
+TEST_CASE("DEX owner bind: the dispatching operator's command id renders", 
+          "[dex][perf][routes][owner_bind]") {
+    // One pass per card (GENERATE, not a loop: a SECTION inside a loop runs for its first pass only).
+    const auto c = dex_poll_cards()[static_cast<std::size_t>(GENERATE(0, 1))];
+    INFO(c.name);
+    DexPollHarness h;
+    h.rows = {dex_poll_answer(c.data)};
+    auto r = h.sink.Get(c.result_url);
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(r->body.find(c.rendered) != std::string::npos);
+    CHECK(h.response_reads == 1);
+    CHECK(h.seams.lookups == std::vector<std::string>{kDexPollCmd});
+    CHECK(h.seams.total_degrades() == 0);
+}
+
+TEST_CASE("DEX owner bind: every refusal renders the same pending card, reads no stored row and "
+          "counts nothing",
+          "[dex][perf][routes][owner_bind]") {
+    // One pass per card (GENERATE, not a loop: a SECTION inside a loop runs for its first pass only).
+    const auto c = dex_poll_cards()[static_cast<std::size_t>(GENERATE(0, 1))];
+    INFO(c.name);
+    // The baseline a plain record miss renders: the refusals below must equal it byte for byte,
+    // so a refusal tells the poller nothing a miss does not.
+    std::string baseline;
+    {
+        DexPollHarness h;
+        h.rows = {dex_poll_answer(c.data)};
+        h.seams.records.clear();
+        auto r = h.sink.Get(c.result_url);
+        REQUIRE(r);
+        baseline = r->body;
+        CHECK(baseline.find("&amp;n=2") != std::string::npos);
+        CHECK(baseline.find("hx-trigger") != std::string::npos);
+        CHECK(baseline.find(c.rendered) == std::string::npos);
+        CHECK(h.response_reads == 0);
+        CHECK(h.seams.total_degrades() == 0); // a miss is never counted
+    }
+    const auto expect_pending = [&](DexPollHarness& h, const char* why) {
+        INFO(why);
+        h.rows = {dex_poll_answer(c.data)};
+        auto r = h.sink.Get(c.result_url);
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK(r->body == baseline);
+        CHECK(h.response_reads == 0);
+        CHECK(h.seams.total_degrades() == 0);
+        CHECK(h.audited.empty()); // pending is not an audited data access
+    };
+    SECTION("another operator's id") {
+        DexPollHarness h;
+        h.user = "bob"; // the record names alice
+        expect_pending(h, "owner mismatch");
+    }
+    SECTION("a legacy record that names no owner") {
+        DexPollHarness h;
+        h.seams.own(kDexPollCmd, "");
+        expect_pending(h, "empty owner");
+    }
+    SECTION("a record of another plugin") {
+        DexPollHarness h;
+        h.seams.records[kDexPollCmd].plugin = "script_exec";
+        expect_pending(h, "plugin mismatch");
+    }
+    SECTION("a record of another action") {
+        DexPollHarness h;
+        h.seams.records[kDexPollCmd].action = "status";
+        expect_pending(h, "action mismatch");
+    }
+    SECTION("a legacy record with no action") {
+        DexPollHarness h;
+        h.seams.records[kDexPollCmd].action.clear();
+        expect_pending(h, "legacy empty action");
+    }
+    SECTION("a service-scoped session owns nothing") {
+        DexPollHarness h;
+        h.service_scope = "svc";
+        expect_pending(h, "service-scoped");
+    }
+    SECTION("a session that expired after the gates answers pending, not a 401") {
+        DexPollHarness h;
+        h.auth_calls_left = 0; // the poll's own authentication fails
+        expect_pending(h, "expired session");
+    }
+    SECTION("an unwired record lookup") {
+        DexPollHarness h;
+        h.routes.set_command_record_fn({});
+        expect_pending(h, "unwired lookup");
+    }
+    SECTION("an unwired owner closure") {
+        DexPollHarness h;
+        h.routes.set_record_owner_admits_fn({});
+        expect_pending(h, "unwired owner closure");
+    }
+}
+
+TEST_CASE("DEX owner bind: a degraded record read renders pending and is counted once on dex_perf",
+          "[dex][perf][routes][owner_bind]") {
+    // One pass per card (GENERATE, not a loop: a SECTION inside a loop runs for its first pass only).
+    const auto c = dex_poll_cards()[static_cast<std::size_t>(GENERATE(0, 1))];
+    INFO(c.name);
+    std::string baseline;
+    {
+        DexPollHarness h;
+        h.seams.records.clear();
+        auto r = h.sink.Get(c.result_url);
+        REQUIRE(r);
+        baseline = r->body;
+    }
+    DexPollHarness h;
+    h.rows = {dex_poll_answer(c.data)};
+    h.seams.degrade[kDexPollCmd] = "query_failed";
+    auto r = h.sink.Get(c.result_url);
+    REQUIRE(r);
+    CHECK(r->body == baseline);
+    CHECK(h.response_reads == 0);
+    CHECK(h.seams.degrades("dex_perf", "query_failed") == 1);
+    CHECK(h.seams.total_degrades() == 1); // nothing else moved
+    // A reason outside the closed set lands on `other`, never as a label value.
+    h.seams.degrade[kDexPollCmd] = "totally new reason text";
+    auto r2 = h.sink.Get(c.result_url);
+    REQUIRE(r2);
+    CHECK(h.seams.degrades("dex_perf", "other") == 1);
+    CHECK(h.seams.total_degrades() == 2);
+}
+
+TEST_CASE("DEX owner bind: a degrade with no degrade counter wired renders pending and counts nothing",
+          "[dex][perf][routes][owner_bind]") {
+    // One pass per card (GENERATE, not a loop: a SECTION inside a loop runs for its first pass only).
+    const auto c = dex_poll_cards()[static_cast<std::size_t>(GENERATE(0, 1))];
+    INFO(c.name);
+    DexPollHarness h;
+    h.rows = {dex_poll_answer(c.data)};
+    h.seams.degrade[kDexPollCmd] = "query_failed";
+    h.routes.set_poll_record_degrade_fn({}); // unwired: a degrade has nowhere to be counted
+    std::unique_ptr<httplib::Response> r;
+    REQUIRE_NOTHROW(r = h.sink.Get(c.result_url));
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(h.response_reads == 0);
+    CHECK(h.seams.lookups == std::vector<std::string>{kDexPollCmd}); // the lookup did run
+    CHECK(h.seams.total_degrades() == 0);
+}
+
+TEST_CASE("DEX owner bind: a malformed command id never reaches the record lookup",
+          "[dex][perf][routes][owner_bind]") {
+    // One pass per card (GENERATE, not a loop: a SECTION inside a loop runs for its first pass only).
+    const auto c = dex_poll_cards()[static_cast<std::size_t>(GENERATE(0, 1))];
+    INFO(c.name);
+    DexPollHarness h;
+    h.rows = {dex_poll_answer(c.data)};
+    const std::string base =
+        c.result_url.substr(0, c.result_url.find("command_id=") + 11 /*len("command_id=")*/);
+    const std::string tail = c.result_url.substr(c.result_url.find("&agent_id="));
+    // "%00" is a decoded NUL byte, which no id character class admits.
+    for (const char* bad :
+         {"echo-a.b", "echo-a;b", "echo-a/b", "echo-a'b", "echo-a_b$", "echo-a%00b"}) {
+        INFO(bad);
+        auto r = h.sink.Get(base + bad + tail);
+        REQUIRE(r);
+        CHECK(r->status == 400);
+    }
+    // Over-long, non-echo and empty ids are the pre-existing 400s, also before any lookup.
+    auto longid = h.sink.Get(base + "echo-" + std::string(80, 'a') + tail);
+    REQUIRE(longid);
+    CHECK(longid->status == 400);
+    auto other = h.sink.Get(base + "script_exec-1" + tail);
+    REQUIRE(other);
+    CHECK(other->status == 400);
+    auto empty = h.sink.Get(base + tail);
+    REQUIRE(empty);
+    CHECK(empty->status == 400);
+    CHECK(h.seams.lookups.empty());
+    CHECK(h.response_reads == 0);
+    CHECK(h.seams.total_degrades() == 0);
+}
+
+TEST_CASE("DEX owner bind: the run arm stamps the operator and refuses a service-scoped token "
+          "before any dispatch",
+          "[dex][perf][routes][owner_bind][security]") {
+    // One pass per card (GENERATE, not a loop: a SECTION inside a loop runs for its first pass only).
+    const auto c = dex_poll_cards()[static_cast<std::size_t>(GENERATE(0, 1))];
+    INFO(c.name);
+    SECTION("an operator session dispatches under its own name") {
+        DexPollHarness h;
+        h.user = "carol";
+        auto r = h.sink.Get(c.run_url);
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK(h.dispatched == 1);
+        CHECK(h.dispatched_for == "carol");
+        CHECK(r->body.find("hx-trigger") != std::string::npos);
+    }
+    SECTION("a service-scoped token is refused with a note, an audit row and no dispatch") {
+        DexPollHarness h;
+        h.service_scope = "svc";
+        auto r = h.sink.Get(c.run_url);
+        REQUIRE(r);
+        CHECK(r->status == 200); // an in-panel note: htmx swallows a 4xx body
+        CHECK(h.dispatched == 0);
+        CHECK(r->body.find("Service-scoped API tokens cannot run this tool") !=
+              std::string::npos);
+        CHECK(r->body.find("hx-trigger") == std::string::npos); // nothing to poll
+        REQUIRE(h.audited.size() == 1);
+        CHECK(h.audited[0] ==
+              std::string(c.audit_verb) + "|failure|WS-1|service_scoped_refused");
+        CHECK(r->get_header_value("Sec-Audit-Failed").empty());
+    }
+    SECTION("a refusal whose audit row cannot be stored still refuses and flags the response") {
+        DexPollHarness h;
+        h.service_scope = "svc";
+        h.audit_ok = false;
+        auto r = h.sink.Get(c.run_url);
+        REQUIRE(r);
+        CHECK(h.dispatched == 0);
+        CHECK(r->body.find("Service-scoped API tokens cannot run this tool") !=
+              std::string::npos);
+        CHECK(r->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    SECTION("the refusal also covers a throwing audit writer") {
+        DexPollHarness h;
+        h.service_scope = "svc";
+        h.audit_throws = true;
+        std::unique_ptr<httplib::Response> r;
+        REQUIRE_NOTHROW(r = h.sink.Get(c.run_url));
+        REQUIRE(r);
+        CHECK(h.dispatched == 0);
+        CHECK(h.audited.size() == 1);
+        CHECK(r->body.find("Service-scoped API tokens cannot run this tool") !=
+              std::string::npos);
+    }
+}
+
 TEST_CASE("DEX perf routes: dispatch, poll, degrade, and authz posture",
           "[pg][dex][perf][routes][rbac]") {
     YUZU_REQUIRE_PG_DB_TPL(db, guardian_pg_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GuaranteedStateStore store(pool);
+    // #9163: the result polls bind the dispatch record AND its owner, so the poller is a named
+    // operator and the canned command id is recorded as that operator's echo.sql dispatch.
     auto okAuth = [](const httplib::Request&, httplib::Response&) {
-        return std::optional<auth::Session>(auth::Session{});
+        auth::Session s;
+        s.username = "alice";
+        return std::optional<auth::Session>(std::move(s));
     };
+    DexPollSeams seams;
+    seams.own("echo-deadbeef", "alice");
     auto okPerm = [](const httplib::Request&, httplib::Response&, const std::string&,
                      const std::string&) { return true; };
     auto fleet = []() { return DexFleet{1, 1}; };
@@ -2162,8 +2555,9 @@ TEST_CASE("DEX perf routes: dispatch, poll, degrade, and authz posture",
     int dispatched = 0;
     std::string seen_sql;
     int fake_sent = 1;
-    auto dispatch = [&](const std::string& plugin, const std::string& action,
-                        const std::vector<std::string>& ids, const std::string&,
+    auto dispatch = [&](const yuzu::server::auth::Session&, const std::string& plugin,
+                        const std::string& action, const std::vector<std::string>& ids,
+                        const std::string&,
                         const std::unordered_map<std::string, std::string>& params)
         -> yuzu::server::ConfinedDispatchOutcome {
         ++dispatched;
@@ -2182,6 +2576,7 @@ TEST_CASE("DEX perf routes: dispatch, poll, degrade, and authz posture",
     yuzu::server::test::TestRouteSink sink;
     DexRoutes routes;
     routes.register_routes(sink, okAuth, okPerm, &store, fleet, audit, dispatch, responses);
+    seams.wire(routes);
 
     SECTION("dispatch returns the polling stub + audits the query") {
         auto r = sink.Get("/fragments/dex/device/perf?agent_id=WS-1");
@@ -2232,6 +2627,22 @@ TEST_CASE("DEX perf routes: dispatch, poll, degrade, and authz posture",
         CHECK(audited.empty()); // an agent-reported error is not an audited data access
     }
 
+    SECTION("result poll: a wide error| line that is not a full row is a device error, not 'no history'") {
+        fake_rows = {{"WS-1", 0,
+                      "__schema__|hour_ts|cpu_avg|mem_avg|read_lat_us_avg|write_lat_us_avg\n"
+                      "error|<i>a</i>|b|c|d|e|f\n",
+                      ""}};
+        auto r =
+            sink.Get("/fragments/dex/device/perf/result?command_id=echo-deadbeef&agent_id=WS-1&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("reported an error") != std::string::npos);
+        CHECK(r->body.find("&lt;i&gt;a&lt;/i&gt;") != std::string::npos); // escaped, not raw
+        CHECK(r->body.find("<i>a</i>") == std::string::npos);
+        CHECK(r->body.find("No performance history") == std::string::npos);
+        CHECK(r->body.find("hx-trigger") == std::string::npos); // not re-polled
+        CHECK(audited.empty()); // no `rendered` row for an error
+    }
+
     SECTION("result poll: a valid-but-empty result renders 'no history', stops polling (gov S3)") {
         // The agent is online and answered, but $Perf_Hourly has no rows yet
         // (fresh agent, no rollup completed). Distinct from offline/timeout:
@@ -2262,7 +2673,7 @@ TEST_CASE("DEX perf routes: dispatch, poll, degrade, and authz posture",
         auto timeout = sink.Get(
             "/fragments/dex/device/perf/result?command_id=echo-deadbeef&agent_id=WS-1&n=20");
         REQUIRE(timeout);
-        CHECK(timeout->body.find("timed out") != std::string::npos);
+        CHECK(timeout->body.find("No result is shown for this command") != std::string::npos);
         CHECK(timeout->body.find("hx-trigger") == std::string::npos);
     }
 
@@ -2365,6 +2776,20 @@ TEST_CASE("DEX perf routes: dispatch, poll, degrade, and authz posture",
         REQUIRE(r);
         CHECK(r->body.find("chrome.exe") != std::string::npos);
         CHECK(audited == "dex.device.procperf.query|rendered|WS-1");
+    }
+    SECTION("procperf result poll: a wide error| line that is not a full row is a device error") {
+        fake_rows = {{"WS-1", 0,
+                      "__schema__|name|samples|instances_max|cpu_avg|cpu_max|ws_avg|ws_max|hours\n"
+                      "error|<i>a</i>|b|c|d|e|f|g\n",
+                      ""}};
+        auto r = sink.Get(
+            "/fragments/dex/device/procperf/result?command_id=echo-deadbeef&agent_id=WS-1&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("reported an error") != std::string::npos);
+        CHECK(r->body.find("&lt;i&gt;a&lt;/i&gt;") != std::string::npos);
+        CHECK(r->body.find("<i>a</i>") == std::string::npos);
+        CHECK(r->body.find("hx-trigger") == std::string::npos);
+        CHECK(audited.empty());
     }
     SECTION("procperf result poll: still pending is NOT audited (no per-attempt spam)") {
         auto r = sink.Get(
@@ -3347,8 +3772,9 @@ TEST_CASE("DEX routes: a per-device fragment refuses an unsafe device id before 
         return true;
     };
     int dispatched = 0;
-    auto dispatch = [&dispatched](const std::string& plugin, const std::string&,
-                                  const std::vector<std::string>&, const std::string&,
+    auto dispatch = [&dispatched](const yuzu::server::auth::Session&, const std::string& plugin,
+                                  const std::string&, const std::vector<std::string>&,
+                                  const std::string&,
                                   const std::unordered_map<std::string, std::string>&)
         -> yuzu::server::ConfinedDispatchOutcome {
         ++dispatched;

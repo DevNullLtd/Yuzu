@@ -4,9 +4,9 @@
 /// Header-only RAII mirror of the held per-device live reads (the `SseSurface::kLiveRead`
 /// leases of the shared held-open budget) into the `yuzu_server_live_in_flight` gauge.
 ///
-/// Both surfaces that take a `kLiveRead` lease use it (the REST live route and the quarantine
-/// release wait, and the MCP `get_device_live` tool), so the one gauge reports the lease count
-/// of the one budget whichever surface holds it.
+/// Every holder of a `kLiveRead` lease uses it (the REST live route, the quarantine release wait,
+/// the MCP `get_device_live` tool, and the two DEX device reads on REST and MCP), so the one gauge
+/// reports the lease count of the one budget whichever holder has it.
 ///
 /// Usage contract: declare the mirror BEFORE the lease it reports on. Locals are destroyed in
 /// reverse order, so the lease is returned first and the destructor then publishes the count

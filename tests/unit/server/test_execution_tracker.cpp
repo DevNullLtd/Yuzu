@@ -1494,7 +1494,7 @@ TEST_CASE("ExecutionTracker: migration v10 applies on a v9 database and old rows
         REQUIRE(tracker.is_open());
         CHECK(scalar(column_count_sql) == "1");
         CHECK(scalar("SELECT version FROM public.schema_meta WHERE store = "
-                     "'execution_tracker'") == "12");
+                     "'execution_tracker'") == "13");
         CHECK(scalar("SELECT response_dropped::text FROM execution_tracker.agent_exec_status "
                      "WHERE agent_id = 'agent-old'") == "false");
         if (open == 0) {
@@ -1718,6 +1718,197 @@ TEST_CASE("ExecutionTracker: the dispatch record carries the action; plugin and 
         REQUIRE(rec.has_value());
         CHECK(rec->plugin == "echo");
         CHECK(rec->action.empty());
+    }
+}
+
+TEST_CASE("ExecutionTracker: the dispatch record carries the owner; the owner is immutable once "
+          "recorded and a conflicting owner changes nothing (#9163)",
+          "[pg][execution_tracker][forensics_tier][owner_key]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+
+    // One scalar read straight off the table, so a test can see what a refused write left behind.
+    const auto cell = [&tracker_bundle](const std::string& column, const std::string& id) {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        const std::string sql = "SELECT " + column +
+                                "::text FROM execution_tracker.command_execution "
+                                "WHERE command_id = $1";
+        pg::PgResult r = pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{id});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(r.get()) == 1);
+        return std::string(PQgetvalue(r.get(), 0, 0));
+    };
+
+    SECTION("round trip: the record carries the owner and lookup returns it") {
+        bool conflict = true;
+        REQUIRE(tracker.record_command_dispatch("echo-0201", "echo", "sql", "exec-1", std::nullopt,
+                                                "owner-a", &conflict));
+        CHECK_FALSE(conflict);
+        const auto rec = tracker.lookup_command_record("echo-0201");
+        REQUIRE(rec.has_value());
+        CHECK(rec->plugin == "echo");
+        CHECK(rec->action == "sql");
+        CHECK(rec->execution_id == "exec-1");
+        CHECK(rec->owner_key == "owner-a");
+    }
+    SECTION("a dispatch recorded without an owner reads back an empty owner") {
+        REQUIRE(tracker.record_command_dispatch("echo-0202", "echo", "sql", "exec-1"));
+        const auto rec = tracker.lookup_command_record("echo-0202");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key.empty());
+    }
+    SECTION("a row written before the column existed (the migration default) reads back empty") {
+        {
+            auto lease = tracker_bundle.pool().acquire();
+            REQUIRE(lease);
+            REQUIRE(pg::exec_params(lease.get(),
+                                    "INSERT INTO execution_tracker.command_execution "
+                                    "(command_id, plugin, execution_id, created_at) "
+                                    "VALUES ('cmd-legacy-owner', 'echo', 'exec-1', 1)",
+                                    std::vector<std::string>{})
+                        .status() == PGRES_COMMAND_OK);
+        }
+        const auto rec = tracker.lookup_command_record("cmd-legacy-owner");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key.empty());
+    }
+    SECTION("the same owner re-recording refreshes the record as before and is no conflict") {
+        REQUIRE(tracker.record_command_dispatch("cmd-o1", "echo", "sql", "exec-1", std::nullopt,
+                                                "owner-a"));
+        bool conflict = true;
+        REQUIRE(tracker.record_command_dispatch("cmd-o1", "echo", "sql", "exec-2", std::nullopt,
+                                                "owner-a", &conflict));
+        CHECK_FALSE(conflict);
+        const auto rec = tracker.lookup_command_record("cmd-o1");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key == "owner-a");
+        CHECK(rec->execution_id == "exec-2"); // a non-empty execution id still replaces
+    }
+    SECTION("an incoming empty owner never erases a recorded one and is no conflict") {
+        REQUIRE(tracker.record_command_dispatch("cmd-o2", "echo", "sql", "exec-1", std::nullopt,
+                                                "owner-a"));
+        bool conflict = true;
+        REQUIRE(tracker.record_command_dispatch("cmd-o2", "echo", "sql", "exec-2", std::nullopt,
+                                                "", &conflict));
+        CHECK_FALSE(conflict);
+        const auto rec = tracker.lookup_command_record("cmd-o2");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key == "owner-a");
+        CHECK(rec->execution_id == "exec-2"); // the ordinary re-record semantics are unchanged
+    }
+    SECTION("an owner recorded empty first stays empty: first writer wins, an owner never fills in") {
+        REQUIRE(tracker.record_command_dispatch("cmd-o3", "echo", "sql", "exec-1"));
+        bool conflict = true;
+        REQUIRE(tracker.record_command_dispatch("cmd-o3", "echo", "sql", "exec-2", std::nullopt,
+                                                "owner-a", &conflict));
+        CHECK_FALSE(conflict); // an empty stored owner is not an owner to conflict with
+        const auto rec = tracker.lookup_command_record("cmd-o3");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key.empty());
+    }
+    SECTION("a different owner is a conflict: reported, and NOTHING about the record changes") {
+        REQUIRE(tracker.record_command_dispatch("cmd-o4", "echo", "sql", "exec-1", std::nullopt,
+                                                "owner-a"));
+        {
+            // Age the record so a refreshed created_at would be visible.
+            auto lease = tracker_bundle.pool().acquire();
+            REQUIRE(lease);
+            REQUIRE(pg::exec_params(lease.get(),
+                                    "UPDATE execution_tracker.command_execution "
+                                    "SET created_at = 1234 WHERE command_id = 'cmd-o4'",
+                                    std::vector<std::string>{})
+                        .status() == PGRES_COMMAND_OK);
+        }
+        bool conflict = false;
+        CHECK_FALSE(tracker.record_command_dispatch("cmd-o4", "shell_exec", "status", "exec-2",
+                                                    std::nullopt, "owner-b", &conflict));
+        CHECK(conflict);
+        CHECK(cell("owner_key", "cmd-o4") == "owner-a");
+        CHECK(cell("plugin", "cmd-o4") == "echo");
+        CHECK(cell("action", "cmd-o4") == "sql");
+        CHECK(cell("execution_id", "cmd-o4") == "exec-1");
+        CHECK(cell("created_at", "cmd-o4") == "1234");
+    }
+    SECTION("a conflict is reported only through the out parameter; a caller that passes none "
+            "still sees the ordinary false") {
+        REQUIRE(tracker.record_command_dispatch("cmd-o5", "echo", "sql", "exec-1", std::nullopt,
+                                                "owner-a"));
+        CHECK_FALSE(tracker.record_command_dispatch("cmd-o5", "echo", "sql", "exec-2", std::nullopt,
+                                                    "owner-b"));
+        const auto rec = tracker.lookup_command_record("cmd-o5");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key == "owner-a");
+        CHECK(rec->execution_id == "exec-1");
+    }
+    SECTION("the out parameter is cleared on every call, including a refused one") {
+        bool conflict = true;
+        CHECK_FALSE(tracker.record_command_dispatch("cmd-o6", "", "sql", "exec-1", std::nullopt,
+                                                    "owner-a", &conflict)); // empty plugin refused
+        CHECK_FALSE(conflict);
+    }
+    SECTION("a refused conflict does not stop the right owner from re-recording afterwards") {
+        REQUIRE(tracker.record_command_dispatch("cmd-o7", "echo", "sql", "exec-1", std::nullopt,
+                                                "owner-a"));
+        CHECK_FALSE(tracker.record_command_dispatch("cmd-o7", "echo", "sql", "exec-9", std::nullopt,
+                                                    "owner-b"));
+        REQUIRE(tracker.record_command_dispatch("cmd-o7", "echo", "sql", "exec-2", std::nullopt,
+                                                "owner-a"));
+        CHECK(cell("execution_id", "cmd-o7") == "exec-2");
+    }
+}
+
+// Migration v13 adds command_execution.owner_key. Roll the recorded version back to 12 and drop the
+// column, as a database last opened by the previous build would be, then open the tracker twice: the
+// first open applies v13 and a pre-migration row reads an empty owner (which owns nothing), the
+// second applies nothing and keeps an owner written after the first.
+TEST_CASE("ExecutionTracker: migration v13 applies on a v12 database and old rows read an empty "
+          "owner (#9163)",
+          "[pg][execution_tracker][migration][owner_key]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    const auto scalar = [&db](const std::string& sql) {
+        pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult r{PQexec(conn.get(), sql.c_str())};
+        INFO(PQresultErrorMessage(r.get()));
+        REQUIRE(r.ok());
+        return PQntuples(r.get()) > 0 ? std::string(PQgetvalue(r.get(), 0, 0)) : std::string();
+    };
+    {
+        pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        REQUIRE(pool.valid());
+        ExecutionTracker tracker{pool};
+        REQUIRE(tracker.is_open());
+        REQUIRE(tracker.record_command_dispatch("cmd-old", "echo", "sql", "exec-old"));
+    }
+    scalar("ALTER TABLE execution_tracker.command_execution DROP COLUMN owner_key");
+    scalar("UPDATE public.schema_meta SET version = 12 WHERE store = 'execution_tracker'");
+    const std::string column_count_sql =
+        "SELECT count(*) FROM information_schema.columns WHERE table_schema = "
+        "'execution_tracker' AND table_name = 'command_execution' AND column_name = 'owner_key'";
+    REQUIRE(scalar(column_count_sql) == "0");
+
+    for (int open = 0; open < 2; ++open) {
+        INFO("open " << open);
+        pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        REQUIRE(pool.valid());
+        ExecutionTracker tracker{pool};
+        REQUIRE(tracker.is_open());
+        CHECK(scalar(column_count_sql) == "1");
+        CHECK(scalar("SELECT version FROM public.schema_meta WHERE store = "
+                     "'execution_tracker'") == "13");
+        const auto old_rec = tracker.lookup_command_record("cmd-old");
+        REQUIRE(old_rec.has_value());
+        CHECK(old_rec->plugin == "echo");
+        CHECK(old_rec->action == "sql");
+        CHECK(old_rec->owner_key.empty());
+        if (open == 0) {
+            REQUIRE(tracker.record_command_dispatch("cmd-new", "echo", "sql", "exec-new",
+                                                    std::nullopt, "owner-a"));
+        }
+        const auto new_rec = tracker.lookup_command_record("cmd-new");
+        REQUIRE(new_rec.has_value());
+        CHECK(new_rec->owner_key == "owner-a");
     }
 }
 

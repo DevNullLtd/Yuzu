@@ -431,16 +431,27 @@ public:
     /// (`yuzu_exec_correlation_write_degrade_total`), never propagated, and means this command's
     /// responses are labelled unverified. A null tracker records nothing (the same unverified
     /// outcome). An empty `execution_id` records "no execution" and never clears one already
-    /// recorded for the same command id. The dashboard live result poll is a third reader of the
-    /// record (`DeviceRoutes`): it reads the plugin AND the action.
+    /// recorded for the same command id. The dashboard live result polls are readers of the
+    /// record: the Echo, hardware, DEX perf and device card polls bind the record, its plugin
+    /// and action, and (for an owner-bound poll) the dispatching operator.
     ///
     /// `latch` is for a loop that writes ONE record PER TARGET (see dispatch_record_policy.hpp):
     /// with it the write uses the short fan-out lease budget and, after the loop's first failed
     /// write, the remaining writes are skipped and counted as degrades (the commands are still
     /// dispatched). Null for every other caller: the ordinary budget, never skipped.
+    ///
+    /// `owner_key` (#9163) is the owner recorded with the dispatch; empty (the default) records no
+    /// owner. A write refused because the id is already recorded for a different non-empty owner
+    /// (an owner conflict) is NOT a store degrade: it does not trip `latch`, is not counted in
+    /// `yuzu_exec_correlation_write_degrade_total`, and is logged by the tracker at ERROR
+    /// (throttled, command id only). The FIRST record still exists unchanged, so replies to the id
+    /// are not stored `~unverified`: they attach to the first record's plugin and execution id.
+    /// Only this execution id's silent targets read `unknown` (`mark_correlation_lost`), and the
+    /// unrecorded count widens the outbox redelivery horizon.
     void record_command_dispatch(const std::string& command_id, const std::string& plugin,
                                  const std::string& action, const std::string& execution_id,
-                                 DispatchRecordLatch* latch = nullptr);
+                                 DispatchRecordLatch* latch = nullptr,
+                                 const std::string& owner_key = {});
 
     /// Replaces the production command-record lookup (the execution tracker's) with `fn`. FOR UNIT
     /// HARNESSES THAT HAVE NO POSTGRES ONLY: a service without a tracker and without this override
@@ -492,6 +503,18 @@ public:
                                                     std::string_view subscribe_ip,
                                                     bool client_identity_matches,
                                                     const std::vector<std::string>& trusted_nat_cidrs);
+
+    /// ADR-3011 D3 — does THIS Subscribe call's TLS peer prove the agent (pure)? True only when the
+    /// peer is authenticated and presented a client certificate (`identities`, from
+    /// `extract_peer_identities`, is empty for a plaintext listener and for a TLS peer with no
+    /// certificate), one of its identities equals the session's `agent_id`, and, where a certificate
+    /// authority recognizer is wired (`recognizer_wired`), it accepted the leaf (`recognised`). An
+    /// empty `agent_id` is never bound. A direct route is not proof of identity: Subscribe keeps
+    /// certificate-less and legacy sessions on purpose, so the secret-delivery gate computes this
+    /// fact itself, from the call that opens the stream. Pure + static for unit testability.
+    static bool stream_identity_bound(const std::vector<std::string>& identities,
+                                      std::string_view agent_id, bool recognizer_wired,
+                                      bool recognised);
 
     /// The metadata key carrying the session id on the direct Subscribe path
     /// (see Subscribe's own use below). Public — HA WS-4 4.1's

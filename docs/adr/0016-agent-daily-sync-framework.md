@@ -783,7 +783,7 @@ record is the same clamp-join over 33 fields, and its first 22 fields equal the 
 
 **Independent optional sections.** The 15 original actions keep abort-on-failure (a failed
 required action skips the cycle). The seven added with v2 (`chassis`, `baseboard`, `swap`,
-`machine_id`, and `disk_actions` `volumes`, `partitions`, `topology`) never abort it. All ten
+`machine_id`, and `disk_actions` `volumes`, `partitions`, `topology`) never abort it on a typed section status; a section action that does not answer on its worker skips the whole cycle (2026-12-08 entry). All ten
 section-bearing actions, including the three that already existed (`processors`, `memory`,
 `disks`), map to a section status from the ABI4 typed result:
 
@@ -835,8 +835,8 @@ endpoint unable to reconnect or to stop cleanly. Until those calls have a bound,
 does not run the action: the `volume` section is `unavailable` with `agent:windows_volumes_unbounded`
 and carries no rows. The operator-triggered `volumes` action is unchanged. The Windows
 `partitions` leg reads `Win32_DiskPartition` and `Win32_LogicalDiskToPartition`, and cross-checks the
-drive letters against `Win32_LogicalDisk`, through the bounded WMI helper (`agents/shared/wmi_bounded.hpp`, per-call deadlines), so it runs on the sync thread; only
-Windows `topology` is status-only (`windows:planned`). No other section is affected. The Windows volume rows return when the platform gap named in `disk_actions_win.cpp` (plugin OS
+drive letters against `Win32_LogicalDisk`, through the bounded WMI helper (`agents/shared/wmi_bounded.hpp`, per-call deadlines), and runs on a
+worker like the other section actions; only Windows `topology` is status-only (`windows:planned`). No other section is affected. The Windows volume rows return when the platform gap named in `disk_actions_win.cpp` (plugin OS
 calls have no deadline, #3925) is closed. The reason is expected on every Windows host and needs no
 operator action; the operator-triggered `volumes` action still works there.
 
@@ -2204,6 +2204,53 @@ golden vectors stay the cross-pin and both change together.
 legs of the coverage filter, and a per-group switch. No measurement of a cycle on a real host is
 claimed: how long a cycle takes, how many entries it examines and how often each bound is reached are
 not measured. The reference is [The Daily Sync](../user-manual/daily-sync.md).
+
+### 2026-12-08 — one bounded-collection primitive: `device_ci` sections on the shared workers
+
+**Where it lives.** `CollectorWorkers`, `drain_collector_workers`, `CollectorRunner` and the one
+call function `bounded_collector_call` are in `agents/core/src/bounded_collectors.{hpp,cpp}`. There
+is one `CollectorWorkers` instance, `AgentImpl::collector_workers_`, handed to both the
+`installed_software` and the `device_ci` source, and one call function behind both. It is the
+per-plugin single-flight for plugin captures; it is not the ADR-3008 slot-per-OS-call driver
+(`bounded_single_flight.hpp`).
+
+**What runs on it.** The seven `device_ci` section actions (`chassis`, `baseboard`, `swap`,
+`machine_id`, `volumes`, `partitions`, `topology`; six on Windows) each run on a detached worker
+under `kDeviceCiSectionLimit`, 60 seconds, one at a time. The Windows `partitions` leg runs on a
+worker, under the bounded WMI helper. The 15 required actions stay on the sync thread and have no
+limit. The per-plugin flag keeps out the other bounded collector calls; neither the required actions
+nor an operator-triggered dispatch take it.
+
+**What an unanswered section does.** A section action that times out, finds its plugin busy or
+cannot start a worker skips the whole `device_ci` cycle: `collect` returns nothing at the first such
+section, no later section is dispatched and nothing is sent. The server replaces a device's stored
+scalars and child rows with whatever a report says, so, like the core-identity guard, the skip keeps
+the record the server holds. A section whose action answers with a failure, a truncation or an
+absent plugin keeps its typed section status in the blob.
+
+**Delivery.** A skipped cycle leaves the scheduler's last acknowledged hash untouched, so the first
+cycle after the worker returns is an ordinary one: it sends the hash alone when the record is
+unchanged. A test drives a real `SyncScheduler` through the skipped and the recovered cycle.
+
+**One key per plugin.** The single-flight key is the plugin name, so it is shared across sources: a
+stuck `hardware` section worker makes `hardware.drivers_inventory` of `installed_software` report
+`timeout` with the token `busy`, and a stuck `drivers_inventory` worker makes `device_ci` skip its
+cycle at its first `hardware` section. The sections take two keys, `hardware` (the key
+`drivers_inventory` uses) and `disk_actions`; a held ticket on either skips the cycle. A completed
+worker frees its slot at once, and a refused slot also skips the cycle.
+
+**Reconnect and shutdown.** The sync thread is joined on reconnect. A `device_ci` section that does
+not answer ends the collection after its own 60-second limit; when every section answers just
+inside its limit the join waits at most 420 seconds (360 on Windows). These figures come on top of
+the installed-software pass: the `hardware` flag is shared, so one stalled `hardware` worker is
+waited out once per pass, by whichever source reaches it first. The 15 required actions have no
+bound. A stop that lands while a source waits out its limit ends in the 20-second shutdown watchdog
+(exit code 4); an abandoned worker ends in the 3-second drain and `hard_exit(3)`, on both teardown
+paths.
+
+**Windows `volumes` is not run.** A worker bounds the wait, not the call: a wedged `DeviceIoControl`
+would hold `disk_actions` busy for the life of the process and make every stop a hard exit, so the
+section stays `unavailable` with `agent:windows_volumes_unbounded`.
 
 ## Routed-concern invariants
 

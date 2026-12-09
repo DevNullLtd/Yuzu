@@ -378,6 +378,19 @@ TEST_CASE("component_legs_win: plan_windows_targets keeps fixed-drive roots in o
     CHECK(odd.roots.empty());
     CHECK(asked == std::vector<char>{'C'});
 
+    // A bare drive root is no root even when its drive is fixed: it is not asked about and it constrains, so
+    // a whole drive is never walked (windows_candidate_roots drops it first; this is the second guard).
+    asked.clear();
+    const Targets bare = plan_windows_targets(candidates({"C:/Program Files", "C:/"}), by_drive);
+    CHECK(bare.mount_table_unreadable);
+    CHECK(bare.roots.empty());
+    CHECK(asked == std::vector<char>{'C'}); // the Program Files root only
+    asked.clear();
+    const Targets bare_alone = plan_windows_targets(candidates({"e:/"}), by_drive);
+    CHECK(bare_alone.mount_table_unreadable);
+    CHECK(bare_alone.roots.empty());
+    CHECK(asked.empty());
+
     // Nothing fixed: nothing walked, every root counted.
     const Targets none = plan_windows_targets(candidates({"C:/Program Files", "C:/Program Files (x86)"}),
                                               [](char) { return DriveClass::not_fixed; });

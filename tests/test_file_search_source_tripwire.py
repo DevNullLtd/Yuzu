@@ -2,7 +2,7 @@
 """Tripwire: the file_search plugin's sources spell no call that reads a matched file's bytes, writes,
 syncs or creates a file, except the ONE bounded header read behind the version and product filters, which
 is a single agent-core function called once in each OS shell; confined_fs's one data-right open keeps its
-single caller; and the one-approval cover of a multi-slice read keeps its single production caller.
+single caller; and the one-approval cover of a multi-slice read keeps its two production callers.
 
 PART 1, the plugin sources. "A matched file is read only when a `version` or `product` filter is present,
 and then only through `read_binary_version(`; a search never writes a file" is the plugin's first
@@ -71,11 +71,13 @@ prefix, so the plugin's own `write_output(` and `read_file_extents(` do not coun
     spelled anywhere in scope. No read rule above is relaxed for either.
 
 PART 2, the cover. `ApprovalManager::covers_continuation` lets one spent ticket cover every later slice of
-a read. Its one production caller is the MCP `execute_instruction` arm, and the flag it sets
-(`approval_covers_continuation`) is read in two places in the same file. Pinned lexically over
+a read. Its production callers are the MCP `execute_instruction` arm and the file search job runner's one
+adapter, `file_search_job_approval_covers` in file_search_job_runner.cpp (owner ruling 2026-12-07); the flag the
+MCP arm sets (`approval_covers_continuation`) is read in two places in the same file. Pinned lexically over
 `server/core/src` and `server/core/include` (comments stripped): `covers_continuation(` occurs once each in
-approval_manager.hpp (the declaration), approval_manager.cpp (the definition) and mcp_server.cpp (the call);
-the bare name occurs 1, 2 (the definition, and a log line that names it) and 1 times in those three files, so
+approval_manager.hpp (the declaration), approval_manager.cpp (the definition), mcp_server.cpp (the MCP call)
+and file_search_job_runner.cpp (the job adapter's call);
+the bare name occurs 1, 2 (the definition, and a log line that names it), 1 and 1 times in those four files, so
 a member pointer or a macro naming it is counted too; the name appears in no other file;
 `approval_covers_continuation` is named only in mcp_server.cpp, declared `false` once and assigned `true`
 once. A second caller is a security decision: see the #1398 row of .claude/routed-concerns-access-control.md.
@@ -127,6 +129,7 @@ PIN_ONLY = frozenset({CONFINED_WIN, READER_CPP})
 APPROVAL_HPP = os.path.join(SERVER_SRC, "approval_manager.hpp")
 APPROVAL_CPP = os.path.join(SERVER_SRC, "approval_manager.cpp")
 MCP_CPP = os.path.join(SERVER_SRC, "mcp_server.cpp")
+RUNNER_CPP = os.path.join(SERVER_SRC, "file_search_job_runner.cpp")
 SRC_HINT = (" (this gate pins that the file_search plugin spells no call that reads a matched file's bytes, "
             "writes, syncs or creates a file, the forbidden spellings listed in its docstring, and that its one "
             "bounded header read (read_binary_version(, behind the version and product filters) is called once in "
@@ -134,8 +137,9 @@ SRC_HINT = (" (this gate pins that the file_search plugin spells no call that re
             "and any hash, is a NEW action with its own catalogue row: update "
             "agents/plugins/file_search/README.md and the routed-concerns file_search row first, then "
             "tests/test_file_search_source_tripwire.py)")
-COVER_HINT = (" (this gate pins the one production caller of ApprovalManager::covers_continuation, the MCP "
-              "execute_instruction arm; a second caller is a security decision recorded in the #1398 row of "
+COVER_HINT = (" (this gate pins the two production callers of ApprovalManager::covers_continuation, the MCP "
+              "execute_instruction arm and the file search job runner's adapter; a third caller is a security "
+              "decision recorded in the #1398 row of "
               ".claude/routed-concerns-access-control.md (Dispatch-caller approval provenance): update that "
               "row and docs/security-reviews/1398-dispatch-approval-gate-design.md first, then "
               "tests/test_file_search_source_tripwire.py)")
@@ -369,9 +373,9 @@ CALL = re.compile(_ID + r"covers_continuation\(")
 NAME = re.compile(_ID + r"covers_continuation\b")
 FLAG = re.compile(_ID + r"approval_covers_continuation\b")
 FLAG_ASSIGN = re.compile(_ID + r"approval_covers_continuation=(?!=)(\w+)")
-CALL_SITES = {APPROVAL_HPP: 1, APPROVAL_CPP: 1, MCP_CPP: 1}
+CALL_SITES = {APPROVAL_HPP: 1, APPROVAL_CPP: 1, MCP_CPP: 1, RUNNER_CPP: 1}
 # The bare name, string literals included (canonical() strips comments only): the cpp also names it in a log line.
-NAME_SITES = {APPROVAL_HPP: 1, APPROVAL_CPP: 2, MCP_CPP: 1}
+NAME_SITES = {APPROVAL_HPP: 1, APPROVAL_CPP: 2, MCP_CPP: 1, RUNNER_CPP: 1}
 
 
 # ---- part 3 ----
@@ -409,7 +413,8 @@ def cover_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     for path, text in sorted(texts.items()):
         if path not in CALL_SITES and NAME.search(text):
             found.append(("cover-caller-outside", f"{path} names covers_continuation; only "
-                          f"approval_manager.hpp, approval_manager.cpp and mcp_server.cpp may{COVER_HINT}"))
+                          f"approval_manager.hpp, approval_manager.cpp, mcp_server.cpp and "
+                          f"file_search_job_runner.cpp may{COVER_HINT}"))
         if path != MCP_CPP and FLAG.search(text):
             found.append(("cover-flag-outside", f"{path} names approval_covers_continuation; only "
                           f"mcp_server.cpp may{COVER_HINT}"))
@@ -419,7 +424,7 @@ def cover_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
         if have != want:
             found.append(("cover-call-count", f"{path} holds {have} covers_continuation( occurrence(s); "
                           f"it must hold exactly {want} (the declaration, the definition, the one MCP "
-                          f"call){COVER_HINT}"))
+                          f"call, the one job adapter call){COVER_HINT}"))
     for path, want in NAME_SITES.items():
         text = texts.get(path)
         have = 0 if text is None else len(NAME.findall(text))
@@ -857,14 +862,22 @@ def selftest() -> int:
            "cover-call-count: a second call in mcp_server.cpp was NOT detected")
     for what, spelling in (("a member pointer", "auto f = &ApprovalManager::covers_continuation;"),
                            ("a macro", "#define COVER covers_continuation")):
-        for path in (MCP_CPP, APPROVAL_HPP, APPROVAL_CPP):
+        for path in (MCP_CPP, APPROVAL_HPP, APPROVAL_CPP, RUNNER_CPP):
             expect("cover-name-count" in srv_ids(dict(srv, **{path: srv.get(path, "") + canonical(spelling)})),
                    f"cover-name-count: {what} naming covers_continuation in {path} was NOT detected")
     expect(srv_ids(dict(srv, **{MCP_CPP: mcp + canonical("auto f = &ApprovalManager::covers_continuation;")})) == {"cover-name-count"},
            "cover-name-count: a member pointer must be named by the name-count rule alone (the call count cannot see it)")
     expect("cover-call-count" in srv_ids(dict(srv, **{MCP_CPP: CALL.sub("covers_continuation_x(", mcp, count=1)})),
            "cover-call-count: deleting the one MCP call was NOT detected")
-    for path in (APPROVAL_HPP, APPROVAL_CPP):
+    runner = srv.get(RUNNER_CPP, "")
+    expect("cover-call-count" in srv_ids(dict(srv, **{RUNNER_CPP: CALL.sub("covers_continuation_x(", runner, count=1)})),
+           "cover-call-count: deleting the one job adapter call was NOT detected")
+    expect("cover-call-count" in srv_ids(dict(srv, **{RUNNER_CPP: runner + canonical("auto c = approvals->covers_continuation(id, p);")})),
+           "cover-call-count: a second call in file_search_job_runner.cpp was NOT detected")
+    server_cpp = os.path.join(SERVER_SRC, "server.cpp")
+    expect("cover-caller-outside" in srv_ids(dict(srv, **{server_cpp: canonical("auto c = approval_manager_->covers_continuation(id, p, o, d, s);")})),
+           "cover-caller-outside: a call in server.cpp (bypassing the job adapter) was NOT detected")
+    for path in (APPROVAL_HPP, APPROVAL_CPP, RUNNER_CPP):
         text = srv.get(path, "")
         expect(CALL.search(text) is not None, f"cover-call-count: {path} no longer holds its occurrence (stale gate)")
         expect("cover-call-count" in srv_ids(dict(srv, **{path: text + canonical("bool covers_continuation(int);")})),

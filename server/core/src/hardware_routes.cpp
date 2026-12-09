@@ -180,6 +180,25 @@ HwCiAffordances HardwareRoutes::affordances_for(const httplib::Request& req, con
     return aff;
 }
 
+bool HardwareRoutes::poll_binds_(const auth::Session& session, const std::string& command_id,
+                                 const std::string& plugin) const {
+    // The helper refuses an unwired lookup, an unwired owner closure (an EMPTY RequireOwner::fn
+    // fails closed) and a malformed id, all with no lookup and no count.
+    RecordOwnerAdmitsFn admits;
+    if (deps_.record_owner_admits_fn)
+        admits = [this, &session](const CommandRecord& rec) {
+            return deps_.record_owner_admits_fn(session, rec);
+        };
+    // No fixed action: the operator chose it.
+    const auto verdict = decide_poll_record_bind(
+        deps_.command_record_fn, command_id, plugin, std::nullopt, RequireOwner{std::move(admits)});
+    // Only a real lookup degrade is counted: a miss, a mismatch or an owner refusal would signal
+    // which command ids exist.
+    if (!verdict.degrade_reason.empty() && deps_.poll_record_degrade_fn)
+        deps_.poll_record_degrade_fn("hardware_ci", verdict.degrade_reason);
+    return verdict.bound;
+}
+
 void HardwareRoutes::register_routes(httplib::Server& svr, Deps deps) {
     HttplibRouteSink sink(svr);
     register_routes(sink, std::move(deps));
@@ -1462,7 +1481,28 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             send_html(res, render_hardware_action_result(plugin, "", notice));
             return;
         }
-        const auto rows = deps_.responses_fn(command_id, tier, id);
+        // #9163: stored rows are read only when the server's dispatch record for this id names the
+        // plugin it derives and the polling session owns it. An unbound id (a miss, another
+        // operator's id, a legacy record without an owner, a plugin mismatch, a malformed id,
+        // an unwired seam, a service-scoped session, which owns nothing) reads NO row and so
+        // renders what a command with no rows yet renders: the pending card, then the timeout.
+        // Hardware actions have no run arm in this class (the `hwRunAction` page helper POSTs
+        // `/api/command`). That route already refuses a service-scoped token (default-deny:
+        // `kServiceScopeGlobalSafe` is empty), so the page flow ends in a 403 toast with no
+        // dispatch and no poll. Only a poll URL opened directly with such a token reaches this
+        // arm: it never binds and polls to the timeout. The `__sync__-` poll above is a
+        // fixed system command and is deliberately not bound (design ruling 5).
+        bool bound = false;
+        if (deps_.auth_fn) {
+            // A throwaway response: the gates above already authenticated this request, so a
+            // session that expired in between must not write a 401 onto the real response (the
+            // poll would then render a pending card under a 401 status). It simply binds nothing.
+            httplib::Response unused;
+            if (const auto poll_session = deps_.auth_fn(req, unused))
+                bound = poll_binds_(*poll_session, command_id, plugin);
+        }
+        const std::vector<DexAgentResponse> rows =
+            bound ? deps_.responses_fn(command_id, tier, id) : std::vector<DexAgentResponse>{};
         const DexAgentResponse* with_output = nullptr;
         const DexAgentResponse* terminal = nullptr;
         for (const auto& r : rows) {
