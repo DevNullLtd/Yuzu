@@ -3,6 +3,8 @@
 # elsewhere), so every one is listed unconditionally. The extractor (cert_*.hpp, sealed_token.hpp) and the
 # shared walker are headers in agents/shared.
 cert_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, spdlog_dep]
+# nlohmann json: the JWK reader (agents/shared/cert_jwk.hpp) and the container store metadata reader (certificates_container_layers.hpp)
+cert_deps += nlohmann_dep
 # libcrypto on every OS: the extractor's decode (agents/shared/cert_x509.hpp) and the cursor key's random draw.
 # On Windows it was already linked transitively through agent core; this brings the include path and the link.
 cert_deps += dependency('openssl', required: true, include_type: 'system')

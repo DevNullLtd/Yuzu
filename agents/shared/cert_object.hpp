@@ -38,10 +38,10 @@
 
 namespace yuzu::shared::cert {
 
-enum class Kind : std::uint8_t { x509, ssh_cert, ssh_key, openpgp };
+enum class Kind : std::uint8_t { x509, ssh_cert, ssh_key, openpgp, jwk };
 
 /// The `kind` column's vocabulary, in enum order.
-inline constexpr std::array<std::string_view, 4> kKindNames = {"x509", "ssh_cert", "ssh_key", "openpgp"};
+inline constexpr std::array<std::string_view, 5> kKindNames = {"x509", "ssh_cert", "ssh_key", "openpgp", "jwk"};
 
 [[nodiscard]] constexpr std::string_view kind_name(Kind k) noexcept {
     return kKindNames[static_cast<std::size_t>(k)];

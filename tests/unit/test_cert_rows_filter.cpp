@@ -23,6 +23,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cert_filter.hpp>
+#include <cert_jwk.hpp>
 #include <cert_openpgp.hpp>
 #include <cert_ssh.hpp>
 #include <cert_x509.hpp>
@@ -496,6 +497,17 @@ TEST_CASE("cert_rows: the key table is the closed set of keys a decode emits", "
                                                       }).fields)
                 emitted.insert(f.key);
     }
+    // the JWK decoder's keys: an RSA key and an EC key, each in the canonical form the decoder accepts
+    const std::string jwk_rsa = "{\"e\":\"AQAB\",\"kty\":\"RSA\",\"n\":\"sA\"}";
+    const std::string jwk_ec = "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"RGkLLwf7kKtwcud5DZJ3wJfSEuLvWylwzZlq3AeLMaE\","
+                               "\"y\":\"uwo1voLbELil2TGxS9pLTTkVvnKPH36JYMP4RpA1-Sk\"}";
+    for (const std::string* jwk_text : {&jwk_rsa, &jwk_ec}) {
+        const cert::ObjectRecord rec = cert::jwk::decode_jwk(
+            {reinterpret_cast<const unsigned char*>(jwk_text->data()), jwk_text->size()});
+        REQUIRE(rec.decode == cert::DecodeStatus::ok);
+        for (const auto& f : rec.fields)
+            emitted.insert(f.key);
+    }
     for (const auto& key : emitted) {
         INFO("emitted key " << key);
         const cert::KeyInfo* info = cert::find_key(key);
@@ -915,7 +927,8 @@ TEST_CASE("cert_filter: a convenience filter and its predicate select the same o
 
 TEST_CASE("cert_object: the kind names round-trip and the kind convenience accepts exactly them", "[cert_rows][cert_filter]") {
     using Given = std::vector<std::pair<std::string, std::string>>;
-    CHECK(cert::kKindNames.size() == 4);
+    CHECK(cert::kKindNames.size() == 5);
+    CHECK(cert::kKindNames.back() == "jwk"); // appended: the earlier kinds keep their numbers
     for (std::size_t i = 0; i < cert::kKindNames.size(); ++i) {
         const auto k = cert::kind_from_name(cert::kKindNames[i]);
         REQUIRE(k.has_value());

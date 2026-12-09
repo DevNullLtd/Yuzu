@@ -275,6 +275,22 @@ The field, property and column keys a `field`, `prop` or `occ` row carries and a
 | `file.changed` | time | `prop` row | file change time |
 | `container.format` | text | `prop` row | format of the file a scanned certificate came from: pem, der, pkcs7, pkcs12, jks, jceks, bks, cert9, ssh_authorized_keys, ssh_known_hosts, ssh_public_key, openpgp or gnupg_keybox |
 | `ks.opened_with` | text | `prop` row | how a keystore was opened or verified: operator_password (the secret the scan names by reference), no_password, empty_password, default_password or not_verified (never the password) |
+| `jwk.kty` | text | `field` row | JWK key type: RSA, EC or OKP |
+| `jwk.crv` | text | `field` row | JWK curve of an EC or OKP key |
+| `jwk.kid` | text | `prop` row | the key id a JWK file gives the key (printable ASCII) |
+| `jwk.use` | text | `prop` row | the use a JWK file gives the key, such as sig or enc (printable ASCII) |
+| `jwk.alg` | text | `prop` row | the algorithm a JWK file gives the key (printable ASCII) |
+| `sign.role` | text | `prop` row | what a certificate is for in the signature that carries it: signer, chain, timestamp_signer or timestamp_chain |
+| `sign.format` | text | `prop` row | the kind of signature that carries a certificate: authenticode (a PE image), macho (a Mach-O code signature) or catalogue (a .cat file) |
+| `profile.kind` | text | `prop` row | the profile a certificate payload came from: configuration or provisioning |
+| `profile.payload` | text | `prop` row | the payload type of a profile certificate: root, pkcs1, pem, pkcs12 or developer |
+| `image.store` | text | `prop` row | the container store a layer belongs to: docker_overlay2 or containers_storage |
+| `image.id` | text | `prop` row | the id of an image whose layer holds the file (64 lowercase hex digits) |
+| `image.name` | text | `prop` row | the first tag that reaches the layer, absent for an untagged image |
+| `image.refs` | int | `prop` row | how many tags reach the layer |
+| `image.layer` | text | `prop` row | the layer: its diff id (Docker) or layer id (containers storage), 64 lowercase hex digits |
+| `image.container` | text | `prop` row | the container id, when the layer is that container's writable layer |
+| `image.path` | text | `prop` row | the path of the file below the layer's root, starting with / |
 | `java.entry_type` | text | `prop` row | Java keystore entry: trusted_certificate or key_entry_chain (the key itself is never parsed) |
 | `p12.friendly_name` | text | `prop` row | PKCS#12 friendly name of the certificate's bag |
 | `p12.local_key_id` | bytes | `prop` row | PKCS#12 local key id of the certificate's bag |
@@ -311,7 +327,7 @@ The field, property and column keys a `field`, `prop` or `occ` row carries and a
 | `occ.user` | text | `occ` column | user of a per-user place |
 | `occ.container` | text | `occ` column | container (service) of a place |
 | `occ.alias` | text | `occ` column | alias in the store |
-| `kind` | text | the object | x509, ssh_cert, ssh_key or openpgp |
+| `kind` | text | the object | x509, ssh_cert, ssh_key, openpgp or jwk |
 
 ```mermaid
 sequenceDiagram
