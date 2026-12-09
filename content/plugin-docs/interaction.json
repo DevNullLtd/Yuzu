@@ -337,13 +337,13 @@
     }
   ],
   "description": "Desktop user interaction — notifications, message boxes, input dialogs, surveys, DND",
-  "how_it_works": "On Windows, `notify`, `message_box`, `input` and `survey` run in each signed-in user's session, not in the agent: the agent starts `yuzu-session-helper.exe` there through the installer-registered task `YuzuSessionHelper`, sends the call over a private pipe, and the helper runs this plugin's own code as that user (the user-session bridge; `docs/user-session-bridge.md` has the design and the trust limits). `message_box`, `input` and `survey` are one native window (always on top without taking the keyboard, laid out for the monitor's DPI, complete from the keyboard); `notify` is a tray balloon. Every call's rows start with the agent-written `user|` and `session|` rows naming who was reached; nobody signed in, or no task, answers `status|not_reachable`.\nOn macOS the same four actions run in the console user's session: the agent asks launchd to start `yuzu-session-helper` there (`launchctl kickstart -k`, loading the package's LaunchAgent once when the job is not loaded), the helper dials the agent's Mach service, and the agent admits it only when its code meets the code-signing requirement compiled into the build (a release's Team ID; a build with no identity refuses every helper). `message_box`, `input` and `survey` are one native AppKit panel (floating, shown without taking the keyboard, drawn from the same form model as Windows, with Return for the default button and Esc to decline); `notify` is a transient panel in the corner of the screen that takes no click and no key. The helper runs `[NSApp run]` on its main thread, which is what delivers mouse and keyboard events to a panel. Nobody signed in on the console, a package without the helper, or a build with no signing identity answers `status|not_reachable`. For a plain-English overview of how user sessions are used (what the person sees, what is stored, what to check when it does not work), see `docs/user-session-overview.md`.\nA `survey` sent with `answer_window_minutes` (1 to 1440) is answer-later: the agent stores it, answers `status|pending` with a `stream_id`, asks each user signed in at that moment until the window ends (again after a sign-out, a crash or a restart; on macOS a user who signs in later is reached within five minutes) and keeps the record for 30 days. The agent core, not this plugin, serves `survey_result` (read one survey by `stream_id` or by the dispatch's `survey_command_id`) and `survey_cancel` (withdraw it, keeping the answers already given) from that record.\n`set_dnd` is a local KV flag with no OS call; `notify` and `survey` check it first and answer `status|suppressed` while it is on, and the helper reads it afresh on every call. Every dialog action validates its required parameters before any platform leg, so a missing `title` never shows or spawns anything.\nOn Linux the legs go through the bounded argv runner to `notify-send`/`zenity`, with no shell, and `survey_result` and `survey_cancel` are planned there. The plugin never fabricates an outcome: a refused session, a form that timed out or a failed spawn is an honest `status|not_reachable`, `status|unavailable` or `status|error` line, never a guessed button or cancellation. It is deliberately not a general scripting surface.",
+  "how_it_works": "On Windows, `notify`, `message_box`, `input` and `survey` run in each signed-in user's session, not in the agent: the agent starts `yuzu-session-helper.exe` there through the installer-registered task `YuzuSessionHelper`, sends the call over a private pipe, and the helper runs this plugin's own code as that user (the user-session bridge; `docs/user-session-bridge.md` has the design and the trust limits). `message_box`, `input` and `survey` are one native window (always on top without taking the keyboard, laid out for the monitor's DPI, complete from the keyboard); `notify` is a tray balloon. Every call's rows start with the agent-written `user|` and `session|` rows naming who was reached; nobody signed in, or no task, answers `status|not_reachable`.\nOn macOS the same four actions run in the console user's session: the agent asks launchd to start `yuzu-session-helper` there (`launchctl kickstart -k`, loading the package's LaunchAgent once when the job is not loaded), the helper dials the agent's Mach service, and the agent admits it only when its code meets the code-signing requirement compiled into the build (a release's Team ID; a build with no identity refuses every helper). `message_box`, `input` and `survey` are one native AppKit panel (floating, shown without taking the keyboard, drawn from the same form model as Windows, with Return for the default button and Esc to decline); `notify` is a transient panel in the corner of the screen that takes no click and no key. The helper runs `[NSApp run]` on its main thread, which is what delivers mouse and keyboard events to a panel. Nobody signed in on the console, a package without the helper, or a build with no signing identity answers `status|not_reachable`. For a plain-English overview of how user sessions are used (what the person sees, what is stored, what to check when it does not work), see `docs/user-session-overview.md`.\nA `survey` sent with `answer_window_minutes` (1 to 1440) is answer-later: the agent stores it, answers `status|pending` with a `stream_id`, asks each user signed in at that moment until the window ends (again after a sign-out, a crash or a restart; on macOS a user who signs in later is reached within five minutes) and keeps the record for 30 days. The agent core, not this plugin, serves `survey_result` (read one survey by `stream_id` or by the dispatch's `survey_command_id`) and `survey_cancel` (withdraw it, keeping the answers already given) from that record.\n`set_dnd` is a local KV flag with no OS call; `notify` and `survey` check it first and answer `status|suppressed` while it is on, and the helper reads it afresh on every call. Every dialog action validates its required parameters before any platform leg, so a missing `title` never shows or spawns anything.\nOn Windows and macOS a title over 256 UTF-16 units, or a message, prompt or question prompt over 4,096, is refused with a `status|error` row before any form is drawn; Linux applies no such bound (its legs never call the form model's validation).\nOn Linux the legs go through the bounded argv runner to `notify-send`/`zenity`, with no shell, and `survey_result` and `survey_cancel` are planned there. The plugin never fabricates an outcome: a refused session, a form that timed out or a failed spawn is an honest `status|not_reachable`, `status|unavailable` or `status|error` line, never a guessed button or cancellation. It is deliberately not a general scripting surface.",
   "inputs": [
     {
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.input",
-      "description": "Dialog title text",
+      "description": "Dialog title text. On Windows and macOS a title over 256 UTF-16 units is refused with a status|error row; Linux applies no such bound.\n",
       "name": "title",
       "required": true,
       "type": "string"
@@ -352,7 +352,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.input",
-      "description": "Prompt text shown above the input field",
+      "description": "Prompt text shown above the input field. On Windows and macOS a prompt over 4,096 UTF-16 units is refused with a status|error row; Linux applies no such bound.\n",
       "name": "prompt",
       "required": true,
       "type": "string"
@@ -379,7 +379,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.message_box",
-      "description": "Dialog title text",
+      "description": "Dialog title text. On Windows and macOS a title over 256 UTF-16 units is refused with a status|error row; Linux applies no such bound.\n",
       "name": "title",
       "required": true,
       "type": "string"
@@ -388,7 +388,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.message_box",
-      "description": "Dialog body text",
+      "description": "Dialog body text. On Windows and macOS a message over 4,096 UTF-16 units is refused with a status|error row; Linux applies no such bound.\n",
       "name": "message",
       "required": true,
       "type": "string"
@@ -469,7 +469,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.survey",
-      "description": "Survey window title",
+      "description": "Survey window title. On Windows and macOS a title over 256 UTF-16 units is refused with a status|error row; Linux applies no such bound.\n",
       "name": "title",
       "required": true,
       "type": "string"
@@ -478,7 +478,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.survey",
-      "description": "JSON array of question objects. Each object has: prompt (string), type (text|yesno|choice), and choices (array of strings, required when type=choice). Example: [{\"prompt\":\"Your name?\",\"type\":\"text\"},\n {\"prompt\":\"Agree?\",\"type\":\"yesno\"},\n {\"prompt\":\"Department\",\"type\":\"choice\",\"choices\":[\"IT\",\"HR\",\"Eng\"]}]\n",
+      "description": "JSON array of question objects. Each object has: prompt (string), type (text|yesno|choice), and choices (array of strings, required when type=choice). Example: [{\"prompt\":\"Your name?\",\"type\":\"text\"},\n {\"prompt\":\"Agree?\",\"type\":\"yesno\"},\n {\"prompt\":\"Department\",\"type\":\"choice\",\"choices\":[\"IT\",\"HR\",\"Eng\"]}]\nOn Windows and macOS a question prompt over 4,096 UTF-16 units is refused with a status|error row; Linux applies no such bound.\n",
       "name": "questions",
       "required": true,
       "type": "string"
