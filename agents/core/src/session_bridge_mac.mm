@@ -22,11 +22,13 @@
 // ARC owns every XPC object here: no xpc_release is spelled. Every block body is contained(): nothing
 // thrown reaches the XPC library's frames.
 
+#include "hard_exit.hpp"
 #include "mac_gui_sessions.hpp"
 #include "mac_session_trigger.hpp"
 #include "session_bridge.hpp"
 #include "session_bridge_mac_rules.hpp"
 #include "session_bridge_mac_state.hpp"
+#include "session_helper.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -429,6 +431,48 @@ private:
 
 std::unique_ptr<SessionBackend> make_platform_session_backend() {
     return std::make_unique<MacSessionBackend>();
+}
+
+// ── The helper's side ────────────────────────────────────────────────────────
+
+namespace {
+// What the helper process answers with when its loop does not end cleanly. The argument refusal, 2, is
+// the program's own (session_helper_mac_main.mm), as the Windows helper's.
+constexpr int kExitProtocolError = 4;
+constexpr int kExitWedged = 5;
+} // namespace
+
+int run_mac_session_helper() {
+    // The daemon's Mach service, in the system domain. A name nobody owns is an invalid connection: the
+    // loop's first read then ends it.
+    XpcLink link = make_link(
+        xpc_connection_create_mach_service(kMacBridgeService.data(), nullptr,
+                                           XPC_CONNECTION_MACH_SERVICE_PRIVILEGED),
+        /*expect_knock=*/false, std::nullopt);
+    // XPC shows the daemon this peer only at its first message: the knock, an empty dictionary.
+    xpc_connection_send_message(link.connection(), xpc_dictionary_create(nullptr, nullptr, 0));
+    XpcChannel channel{std::move(link)};
+
+    HelperExit ended = run_session_helper(channel, HelperTimes{});
+    int code = 0;
+    switch (ended.end) {
+    case HelperEnd::idle:
+    case HelperEnd::channel_closed:
+        code = 0;
+        break;
+    case HelperEnd::protocol_error:
+        code = kExitProtocolError;
+        break;
+    case HelperEnd::wedged:
+        code = kExitWedged;
+        break;
+    }
+    // A worker still running (a form on screen, a wedged plugin call) cannot be stopped from outside its
+    // own thread, and a std::thread destroyed while joinable ends the process badly. The helper's whole
+    // job is over: end the process, which takes the workers with it (hard_exit.hpp).
+    if (!ended.workers.empty())
+        hard_exit(code);
+    return code;
 }
 
 } // namespace yuzu::agent

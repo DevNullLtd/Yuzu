@@ -170,6 +170,34 @@ yuzu_agent_exe = executable(
   install: true,
 )
 
+# The user-session helper on macOS: the program launchd starts in a signed-in user's session (the
+# LaunchAgent in deploy/packaging/macos). A plain Mach-O with its Info.plist embedded (no Dock icon, and
+# the bundle identifier the daemon's code-signing requirement names), over yuzu_agent_core. AppKit links
+# into this executable only: its main thread runs NSApplication's event loop, which is what delivers input
+# to the panels a plugin draws. The release signing step re-signs it with `codesign -i <identifier>`: the
+# linker signs with the file name, and only that step binds the embedded Info.plist.
+if host_machine.system() == 'darwin'
+  session_helper_plist = meson.current_source_dir() / 'src' / 'session_helper_mac.plist'
+  yuzu_session_helper_exe = executable(
+    'yuzu-session-helper',
+    files('src/session_helper_mac_main.mm'),
+    include_directories: [
+      include_directories('include'),
+      include_directories('../../sdk/include'),
+      include_directories('../shared'),
+    ],
+    dependencies: [
+      yuzu_agent_core_dep,
+      spdlog_dep,
+      dependency('appleframeworks', modules: ['AppKit'], required: true, include_type: 'system'),
+    ],
+    objcpp_args: apple_objcpp_args,
+    link_args: ['-Wl,-sectcreate,__TEXT,__info_plist,' + session_helper_plist] + apple_objcpp_link_args,
+    link_depends: files('src/session_helper_mac.plist'),
+    install: true,
+  )
+endif
+
 # The user-session helper (Windows only): the program the installer-registered task starts in a
 # signed-in user's session. A GUI-subsystem stub over yuzu_agent_core.dll; the daemon loads no code
 # into it but the plugin files it names by hash. Plugins draw their forms inside this process, and
