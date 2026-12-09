@@ -910,9 +910,11 @@ metadata:
     store partial with owner_or_link_refused. The layers are read in key order, six directory levels below
     each layer's root, by the rules of a machine root with two differences: a layer is never given the
     keystore password, and a link in a layer is not read and ends its store partial with
-    reparse_point_not_read. At most 1,024 layers of a store are read; the resolve of a store reads at most 8,192
-    files and listings and 64 MiB of metadata and takes at most 10 seconds per slice, and a bound reached is
-    partial with walk_budget (a resolve that the time cuts in every slice is partial with no_progress). A layer
+    reparse_point_not_read. At most 1,024 layers of a store are read; each slice resolves the store again,
+    reading at most 8,192 files and listings and 64 MiB of metadata (a second read of a file is charged), joining
+    images to layers in at most 1,048,576 steps (each layer an image visits and each tag it inserts counts one)
+    and taking at most 10 seconds, and a bound reached is partial with walk_budget (a resolve that the time
+    cuts in every slice is partial with no_progress). A layer
     that appears between two slices of one run below the position of that run is not read by it, and a layer
     that is gone is skipped. Each certificate found in a layer carries image.store, image.id, image.name,
     image.refs, image.layer, image.container and image.path, under the source id of its store. A store that is
@@ -932,17 +934,26 @@ metadata:
     other file, the file secring.gpg and every file with the extension .key, is never opened. A file with
     the extension exe, dll, sys, ocx, cpl, efi, mui or dylib whose first 64 KiB are a Windows PE header or a
     Mach-O header is never read whole: its headers and the region that holds its code signature are read,
-    each signature region twice and compared, and each certificate the signature carries is reported with
+    each signature region twice and compared (a PE table entry of another type than PKCS#7 makes the file
+    partial with format_unsupported; more than 16 PKCS#7 entries, a universal Mach-O image of more than 16
+    architectures and more than 4,096 certificates in one image make it partial with walk_budget), and each
+    certificate the signature carries is reported with
     sign.role (signer, chain, timestamp_signer or timestamp_chain) and sign.format (authenticode or macho); a
     cat catalogue is read in full and reported the same way, with the format catalogue. A signature is read
     and never verified, an image with no signature or an ad hoc one reports nothing, and a signature region
     over 4 MiB is partial with over_object_bound and is not read. A JWK or JWKS file is read for its public
     keys only (kind jwk, with kid, use and alg as properties of the occurrence, and the certificate of each
-    x5c entry as an x509 object); a file with a private member anywhere is partial with format_unsupported
-    and reports nothing. A configuration or provisioning profile reports its certificate payloads only
-    (profile.kind and profile.payload): a signed profile is unwrapped, a binary property list is
-    unsupported with format_unsupported, a PKCS#12 payload is tried with no delivered password and the
-    password the profile carries is never read. Formats read: PEM and
+    x5c entry as an x509 object); a file with a private member anywhere (a member named d, p, q, dp, dq,
+    qi, oth or k, so an oct entry that holds k included) is partial with format_unsupported and reports
+    nothing; an entry or an x5c entry that does not read is left out, the file is partial with
+    format_unsupported and the rest is reported; a file over 8 MiB, deeper than 16 levels, with more than
+    65,536 values or with more than 1,024 entries in keys is unsupported with format_unsupported. The five
+    keys of a JWK object are jwk.kty, jwk.crv, jwk.kid, jwk.use and jwk.alg. A configuration or provisioning
+    profile reports its certificate payloads only (profile.kind and profile.payload): a signed profile is
+    unwrapped, a binary property list is unsupported with format_unsupported, a property list over 1 MiB, a
+    second array of payloads, a payload named twice and a certificate payload with no data make the file
+    partial with format_unsupported (the certificates read before are kept), a PKCS#12 payload is tried
+    with no delivered password and the password the profile carries is never read. Formats read: PEM and
     DER certificates, PKCS#7, PKCS#12, JKS, JCEKS, BKS and NSS cert9, SSH public keys and SSH
     certificates (authorized_keys, known_hosts and public key lines), OpenPGP public keyrings (binary
     or armored) and the OpenPGP keys of GnuPG keyboxes (a .kbx keybox is read, its X.509 blobs are
