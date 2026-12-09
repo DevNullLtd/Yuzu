@@ -7,7 +7,11 @@
  *
  * MUTATION NOTES (each guard was removed in turn and the named case went red):
  *  - the variable set and order of each source: "the two sources read their variables in order".
- *  - the `efi.variable` and `efi.owner` properties, the occurrence's store and discriminator: "rows for each variable".
+ *  - the `efi.variable` and `efi.owner` properties, the occurrence's `efi:<variable>` store and path and its
+ *    `<owner>#<n>` discriminator: "rows for each variable".
+ *  - the occurrence identity: the variable left out of the store ("the same certificate in PK, KEK, db and dbx"), the
+ *    owner left out of the discriminator ("two owners in db"), the count left out of it ("a byte-identical repeat"),
+ *    the source and store of the two MOK lists ("db against MokListRT").
  *  - a hash-only list giving no row and no gap: "hash-only dbx is complete with zero rows".
  *  - too_large, the framing's `ok` and its `capped` being gaps: "over-cap variable is partial".
  *  - the one switch over BoundedStatus and the one over EfiVariableStatus (no default): "the coverage table".
@@ -32,6 +36,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -56,14 +61,17 @@ constexpr Guid kRsa2048 = {0xe8, 0x66, 0x57, 0x3c, 0x9c, 0x26, 0x34, 0x4e, 0xaa,
 // 77fa9abd-0359-4d32-bd60-28f4e78f784b
 constexpr Guid kOwner = {0xbd, 0x9a, 0xfa, 0x77, 0x59, 0x03, 0x32, 0x4d, 0xbd, 0x60, 0x28, 0xf4, 0xe7, 0x8f, 0x78, 0x4b};
 constexpr const char* kOwnerText = "77fa9abd-0359-4d32-bd60-28f4e78f784b";
+// 11223344-5566-7788-99aa-bbccddeeff00
+constexpr Guid kOwnerB = {0x44, 0x33, 0x22, 0x11, 0x66, 0x55, 0x88, 0x77, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00};
+constexpr const char* kOwnerBText = "11223344-5566-7788-99aa-bbccddeeff00";
 
 void put32(Bytes& b, std::uint32_t v) {
     for (int i = 0; i < 4; ++i)
         b.push_back(static_cast<unsigned char>(v >> (8 * i)));
 }
 
-[[nodiscard]] Bytes entry(const Bytes& payload) {
-    Bytes e(kOwner.begin(), kOwner.end());
+[[nodiscard]] Bytes entry(const Bytes& payload, const Guid& owner = kOwner) {
+    Bytes e(owner.begin(), owner.end());
     e.insert(e.end(), payload.begin(), payload.end());
     return e;
 }
@@ -181,8 +189,9 @@ TEST_CASE("firmware sources: rows for each variable carry efi.variable and efi.o
             CHECK_FALSE(item.over_object_bound);
             CHECK(item.occ.source_kind == "firmware");
             CHECK(item.occ.source_id == id);
-            CHECK(item.occ.store_id == names[var]);
-            CHECK(item.occ.discriminator == std::to_string(n % 2));
+            CHECK(item.occ.store_id == std::string("efi:") + names[var]);
+            CHECK(item.occ.store_or_path == std::string("efi:") + names[var]);
+            CHECK(item.occ.discriminator == std::string(kOwnerText) + "#0"); // the two certificates differ: both are the first of theirs
             CHECK(prop(item, "efi.variable") == names[var]);
             CHECK(prop(item, "efi.owner") == kOwnerText);
             CHECK(item.position_before == cd::indexed_position(n, item.id));
@@ -192,13 +201,64 @@ TEST_CASE("firmware sources: rows for each variable carry efi.variable and efi.o
     }
 }
 
-TEST_CASE("firmware sources: the same certificate held twice in one variable is two places", "[cert][firmware]") {
+/// The occurrence id of an item, as the driver computes it.
+[[nodiscard]] std::string occ_of(const cd::Item& item) { return sc::occ_id(item.id, item.occ); }
+
+TEST_CASE("firmware sources: the same certificate in PK, KEK, db and dbx is four occurrences with four distinct occ ids",
+          "[cert][firmware]") {
     Fake fake;
-    fake.set(EfiVar::db, ok(x509_variable({7, 7})));
+    for (const EfiVar var : {EfiVar::pk, EfiVar::kek, EfiVar::db, EfiVar::dbx})
+        fake.set(var, ok(x509_variable({7})));
+    const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
+    REQUIRE(c.items.size() == 4);
+    std::set<std::string> ids;
+    for (const cd::Item& item : c.items) {
+        CHECK(item.id == c.items[0].id); // one object
+        ids.insert(occ_of(item));
+    }
+    CHECK(ids.size() == 4); // four places: each fails when the variable is left out of the occurrence
+}
+
+TEST_CASE("firmware sources: the same certificate under two owners in db is two occurrences", "[cert][firmware]") {
+    Fake fake;
+    fake.set(EfiVar::db, ok(list(kX509, {entry(cert(7), kOwner), entry(cert(7), kOwnerB)})));
     const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
     REQUIRE(c.items.size() == 2);
     CHECK(c.items[0].id == c.items[1].id);
-    CHECK(sc::occ_id(c.items[0].id, c.items[0].occ) != sc::occ_id(c.items[1].id, c.items[1].occ));
+    CHECK(c.items[0].occ.discriminator == std::string(kOwnerText) + "#0");
+    CHECK(c.items[1].occ.discriminator == std::string(kOwnerBText) + "#0"); // the count is per owner: each is its first
+    CHECK(occ_of(c.items[0]) != occ_of(c.items[1])); // fails when the owner is left out of the discriminator
+}
+
+TEST_CASE("firmware sources: a byte-identical repeat under one owner is two occurrences, #0 and #1", "[cert][firmware]") {
+    Fake fake;
+    fake.set(EfiVar::db, ok(x509_variable({7, 8, 7})));
+    const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
+    REQUIRE(c.items.size() == 3);
+    CHECK(c.items[0].occ.discriminator == std::string(kOwnerText) + "#0");
+    CHECK(c.items[1].occ.discriminator == std::string(kOwnerText) + "#0"); // a different certificate: its own first
+    CHECK(c.items[2].occ.discriminator == std::string(kOwnerText) + "#1");
+    CHECK(c.items[0].id == c.items[2].id);
+    CHECK(occ_of(c.items[0]) != occ_of(c.items[2])); // fails when the count is left out of the discriminator
+}
+
+TEST_CASE("firmware sources: the same certificate in db and MokListRT differs by source_id and store_id",
+          "[cert][firmware]") {
+    Fake fake;
+    fake.set(EfiVar::db, ok(x509_variable({7})));
+    fake.set(EfiVar::mok_list, ok(x509_variable({7})));
+    const auto sources = fw::firmware_sources(fake.reader());
+    const cd::Chunk boot = read(source_of(sources, "firmware:secure_boot"));
+    const cd::Chunk mok = read(source_of(sources, "firmware:mok"));
+    REQUIRE(boot.items.size() == 1);
+    REQUIRE(mok.items.size() == 1);
+    CHECK(boot.items[0].id == mok.items[0].id);
+    CHECK(boot.items[0].occ.source_id == "firmware:secure_boot");
+    CHECK(mok.items[0].occ.source_id == "firmware:mok");
+    CHECK(boot.items[0].occ.store_id == "efi:db");
+    CHECK(mok.items[0].occ.store_id == "efi:MokListRT");
+    CHECK(boot.items[0].occ.discriminator == mok.items[0].occ.discriminator); // the same owner, the first of each
+    CHECK(occ_of(boot.items[0]) != occ_of(mok.items[0]));
 }
 
 TEST_CASE("firmware sources: hash-only dbx is complete with zero rows", "[cert][firmware]") {

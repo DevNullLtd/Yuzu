@@ -10,10 +10,15 @@
 // `<index>@<object id>` (indexed_position, indexed_resume in certificates_discover.hpp), so a variable that changes
 // between two slices moves the index and not the answer.
 //
-// WHAT A ROW SAYS. Every certificate is an x509 item. Its occurrence is the variable (`store_id`), and its
-// properties are `efi.variable` (PK, KEK, db, dbx, MokListRT or MokListXRT) and `efi.owner` (the owner GUID of its
-// signature entry, as text). A hash in a signature list (a dbx is mostly hashes) is counted by the framing and
-// gives no row. Nothing here says a certificate is trusted, enrolled or revoked: the variable it came from is the fact.
+// WHAT A ROW SAYS. Every certificate is an x509 item. Its place is the variable: `store_id` and `store_or_path` are
+// `efi:<variable>` (efi:PK, efi:KEK, efi:db, efi:dbx, efi:MokListRT, efi:MokListXRT), and its discriminator is
+// `<owner GUID>#<n>`, where n counts the earlier entries of that variable with the same owner and the same bytes (0 for
+// the first), so the same certificate in two variables, under two owners or twice under one owner is as many
+// occurrences (the occurrence id hashes the source, the store, the path and the discriminator, and not the properties).
+// Its properties `efi.variable` (PK, KEK, db, dbx, MokListRT or MokListXRT) and `efi.owner` (the owner GUID, as text)
+// carry the same two values for filters. A hash in a signature list (a dbx is mostly hashes) is counted by the framing
+// and gives no row. Nothing here says a certificate is trusted, enrolled or revoked: the variable it came from is the
+// fact.
 //
 // COVERAGE, per variable, never an empty success for a variable that was not read. A call that did not complete is
 // `inaccessible` with the cause agent core names for its BoundedStatus (the keychain and store readers map it alike):
@@ -49,6 +54,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -136,6 +142,8 @@ struct VariableResult {
         if (lists.capped) // the walk stopped with input unread: never taken for the whole variable
             out.gaps.push_back({"partial", "walk_budget"});
         const std::string name{variable_name(var)};
+        const std::string store = "efi:" + name;
+        std::map<std::string, std::size_t> met; // owner + object id (fixed widths) -> entries of this variable already met
         for (const sc::efi::SigEntry& e : lists.x509) {
             cd::Item item;
             item.bytes.assign(e.der.begin(), e.der.end()); // a copy: the entry is a view into `got.data`
@@ -146,10 +154,10 @@ struct VariableResult {
                 item.bytes.clear();
             item.occ.source_kind = "firmware";
             item.occ.source_id = source_id;
-            item.occ.store_id = name;
-            item.occ.store_or_path = name;
+            item.occ.store_id = store;
+            item.occ.store_or_path = store;
             item.occ.ordinal = out.items.size();
-            item.occ.discriminator = std::to_string(out.items.size()); // two copies in one variable are two places
+            item.occ.discriminator = e.owner + "#" + std::to_string(met[e.owner + item.id]++); // a repeat under one owner is a second place
             item.occ.props.push_back(text_prop("efi.variable", name));
             item.occ.props.push_back(text_prop("efi.owner", e.owner));
             out.items.push_back(std::move(item));

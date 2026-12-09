@@ -347,8 +347,8 @@ TEST_CASE("discover firmware: the kind is a source kind, selects the firmware so
         const auto oc = col(*occ);
         CHECK(oc[3] == "firmware");
         CHECK(oc[4] == "firmware:secure_boot");
-        CHECK(oc[5] == "PK");
-        CHECK(oc[6] == "PK");
+        CHECK(oc[5] == "efi:PK");
+        CHECK(oc[6] == "efi:PK");
         const auto has_prop = [&](const std::string& key, const std::string& value) {
             return std::ranges::any_of(all.rows, [&](const std::string& r) {
                 const auto c = col(r);
