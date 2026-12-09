@@ -176,9 +176,8 @@ TEST_CASE("build_baseline_detail: live members, snapshot, drift flag, assignment
     CHECK(d.summary.include_group_count == 1);
     CHECK(d.summary.exclude_group_count == 1);
 
-    // The census is raw: no offline fold, no synthetic not-implemented pairs, stated on the value.
-    CHECK_FALSE(d.census_offline_folded);
-    CHECK_FALSE(d.census_not_implemented_counted);
+    // The census is raw: no offline fold, no synthetic not-implemented pairs.
+    CHECK(kBaselineCensusBasis == "raw");
 }
 
 TEST_CASE("build_baseline_detail: a draft with no members, no assignment and no census is a clean empty",

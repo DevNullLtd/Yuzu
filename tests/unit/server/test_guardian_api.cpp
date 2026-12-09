@@ -1077,8 +1077,6 @@ TEST_CASE("GuardianApi::get_baseline_detail: members, snapshot, drift, assignmen
     CHECK(d.census.total() == 3); // rule-other is not counted
     CHECK(d.assignment.include_groups == std::vector<std::string>{"g-in"});
     CHECK(d.assignment.exclude_groups == std::vector<std::string>{"g-ex"});
-    CHECK_FALSE(d.census_offline_folded);
-    CHECK_FALSE(d.census_not_implemented_counted);
 }
 
 TEST_CASE("GuardianApi::get_baseline_detail: a degraded read behind the detail is an error, never "

@@ -20,12 +20,13 @@
 /// member exactly as the census holds them. It does NOT fold an offline agent to "unknown" and it
 /// does NOT add synthetic "not implemented" pairs for platforms Guardian cannot arm a guard type
 /// on (the dashboard does both, from a live online-agent list this model never sees), so its
-/// figures can differ from the dashboard percentages. `census_offline_folded` and
-/// `census_not_implemented_counted` say so on the value itself; both are always false.
+/// figures can differ from the dashboard percentages. `kBaselineCensusBasis` names that basis for
+/// the surfaces that emit the census.
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -34,6 +35,11 @@ namespace yuzu::server {
 /// Hard cap on the baselines one list read returns. Baselines are operator-authored config, so
 /// the cap is generous; a list longer than this reports `truncated` and the true `total`.
 inline constexpr std::size_t kGuardianBaselineListCap = 500;
+
+/// The basis of every figure in a `BaselineStatusCensus`: the census counts each member's stored
+/// state as is. An offline device is NOT folded to unknown and a rule a platform does not
+/// implement is NOT excluded or added, so a figure can differ from the dashboard percentage.
+inline constexpr std::string_view kBaselineCensusBasis = "raw";
 
 /// Management groups of a Baseline's assignment, split by disposition (include minus exclude;
 /// exclude wins). Each vector is sorted by group id.
@@ -89,8 +95,6 @@ struct BaselineDetail {
     std::vector<std::string> deployed_snapshot_members;   // the enforced set, sorted
     BaselineAssignment assignment;
     BaselineStatusCensus census; // sum over `members` (pairs, not distinct agents)
-    bool census_offline_folded{false};
-    bool census_not_implemented_counted{false};
 };
 
 struct BaselineList {
