@@ -40,7 +40,8 @@ cadences.
   once kept some rows or removed all of them; a clean read that finds nothing (`supported` with zero
   rows) is a `full` section with no rows and does retire the source's stored rows. While a worker of
   any action of a plugin is still running from an earlier day, every source of that plugin is reported
-  `timeout` with token `busy` and none is started again; when a
+  `timeout` with token `busy` and none is started again; the worker can be one that the daily device
+  inventory started, because the per-plugin flag is shared by both sources; when a
   worker cannot be started the token is `rejected`; a source whose rows exceed 20,000, or whose full
   section cannot fit in one report, is `oversize` (`rows=<n>`, `bytes=<n>`) and sends no rows. A
   status-only section is sent when its status or token changes, and again after Sync now, a server
