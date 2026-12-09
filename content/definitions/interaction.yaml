@@ -144,11 +144,15 @@ spec:
     properties:
       title:
         type: string
-        description: Dialog title text
+        description: >
+          Dialog title text. On Windows and macOS a title over 256 UTF-16 units is refused
+          with a status|error row; Linux applies no such bound.
         maxLength: 128
       message:
         type: string
-        description: Dialog body text
+        description: >
+          Dialog body text. On Windows and macOS a message over 4,096 UTF-16 units is
+          refused with a status|error row; Linux applies no such bound.
         maxLength: 1024
       buttons:
         type: string
@@ -246,11 +250,15 @@ spec:
     properties:
       title:
         type: string
-        description: Dialog title text
+        description: >
+          Dialog title text. On Windows and macOS a title over 256 UTF-16 units is refused
+          with a status|error row; Linux applies no such bound.
         maxLength: 128
       prompt:
         type: string
-        description: Prompt text shown above the input field
+        description: >
+          Prompt text shown above the input field. On Windows and macOS a prompt over
+          4,096 UTF-16 units is refused with a status|error row; Linux applies no such bound.
         maxLength: 512
       default_value:
         type: string
@@ -366,7 +374,9 @@ spec:
     properties:
       title:
         type: string
-        description: Survey window title
+        description: >
+          Survey window title. On Windows and macOS a title over 256 UTF-16 units is refused
+          with a status|error row; Linux applies no such bound.
         maxLength: 128
       questions:
         type: string
@@ -377,6 +387,8 @@ spec:
           [{"prompt":"Your name?","type":"text"},
            {"prompt":"Agree?","type":"yesno"},
            {"prompt":"Department","type":"choice","choices":["IT","HR","Eng"]}]
+          On Windows and macOS a question prompt over 4,096 UTF-16 units is refused with a
+          status|error row; Linux applies no such bound.
         maxLength: 8192
       answer_window_minutes:
         type: int32
