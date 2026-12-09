@@ -1145,8 +1145,8 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
             cd::rd::ReadResult again = read_whole();
             const cd::WipeOnExit wipe_again{again.bytes};
             out.read_bytes += again.bytes.size();
-            // The second read is classified BEFORE its content is compared: one that failed (a file gone or no longer a
-            // regular file is a change) or was cut is that, never a content change.
+            // The second read is classified BEFORE its content is compared: one that failed (a file gone, or not a
+            // regular file when read again, is a change) or was cut is that, never a content change.
             switch (again.stop) {
             case cd::rd::ReadStop::complete:
             case cd::rd::ReadStop::budget_bytes: break;

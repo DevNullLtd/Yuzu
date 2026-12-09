@@ -83,7 +83,8 @@ inline constexpr int kMaxJsonDepth = 16;
 inline constexpr std::size_t kMaxNameBytes = 256;
 
 /// `stopped`: the action's stop (or the resolve's time budget) cut the read; `changed`: a file assembled from more than
-/// one chunk call read differently the second time (or was gone, or no longer a file); only `read_small` answers either.
+/// one chunk call read differently the second time (or was gone, or was not a regular file then); only `read_small`
+/// answers either.
 enum class ReadState { ok, absent, permission_denied, failed, stopped, changed };
 
 /// A whole small regular file. `owner` and `links` are the stamp of the read that delivered `bytes`; an unknown value
