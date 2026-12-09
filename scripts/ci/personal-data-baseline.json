@@ -17,16 +17,6 @@
    "path": "agents/plugins/privacy_permissions/src/privacy_permissions_macos_parsers.hpp"
   },
   {
-   "detector": "tailnet-ip",
-   "max_hits": 1,
-   "path": "docs/user-manual/authentication.md"
-  },
-  {
-   "detector": "tailnet-ip",
-   "max_hits": 1,
-   "path": "docs/user-manual/upgrading.md"
-  },
-  {
    "detector": "home-path",
    "max_hits": 1,
    "path": "scripts/start-stack.sh"
@@ -53,18 +43,28 @@
   },
   {
    "detector": "tailnet-ip",
-   "max_hits": 1,
-   "path": "tests/unit/server/test_oidc_egress.cpp"
-  },
-  {
-   "detector": "tailnet-ip",
-   "max_hits": 6,
+   "max_hits": 3,
    "path": "tests/unit/server/test_oidc_egress_policy.cpp"
   },
   {
    "detector": "mac-address",
    "max_hits": 2,
    "path": "tests/unit/test_dex_signals.cpp"
+  },
+  {
+   "detector": "mac-address",
+   "max_hits": 1,
+   "path": "tests/unit/test_echo_capture_status.cpp"
+  },
+  {
+   "detector": "home-path",
+   "max_hits": 2,
+   "path": "tests/unit/test_echo_mapdrive.cpp"
+  },
+  {
+   "detector": "tailnet-ip",
+   "max_hits": 1,
+   "path": "tests/unit/test_echo_store.cpp"
   },
   {
    "detector": "personal-email",
@@ -90,21 +90,6 @@
    "detector": "home-path",
    "max_hits": 3,
    "path": "tests/unit/test_subprocess_launch_spec.cpp"
-  },
-  {
-   "detector": "mac-address",
-   "max_hits": 1,
-   "path": "tests/unit/test_echo_capture_status.cpp"
-  },
-  {
-   "detector": "home-path",
-   "max_hits": 2,
-   "path": "tests/unit/test_echo_mapdrive.cpp"
-  },
-  {
-   "detector": "tailnet-ip",
-   "max_hits": 1,
-   "path": "tests/unit/test_echo_store.cpp"
   }
  ]
 }

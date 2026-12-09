@@ -234,6 +234,12 @@ struct Session {
     std::string oidc_sub;             // OIDC subject claim (empty for local auth)
     std::string token_scope_service;  // Non-empty = token scoped to this service
     std::string mcp_tier;             // "readonly", "operator", "supervised", or "" (not MCP)
+    /// The `ApiToken::token_id` of the bearer credential this session was synthesized from
+    /// (`AuthRoutes::synthesize_token_session`); empty for every cookie session. Never persisted
+    /// (token sessions are synthesized per request). Read only through
+    /// `IssuanceCaller::from_session_fields`, so `ApiTokenStore` can recheck the caller's own
+    /// token row under the principal lock (token issuance hardening).
+    std::string api_token_id;
     /// Discriminator for the session's principal class — "human" (default) or
     /// "engine". Token sessions are synthesized fresh per request and never
     /// persisted (design doc §6); `synthesize_token_session` sets this from the
@@ -760,6 +766,14 @@ enum class RemoveUserOutcome : std::uint8_t {
                               ///< `remove_user_checked` re-runs the wipe (the dashboard DELETE
                               ///< offers that); a SCIM retry is NOT promised to repeat it
                               ///< (#5214)
+};
+
+/// Outcome of `AuthManager::provision_sso_identity` (#5182). The OIDC callback lets the sign-in
+/// proceed on `kOk` and `kInvalidPrincipal` only; every other outcome refuses it.
+enum class SsoProvisionOutcome : std::uint8_t {
+    kOk,               ///< the row was written, or there is no durable store to write
+    kInvalidPrincipal, ///< the store refused the principal id shape; no row can exist
+    kWriteFailed,      ///< any other store failure (pool, SQL, embedded NUL)
 };
 
 /// Outcome of `AuthManager::update_role_checked` (#4966), the demotion twin of `RemoveUserOutcome`.
@@ -1559,26 +1573,36 @@ public:
     /// #1852 — auto-provision (or refresh) a durable `users` row for an
     /// OIDC-authenticated principal, so JIT admin elevation (which reads
     /// `auth.db users.elevation_eligible`) has something to key on. Forwards
-    /// to `AuthDB::upsert_sso_identity(..., "oidc")` when `auth_db_` is set
-    /// (a legacy config-file-only deployment has no durable store — a
-    /// silent no-op). `principal` is the stable `"oidc:" + iss + "#" + sub`
-    /// form (matches `create_oidc_session`'s construction exactly — pass
-    /// the SAME string). Call this AFTER `create_oidc_session` at the route
-    /// layer, NOT from inside `create_oidc_session` itself: that method
-    /// holds `mu_` for the in-memory session map, and this performs
-    /// independent auth.db I/O that must not serialize behind it.
-    /// **Fail-soft**: an AuthDB error is logged and swallowed — the
-    /// caller's session is already minted and must not be un-minted
-    /// because provisioning failed; the principal simply cannot elevate
-    /// until a future successful login provisions it. SAML is NOT wired
-    /// to this method yet — ADR-2001 PR4a gave SAML a reserved-prefix
-    /// stable principal (`saml_principal_id`, see `create_saml_session`),
-    /// but no `auth.db` `users` row is ever provisioned for it, so a SAML
-    /// session still cannot elevate (JIT elevation's identity-source guard,
-    /// auth_routes.cpp, fails closed on the absent row) — that remains a
-    /// separate follow-up (docs/auth-architecture.md).
-    void provision_sso_identity(const std::string& principal, const std::string& iss,
-                                const std::string& sub, const std::string& display_name);
+    /// to `AuthDB::upsert_sso_identity(..., "oidc", idp_admin_group)` when
+    /// `auth_db_` is set (a legacy config-file-only deployment has no durable
+    /// store: `kOk`, nothing written). `principal` is the stable
+    /// `"oidc:" + iss + "#" + sub` form (matches `create_oidc_session`'s
+    /// construction exactly: pass the SAME string). Call this AFTER
+    /// `create_oidc_session` at the route layer, NOT from inside
+    /// `create_oidc_session` itself: that method holds `mu_` for the
+    /// in-memory session map, and this performs independent auth.db I/O that
+    /// must not serialize behind it.
+    ///
+    /// `idp_admin_group` is the administrator group the sign-in resolved admin
+    /// through, or empty when it resolved `user` for any reason. The caller
+    /// derives it from the SAME decision the session was minted with, never a
+    /// second one. A non-empty value is recorded with the database clock, an
+    /// empty one clears the record (see `AuthDB::upsert_sso_identity`).
+    ///
+    /// Outcome: `kOk` (written, or no durable store), `kInvalidPrincipal` (the
+    /// store refused the id shape: no row can exist, the sign-in proceeds) or
+    /// `kWriteFailed` (any other store failure: the caller MUST refuse the
+    /// sign-in and invalidate the session it just minted, because a demoting
+    /// sign-in whose write failed would leave an earlier administrator record
+    /// in place). SAML is NOT wired to this method yet: it has no durable
+    /// `users` row, so a SAML session cannot elevate (JIT elevation's
+    /// identity-source guard, auth_routes.cpp, fails closed on the absent
+    /// row), a separate follow-up (docs/auth-architecture.md).
+    [[nodiscard]] SsoProvisionOutcome provision_sso_identity(const std::string& principal,
+                                                             const std::string& iss,
+                                                             const std::string& sub,
+                                                             const std::string& display_name,
+                                                             const std::string& idp_admin_group);
 
     const std::filesystem::path& config_path() const { return cfg_path_; }
 

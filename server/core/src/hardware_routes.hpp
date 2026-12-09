@@ -33,7 +33,9 @@
 #include "device_removals_page_model.hpp" // device_removals_page::Reader (the removals feed)
 #include "hardware_list_model.hpp"
 #include "inventory_routes.hpp"      // InventoryDeviceRow / InventoryDevicesResult reuse
+#include "live_outcome.hpp"          // live::PollRecordDegradeFn (a callback type; no metrics header)
 #include "quarantine_visible.hpp"    // QuarantineListFn (list pill)
+#include "response_provenance.hpp" // CommandRecordLookupFn, SessionRecordOwnerAdmitsFn (#9163)
 #include "revocation_source_service.hpp" // revocation_source::AdminDecision (the shared administrator verdict)
 #include "audited_write.hpp"         // WriteGate (same-site gate for the sync POSTs)
 #include "software_sync_decision.hpp" // software_sync::{Selector, Resolved, DispatchResult}
@@ -136,7 +138,7 @@ std::string render_hardware_software_lens(const std::string& agent_id,
 inline constexpr std::string_view kHwTagKeyHint =
     "Common keys: role, environment (Dev, UAT or Production, exact case), location, service.";
 inline constexpr std::string_view kHwServiceTagSetNote =
-    "Setting it also creates the service's management group if it does not exist. The service "
+    "Setting it creates no management group. The service "
     "tag decides which service-scoped API tokens can reach this device.";
 inline constexpr std::string_view kHwServiceTagRemoveNote =
     "The service tag decides which service-scoped API tokens can reach this device. Removing it "
@@ -438,6 +440,19 @@ public:
         /// `sync_unfiltered_fn` == nobody is unfiltered (a caller reads only the runs it started).
         SyncStatusFn sync_status_fn;
         SyncUnfilteredFn sync_unfiltered_fn;
+        /// #9163: the Actions-lens result poll (`/fragments/hardware/ci/result`) reads a stored row
+        /// only for a command id whose SERVER dispatch record names the plugin the id derives
+        /// (`<plugin>-<hex>`) AND is owned by the polling session. Hardware actions are dispatched
+        /// by `/api/command` (the `hwRunAction` page helper), never by this class, so the record
+        /// owner is the operator who pressed Run. All three must be wired for any poll to render a
+        /// result: an unwired lookup or owner closure reads no row and renders the same pending
+        /// card as for a command with no rows yet (fail CLOSED, no oracle for which ids exist). The
+        /// owner closure is the ONE built in server.cpp and shared with the Echo polls; a lookup
+        /// degrade is reported under the surface `hardware_ci`, a miss and a refusal never.
+        /// The `__sync__-` poll is out of this binding (a fixed system command, design ruling 5).
+        CommandRecordLookupFn command_record_fn;
+        SessionRecordOwnerAdmitsFn record_owner_admits_fn;
+        live::PollRecordDegradeFn poll_record_degrade_fn;
         /// Same-site gate for the cookie-authorised sync POSTs (both the fleet and the
         /// per-device route). Unwired fails closed: a header-less request is refused.
         WriteGate write_gate;
@@ -453,6 +468,14 @@ public:
     void register_routes(HttpRouteSink& sink, Deps deps);
 
 private:
+    /// True iff the result poll for `command_id` may read stored rows: the dispatch record names
+    /// `plugin` (the plugin the id derives) and the polling session owns it
+    /// (`decide_poll_record_bind`, no fixed action: the operator chose it). False, with no lookup,
+    /// for an unwired lookup or owner closure and for a command id that is not `[A-Za-z0-9_-]`.
+    /// Counts a lookup DEGRADE (only) on `hardware_ci`.
+    [[nodiscard]] bool poll_binds_(const auth::Session& session, const std::string& command_id,
+                                   const std::string& plugin) const;
+
     /// What the CI record may offer THIS caller for THIS device (sync button state,
     /// tag controls) — probes run here, in the route layer, never in a renderer.
     HwCiAffordances affordances_for(const httplib::Request& req, const std::string& id,

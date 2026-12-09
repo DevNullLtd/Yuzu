@@ -1323,7 +1323,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
       (`mfa_proof_unavailable`) until `yuzu-server --mfa-reset <user>` has been
       run for them from a host shell, which needs the Postgres DSN and the keys
       directory, so an affected operator cannot recover alone. The refusal
-      applies to the step-up routes as follows: the 40 ordinary rows (approve
+      applies to the step-up routes as follows: the 41 ordinary rows (approve
       and reject among them) refuse only while `--mfa-step-up-window-secs` is
       above 0, whereas approve and reject, the 2 factor-credential routes and
       the 3 JIT-elevation routes refuse regardless of the window. An operator
@@ -2588,6 +2588,178 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        Rulings 1 to 8 are also posted on #2146 (issue comment 7316506606,
        2026-12-01).
        Defaults marked "owner may overrule" above remain the author's.
+   - **2026-12-05 - the per-Guard drilldown and the legacy per-policy compliance
+     read apply the caller's scope (#4041, #4333).** The 2026-11-02 entry above
+     left both open: `GET /fragments/guardian/guard/{id}/page` had no
+     confinement, and the legacy `GET /api/compliance/{id}` had no confinement
+     and no audit. The legacy route now gates on `fleet_read_fn_` alone, as
+     `GET /api/v1/compliance/{id}` and MCP `get_policy_agent_statuses` do, builds
+     its rows and summary from the confined set through the shared builders, and
+     writes a fail-closed `compliance.agent_statuses.view` row
+     (`surface=rest-legacy`). The guard page gates on the list-read closure that
+     `GET /api/v1/guaranteed-state/rules/{rule_id}/status` and MCP
+     `get_guardian_rule_status` use; a confined caller gets a reduced page whose
+     device rows are those twins' rows, without the not-implemented rows (which
+     only a deployed Guard has). Each row also shows the device's hostname and
+     online or offline state from the server's device registry, which the twins
+     do not return; both cover in-scope devices only, and the page carries no
+     data about devices outside the caller's scope.
+     The 2026-11-02 entry is left as written; this entry supersedes its "still
+     open" sentence for these two surfaces.
+
+     What changed for a caller: an admission widening, not the closure of a
+     disclosure. A caller whose grant comes only through a management group was
+     refused 403 and now gets its own devices. Global grants and RBAC off read the
+     same body and page as before, except during an authorization-store outage,
+     which moves them from 403 (or, under RBAC off, a served read) to a retryable
+     503: on the compliance route when the RBAC or management-group store is
+     unavailable, on the guard page only when the RBAC store cannot be read. A
+     service-scoped token stays refused on both. Every other Guardian panel and
+     the compliance summary routes keep the global-only gate (#3238), and the
+     other MCP reads on a bare global gate listed on #4041 remain open, so this
+     entry does not establish that Guardian reads are scoped as a class.
+
+     The guard page stays a dashboard fragment with REST and MCP twins; the
+     legacy compliance route stays unversioned beside its v1 twin. Neither row of
+     `docs/presentation-core-split-delivery-matrix.md` changes status beyond
+     the gap note it carried. Wire reference:
+     `docs/user-manual/rest-api.md`; audit rows: `docs/user-manual/audit-log.md`;
+     upgrade note: `docs/user-manual/upgrading.md`.
+
+   - **2026-12-02 - policy fragment re-approve (`POST
+     /api/policy-fragments/{id}/reapprove`) is a legacy route only; its v1 REST
+     and MCP twins are owed and recorded as an exception.** The route replaces
+     the record of the `plugin.action` each of a fragment's instructions is
+     approved for, which policy evaluation compares at every dispatch (WP06 F4,
+     #8695). It is the recovery from `instruction_pair_mismatch` and
+     `snapshot_missing`, so a headless worker needs it; the routed invariant
+     is "REST and MCP, or a recorded ledger exception", and this entry is the
+     exception.
+     - **A dated exception, tracked by #4334.** The twins follow the
+       policy-family twin work in **#4334** (the v1 and MCP twins of the policy
+       and fragment routes; fragment create has neither today), so the
+       re-approve twin is built with its family rather than ahead of it. The
+       row `post.api-policy-fragments-param-reapprove` in
+       `scripts/ci/api-parity/compliance-policy.json` reads
+       `exception:#4334 revisit:2027-03-31`, pinned in
+       `STRICT_EXCEPTION_PINS`; it counts untwinned, which is why
+       `BASELINE_UNTWINNED` rose by one (195 to 196). The row is retired, and
+       the baseline lowered, when the twins land. What the twins carry over is
+       recorded on #4334 (issue comment 7359699929).
+     - **The exception relaxes no control.** The route requires
+       `Policy:Write` and authority over every instruction the fragment names,
+       is compare-and-set, writes an `attempted` audit row before the change
+       and refuses (`503`, `audit_unavailable`) when that row cannot be stored.
+       Wire reference: `docs/user-manual/rest-api.md` ("POST
+       /api/policy-fragments/{id}/reapprove"); operator procedure:
+       `docs/user-manual/policy-engine.md`; audit row:
+       `docs/user-manual/audit-log.md`.
+     - Raised by fjarvis in review of #9285 (review 6159980953). Recorded by
+       the change author; ADR-owner acceptance pending.
+   - **2026-12-08 - the per-device DEX performance and application-performance
+     reads are served on REST and MCP, and the rows `get.fragments-dex-device-perf`
+     and `get.fragments-dex-device-procperf` flip to twinned.** This is the next
+     change of the per-device read ladder (#2146), after the 2026-11-30 entry
+     above. The two rows move from `planned:#2146` to `twinned` (REST twins
+     `POST /api/v1/dex/devices/{id}/perf-live` and
+     `POST /api/v1/dex/devices/{id}/procperf-live`, MCP twins
+     `get_dex_device_perf_live` and `get_dex_device_procperf_live`). Their two
+     result-polling fragments, `get.fragments-dex-device-perf-result` and
+     `get.fragments-dex-device-procperf-result`, leave `exception:#5955` and
+     become `composed-of:` their run row, as `device/live/result` is: the twin
+     answers synchronously and returns the parsed rows, so there is no separate
+     poll to twin. The twin writes the fragment's own audit verbs
+     (`dex.device.perf.query`, `dex.device.procperf.query`) but not on the same
+     terms as the dashboard: it writes a fail-closed `requested` row before the
+     dispatch and a `failure` row for a refusal or an exception, and no
+     delivery row (`rendered`) for a served answer on REST; the MCP tools add
+     the generic `mcp.<tool>` success row. An auditor tells the twin from the
+     panel by `result`. The two strict exception pins for the result rows
+     are removed. `BASELINE_UNTWINNED` goes 196 to 194 and
+     `BASELINE_GENERIC_PLANNED` 68 to 66 (the two retired exceptions stay
+     untwinned, so only the two flipped rows move the first count). The 2026-10-22
+     entry's UI-only list of 23 exceptions becomes 21; the remaining 21 keep the
+     shared revisit date of the #5955 waiver, which this entry does not move
+     (that is the owner's decision). The rows' gate-parity check (check 6) now
+     evaluates both pairs for the first time and agrees with no allowlist entry:
+     the first REST gate is the scoped `GuaranteedState:Read` the MCP tool's
+     `confined` label names, and the second REST gate, the scoped
+     `Execution:Execute` check, is matched by the same call in the MCP handler.
+     `GATE_PARITY_NO_GATE_MAX` (16) and `GATE_PARITY_KNOWN_MISMATCHES_MAX` (7) do
+     not move.
+     - **Owner ruling 1 (2026-12-07, Dave): dispatch as the caller.** Both
+       reads dispatch the canned `echo`/`sql` query AS THE CALLER, so the
+       dispatch chokepoint also requires the global `Infrastructure:Read` that
+       pair is classified under (the dashboard cards dispatch as the server's
+       own system caller and do not).
+     - **Owner ruling 2 (2026-12-07, Dave): no service-scoped caller.** A
+       service-scoped token is refused outright (403, reason
+       `service_scoped_refused`, one failure audit row), as the cards refuse
+       it; the live-read service ceiling is not consulted and its kind table
+       gains no row. Both reads are audited before dispatch and fail closed.
+     - **Owner ruling 3 (2026-12-07, Dave): one change for both reads.** The
+       two routes and the two tools ship together on one registration shape, so
+       they cannot drift.
+     - **Owner ruling 4 (2026-12-07, Dave): no `window` parameter.** Perf is
+       the device's last 48 hourly rollups and procperf the fixed last 24
+       hours; neither takes a body or a query parameter.
+     - **Who can use the twins.** With RBAC on: the scoped
+       `GuaranteedState:Read` and `Execution:Execute` grants for the device and
+       the global `Infrastructure:Read` of the `echo`/`sql` pair. The seeded
+       `Administrator` and `ITServiceOwner` roles hold it; `Viewer` is
+       excluded and `Operator` is refused. Group-scope assignment accepts
+       `Operator` and `Viewer` only, so no group-confined principal passes the
+       twin (the dashboard panel, which dispatches as the system, is still
+       reachable by a group-scoped operator). With RBAC off the twins are
+       admin-only (the legacy branch passes a Read for any authenticated user
+       and requires the admin role for the Execute). "Twinned" in the ledger
+       therefore records reachability by a caller holding the global grant, not
+       parity of audience with the dashboard.
+     - **Supersedes a count.** The earlier statement that "all three
+       `kLiveRead` holders" refuse a new wait during shutdown is superseded:
+       there are now five holders (the REST live route, the MCP
+       `get_device_live` tool, the quarantine release wait, and the two DEX
+       reads, `perf-live` and `procperf-live`, on REST and MCP as one shared
+       flow each). All of them refuse or skip a new wait once draining.
+
+   - **2026-12-08 - the file search job routes (`POST /api/v1/file-search/jobs`,
+     `GET /api/v1/file-search/jobs/{id}` and `POST
+     /api/v1/file-search/jobs/{id}/cancel`) are REST only for now; their MCP
+     twins are owed and recorded as an exception.** The routes create, read and
+     cancel a fleet file search job. A creator who is an administrator runs the
+     job on that role; anyone else asks for an approval, a different person
+     approves it, and the creator spends it in the request that creates the job.
+     The routed invariant is "REST and MCP, or a recorded ledger exception", so
+     the absent tools are recorded rather than left implicit. The exception and
+     its revisit date were ruled for this change on 2026-12-08, and this entry
+     records that ruling.
+     - **A dated exception.** The three v1-keyed rows
+       `post.api-v1-file-search-jobs`, `get.api-v1-file-search-jobs-param` and
+       `post.api-v1-file-search-jobs-param-cancel` in
+       `scripts/ci/api-parity/executions.json` read
+       `exception:#8532 revisit:2027-01-31`, are pinned in
+       `STRICT_EXCEPTION_PINS`, and count untwinned, which is why
+       `BASELINE_UNTWINNED` rose by three (196 to 199). The gate's strict row
+       shape needs an issue number and no issue tracks these tools yet:
+       #8532 (the MCP `list_pending_approvals` continuation marker) is named only
+       to satisfy that shape and does not track them. The tracker is filed once
+       this change is on dev; the three rows, their three pins, the baseline
+       comment in `check-api-parity.py`, this entry and the parity ledger
+       paragraph then take its number in one docs-only change. The rows are
+       retired, and the baseline lowered, when the tools land. A tool reuses the same
+       `FileSearchJobRunner` entry points (`create`, `precheck`, `cancel` and
+       `view`), so the gate, the approval flow and the audit rows are specified
+       once, and it refuses an engine principal before it starts a job.
+     - **The exception relaxes no control.** Each route requires the global
+       `Execution:Execute` grant and refuses a service-scoped token and an engine
+       principal. The runner owns the administrator-or-approval rule and the
+       global `Forensics:Read` entitlement, and writes a `requested` audit row
+       before it stores a job, refusing the request when that row cannot be
+       stored. The parity ledger carries the matching paragraph
+       (`docs/api-parity-ledger.md`, "File search job routes with their MCP twins
+       owed"). Wire reference: `docs/user-manual/rest-api.md`; audit rows:
+       `docs/user-manual/audit-log.md`.
+     - Recorded by the change author; ADR-owner acceptance pending.
 
 ## Interim rules (until the named follow-ups ship)
 

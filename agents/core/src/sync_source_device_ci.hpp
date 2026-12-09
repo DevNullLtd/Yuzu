@@ -15,12 +15,15 @@
 /// protocol (the network-kindness the framework exists for). Only stable identity /
 /// firmware / fixed-hardware / OS-version facts are in the CI record.
 
+#include "bounded_collectors.hpp"
 #include "sync_scheduler.hpp"
 
 #include <yuzu/plugin.h> // YuzuPluginDescriptor (C ABI) — typedef, so include not fwd-decl
 
+#include <chrono>
 #include <cstddef>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -159,9 +162,10 @@ struct CiActionResult {
 /// The `volumes` outcome on a Windows host: `unavailable` with `agent:windows_volumes_unbounded` and
 /// no capture. The Windows `volumes` leg issues synchronous `DeviceIoControl` calls with no
 /// deadline (disk_actions_win.cpp, "BOUNDING"), and the sync thread is joined on reconnect and on
-/// shutdown, so one wedged drive would stop the agent from reconnecting. Until those calls have a
-/// bound the daily record reports the section instead of running it; the operator-triggered
-/// `volumes` dispatch is unchanged.
+/// shutdown. A worker bounds the WAIT, not the call: a wedged `DeviceIoControl` would hold
+/// `disk_actions` busy for the life of the process and make every stop a hard exit. Until those
+/// calls have a bound the daily record reports the section instead of running it; the
+/// operator-triggered `volumes` dispatch still runs the leg.
 YUZU_EXPORT CiActionResult windows_volumes_deferred_result();
 
 /// Replace every entry of a comma-separated mount-point list that sits under a user profile
@@ -274,6 +278,10 @@ YUZU_EXPORT std::string device_ci_canonical_blob_v2(const CiRecord& rec,
 /// its stable `"unknown"` serial persists. Pure/deterministic — unit-tested.
 YUZU_EXPORT bool core_identity_unavailable(const CiRecord& rec);
 
+/// The limit of one device_ci section action (chassis, baseboard, swap, machine_id, volumes,
+/// partitions, topology). The 15 required actions have none.
+inline constexpr std::chrono::seconds kDeviceCiSectionLimit{60};
+
 /// Build the `device_ci` SyncSource. The first four arguments are loaded plugin descriptors; if
 /// ANY is null (not built/loaded — e.g. `build_agent=false`) the source's collect returns
 /// `std::nullopt` and the scheduler no-ops it (a partial CI record is never synced). The fifth,
@@ -282,12 +290,20 @@ YUZU_EXPORT bool core_identity_unavailable(const CiRecord& rec);
 ///
 /// The agent always emits the v2 record: there is no capability negotiation or fallback flag. A
 /// host that cannot produce a section reports a typed section status instead, so the 22 base
-/// fields always land. The 15 original actions keep abort-on-failure; the seven section actions
-/// added with v2 never abort the cycle.
+/// fields land whenever every action answers. The 15 original actions keep abort-on-failure and run on the sync thread;
+/// the seven section actions added with v2 each run on a detached worker under
+/// kDeviceCiSectionLimit through `workers`, the agent-lifetime CollectorWorkers the
+/// installed_software source shares (one single-flight flag per plugin). A section whose action
+/// answers with a failure keeps its typed status; a section whose worker timed out, found its
+/// plugin busy or could not start skips the cycle (`collect` returns `std::nullopt`), because the
+/// server replaces a device's stored values with what a report says. `runner`, when set, replaces
+/// the real bounded call (a test seam; production passes none).
 YUZU_EXPORT SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
                                              const YuzuPluginDescriptor* device_identity,
                                              const YuzuPluginDescriptor* os_info,
                                              const YuzuPluginDescriptor* network_config,
-                                             const YuzuPluginDescriptor* disk_actions);
+                                             const YuzuPluginDescriptor* disk_actions,
+                                             std::shared_ptr<CollectorWorkers> workers,
+                                             CollectorRunner runner = {});
 
 } // namespace yuzu::agent

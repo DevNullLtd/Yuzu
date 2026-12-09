@@ -698,6 +698,26 @@ jobs:
           if (!$svc) { Write-Error "FAIL: service not registered"; exit 1 }
           Write-Host "PASS: service registered (Status: $($svc.Status))"
 
+      - name: Verify the user-session helper and its task
+        shell: pwsh
+        run: |
+          # The user-session bridge (docs/user-session-bridge.md): an action that must run in a
+          # signed-in user's session is sent to yuzu-session-helper.exe, which the scheduled task
+          # YuzuSessionHelper starts in that user's session. The installer ignores [Run] exit codes
+          # (yuzu-agent.iss), so a failed `--register-session-task` is silent at install and the
+          # agent would only answer status|not_reachable at run time; this is the regression net.
+          # The task has no triggers: nothing starts the helper except the agent's own request.
+          $helper = "${env:ProgramFiles}\Yuzu\bin\yuzu-session-helper.exe"
+          if (!(Test-Path $helper)) { Write-Error "FAIL: yuzu-session-helper.exe not installed"; exit 1 }
+          $task = Get-ScheduledTask -TaskName YuzuSessionHelper -ErrorAction SilentlyContinue
+          if (!$task) { Write-Error "FAIL: scheduled task YuzuSessionHelper not registered"; exit 1 }
+          # `@($null).Count` is 1, so drop the null a task with no triggers reports.
+          $triggers = @($task.Triggers | Where-Object { $_ })
+          if ($triggers.Count -ne 0) { Write-Error "FAIL: YuzuSessionHelper has $($triggers.Count) trigger(s), expected none"; exit 1 }
+          $action = @($task.Actions)[0].Execute
+          if ($action -notlike "*yuzu-session-helper.exe*") { Write-Error "FAIL: YuzuSessionHelper runs '$action'"; exit 1 }
+          Write-Host "PASS: helper installed and task registered with no triggers ($action)"
+
       - name: Verify service binPath carries its arguments
         shell: pwsh
         run: |

@@ -34,6 +34,9 @@ __declspec(allocate(".CRT$XCB")) [[maybe_unused]] static void(__cdecl* p_diag_in
 #include <csignal>
 #ifdef _WIN32
 #include <win_sc_handle.hpp> // shared yuzu::win SC_HANDLE RAII owner (#1822)
+#include <win_str.hpp>       // yuzu::win::from_wide (the session task's helper path)
+#include "session_bridge_win_rules.hpp" // service_sid
+#include "win_session_task.hpp"         // register_session_task / unregister_session_task
 #else
 #include <fcntl.h>  // O_CLOEXEC / O_NONBLOCK / FD_CLOEXEC on the shutdown self-pipe
 #include <unistd.h>
@@ -526,6 +529,13 @@ int main(int argc, char* argv[]) {
                    "plugin refuses those and reports why.")
         ->envname("YUZU_AGENT_CONTAINER_RUNTIME_ENDPOINT");
 
+    app.add_flag("--allow-loopback-destinations", cfg.allow_loopback_destinations,
+                 "Let the caller-named network sinks (netprobe icmp/tcp, network_actions.ping, "
+                 "wol.check, content_dist.stage, discovery.scan_subnet) reach a loopback address. "
+                 "Default off. Never opens link-local, cloud-metadata, unspecified, multicast or "
+                 "reserved addresses.")
+        ->envname("YUZU_AGENT_ALLOW_LOOPBACK_DESTINATIONS");
+
     app.add_flag("--dex-disable", cfg.dex_disable,
                  "Disable the Guardian DEX crash recorder (collect no process-crash "
                  "telemetry). Deploy-time opt-out; not a server-side runtime toggle.")
@@ -573,7 +583,9 @@ int main(int argc, char* argv[]) {
 
     app.add_option("--spark-registry-path-verify-interval",
                    cfg.spark_registry_path_verify_interval_s,
-                   "Windows only (accepted and ignored elsewhere): how often, in seconds, the "
+                   "Windows only (accepted and ignored elsewhere; the Registry spark is not "
+                   "enabled in any shipped agent today: no Registry spark watch is armed, so "
+                   "this setting currently changes nothing): how often, in seconds, the "
                    "Registry spark checks each watched key for a parent that was renamed "
                    "away (otherwise the watch stays healthy and silent). 0 (default) = OFF. "
                    "Each check re-opens the key by path, duplicates the held handle and reads "
@@ -589,8 +601,19 @@ int main(int argc, char* argv[]) {
                    "establishment, re-arm and retry of a non-root Target watch whose first "
                    "name read succeeds also opens the key a second time to confirm its name "
                    "(derived, not measured: one more event, four with Handle Manipulation "
-                   "on); with it off there is no second open. Leave it at 0 where SACLs "
-                   "audit object access. 1..4 is raised to 5; maximum 86400. Boot-time "
+                   "on); with it off there is no second open. A positive value also arms "
+                   "the ancestor event chain (not for HKCR watches or root keys): a "
+                   "name-only change notification on each ancestor of the path that can "
+                   "be opened and registered, so a rename away and back CAN be noticed "
+                   "through those ancestors (a partial chain and a spent wait are not "
+                   "covered; see guaranteed-state.md); it adds up to K-1 opens (K path "
+                   "components) at every establishment, re-arm, retry, event verification "
+                   "and fire of the watched key, and at the periodic check of an "
+                   "Ancestor-mode or partial-chain watch, up to one event verification "
+                   "per watch per 5 seconds whatever the interval; its Security-log cost "
+                   "on audited keys is not measured; there is no switch for the chain "
+                   "alone (0 turns it off with the check). Leave it at 0 "
+                   "where SACLs audit object access. 1..4 is raised to 5; maximum 86400. Boot-time "
                    "only; rollback is to unset it or set 0 and restart (nothing persists). "
                    "Env: YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL.")
         ->default_val(0)
@@ -618,6 +641,16 @@ int main(int argc, char* argv[]) {
     bool service_mode = false;
     app.add_flag("--install-service", install_service, "Install as Windows service and exit");
     app.add_flag("--remove-service", remove_service, "Remove Windows service and exit");
+    // The scheduled task the agent starts in a signed-in user's session to run the user-session
+    // helper (yuzu-session-helper.exe, next to this program). The installer runs these beside
+    // --install-service / --remove-service.
+    bool register_session_task = false;
+    bool unregister_session_task = false;
+    app.add_flag("--register-session-task", register_session_task,
+                 "Register the scheduled task that starts the user-session helper (Windows) and "
+                 "exit");
+    app.add_flag("--unregister-session-task", unregister_session_task,
+                 "Remove the user-session helper's scheduled task (Windows) and exit");
     // Internal marker set by --install-service on the service binPath (and by the
     // installer) so the process knows to run under the SCM instead of as a console
     // program. Hidden from --help via the empty group; not meant for interactive use.
@@ -687,6 +720,54 @@ int main(int argc, char* argv[]) {
     }
 
 #ifdef _WIN32
+    if (register_session_task || unregister_session_task) {
+        namespace session_task = yuzu::agent::win;
+        if (register_session_task && unregister_session_task) {
+            std::cerr << "--register-session-task and --unregister-session-task cannot be used "
+                         "together\n";
+            return EXIT_FAILURE;
+        }
+        session_task::SessionTaskResult result;
+        if (register_session_task) {
+            wchar_t exe_path[MAX_PATH];
+            const DWORD exe_path_len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+            if (exe_path_len == 0 || exe_path_len == MAX_PATH) {
+                std::cerr << "Failed to resolve the agent's own executable path\n";
+                return EXIT_FAILURE;
+            }
+            const std::filesystem::path helper =
+                std::filesystem::path{exe_path}.parent_path() / L"yuzu-session-helper.exe";
+            std::error_code ec;
+            if (!std::filesystem::exists(helper, ec)) {
+                std::cerr << "yuzu-session-helper.exe not found next to the agent\n";
+                return EXIT_FAILURE;
+            }
+            const std::string sid = yuzu::agent::service_sid(
+                yuzu::win::from_wide(yuzu::agent::win::kServiceName));
+            if (sid.empty()) {
+                std::cerr << "Failed to derive the service's security identifier\n";
+                return EXIT_FAILURE;
+            }
+            result = session_task::register_session_task(
+                yuzu::win::from_wide(helper.c_str()), sid,
+                session_task::kSessionTaskRegisterDeadline);
+        } else {
+            result = session_task::unregister_session_task(
+                session_task::kSessionTaskRegisterDeadline);
+        }
+        if (result.status == yuzu::agent::BoundedStatus::Completed && result.hresult >= 0) {
+            std::cout << (register_session_task ? "Session helper task registered\n"
+                                                : "Session helper task removed\n");
+            return EXIT_SUCCESS;
+        }
+        std::cerr << "Failed to " << (register_session_task ? "register" : "remove")
+                  << " the session helper task ("
+                  << (result.status == yuzu::agent::BoundedStatus::Completed
+                          ? std::format("hresult 0x{:08x}", static_cast<std::uint32_t>(result.hresult))
+                          : std::string{yuzu::agent::bounded_cause(result.status)})
+                  << ")\n";
+        return EXIT_FAILURE;
+    }
     if (install_service || remove_service) {
         yuzu::win::ScHandle scm;
         scm.reset(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS));
@@ -897,6 +978,10 @@ int main(int argc, char* argv[]) {
     // SLE (ADR-0024 D11): echo the effective user_ref mode ONCE at startup — the
     // per-agent HMAC key (k_agent) is NEVER logged (roadmap R16), only the mode.
     spdlog::info("software_licensing user_ref mode: {}", cfg.license_scan_user_ref);
+    spdlog::info("outbound destination guard: loopback destinations {}",
+                 cfg.allow_loopback_destinations
+                     ? "allowed (operator opt-in)"
+                     : "refused (start the agent with --allow-loopback-destinations to allow)");
 #ifdef __linux__
     // virtualization.runtime_posture: record the opt-in ONCE at startup, never the path and no I/O
     // (the plugin validates the value and reports a refusal on its own endpoint row).

@@ -116,7 +116,12 @@ private:
     // confined and audited). Same shape/ordering/throw-safety contract as
     // GuardianRoutes::deny_service_scoped_ (JSON A4 body even though the
     // caller is an HTMX fragment route — that's the established precedent
-    // for this route class, not a fragment-specific shape).
+    // for this route class, not a fragment-specific shape). Since #4041 it
+    // also fronts the legacy REST route `GET /api/compliance/{policy_id}`,
+    // whose caller must first clear `refuse_unsafe_policy_id_a4`: the
+    // denial detail carries the decoded `req.path`, so the id must already
+    // be audit-safe when this runs. The detail still says "dashboard
+    // fragment" on that route (docs/user-manual/audit-log.md says so).
     [[nodiscard]] bool deny_service_scoped_(const httplib::Request& req,
                                             httplib::Response& res) const;
 

@@ -87,6 +87,7 @@ class SoftwareInventoryStore;
 // the .cpp includes engine_principal_store.hpp.
 class EnginePrincipalStore;
 class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
+class CollectionSettingsOrphanOwner; // #7274, borrowed (reaps a deleted group's collection settings)
 // Periodic Access Reviews (SOC 2 CC6.2). AccessReviewStore is the campaign
 // persistence (open/attest/close); DirectorySync is optional read-model
 // enrichment (user email best-effort). Both forward-declared (pointer-only in
@@ -343,7 +344,6 @@ public:
     using AuditFn = std::function<bool(const httplib::Request&, const std::string& action,
                                        const std::string& result, const std::string& target_type,
                                        const std::string& target_id, const std::string& detail)>;
-    using ServiceGroupFn = std::function<void(const std::string& service_value)>;
     using TagPushFn = std::function<void(const std::string& agent_id, const std::string& key)>;
     /// Guardian rule push fan-out (contract step 3 / G12): resolve the scope →
     /// in-scope agents, build the GuaranteedStatePush from the store, and deliver via
@@ -509,7 +509,7 @@ public:
         QuarantineStore* quarantine_store, ResponseStore* response_store,
         InstructionStore* instruction_store, ExecutionTracker* execution_tracker,
         ScheduleEngine* schedule_engine, ApprovalManager* approval_manager, TagStore* tag_store,
-        AuditStore* audit_store, ServiceGroupFn service_group_fn = {}, TagPushFn tag_push_fn = {},
+        AuditStore* audit_store, TagPushFn tag_push_fn = {},
         InventoryStore* inventory_store = nullptr, ProductPackStore* product_pack_store = nullptr,
         SoftwareDeploymentStore* sw_deploy_store = nullptr,
         DeviceTokenStore* device_token_store = nullptr, LicenseStore* license_store = nullptr,
@@ -667,7 +667,7 @@ public:
         QuarantineStore* quarantine_store, ResponseStore* response_store,
         InstructionStore* instruction_store, ExecutionTracker* execution_tracker,
         ScheduleEngine* schedule_engine, ApprovalManager* approval_manager, TagStore* tag_store,
-        AuditStore* audit_store, ServiceGroupFn service_group_fn = {}, TagPushFn tag_push_fn = {},
+        AuditStore* audit_store, TagPushFn tag_push_fn = {},
         InventoryStore* inventory_store = nullptr, ProductPackStore* product_pack_store = nullptr,
         SoftwareDeploymentStore* sw_deploy_store = nullptr,
         DeviceTokenStore* device_token_store = nullptr, LicenseStore* license_store = nullptr,
@@ -763,6 +763,14 @@ public:
     /// answer 503, never a fleet-grants-only list.
     void set_access_review_grant_owner(const AccessReviewGrantOwner* owner) {
         access_review_grant_owner_ = owner;
+    }
+
+    /// #7274 - the cross-store owner that reaps a deleted management group's collection settings
+    /// and history. The group-delete route calls its post-delete pass AFTER the audit rows, only
+    /// for a delete confirmed committed. Borrowed; MUST outlive this object and be set BEFORE
+    /// `register_routes()`. Unset (nullptr) = no reap on this surface; the next restart reaps.
+    void set_collection_settings_orphan_owner(CollectionSettingsOrphanOwner* owner) {
+        collection_settings_orphan_owner_ = owner;
     }
 
     /// PR 4.3 — see `UserExistsFn`'s doc comment above. MUST be called
@@ -928,7 +936,8 @@ public:
 
     /// True while the server is draining or stopping (`ServerImpl::draining_` or
     /// `stop_requested_`, the same predicate MCP's `set_draining_fn` reads). The per-device live
-    /// read and the quarantine release-confirm wait refuse a NEW wait while it holds: a live read
+    /// read, the quarantine release-confirm wait and the two DEX reads (perf-live, procperf-live)
+    /// refuse a NEW wait while it holds: a live read
     /// holds an HTTP worker for up to the poll budget, and the shutdown drain waits only for the
     /// reads it counted. Unset (tests, a deployment with no drain) = never draining. MUST be
     /// called BEFORE `register_routes()` (captured by value).
@@ -949,6 +958,7 @@ private:
     std::function<bool()> draining_fn_; // see set_draining_fn
     EnginePrincipalStore* engine_principal_store_{nullptr};
     const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
+    CollectionSettingsOrphanOwner* collection_settings_orphan_owner_{nullptr}; // #7274, borrowed
     UserExistsFn user_exists_fn_;
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990 - see set_forensics_plugin_set
     ForensicsVisibilityFn forensics_visibility_fn_;         // #4990 - see set_forensics_visibility_fn

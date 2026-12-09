@@ -23,6 +23,10 @@ Required statements (each is one requirement id below):
     workflow routes, REST v1 and MCP, and is built with every dependency it needs
     (auth routes, metrics; it deliberately holds NO RBAC or management-group store, so a definitive
     global denial performs no group lookup: there is no scoped Forensics read tier);
+  * the file search job tick, which has no request, asks the stored-principal resolver with the
+    RBAC store and the metrics registry, and reads stored rows only through read_slice_chunks with
+    the plugin set and the resolver's own answer; the legacy-admin read is one fail-closed lambda
+    shared with the administrator check, answered through the shared creator-admin helper;
   * the withheld-read counter family is pre-seeded (seed_forensics_tier_metrics);
   * the drawer's Response:Read probe is the QUIET draw-time fleet-read probe, and the drawer's
     audit row is persisted through a real audit sink;
@@ -222,6 +226,47 @@ REQUIRED: list[tuple[str, str, str]] = [
     ("materializer",
      r"(?P<k>result_set_members\(\*response_store_," + _FP + r",p\))",
      "the result-set materializer must read through result_set_members with the plugin set"),
+    ("file-search-job-admin-read",
+     r"(?P<k>const auto creator_is_admin=\[this\]\(const std::string&username\)->"
+     r"yuzu::server::ArmingResult\{"
+     r"return yuzu::server::stored_creator_is_admin\(username,stored_user_read\(\),"
+     r"std::unexpected\(std::string\(\"auth store not wired\"\)\)\);\};)",
+     "the file search job tick must read the creator's CURRENT legacy admin role fresh, through the "
+     "one shared creator-admin helper (an unwired auth store is unavailable, never a definite "
+     "answer), in one lambda shared by the visibility and the administrator checks"),
+    ("stored-user-read",
+     r"(?P<k>yuzu::server::StoredUserRead stored_user_read\(\)\{if\(!auth_db_\)return\{\};"
+     r"return\[this\]\(const std::string&username\)\{return auth_db_->get_user\(username\);\};\})",
+     "the ONE auth-store read of a stored username: the arming check, the dispatch caller derivation "
+     "and the file search job tick all read the user through it (an unwired store is an empty "
+     "function, never a stub user)"),
+    ("file-search-job-visibility",
+     r"FileSearchJobRunner::Deps\{.{0,900}?(?P<k>\.forensics_for=\[this,creator_is_admin\]"
+     r"\(const std::string&username\)\{"
+     r"return yuzu::server::resolve_forensics_visible_stored\(rbac_store_\.get\(\),&metrics_,username,"
+     r"\[&creator_is_admin,&username\]\{return creator_is_admin\(username\);\}\);\})",
+     "the file search job tick must ask the stored-principal resolver for the job's creator, with "
+     "the RBAC store, the metrics registry and the creator's CURRENT legacy admin role"),
+    ("file-search-job-audit",
+     r"FileSearchJobRunner::Deps\{.{0,6000}?\.audit=\[this\]\(const AuditEvent&ev\)\{"
+     r"(?P<k>const bool persisted=audit_store_&&audit_store_->log\(ev\);)",
+     "the audit sink of the file search job runner's rows (create, end, and the tick's "
+     "response.forensics.read) must persist through the audit store, and report whether it did "
+     "(an unwired sink or a literal true would leave a compliance row unwritten and unseen)"),
+    ("file-search-job-approval-covers",
+     r"FileSearchJobRunner::Deps\{.{0,8000}?\.approval_covers=\[this\]\(const std::string&approval_id,"
+     r"const std::string&creator,const std::string&subject\)\{"
+     r"(?P<k>auto covered=yuzu::server::file_search_job_approval_covers\(approval_manager_\.get\(\),"
+     r"approval_id,creator,subject\);)",
+     "the file search job's approval cover must ask the production adapter with the server's own "
+     "approval manager, the ticket id, the creator and the subject (an unwired manager reads as "
+     "unavailable and holds the job; a literal true would run a job whose approval has ended)"),
+    ("file-search-job-read",
+     r"FileSearchJobRunner::Deps\{.{0,2000}?\.read_chunks=\[this\].{0,300}?"
+     r"(?P<k>return yuzu::server::read_slice_chunks\(\*response_store_," + _FP +
+     r",execution_id,agent_id,visible\);)",
+     "the file search job's stored-answer read must be read_slice_chunks with the plugin set and "
+     "the resolver's answer (never a stub or a literal visibility)"),
 ]
 
 # Lifetime orderings. Each row's key statement must appear BEFORE its anchor in the file; the
@@ -303,6 +348,8 @@ FORBIDDEN: list[tuple[str, str, str]] = [
 # some other way (for example a new Deps member of another type), nor a SQL arm that names the agent
 # column through a different variable; the unit tests assert the behavior (a group-scoped grant and
 # an unsupported subset both read no Forensics row) and review covers the rest.
+# The stored-principal resolver lives in its own header because it must hold the RBAC store; the
+# session resolver's two files stay store-free. Its header is pinned to one global proof.
 FORBIDDEN_TIER_TOKENS: dict[str, list[tuple[str, str, str]]] = {
     "forensics_visibility.cpp": [
         ("resolver-no-scoped-lookup", r"visible_agents_for_permission",
@@ -316,6 +363,14 @@ FORBIDDEN_TIER_TOKENS: dict[str, list[tuple[str, str, str]]] = {
         ("resolver-deps-no-stores", r"mgmt_store|ManagementGroupStore|rbac_store|RbacStore|"
          r"ScopeReadFailed|scope_read_failed",
          "ForensicsVisibilityDeps must not hold a store, and the reason set has no scope_read_failed"),
+    ],
+    "forensics_visibility_stored.hpp": [
+        ("stored-resolver-no-scoped-lookup",
+         r"visible_agents_for_permission|check_scoped_permission|holds_permission_via_any_group",
+         "the stored-principal resolver makes one global proof and never a scoped lookup "
+         "(no scoped Forensics read tier)"),
+        ("stored-resolver-no-mgmt-store-token", r"mgmt_store|ManagementGroupStore|management_group_store",
+         "the stored-principal resolver must not reference a management-group store"),
     ],
     "response_tier_filter.hpp": [
         ("filter-no-exempt-agents", r"exempt_agents",
@@ -501,20 +556,30 @@ PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
          r"if\(tracker\)tracker->note_unrecorded_dispatch\(\);return;\}", 1,
          "a write after the loop's first failure is skipped AND counted as a degrade"),
         ("prov-latch-short-budget",
-         r"latch\?tracker->record_command_dispatch\(command_id,plugin,execution_id,latch->lease_timeout\(\)\)"
-         r":tracker->record_command_dispatch\(command_id,plugin,execution_id\)", 1,
+         r"latch\?tracker->record_command_dispatch\(command_id,plugin,action,execution_id,"
+         r"latch->lease_timeout\(\),owner_key,&owner_conflict\)"
+         r":tracker->record_command_dispatch\(command_id,plugin,action,execution_id,"
+         r"std::nullopt,owner_key,&owner_conflict\)", 1,
          "a latched write uses the short fan-out lease budget; an unlatched one the ordinary budget"),
-        ("prov-latch-trips-on-failure", r"if\(!recorded\)\{if\(latch\)latch->trip\(\);", 1,
-         "the first failed write of a latched loop trips the latch"),
+        # An owner-conflict refusal is not a store outage (#9163): it neither trips the latch nor
+        # counts as a degrade, so both sit inside `if(!owner_conflict)`.
+        ("prov-latch-trips-on-failure",
+         r"bool owner_conflict=false;.{0,700}?if\(!recorded\)\{if\(!owner_conflict\)\{if\(latch\)latch->trip\(\);"
+         r"metrics_\.counter\(\"yuzu_exec_correlation_write_degrade_total\"\)\.increment\(\);\}", 1,
+         "the first failed write of a latched loop trips the latch and is counted, an owner-conflict "
+         "refusal does neither"),
     ],
     "server.cpp": [
         ("prov-chokepoint-records-once", r"agent_service_\.record_command_dispatch\(", 1,
          "the dispatch record is written at exactly one place: build_classified_command"),
         ("prov-record-after-finalize",
-         r"if\(!finalized\)\{.{0,1500}?\}agent_service_\.record_command_dispatch\(command_id,"
-         r"finalized->wire\(\)\.plugin\(\),execution_id,record_latch\);return\*finalized;", 1,
+         r"if\(!finalized\)\{.{0,4500}?\}agent_service_\.record_command_dispatch\(command_id,"
+         r"finalized->wire\(\)\.plugin\(\),finalized->wire\(\)\.action\(\),execution_id,record_latch,"
+         r"caller\.record_owner\);"
+         r"return std::move\(\*finalized\);", 1,
          "the record is written after classification, authorization and the kill switch (a denied "
-         "dispatch records nothing), with the wire plugin, just before the command is handed back"),
+         "dispatch records nothing), with the wire plugin, the wire action and the caller's record "
+         "owner (#9163), just before the command is handed back"),
         ("prov-latch-param-defaults-null",
          r"\bDispatchRecordLatch\*record_latch=nullptr\)", 1,
          "the builder's latch parameter defaults to null: every caller that does not name a latch "
@@ -563,6 +628,24 @@ PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
          "the dispatch record carries the plugin (migration 6)"),
         ("prov-plugin-immutable", r"plugin=EXCLUDED\.plugin", 0,
          "the first writer's plugin wins: a later write must not relabel a recorded command"),
+        # The DO UPDATE SET list (up to its guard WHERE, or the end of the statement) must never name
+        # owner_key: the owner is first-writer-wins by omission, exactly like the plugin and the
+        # action, and a SET of it would let a later dispatch take over a recorded id (#9163). The
+        # window stops at the guard's WHERE and at the parameter vector that follows the SQL, so
+        # neither the guard's own owner_key comparisons nor the bound owner_key argument count.
+        ("prov-owner-immutable", r"DO UPDATE SET(?:(?!WHERE|std::vector)[^;])*owner_key", 0,
+         "the first writer's owner wins: a later write must not reassign a recorded command's owner"),
+        # The conflict guard itself (#9163): the upsert's DO UPDATE carries a WHERE that refuses the
+        # update when the stored and incoming owners are both non-empty and different, and RETURNING
+        # is how the caller tells a refused write from a written one. Without the WHERE a later
+        # dispatch silently refreshes `created_at`/`execution_id` of another operator's record.
+        ("prov-owner-conflict-guard",
+         r"ON CONFLICT\(command_id\)DO UPDATE SET(?:(?!std::vector)[^;])*"
+         r"WHERE execution_tracker\.command_execution\.owner_key=''(?:(?!std::vector)[^;])*"
+         r"OR EXCLUDED\.owner_key=''(?:(?!std::vector)[^;])*"
+         r"OR execution_tracker\.command_execution\.owner_key=EXCLUDED\.owner_key"
+         r"(?:(?!std::vector)[^;])*RETURNING 1", 1,
+         "the dispatch-record upsert must keep its owner-conflict WHERE guard (and RETURNING)"),
         ("prov-tracker-scrub-by-recorded-plugin", r"split_part\(command_id", 0,
          "the tracker's Forensics execution lookup uses the recorded plugin, not the id's prefix"),
     ],

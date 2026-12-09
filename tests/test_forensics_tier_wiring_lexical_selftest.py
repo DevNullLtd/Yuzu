@@ -50,7 +50,12 @@ def main() -> int:
     t = g.canonical(raw)
 
     expect(g.problems_canonical(t) == [], "the real server.cpp must pass the gate")
-    expect(len(g.REQUIRED) >= 39, "the required-statement list must not shrink silently")
+    expect(len(g.REQUIRED) >= 42, "the required-statement list must not shrink silently")
+    # The sessionless consumer's three statements are named here, so no row can be dropped.
+    expect({"file-search-job-admin-read", "stored-user-read", "file-search-job-visibility",
+            "file-search-job-audit", "file-search-job-approval-covers",
+            "file-search-job-read"} <= {r[0] for r in g.REQUIRED},
+           "the file search job tick's admin read, visibility and read bindings must stay required")
 
     # Delete each required statement's key text.
     for rid, pat, _why in g.REQUIRED:
@@ -250,6 +255,10 @@ def main() -> int:
         "resolver-no-mgmt-store-token": ("forensics_visibility.cpp", "if (!deps.mgmt_store) return x;"),
         "resolver-no-rbac-store-token": ("forensics_visibility.cpp", "if (!deps.rbac_store) return x;"),
         "resolver-deps-no-stores": ("forensics_visibility.hpp", "const RbacStore* rbac_store{nullptr};"),
+        "stored-resolver-no-scoped-lookup": ("forensics_visibility_stored.hpp",
+                                             "auto v = rbac->visible_agents_for_permission(u, s, op, m);"),
+        "stored-resolver-no-mgmt-store-token": ("forensics_visibility_stored.hpp",
+                                                "if (!mgmt_store) return x;"),
         "filter-no-exempt-agents": ("response_tier_filter.hpp", "std::vector<std::string> exempt_agents_;"),
         "store-no-exempt-agents": ("response_store.cpp", "const auto& e = tier.exempt_agents();"),
     }
@@ -288,13 +297,16 @@ def main() -> int:
                                           "(void)audit_registry_frame(agent_id, resp, plugin);"),
         "prov-live-output-by-resolved-plugin": ("agent_service_impl.cpp",
                                                 "publish_output_rows(agent_id, plugin, resp.output());"),
-        "prov-chokepoint-records-once": ("server.cpp", "agent_service_.record_command_dispatch(c, p, e);"),
+        "prov-chokepoint-records-once": ("server.cpp", "agent_service_.record_command_dispatch(c, p, a, e);"),
         "prov-finalize-one-caller": ("server.cpp",
                                     "auto f2 = yuzu::server::detail::finalize_classified_command(c, d);"),
         "prov-classified-command-mentions": ("server.cpp", "void zz(const detail::ClassifiedCommand& c);"),
         "prov-classified-command-no-construction": ("server.cpp", "detail::ClassifiedCommand zz{x};"),
         "prov-no-old-record-api": ("server.cpp", "agent_service_.record_execution_id(c, e);"),
         "prov-plugin-immutable": ("execution_tracker.cpp", 'const char* kSql = "SET plugin = EXCLUDED.plugin";'),
+        "prov-owner-immutable": ("execution_tracker.cpp",
+                                 'const char* kSql = "ON CONFLICT (command_id) DO UPDATE SET '
+                                 'owner_key = EXCLUDED.owner_key";'),
         "prov-tracker-scrub-by-recorded-plugin": ("execution_tracker.cpp",
                                                   'const char* kSql = "split_part(command_id, 1)";'),
     }
@@ -305,6 +317,18 @@ def main() -> int:
         else:
             s2[fname] = s2[fname] + "\n" + extra + "\n"
         expect(rid in ids(g.provenance_problems(a2, s2)), f"{rid}: a violating spelling was NOT detected")
+    # #9163: the owner-conflict guard is a REQUIRED text, not an absent one: removing the WHERE (or
+    # the RETURNING that reports a refusal) must be seen.
+    et = psources["execution_tracker.cpp"]
+    guard = ('"WHERE execution_tracker.command_execution.owner_key = \'\' OR EXCLUDED.owner_key = \'\' "\n'
+             '        "OR execution_tracker.command_execution.owner_key = EXCLUDED.owner_key "\n')
+    expect(guard in et, "selftest anchor moved: the record_command_dispatch owner-conflict WHERE")
+    for label, mutated in (("the WHERE guard removed", et.replace(guard, "", 1)),
+                           ("the RETURNING removed", et.replace('"RETURNING 1",\n        std::vector<std::string>{command_id, plugin',
+                                                                '"",\n        std::vector<std::string>{command_id, plugin', 1))):
+        expect(mutated != et, f"selftest anchor moved for: {label}")
+        expect("prov-owner-conflict-guard" in ids(g.provenance_problems(asrc, {**psources, "execution_tracker.cpp": mutated})),
+               f"prov-owner-conflict-guard: {label} was NOT detected")
     # The tree-wide absence pins: the real tree is clean, and a use in ANY production file is seen.
     expect(g.provenance_tree_problems(tree) == [], "the real tree must satisfy the tree-wide provenance pins")
     expect("agent_service_impl.hpp" in tree, "selftest anchor moved: the seam's declaring header")
@@ -353,6 +377,20 @@ def main() -> int:
             sc["server.cpp"] = broken
             expect("prov-record-after-finalize" in ids(g.provenance_problems(asrc, sc)),
                    "recording the caller's raw plugin string instead of the wire plugin was NOT detected")
+            # The third argument must be the wire action: an empty string, a raw caller value or a
+            # dropped argument position each fail the same pin.
+            for repl, what in (
+                ("std::string(),", "an empty action"),
+                ("action,", "the caller's raw action string"),
+                ("", "a dropped action argument"),
+            ):
+                broken = psources["server.cpp"].replace(
+                    "finalized->wire().action(),", repl, 1)
+                expect(broken != psources["server.cpp"], "the action mutation must change the source")
+                sc = dict(psources)
+                sc["server.cpp"] = broken
+                expect("prov-record-after-finalize" in ids(g.provenance_problems(asrc, sc)),
+                       f"recording {what} instead of the wire action was NOT detected")
     # #4990: the dispatch-record latch pins. Each is a mutation of the REAL source (a regex
     # substitution that must match, so a moved statement fails the selftest instead of passing
     # vacuously), and the pin named must go red on it.
@@ -377,8 +415,14 @@ def main() -> int:
          r"DispatchRecordLatch\* record_latch = nullptr\)", "DispatchRecordLatch* record_latch)",
          "the builder's latch parameter loses its null default"),
         ("prov-record-after-finalize", "server.cpp",
-         r"execution_id, record_latch\);", "execution_id);",
+         r"execution_id,\s*record_latch,\s*caller\.record_owner\);", "execution_id);",
          "the chokepoint stops handing the latch to the record write"),
+        ("prov-record-after-finalize", "server.cpp",
+         r"record_latch,\s*caller\.record_owner\);", "record_latch);",
+         "the chokepoint stops handing the caller's record owner to the record write (#9163)"),
+        ("prov-record-after-finalize", "server.cpp",
+         r"record_latch,\s*caller\.record_owner\);", "record_latch, std::string{});",
+         "the chokepoint records an empty owner whatever the caller carries (#9163)"),
         ("prov-latch-skip-after-trip", "agent_service_impl.cpp",
          r"if \(latch && latch->tripped\(\)\)", "if (false && latch && latch->tripped())",
          "a tripped latch no longer skips the later writes"),
@@ -388,6 +432,9 @@ def main() -> int:
         ("prov-latch-trips-on-failure", "agent_service_impl.cpp",
          r"if \(latch\)\s+latch->trip\(\);", "",
          "a failed write never trips the latch"),
+        ("prov-latch-trips-on-failure", "agent_service_impl.cpp",
+         r"if \(!owner_conflict\) \{", "if (true) {",
+         "an owner-conflict refusal trips the latch and counts as a store degrade"),
     ]
     for rid, fname, rx, repl, models in latch_mutations:
         raw = asrc if fname == "agent_service_impl.cpp" else psources[fname]

@@ -217,7 +217,7 @@ TEST_CASE("event_logs plugin: descriptor advertises the migrated version and ABI
     REQUIRE(d->version != nullptr);
     CHECK(std::string_view{d->version} == "1.1.0");
     CHECK(std::string_view{d->name} == "event_logs");
-    CHECK(d->abi_version == 4);
+    CHECK(d->abi_version == YUZU_PLUGIN_ABI_VERSION);
     REQUIRE(d->action_descriptors != nullptr);
     CHECK(d->action_descriptor_count == 2); // errors + query, both migrated
 }

@@ -122,8 +122,23 @@ inline constexpr std::string_view kLifecycleRules =
     "imported software lifecycle rules (replace and clear): not credentials, identity or "
     "authority, but they steer the lifecycle state shown fleet-wide; audited ahead of the write; "
     "whether it needs MFA step-up awaits an owner ruling";
+/// Policy lifecycle routes. There is NO approval step on these routes or in policy evaluation:
+/// what they rest on is the Policy securable, the audit row, and the dispatch gate that refuses
+/// every approval-gated, destructive or reserved pair at each policy dispatch. Do not reword this
+/// into a claim of approval.
 inline constexpr std::string_view kPolicyLifecycle =
-    "policy lifecycle: governed by the Policy securable and approval";
+    "policy lifecycle: governed by the Policy securable and audited; policy evaluation has no "
+    "approval step and dispatches only pairs the dispatch gate allows (no approval-gated, "
+    "destructive or reserved pair)";
+/// Two of the three routes that store a policy fragment's authorised-pair snapshot: fragment create
+/// and re-approve (`POST /api/product-packs`, the third, is `kContentAuthoring`). Their own class,
+/// so the decision to exempt them is recorded where it was made and moves only by a new ruling. Each needs Policy:Write AND the caller authorised, through the
+/// dispatch dry run, for every instruction the fragment names; the dispatch gate still refuses
+/// every approval-gated, destructive or reserved pair at each policy dispatch.
+inline constexpr std::string_view kPolicySnapshotApproval =
+    "stores a policy fragment's authorised-pair snapshot: needs Policy:Write and the caller "
+    "authorised for every instruction the fragment names; exempt by owner ruling, jcass931, "
+    "2026-12-02";
 inline constexpr std::string_view kEvidenceCapture = "evidence capture under its own securable";
 /// A cancel that only closes a record. It marks a pending tracker or pipeline record cancelled and
 /// sends NOTHING to any device: it does not stop, recall or undo a command a device has already
@@ -178,6 +193,7 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     {"POST",   R"(/api/v1/users/([^/]+)/unlock)",                               StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/users/{name}/unlock"},
     {"POST",   R"(/api/v1/rbac/roles/([A-Za-z0-9._-]+)/assignments)",           StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/rbac/roles/{name}/assignments"},
     {"DELETE", R"(/api/v1/rbac/roles/([A-Za-z0-9._-]+)/assignments/([A-Za-z0-9._-]+))", StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}"},
+    {"DELETE", R"(/api/v1/rbac/roles/([A-Za-z0-9._-]+)/assignments)",           StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/rbac/roles/{name}/assignments"},
     {"PUT",    R"(/api/v1/rbac/enforcement)",                                   StepUpClass::kRequired, step_up_detail::kNoReason, "PUT /api/v1/rbac/enforcement"},
     {"PUT",    R"(/api/v1/config/([a-z_]+))",                                   StepUpClass::kRequired, step_up_detail::kNoReason, "PUT /api/v1/config/{key}"},
     {"POST",   R"(/api/v1/software-packages)",                                  StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/software-packages"},
@@ -333,8 +349,9 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     step_up_detail::pending("PUT",   R"(/api/v1/plugin-config/([^/]+)/([^/]+))"),
     step_up_detail::pending("DELETE",R"(/api/v1/plugin-config/([^/]+)/([^/]+))"),
     // policy_admin_routes.cpp
-    step_up_detail::exempt("POST",  R"(/api/policy-fragments)",                                                   step_up_detail::kPolicyLifecycle),
+    step_up_detail::exempt("POST",  R"(/api/policy-fragments)",                                                   step_up_detail::kPolicySnapshotApproval),
     step_up_detail::exempt("DELETE",R"(/api/policy-fragments/([^/]+))",                                           step_up_detail::kPolicyLifecycle),
+    step_up_detail::exempt("POST",  R"(/api/policy-fragments/([^/]+)/reapprove)",                                 step_up_detail::kPolicySnapshotApproval),
     step_up_detail::exempt("POST",  R"(/api/policies)",                                                           step_up_detail::kPolicyLifecycle),
     step_up_detail::exempt("DELETE",R"(/api/policies/([^/]+))",                                                   step_up_detail::kPolicyLifecycle),
     step_up_detail::exempt("POST",  R"(/api/policies/([^/]+)/enable)",                                            step_up_detail::kPolicyLifecycle),
@@ -352,6 +369,10 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     step_up_detail::exempt("POST",  R"(/api/v1/executions/([A-Za-z0-9_-]{1,128})/rerun)",                         step_up_detail::kCreatesRerunRecord),
     // command_v1_routes.cpp: the REST v1 twin of /api/command and MCP execute_instruction (kExecutionDispatch, like both)
     step_up_detail::exempt("POST",  R"(/api/v1/commands)",                                                        step_up_detail::kExecutionDispatch),
+    // file_search_job_routes.cpp: create is execution dispatch (the runner's administrator-or-ticket rule
+    // and the approval are its gate); cancel closes a job and starts no work (kCancelsRecord)
+    step_up_detail::exempt("POST",  R"(/api/v1/file-search/jobs)",                                                step_up_detail::kExecutionDispatch),
+    step_up_detail::exempt("POST",  R"(/api/v1/file-search/jobs/([A-Za-z0-9_-]{1,128})/cancel)",                  step_up_detail::kCancelsRecord),
     step_up_detail::pending("POST",  R"(/api/v1/echo/retention-paused/purge)"),
     step_up_detail::pending("POST",  R"(/api/v1/management-groups)"),
     step_up_detail::pending("PUT",   R"(/api/v1/management-groups/([a-f0-9]+))"),
@@ -393,6 +414,8 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     step_up_detail::pending("POST",  R"(/api/v1/license)"),
     step_up_detail::pending("DELETE",R"(/api/v1/license/([a-f0-9]+))"),
     step_up_detail::exempt("POST",  R"(/api/v1/dex/devices/([^/]+)/live)",                                        step_up_detail::kReadShaped),
+    step_up_detail::exempt("POST",  R"(/api/v1/dex/devices/([^/]+)/perf-live)",                                   step_up_detail::kReadShaped),
+    step_up_detail::exempt("POST",  R"(/api/v1/dex/devices/([^/]+)/procperf-live)",                               step_up_detail::kReadShaped),
     step_up_detail::exempt("PUT",   R"(/api/v1/dex/score-policy)",                                                step_up_detail::kOperationalData),
     step_up_detail::exempt("DELETE",R"(/api/v1/dex/score-policy)",                                                step_up_detail::kOperationalData),
     // result_set_routes.cpp

@@ -175,13 +175,16 @@ public:
 
     /// The post-deprovision personal-data erasure hook (`deprovision_erasure.hpp`), run with the
     /// resolved principal set after a SCIM deactivation, DELETE or create-with-`active:false`
-    /// has COMMITTED - never on a refused or failed one, and it can never change the response.
+    /// whose account removal COMMITTED (it also runs on the post-removal sweep's refused arms,
+    /// where the account is already down) - never on a refused removal or a failed one before
+    /// the account was removed, and it can never change the response.
     /// Must be set BEFORE `register_routes` (the handlers copy it at registration); unset = no
     /// erasure.
     void set_on_deprovisioned(DeprovisionedFn fn) { on_deprovisioned_ = std::move(fn); }
 
-    /// Told (`kErasureLinkReadFailed`) when an already-inactive user's erasure ran on the slug
-    /// alone because its linked identities could not be read (R2-1): the server counts it on
+    /// Told (`kErasureLinkReadFailed`) when an already-inactive user's PUT/PATCH replay could
+    /// not read its linked identities afresh, so the erasure covered only the set the sweep
+    /// resolved (R2-1): the server counts it on
     /// `yuzu_server_crypto_layout_erase_failures_total{reason="link_read_failed"}`. Same
     /// lifecycle as `set_on_deprovisioned` (set before `register_routes`); unset = not counted.
     void set_on_erasure_degraded(ErasureDegradedFn fn) { on_erasure_degraded_ = std::move(fn); }

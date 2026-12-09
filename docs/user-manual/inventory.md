@@ -40,7 +40,8 @@ cadences.
   once kept some rows or removed all of them; a clean read that finds nothing (`supported` with zero
   rows) is a `full` section with no rows and does retire the source's stored rows. While a worker of
   any action of a plugin is still running from an earlier day, every source of that plugin is reported
-  `timeout` with token `busy` and none is started again; when a
+  `timeout` with token `busy` and none is started again; the worker can be one that the daily device
+  inventory started, because the per-plugin flag is shared by both sources; when a
   worker cannot be started the token is `rejected`; a source whose rows exceed 20,000, or whose full
   section cannot fit in one report, is `oversize` (`rows=<n>`, `bytes=<n>`) and sends no rows. A
   status-only section is sent when its status or token changes, and again after Sync now, a server
@@ -440,7 +441,19 @@ cadences.
   an LMDB rpm database or a Berkeley DB hash version other than 9),
   `oversized`, `row_cap`, `byte_cap`, `timeout` and `busy` (a limit was reached),
   `symlink_refused` and `not_regular` (the database, its directory or its
-  `.rpm.lock` is a link, or not a regular file or directory), and `unreadable` (a permission or I/O error). The daily sync's own
+  `.rpm.lock` is a link, or not a regular file or directory), and `unreadable` (a permission or I/O error).
+  The read of one package's file lists (`file_search`'s `package_files` action,
+  which writes the token as its `search` row's reason, with no
+  `installed_apps:` prefix) uses the same sources and causes, and two more
+  cases. It also reads each dpkg package's list file under
+  `/var/lib/dpkg/info`, source `dpkg_list`: `unreadable` (a missing list
+  included), `symlink_refused`, `not_regular`, `corrupt`, `oversized`,
+  `unsupported_format` (an info layout it does not know, or one being
+  upgraded), `row_cap` (more files than the bound), `byte_cap` and `timeout`.
+  And it compares the dpkg roster before and after those reads, so a dpkg run
+  during them answers `dpkg_updates:locked`,
+  `dpkg_status:changed_during_read` or
+  `dpkg_status_d:changed_during_read`, with no file list. The daily sync's own
   constrained token does not carry the reason yet; read it from the agent log
   (where that is, `--log-file` or the console and your service manager, is under
   "Where the lines go" in the Guardian `T_*` log-lines entry of
@@ -1403,7 +1416,35 @@ place, **Hardware** and **Software**, each its own page:
     underlying action itself succeeded) — see [Audit log](audit-log.md). The reply of
     a Forensics-tier plugin is shown only to a caller who also holds a global `Forensics:Read`
     (there is no per-device or management-group scoped read tier); any other caller sees a note naming that
-    permission instead of the reply.
+    permission instead of the reply. The result poll renders a result only to the operator
+    who dispatched the command: another operator who opens the same result URL, and a command
+    with no dispatch record the server can match, stay on the waiting note and then the
+    timeout note, as for a command with no reply yet. That note now reads "No result is shown
+    for this command. The action may have run: check Executions before running it again."
+    A service-scoped API token cannot start an action from this page: the Run button posts
+    to `/api/command`, which refuses a service-scoped token by default (403, an error
+    toast, nothing dispatched and no result card). Only a poll URL opened directly with such
+    a token reaches the poll, never binds (a service-scoped session owns no record) and ends
+    in the timeout note. The `__sync__-` result poll of the same
+    page is not bound this way. This limits the poll only, not the stored rows: the generic
+    response readers (`GET /api/v1/responses/{id}`, `/fragments/results`, the MCP
+    `query_responses` tool) still return them by command id to a holder of `Response:Read`,
+    and the binding applies whether RBAC is on or off, so it is not an authorization control.
+    The other known limits are listed in [echo.md](echo.md) under "Known limitations of the
+    result binding".
+
+    **Troubleshooting a result that never appears.** The poll depends on the dispatch record
+    having been written. If the card ends in the timeout note, the cause is usually another
+    operator's command id, a service-scoped token, a record write that degraded at dispatch,
+    a command dispatched by an older build (its record has no owner), or a record read that
+    is degrading now. Check, in order, `yuzu_exec_correlation_write_degrade_total` (the
+    alert `YuzuDispatchRecordWriteFailing` does not fire below about one dispatch every 5
+    minutes), then `yuzu_server_poll_record_lookup_degraded_total{surface="hardware_ci"}`,
+    then PostgreSQL pool health. The remedy is to run the action again as yourself, but for
+    a mutating action check Executions first, because the first run may have taken effect.
+    The `hardware.action.result` audit row for a timed-out poll (`phase=4`) looks the same
+    for a slow action and for an unbound poll. After an upgrade, if results never appear,
+    confirm that every server replica runs this build.
 
 - **`/software`** — installed software by application, version and device, rebuilt on the
   catalogue model that the REST and MCP twins (`GET /api/v1/inventory/software/catalogue`,
@@ -1486,8 +1527,9 @@ place, **Hardware** and **Software**, each its own page:
     refused for lack of permission the dialog goes on to the confirm step without a count; any
     other preview error (an invalid expression, for example) is shown in the dialog before you
     can confirm. After you confirm, a
-    notice says how many devices were asked to sync and how many were skipped. It calls
-    `POST /api/v1/hardware/sync`.
+    notice says how many devices were asked to sync and how many were skipped; a repeat that
+    joins a run still spreading is told so, and that nothing new was sent, with that run's
+    counts. It calls `POST /api/v1/hardware/sync`.
     - **Who may.** The route needs `Execution:Execute`, checked as a **global** grant (or
       RBAC off). An operator whose `Execution:Execute` is limited to management groups is
       refused with `403` for every choice, including a single device. A browser (session-cookie) request must carry an `Origin` or `Referer` naming this site (`403` otherwise; token callers are exempt). The route also
@@ -1496,9 +1538,8 @@ place, **Hardware** and **Software**, each its own page:
       `ManagementGroup:Write` grant (`403` otherwise).
     - **Confirmation.** A whole group (`group:<id>`) and the whole fleet are refused with
       `400` unless the request carries `"confirm": true`; a single device and a scope
-      expression never need it. The page's dialog does not send the confirmation yet, so
-      its **Whole fleet** choice, and a `group:<id>` typed as the scope, are answered `400`
-      naming it; **This device** and a scope expression run as before. An API or MCP caller
+      expression never need it. The page's dialog sends it for **Whole fleet** and for a
+      `group:<id>` typed as the scope, once you confirm. An API or MCP caller
       sends `"confirm": true` itself.
     - **Which devices.** A run reaches agents attached to **this server process** only.
       `skipped_offline` counts the devices this server process did not reach that are not too old: it has no live session for them (a disconnected device, or one attached to another server), or the send was refused by the live stream (for example a gateway-attached agent whose gateway lacks the dispatch capability).
@@ -1538,12 +1579,17 @@ place, **Hardware** and **Software**, each its own page:
       device accepted does not start the cooldown. A single device is exempt from the
       spread, the join and the cooldown. At most three send loops are alive in a server
       process at once, and a fourth is `409`: the server sends to its targets one after
-      another, and a connected agent that has stopped reading holds its run (the stalled
-      send itself is not cancelled). A server clock that steps backwards cannot lock a key
-      out: a last-run time in the future is ignored. The run state, the cooldown and the
-      budget are held in memory in each server process, not across a cluster: with several
-      active servers every one paces and joins on its own, and a restart forgets them (agents
-      keep the delays they already armed).
+      another, so each directly connected agent that does not accept the command delays the
+      run until the server cancels that agent's stream.
+      When a directly connected agent has not accepted a command by the write
+      deadline (30 seconds for an ordinary command, at most 32 minutes for the largest), the
+      server cancels that agent's stream; a command whose write had not completed is counted
+      in `skipped_offline`, and the agent reconnects once it sees the closed stream and the
+      commands it has already accepted have finished. A server clock that steps backwards
+      cannot lock a key out: a last-run time in the future is ignored. The run state, the
+      cooldown and the budget are held in memory in each server process, not across a
+      cluster: with several active servers every one paces and joins on its own, and a
+      restart forgets them (agents keep the delays they already armed).
     - **Audit and result.** The request is audited as `inventory.sync.request` (the
       whole-fleet row as `software_estate.sync.fleet_wide`) before anything is sent, and is
       refused if the audit row cannot be written. `202` means the request was sent, not that

@@ -26,6 +26,7 @@
  * answers busy at once. A worker never touches it: it sets only its own done flag.
  */
 #include "file_search_execute.hpp"
+#include "file_search_package.hpp"
 
 #include "device_load_read.hpp" // agents/core/src: the device load reading
 
@@ -122,6 +123,7 @@ SliceResult run_live_slice(const Request& req) {
     Boundaries b{.state = search_state(), .slot = g_slot};
     b.read_mounts = &os_read_mounts;
     b.make_leg = &os_make_leg;
+    b.make_ntfs_ops = &os_ntfs_ops; // bound by the driver on the worker, as the leg is
     b.read_user_roots = &os_user_roots; // read by the driver on the worker, never here
     b.make_load_reader = &make_live_load_reader; // likewise made on the worker
     b.run_bounded = &run_on_worker;
@@ -133,6 +135,21 @@ SliceResult run_live_slice(const Request& req) {
     b.os = kOs;
     b.cursor_key = cursor_key_holder().key; // all zero if the draw failed: run_slice refuses it
     return run_slice(req, b);
+}
+
+SliceResult run_live_package_slice(const PackageRequest& req) {
+    Boundaries b{.state = search_state(), .slot = g_slot};
+    b.read_mounts = &os_read_mounts;
+    b.make_load_reader = &make_live_load_reader; // made on the worker
+    b.run_bounded = &run_on_worker;
+    b.now = [] { return fsr::Clock::now(); };
+    b.sleep = [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); };
+    b.stop_requested = [] { return g_stop.load(std::memory_order_acquire); };
+    b.os = kOs;
+    PackageBoundaries p{.search = b};
+    p.read_package = &yuzu::agent::read_package_files_bounded; // called on the worker
+    p.make_probe = os_make_package_probe();
+    return run_package_slice(req, p);
 }
 
 bool init_cursor_key() noexcept {

@@ -17,6 +17,7 @@
 #include "dex_perf_rules.hpp"
 #include "guardian_backend_fleet_tags.hpp" // yuzu.guardian_backend fleet rollup + device accessors (#2240)
 #include "guardian_health_fleet_tags.hpp" // Guardian M1 health-stream fleet telemetry table (#2298 gate 3, item 6d)
+#include "spark_file_verify_fleet_tags.hpp" // File verification count set (#7658)
 #include "guardian_arm_fleet_tags.hpp" // Guardian arm-ledger fleet telemetry table (rung 9c PR-3)
 #include "guardian_baseline_fleet_tags.hpp" // Guardian baseline-persistence fleet telemetry table (#5605)
 #include "guardian_io_ceiling_fleet_tags.hpp" // Guardian io-ceiling fleet telemetry table (rung 9c PR-3)
@@ -45,8 +46,17 @@ using yuzu::server::html_escape;
 
 // -- AgentRegistry ------------------------------------------------------------
 
-AgentRegistry::AgentRegistry(EventBus& bus, yuzu::MetricsRegistry& metrics)
-    : bus_(bus), metrics_(metrics) {}
+AgentRegistry::AgentRegistry(EventBus& bus, yuzu::MetricsRegistry& metrics,
+                             std::chrono::milliseconds write_sweep_interval)
+    : bus_(bus), metrics_(metrics), write_watchdog_(write_sweep_interval) {
+    // Described and seeded here so absent()-based alerting is meaningful
+    // (docs/observability-conventions.md).
+    metrics_.describe("yuzu_server_agent_stream_write_deadline_exceeded_total",
+                      "Direct agent Subscribe streams cancelled because a command write was still "
+                      "in flight at its write deadline",
+                      "counter");
+    (void)metrics_.counter("yuzu_server_agent_stream_write_deadline_exceeded_total");
+}
 
 void AgentRegistry::set_device_token_store(DeviceTokenStore* store) {
     // Take mu_ so a concurrent register_agent cannot observe a half-written
@@ -293,22 +303,82 @@ AgentRegistry::register_agent(const pb::AgentInfo& info) {
     return session;
 }
 
-void AgentRegistry::set_stream(
-    const std::string& agent_id,
-    grpc::ServerReaderWriter<pb::CommandRequest, pb::CommandResponse>* stream,
-    grpc::ServerContext* context, const std::string& peer_cert_pem) {
+namespace {
+
+/// Clears the connection fields of a stream that is gone. Caller holds `s.stream_mu`.
+void clear_connection_fields(AgentSession& s) {
+    s.stream = nullptr;
+    s.server_context = nullptr;
+    s.peer_cert_pem.clear(); // PR3 H-1: stream gone → nothing to sweep
+    s.stream_identity_bound = false; // ADR-3011: a gone stream proved nothing
+    // PLAN item 5: a stream that's gone has nothing live to route a
+    // dispatch-tagged command through, gateway or not — clear the
+    // advertised-capability set alongside the other connection-lifetime
+    // fields so a later reconnect starts from a clean slate rather than
+    // inheriting a prior connection's advertisement.
+    s.gateway_wire_capabilities.clear();
+}
+
+} // namespace
+
+std::shared_ptr<AgentSession>
+AgentRegistry::set_stream(const std::string& agent_id, AgentCommandStream* stream,
+                          grpc::ServerContext* context, const std::string& peer_cert_pem,
+                          const std::string& session_id, bool identity_bound) {
     std::lock_guard lock(mu_);
-    auto it = agents_.find(agent_id);
-    if (it != agents_.end()) {
-        std::lock_guard slock(it->second->stream_mu);
-        it->second->stream = stream;
-        it->second->server_context = context;
-        it->second->peer_cert_pem = peer_cert_pem; // PR3 H-1: for the revocation sweep
-        it->second->last_activity_epoch_ms.store(
+    // The stream and the session id are published together, under this one mu_ hold. What can
+    // throw runs before the stream pointer is stored, so a throw never leaves the session pointing
+    // at the caller's stream.
+    if (!session_id.empty())
+        map_session_locked(session_id, agent_id);
+    std::shared_ptr<AgentSession> session;
+    if (auto it = agents_.find(agent_id); it != agents_.end()) {
+        session = it->second;
+        std::lock_guard slock(session->stream_mu);
+        session->peer_cert_pem = peer_cert_pem; // PR3 H-1: for the revocation sweep
+        session->stream = stream;
+        session->stream_identity_bound = identity_bound; // ADR-3011: with the stream, one hold
+        session->server_context = context;
+        session->last_activity_epoch_ms.store(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count(),
             std::memory_order_relaxed);
+    }
+    return session;
+}
+
+void AgentRegistry::detach_stream(const std::shared_ptr<AgentSession>& session,
+                                  const AgentCommandStream* stream) noexcept {
+    if (!session)
+        return;
+    // Unpublish the stream first, so no later send can take it. This call leaves its context and
+    // certificate published until no write is using the stream. A null `stream` matches nothing.
+    bool mine = false;
+    grpc::ServerContext* own_context = nullptr;
+    {
+        std::lock_guard slock(session->stream_mu);
+        if (stream != nullptr && session->stream == stream) {
+            mine = true;
+            own_context = session->server_context;
+            session->stream = nullptr;
+            session->stream_identity_bound = false; // ADR-3011: unpublished with the stream
+            session->gateway_wire_capabilities.clear();
+        }
+    }
+    // A sender holds write_mu from before it reads the fields above until its write has returned,
+    // so taking it here, whether or not they were still this stream's, waits out a write that is
+    // using the stream. A lock failure terminates (noexcept) rather than let the caller's frame
+    // end under such a write.
+    std::lock_guard wlock(session->write_mu);
+    if (!mine)
+        return;
+    std::lock_guard slock(session->stream_mu);
+    // By identity: a stream attached during the wait has published its own context and
+    // certificate, and those are left alone.
+    if (session->stream == nullptr && session->server_context == own_context) {
+        session->server_context = nullptr;
+        session->peer_cert_pem.clear();
     }
 }
 
@@ -324,6 +394,7 @@ void AgentRegistry::clear_stream(const std::string& agent_id) {
     {
         std::lock_guard slock(session->stream_mu);
         session->stream = nullptr;
+        session->stream_identity_bound = false; // ADR-3011
         session->server_context = nullptr;
         session->peer_cert_pem.clear(); // PR3 H-1: stream gone → nothing to sweep
     }
@@ -363,6 +434,11 @@ void AgentRegistry::reap_stale_sessions(std::chrono::seconds timeout) {
     }
 
     for (auto& [id, session] : stale) {
+        // A command write in flight is bounded by its own deadline (deliver): leave the session
+        // to it. try_lock, so this thread never waits on a stream write.
+        std::unique_lock wlock(session->write_mu, std::try_to_lock);
+        if (!wlock.owns_lock())
+            continue;
         // Acquire stream_mu and re-check context is still valid before cancelling.
         std::lock_guard slock(session->stream_mu);
         if (session->server_context) {
@@ -417,7 +493,7 @@ AgentRegistry::sweep_revoked(const std::function<bool(const std::string&)>& is_r
             // Clear the stashed leaf so a subsequent tick does not re-detect and
             // re-cancel the SAME stream (and re-increment the counter / re-log)
             // during the window between TryCancel and the Subscribe handler
-            // returning to call clear_stream_if_session. One cancel + one metric
+            // detaching its stream (detach_stream). One cancel + one metric
             // per revocation event. The handler-exit cleanup (or the stale-session
             // reaper, if the cancel is somehow not observed) still tears the
             // session down fully.
@@ -510,18 +586,8 @@ void AgentRegistry::clear_stream_if_session(const std::string& agent_id,
             return;
         session = it->second;
     }
-    {
-        std::lock_guard slock(session->stream_mu);
-        session->stream = nullptr;
-        session->server_context = nullptr;
-        session->peer_cert_pem.clear(); // PR3 H-1: stream gone → nothing to sweep
-        // PLAN item 5: a stream that's gone has nothing live to route a
-        // dispatch-tagged command through, gateway or not — clear the
-        // advertised-capability set alongside the other connection-lifetime
-        // fields so a later reconnect starts from a clean slate rather than
-        // inheriting a prior connection's advertisement.
-        session->gateway_wire_capabilities.clear();
-    }
+    std::lock_guard slock(session->stream_mu);
+    clear_connection_fields(*session);
 }
 
 bool AgentRegistry::set_gateway_route(const std::string& agent_id, const std::string& session_id,
@@ -802,21 +868,41 @@ bool gateway_capability_missing(const AgentSession& session, yuzu::MetricsRegist
     return true;
 }
 
+/// ADR-3011 D4: a secret-bearing command is never queued for a gateway, never sent through the HA
+/// directory route and never written to a stream that did not prove the agent. Counted
+/// (`yuzu_server_secret_delivery_refused_total{reason}`) and logged naming the agent and the
+/// command id only, like `gateway_capability_missing` above, and tallied on the command
+/// (`ClassifiedCommand::secret_refusals`) so the dispatch site writes one aggregate audit row
+/// (docs/observability-conventions.md: a denied operation emits an audit event). A command with no
+/// secrets is never refused here. `reason` is `gateway_route` or `unbound_stream`.
+bool refuse_secret_route(const ClassifiedCommand& cmd, yuzu::MetricsRegistry& metrics,
+                         const std::string& agent_id, std::string_view reason) {
+    if (!carries_secrets(cmd.wire()))
+        return false;
+    metrics.counter("yuzu_server_secret_delivery_refused_total", {{"reason", std::string(reason)}})
+        .increment();
+    cmd.note_secret_refusal(); // the dispatch site audits ONE aggregate row from this tally
+    spdlog::warn("send: refusing to deliver secret-bearing command {} to agent {} ({})",
+                 ::yuzu::log_id_token(cmd.wire().command_id()), ::yuzu::log_id_token(agent_id),
+                 reason);
+    return true;
+}
+
 } // namespace
 
 namespace {
 /// True when `s` has no way to take a command on this replica: an empty gateway_node and no
 /// Subscribe stream. Read under `stream_mu`, the documented guard of both fields, but only
-/// TRY-locked: `send_to` holds `stream_mu` across a blocking stream Write, so a held lock means
-/// a send to this session is in flight, i.e. it HAS a path, and a stalled stream must not stall
-/// the dispatch gate that asks. `set_gateway_route` also holds it briefly while it publishes a
-/// placement; judging that session deliverable only routes it through `send_to` (the pre-hp-1
-/// behaviour). That is the safe direction for security (the capability check runs in `send_to`),
-/// not for delivery: a directory-only session probed in that instant can be reported not-sent
-/// where the directory path would have queued it, and the next dispatch succeeds.
-/// `send_to` and `send_to_all` keep their own inline `gateway_node`/`stream` tests (they take
-/// `stream_mu` blocking and act on the result): a change to what counts as a delivery path must
-/// update them too.
+/// TRY-locked: a held lock means the connection fields are being read or published, and the
+/// session is then reported as HAVING a path rather than making the dispatch gate that asks
+/// wait. `set_gateway_route` is one such holder while it publishes a placement; judging that
+/// session deliverable only routes it through `send_to` (the pre-hp-1 behaviour). That is the
+/// safe direction for security (the capability check runs on the `send_to` path), not for
+/// delivery: a directory-only session probed in that instant can be reported not-sent where the
+/// directory path would have queued it, and the next dispatch succeeds.
+/// `deliver` (behind `send_to` and `send_to_all`) keeps its own inline `gateway_node`/`stream`
+/// tests (it takes `stream_mu` blocking and acts on the result): a change to what counts as a
+/// delivery path must update it too.
 bool no_delivery_path(AgentSession& s) {
     std::unique_lock lk(s.stream_mu, std::try_to_lock);
     if (!lk.owns_lock())
@@ -843,37 +929,86 @@ bool AgentRegistry::send_to(const std::string& agent_id, const ClassifiedCommand
     }
     if (!tag_is_valid(cmd.wire(), metrics_, agent_id))
         return false;
-    std::lock_guard slock(session->stream_mu);
-    // #1004: prefer the gateway-pending path when `gateway_node` is set.
-    // The canonical fanout path for gateway-routed agents is
-    // forward_gateway_pending() → ManagementService.SendCommand, not the
-    // Subscribe stream — `--gateway-mode` relaxes peer validation so a
-    // gateway may also hold a Subscribe stream as proxy, but that stream
-    // is not the wire the gateway uses to deliver commands to its
-    // connected agents. Checking gateway_node first prevents the silent
-    // black-hole where the command is Write()-en into the gateway's
-    // Subscribe stream and never reaches the agent.
-    if (!session->gateway_node.empty()) {
-        // PLAN item 5: DENY, counted and logged, never silently downgraded —
-        // checked under stream_mu, which already guards
-        // gateway_wire_capabilities (set/cleared under the same lock).
-        if (gateway_capability_missing(*session, metrics_, agent_id))
-            return false;
-        // HA WS-4 4.3: stamp the session's own cluster_id (published by
-        // set_gateway_route under this same stream_mu) so
-        // forward_gateway_pending dials the owning cluster instead of always
-        // the single legacy stub. Empty -> nullopt, matching how
-        // GatewayRouteStore::RoutableRoute already treats an empty/absent
-        // cluster as non-routable.
-        std::optional<std::string> cluster_id =
-            session->cluster_id.empty() ? std::nullopt : std::make_optional(session->cluster_id);
-        std::lock_guard glock(gw_pending_mu_);
-        gw_pending_.push_back({agent_id, cmd.wire(), std::move(cluster_id)});
-        return true;
+    std::lock_guard wlock(session->write_mu);
+    return deliver(*session, agent_id, cmd, stream_write_deadline(cmd.wire().ByteSizeLong()));
+}
+
+bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
+                            const ClassifiedCommand& cmd, std::chrono::seconds deadline) {
+    AgentCommandStream* stream = nullptr;
+    grpc::ServerContext* context = nullptr;
+    bool identity_bound = false;
+    {
+        std::lock_guard slock(s.stream_mu);
+        // #1004: prefer the gateway-pending path when `gateway_node` is set.
+        // The canonical fanout path for gateway-routed agents is
+        // forward_gateway_pending() → ManagementService.SendCommand, not the
+        // Subscribe stream — `--gateway-mode` relaxes peer validation so a
+        // gateway may also hold a Subscribe stream as proxy, but that stream
+        // is not the wire the gateway uses to deliver commands to its
+        // connected agents. Checking gateway_node first prevents the silent
+        // black-hole where the command is Write()-en into the gateway's
+        // Subscribe stream and never reaches the agent.
+        if (!s.gateway_node.empty()) {
+            // ADR-3011 D4: the gateway terminates TLS and proxies the stream, so the server
+            // cannot see the agent's certificate; and the vendored proto would drop the field.
+            if (refuse_secret_route(cmd, metrics_, agent_id, "gateway_route"))
+                return false;
+            // PLAN item 5: DENY, counted and logged, never silently downgraded —
+            // checked under stream_mu, which already guards
+            // gateway_wire_capabilities (set/cleared under the same lock).
+            if (gateway_capability_missing(s, metrics_, agent_id))
+                return false;
+            // HA WS-4 4.3: stamp the session's own cluster_id (published by
+            // set_gateway_route under this same stream_mu) so
+            // forward_gateway_pending dials the owning cluster instead of always
+            // the single legacy stub. Empty -> nullopt, matching how
+            // GatewayRouteStore::RoutableRoute already treats an empty/absent
+            // cluster as non-routable.
+            std::optional<std::string> cluster_id =
+                s.cluster_id.empty() ? std::nullopt : std::make_optional(s.cluster_id);
+            std::lock_guard glock(gw_pending_mu_);
+            gw_pending_.push_back({agent_id, cmd.wire(), std::move(cluster_id)});
+            return true;
+        }
+        stream = s.stream;
+        context = s.server_context;
+        // ADR-3011: read with the stream, in the same hold, so the flag judged is the flag of the
+        // connection written to.
+        identity_bound = s.stream_identity_bound;
     }
-    if (session->stream)
-        return session->stream->Write(cmd.wire(), grpc::WriteOptions());
-    return false;
+    if (!stream)
+        return false;
+    if (!identity_bound && refuse_secret_route(cmd, metrics_, agent_id, "unbound_stream"))
+        return false; // before any Write: nothing reaches a stream that did not prove the agent
+    // The write is bounded by cancelling the stream at the deadline, which ends a pending Write.
+    // `context` is borrowed from the stream's handler, which cannot return while this thread holds
+    // write_mu (detach_stream), and `guard` is destroyed before the caller releases it. A null
+    // context cancels nothing: Subscribe refuses a call without one, so only a test attaches none.
+    std::atomic<bool> cancelled{false}; // declared before `guard`: the callback writes it
+    auto guard = write_watchdog_.register_transfer(
+        [context, &cancelled] {
+            cancelled = true;
+            if (context)
+                context->TryCancel();
+        },
+        std::chrono::steady_clock::now() + deadline);
+    const bool ok = stream->Write(cmd.wire(), grpc::WriteOptions());
+    // The watchdog runs a callback and erases a registration under one mutex, so after this the
+    // cancel has either happened and set `cancelled`, or never will.
+    guard.reset();
+    // PRECEDENCE: the return value is `ok`, the write's own result, whatever the watchdog did.
+    // `cancelled` says the watchdog cancelled the stream at the deadline; it drives the counter
+    // and the warning. A write that returned true is never reported as not sent, and a counted
+    // cancel is never read as proof that the command was not delivered.
+    if (cancelled) {
+        metrics_.counter("yuzu_server_agent_stream_write_deadline_exceeded_total").increment();
+        spdlog::warn("Cancelled the Subscribe stream of agent {}: the write of command {} was "
+                     "still in flight at its {} s deadline (command written: {})",
+                     ::yuzu::log_id_token(agent_id), ::yuzu::log_id_token(cmd.wire().command_id()),
+                     deadline.count(), ok);
+    }
+    return ok;
 }
 
 int AgentRegistry::send_to_all(const ClassifiedCommand& cmd) {
@@ -887,30 +1022,18 @@ int AgentRegistry::send_to_all(const ClassifiedCommand& cmd) {
     }
     if (!tag_is_valid(cmd.wire(), metrics_, "<broadcast>"))
         return 0;
+    const auto deadline = stream_write_deadline(cmd.wire().ByteSizeLong());
     int count = 0;
     for (auto& s : snapshot) {
         // #5294: mirror send_to()'s send-time per-OS enforcement.
         if (cmd.kill_switched_os().contains(s->os))
             continue;
-        std::lock_guard slock(s->stream_mu);
-        // #1004: mirror send_to() — gateway-pending path wins over any
-        // Subscribe stream the gateway may also hold for the agent.
-        if (!s->gateway_node.empty()) {
-            // PLAN item 5: an individual recipient's missing advertisement
-            // excludes only that agent from the count — it is not an error
-            // for the rest of the broadcast, mirroring how a dead Subscribe
-            // stream already excludes a direct agent without aborting the loop.
-            if (gateway_capability_missing(*s, metrics_, s->agent_id))
-                continue;
-            // HA WS-4 4.3: see send_to()'s matching comment.
-            std::optional<std::string> cluster_id =
-                s->cluster_id.empty() ? std::nullopt : std::make_optional(s->cluster_id);
-            std::lock_guard glock(gw_pending_mu_);
-            gw_pending_.push_back({s->agent_id, cmd.wire(), std::move(cluster_id)});
+        // PLAN item 5: a recipient deliver() turns down (a gateway that never advertised the
+        // capability, no stream, a write that returned false) is excluded from the count alone;
+        // it is not an error for the rest of the broadcast.
+        std::lock_guard wlock(s->write_mu);
+        if (deliver(*s, s->agent_id, cmd, deadline))
             ++count;
-        } else if (s->stream && s->stream->Write(cmd.wire(), grpc::WriteOptions())) {
-            ++count;
-        }
     }
     return count;
 }
@@ -928,6 +1051,9 @@ bool AgentRegistry::send_via_directory(const std::string& agent_id, const Classi
             session = it->second;
     }
     if (!session) {
+        // ADR-3011 D4: no local session means the directory route to another replica or a gateway.
+        if (refuse_secret_route(cmd, metrics_, agent_id, "gateway_route"))
+            return false;
         std::lock_guard glock(gw_pending_mu_);
         gw_pending_.push_back({agent_id, cmd.wire(), cluster_id});
         return true;
@@ -943,15 +1069,20 @@ bool AgentRegistry::send_via_directory(const std::string& agent_id, const Classi
     // capabilities, so the capability check and cluster stamping live in `send_to`, which
     // must be the one path for a session that can deliver. Skipping them here would send a
     // dispatch-tagged command through a gateway that never advertised the tag. The check and the
-    // queue push happen under ONE `stream_mu` hold (the lock order `send_to` uses: `stream_mu`
+    // queue push happen under ONE `stream_mu` hold (the lock order `deliver` uses: `stream_mu`
     // then `gw_pending_mu_`), so the placement cannot be published between them. A held lock
-    // means a send to this session is in flight, i.e. it has a path: hand it to `send_to`.
+    // means the connection fields are being read or published: hand it to `send_to`, which waits
+    // for the lock and judges what it then reads.
     std::unique_lock slock(session->stream_mu, std::try_to_lock);
     if (!slock.owns_lock() || !session->gateway_node.empty() || session->stream != nullptr) {
         if (slock.owns_lock())
-            slock.unlock(); // send_to takes stream_mu itself
+            slock.unlock(); // send_to takes write_mu, then stream_mu
         return send_to(agent_id, cmd);
     }
+    // ADR-3011 D4: a local session with no stream and no gateway has no path that proves the
+    // agent; the queue below would hand the command to a gateway.
+    if (refuse_secret_route(cmd, metrics_, agent_id, "gateway_route"))
+        return false;
     std::lock_guard glock(gw_pending_mu_);
     gw_pending_.push_back({agent_id, cmd.wire(), cluster_id});
     return true;
@@ -1025,6 +1156,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // example
         {"example.ping", "Returns a 'pong' response"},
         {"example.echo", "Echoes back the supplied message parameter"},
+        {"example.secret_check", "Reports whether the secret named by the secret_ref parameter was delivered to this call, and its length; never the value (reference consumer of per-command secret delivery)"},
         // update_source_trust
         {"update_source_trust.sources",
          "Package and update-source trust posture, facts only: Linux apt sources (one-line and "
@@ -1085,17 +1217,37 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "repeat with the cursor row until a slice answers without one, and read the coverage row "
          "(an empty result is never confusable with a partial or failed one); a busy answer has "
          "neither and does not end the search. Linux, macOS and "
-         "Windows (fixed volumes; the product filter is Windows only); read-only, on by default, "
-         "AdminOrApproval; stored results are "
+         "Windows (fixed volumes only; the product filter is Windows only; folders are walked, except that a whole-volume search by an elevated agent of an "
+         "NTFS volume, on a device with no seek penalty on a reported bus other than USB, FireWire, SD or MMC, reads "
+         "the volume's NTFS file records: matches then come in record order, not path order, names are listed "
+         "whatever the folders' access lists say only while SeBackupPrivilege is enabled on the agent's token, "
+         "what cannot be named is only counted, in gaps_dropped, and the pattern is matched against the one "
+         "name a file record carries, so a file is not found through another of its hard-link names and a "
+         "complete answer, empty or not, does not list a file whose only matching name is a hard link other "
+         "than its record's own name); "
+         "read-only, on by default, AdminOrApproval; stored results are "
          "readable only with Forensics:Read; busy, device_busy (the device is under load: retry "
          "after a pause with the same cursor, or with the new one when the answer carries one), "
          "timed_out, rejected, no_progress retryable "
-         "on the same cursor; bad_cursor, max_slices, mount_table_changed, bad_version, "
-         "bad_product, filter_kinds, product_unsupported terminal; each slice "
+         "on the same cursor; source_changed (Windows: the same mounts, but the search now uses the other of the "
+         "walk and the file records) is retryable too: repeat the previous cursor after a pause; bad_cursor, "
+         "max_slices, mount_table_changed, ntfs_read_failed, bad_version, bad_product, filter_kinds, product_unsupported terminal; each slice "
          "is its own dispatch, and a non-admin on the supervised MCP tier needs ONE approval "
          "for the whole search (the first slice spends it, later slices that carry the cursor "
          "ride it for 24 hours, or until the approval's 7-day lifetime ends, whichever comes "
          "first)"},
+        {"file_search.package_files",
+         "Where the files of one installed package are, from the dpkg and rpm databases of one "
+         "device: the package's instances, then the size, time and extents of each listed regular "
+         "file; files are opened and never read and no file content is read or hashed; links are "
+         "counted, never followed (the merged-usr alias, accepted by its link text, aside). One "
+         "package name per call; Linux only, macOS and Windows answer unsupported. A cut answer "
+         "names next_offset: repeat with offset and the answer's list digest (list_changed: restart "
+         "at offset 0). Read the coverage row; each answer's verdict is its own. Read-only, on by "
+         "default, "
+         "AdminOrApproval, one approval per call; stored results are readable only with "
+         "Forensics:Read; busy, device_busy, timed_out, rejected, internal_error, pkgdb:busy and any "
+         "<source>:timeout, <source>:locked or <source>:changed_during_read are retryable"},
         // status
         {"status.version", "Agent version, build number, and git commit hash"},
         {"status.info", "Platform OS, architecture, and hostname"},
@@ -1227,6 +1379,10 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"certificates.list", "List certificates in system stores"},
         {"certificates.details", "Get details for a certificate by thumbprint"},
         {"certificates.delete", "Delete a certificate by thumbprint from a given store"},
+        {"certificates.discover", "Discover every certificate in the OS stores of a device, with every decoded data point"},
+        {"certificates.protocols", "Report the protocols a device is configured to speak and the certificate each service is configured to present"},
+        {"certificates.scan", "Scan the likely locations of a device for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries keystore passwords in this order on a machine root: the secret named by keystore_secret_ref when one is delivered, then none, empty and the Java default, and on a per-user profile root only none, empty and the Java default; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
+        {"certificates.walk", "Walk the local disks of a device for certificate files and keystores after the likely locations (discover's stores, then scan's places, then every local mount or fixed drive), under approval; network and pseudo filesystems are not walked; Windows profile directories and macOS ones under /Users/<name>, /private/var/root or /Volumes/<volume> are not read, a macOS home kept elsewhere is; tries keystore passwords none, empty and changeit only; a cursor resumes it"},
         // event_logs
         {"event_logs.errors", "Recent error events from a specified log"},
         {"event_logs.query", "Search events by keyword"},
@@ -1375,6 +1531,10 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"interaction.input", "Show a text input dialog, return entered text"},
         {"interaction.survey", "Show a multi-question survey form, collect responses"},
         {"interaction.set_dnd", "Enable or disable Do Not Disturb mode"},
+        {"interaction.survey_result",
+         "Read the answers collected for a survey sent with an answer window, by stream id or by the survey's command id"},
+        {"interaction.survey_cancel",
+         "Withdraw a pending survey: close its forms and stop asking, keeping the answers already collected"},
         // asset_tags
         {"asset_tags.sync", "Push current structured tags from server; detect changes"},
         {"asset_tags.status", "Report locally cached tags and sync metadata"},
@@ -2094,6 +2254,10 @@ std::size_t AgentRegistry::retired_tar_only_count() const {
 
 void AgentRegistry::map_session(const std::string& session_id, const std::string& agent_id) {
     std::lock_guard lock(mu_);
+    map_session_locked(session_id, agent_id);
+}
+
+void AgentRegistry::map_session_locked(const std::string& session_id, const std::string& agent_id) {
     session_to_agent_[session_id] = agent_id;
     auto it = agents_.find(agent_id);
     if (it != agents_.end()) {
@@ -3184,9 +3348,15 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     metrics.clear_gauge_family("yuzu_fleet_spark_quarantined");
     metrics.clear_gauge_family("yuzu_fleet_spark_slow_op");
     metrics.clear_gauge_family("yuzu_fleet_spark_unsupported"); // F7, #2298 rung 2
-    // #2240: categorical family, rebuilt each sweep (absent-not-zero). The two meta gauges
-    // (_reporting, _tag_rejected) are NOT cleared: they are re-set unconditionally below, so a
-    // cleared-then-unpublished window can never read as "sweep did not run".
+    // #2240: categorical family, rebuilt each sweep (absent-not-zero). The two UNLABELLED backend
+    // meta gauges (_reporting, _tag_rejected) are NOT cleared: they are re-set unconditionally
+    // below, so a cleared-then-unpublished window can never read as "sweep did not run". The
+    // LABELLED meta gauges (the net *_reporting families and the #7658 spark_fault pair) ARE
+    // cleared and republished: they must be, so an os that stops reporting leaves no stale series
+    // (the registry has no per-label removal). That all happens inside one mu_ hold, but a scrape
+    // takes only the registry lock, so a scrape can land between a clear and the republish; the
+    // net families clear at the top (a window of the whole sweep) and the spark_fault family
+    // clears immediately before its publish (a window of a few registry lock acquisitions).
     metrics.clear_gauge_family(kGuardianBackendGauge);
     // Guardian durable lifecycle-journal telemetry (#2298 gate 3). Same rule, and it
     // bites hardest here: the writer is sparse (a 0 counter ships no tag), so on a
@@ -3237,6 +3407,10 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     // per-agent reading that nobody may report). The dedup agent COUNTS are server-owned counts
     // published every sweep, 0 included, so they need no clear (same as the OTA gauge).
     metrics.clear_gauge_family(kDedupRowsMaxGauge);
+    // #7658: the Spark runtime catch-counter fault trio is NOT cleared here: every gauge of the
+    // family carries the `os` label and is cleared and re-published as one block at the END of
+    // this pass (see "the Spark runtime catch-counter fault trio" below), so a scrape cannot land
+    // between a top-of-sweep clear and a bottom-of-sweep publish.
 
     // Aggregate
     std::unordered_map<std::string, int> os_counts;
@@ -3433,6 +3607,36 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     static const std::string kKeyGuardianBackend{kGuardianBackendTag};
     int gh_reporting = 0;
     int gh_tag_rejected = 0;
+    // #7658: the Spark runtime catch-counter fault trio (kGuardianSparkFaultMetrics): a COUNT OF
+    // AGENTS per normalized `os`, not a sum. One bucket per os the sweep saw (bounded: the closed
+    // normalize_os set). `reporting` is the denominator: the presence tag parsed AND all three tags
+    // present. `rejected` is the agents with a refused value OR a partial set (so an agent can be
+    // in both, when its set is complete but a sibling value was refused). `counts[i]` is the
+    // reporting agents whose row-i value is above 0.
+    struct GuardianSparkFaultOsBucket {
+        int reporting = 0;
+        int rejected = 0;
+        std::array<int, kNGuardianSparkFaultMetrics> counts{};
+    };
+    std::unordered_map<std::string, GuardianSparkFaultOsBucket> gsf_os;
+    // Same static-destruction-safety rationale as gj_keys above.
+    static const std::array<std::string, kNGuardianSparkFaultMetrics> gsf_keys = [] {
+        std::array<std::string, kNGuardianSparkFaultMetrics> keys;
+        for (std::size_t i = 0; i < kNGuardianSparkFaultMetrics; ++i)
+            keys[i] = kGuardianSparkFaultMetrics[i].tag;
+        return keys;
+    }();
+    // #7658: the File mechanism's directory-identity verification set (kSparkFileVerifyRows): the
+    // same COUNT OF AGENTS per normalized `os` shape as the fault trio above, read through the
+    // shared closed-set helper. One bucket per os the sweep saw, built from THIS sweep only.
+    std::unordered_map<std::string, SparkCountOsBucket<kNSparkFileVerifyRows>> sfv_os;
+    // Same static-destruction-safety rationale as gj_keys above.
+    static const std::array<std::string, kNSparkFileVerifyRows> sfv_keys = [] {
+        std::array<std::string, kNSparkFileVerifyRows> keys;
+        for (std::size_t i = 0; i < kNSparkFileVerifyRows; ++i)
+            keys[i] = kSparkFileVerifyRows[i].tag;
+        return keys;
+    }();
     // Same static-destruction-safety rationale as gj_keys above.
     static const std::array<std::string, kNGuardianHealthMetrics> gh_keys = [] {
         std::array<std::string, kNGuardianHealthMetrics> keys;
@@ -3866,6 +4070,79 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             }
         }
 
+        // #7658: the Spark runtime catch-counter fault trio, a count of agents per os. The bucket
+        // is touched for EVERY agent so `_reporting`/`_tag_rejected` publish (0 included) for each
+        // os the sweep saw. An agent is MEASURED only if its presence tag (row
+        // kGuardianSparkFaultPresenceIndex) parsed AND every sibling tag is present: the agent
+        // writes the presence tag LAST, so a set without it, or a presence tag without a sibling,
+        // is a half-written or forged set. That is counted once in `rejected`, is NOT in
+        // `reporting`, and is in no count (never a clean 0 for a counter nobody sent). A fully
+        // absent trio is skipped (a legacy-path or pre-export agent). A measured agent whose
+        // sibling VALUE is refused is rejected once and still in `reporting`; its valid rows count
+        // and the refused row does not, never clamped. A count therefore never exceeds
+        // `reporting`. In-place reads under the existing mu_ pass: no copy, no new lock, no
+        // allocation per agent after the first agent of an os.
+        {
+            auto& bucket = gsf_os[net_os];
+            bool value_rejected = false;
+            bool presence_valid = false;
+            std::size_t present = 0;
+            std::array<bool, kNGuardianSparkFaultMetrics> counted{};
+            for (std::size_t i = 0; i < kNGuardianSparkFaultMetrics; ++i) {
+                const auto it = snap.status_tags.find(gsf_keys[i]);
+                if (it == snap.status_tags.end())
+                    continue;
+                ++present;
+                switch (classify_guardian_spark_fault_value(it->second)) {
+                case GuardianSparkFaultVerdict::kRejected:
+                    value_rejected = true;
+                    break;
+                case GuardianSparkFaultVerdict::kCounted:
+                    counted[i] = true;
+                    if (i == kGuardianSparkFaultPresenceIndex)
+                        presence_valid = true;
+                    break;
+                case GuardianSparkFaultVerdict::kNotCounted:
+                    if (i == kGuardianSparkFaultPresenceIndex)
+                        presence_valid = true;
+                    break;
+                }
+            }
+            const bool measured = presence_valid && present == kNGuardianSparkFaultMetrics;
+            if (value_rejected || (present > 0 && !measured))
+                ++bucket.rejected;
+            if (measured) {
+                ++bucket.reporting;
+                for (std::size_t i = 0; i < kNGuardianSparkFaultMetrics; ++i)
+                    if (counted[i])
+                        ++bucket.counts[i];
+            }
+        }
+
+        // #7658: the File verification set, a count of agents per os. The bucket is touched for
+        // EVERY agent so `_reporting`/`_tag_rejected` publish (0 included) for each os the sweep
+        // saw. Measured only if the presence row (a 0/1 witness the agent writes LAST) is valid AND
+        // all six tags are present; a partial set or a refused value is counted once in `rejected`
+        // and a partial set is in no count. A measured agent with a refused sibling value is in
+        // `reporting` AND `rejected`; its valid rows count and a count never exceeds `reporting`.
+        // A fully absent set is skipped (every released agent today). Six in-place lookups under
+        // the existing mu_ pass: no copy, no new lock.
+        {
+            auto& bucket = sfv_os[net_os];
+            SparkCountSetTally tally;
+            std::array<bool, kNSparkFileVerifyRows> counted{};
+            tally_spark_count_rows(snap.status_tags, sfv_keys, kSparkFileVerifyPresenceIndex, tally,
+                                   counted);
+            if (tally.rejected(kNSparkFileVerifyRows))
+                ++bucket.rejected;
+            if (tally.measured(kNSparkFileVerifyRows)) {
+                ++bucket.reporting;
+                for (std::size_t i = 0; i < kNSparkFileVerifyRows; ++i)
+                    if (counted[i])
+                        ++bucket.counts[i];
+            }
+        }
+
         // Guardian durable lifecycle-journal telemetry (#2298 gate 3). Unconditional -
         // unlike spark there is no posture/denominator tag to gate on: the writer is
         // sparse, so simply having a key IS the report. Reads go through get_view() so
@@ -3930,10 +4207,17 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             const auto raw = get_view(gh_keys[i]);
             if (raw.empty())
                 continue;
-            if (auto v = parse_guardian_health_count(raw)) {
-                gh_sum[i] += *v;
+            // #7658: the two cumulative VOLUME rows have their own bound (2^53 - 1, a saturating
+            // sum) and, like the age rows below, DELIBERATELY do not feed health_reported_any: an
+            // agent reporting only routine volume is not "an agent with a health counter". Every
+            // other row keeps the 1e9 ceiling and the plain sum, unchanged.
+            const bool volume = is_guardian_health_volume_row(i);
+            if (auto v = volume ? parse_guardian_health_volume_count(raw)
+                                : parse_guardian_health_count(raw)) {
+                gh_sum[i] = volume ? add_guardian_health_volume(gh_sum[i], *v) : gh_sum[i] + *v;
                 gh_reported[i] = true;
-                health_reported_any = true;
+                if (!volume)
+                    health_reported_any = true;
             } else {
                 ++gh_tag_rejected;
             }
@@ -4260,6 +4544,47 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
                     .set(static_cast<double>(counts[i]));
     metrics.gauge(kGuardianBackendReportingGauge).set(static_cast<double>(gb_reporting));
     metrics.gauge(kGuardianBackendTagRejectedGauge).set(static_cast<double>(gb_tag_rejected));
+
+    // #7658: the Spark runtime catch-counter fault trio. The whole family (all five gauges carry
+    // `os`) is cleared HERE, immediately before the republish, rather than at the top of the pass:
+    // an os no agent reported this sweep leaves no stale series, and the window in which a
+    // concurrent scrape sees the family absent shrinks from the whole sweep to the lock
+    // acquisitions below. `_reporting{os}` and `_tag_rejected{os}` publish for every os the sweep
+    // saw, INCLUDING 0; a count publishes (including 0) only for an os whose `_reporting` is above
+    // 0, so an os with no measured agent has NO count series (not measured), never a fabricated
+    // clean 0. Label values are the normalize_os allowlist, never agent bytes.
+    for (const auto& m : kGuardianSparkFaultMetrics)
+        metrics.clear_gauge_family(m.gauge);
+    metrics.clear_gauge_family(kGuardianSparkFaultReportingGauge);
+    metrics.clear_gauge_family(kGuardianSparkFaultTagRejectedGauge);
+    for (const auto& [os, bucket] : gsf_os) {
+        metrics.gauge(kGuardianSparkFaultReportingGauge, {{kGuardianSparkFaultLabelOs, os}})
+            .set(static_cast<double>(bucket.reporting));
+        metrics.gauge(kGuardianSparkFaultTagRejectedGauge, {{kGuardianSparkFaultLabelOs, os}})
+            .set(static_cast<double>(bucket.rejected));
+        if (bucket.reporting > 0)
+            for (std::size_t i = 0; i < kNGuardianSparkFaultMetrics; ++i)
+                metrics
+                    .gauge(kGuardianSparkFaultMetrics[i].gauge, {{kGuardianSparkFaultLabelOs, os}})
+                    .set(static_cast<double>(bucket.counts[i]));
+    }
+
+    // #7658: the File verification set, published from the SAME table the HELP is registered from.
+    // The whole family (six counts and both meta gauges) is cleared and republished by one call,
+    // from this sweep's buckets only (NOT scrape-atomic: see the publisher's note, which sets
+    // `_reporting` last). An os with a fresh agent publishes both meta gauges (0 included), its
+    // counts exist only while its `_reporting` is above 0, and when the last fresh agent of an os
+    // ages out every series for that os disappears at the next sweep.
+    publish_spark_count_set(metrics, kSparkFileVerifyRows, kSparkFileVerifyReportingGauge,
+                            kSparkFileVerifyTagRejectedGauge, sfv_os);
+
+    // #7658: reached only when every step above completed (a throw leaves the previous value). A
+    // sweep that throws part-way leaves the families above half-published, which is why this
+    // timestamp, and not a gauge's own presence, is the signal that the rollup is current.
+    metrics.gauge(kHealthSweepLastSuccessGauge)
+        .set(static_cast<double>(std::chrono::duration_cast<std::chrono::seconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count()));
 }
 
 void AgentHealthStore::recompute_perf_os_gauges(

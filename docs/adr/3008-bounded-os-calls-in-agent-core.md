@@ -118,20 +118,29 @@ covers the wait for the slot and the call together.
 ### D5. The plugin boundary
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`
-  (which itself includes only `bounded_status.hpp` of this decision's headers) and the `win_*.hpp` headers only. It does
-  not include `bounded_single_flight.hpp`.
+  (which itself includes only `bounded_status.hpp` of this decision's headers), `file_content_read.hpp` and the
+  `win_*.hpp` headers only. It does not include `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
   (`YUZU_AGENT_CORE_CONSUMER`).
 - Production functions take no default argument and no `std::function`. The `_for_test` seams are
   for test binaries.
 - `read_hklm_values` is a generic read-only `HKEY_LOCAL_MACHINE` reader, not an allow-list. Its key
-  and value names are compile-time constants in the caller, never operator input.
+  and value names are compile-time constants in the caller, never operator input. There is one exception, the
+  certificates `protocols` SQL Server source: it builds `<constant root>\<instance>\<constant tail>` from a child
+  name it listed under the constant root with this reader, in both registry views. That name is admitted only
+  through a closed validator in the caller (`valid_sql_instance_key`: letters, digits, `_`, `.` and `$`, 1 to 64
+  bytes, no `..`, no leading or trailing dot), a test pins the validator, and the name is never operator input. A
+  second consumer of a host-listed child name is a new decision, not a use of this exception.
 - `bounded_wait.hpp` is superseded for plugin use. Agent-core and test binaries remain valid
   callers. Existing plugin-local sites are frozen by `tests/test_bounded_os_call_lexical.py` until
   each moves. The gate also refuses the listed direct Windows calls (`OpenFileById` among them), any
   spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL` or `FSCTL_GET_NTFS_VOLUME_DATA`, a
-  direct include of the driver and a `_for_test` seam in plugin sources.
+  direct include of the driver, a `_for_test` seam in plugin sources and any spelling of
+  `read_file_content_chunk` in a plugin (its allow-list names three files, all in the certificates plugin:
+  `certificates_file_leg.hpp`, the POSIX leg the `discover` and `scan` shells share, and
+  `certificates_scan_win.cpp`, the Windows shell of `scan` (ADR-3010, the first consumers), and `protocols_reader.cpp`, which reads the protocol configuration files and types a
+  directory by one byte; a plugin that reads a file's content adds its file to the gate, on purpose).
 
 ### D6. Deadline sizing
 
@@ -155,11 +164,41 @@ covers the wait for the slot and the call together.
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
+| `read_account_sids` | `win_account_sid.hpp` | `kAccountSidDeadline` | 5000 ms | `g_account_sid_slot` | one lookup call for up to 64 account names |
+| `run_session_task` | `win_session_task.hpp` (agent-core `src/`, not in the include directory a plugin sees) | `kSessionTaskRunDeadline` | 10000 ms | `g_run_slot` | one start of the helper task in one session |
+| `register_session_task`, `unregister_session_task` | `win_session_task.hpp` (same) | `kSessionTaskRegisterDeadline` | 30000 ms | `g_register_slot` | one registration or one removal of the task |
+| `read_cert_store_names` | `win_cert_store_read.hpp` | `kCertStoreNamesDeadline` | 5000 ms | `g_cert_names_slot` | one `CertEnumSystemStore` of one location, up to 1,024 names |
+| `read_cert_store_page` | `win_cert_store_read.hpp` | `kCertStorePageDeadline` | 15000 ms | `g_cert_page_slot` | the open of one system store (read-only, existing-only) and both enumeration passes of one page: every identity into the page selector, then the bytes and the properties of the selected contexts, up to 256 items |
+| `read_cert_store_item_by_sha1` | `win_cert_store_read.hpp` | `kCertStoreFindDeadline` | 5000 ms | `g_cert_find_slot` | the read-only, existing-only open of one system store and one find by SHA-1 thumbprint; only the SHA-256 identity of the certificate found comes back (the protocols action's binding resolver, ADR-3010 D11). The store name is host data (the HTTP.sys `SslCertStoreName` value, an IIS store name), so a name that is not `valid_cert_store_name` (1 to 64 bytes of ASCII letters, digits, space, `_`, `-` and `.`: no computer prefix, path, colon or control byte) is refused before the worker starts, on every OS, as `open_error` 123. The open and the find keep their own errors (`open_error`, `find_error`): not found is only no such store (2) or `CRYPT_E_NOT_FOUND` from the find, and any other failure of either is a read that could not find out |
+
+Three macOS reads of the certificates `discover` action (`yuzu::agent`, `keychain_read.hpp`, ADR-3010) run on the same driver, each on its own slot, beside the older `read_keychain_bounded`, which stays on `bounded_call_ex` and is not touched:
+
+| Function (`yuzu::agent`) | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|
+| `read_keychain_page_bounded` | `kKeychainPageDeadline` | 15000 ms | `g_keychain_page_slot` | the open and status of one keychain, the certificate query with attributes, the attributes-only query of its private keys (a public key hash each, no key read), and the copy of one page, up to 20,000 certificates looked at |
+| `read_keychain_search_list_bounded` | `kKeychainListDeadline` | 5000 ms | `g_keychain_list_slot` | the system and common domain search lists, up to 64 keychains |
+| `read_trust_settings_page_bounded` | `kTrustSettingsDeadline` | 15000 ms | `g_trust_settings_slot` | the certificates with trust settings in one domain and the settings of one page, up to 20,000 certificates looked at |
+
+The measured worst healthy time that sets each constant is reported in the pull request that adds the function, as D6 requires; each constant is to be at least four times it.
 
 `read_binary_version` (`yuzu::agent`, `binary_version_read.hpp`, constant `kBinaryVersionDeadline`, 2000 ms, slot `g_slot`) is a portable read: a Linux, macOS and Windows worker that re-opens one file and reads its executable header, one file per call, and waits behind a healthy call inside the same deadline. Its worker owns every descriptor and handle (D3) and sets its own thread environment. The measured worst healthy time that sets the constant is reported in the pull request that adds the function, as D6 requires.
 
 `yuzu::agent::read_device_load` (`agents/core/src/device_load_read.hpp`, `kDeviceLoadDeadline` 1000 ms,
 `g_load_slot`) bounds one device load reading on every OS.
+
+`yuzu::agent::read_file_content_chunk` (`agents/core/include/yuzu/agent/file_content_read.hpp`,
+`kFileContentDeadline` 5000 ms, `g_content_slot`) bounds one chunk of a file's content, at most 1 MiB, on every
+OS. One deadline covers the path acquisition, the open or opens, the two stamps and the one read; the worker
+opens the file again through the shared walker legs on every call and returns copied bytes. A multi-chunk read
+(`yuzu::shared::fs_read::read_bounded`) checks its own deadline between calls and does not pass the remainder
+down, so a read can end one chunk call past its deadline: a caller that needs a hard bound sets its deadline one
+chunk deadline early. What one call reads is confined: a regular file only, with no link or reparse point
+followed, none on a refused mount or on a network, FUSE or pseudo filesystem, none the OS marks as a cloud
+placeholder or offline file at the open (a file that becomes one between that check and the read is read: the
+residual is stated in the `file_content_read.hpp` banner), and on macOS only with dataless materialisation switched off, else the call is
+refused. The refused-mount list is a test of spelling, so the reader reintroduces the D7 residual: a hang on a
+mount nothing refused abandons the worker and holds `g_content_slot` until the OS returns, and every call in
+between answers `Abandoned`.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover
@@ -167,10 +206,20 @@ more passes a longer deadline.
 
 Measurement for `read_physical_drives` (PR #8939, 2026-11-28, one bare-metal Windows 11 host with one NVMe drive, MSVC debug build, measured while another build was running): five runs of the whole `hardware.disks` action, which includes two WMI queries and the process start of the capture tool, took 73 to 80 ms. The 5000 ms deadline is about 60 times the worst of them.
 
+The three measurements for `read_file_content_chunk` below come from throwaway programs that are not committed. The Windows run was made before the file's change time was added to the stamp (one more `GetFileInformationByHandleEx` call per stamp), so it does not include that call.
+
+Measurement for `read_file_content_chunk` (2026-12-03, the macOS development host: Apple M4, macOS 27.2, debug build, idle, a 3 MiB file in the page cache): 400 sequential calls per size, each including the worker hand-off and the open through the legs. A 262,144-byte chunk took p50 0.13 ms, p95 0.15 ms, worst 1.49 ms; a 1,048,576-byte chunk took p50 0.15 ms, p95 0.17 ms, worst 0.21 ms. The 5000 ms deadline is more than 3,000 times the worst of them.
+
+Measurement for `read_file_content_chunk` on Windows (2026-12-03, one Windows 11 Pro host, OS build 10.0.26200, an NTFS volume, MSVC debug build, a 3 MiB file in the page cache on a Defender-excluded path, not idle: a Linux build ran on the same box; a throwaway program with the same loop, not committed): two runs of 400 sequential calls per size. A 262,144-byte chunk took p50 0.403 and 0.503 ms, p95 0.532 and 0.645 ms, worst 0.643 and 0.806 ms; a 1,048,576-byte chunk took p50 0.825 and 0.839 ms, p95 1.041 and 1.127 ms, worst 3.002 and 2.608 ms. The 5000 ms deadline is more than 1,600 times the worst of them.
+
+Measurement for `read_file_content_chunk` on Linux (2026-12-03, the kingsley WSL lane host: kernel 6.18.58.1-microsoft-standard-WSL2, an ext4 volume, debug build, a 3 MiB file in the page cache, not guaranteed idle: a throwaway program with the same loop, not committed): 400 sequential calls per size, every call completed. A 262,144-byte chunk took p50 0.113 ms, p95 0.153 ms, worst 0.244 ms; a 1,048,576-byte chunk took p50 0.141 ms, p95 0.175 ms, worst 0.294 ms. The 5000 ms deadline is more than 17,000 times the worst of them. The macOS figures above come from the run made at the build commit and were not repeated at the final commit.
+
+A cold file, and a network or spinning disk, are not covered by these figures; D6 needs the deadline at least four times the worst healthy read on a real host, so a host that measures a chunk over 1,250 ms raises the constant.
 
 ### D7. Not covered; stays in #3925
 
-- File reads on dead network mounts.
+- File reads on dead network mounts (including a `read_file_content_chunk` of a path on a mount nothing
+  refused).
 - The reconnect thread-pool join.
 - The busy-worker and queue-depth metric.
 - The `disk_actions` `DeviceIoControl` volume reads.
@@ -206,8 +255,9 @@ They are valid callers:
 - `passwd_lookup.cpp` (account database lookups).
 - `enrollment_token_file.hpp` (the enrollment token file read).
 - `server_address_resolver.cpp` (server name resolution).
-- `sync_source_installed_software.cpp` (the time limit on a plugin capture). Its worker runs plugin
-  code, so teardown waits for it and hard-exits instead of unloading under it.
+- `bounded_collectors.cpp` (the time limit on a plugin capture, for the installed-software and
+  device_ci sources). Its worker runs plugin code, so teardown waits for it and hard-exits instead of
+  unloading under it.
 
 ## The #3925 acceptance criteria
 
