@@ -13,7 +13,12 @@
  *    case, where the key identifier comes after a critical extension.
  *  - leading zero octets ignored in the serial comparison: "a serial is compared by value".
  *  - the depth cap `kMaxNestedDepth` in `collect_roles`: "signer_roles stops at depth 3 and says so".
- *  - the total cap `kMaxCmsCerts` in `Walk::add`: "signer_roles reports at most kMaxCmsCerts and says so".
+ *  - the total cap `kMaxCmsCerts` in `Walk::add`, and the stop noted when the list fills: "signer_roles reports at
+ *    most kMaxCmsCerts and says so" (the exact bound).
+ *  - the standard timestamp attribute in `is_token_oid`: "timestamp certificates carried only inside the token are
+ *    returned" (its second attribute) and "a nested value is checked as a SignedData".
+ *  - the de-duplication and the precedence of `Walk::add`: "a certificate is reported once, with the highest role
+ *    it earns".
  *  - the stop notes of `scan_unsigned_attrs` and `read_level`: "signer_roles keeps what it read and says what it
  *    could not", "a countersignature is a SignerInfo" (a note here fails it) and the signer info bound.
  *  - the timestamp flag carried into a nested level: "a signature nested inside a timestamp token".
@@ -23,13 +28,19 @@
  *  - the exact [0] primitive test of a subject key identifier in `read_signer_info`: "a signer identifier that
  *    is not a primitive [0]".
  *  - the mandatory signerInfos SET in `read_level`: "no signerInfos element" (and the empty SET that reads).
- *  - the indefinite-length branch of `read_ber`: "an indefinite length reads as its definite twin", and its two
- *    refusals, "an indefinite length with no end-of-contents" and "an indefinite length on a primitive value".
+ *  - the indefinite-length branch of `read_ber`: the sections "an indefinite length reads as its definite twin" and
+ *    "every proper prefix of the indefinite length twin", and its two refusals, "an indefinite length with no
+ *    end-of-contents" and "an indefinite length on a primitive value".
  *  - the depth cap of `read_ber` and `structure_ok`: "an indefinite length nested past 32".
- *  - the `c->indefinite` term for a certificate entry in `read_level`: "a certificate in the indefinite length
- *    form is refused".
- *  - the eContent branches of `read_level`: "read_signed_data reads the forms of eContent" and "an eContent that is
- *    neither an OCTET STRING nor a SEQUENCE".
+ *  - the per-entry `shape_ok` and the `!c` break of the certificate set loop in `read_level`: "signer_roles keeps the
+ *    certificates around a set entry that does not read" (lenient) and "parts out of shape" (strict).
+ *  - `shape_ok` on a countersignature, and the two-member envelope of an Attribute, in `scan_unsigned_attrs`:
+ *    "signer_roles does not take a countersignature whose own parts do not read" and "signer_roles keeps what it
+ *    read and says what it could not".
+ *  - the `c->indefinite` term for a certificate entry in `read_level`: "parts out of shape" (strict) and "signer_roles
+ *    skips a certificate set entry that is not a definite-length SEQUENCE and says so" (lenient).
+ *  - the eContent branches of `read_level`: "read_signed_data reads the three forms of eContent" and, for the
+ *    refusals, "parts out of shape".
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -43,6 +54,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace yuzu::shared::cert::cms;
@@ -100,14 +112,15 @@ SdSpec timestamp_spec() {
 
 Der timestamp_token() { return signed_data(timestamp_spec()); }
 
-// The signature with its token; `ber` writes the ContentInfo, [0] and SignedData of both with indefinite lengths.
-Der signed_with_timestamp(bool ber = false) {
+// The signature with its token under attribute `attr`; `ber` writes the ContentInfo, [0] and SignedData of both with
+// indefinite lengths.
+Der signed_with_timestamp(bool ber = false, std::string_view attr = kOidRfc3161Token) {
     SdSpec s;
     s.econtent_type = "1.3.6.1.4.1.311.2.1.4"; // SPC indirect data
     s.econtent = bytes("indirect-data-content");
     s.certs = {certificate(kLeaf), certificate(kInter)};
     const Der token = ber ? signed_data_ber(timestamp_spec()) : timestamp_token();
-    s.signers = {signer_info_for(kLeaf, attribute(kOidRfc3161Token, token))};
+    s.signers = {signer_info_for(kLeaf, attribute(attr, token))};
     return ber ? signed_data_ber(s) : signed_data(s);
 }
 
@@ -128,7 +141,14 @@ void require_roles(const Roles& got, const Der& input, const std::vector<Want>& 
     }
 }
 
-std::vector<Der> tiny_certs(std::size_t n) { return std::vector<Der>(n, Der{0x30, 0x00}); }
+// `n` distinct SEQUENCEs that are no certificate: each holds its own INTEGER, from `first`.
+std::vector<Der> tiny_certs(std::size_t n, std::size_t first = 0) {
+    std::vector<Der> out;
+    out.reserve(n);
+    for (std::size_t i = 0; i < n; ++i)
+        out.push_back(seq(integer(first + i)));
+    return out;
+}
 
 } // namespace
 
@@ -440,7 +460,7 @@ TEST_CASE("cert_cms: read_signed_data refuses the hostile set", "[cert_cms]") {
             s.signers = {signer_info_for(kLeaf, attribute(type, value))};
             return signed_data(s);
         };
-        for (const auto type : {kOidRfc3161Token, kOidNestedSignature}) {
+        for (const auto type : {kOidRfc3161Token, kOidTimestampToken, kOidNestedSignature}) {
             INFO(type);
             CHECK(read_signed_data(sp(with_attr(type, signed_data(spec)))).has_value()); // the control
             CHECK(read_signed_data(sp(with_attr(type, signed_data_ber(spec)))).has_value()); // its indefinite twin
@@ -499,23 +519,49 @@ TEST_CASE("cert_cms: read_signed_data refuses the hostile set", "[cert_cms]") {
 
 // ---- signer_roles ---------------------------------------------------------------------------------------------
 
-TEST_CASE("cert_cms: signer_roles marks all four roles in a signature with a timestamp token", "[cert_cms]") {
-    const Der der = signed_with_timestamp();
-    const auto roles = signer_roles(sp(der));
-    require_roles(roles, der,
-                  {{certificate(kLeaf), Role::signer},
-                   {certificate(kInter), Role::chain},
-                   {certificate(kTsa), Role::timestamp_signer},
-                   {certificate(kTsaRoot), Role::timestamp_chain}});
+TEST_CASE("cert_cms: timestamp certificates carried only inside the token are returned", "[cert_cms]") {
+    // The outer set holds the signer and its issuer; the token holds the timestamp signer and its issuer, and no
+    // certificate of the token is in the outer set. Each attribute and each length form reads the same four.
+    for (const std::string_view attr : {kOidRfc3161Token, kOidTimestampToken}) {
+        for (const bool ber : {false, true}) {
+            INFO(attr << (ber ? ", indefinite lengths" : ", definite lengths"));
+            const Der der = signed_with_timestamp(ber, attr);
+            REQUIRE(read_signed_data(sp(der)).has_value());
+            const auto roles = signer_roles(sp(der));
+            require_roles(roles, der,
+                          {{certificate(kLeaf), Role::signer},
+                           {certificate(kInter), Role::chain},
+                           {certificate(kTsa), Role::timestamp_signer},
+                           {certificate(kTsaRoot), Role::timestamp_chain}});
+            // The two timestamp certificates lie inside the token, which lies inside the attribute value.
+            const Der token = ber ? signed_data_ber(timestamp_spec()) : timestamp_token();
+            const auto at = std::search(der.begin(), der.end(), token.begin(), token.end());
+            REQUIRE(at != der.end());
+            const unsigned char* first = &*at;
+            for (const std::size_t i : {2, 3}) {
+                REQUIRE(roles.certs.size() == 4);
+                CHECK(roles.certs[i].der.data() >= first);
+                CHECK(roles.certs[i].der.data() + roles.certs[i].der.size() <= first + token.size());
+            }
+        }
+    }
 }
 
-TEST_CASE("cert_cms: the indefinite length twin of a signature gives the same certificates and roles", "[cert_cms]") {
-    const Der twin = signed_with_timestamp(true);
-    REQUIRE(read_signed_data(sp(twin)).has_value());
-    require_roles(signer_roles(sp(twin)), twin,
-                  {{certificate(kLeaf), Role::signer},
-                   {certificate(kInter), Role::chain},
-                   {certificate(kTsa), Role::timestamp_signer},
+TEST_CASE("cert_cms: a certificate is reported once, with the highest role it earns", "[cert_cms]") {
+    // The outer set holds the signer, its issuer twice, and the timestamp signer (a chain certificate there). The
+    // token's set holds the timestamp signer (the token's signer), the issuer again, the timestamp root and the
+    // outer signer again.
+    SdSpec token;
+    token.certs = {certificate(kTsa), certificate(kInter), certificate(kTsaRoot), certificate(kLeaf)};
+    token.signers = {signer_info_for(kTsa)};
+    SdSpec outer;
+    outer.certs = {certificate(kLeaf), certificate(kInter), certificate(kTsa), certificate(kInter)};
+    outer.signers = {signer_info_for(kLeaf, attribute(kOidRfc3161Token, signed_data(token)))};
+    const Der der = signed_data(outer);
+    require_roles(signer_roles(sp(der)), der,
+                  {{certificate(kLeaf), Role::signer},           // signer, then timestamp_chain: signer wins
+                   {certificate(kInter), Role::timestamp_chain}, // chain, then timestamp_chain: listed where first met
+                   {certificate(kTsa), Role::timestamp_signer},  // chain, then the token's signer
                    {certificate(kTsaRoot), Role::timestamp_chain}});
 }
 
@@ -662,7 +708,7 @@ TEST_CASE("cert_cms: signer_roles stops at depth 3 and says so", "[cert_cms]") {
 
 TEST_CASE("cert_cms: signer_roles reports at most kMaxCmsCerts and says so", "[cert_cms]") {
     SdSpec nested;
-    nested.certs = tiny_certs(200);
+    nested.certs = tiny_certs(200, 4000);
     SdSpec outer;
     outer.certs = tiny_certs(4000);
     outer.signers = {signer_info_for(kLeaf, attribute(kOidNestedSignature, signed_data(nested)))};
@@ -692,13 +738,21 @@ TEST_CASE("cert_cms: signer_roles reports at most kMaxCmsCerts and says so", "[c
     CHECK(over_roles.certs.size() == kMaxCmsCerts);
     CHECK(over_roles.stop == Stop::count);
 
-    // The control: exactly the bound, and nothing else to read, is a complete walk.
+    // Exactly the bound: the list is full, and it cannot say whether more followed, so it is a count stop.
     SdSpec exact;
     exact.certs = tiny_certs(kMaxCmsCerts);
     const Der exact_der = signed_data(exact);
     const auto exact_roles = signer_roles(sp(exact_der));
     CHECK(exact_roles.certs.size() == kMaxCmsCerts);
-    CHECK(exact_roles.stop == Stop::none);
+    CHECK(exact_roles.stop == Stop::count);
+
+    // The control: one fewer is a complete walk.
+    SdSpec below;
+    below.certs = tiny_certs(kMaxCmsCerts - 1);
+    const Der below_der = signed_data(below);
+    const auto below_roles = signer_roles(sp(below_der));
+    CHECK(below_roles.certs.size() == kMaxCmsCerts - 1);
+    CHECK(below_roles.stop == Stop::none);
 }
 
 TEST_CASE("cert_cms: signer_roles reports more than 64 signer infos as a count stop", "[cert_cms]") {

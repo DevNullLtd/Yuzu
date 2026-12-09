@@ -18,12 +18,12 @@
  * certificate is returned as the exact bytes of its own definite-length SEQUENCE.
  *
  * TOTALITY. Nothing escapes: a throw (an allocation failure, in practice) reads as nullopt from
- * `read_signed_data` and as no roles with Stop::count from `signer_roles`. Nothing reads outside its span. Every element a
- * SignedData holds is checked to `der::kMaxDepth` (detail::structure_ok) before it is used, so a truncated
- * element, a missing end-of-contents or a deeper nest is refused. A signer's unsigned attributes are checked
- * attribute by attribute: each is an OID and a SET, and one that carries more signature material is checked as
- * the structure it must be (an RFC 3161 token or a nested signature as a SignedData of its own, so the depth
- * counts from each nested ContentInfo; a countersignature as a SignerInfo), down to the depth `signer_roles`
+ * `read_signed_data` and as no roles with Stop::count from `signer_roles`. Nothing reads outside its span. Every
+ * element a SignedData holds is checked to `der::kMaxDepth` (detail::structure_ok) before it is used, so a
+ * truncated element, a missing end-of-contents or a deeper nest is refused. A signer's unsigned attributes are
+ * checked attribute by attribute: each is an OID and a SET, and one that carries more signature material is
+ * checked as the structure it must be (an RFC 3161 token or a nested signature as a SignedData of its own, so the
+ * depth counts from each nested ContentInfo; a countersignature as a SignerInfo), down to the depth `signer_roles`
  * walks. Past that depth nothing is read, so a value there is checked for its framing only. Counts are bounded
  * before use: a SignedData with more than `kMaxCmsCerts` certificates or `detail::kMaxSignerInfos` signer infos
  * reads as nullopt.
@@ -43,6 +43,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -64,7 +65,7 @@ struct SignerInfo {
 
 struct SignedData {
     std::string econtent_type;                 ///< eContentType as dotted decimal
-    std::span<const unsigned char> econtent;   ///< an OCTET STRING's contents or a SEQUENCE's whole encoding; else empty
+    std::span<const unsigned char> econtent;   ///< an OCTET STRING's contents, a SEQUENCE's whole encoding, else empty
     std::vector<std::span<const unsigned char>> certificates; ///< each X.509 Certificate, header included
     std::vector<SignerInfo> signer_infos;
 };
@@ -84,6 +85,7 @@ using Bytes = std::span<const unsigned char>;
 
 inline constexpr std::string_view kOidSignedData = "1.2.840.113549.1.7.2";
 inline constexpr std::string_view kOidRfc3161Token = "1.3.6.1.4.1.311.3.3.1";     // szOID_RFC3161_counterSign
+inline constexpr std::string_view kOidTimestampToken = "1.2.840.113549.1.9.16.2.14"; // id-aa-timeStampToken
 inline constexpr std::string_view kOidCounterSignature = "1.2.840.113549.1.9.6";  // id-countersignature
 inline constexpr std::string_view kOidNestedSignature = "1.3.6.1.4.1.311.2.4.1";  // szOID_NESTED_SIGNATURE
 
@@ -223,6 +225,11 @@ private:
     return d::oid_to_string(d::content_of(b, t));
 }
 
+/// An attribute whose value is an RFC 3161 timestamp token: a ContentInfo holding a SignedData.
+[[nodiscard]] inline bool is_token_oid(std::string_view oid) noexcept {
+    return oid == kOidRfc3161Token || oid == kOidTimestampToken;
+}
+
 /// One SignerInfo (RFC 5652 5.3): version, sid, digestAlgorithm, [0] signedAttrs OPTIONAL,
 /// signatureAlgorithm, signature, [1] unsignedAttrs OPTIONAL. nullopt for any other shape. The unsigned
 /// attributes are returned as bytes: `unsigned_attrs_ok` checks them.
@@ -278,10 +285,10 @@ private:
 
 /// The unsigned attributes of one SignerInfo (a run of Attribute elements) are well formed: each is a SEQUENCE of
 /// an OID and a SET of values. The values of an attribute that carries more signature material are checked as the
-/// structure they must be: an RFC 3161 token and a nested signature as a SignedData of their own at `depth + 1`
-/// (so the depth counts from each nested ContentInfo), a countersignature as a SignerInfo, whose own unsigned
-/// attributes nothing reads and are checked as plain DER. Past kMaxNestedDepth `signer_roles` reads no nested
-/// SignedData, so a token or nested signature there is checked for its framing only. Any other attribute is
+/// structure they must be: an RFC 3161 token (either attribute) and a nested signature as a SignedData of their own
+/// at `depth + 1` (so the depth counts from each nested ContentInfo), a countersignature as a SignerInfo, whose own
+/// unsigned attributes nothing reads and are checked as plain DER. Past kMaxNestedDepth `signer_roles` reads no
+/// nested SignedData, so a token or nested signature there is checked for its framing only. Any other attribute is
 /// checked to der::kMaxDepth.
 [[nodiscard]] inline bool unsigned_attrs_ok(Bytes attrs, std::size_t depth) {
     BerReader ar(attrs, 0, attrs.size());
@@ -299,7 +306,7 @@ private:
         if (!oid)
             return false;
         const bool counter = *oid == kOidCounterSignature;
-        const bool signed_data = *oid == kOidRfc3161Token || *oid == kOidNestedSignature;
+        const bool signed_data = is_token_oid(*oid) || *oid == kOidNestedSignature;
         if (!counter && !signed_data) {
             if (!shape_ok(attrs, *values))
                 return false;
@@ -592,11 +599,12 @@ struct Nested {
     bool timestamp{false};
 };
 
-/// The attributes of one signer's unsigned attributes that carry more signature material: an RFC 3161 token and
-/// a nested signature (each a ContentInfo, kept in `nested`) and a countersignature (a SignerInfo, kept in
-/// `counters`). Each list holds at most kMaxSignerInfos entries. What does not read as an Attribute, a value of a
-/// followed type that does not read as a SignerInfo or an element, and a value past the bound are noted in `stop`
-/// (the attributes of other types are not read).
+/// The attributes of one signer's unsigned attributes that carry more signature material: an RFC 3161 token (either
+/// attribute) and a nested signature (each a ContentInfo, kept in `nested`) and a countersignature (a SignerInfo,
+/// kept in `counters`). Each list holds at most kMaxSignerInfos entries. What does not read as an Attribute (an OID
+/// and a SET, nothing more), a value of a followed type that does not read as a SignerInfo (every part of it
+/// framed, as `unsigned_attrs_ok` checks it) or as an element, and a value past the bound are noted in `stop` (the
+/// values of other types are not read).
 inline void scan_unsigned_attrs(Bytes attrs, bool timestamp, std::vector<SignerInfo>& counters,
                                 std::vector<Nested>& nested, Stop& stop) {
     BerReader ar(attrs, 0, attrs.size());
@@ -622,7 +630,7 @@ inline void scan_unsigned_attrs(Bytes attrs, bool timestamp, std::vector<SignerI
             note(stop, Stop::malformed);
             continue;
         }
-        const bool token = *oid == kOidRfc3161Token;
+        const bool token = is_token_oid(*oid);
         const bool counter = *oid == kOidCounterSignature;
         if (!token && !counter && *oid != kOidNestedSignature)
             continue;
@@ -653,18 +661,41 @@ inline void scan_unsigned_attrs(Bytes attrs, bool timestamp, std::vector<SignerI
     }
 }
 
+/// Which role wins when one certificate earns two: signer, then timestamp_signer, timestamp_chain, chain.
+[[nodiscard]] constexpr int precedence(Role r) noexcept {
+    switch (r) {
+    case Role::signer: return 0;
+    case Role::timestamp_signer: return 1;
+    case Role::timestamp_chain: return 2;
+    case Role::chain: return 3;
+    }
+    return 3;
+}
+
 /// What a `signer_roles` walk has found so far, and why it stopped short, if it did.
 struct Walk {
     std::vector<RoledCert> certs;
+    std::unordered_map<std::string_view, std::size_t> seen; ///< the bytes of each certificate of `certs`, by index
     Stop stop{Stop::none};
 
-    /// One more certificate; past kMaxCmsCerts it is dropped and `stop` says so.
+    /// One more certificate: each distinct byte string once, in the order met, with the role that wins. The list
+    /// holds at most kMaxCmsCerts; reaching that many is Stop::count (nothing says whether more followed), and a
+    /// further distinct one is dropped.
     void add(Bytes cert, Role role) {
+        const std::string_view key(reinterpret_cast<const char*>(cert.data()), cert.size());
+        if (const auto it = seen.find(key); it != seen.end()) {
+            if (precedence(role) < precedence(certs[it->second].role))
+                certs[it->second].role = role;
+            return;
+        }
         if (certs.size() >= kMaxCmsCerts) {
             note(stop, Stop::count);
             return;
         }
+        seen.emplace(key, certs.size());
         certs.push_back({cert, role});
+        if (certs.size() >= kMaxCmsCerts)
+            note(stop, Stop::count);
     }
 };
 
@@ -704,15 +735,17 @@ inline void collect_roles(Bytes der, std::size_t depth, bool timestamp, Walk& w)
 
 /// The certificates of `der` (one ContentInfo) with their roles, and where the walk stopped: `signer` for a
 /// certificate a SignerInfo names by issuer and serial or by subject key identifier, `chain` for the rest; then the
-/// same for each SignedData carried in a signer's unsigned attributes (an RFC 3161 token, a nested signature), to
-/// depth kMaxNestedDepth, where a certificate of a timestamp token is `timestamp_signer` or `timestamp_chain`. The
-/// signer of a countersignature is `timestamp_signer` among the certificates of the SignedData that carries it; the
-/// rest of its chain there stays `chain`, since roles come from the signer match and no chain is built.
+/// same for each SignedData carried in a signer's unsigned attributes (an RFC 3161 token under either attribute, a
+/// nested signature), to depth kMaxNestedDepth, where a certificate of a timestamp token is `timestamp_signer` or
+/// `timestamp_chain`. The signer of a countersignature is `timestamp_signer` among the certificates of the
+/// SignedData that carries it; the rest of its chain there stays `chain`, since roles come from the signer match and
+/// no chain is built. Each distinct byte string is returned once, in the order met, with the role that wins when it
+/// earns two: signer, then timestamp_signer, timestamp_chain, chain.
 ///
 /// `stop` is Stop::none only when the walk saw everything; in every other case the certificates found up to there
 /// are returned. A `der` whose outer value does not read as a ContentInfo to a SignedData gives no certificates and
-/// Stop::malformed. At most kMaxCmsCerts entries in all, and at most detail::kMaxSignerInfos signer infos in one
-/// SignedData.
+/// Stop::malformed. At most kMaxCmsCerts entries in all: a list that reaches that many is Stop::count (a further
+/// distinct certificate is dropped), as is a SignedData with more than detail::kMaxSignerInfos signer infos.
 [[nodiscard]] inline Roles signer_roles(std::span<const unsigned char> der) try {
     detail::Walk w;
     detail::collect_roles(der, 0, false, w);

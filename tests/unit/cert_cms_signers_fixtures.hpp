@@ -164,6 +164,7 @@ inline Der attribute(std::string_view type_oid, const Der& value) {
 inline constexpr std::string_view kOidSignedData = "1.2.840.113549.1.7.2";
 inline constexpr std::string_view kOidData = "1.2.840.113549.1.7.1";
 inline constexpr std::string_view kOidRfc3161Token = "1.3.6.1.4.1.311.3.3.1";
+inline constexpr std::string_view kOidTimestampToken = "1.2.840.113549.1.9.16.2.14";
 inline constexpr std::string_view kOidCounterSignature = "1.2.840.113549.1.9.6";
 inline constexpr std::string_view kOidNestedSignature = "1.3.6.1.4.1.311.2.4.1";
 
