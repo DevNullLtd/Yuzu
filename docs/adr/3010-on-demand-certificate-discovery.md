@@ -379,7 +379,9 @@ exception. The signature lists of a firmware variable are framed by the pure `ce
 Acceptance is structural and total: the bytes are exactly one definite-length object with no byte after it, every TLV
 reads to the nesting cap of the DER reader, and each part a decoder names is present in its place with its tag; anything
 else is refused and is never an object; a file with a relatives extension, or a PEM block with a relatives label (D10b), that
-is refused makes its source `partial` with `unreadable_file`. A trust list is accepted
+is refused makes its source `partial` with `unreadable_file`. A revocation list or an OCSP response whose issuer, key
+identifier or responder is over the bound of one value (64 KiB; a key identifier or responder key of more than 32,768
+octets, which is 64 KiB as hex) is refused the same way, and no value is emitted cut. A trust list is accepted
 only under its own content type and a timestamp token only under its own: a token of the other type is refused however
 well formed its content is. Signatures are read for their framing and never verified, so no row says that a list, a
 response or a token is valid or authentic. **Entries are counted and never listed:** the revoked entries of a list
