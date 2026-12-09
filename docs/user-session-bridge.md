@@ -279,7 +279,7 @@ A user signed in in two sessions is asked in one session only for a survey (the 
 A call reaches every active session.
 
 **macOS.** One bounded read, `read_gui_sessions` (5 s, ADR-3008), copies the SystemConfiguration
-dynamic-store value `State:/Users/ConsoleUser` and its `SessionInfo` array: per row the user id, the
+dynamic-store value `State:/Users/ConsoleUser` and its `SessionInfo` array: per row the user id, the <!-- personal-data-ok: a SystemConfiguration key name, not a home path -->
 audit session id, the short account name, and whether the session is on the console and the login is
 done. A row that is missing a key or has a key of the wrong type, a read that did not complete and an
 array over 256 rows each make the list **unknown**, never an empty list; an unknown list reaches

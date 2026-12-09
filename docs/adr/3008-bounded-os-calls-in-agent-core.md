@@ -183,7 +183,7 @@ Two macOS calls of the user-session bridge (`yuzu::agent`, internal to agent-cor
 
 | Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
 |---|---|---|---|---|---|
-| `read_gui_sessions` | `mac_gui_sessions.hpp` | `kGuiSessionsDeadline` | 5000 ms | `g_gui_sessions_slot` | one copy of the SystemConfiguration value `State:/Users/ConsoleUser` and its `SessionInfo` array, up to 256 rows; the worker creates the store and releases every Core Foundation value it took |
+| `read_gui_sessions` | `mac_gui_sessions.hpp` | `kGuiSessionsDeadline` | 5000 ms | `g_gui_sessions_slot` | one copy of the SystemConfiguration value `State:/Users/ConsoleUser` and its `SessionInfo` array, up to 256 rows; the worker creates the store and releases every Core Foundation value it took | <!-- personal-data-ok: a SystemConfiguration key name, not a home path -->
 | `kick_session_helper` | `mac_session_trigger.hpp` | `kSessionKickDeadline` | 5000 ms | the shared subprocess runner's own deadline, `run_bounded_subprocess` | at most three `launchctl` runs of one start (the kickstart, one bootstrap when the job is not loaded, the kickstart again), each given the time left |
 | the helper's first message (`MacSessionBackend::start_helper`) | `session_bridge_mac.mm` | `kMacConnectBound` | 10000 ms | one wait slot per uid (`PeerWaiters`) | the wait for the helper to dial in after launchd was told to start it |
 
