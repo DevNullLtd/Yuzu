@@ -1013,7 +1013,7 @@ TEST_CASE("binary_header_pe: coff_characteristics is set once the COFF header is
 
 namespace {
 
-using SigResult = std::expected<std::vector<PeSignature>, ParseError>;
+using SigResult = std::expected<PeSignatures, ParseError>;
 
 // The locators take the read budget by value, as read_pe_version does: the Reader owns the counters.
 static_assert(std::is_same_v<decltype(locate_pe_signatures),
@@ -1111,13 +1111,13 @@ SigResult locate(const std::string& img, const PeLimits& lim = {}, ReadBudget b 
 // The locator returned exactly the image's PKCS#7 entries, and each range holds that entry's bytes.
 void check_ranges(const SigImage& img, const SigResult& r) {
     REQUIRE(r.has_value());
-    REQUIRE(r->size() == img.want.size());
-    for (std::size_t i = 0; i < r->size(); ++i) {
+    REQUIRE(r->entries.size() == img.want.size());
+    for (std::size_t i = 0; i < r->entries.size(); ++i) {
         INFO("signature " << i);
-        CHECK((*r)[i].offset == img.want[i].offset);
-        CHECK((*r)[i].size == img.want[i].size);
-        CHECK(img.bytes.substr(static_cast<std::size_t>((*r)[i].offset),
-                               static_cast<std::size_t>((*r)[i].size)) == img.bodies[i]);
+        CHECK(r->entries[i].offset == img.want[i].offset);
+        CHECK(r->entries[i].size == img.want[i].size);
+        CHECK(img.bytes.substr(static_cast<std::size_t>(r->entries[i].offset),
+                               static_cast<std::size_t>(r->entries[i].size)) == img.bodies[i]);
     }
 }
 
@@ -1137,8 +1137,10 @@ TEST_CASE("binary_header_pe: locate_pe_signatures reports one PKCS#7 entry as a 
         const auto img = build_signed(one_signature(plus));
         const auto r = locate(img.bytes);
         check_ranges(img, r);
-        CHECK((*r)[0].offset == img.table_off + 8);
-        CHECK((*r)[0].size == 14);
+        CHECK(r->entries[0].offset == img.table_off + 8);
+        CHECK(r->entries[0].size == 14);
+        CHECK_FALSE(r->other_type);
+        CHECK_FALSE(r->more);
     }
 }
 
@@ -1155,8 +1157,10 @@ TEST_CASE("binary_header_pe: locate_pe_signatures reports each PKCS#7 entry in f
         REQUIRE(img.want.size() == 2);
         const auto r = locate(img.bytes);
         check_ranges(img, r);
-        CHECK((*r)[1].offset % 8 == 0);
-        CHECK((*r)[1].offset > (*r)[0].offset + (*r)[0].size);
+        CHECK(r->entries[1].offset % 8 == 0);
+        CHECK(r->entries[1].offset > r->entries[0].offset + r->entries[0].size);
+        CHECK(r->other_type); // the X.509 and timestamp-stack entries were stepped over, and say so
+        CHECK_FALSE(r->more);
     }
 }
 
@@ -1169,7 +1173,9 @@ TEST_CASE("binary_header_pe: locate_pe_signatures with no certificate table is a
             const auto img = build_signed(spec);
             const auto r = locate(img.bytes);
             REQUIRE(r.has_value());
-            CHECK(r->empty());
+            CHECK(r->entries.empty());
+            CHECK_FALSE(r->other_type);
+            CHECK_FALSE(r->more);
         };
         auto none = one_signature(plus);
         none.write_dir = false;
@@ -1210,7 +1216,9 @@ TEST_CASE("binary_header_pe: locate_pe_signatures needs NumberOfRvaAndSizes abov
             const auto img = build_signed(spec);
             const auto r = locate(img.bytes);
             REQUIRE(r.has_value());
-            CHECK(r->empty());
+            CHECK(r->entries.empty());
+            CHECK_FALSE(r->other_type);
+            CHECK_FALSE(r->more);
         }
         // An optional header that ends before dirs_off + 40: empty, and no read goes past its end.
         for (const std::size_t opt_size : {dirs_off + 24, dirs_off + 32, dirs_off + 39}) {
@@ -1221,7 +1229,9 @@ TEST_CASE("binary_header_pe: locate_pe_signatures needs NumberOfRvaAndSizes abov
             Probe p(img.bytes);
             const auto r = locate_pe_signatures(p.source());
             REQUIRE(r.has_value());
-            CHECK(r->empty());
+            CHECK(r->entries.empty());
+            CHECK_FALSE(r->other_type);
+            CHECK_FALSE(r->more);
             CHECK(p.max_end <= img.opt_end);
         }
     }
@@ -1340,27 +1350,57 @@ TEST_CASE("binary_header_pe: locate_pe_signatures caps the list at max_signature
     REQUIRE(def.max_signatures == 16);
     {
         const auto img = many(16, 0);
-        check_ranges(img, locate(img.bytes)); // exactly the cap
+        const auto r = locate(img.bytes);
+        check_ranges(img, r); // exactly the cap
+        CHECK_FALSE(r->more);
     }
     {
         const auto img = many(16, 5); // entries of other types are not counted
-        check_ranges(img, locate(img.bytes));
+        const auto r = locate(img.bytes);
+        check_ranges(img, r);
+        CHECK_FALSE(r->more);
+        CHECK(r->other_type);
     }
     {
-        const auto img = many(17, 0);
+        const auto img = many(17, 0); // the first 16 are listed, the 17th says there were more
         const auto r = locate(img.bytes);
-        REQUIRE_FALSE(r.has_value());
-        CHECK(r.error() == ParseError::limit_exceeded);
+        REQUIRE(r.has_value());
+        CHECK(r->more);
+        REQUIRE(r->entries.size() == 16);
+        for (std::size_t i = 0; i < 16; ++i) {
+            INFO("signature " << i);
+            CHECK(r->entries[i].offset == img.want[i].offset);
+            CHECK(r->entries[i].size == img.want[i].size);
+        }
     }
     {
         PeLimits two;
         two.max_signatures = 2;
         const auto three = many(3, 0);
         const auto r = locate(three.bytes, two);
-        REQUIRE_FALSE(r.has_value());
-        CHECK(r.error() == ParseError::limit_exceeded);
+        REQUIRE(r.has_value());
+        CHECK(r->more);
+        CHECK(r->entries.size() == 2);
         const auto exact = many(2, 0);
-        check_ranges(exact, locate(exact.bytes, two));
+        const auto e = locate(exact.bytes, two);
+        check_ranges(exact, e);
+        CHECK_FALSE(e->more);
+    }
+}
+
+TEST_CASE("binary_header_pe: locate_pe_signatures says so when every entry is of another type",
+          "[binary_header][pe][signatures]") {
+    for (const bool plus : {false, true}) {
+        INFO("PE32+: " << plus);
+        SigSpec s;
+        s.plus = plus;
+        s.entries = {{1, "x509-entry"}, {4, "ts-stack"}};
+        const auto img = build_signed(s);
+        const auto r = locate(img.bytes);
+        REQUIRE(r.has_value());
+        CHECK(r->entries.empty());
+        CHECK(r->other_type);
+        CHECK_FALSE(r->more);
     }
 }
 
@@ -1510,7 +1550,7 @@ TEST_CASE("binary_header_pe: locate_pe_signatures truncation sweep", "[binary_he
         Probe whole(bytes);
         const auto r = locate_pe_signatures(whole.source());
         REQUIRE(r.has_value());
-        CHECK(r->size() == 2);
+        CHECK(r->entries.size() == 2);
     }
 }
 
@@ -1536,9 +1576,9 @@ TEST_CASE("binary_header_pe: locate_pe_signatures mutation sweep", "[binary_head
         if (p.beyond_visible())
             ++out_of_range;
         if (r.has_value()) {
-            if (r->size() > PeLimits{}.max_signatures)
+            if (r->entries.size() > PeLimits{}.max_signatures)
                 ++bad_range;
-            for (const auto& sig : *r)
+            for (const auto& sig : r->entries)
                 if (sig.offset > file_size || sig.size > file_size - sig.offset)
                     ++bad_range;
         }

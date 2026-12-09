@@ -107,9 +107,10 @@ struct Image {
 
 constexpr std::size_t kHeaderZone = 0x200; // a PE's headers end well before this
 
-/// A PE32+ image with no sections: headers, `code_bytes` of code, then a certificate table holding one PKCS#7 entry per
-/// element of `blobs`. With no blob the table is absent (an unsigned image).
-Image build_pe_blobs(const std::vector<Bytes>& blobs, std::size_t code_bytes) {
+/// A PE32+ image with no sections: headers, `code_bytes` of code, then a certificate table holding one entry per element
+/// of `blobs`, of type PKCS#7 unless `types` names another wCertificateType for that position. With no blob the table is
+/// absent (an unsigned image).
+Image build_pe_blobs(const std::vector<Bytes>& blobs, std::size_t code_bytes, const std::vector<std::uint16_t>& types = {}) {
     constexpr std::size_t kOptSize = 112 + 16 * 8;
     Image out;
     Bytes img(64, '\0');
@@ -131,11 +132,12 @@ Image build_pe_blobs(const std::vector<Bytes>& blobs, std::size_t code_bytes) {
     Bytes code(code_bytes, 'C');
     const std::size_t table_off = (kHeaderZone + code_bytes + 7) & ~std::size_t{7};
     Bytes table;
-    for (const Bytes& cms : blobs) {
+    for (std::size_t i = 0; i < blobs.size(); ++i) {
+        const Bytes& cms = blobs[i];
         out.blob_offs.push_back(table_off + table.size() + 8);
         put(table, 8 + cms.size(), 4, false);
         put(table, 0x0200, 2, false); // WIN_CERT_REVISION_2_0
-        put(table, 2, 2, false);      // WIN_CERT_TYPE_PKCS_SIGNED_DATA
+        put(table, i < types.size() ? types[i] : 2, 2, false); // 2: WIN_CERT_TYPE_PKCS_SIGNED_DATA
         table += cms;
         while (table.size() % 8 != 0)
             table.push_back('\0');
@@ -799,6 +801,49 @@ TEST_CASE("carried ranged: a first ranged read cut by the file deadline is deadl
     CHECK(w.items.empty());
     CHECK(has_gap(w, "partial", "deadline_exceeded"));
     CHECK_FALSE(has_gap(w, "partial", "store_changed_during_read"));
+}
+
+TEST_CASE("carried ranged: a certificate table entry of another type is never read and the file is partial format_unsupported",
+          "[certificates_carried][ranged]") {
+    const Bytes other = "x509-entry-bytes-0123456789abcdef";
+    Tree tree;
+    SECTION("only entries of another type: the file reads as signed, not as unsigned") {
+        const Image img = build_pe_blobs({other, other}, 1024, {1, 4});
+        tree.files["/r/app.exe"] = img.bytes;
+        const Walked w = walk_root(tree);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "format_unsupported"));
+        CHECK(tree.reads_at(img.blob_offs[0]) == 0);
+        CHECK(tree.reads_at(img.blob_offs[1]) == 0);
+    }
+    SECTION("beside a PKCS#7 entry: that one is read and the gap is still said") {
+        const Image img = build_pe_blobs({other, kBlob}, 1024, {1, 2});
+        tree.files["/r/app.exe"] = img.bytes;
+        const Walked w = walk_root(tree);
+        REQUIRE(w.items.size() == 1);
+        CHECK(w.items[0].id == id_of(kBlob));
+        CHECK(has_gap(w, "partial", "format_unsupported"));
+        CHECK(tree.reads_at(img.blob_offs[0]) == 0);
+        CHECK(tree.reads_at(img.blob_offs[1]) == 2);
+    }
+}
+
+TEST_CASE("carried ranged: a certificate table of 17 PKCS#7 entries yields the first 16 and is partial walk_budget",
+          "[certificates_carried][ranged]") {
+    std::vector<Bytes> blobs;
+    for (std::size_t i = 0; i < 17; ++i)
+        blobs.push_back(kBlob + std::to_string(i));
+    const Image img = build_pe_blobs(blobs, 1024);
+    REQUIRE(img.blob_offs.size() == 17);
+    Tree tree;
+    tree.files["/r/app.exe"] = img.bytes;
+    const Walked w = walk_root(tree);
+    CHECK(w.items.size() == 16);
+    CHECK(has_gap(w, "partial", "walk_budget"));
+    for (std::size_t i = 0; i < 16; ++i)
+        CHECK(item_with(w, id_of(blobs[i])) != nullptr);
+    CHECK(item_with(w, id_of(blobs[16])) == nullptr);
+    CHECK(tree.reads_at(img.blob_offs[16]) == 0);
 }
 
 TEST_CASE("carried ranged: a signature blob over the cap is partial over_object_bound and is never read",

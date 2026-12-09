@@ -1006,22 +1006,31 @@ struct SignatureRange {
     std::uint64_t size = 0;
 };
 
+/// The signature regions of an image and what its locator did not give: a PE certificate-table entry of another type
+/// (stepped over, not read) and PKCS#7 entries past the locator's bound (not listed). Both make the file partial.
+struct Located {
+    std::vector<SignatureRange> ranges;
+    bool other_type = false;
+    bool more = false;
+};
+
 /// The signature regions of an image, read through `src` by the locator of its format.
-[[nodiscard]] inline std::expected<std::vector<SignatureRange>, bh::ParseError> locate_signatures(BinaryFormat format,
-                                                                                                const bh::Source& src) {
-    std::vector<SignatureRange> out;
+[[nodiscard]] inline std::expected<Located, bh::ParseError> locate_signatures(BinaryFormat format, const bh::Source& src) {
+    Located out;
     if (format == BinaryFormat::pe) {
         const auto found = bh::locate_pe_signatures(src);
         if (!found)
             return std::unexpected(found.error());
-        for (const bh::PeSignature& sig : *found)
-            out.push_back({sig.offset, sig.size});
+        for (const bh::PeSignature& sig : found->entries)
+            out.ranges.push_back({sig.offset, sig.size});
+        out.other_type = found->other_type;
+        out.more = found->more;
     } else {
         const auto found = bh::locate_macho_signatures(src);
         if (!found)
             return std::unexpected(found.error());
         for (const bh::MachoSignature& sig : *found)
-            out.push_back({sig.offset, sig.size});
+            out.ranges.push_back({sig.offset, sig.size});
     }
     return out;
 }
@@ -1126,8 +1135,9 @@ struct SignatureRange {
         // classified by ended_short BEFORE the locator's own error or any compare is looked at, and the file ends with
         // that alone: nothing read so far is parsed or reported. The action's stop is the existing `cut(path)` and
         // nowhere else: no gap, the cursor does not pass the file, the next slice reads it again from the same position.
-        // An image with no signature or an ad hoc one has no region, so it yields nothing and no gap. True: the walk stops
-        // at this file.
+        // An image with no signature or an ad hoc one has no region, so it yields nothing and no gap. A certificate table
+        // with an entry of another type than PKCS#7 is partial|format_unsupported, and one with more PKCS#7 entries than the
+        // locator lists is partial|walk_budget with the listed ones read. True: the walk stops at this file.
         const auto read_signatures = [&](const std::string& name, const std::string& path, BinaryFormat format,
                                          const rd::FileStamp& stamp) -> bool {
             detail::RangeReader ranges(leg, path, stamp, leg.now() + kFileReadDeadline);
@@ -1150,7 +1160,12 @@ struct SignatureRange {
             Found f;
             f.path = path;
             f.stamp = stamp;
-            for (const detail::SignatureRange& range : *located) {
+            // what the locator left out is a gap before any blob is read: the file is partial whatever the blobs hold
+            if (located->other_type) // a certificate-table entry that is no PKCS#7 SignedData is not read
+                detail::push_unique(f.parsed.gaps, {"partial", "format_unsupported"});
+            if (located->more) // PKCS#7 entries past the locator's bound are not listed
+                detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
+            for (const detail::SignatureRange& range : located->ranges) {
                 if (range.size == 0)
                     continue;
                 if (range.size > sc::kMaxObjectBytes) { // never read: the blob is over what one object may be

@@ -2,7 +2,7 @@
 // version-resource reader and certificate-table locator. Every byte of a PE is
 // attacker-chosen (any file under a scanned root), so read_pe_version and
 // locate_pe_signatures must be total: no crash, no out-of-bounds read, no
-// unbounded work.
+// unbounded work, and a signature list that never passes the bound it was given.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep
 // the two in sync when adding sources.
@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
@@ -38,6 +39,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     (void)bh::locate_pe_signatures(src);
     bh::PeLimits one_signature;
     one_signature.max_signatures = 1;
-    (void)bh::locate_pe_signatures(src, one_signature, bh::ReadBudget{512, 8});
+    if (const auto few = bh::locate_pe_signatures(src, one_signature, bh::ReadBudget{512, 8}); few && few->entries.size() > 1)
+        std::abort(); // the list never passes the bound it was given
     return 0;
 }
