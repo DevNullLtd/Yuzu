@@ -1,11 +1,9 @@
 #include "sync_source_installed_software.hpp"
 
-#include "hard_exit.hpp" // wait_for_workers_to_drain
 #include "installed_software_v3.hpp"
 #include "local_dispatcher.hpp"
 #include "sync_canonical.hpp" // sanitize_utf8_strict / clamp_field / sha256_hex
 
-#include <bounded_wait.hpp>         // bounded_call_ex: the per-action time limit
 #include <inventory_status_row.hpp> // the status-row grammar shared with the producing plugins
 #include <middleware_products.hpp>  // the middleware product table (title/vendor/ecosystem/kind)
 #include <spdlog/spdlog.h>
@@ -932,55 +930,6 @@ void vendor_or_origin(SwEntry& e) {
             std::string(kOriginLabelPrefix) + (e.ecosystem.empty() ? "unknown" : e.ecosystem);
 }
 
-bool CollectorWorkers::try_begin(std::string_view plugin) {
-    std::lock_guard<std::mutex> lk(mu_);
-    return busy_.emplace(std::string(plugin)).second;
-}
-
-void CollectorWorkers::end(std::string_view plugin) noexcept {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (const auto it = busy_.find(plugin); it != busy_.end())
-        busy_.erase(it);
-}
-
-CollectorWorkers::Ticket CollectorWorkers::admit(std::shared_ptr<CollectorWorkers> self,
-                                                 std::string_view plugin) {
-    if (!self)
-        return {};
-    struct Held {
-        std::shared_ptr<CollectorWorkers> w;
-        std::string plugin;
-        bool held{false};
-        ~Held() {
-            if (held)
-                w->end(plugin);
-        }
-    };
-    // Allocate BEFORE the flag is taken: a bad_alloc here leaves nothing to clean up, and once
-    // try_begin succeeds the flag is already owned by `held`.
-    auto held = std::make_shared<Held>();
-    held->w = std::move(self);
-    held->plugin = std::string(plugin);
-    held->held = held->w->try_begin(held->plugin);
-    if (!held->held)
-        return {};
-    return Ticket{std::shared_ptr<void>(std::move(held))};
-}
-
-std::size_t CollectorWorkers::outstanding() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return busy_.size();
-}
-
-bool drain_collector_workers(const CollectorWorkers& workers, std::chrono::milliseconds grace,
-                             const std::function<void(std::size_t)>& on_stuck) {
-    if (wait_for_workers_to_drain([&workers] { return workers.outstanding(); }, grace))
-        return true;
-    if (on_stuck)
-        on_stuck(workers.outstanding());
-    return false;
-}
-
 namespace {
 
 // One facet's answer for one pass: either rows (status full, not yet in normal form) or the reason
@@ -1046,12 +995,7 @@ struct ComponentFacet {
 };
 
 // One bounded single-flight call as it ended; what that means for a section is the caller's.
-struct RawCall {
-    enum class Outcome { not_loaded, busy, rejected, timed_out, completed };
-    Outcome outcome{Outcome::not_loaded};
-    LocalDispatcher::Result result; // completed only
-    std::int64_t duration_ms{0};    // real-clock telemetry, as for a table row
-};
+using RawCall = CollectorCall;
 
 // A call that ended without an answer is a status-only section: its status and token.
 template <class Answer> bool ended_without_answer(const RawCall& call, Answer& a) {
@@ -1134,84 +1078,22 @@ struct CollectorState {
         }
     }
 
-    // The bounded single-flight call every dispatch goes through: plugin lookup, the plugin's
-    // admission, the detached worker under `time_limit` (the test override replaces it), the
-    // duration. It logs as it always has and returns the raw outcome. `params` are copied into the
-    // worker's closure, which owns the key and value storage the dispatcher's C-string pairs point
-    // into.
+    // The bounded single-flight call every dispatch goes through: plugin lookup, then the shared
+    // bounded_collector_call under `time_limit` (the test override replaces it).
     RawCall call_plugin(std::string_view plugin, std::string_view action,
                         std::vector<std::pair<std::string, std::string>> params,
                         std::chrono::seconds time_limit) {
-        RawCall out;
-        const std::string source = std::string(plugin) + '.' + std::string(action);
         const auto it = plugins.find(plugin);
         if (it == plugins.end() || it->second == nullptr) {
-            spdlog::warn("sync: {} plugin not loaded — {} is reported not_collected", plugin,
-                         source);
-            return out;
+            spdlog::warn("sync: {} plugin not loaded — {}.{} is reported not_collected", plugin,
+                         plugin, action);
+            return {};
         }
-        // Single-flight per PLUGIN, not per action: a worker of ANY action of this plugin that
-        // outlived its time limit is still inside it, and a plugin is one shared object with
-        // shared state. A second dispatch, of the same action or a sibling, would pile another
-        // thread into the same wedged plugin. Every facet of a busy plugin reports `busy`.
-        CollectorWorkers::Ticket ticket = CollectorWorkers::admit(workers, plugin);
-        if (!ticket) {
-            spdlog::warn("sync: plugin {} still has a worker running from an earlier pass — {} is "
-                         "reported timeout:busy",
-                         plugin, source);
-            out.outcome = RawCall::Outcome::busy;
-            return out;
-        }
-        const auto t0 = std::chrono::steady_clock::now();
-        // The dispatcher is built INSIDE the worker, and the plugin's single-flight ticket rides
-        // in the closure: at the worker's entry it is moved into a local of the call, so whichever
-        // of Completed and TimedOut the caller sees, the flag ends when the worker physically
-        // returns (or throws), never before. A closure never invoked (Rejected, or a throw while
-        // building it or the strings below) ends the flag when it is destroyed: there is no path
-        // on which the caller has to clear it by hand.
-        using Result = LocalDispatcher::Result;
-        std::function<Result()> fn = [ticket = std::move(ticket), desc = it->second,
-                                      action = std::string(action),
-                                      params = std::move(params)]() mutable -> Result {
-            const CollectorWorkers::Ticket in_flight = std::move(ticket);
-            try {
-                std::vector<YuzuParam> pairs;
-                pairs.reserve(params.size());
-                for (const auto& [k, v] : params)
-                    pairs.push_back({k.c_str(), v.c_str()});
-                LocalDispatcher d;
-                return d.run(desc, action, pairs, kInventoryCaptureCap);
-            } catch (...) {
-                Result failed_run;
-                failed_run.rc = -1;
-                return failed_run;
-            }
-        };
         const auto limit = time_limit_override.count() > 0
                                ? time_limit_override
                                : std::chrono::duration_cast<std::chrono::milliseconds>(time_limit);
-        auto call = runner ? runner(limit, std::move(fn))
-                           : yuzu::shared::bounded_call_ex(limit, std::move(fn));
-        out.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::steady_clock::now() - t0)
-                              .count();
-        if (call.status == yuzu::shared::BoundedCallStatus::Rejected) {
-            spdlog::warn("sync: {} could not start a worker (outstanding-call ceiling or thread "
-                         "creation) — reported timeout:rejected",
-                         source);
-            out.outcome = RawCall::Outcome::rejected;
-            return out;
-        }
-        if (call.status == yuzu::shared::BoundedCallStatus::TimedOut) {
-            spdlog::warn("sync: {} did not return within {} ms — reported timeout; the worker is "
-                         "left to finish",
-                         source, limit.count());
-            out.outcome = RawCall::Outcome::timed_out;
-            return out;
-        }
-        out.outcome = RawCall::Outcome::completed;
-        out.result = std::move(*call.value);
-        return out;
+        return bounded_collector_call(workers, plugin, it->second, action, std::move(params), limit,
+                                      kInventoryCaptureCap, runner);
     }
 
     // Dispatch one action under its time limit and turn the answer into a Collected.

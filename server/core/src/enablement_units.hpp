@@ -172,6 +172,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"certificates", "discover", kWin | kLin | kMac},
     {"certificates", "protocols", kWin | kLin | kMac},
     {"certificates", "scan", kWin | kLin | kMac},
+    {"certificates", "walk", kWin | kLin | kMac},
     {"chargen", "chargen_start", kWin | kLin | kMac},
     {"chargen", "chargen_stop", kWin | kLin | kMac},
     {"component_inventory", "scan", kWin | kLin | kMac},

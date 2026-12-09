@@ -224,7 +224,8 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     auto mounts = ::yuzu::shared::read_macos_network_mounts();
     plan.push_back(ko::key_source("mac:ssh:" + std::string(ko::kMacosSshRoot), "machine", std::string(ko::kMacosSshRoot),
                                   ko::kKeyDirDepth, ko::ssh_machine_dir_admit, true,
-                                  mounts ? std::optional<FileLeg>(make_posix_file_leg(std::move(*mounts), ctx.stop)) : std::nullopt));
+                                  mounts ? std::optional<FileLeg>(paced(make_posix_file_leg(std::move(*mounts), ctx.stop), ctx.pace))
+                                         : std::nullopt));
     return plan;
 }
 

@@ -153,7 +153,7 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan"});
+    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan", "walk"});
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "discover")
@@ -417,7 +417,7 @@ TEST_CASE("certificates plugin: scan is declared on all three legs and its text 
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan"});
+    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan", "walk"});
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "scan")
@@ -475,6 +475,9 @@ TEST_CASE("certificates plugin: an invalid scan request or a forged cursor is re
     refuse("scan", {{"source_kinds", "trust"}}, "bad_source_kinds");
     refuse("scan", {{"source_kinds", "machine,file"}}, "bad_source_kinds");
     refuse("discover", {{"source_kinds", "file"}}, "bad_source_kinds");
+    // `disk` is the walk's own kind: neither of the other two reads it
+    refuse("discover", {{"source_kinds", "disk"}}, "bad_source_kinds");
+    refuse("scan", {{"source_kinds", "disk"}}, "bad_source_kinds");
     refuse("scan", {{"where", "container.formt eq jks"}}, "unknown_key"); // a typo is never an empty answer
     refuse("scan", {{"where", "ks.opened_with near x"}}, "unknown_operator");
     refuse("scan", {{"expires_within_days", "30"}}, "as_of_required");
@@ -520,5 +523,69 @@ TEST_CASE("certificates plugin: scan reads the secret its parameter names, once,
         yuzu::agent::ScopedCommandSecrets other_plugin("example", bag);
         CHECK(first_row("scan", {{"keystore_secret_ref", "it_ks"}}).starts_with("discover|invalid|secret_not_delivered|"));
     }
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+// ---- `walk`, on the same loaded plugin ----
+//
+// As for `scan`, the real walk plan is never run by a unit test: it would walk the disks of whatever host builds this.
+// What a real host answers is proved by the real-host round, the stages and every rule of the plan over an injected
+// tree in test_certificates_walk.cpp. Here: the declaration, and the refusals that precede any plan.
+
+TEST_CASE("certificates plugin: walk is declared constrained on all three legs and its text says what is not walked",
+          "[certificates_walk][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto* d = plugin->descriptor;
+    std::vector<std::string> actions;
+    for (const char* const* a = d->actions; *a != nullptr; ++a)
+        actions.emplace_back(*a);
+    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan", "walk"});
+    const YuzuActionDescriptor* found = nullptr;
+    for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
+        if (std::string_view{d->action_descriptors[i].action} == "walk")
+            found = &d->action_descriptors[i];
+    REQUIRE(found != nullptr);
+    // the macOS leg spawns the login-keychain argv in its discover stage (the hop discover's own leg declares, rung 2)
+    CHECK(found->linux_leg.rung == 1);
+    CHECK(found->macos_leg.rung == 2);
+    CHECK(found->windows_leg.rung == 1);
+    for (const auto* leg : {&found->linux_leg, &found->macos_leg, &found->windows_leg}) {
+        CHECK(leg->support == YUZU_SUPPORT_CONSTRAINED);
+        REQUIRE(leg->mechanism != nullptr);
+        REQUIRE(leg->fallback != nullptr);
+        CHECK(std::string_view(leg->fallback).find("not_attempted") != std::string_view::npos);
+    }
+    for (const auto* leg : {&found->macos_leg, &found->windows_leg})
+        CHECK(std::string_view(leg->fallback).find("user_dir_unmeasured") != std::string_view::npos);
+}
+
+TEST_CASE("certificates plugin: an invalid walk request or a forged cursor is refused with exit code 1 and no plan built",
+          "[certificates_walk][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const auto refuse = [&](std::vector<std::pair<std::string, std::string>> params, std::string_view reason) {
+        const auto r = run(*plugin, "walk", std::move(params));
+        CHECK(r.rc == 1);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE(rows.size() == 1); // the trailer alone: nothing was read
+        INFO(rows[0]);
+        CHECK(rows[0].starts_with("discover|invalid|" + std::string(reason) + "|seq=0|q="));
+    };
+    refuse({{"source_kinds", "dsik"}}, "bad_source_kinds"); // a typo is never an empty answer
+    refuse({{"source_kinds", "machine,everything"}}, "bad_source_kinds");
+    refuse({{"as_of", "yesterday"}}, "bad_as_of");
+    refuse({{"where", "container.formt eq jks"}}, "unknown_key");
+    refuse({{"expires_within_days", "30"}}, "as_of_required");
+    refuse({{"cursor", "cd1.AAAA.00000000000000000000000000000000"}}, "bad_cursor"); // a forged token
+    refuse({{"cursor", "not a token"}}, "bad_cursor");
     plugin->descriptor->shutdown(ctx.get());
 }

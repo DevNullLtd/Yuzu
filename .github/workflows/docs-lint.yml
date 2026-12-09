@@ -364,6 +364,12 @@ jobs:
       - name: RBAC cross-schema query-owner seam (ADR-0012 s3)
         run: python3 tests/test_rbac_query_owner_seam.py
 
+      # #5182: only auth_db.cpp may write the OIDC administrator-group fact columns
+      # (auth.users.idp_admin_group / idp_admin_asserted_at). Also registered in
+      # tests/meson.build for local `meson test --suite docs` parity.
+      - name: OIDC administrator-group fact write seam (#5182)
+        run: python3 -I tests/test_idp_admin_fact_write_seam.py
+
       # #7223: the durable-session account gate keeps its wiring shape (one soft-delete literal,
       # the owner's session generation bump, the mode ternary, the gate position, the cache
       # epoch guard and increment). Also registered in tests/meson.build for local

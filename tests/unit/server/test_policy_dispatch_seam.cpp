@@ -160,6 +160,21 @@ TEST_CASE("policy dispatch seam: real pairs are refused for the right reason",
     CHECK(refusal(reg, "asset_tags", "sync") == Reason::Reserved);
     CHECK(refusal(reg, "echo", "fleet_snapshot") == Reason::Reserved);
 
+    // The certificates actions (ADR-3010 D2): scan and walk open files nobody named and carry an execute gate, so a policy
+    // never dispatches them; discover reads the OS stores, has no gate and is the control.
+    for (const char* gated : {"scan", "walk"}) {
+        INFO("certificates." << gated);
+        const auto files = reg.classify("certificates", gated);
+        REQUIRE(files.has_value());
+        REQUIRE(files->execute_gate != ExecuteGate::None);
+        REQUIRE(files->dispatch_class != DispatchClass::Destructive); // the gate is the only reason it is refused
+        CHECK(refusal(reg, "certificates", gated) == Reason::Gated);
+    }
+    const auto discover = reg.classify("certificates", "discover");
+    REQUIRE(discover.has_value());
+    REQUIRE(discover->execute_gate == ExecuteGate::None);
+    CHECK_FALSE(refusal(reg, "certificates", "discover").has_value());
+
     // An irreversible mutation with no gate (the interaction plugin's survey_cancel) is refused as
     // Destructive, ahead of the approval requirement; the read of the same survey is allowed.
     const auto cancel = reg.classify("interaction", "survey_cancel");

@@ -1644,7 +1644,7 @@ public:
             // universal backstop. The reconnect-loop final teardown repeats the
             // pump join to order it ahead of plugins_.clear() on the normal path.
             quiesce_run_workers();
-            // No plugin is shut down or unloaded under a detached installed-software worker.
+            // No plugin is shut down or unloaded under a detached collector worker.
             drain_detached_collectors_or_exit();
             // Stop the trigger engine FIRST — before plugins are torn down —
             // so an in-flight interval/file/service trigger can't dispatch
@@ -3050,10 +3050,13 @@ public:
                         // ADR-0016 device-CI inventory: stable hardware/OS identity (CMDB
                         // CI record). Idles unless the four identity plugins are loaded;
                         // disk_actions is optional (its sections report plugin_not_loaded).
+                        // Its seven section actions run on `collector_workers_`, the same
+                        // agent-lifetime object as installed_software's.
                         scheduler.add_source(make_device_ci_source(hw_descriptor, devid_descriptor,
                                                                    osinfo_descriptor,
                                                                    netcfg_descriptor,
-                                                                   diskact_descriptor));
+                                                                   diskact_descriptor,
+                                                                   collector_workers_));
                         // SLE (ADR-0024): detected software licences. Idles when the
                         // license_scan plugin isn't loaded (null descriptor). The
                         // per-user user_ref knob (Decision 11) and its persisted
@@ -4634,8 +4637,8 @@ public:
                     // for every early-return/exception exit, and re-invoking the
                     // helper there is a joinable()-guarded no-op.
                     quiesce_run_workers();
-                    // No plugin is shut down or unloaded under a detached installed-software
-                    // worker (the ScopeExit above makes the same call).
+                    // No plugin is shut down or unloaded under a detached collector worker
+                    // (the ScopeExit above makes the same call).
                     drain_detached_collectors_or_exit();
                     // Before the plugin shutdown loop (a stop requested after the check above).
                     stop_session_bridge();
@@ -5548,14 +5551,15 @@ private:
     std::mutex peer_intern_mu_;
     std::vector<std::unique_ptr<const std::string>> peer_interned_; // append-only, never freed
 
-    // The teardown barrier for the installed-software collector. Its actions run on bounded
-    // DETACHED workers (agents/shared/bounded_wait.hpp): a caller that gave up at the time limit
-    // leaves the worker inside a plugin's dispatcher. Call this AFTER quiesce_run_workers() (the
-    // sync thread, the only thing that starts such a worker, is joined by then) and BEFORE any
-    // plugin shutdown() or dlclose: wait the F3 orphan-drain grace for the count to reach zero,
-    // and if it does not, hard_exit(3) (hard_exit.hpp) rather than race shutdown against code the
-    // worker is executing. Same contract as main.cpp's Guardian orphan check; the supervisor
-    // restarts the agent. A plugin that never returns therefore makes that restart a hard exit.
+    // The teardown barrier for the collector workers of installed_software and device_ci. Their
+    // plugin actions run on bounded DETACHED workers (agents/shared/bounded_wait.hpp): a caller
+    // that gave up at the time limit leaves the worker inside a plugin's dispatcher. Call this
+    // AFTER quiesce_run_workers() (the sync thread, the only thing that starts such a worker, is
+    // joined by then) and BEFORE any plugin shutdown() or dlclose: wait the F3 orphan-drain grace
+    // for the count to reach zero, and if it does not, hard_exit(3) (hard_exit.hpp) rather than
+    // race shutdown against code the worker is executing. Same contract as main.cpp's Guardian
+    // orphan check; the supervisor restarts the agent. A plugin that never returns therefore makes
+    // that restart a hard exit.
     void drain_detached_collectors_or_exit() noexcept {
         try {
             drain_collector_workers(*collector_workers_,
@@ -5564,7 +5568,7 @@ private:
                                     [](std::size_t n) {
                                         try {
                                             spdlog::critical(
-                                                "{} installed-software collector worker(s) still "
+                                                "{} collector worker(s) still "
                                                 "inside a plugin {}s after shutdown began - forcing "
                                                 "process exit rather than unload a plugin under "
                                                 "them",
@@ -5916,9 +5920,9 @@ private:
     std::atomic<bool> ota_bundle_probe_logged_{false};
     std::thread heartbeat_thread_;
     std::thread sync_thread_; // ADR-0016 daily-sync thread (per-connection)
-    // The installed-software collector's single-flight flags and outstanding-worker count
-    // (sync_source_installed_software.hpp). Agent-lifetime, NOT per-connection: see the factory
-    // call and drain_detached_collectors_or_exit().
+    // The single-flight flags and outstanding-worker count of the collector workers that
+    // installed_software and device_ci share (bounded_collectors.hpp). Agent-lifetime, NOT
+    // per-connection: see the factory calls and drain_detached_collectors_or_exit().
     std::shared_ptr<CollectorWorkers> collector_workers_ = std::make_shared<CollectorWorkers>();
     // The fleet collection settings last applied (`__sync__.settings`, collection_settings_agent.hpp)
     // and the collector switches they carry. Agent-lifetime like the workers: written by start-up

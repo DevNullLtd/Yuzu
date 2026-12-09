@@ -37,10 +37,21 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      PKCS5_PBKDF2_HMAC, EVP_PBE_*) are never allowed. No provider is ever loaded (no OSSL_PROVIDER_*, no
      ossl_*provider*): the reader works in a private context with what the default provider carries. The default
      keystore password literal appears once, in the one constant, and that constant is named in one file. No
-     certificates source sets `paged_dirs` (#9314). SQLite is opened only on `:memory:` and only
+     certificates source but the walk sets `paged_dirs`: certificates_discover.hpp declares it and copies it into the
+     walker's limits, certificates_walk.hpp sets it (and must, in code), and no other file spells it. SQLite is opened only on `:memory:` and only
      certificates_keystore_nss.hpp deserializes an image: it never opens a path, and no NSS key table is named.
      The extension literals of the candidate table (.p12, .pfx, .jks, .keystore) are allowed in
      certificates_scan.hpp ONLY (PER_FILE_LITERALS), and the private key labels and `.key` never are;
+  4b. the walk's own files (certificates_walk*): no std::thread, std::async, bounded_call, std::filesystem or password
+     name, and no file under tests/unit names read_walk_volumes or make_walk_leg (the two functions only a shell
+     defines), so no unit test can read the build host's mount table or walk its disks;
+  4c. wipes and wiring that no unit test can read (each pinned in code, a comment or a string does not count): in
+     file_reader every buffer a read returns (the sniff, the read, the second read) is followed, as the next
+     statement, by its WipeOnExit guard, and run_slice declares its per-object WipeBytesOnExit before the per-object
+     try; the six shells that build a file leg for discover or scan (discover and scan on Linux, macOS and Windows)
+     build it through `paced(..., ctx.pace)`; run_walk spells the one-walk slot, the stop, the pace hook taken
+     from the governor, the busy answer and the walk's cursor label, and walk_stages applies the leg wrappers and the
+     source pacing (no unit test links the plugin file);
   5. every OS: no string literal naming a private key PEM label or a key or key-store file extension, no
      PKCS#11 call (C_Login, C_GetAttributeValue, C_Sign*, ...), no dlopen or dlsym (a PKCS#11 module is
      never loaded);
@@ -133,6 +144,9 @@ DERIVATIONS = ("PKCS12_verify_mac", "PKCS12_pbe_crypt_ex", "PKCS12_key_gen_utf8_
 # Never loaded, anywhere: the reader works in a private context on the default provider only (ruling 2026-12-04).
 PROVIDER_LOWER = re.compile(r"\bossl_\w*provider\w*\b")
 PAGED_DIRS = re.compile(r"\bpaged_dirs\b")
+PAGED_DIRS_FILES = {"certificates_discover.hpp",  # the member and its copy into the walker's limits
+                    "certificates_walk.hpp"}      # the one root that sets it
+PAGED_DIRS_SETTER = ("certificates_walk.hpp", re.compile(r"\bpaged_dirs\s*=\s*true\b"))
 SQLITE_OPEN = re.compile(r"\bsqlite3_open\w*\b")
 SQLITE_OPEN_MEMORY = re.compile(r'sqlite3_open_v2\s*\(\s*":memory:"')
 SQLITE_DESERIALIZE = re.compile(r"\bsqlite3_deserialize\b")
@@ -150,8 +164,8 @@ PKCS12_TEXT_FILES = {"certificates_scan.hpp", "cert_rows.hpp", KEYSTORE_FILE}
 PRIVATE_KEY_IDENT = re.compile(r"\b\w*[Pp]rivate_?[Kk]ey\w*\b")
 PRIVATE_KEY_IDENT_ALLOWED = {"private_key_hashes"}
 
-# The ABI-seam containment of `discover` and `scan` is the shared template (certificates_contained.hpp): a test
-# captures the template's log line (the exception text), so the recovery lives there and nowhere else.
+# The ABI-seam containment of `discover`, `scan` and `walk` is the shared template (certificates_contained.hpp): a test
+# captures the template's log line (a fixed line with no exception text), so the recovery lives there and nowhere else.
 PLUGIN_FILE = "certificates_plugin.cpp"
 SLICE_CONTAINED = re.compile(r"\bint\s+run_slice_contained\s*\([^)]*\)\s*noexcept\s*\{")
 
@@ -351,10 +365,10 @@ def asn1_item_findings(name: str, ident: str) -> list[str]:
 
 def containment_findings(name: str, ident: str) -> list[str]:
     """`run_slice_contained` hands the slice to the shared `run_contained` template: no catch of its own and
-    exactly one call (the recovery that logs exception text is the header template a test can capture)."""
+    exactly one call (the recovery that logs a fixed line is the header template a test can capture)."""
     body = _function_body(ident, SLICE_CONTAINED)
     if not body:
-        return [f"{name}: run_slice_contained not found (the containment of discover and scan: update this gate)"]
+        return [f"{name}: run_slice_contained not found (the containment of discover, scan and walk: update this gate)"]
     out = []
     if re.search(r"\bcatch\b", body):
         out.append(f"{name}: run_slice_contained holds a catch (the recovery is run_contained in "
@@ -491,6 +505,150 @@ def password_constant_findings(src: str) -> list[str]:
                               f"(the one constant), found {n}"]
 
 
+# The walk's files (certificates_walk.hpp and its shells) start no thread, take no throwing filesystem call and know no
+# password: the blocking OS calls it makes are the agent-core bounded reads, and the file legs it reuses (ADR-3008 D5).
+WALK_FILE_PREFIX = "certificates_walk"
+WALK_BANNED = (
+    (re.compile(r"\bstd::(?:thread|jthread|async)\b"), "a thread or an async task (a detached thread in a plugin is a use-after-unload)"),
+    (re.compile(r"\bbounded_call\b"), "bounded_call (a plugin-local bounded call is frozen: ADR-3008 D5)"),
+    (re.compile(r"\bstd::filesystem\b|\bfilesystem::"), "std::filesystem (its exceptions carry paths; the walk uses the shared walker)"),
+    (re.compile(r"\w*[Pp]assword\w*"), "a password name (the walk has no password parameter and never calls the secret plane)"),
+)
+# The two functions only a shell defines: no unit test names them, so none can run the real mount table on its host.
+WALK_SEAMS = re.compile(r"\b(?:read_walk_volumes|make_walk_leg)\b")
+UNIT_TESTS = ROOT / "tests" / "unit"
+
+
+def walk_file_findings(name: str, src: str) -> list[str]:
+    if not name.startswith(WALK_FILE_PREFIX):
+        return []
+    ident = lexh.lex(src, keep_strings=False)
+    return [f"{name}: names {m.group(0)} ({why})" for rx, why in WALK_BANNED for m in rx.finditer(ident)]
+
+
+def walk_seam_findings(name: str, src: str) -> list[str]:
+    """A unit test that names a shell function of the walk: it could run the real mount table or a real leg."""
+    ident = lexh.lex(src, keep_strings=False)
+    return [f"{name}: names {m.group(0)} (a unit test never reaches a walk shell: it would read the build host's disks)"
+            for m in WALK_SEAMS.finditer(ident)]
+
+
+def paged_dirs_pin_findings(name: str, src: str) -> list[str]:
+    """The walk header must set paged_dirs in code: a comment or a string that says so does not count."""
+    if name != PAGED_DIRS_SETTER[0]:
+        return []
+    if PAGED_DIRS_SETTER[1].search(lexh.lex(src, keep_strings=False)):
+        return []
+    return [f"{name}: does not set paged_dirs (the disk walk is the one root that pages a directory over the cap)"]
+
+
+# ---- 4c. wipes and wiring no unit test reaches ----
+DISCOVER_FILE = "certificates_discover.hpp"
+WALK_HEADER = "certificates_walk.hpp"
+READ_RESULT_DECL = re.compile(r"\brd::ReadResult\s+(\w+)\s*=")
+PACED_SHELLS = ("certificates_discover_linux.cpp", "certificates_discover_macos.cpp", "certificates_discover_win.cpp",
+                "certificates_scan_linux.cpp", "certificates_scan_macos.cpp", "certificates_scan_win.cpp")
+FILE_LEG_CALL = re.compile(r"\bmake_(?:posix|win)_file_leg\s*\(")
+PACED_LEG = re.compile(r"\bpaced\s*\(\s*(?:cd::)?make_(?:posix|win)_file_leg\s*\(.*\)\s*,\s*ctx\.pace\s*\)", re.S)
+RUN_WALK = re.compile(r"\bint\s+run_walk\s*\([^)]*\)\s*\{")
+WALK_STAGES = re.compile(r"\binline\s+std::vector<cd::Stage>\s+walk_stages\s*\([^)]*\)\s*\{")
+RUN_WALK_PINS = (
+    (re.compile(r"\bcw::with_walk_slot\s*\("), "the one-walk slot (with_walk_slot)"),
+    (re.compile(r"\bcw::walk_stop\s*\("), "the stop (walk_stop: the deadline or the governor's yield)"),
+    (re.compile(r"\bplatform\.stop\s*=\s*stop\b"), "the stop handed to the file legs (platform.stop = stop)"),
+    (re.compile(r"\benv\.stop\s*=\s*stop\b"), "the stop handed to the driver (env.stop = stop)"),
+    (re.compile(r"\bplatform\.pace\s*=[^;]*\bgovernor\.pace\s*\("), "the pace hook taken from the governor"),
+    (re.compile(r"\bwalk\.links_are_gaps\s*=\s*true\b"), "the Windows link gap (walk.links_are_gaps = true)"),
+    (re.compile(r"\benv\.busy_reason\s*=[^;]*\bcw::walk_busy\s*\("), "the busy answer before any plan (busy_reason = walk_busy)"),
+    (re.compile(r"\benv\.cursor\s*=\s*cw::kWalkCursor\b"), "the walk's own cursor label (env.cursor = kWalkCursor)"),
+    (re.compile(r"\benv\.stages\s*=\s*cw::walk_stages\s*\("), "the stages (env.stages = walk_stages)"),
+)
+WALK_STAGES_PINS = (
+    (re.compile(r"\bpaced_sources\s*\("), "the pace before every source read of the discover and scan stages"),
+    (re.compile(r"\bcd::paced\s*\("), "the pace before every listing and read of a unit"),
+    (re.compile(r"\bpruned\s*\("), "the user-directory and refused-mount retype of a unit's listings"),
+)
+
+
+def _statement_end(ident: str, at: int) -> int:
+    """The offset just past the `;` that ends the statement starting at `at` (parens, brackets and braces nested)."""
+    depth = 0
+    for i in range(at, len(ident)):
+        c = ident[i]
+        depth += {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}.get(c, 0)
+        if c == ";" and depth == 0:
+            return i + 1
+    return len(ident)
+
+
+def read_wipe_guard_findings(name: str, src: str) -> list[str]:
+    """ADR-3010 D10c: every buffer a read returns is wiped on every exit after it. In file_reader each read result
+    (the sniff, the read and the second read) is followed, as the very next statement, by its WipeOnExit guard, so a
+    return, a cut or a throw between the read and the guard cannot exist; run_slice declares the per-object guard
+    before the per-object try. No test can read a buffer a function frees at its own exit, so the text is the pin."""
+    if name != DISCOVER_FILE:
+        return []
+    ident = lexh.lex(src, keep_strings=False)
+    out = []
+    decls = list(READ_RESULT_DECL.finditer(ident))
+    if len(decls) != 3:
+        out.append(f"{name}: expected 3 read results in file_reader (the sniff, the read, the second read), found "
+                   f"{len(decls)} (update this gate)")
+    for m in decls:
+        rest = ident[_statement_end(ident, m.end()):].lstrip()
+        if not re.match(rf"const\s+WipeOnExit\s+\w+\s*\{{\s*{m.group(1)}\.bytes\s*\}}\s*;", rest):
+            out.append(f"{name}: the read result `{m.group(1)}` is not followed, as the next statement, by its "
+                       f"WipeOnExit guard (a cut or a throw before the guard leaves the bytes unwiped)")
+    item = re.search(r"\bItem&\s+item\s*=\s*chunk\.items\[", ident)
+    if not item:
+        out.append(f"{name}: run_slice's per-object loop is not found (update this gate)")
+    else:
+        tail = ident[item.end():]
+        guard = re.search(r"\bWipeBytesOnExit\s+\w+\s*\{\s*item\.bytes\s*\}", tail)
+        first_try = re.search(r"\btry\b", tail)
+        if not guard or not first_try or guard.start() > first_try.start():
+            out.append(f"{name}: run_slice does not declare WipeBytesOnExit{{item.bytes}} before the per-object try")
+    return out
+
+
+def shell_pace_findings(name: str, src: str) -> list[str]:
+    """ADR-3010 D12: the governor paces every listing and read. The six shells that build a file leg for discover or
+    scan build it through `paced(..., ctx.pace)`, so a walk's discover and scan stages are paced (no unit test links
+    a shell). The walk's own shells are paced by walk_stages and are not named here."""
+    if name not in PACED_SHELLS:
+        return []
+    ident = lexh.lex(src, keep_strings=False)
+    calls = [m for m in FILE_LEG_CALL.finditer(ident) if not ident[_matching_paren(ident, ident.index("(", m.start())) + 1:].lstrip().startswith("{")]
+    if not calls:
+        return [f"{name}: builds no file leg (renamed? update this gate)"]
+    out = []
+    for m in calls:
+        start = max(ident.rfind(";", 0, m.start()), ident.rfind("{", 0, m.start()), ident.rfind("}", 0, m.start())) + 1
+        statement = ident[start:_statement_end(ident, m.start())]
+        if not PACED_LEG.search(statement):
+            out.append(f"{name}: a file leg is built without `paced(..., ctx.pace)` (the walk's governor would not "
+                       "pace this source's listings and reads)")
+    return out
+
+
+def _span_findings(name: str, ident: str, header: re.Pattern, pins, what: str) -> list[str]:
+    body = _function_body(ident, header)
+    if not body:
+        return [f"{name}: {what} is not found (renamed? update this gate)"]
+    return [f"{name}: {what} does not spell {why} in code" for rx, why in pins if not rx.search(body)]
+
+
+def wiring_findings(name: str, src: str) -> list[str]:
+    """The lines that join the walk's tested helpers sit in the plugin file and in walk_stages: deleting one leaves
+    every unit test green, so each is pinned in code (a comment or a string does not count)."""
+    if name not in (PLUGIN_FILE, WALK_HEADER):
+        return []
+    ident = lexh.lex(src, keep_strings=False)
+    if name == PLUGIN_FILE:
+        return _span_findings(name, ident, RUN_WALK, RUN_WALK_PINS, "run_walk")
+    return _span_findings(name, ident, WALK_STAGES, WALK_STAGES_PINS, "walk_stages")
+
+
 def findings(name: str, src: str) -> list[str]:
     """One message per violation in one source file's text (comments removed)."""
     code = lexh.lex(src)
@@ -517,7 +675,9 @@ def findings(name: str, src: str) -> list[str]:
         out.extend(derivation_findings(name, ident))
         out.extend(asn1_item_findings(name, ident))
     for m in PAGED_DIRS.finditer(ident):
-        out.append(f"{name}: names paged_dirs (#9314: an over-cap directory is partial, never paged)")
+        if name not in PAGED_DIRS_FILES:
+            out.append(f"{name}: names paged_dirs (only {', '.join(sorted(PAGED_DIRS_FILES))} spell it: an over-cap "
+                       "directory is partial unless the root is the walk's disk root)")
     for m in SQLITE_OPEN.finditer(code):
         if not (name == NSS_FILE and SQLITE_OPEN_MEMORY.match(code, m.start())):
             out.append(f"{name}: names {m.group(0)} (SQLite is opened on :memory: only, in {NSS_FILE}: it never opens a path)")
@@ -640,7 +800,6 @@ def sniff_findings(name: str, src: str) -> list[str]:
 
 
 # ---- 7. the bytes of a refused file are wiped ----
-DISCOVER_FILE = "certificates_discover.hpp"
 PROCESS_START = re.compile(r"const auto process = \[&\]\(")
 PROCESS_END = re.compile(r"const auto visit = \[&\]\(")
 WIPE_ORDER = (  # (the read, its guard, the refusal that returns before the parser)
@@ -683,7 +842,8 @@ def scan() -> list[str]:
                  "certificates_keystore_bks.hpp", "certificates_keystore_nss.hpp", "certificates_file_leg.hpp",
                  "certificates_scan_win.cpp", "certificates_scan_linux.cpp", "certificates_scan_macos.cpp",
                  "certificates_discover.hpp", "certificates_discover_win.cpp", "certificates_discover_linux.cpp",
-                 "certificates_discover_macos.cpp", "certificates_plugin.cpp", WIN_READ, KEYCHAIN, *SHARED_NAMES):
+                 "certificates_discover_macos.cpp", "certificates_plugin.cpp", "certificates_walk.hpp", WIN_READ, KEYCHAIN,
+                 *SHARED_NAMES):
         if need not in names:
             out.append(f"{need}: expected among the scanned files and missing (renamed? update this gate)")
     refusal_src = next((p for p in files if p.name == REFUSAL_FILE and p.is_file()), None)
@@ -696,6 +856,11 @@ def scan() -> list[str]:
             out.append(f"{path.name}: not found")
             continue
         out.extend(findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(paged_dirs_pin_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(walk_file_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(read_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(shell_pace_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(wiring_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(sniff_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(wipe_findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
@@ -707,6 +872,8 @@ def scan() -> list[str]:
         out.extend(fixture_findings(FIXTURES.read_text(encoding="utf-8")))
     else:
         out.append(f"{FIXTURES.name}: not found")
+    for path in sorted(UNIT_TESTS.rglob("*.cpp")):
+        out.extend(walk_seam_findings(str(path.relative_to(ROOT)), path.read_text(encoding="utf-8")))
     if WIN_READ_HPP.is_file():
         out.extend(table_findings(WIN_READ_HPP.read_text(encoding="utf-8")))
     if WIN_READ_CPP.is_file():
@@ -889,7 +1056,7 @@ def self_check() -> list[str]:
                           ("certificates_plugin.cpp", f'log("tried {DEFAULT_PASSWORD}");\n')):
         if not findings(bad_file, bad):
             errs.append(f"self-check: did not flag {bad!r} in {bad_file}")
-    # the containment of discover and scan: the shared template only (a positive control first, then each mutation)
+    # the containment of discover, scan and walk: the shared template only (a positive control first, then each mutation)
     contained_good = ("int run_slice_contained(Ctx& ctx, Params p, bool scan) noexcept {\n"
                       "  return run_contained([&] { return run_slice_action(ctx, p, scan); }, [&] {}, [&] {}, \"x\");\n"
                       "}\n")
@@ -1010,9 +1177,162 @@ def self_check() -> list[str]:
             ("the wrapper", {PLUGIN_FILE: action_good + "void g() { auto v = PluginContext{c}.get_secret(r); }\n"})):
         if not secret_call_findings(sources):
             errs.append(f"self-check: did not flag the secret read mutation: {what}")
-    # no paging (#9314), and SQLite only on :memory: in the NSS reader
+    # paging is spelled in the file source only, and SQLite only on :memory: in the NSS reader
     if not findings("certificates_scan.hpp", "root.paged_dirs = true;\n"):
         errs.append("self-check: did not flag paged_dirs")
+    if not findings("certificates_discover_linux.cpp", "root.paged_dirs = true;\n"):
+        errs.append("self-check: did not flag paged_dirs in a discover shell")
+    if findings("certificates_discover.hpp", "limits.paged_dirs = root.paged_dirs;\n"):
+        errs.append("self-check: flagged paged_dirs in the file source, the one file that spells it")
+    # the walk's files: no thread, no async, no bounded_call, no std::filesystem, no password name. Each spelling is
+    # flagged in code and is not flagged in a line comment, a block comment or a string
+    for spelling in ("std::thread t([] {});", "auto f = std::async(g);", "bounded_call(op);", "std::filesystem::path p;",
+                     "void use(const std::string& password);"):
+        code = f"void f() {{ {spelling} }}\n"
+        if not walk_file_findings("certificates_walk_linux.cpp", code):
+            errs.append(f"self-check: did not flag {spelling!r} in a walk file")
+        if walk_file_findings("certificates_scan.hpp", code):
+            errs.append(f"self-check: applied the walk rules to a file that is not a walk file: {spelling!r}")
+        for hidden in (f"// {spelling}\n", f"/* {spelling} */\n", f'auto s = "{spelling.replace(chr(34), "")}";\n'):
+            if walk_file_findings("certificates_walk.hpp", hidden):
+                errs.append(f"self-check: flagged {spelling!r} in a comment or a string: {hidden!r}")
+    # no unit test names a walk shell function: in code it is flagged, in a comment or a string it is not
+    for seam in ("read_walk_volumes", "make_walk_leg"):
+        if not walk_seam_findings("test_x.cpp", f"auto v = {seam}();\n"):
+            errs.append(f"self-check: did not flag a unit test naming {seam}")
+        for hidden in (f"// {seam}\n", f"/* {seam} */\n", f'auto s = "{seam}";\n'):
+            if walk_seam_findings("test_x.cpp", hidden):
+                errs.append(f"self-check: flagged {seam} in a comment or a string: {hidden!r}")
+    # the walk header sets it, and must: a comment or a string that says so is not the code
+    walk_sets = "void f(FileRoot& fr) { fr.paged_dirs = true; }\n"
+    if findings("certificates_walk.hpp", walk_sets) or paged_dirs_pin_findings("certificates_walk.hpp", walk_sets):
+        errs.append("self-check: flagged the walk header setting paged_dirs")
+    for absent in ("void f(FileRoot& fr) {}\n", "// fr.paged_dirs = true;\n", "/* paged_dirs = true */\n",
+                   'auto s = "paged_dirs = true";\n', "void f(FileRoot& fr) { fr.paged_dirs = false; }\n"):
+        if not paged_dirs_pin_findings("certificates_walk.hpp", absent):
+            errs.append(f"self-check: did not flag the walk header without a code setting of paged_dirs: {absent!r}")
+    if paged_dirs_pin_findings("certificates_scan.hpp", "void f() {}\n"):
+        errs.append("self-check: required the paged_dirs setting in a file that is not the walk header")
+    # 4c. the wipe guards of file_reader and run_slice: each read result is followed, as the next statement, by its guard
+    wipe_good = (
+        "ReadFn file_reader(FileRoot root, FileLeg leg) {\n"
+        "  const auto process = [&](int admit) -> bool {\n"
+        "    rd::ReadResult sniff = rd::read_bounded([&](std::uint64_t off, std::size_t n) { return leg.read_chunk(p, off, n); },\n"
+        "                                            0, budget_of(1, 1), leg.now, leg.stop);\n"
+        "    const WipeOnExit wipe_sniff{sniff.bytes};\n"
+        "    if (sniff.stop == 1) return cut(path);\n"
+        "    rd::ReadResult read = read_whole();\n"
+        "    const WipeOnExit wipe_read{read.bytes};\n"
+        "    rd::ReadResult again = read_whole();\n"
+        "    const WipeOnExit wipe_again{again.bytes};\n"
+        "    return true;\n"
+        "  };\n"
+        "}\n"
+        "SliceResult run_slice(const SliceEnv& env) {\n"
+        "  for (std::size_t ii = 0; ii < chunk.items.size(); ++ii) {\n"
+        "    Item& item = chunk.items[ii];\n"
+        "    if (env.stop && env.stop()) { break; }\n"
+        "    const WipeBytesOnExit wipe_item{item.bytes};\n"
+        "    try { decode(item); } catch (...) {}\n"
+        "  }\n"
+        "}\n")
+    if read_wipe_guard_findings(DISCOVER_FILE, wipe_good):
+        errs.append(f"self-check: flagged the good wipe-guard shape: {read_wipe_guard_findings(DISCOVER_FILE, wipe_good)}")
+    if read_wipe_guard_findings("certificates_scan.hpp", "int x;\n"):
+        errs.append("self-check: applied the wipe-guard rule to another file")
+    wipe_bad = (
+        wipe_good.replace("    const WipeOnExit wipe_sniff{sniff.bytes};\n", ""),                       # a guard removed
+        wipe_good.replace("    const WipeOnExit wipe_read{read.bytes};\n", ""),
+        wipe_good.replace("    const WipeOnExit wipe_again{again.bytes};\n", ""),
+        wipe_good.replace("    const WipeOnExit wipe_read{read.bytes};\n", "    // const WipeOnExit wipe_read{read.bytes};\n"),  # a comment only
+        wipe_good.replace("    const WipeOnExit wipe_again{again.bytes};\n",
+                          '    auto s = "const WipeOnExit wipe_again{again.bytes};";\n'),                  # a string only
+        wipe_good.replace("    rd::ReadResult read = read_whole();\n    const WipeOnExit wipe_read{read.bytes};\n",
+                          "    rd::ReadResult read = read_whole();\n    if (read.stop == 2) return cut(path);\n"
+                          "    const WipeOnExit wipe_read{read.bytes};\n"),                              # a return between read and guard
+        wipe_good.replace("wipe_read{read.bytes}", "wipe_read{sniff.bytes}"),                           # a guard of another buffer
+        wipe_good.replace("    const WipeBytesOnExit wipe_item{item.bytes};\n    try", "    try"),             # the object guard removed
+        wipe_good.replace("    const WipeBytesOnExit wipe_item{item.bytes};\n    try { decode(item); } catch (...) {}\n",
+                          "    try { decode(item); } catch (...) {}\n    const WipeBytesOnExit wipe_item{item.bytes};\n"),  # after the try
+        wipe_good.replace("    rd::ReadResult again = read_whole();\n    const WipeOnExit wipe_again{again.bytes};\n", ""),  # a read result gone
+    )
+    for bad in wipe_bad:
+        if not read_wipe_guard_findings(DISCOVER_FILE, bad):
+            errs.append(f"self-check: did not flag a mutated wipe-guard shape: {bad!r}")
+    # 4c. the shells that build a file leg for discover or scan build it through paced(..., ctx.pace)
+    shell_good = {
+        "certificates_discover_linux.cpp": "std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {\n"
+                                          "  const FileLeg leg = paced(make_posix_file_leg(mounts, ctx.stop), ctx.pace);\n}\n",
+        "certificates_discover_macos.cpp": "std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {\n"
+                                           "  plan.push_back(f(mounts ? std::optional<FileLeg>(paced(make_posix_file_leg(m, ctx.stop), ctx.pace)) : std::nullopt));\n}\n",
+        "certificates_discover_win.cpp": "Source ssh_source(const PlatformCtx& ctx) {\n"
+                                         "  return f(p ? std::optional<FileLeg>(paced(make_win_file_leg(ctx.stop), ctx.pace)) : std::nullopt);\n}\n",
+        "certificates_scan_linux.cpp": "std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {\n"
+                                       "  const cd::FileLeg leg = cd::paced(cd::make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace);\n}\n",
+        "certificates_scan_macos.cpp": "std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {\n"
+                                       "  const cd::FileLeg leg =\n      cd::paced(cd::make_posix_file_leg(f(), ctx.stop), ctx.pace);\n}\n",
+        "certificates_scan_win.cpp": "cd::FileLeg make_win_file_leg(std::function<bool()> stop) {\n  return {};\n}\n"
+                                     "std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {\n"
+                                     "  const cd::FileLeg leg = cd::paced(cd::make_win_file_leg(ctx.stop), ctx.pace);\n}\n",
+    }
+    for shell, good in shell_good.items():
+        if shell_pace_findings(shell, good):
+            errs.append(f"self-check: flagged the good {shell}: {shell_pace_findings(shell, good)}")
+        unpaced = good.replace("paced(", "(").replace(", ctx.pace)", ")") if "cd::paced(" not in good else good.replace("cd::paced(", "(").replace(", ctx.pace)", ")")
+        for bad in (unpaced,                                                                             # no wrapper
+                    good.replace(", ctx.pace)", ", {})"),                                                # a wrapper with no hook
+                    good.replace("paced(", "// paced(") if False else "// " + good.splitlines()[-2].strip() + "\n"
+                    + "\n".join(good.splitlines()[:-2] + ["  const auto leg = make_posix_file_leg(m, ctx.stop);", "}"]),  # comment + bare call
+                    good.replace("ctx.pace", "other.pace"),
+                    "int none;\n"):                                                                      # no leg at all
+            if not shell_pace_findings(shell, bad):
+                errs.append(f"self-check: did not flag a mutated {shell}: {bad!r}")
+    if shell_pace_findings("certificates_walk_linux.cpp", "const auto leg = make_posix_file_leg(m, s);\n"):
+        errs.append("self-check: applied the shell pace rule to a walk shell (walk_stages paces those)")
+    # 4c. run_walk and walk_stages spell the lines that join the tested helpers
+    run_walk_good = (
+        "int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {\n"
+        "  return cw::with_walk_slot(slot, [&](bool in_progress) {\n"
+        "    const auto stop = [&governor] { return cw::walk_stop(governor, fsr::Clock::now()); };\n"
+        "    walk.platform = slice_platform(governor.deadline());\n"
+        "    walk.platform.stop = stop;\n"
+        "    walk.platform.pace = [&governor] { governor.pace(); };\n"
+        "    walk.links_are_gaps = true;\n"
+        "    env.stop = stop;\n"
+        "    env.cursor = cw::kWalkCursor;\n"
+        "    env.busy_reason = [&] { return cw::walk_busy(in_progress, [&] { return load.precheck(sleep); }); };\n"
+        "    env.stages = cw::walk_stages(walk, a, b, c, d);\n"
+        "  });\n"
+        "}\n")
+    if wiring_findings(PLUGIN_FILE, run_walk_good):
+        errs.append(f"self-check: flagged the good run_walk: {wiring_findings(PLUGIN_FILE, run_walk_good)}")
+    for line in (ln for ln in run_walk_good.splitlines() if any(rx.search(ln) for rx, _ in RUN_WALK_PINS)):
+        if "with_walk_slot" in line:
+            removed = run_walk_good.replace(line + "\n", "  return [&](bool in_progress) {\n")
+        else:
+            removed = run_walk_good.replace(line + "\n", "")
+        if not wiring_findings(PLUGIN_FILE, removed):
+            errs.append(f"self-check: did not flag run_walk without {line.strip()!r}")
+        for hidden in (run_walk_good.replace(line, "// " + line.strip()), run_walk_good.replace(line, "/* " + line.strip() + " */"),
+                       run_walk_good.replace(line, '  auto note = "' + line.strip().replace('"', "") + '";')):
+            if "with_walk_slot" in line:
+                continue  # the opening line changes the function's shape: covered by the removal above
+            if not wiring_findings(PLUGIN_FILE, hidden):
+                errs.append(f"self-check: counted a comment or a string as run_walk's {line.strip()!r}")
+    if wiring_findings(PLUGIN_FILE, "int other() { return 0; }\n") == []:
+        errs.append("self-check: did not flag a plugin file with no run_walk")
+    stages_good = (
+        "[[nodiscard]] inline std::vector<cd::Stage> walk_stages(const WalkCtx& ctx, PlanFn d, PlanFn s) {\n"
+        "  auto p = paced_sources(plan(), pace);\n"
+        "  plan.push_back(disk_source(unit, cd::paced(pruned(leg, all), ctx.platform.pace), links));\n"
+        "  return stages;\n"
+        "}\n")
+    if wiring_findings(WALK_HEADER, stages_good):
+        errs.append(f"self-check: flagged the good walk_stages: {wiring_findings(WALK_HEADER, stages_good)}")
+    for bad in (stages_good.replace("paced_sources(plan(), pace)", "plan()"), stages_good.replace("cd::paced(pruned(leg, all), ctx.platform.pace)", "pruned(leg, all)"),
+                stages_good.replace("pruned(leg, all)", "leg"), stages_good.replace("paced_sources(plan(), pace)", "/* paced_sources(plan(), pace) */ plan()")):
+        if not wiring_findings(WALK_HEADER, bad):
+            errs.append(f"self-check: did not flag a mutated walk_stages: {bad!r}")
     sqlite_good = 'sqlite3_open_v2(":memory:", &raw, F, nullptr);\nsqlite3_deserialize(db, "main", p, n, n, f);\n'
     if findings(NSS_FILE, sqlite_good):
         errs.append(f"self-check: flagged the good SQLite shape: {findings(NSS_FILE, sqlite_good)}")

@@ -4133,6 +4133,15 @@ public:
         metrics_.describe("yuzu_auth_sso_provision_total",
                           "Total durable SSO identity provision/refresh upserts, by source",
                           "counter");
+        // The administrator-group fact written by every OIDC sign-in (#5182): `asserted` (the
+        // sign-in resolved admin through the configured group), `cleared` (it resolved user for
+        // any reason) and `failed` (the write failed and the sign-in was refused). Closed set,
+        // pre-seeded so the first event of each result reads as an increase from 0.
+        metrics_.describe("yuzu_auth_sso_admin_fact_write_total",
+                          "Total OIDC sign-in administrator-group fact writes, by result",
+                          "counter");
+        for (const char* r : {"asserted", "cleared", "failed"})
+            metrics_.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", r}});
         // Fail-closed-path observability (governance hardening round,
         // sre BLOCKING). Every 503 an operator/agentic worker sees from a
         // `is_store_unavailable` guard on the auth/MFA surface increments
@@ -11295,10 +11304,10 @@ public:
                     metrics_.gauge(yuzu::server::kWorkflowRunsInFlightMetric)
                         .set(static_cast<double>(stream_budget_->active_for_surface(
                             yuzu::server::detail::SseSurface::kWorkflowRun)));
-                    // The live-read share (REST route, MCP tool, quarantine release wait). The
-                    // handlers also publish it at every acquire and release; this refresh keeps a
-                    // racing publish from leaving the gauge stale (it is set outside the budget's
-                    // lock).
+                    // The live-read share (REST route, MCP get_device_live, quarantine release wait, the two
+                    // DEX reads on REST and MCP). The handlers also publish it at every acquire and
+                    // release; this refresh keeps a racing publish from leaving the gauge stale (it
+                    // is set outside the budget's lock).
                     metrics_.gauge(yuzu::server::live::kLiveInFlightMetric)
                         .set(static_cast<double>(stream_budget_->active_for_surface(
                             yuzu::server::detail::SseSurface::kLiveRead)));
@@ -12621,7 +12630,7 @@ public:
                     stream_budget_ ? stream_budget_->active_for_surface(
                                          yuzu::server::detail::SseSurface::kWorkflowRun)
                                    : 0);
-                // Per-device live reads (REST, MCP, the quarantine release wait) hold a worker
+                // Per-device live reads (REST, MCP, the quarantine release wait, the two DEX reads) hold a worker
                 // for about 20 s typical, never past the 25 s poll deadline plus one interval
                 // and one read, and the same cap bounds the wait: a lease that leaked would
                 // cost at most kExecutionDrainCap, never wedge the shutdown. New
@@ -25908,8 +25917,9 @@ private:
         // it stamps the principal, the effective role the route captured per binding, the
         // engine class and the session correlator. MUST run BEFORE register_routes().
         rest_api_v1_->set_audit_as_session_fn(auth_routes_->audit_as_session_fn());
-        // #2146: the per-device live read (POST /dex/devices/{id}/live) and the quarantine
-        // release-confirm wait refuse a NEW wait once the server is draining or stopping, the
+        // #2146: the per-device live read (POST /dex/devices/{id}/live), the quarantine
+        // release-confirm wait and the two DEX reads (POST /dex/devices/{id}/perf-live and
+        // /procperf-live) refuse a NEW wait once the server is draining or stopping, the
         // same predicate MCP's set_draining_fn reads below. The poll's abort is NOT this
         // predicate: draining flips at drain start and would abort reads the drain is waiting
         // for; the poll watches StreamBudget::closing(), which flips when the drain ends.
