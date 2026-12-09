@@ -35,6 +35,8 @@ inline constexpr std::size_t kMaxChoices = 32;
 inline constexpr std::size_t kMaxAnswerUnits = 500;  ///< UTF-16 units, one text answer
 inline constexpr std::size_t kMaxInputUnits = 1024;  ///< UTF-16 units, the input answer and default
 inline constexpr std::size_t kMaxChoiceUnits = 255;  ///< UTF-16 units, one choice
+inline constexpr std::size_t kMaxTitleUnits = 256;   ///< UTF-16 units, a form's title
+inline constexpr std::size_t kMaxTextUnits = 4096;   ///< UTF-16 units, a message, an input's prompt, a question's prompt
 inline constexpr std::size_t kUtf8BytesPerUnit = 3;  ///< most UTF-8 bytes one UTF-16 unit becomes
 
 inline constexpr std::size_t kMaxAnswerBytes = kMaxAnswerUnits * kUtf8BytesPerUnit;
@@ -130,14 +132,20 @@ inline constexpr int kIdFirstQuestion = 100;
 [[nodiscard]] inline std::optional<std::string> validate_form(const FormSpec& spec) {
     if (spec.title.empty())
         return "status|error|missing required parameter: title";
+    if (utf16_units(spec.title) > kMaxTitleUnits)
+        return "status|error|title is too long (limit 256)";
     switch (spec.kind) {
     case FormKind::message:
         if (spec.body.empty())
             return "status|error|missing required parameter: message";
+        if (utf16_units(spec.body) > kMaxTextUnits)
+            return "status|error|message is too long (limit 4096)";
         return std::nullopt;
     case FormKind::input:
         if (spec.body.empty())
             return "status|error|missing required parameter: prompt";
+        if (utf16_units(spec.body) > kMaxTextUnits)
+            return "status|error|prompt is too long (limit 4096)";
         if (utf16_units(spec.default_value) > kMaxInputUnits)
             return "status|error|default value is too long (limit 1024)";
         return std::nullopt;
@@ -151,6 +159,8 @@ inline constexpr int kIdFirstQuestion = 100;
     for (const auto& q : spec.questions) {
         if (q.prompt.empty())
             return "status|error|a question has no prompt";
+        if (utf16_units(q.prompt) > kMaxTextUnits)
+            return "status|error|a question prompt is too long (limit 4096)";
         if (q.choices.size() > kMaxChoices)
             return "status|error|too many choices (limit 32)";
         for (const auto& choice : q.choices)

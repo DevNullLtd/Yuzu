@@ -121,6 +121,38 @@ TEST_CASE("validate_form names the limit it refuses on", "[interaction][form]") 
                   return s;
               }())).has_value());
     }
+    SECTION("a title, a message and the prompts are bounded in UTF-16 units") {
+        auto message = message_of(FormButtons::ok);
+        message.title.assign(256, 'x');
+        message.body.assign(4096, 'x');
+        CHECK_FALSE(validate_form(message).has_value());
+        message.title.assign(257, 'x');
+        CHECK(validate_form(message) == "status|error|title is too long (limit 256)");
+        message.title.assign(256, 'x');
+        message.body.assign(4097, 'x');
+        CHECK(validate_form(message) == "status|error|message is too long (limit 4096)");
+
+        auto input = input_of("");
+        input.body.assign(4096, 'x');
+        CHECK_FALSE(validate_form(input).has_value());
+        input.body.assign(4097, 'x');
+        CHECK(validate_form(input) == "status|error|prompt is too long (limit 4096)");
+
+        auto survey = survey_of(2);
+        survey.questions[1].prompt.assign(4096, 'x');
+        CHECK_FALSE(validate_form(survey).has_value());
+        survey.questions[1].prompt.assign(4097, 'x');
+        CHECK(validate_form(survey) == "status|error|a question prompt is too long (limit 4096)");
+
+        // A four-byte character is two units: 128 of them fill a 256-unit title, 129 do not.
+        auto wide = message_of(FormButtons::ok);
+        wide.title.clear();
+        for (int i = 0; i < 128; ++i)
+            wide.title += "\xF0\x9F\x98\x80";
+        CHECK_FALSE(validate_form(wide).has_value());
+        wide.title += "\xF0\x9F\x98\x80";
+        CHECK(validate_form(wide) == "status|error|title is too long (limit 256)");
+    }
     SECTION("a choice question with no choices is drawn as text") {
         FormQuestion q{"Pick", QuestionType::choice, {}};
         CHECK(drawn_type(q) == QuestionType::text);
