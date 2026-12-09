@@ -1,0 +1,627 @@
+/**
+ * test_cert_cms_signers.cpp -- agents/shared/cert_cms.hpp: the CMS SignedData walk (`read_signed_data`) and the
+ * roles of the certificates it carries (`signer_roles`). Pure. Every input is built in the test
+ * (tests/unit/cert_cms_signers_fixtures.hpp): invented names and serial numbers, no captured file, no signature
+ * that verifies.
+ *
+ * MUTATION NOTES (each guard was reasoned against its named case; the case goes red when the guard is removed):
+ *  - the issuer comparison in `names_cert`: "a certificate is the signer only when its issuer and serial both
+ *    match" (a certificate of another issuer with the same serial becomes a signer).
+ *  - the serial comparison in `names_cert`: the same case (a certificate of the same issuer with another serial).
+ *  - leading zero octets ignored in the serial comparison: "a serial is compared by value".
+ *  - the depth cap `kMaxNestedDepth` in `collect_roles`: "signer_roles stops at depth 3".
+ *  - the total cap `kMaxCmsCerts` in `collect_roles`: "signer_roles reports at most kMaxCmsCerts".
+ *  - the timestamp flag carried into a nested level: "a signature nested inside a timestamp token".
+ *  - the count bounds and the structure checks of `read_signed_data`: "read_signed_data refuses the hostile set".
+ *  - `unsigned_attrs_ok` (called from `read_level`): "unsigned attributes out of shape or out of bounds", "a
+ *    nested value is checked as a SignedData" and "past depth 3 only the framing of a nested value is checked".
+ *  - the exact [0] primitive test of a subject key identifier in `read_signer_info`: "a signer identifier that
+ *    is not a primitive [0]".
+ *  - the mandatory signerInfos SET in `read_level`: "no signerInfos element" (and the empty SET that reads).
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cert_cms.hpp>
+
+#include "cert_cms_signers_fixtures.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+using namespace yuzu::shared::cert::cms;
+using namespace cmsfx;
+
+namespace {
+
+using Span = std::span<const unsigned char>;
+
+static_assert(kMaxCmsCerts == 4096);
+
+Span sp(const Der& d) { return {d.data(), d.size()}; }
+
+// `part` lies inside `whole`'s bytes: every span the reader returns points into the input.
+bool inside(Span part, const Der& whole) {
+    return part.empty() || (part.data() >= whole.data() && part.data() + part.size() <= whole.data() + whole.size());
+}
+
+bool equals(Span a, const Der& b) { return std::equal(a.begin(), a.end(), b.begin(), b.end()); }
+
+const CertSpec kLeaf{"Test Root CA", "Test Signer", {0x01, 0x23}};
+const CertSpec kInter{"Test Root CA", "Test Intermediate", {0x05}};
+const CertSpec kTsa{"Test Time CA", "Test Timestamp Signer", {0x07}};
+const CertSpec kTsaRoot{"Test Time CA", "Test Timestamp Root", {0x08}};
+
+// A SignedData carrying a timestamp: the time-stamp token (an RFC 3161 SignedData) the signer's unsigned attributes hold.
+Der timestamp_token() {
+    SdSpec t;
+    t.econtent_type = "1.2.840.113549.1.9.16.1.4"; // id-ct-TSTInfo
+    t.econtent = bytes("tst-info-bytes");
+    t.certs = {certificate(kTsa), certificate(kTsaRoot)};
+    t.signers = {signer_info_for(kTsa)};
+    return signed_data(t);
+}
+
+Der signed_with_timestamp() {
+    SdSpec s;
+    s.econtent_type = "1.3.6.1.4.1.311.2.1.4"; // SPC indirect data
+    s.econtent = bytes("indirect-data-content");
+    s.certs = {certificate(kLeaf), certificate(kInter)};
+    s.signers = {signer_info_for(kLeaf, attribute(kOidRfc3161Token, timestamp_token()))};
+    return signed_data(s);
+}
+
+struct Want {
+    Der der;
+    Role role;
+};
+
+void require_roles(const std::vector<RoledCert>& got, const Der& input, const std::vector<Want>& want) {
+    REQUIRE(got.size() == want.size());
+    for (std::size_t i = 0; i < want.size(); ++i) {
+        INFO("certificate " << i);
+        CHECK(got[i].role == want[i].role);
+        CHECK(equals(got[i].der, want[i].der));
+        CHECK(inside(got[i].der, input));
+    }
+}
+
+std::vector<Der> tiny_certs(std::size_t n) { return std::vector<Der>(n, Der{0x30, 0x00}); }
+
+} // namespace
+
+// ---- read_signed_data ------------------------------------------------------------------------------------
+
+TEST_CASE("cert_cms: read_signed_data returns the type, content, certificates and signer infos",
+          "[cert_cms]") {
+    SdSpec spec;
+    spec.econtent_type = "1.3.6.1.4.1.311.2.1.4";
+    spec.econtent = bytes("indirect-data-content");
+    spec.certs = {certificate(kLeaf), certificate(kInter)};
+    spec.signers = {signer_info_for(kLeaf)};
+    const Der der = signed_data(spec);
+
+    const auto sd = read_signed_data(sp(der));
+    REQUIRE(sd.has_value());
+    CHECK(sd->econtent_type == "1.3.6.1.4.1.311.2.1.4");
+    CHECK(equals(sd->econtent, bytes("indirect-data-content")));
+    CHECK(inside(sd->econtent, der));
+    REQUIRE(sd->certificates.size() == 2);
+    CHECK(equals(sd->certificates[0], certificate(kLeaf)));
+    CHECK(equals(sd->certificates[1], certificate(kInter)));
+    CHECK(inside(sd->certificates[0], der));
+    CHECK(inside(sd->certificates[1], der));
+    REQUIRE(sd->signer_infos.size() == 1);
+    CHECK(equals(sd->signer_infos[0].issuer, name(kLeaf.issuer)));
+    CHECK(equals(sd->signer_infos[0].serial, kLeaf.serial));
+    CHECK(inside(sd->signer_infos[0].issuer, der));
+    CHECK(sd->signer_infos[0].unsigned_attrs.empty());
+}
+
+TEST_CASE("cert_cms: read_signed_data reads the three forms of eContent", "[cert_cms]") {
+    SECTION("an OCTET STRING gives its contents") {
+        SdSpec spec;
+        spec.econtent = bytes("octet-string-contents");
+        const Der der = signed_data(spec);
+        const auto sd = read_signed_data(sp(der));
+        REQUIRE(sd.has_value());
+        CHECK(sd->econtent_type == "1.2.840.113549.1.7.1");
+        CHECK(equals(sd->econtent, bytes("octet-string-contents")));
+    }
+    SECTION("a SEQUENCE gives the raw content of [0], header included") {
+        SdSpec spec;
+        spec.econtent_type = "1.3.6.1.4.1.311.10.1";
+        const Der list = seq(cat(integer(7), octets(bytes("trust-list-body"))));
+        spec.econtent_raw = list;
+        const Der der = signed_data(spec);
+        const auto sd = read_signed_data(sp(der));
+        REQUIRE(sd.has_value());
+        CHECK(sd->econtent_type == "1.3.6.1.4.1.311.10.1");
+        CHECK(equals(sd->econtent, list));
+        CHECK(inside(sd->econtent, der));
+    }
+    SECTION("no eContent gives an empty span") {
+        const Der der = signed_data(SdSpec{});
+        const auto sd = read_signed_data(sp(der));
+        REQUIRE(sd.has_value());
+        CHECK(sd->econtent.empty());
+        CHECK(sd->econtent_type == "1.2.840.113549.1.7.1");
+    }
+}
+
+TEST_CASE("cert_cms: read_signed_data takes the certificates and the signer identities it can use",
+          "[cert_cms]") {
+    SECTION("attribute certificate choices and CRLs are skipped") {
+        SdSpec spec;
+        spec.certs = {certificate(kLeaf)};
+        spec.other_cert_choices = {ctx(2, integer(1))}; // v2AttrCert
+        spec.crls = Der{};
+        spec.signers = {signer_info_for(kLeaf)};
+        const Der der = signed_data(spec);
+        const auto sd = read_signed_data(sp(der));
+        REQUIRE(sd.has_value());
+        REQUIRE(sd->certificates.size() == 1);
+        CHECK(equals(sd->certificates[0], certificate(kLeaf)));
+    }
+    SECTION("a signer named by subject key identifier has no issuer or serial") {
+        SdSpec spec;
+        spec.signers = {signer_info(ctx_primitive(0, bytes("key-identifier")))};
+        const Der der = signed_data(spec);
+        const auto sd = read_signed_data(sp(der));
+        REQUIRE(sd.has_value());
+        REQUIRE(sd->signer_infos.size() == 1);
+        CHECK(sd->signer_infos[0].issuer.empty());
+        CHECK(sd->signer_infos[0].serial.empty());
+    }
+    SECTION("unsigned attributes come back as the attribute elements") {
+        const Der attrs = cat(attribute("1.2.3.4", integer(5)), attribute("1.2.3.5", integer(6)));
+        SdSpec spec;
+        spec.signers = {signer_info_for(kLeaf, attrs)};
+        const Der der = signed_data(spec);
+        const auto sd = read_signed_data(sp(der));
+        REQUIRE(sd.has_value());
+        REQUIRE(sd->signer_infos.size() == 1);
+        CHECK(equals(sd->signer_infos[0].unsigned_attrs, attrs));
+        CHECK(inside(sd->signer_infos[0].unsigned_attrs, der));
+    }
+    SECTION("an empty signerInfos SET reads as having no signer infos") {
+        SdSpec spec;
+        spec.certs = {certificate(kLeaf)};
+        const Der der = signed_data(spec); // a certificates-only SignedData: the SET is there and empty
+        const auto sd = read_signed_data(sp(der));
+        REQUIRE(sd.has_value());
+        CHECK(sd->certificates.size() == 1);
+        CHECK(sd->signer_infos.empty());
+    }
+}
+
+TEST_CASE("cert_cms: read_signed_data refuses the hostile set", "[cert_cms]") {
+    SdSpec spec;
+    spec.econtent = bytes("content");
+    spec.certs = {certificate(kLeaf), certificate(kInter)};
+    spec.signers = {signer_info_for(kLeaf)};
+    const Der der = signed_data(spec);
+    REQUIRE(read_signed_data(sp(der)).has_value());
+
+    SECTION("every proper prefix") {
+        std::size_t accepted = 0;
+        for (std::size_t n = 0; n < der.size(); ++n)
+            if (read_signed_data(sp(der).first(n)))
+                ++accepted;
+        CHECK(accepted == 0);
+    }
+    SECTION("a byte, or a whole element, after the ContentInfo") {
+        Der byte_after = der;
+        byte_after.push_back(0x00);
+        CHECK_FALSE(read_signed_data(sp(byte_after)).has_value());
+        const Der element_after = cat(der, null_der());
+        CHECK_FALSE(read_signed_data(sp(element_after)).has_value());
+    }
+    SECTION("an indefinite length, on the ContentInfo or on the SignedData") {
+        const Der outer = indefinite(0x30, cat(oid(kOidSignedData), ctx(0, seq(signed_data_body(spec)))));
+        CHECK_FALSE(read_signed_data(sp(outer)).has_value());
+        const Der inner = content_info(indefinite(0x30, signed_data_body(spec)));
+        CHECK_FALSE(read_signed_data(sp(inner)).has_value());
+    }
+    SECTION("an outer element that is not a SEQUENCE") {
+        Der wrong_tag = der;
+        wrong_tag[0] = 0x31;
+        CHECK_FALSE(read_signed_data(sp(wrong_tag)).has_value());
+        CHECK_FALSE(read_signed_data(Span{}).has_value());
+    }
+    SECTION("a ContentInfo that is not signedData, or has no content") {
+        const Der other_type = seq(cat(oid(kOidData), ctx(0, seq(signed_data_body(spec)))));
+        CHECK_FALSE(read_signed_data(sp(other_type)).has_value());
+        const Der no_content = seq(oid(kOidSignedData));
+        CHECK_FALSE(read_signed_data(sp(no_content)).has_value());
+        const Der two_in_content = seq(cat(oid(kOidSignedData), ctx(0, cat(seq(signed_data_body(spec)), null_der()))));
+        CHECK_FALSE(read_signed_data(sp(two_in_content)).has_value());
+    }
+    SECTION("nesting past 32, in the content and in a certificate") {
+        SdSpec deep = spec;
+        deep.econtent.reset();
+        deep.econtent_raw = nested_sequences(40);
+        CHECK_FALSE(read_signed_data(sp(signed_data(deep))).has_value());
+        SdSpec shallow = spec;
+        shallow.econtent.reset();
+        shallow.econtent_raw = nested_sequences(8);
+        const Der ok = signed_data(shallow);
+        const auto sd = read_signed_data(sp(ok));
+        REQUIRE(sd.has_value());
+        CHECK(equals(sd->econtent, nested_sequences(8)));
+        SdSpec deep_cert = spec;
+        deep_cert.certs = {nested_sequences(40)};
+        CHECK_FALSE(read_signed_data(sp(signed_data(deep_cert))).has_value());
+    }
+    SECTION("more certificates or signer infos than the bounds") {
+        SdSpec many = spec;
+        many.certs = tiny_certs(kMaxCmsCerts);
+        const auto at_bound = read_signed_data(sp(signed_data(many)));
+        REQUIRE(at_bound.has_value());
+        CHECK(at_bound->certificates.size() == kMaxCmsCerts);
+        many.certs = tiny_certs(kMaxCmsCerts + 1);
+        CHECK_FALSE(read_signed_data(sp(signed_data(many))).has_value());
+
+        SdSpec signers = spec;
+        signers.signers = std::vector<Der>(64, signer_info_for(kLeaf));
+        const auto sixty_four = read_signed_data(sp(signed_data(signers)));
+        REQUIRE(sixty_four.has_value());
+        CHECK(sixty_four->signer_infos.size() == 64);
+        signers.signers = std::vector<Der>(65, signer_info_for(kLeaf));
+        CHECK_FALSE(read_signed_data(sp(signed_data(signers))).has_value());
+    }
+    SECTION("no signerInfos element") {
+        SdSpec none = spec;
+        none.no_signer_infos = true;
+        CHECK_FALSE(read_signed_data(sp(signed_data(none))).has_value());
+    }
+    SECTION("a signer identifier that is not a primitive [0]") {
+        const Der kid = bytes("key-identifier");
+        const auto with_sid = [&](const Der& sid) {
+            SdSpec s = spec;
+            s.signers = {signer_info(sid)};
+            return signed_data(s);
+        };
+        CHECK(read_signed_data(sp(with_sid(ctx_primitive(0, kid)))).has_value()); // the control
+        CHECK_FALSE(read_signed_data(sp(with_sid(ctx_primitive(7, kid)))).has_value());
+        CHECK_FALSE(read_signed_data(sp(with_sid(ctx_primitive(1, kid)))).has_value());
+        CHECK_FALSE(read_signed_data(sp(with_sid(ctx(0, octets(kid))))).has_value()); // constructed [0]
+        CHECK_FALSE(read_signed_data(sp(with_sid(octets(kid)))).has_value());
+    }
+    SECTION("unsigned attributes out of shape or out of bounds") {
+        const auto with_attrs = [&](const Der& attrs) {
+            SdSpec s = spec;
+            s.signers = {signer_info_for(kLeaf, attrs)};
+            return signed_data(s);
+        };
+        // The controls: attributes of an unknown type read, down to a nest of 8.
+        CHECK(read_signed_data(sp(with_attrs(attribute("1.2.3.4", integer(5))))).has_value());
+        CHECK(read_signed_data(sp(with_attrs(attribute("1.2.3.4", nested_sequences(8))))).has_value());
+        // An indefinite length, as the whole attribute or as an element where an attribute belongs.
+        CHECK_FALSE(read_signed_data(sp(with_attrs(indefinite(0x30, Der{})))).has_value());
+        CHECK_FALSE(
+            read_signed_data(sp(with_attrs(indefinite(0x30, cat(oid("1.2.3.4"), set_of(integer(5))))))).has_value());
+        // A truncation: the attribute claims a byte its [1] does not hold.
+        Der cut = attribute("1.2.3.4", integer(5));
+        cut.pop_back();
+        CHECK_FALSE(read_signed_data(sp(with_attrs(cut))).has_value());
+        // A nest past 32, in the value of an unknown attribute and as a bare element.
+        CHECK_FALSE(read_signed_data(sp(with_attrs(attribute("1.2.3.4", nested_sequences(40))))).has_value());
+        CHECK_FALSE(read_signed_data(sp(with_attrs(nested_sequences(40)))).has_value());
+        // Elements that are not an Attribute: a stray INTEGER, no value SET, a type that is not an OID, a
+        // third member, values that are not a SET.
+        CHECK_FALSE(read_signed_data(sp(with_attrs(integer(7)))).has_value());
+        CHECK_FALSE(read_signed_data(sp(with_attrs(seq(oid("1.2.3.4"))))).has_value());
+        CHECK_FALSE(read_signed_data(sp(with_attrs(seq(cat(integer(1), set_of(integer(2))))))).has_value());
+        CHECK_FALSE(
+            read_signed_data(sp(with_attrs(seq(cat(oid("1.2.3.4"), set_of(integer(2)), null_der()))))).has_value());
+        CHECK_FALSE(read_signed_data(sp(with_attrs(seq(cat(oid("1.2.3.4"), seq(integer(2))))))).has_value());
+        // A bad attribute after a good one.
+        CHECK_FALSE(
+            read_signed_data(sp(with_attrs(cat(attribute("1.2.3.4", integer(5)), integer(7))))).has_value());
+    }
+    SECTION("a nested value is checked as a SignedData") {
+        const auto with_attr = [&](std::string_view type, const Der& value) {
+            SdSpec s = spec;
+            s.signers = {signer_info_for(kLeaf, attribute(type, value))};
+            return signed_data(s);
+        };
+        for (const auto type : {kOidRfc3161Token, kOidNestedSignature}) {
+            INFO(type);
+            CHECK(read_signed_data(sp(with_attr(type, signed_data(spec)))).has_value()); // the control
+            CHECK_FALSE(read_signed_data(sp(with_attr(type, integer(5)))).has_value());
+            CHECK_FALSE(read_signed_data(sp(with_attr(type, nested_sequences(40)))).has_value());
+            CHECK_FALSE(read_signed_data(sp(with_attr(type, indefinite(0x30, Der{})))).has_value());
+            Der cut = signed_data(spec);
+            cut.pop_back();
+            CHECK_FALSE(read_signed_data(sp(with_attr(type, cut))).has_value());
+            // The SignedData inside is itself hostile: a nest past 32 in its content, a missing signerInfos.
+            SdSpec deep = spec;
+            deep.econtent.reset();
+            deep.econtent_raw = nested_sequences(40);
+            CHECK_FALSE(read_signed_data(sp(with_attr(type, signed_data(deep)))).has_value());
+            SdSpec none = spec;
+            none.no_signer_infos = true;
+            CHECK_FALSE(read_signed_data(sp(with_attr(type, signed_data(none)))).has_value());
+        }
+        // A countersignature is a SignerInfo.
+        CHECK(read_signed_data(sp(with_attr(kOidCounterSignature, signer_info_for(kInter)))).has_value());
+        CHECK_FALSE(read_signed_data(sp(with_attr(kOidCounterSignature, integer(5)))).has_value());
+        CHECK_FALSE(read_signed_data(sp(with_attr(kOidCounterSignature, seq(integer(1))))).has_value());
+        CHECK_FALSE(read_signed_data(sp(with_attr(kOidCounterSignature, indefinite(0x30, Der{})))).has_value());
+        // Its own unsigned attributes are plain DER to the cap.
+        CHECK_FALSE(read_signed_data(
+                        sp(with_attr(kOidCounterSignature,
+                                     signer_info_for(kInter, attribute("1.2.3.4", nested_sequences(40))))))
+                        .has_value());
+    }
+    SECTION("parts out of shape") {
+        SdSpec bad_signer = spec;
+        bad_signer.signers = {seq(cat(integer(1), issuer_and_serial(kLeaf.issuer, kLeaf.serial)))}; // no algorithms, no signature
+        CHECK_FALSE(read_signed_data(sp(signed_data(bad_signer))).has_value());
+        SdSpec bad_cert = spec;
+        bad_cert.other_cert_choices = {integer(5)}; // neither a Certificate nor a tagged choice
+        CHECK_FALSE(read_signed_data(sp(signed_data(bad_cert))).has_value());
+        SdSpec two_contents = spec;
+        two_contents.econtent.reset();
+        two_contents.econtent_raw = cat(integer(1), integer(2)); // eContent [0] holds one element
+        CHECK_FALSE(read_signed_data(sp(signed_data(two_contents))).has_value());
+    }
+}
+
+// ---- signer_roles ---------------------------------------------------------------------------------------------
+
+TEST_CASE("cert_cms: signer_roles marks all four roles in a signature with a timestamp token", "[cert_cms]") {
+    const Der der = signed_with_timestamp();
+    const auto roles = signer_roles(sp(der));
+    require_roles(roles, der,
+                  {{certificate(kLeaf), Role::signer},
+                   {certificate(kInter), Role::chain},
+                   {certificate(kTsa), Role::timestamp_signer},
+                   {certificate(kTsaRoot), Role::timestamp_chain}});
+}
+
+TEST_CASE("cert_cms: a certificate is the signer only when its issuer and serial both match a SignerInfo",
+          "[cert_cms]") {
+    const CertSpec named{"Issuer One", "Subject A", {0x01}};
+    const CertSpec other_serial{"Issuer One", "Subject B", {0x02}};
+    const CertSpec other_issuer{"Issuer Two", "Subject C", {0x01}};
+    SdSpec spec;
+    spec.certs = {certificate(other_serial), certificate(named), certificate(other_issuer)};
+    spec.signers = {signer_info_for(named)};
+    const Der der = signed_data(spec);
+    require_roles(signer_roles(sp(der)), der,
+                  {{certificate(other_serial), Role::chain},
+                   {certificate(named), Role::signer},
+                   {certificate(other_issuer), Role::chain}});
+}
+
+TEST_CASE("cert_cms: a serial is compared by value, leading zero octets ignored", "[cert_cms]") {
+    const CertSpec cert{"Issuer One", "Subject A", {0x05}};
+    SdSpec spec;
+    spec.certs = {certificate(cert)};
+    spec.signers = {signer_info(issuer_and_serial(cert.issuer, Der{0x00, 0x00, 0x05}))};
+    const Der der = signed_data(spec);
+    require_roles(signer_roles(sp(der)), der, {{certificate(cert), Role::signer}});
+}
+
+TEST_CASE("cert_cms: a signer named by key identifier, or by nothing carried, matches no certificate",
+          "[cert_cms]") {
+    SdSpec spec;
+    spec.certs = {certificate(kLeaf)};
+    spec.signers = {signer_info(ctx_primitive(0, bytes("key-identifier")))};
+    const Der by_key = signed_data(spec);
+    require_roles(signer_roles(sp(by_key)), by_key, {{certificate(kLeaf), Role::chain}});
+    spec.signers = {signer_info_for(kInter)};
+    const Der by_other = signed_data(spec);
+    require_roles(signer_roles(sp(by_other)), by_other, {{certificate(kLeaf), Role::chain}});
+}
+
+TEST_CASE("cert_cms: the signer of a countersignature is a timestamp signer among the carried certificates",
+          "[cert_cms]") {
+    SdSpec spec;
+    spec.certs = {certificate(kLeaf), certificate(kTsa), certificate(kInter)};
+    spec.signers = {signer_info_for(kLeaf, attribute(kOidCounterSignature, signer_info_for(kTsa)))};
+    const Der der = signed_data(spec);
+    require_roles(signer_roles(sp(der)), der,
+                  {{certificate(kLeaf), Role::signer},
+                   {certificate(kTsa), Role::timestamp_signer},
+                   {certificate(kInter), Role::chain}});
+}
+
+TEST_CASE("cert_cms: a nested signature is walked, and a timestamp inside it is a timestamp",
+          "[cert_cms]") {
+    const CertSpec second{"Test Root CA", "Test Second Signer", {0x21}};
+    const CertSpec second_chain{"Test Root CA", "Test Second Intermediate", {0x22}};
+    SdSpec nested;
+    nested.certs = {certificate(second), certificate(second_chain)};
+    nested.signers = {signer_info_for(second, attribute(kOidRfc3161Token, timestamp_token()))};
+    SdSpec outer;
+    outer.certs = {certificate(kLeaf)};
+    outer.signers = {signer_info_for(kLeaf, attribute(kOidNestedSignature, signed_data(nested)))};
+    const Der der = signed_data(outer);
+    require_roles(signer_roles(sp(der)), der,
+                  {{certificate(kLeaf), Role::signer},
+                   {certificate(second), Role::signer},
+                   {certificate(second_chain), Role::chain},
+                   {certificate(kTsa), Role::timestamp_signer},
+                   {certificate(kTsaRoot), Role::timestamp_chain}});
+}
+
+TEST_CASE("cert_cms: a signature nested inside a timestamp token stays a timestamp", "[cert_cms]") {
+    const CertSpec inner{"Test Time CA", "Test Inner Signer", {0x31}};
+    SdSpec nested;
+    nested.certs = {certificate(inner)};
+    nested.signers = {signer_info_for(inner)};
+    SdSpec token;
+    token.certs = {certificate(kTsa)};
+    token.signers = {signer_info_for(kTsa, attribute(kOidNestedSignature, signed_data(nested)))};
+    SdSpec outer;
+    outer.certs = {certificate(kLeaf)};
+    outer.signers = {signer_info_for(kLeaf, attribute(kOidRfc3161Token, signed_data(token)))};
+    const Der der = signed_data(outer);
+    require_roles(signer_roles(sp(der)), der,
+                  {{certificate(kLeaf), Role::signer},
+                   {certificate(kTsa), Role::timestamp_signer},
+                   {certificate(inner), Role::timestamp_signer}});
+}
+
+namespace {
+
+// Level `level` of a chain of nested signatures, each with one certificate its signer names, down to `last`.
+Der nested_chain(std::size_t level, std::size_t last, CertSpec* spec_out = nullptr) {
+    const CertSpec cert{"Chain CA", "Level " + std::to_string(level), {static_cast<unsigned char>(level + 1)}};
+    if (spec_out)
+        *spec_out = cert;
+    SdSpec s;
+    s.certs = {certificate(cert)};
+    s.signers = {signer_info_for(cert, level < last ? attribute(kOidNestedSignature, nested_chain(level + 1, last))
+                                                    : Der{})};
+    return signed_data(s);
+}
+
+} // namespace
+
+TEST_CASE("cert_cms: signer_roles stops at depth 3 without an error", "[cert_cms]") {
+    // Levels 0 to 3 are walked; levels 4 to 6 are not, and nothing fails.
+    const Der der = nested_chain(0, 6);
+    std::vector<Want> want;
+    for (std::size_t level = 0; level <= 3; ++level) {
+        const CertSpec cert{"Chain CA", "Level " + std::to_string(level), {static_cast<unsigned char>(level + 1)}};
+        want.push_back({certificate(cert), Role::signer});
+    }
+    require_roles(signer_roles(sp(der)), der, want);
+
+    // The control: a chain that ends at depth 3 reports the same four.
+    const Der shallow = nested_chain(0, 3);
+    require_roles(signer_roles(sp(shallow)), shallow, want);
+}
+
+TEST_CASE("cert_cms: signer_roles reports at most kMaxCmsCerts over every level", "[cert_cms]") {
+    SdSpec nested;
+    nested.certs = tiny_certs(200);
+    SdSpec outer;
+    outer.certs = tiny_certs(4000);
+    outer.signers = {signer_info_for(kLeaf, attribute(kOidNestedSignature, signed_data(nested)))};
+    const Der der = signed_data(outer);
+    const auto roles = signer_roles(sp(der));
+    CHECK(roles.size() == kMaxCmsCerts); // 4000 of the outer level and the first 96 of the nested one
+    for (const auto& r : roles) {
+        CHECK(r.role == Role::chain);
+        CHECK(inside(r.der, der));
+    }
+
+    // A level that fills the bound on its own leaves nothing for the next.
+    SdSpec full;
+    full.certs = tiny_certs(kMaxCmsCerts);
+    full.signers = outer.signers;
+    const Der full_der = signed_data(full);
+    CHECK(signer_roles(sp(full_der)).size() == kMaxCmsCerts);
+}
+
+TEST_CASE("cert_cms: signer_roles adds nothing for what it cannot read", "[cert_cms]") {
+    CHECK(signer_roles(Span{}).empty());
+    const Der junk = {0x01, 0x02, 0x03};
+    CHECK(signer_roles(sp(junk)).empty());
+
+    // An attribute of a type the walk does not follow is read as DER and skipped: the signer's own certificate
+    // is still reported.
+    SdSpec spec;
+    spec.certs = {certificate(kLeaf)};
+    spec.signers = {signer_info_for(kLeaf, attribute("1.2.3.4", integer(6)))};
+    const Der der = signed_data(spec);
+    require_roles(signer_roles(sp(der)), der, {{certificate(kLeaf), Role::signer}});
+
+    // A SignedData that read_signed_data refuses gives no roles, whatever else it holds: a token attribute whose
+    // value is not a SignedData, a stray element among the attributes.
+    for (const Der& attrs : {attribute(kOidRfc3161Token, integer(5)),
+                             cat(attribute("1.2.3.4", integer(6)), integer(7))}) {
+        spec.signers = {signer_info_for(kLeaf, attrs)};
+        const Der refused = signed_data(spec);
+        CHECK_FALSE(read_signed_data(sp(refused)).has_value());
+        CHECK(signer_roles(sp(refused)).empty());
+    }
+}
+
+namespace {
+
+// A chain of nested signatures from `level` down to `last`, one certificate each; the signer of level `last`
+// also holds a nested-signature attribute whose value is `tail`.
+Der chain_with_tail(std::size_t level, std::size_t last, const Der& tail) {
+    const CertSpec cert{"Chain CA", "Level " + std::to_string(level), {static_cast<unsigned char>(level + 1)}};
+    SdSpec s;
+    s.certs = {certificate(cert)};
+    s.signers = {signer_info_for(
+        cert, attribute(kOidNestedSignature, level < last ? chain_with_tail(level + 1, last, tail) : tail))};
+    return signed_data(s);
+}
+
+} // namespace
+
+TEST_CASE("cert_cms: past depth 3 only the framing of a nested value is checked", "[cert_cms]") {
+    const Der not_signed_data = integer(5);
+    // The signer of level 3 holds a level 4 that nothing reads: it must be framed, and no more.
+    const Der framed = chain_with_tail(0, 3, not_signed_data);
+    REQUIRE(read_signed_data(sp(framed)).has_value());
+    CHECK(signer_roles(sp(framed)).size() == 4);
+    const Der unframed = chain_with_tail(0, 3, indefinite(0x30, Der{}));
+    CHECK_FALSE(read_signed_data(sp(unframed)).has_value());
+    CHECK(signer_roles(sp(unframed)).empty());
+
+    // The same value one level up is a level 3, which is read: it must be a SignedData.
+    CHECK_FALSE(read_signed_data(sp(chain_with_tail(0, 2, not_signed_data))).has_value());
+    const Der level3 = chain_with_tail(0, 2, signed_data(SdSpec{}));
+    REQUIRE(read_signed_data(sp(level3)).has_value());
+    CHECK(signer_roles(sp(level3)).size() == 3);
+}
+
+// ---- sweeps ---------------------------------------------------------------------------------------------------
+
+TEST_CASE("cert_cms: every proper prefix of a signed fixture reads as nothing", "[cert_cms]") {
+    const Der der = signed_with_timestamp();
+    REQUIRE(read_signed_data(sp(der)).has_value());
+    std::size_t read = 0, roled = 0;
+    for (std::size_t n = 0; n < der.size(); ++n) {
+        if (read_signed_data(sp(der).first(n)))
+            ++read;
+        if (!signer_roles(sp(der).first(n)).empty())
+            ++roled;
+    }
+    CHECK(read == 0);
+    CHECK(roled == 0);
+}
+
+TEST_CASE("cert_cms: single-byte mutations never read outside the input or past the bounds", "[cert_cms]") {
+    const Der der = signed_with_timestamp();
+    std::size_t outside = 0, over_cap = 0;
+    for (std::size_t i = 0; i < der.size(); ++i) {
+        for (const unsigned char v : {0x00, 0x7F, 0x80, 0xFF, 0x30, 0x31, 0xA0, 0xA1}) {
+            if (der[i] == v)
+                continue;
+            Der m = der;
+            m[i] = v;
+            if (const auto sd = read_signed_data(sp(m))) {
+                if (!inside(sd->econtent, m))
+                    ++outside;
+                for (const auto c : sd->certificates)
+                    if (!inside(c, m))
+                        ++outside;
+                for (const auto& si : sd->signer_infos)
+                    if (!inside(si.issuer, m) || !inside(si.serial, m) || !inside(si.unsigned_attrs, m))
+                        ++outside;
+            }
+            const auto roles = signer_roles(sp(m));
+            if (roles.size() > kMaxCmsCerts)
+                ++over_cap;
+            for (const auto& r : roles)
+                if (!inside(r.der, m))
+                    ++outside;
+        }
+    }
+    CHECK(outside == 0);
+    CHECK(over_cap == 0);
+}

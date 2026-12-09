@@ -1,0 +1,437 @@
+/**
+ * cert_cms.hpp -- the pure, bounds-checked walk of a CMS SignedData (RFC 5652; the PKCS #7 form a signed
+ * Windows binary, a catalogue file or a Mach-O code signature carries). Built on cert_der.hpp alone: no
+ * library, no I/O. Every returned span points into the input bytes. A signature is read and never verified,
+ * and no digest is computed.
+ *
+ * `read_signed_data` walks ContentInfo to SignedData and returns the encapsulated content, the carried
+ * certificates and the signer identities. `signer_roles` names what each carried certificate is for: the
+ * certificate that signed (matched to a SignerInfo by issuer and serial), the certificates that chain it, and
+ * the certificates of a timestamp (an RFC 3161 token, or the signer of a countersignature), found through each
+ * signer's unsigned attributes and through a nested signature. A nested SignedData is walked the same way, to
+ * a fixed depth.
+ *
+ * TOTALITY. Nothing escapes: a throw (an allocation failure, in practice) reads as nullopt from
+ * `read_signed_data` and as no roles from `signer_roles`. Nothing reads outside its span. Every element a
+ * SignedData holds is checked to `der::kMaxDepth` (der::check_structure) before it is used, so an indefinite
+ * length, a truncated element or a deeper nest is refused. A signer's unsigned attributes are checked attribute
+ * by attribute: each is an OID and a SET, and one that carries more signature material is checked as the
+ * structure it must be (an RFC 3161 token or a nested signature as a SignedData of its own, so the depth counts
+ * from each nested ContentInfo; a countersignature as a SignerInfo), down to the depth `signer_roles` walks.
+ * Past that depth nothing is read, so a value there is checked for its framing only. Counts are bounded before
+ * use: a SignedData with more than `kMaxCmsCerts` certificates or `detail::kMaxSignerInfos` signer infos reads
+ * as nullopt.
+ */
+#pragma once
+
+#include <cert_der.hpp>
+
+#include <algorithm>
+#include <cstddef>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace yuzu::shared::cert::cms {
+
+/// The most certificates one SignedData carries, and the most `signer_roles` reports over every level it
+/// walks. It mirrors kMaxCertsPerContainer (certificates_discover.hpp:566), which is plugin-layer
+/// (namespace yuzu::certificates_discover) and cannot be named from agents/shared.
+inline constexpr std::size_t kMaxCmsCerts = 4096;
+
+/// One SignerInfo, by what identifies its certificate and what it carries unsigned. A signer named by
+/// subject key identifier has empty `issuer` and `serial`, and is never matched to a certificate.
+struct SignerInfo {
+    std::span<const unsigned char> issuer;        ///< the issuer Name of issuerAndSerialNumber, header included
+    std::span<const unsigned char> serial;        ///< the serialNumber INTEGER's content octets
+    std::span<const unsigned char> unsigned_attrs; ///< the content of [1] unsignedAttrs: the Attribute elements, or empty
+};
+
+struct SignedData {
+    std::string econtent_type;                 ///< eContentType as dotted decimal
+    std::span<const unsigned char> econtent;   ///< an OCTET STRING eContent's contents, else the raw content of [0]
+    std::vector<std::span<const unsigned char>> certificates; ///< each X.509 Certificate, header included
+    std::vector<SignerInfo> signer_infos;
+};
+
+namespace detail {
+
+namespace d = ::yuzu::shared::cert::der;
+using Bytes = std::span<const unsigned char>;
+
+inline constexpr std::string_view kOidSignedData = "1.2.840.113549.1.7.2";
+inline constexpr std::string_view kOidRfc3161Token = "1.3.6.1.4.1.311.3.3.1";     // szOID_RFC3161_counterSign
+inline constexpr std::string_view kOidCounterSignature = "1.2.840.113549.1.9.6";  // id-countersignature
+inline constexpr std::string_view kOidNestedSignature = "1.3.6.1.4.1.311.2.4.1";  // szOID_NESTED_SIGNATURE
+
+/// SignerInfos in one SignedData, and countersignatures or nested structures taken from one level.
+inline constexpr std::size_t kMaxSignerInfos = 64;
+/// Nested SignedData `signer_roles` descends into: the top level is depth 0, a structure inside it depth 1.
+inline constexpr std::size_t kMaxNestedDepth = 3;
+
+[[nodiscard]] inline bool is_seq(const d::Tlv& t) noexcept {
+    return t.constructed && t.is_universal(d::kSequence);
+}
+
+/// Every element inside `t` reads, to der::kMaxDepth.
+[[nodiscard]] inline bool shape_ok(Bytes b, const d::Tlv& t) {
+    return d::check_structure(b, t.off, t.end()).ok;
+}
+
+[[nodiscard]] inline Bytes whole(Bytes b, const d::Tlv& t) noexcept {
+    return b.subspan(t.off, t.end() - t.off);
+}
+
+[[nodiscard]] inline std::optional<std::string> oid_text(Bytes b, const d::Tlv& t) {
+    if (t.constructed || !t.is_universal(d::kOid))
+        return std::nullopt;
+    return d::oid_to_string(d::content_of(b, t));
+}
+
+/// One SignerInfo (RFC 5652 5.3): version, sid, digestAlgorithm, [0] signedAttrs OPTIONAL,
+/// signatureAlgorithm, signature, [1] unsignedAttrs OPTIONAL. nullopt for any other shape. The unsigned
+/// attributes are returned as bytes: `unsigned_attrs_ok` checks them.
+[[nodiscard]] inline std::optional<SignerInfo> read_signer_info(Bytes b, const d::Tlv& t) {
+    if (!is_seq(t))
+        return std::nullopt;
+    d::Reader r = d::Reader::children(b, t);
+    SignerInfo si;
+    const auto version = r.next();
+    if (!version || version->constructed || !version->is_universal(d::kInteger))
+        return std::nullopt;
+    const auto sid = r.next();
+    if (!sid || !shape_ok(b, *sid))
+        return std::nullopt;
+    if (is_seq(*sid)) { // issuerAndSerialNumber
+        d::Reader ir = d::Reader::children(b, *sid);
+        const auto issuer = ir.next();
+        const auto serial = ir.next();
+        if (!issuer || !serial || !is_seq(*issuer) || serial->constructed || !serial->is_universal(d::kInteger) ||
+            !ir.empty() || ir.failed())
+            return std::nullopt;
+        si.issuer = whole(b, *issuer);
+        si.serial = d::content_of(b, *serial);
+    } else if (!sid->is(d::kContext, 0) || sid->constructed) { // [0] subjectKeyIdentifier, an OCTET STRING
+        return std::nullopt;
+    }
+    const auto digest_alg = r.next();
+    if (!digest_alg || !is_seq(*digest_alg) || !shape_ok(b, *digest_alg))
+        return std::nullopt;
+    if (const auto signed_attrs = r.next_if(d::kContext, 0);
+        signed_attrs && (!signed_attrs->constructed || !shape_ok(b, *signed_attrs)))
+        return std::nullopt;
+    const auto signature_alg = r.next();
+    if (!signature_alg || !is_seq(*signature_alg) || !shape_ok(b, *signature_alg))
+        return std::nullopt;
+    const auto signature = r.next();
+    if (!signature || signature->constructed || !signature->is_universal(d::kOctetString))
+        return std::nullopt;
+    if (const auto unsigned_attrs = r.next_if(d::kContext, 1)) {
+        if (!unsigned_attrs->constructed)
+            return std::nullopt;
+        si.unsigned_attrs = d::content_of(b, *unsigned_attrs);
+    }
+    if (!r.empty() || r.failed())
+        return std::nullopt;
+    return si;
+}
+
+/// `read_signed_data` at nesting depth `depth`: 0 for the top level, one more inside each nested ContentInfo.
+[[nodiscard]] inline std::optional<SignedData> read_level(Bytes der, std::size_t depth);
+
+/// The unsigned attributes of one SignerInfo (a run of Attribute elements) are well formed: each is a SEQUENCE of
+/// an OID and a SET of values. The values of an attribute that carries more signature material are checked as the
+/// structure they must be: an RFC 3161 token and a nested signature as a SignedData of their own at `depth + 1`
+/// (so the depth counts from each nested ContentInfo), a countersignature as a SignerInfo, whose own unsigned
+/// attributes nothing reads and are checked as plain DER. Past kMaxNestedDepth `signer_roles` reads no nested
+/// SignedData, so a token or nested signature there is checked for its framing only. Any other attribute is
+/// checked to der::kMaxDepth.
+[[nodiscard]] inline bool unsigned_attrs_ok(Bytes attrs, std::size_t depth) {
+    d::Reader ar(attrs, 0, attrs.size());
+    while (!ar.empty()) {
+        const auto attr = ar.next();
+        if (!attr || !is_seq(*attr))
+            return false;
+        d::Reader fields = d::Reader::children(attrs, *attr);
+        const auto type = fields.next();
+        const auto values = fields.next();
+        if (!type || !values || !values->constructed || !values->is_universal(d::kSet) || !fields.empty() ||
+            fields.failed())
+            return false;
+        const auto oid = oid_text(attrs, *type);
+        if (!oid)
+            return false;
+        const bool counter = *oid == kOidCounterSignature;
+        const bool signed_data = *oid == kOidRfc3161Token || *oid == kOidNestedSignature;
+        if (!counter && !signed_data) {
+            if (!shape_ok(attrs, *values))
+                return false;
+            continue;
+        }
+        d::Reader vr = d::Reader::children(attrs, *values);
+        while (!vr.empty()) {
+            const auto v = vr.next();
+            if (!v)
+                return false;
+            bool ok = true;
+            if (counter)
+                ok = read_signer_info(attrs, *v) && shape_ok(attrs, *v);
+            else if (depth < kMaxNestedDepth)
+                ok = read_level(whole(attrs, *v), depth + 1).has_value();
+            if (!ok)
+                return false;
+        }
+    }
+    return !ar.failed();
+}
+
+[[nodiscard]] inline std::optional<SignedData> read_level(Bytes der, std::size_t depth) {
+    const auto ci = d::read(der, 0, der.size());
+    if (!ci || !is_seq(*ci) || ci->end() != der.size())
+        return std::nullopt;
+
+    // ContentInfo: contentType signedData, content [0] EXPLICIT SignedData.
+    d::Reader outer = d::Reader::children(der, *ci);
+    const auto content_type = outer.next();
+    const auto content_oid = content_type ? oid_text(der, *content_type) : std::nullopt;
+    if (!content_oid || *content_oid != kOidSignedData)
+        return std::nullopt;
+    const auto content = outer.next_if(d::kContext, 0);
+    if (!content || !content->constructed || !outer.empty() || outer.failed())
+        return std::nullopt;
+    d::Reader holder = d::Reader::children(der, *content);
+    const auto sd = holder.next();
+    if (!sd || !is_seq(*sd) || !holder.empty() || holder.failed())
+        return std::nullopt;
+
+    // SignedData: version, digestAlgorithms, encapContentInfo, [0] certificates, [1] crls, signerInfos.
+    d::Reader s = d::Reader::children(der, *sd);
+    const auto version = s.next();
+    if (!version || version->constructed || !version->is_universal(d::kInteger))
+        return std::nullopt;
+    const auto digest_algs = s.next();
+    if (!digest_algs || !digest_algs->constructed || !digest_algs->is_universal(d::kSet) ||
+        !shape_ok(der, *digest_algs))
+        return std::nullopt;
+    const auto encap = s.next();
+    if (!encap || !is_seq(*encap) || !shape_ok(der, *encap))
+        return std::nullopt;
+
+    SignedData out;
+    d::Reader e = d::Reader::children(der, *encap);
+    const auto econtent_type = e.next();
+    const auto econtent_oid = econtent_type ? oid_text(der, *econtent_type) : std::nullopt;
+    if (!econtent_oid)
+        return std::nullopt;
+    out.econtent_type = *econtent_oid;
+    if (const auto ec = e.next_if(d::kContext, 0)) { // eContent [0] EXPLICIT: one element
+        if (!ec->constructed)
+            return std::nullopt;
+        d::Reader inner_reader = d::Reader::children(der, *ec);
+        const auto inner = inner_reader.next();
+        if (!inner || !inner_reader.empty() || inner_reader.failed())
+            return std::nullopt;
+        out.econtent = inner->is_universal(d::kOctetString) && !inner->constructed ? d::content_of(der, *inner)
+                                                                                     : d::content_of(der, *ec);
+    }
+    if (!e.empty() || e.failed())
+        return std::nullopt;
+
+    if (const auto certs = s.next_if(d::kContext, 0)) {
+        if (!certs->constructed || !shape_ok(der, *certs))
+            return std::nullopt;
+        d::Reader cr = d::Reader::children(der, *certs);
+        while (!cr.empty()) {
+            const auto c = cr.next();
+            if (!c)
+                return std::nullopt;
+            if (c->cls != d::kContext) { // a context-tagged choice is an attribute certificate or other
+                if (!is_seq(*c) || out.certificates.size() >= kMaxCmsCerts)
+                    return std::nullopt;
+                out.certificates.push_back(whole(der, *c));
+            }
+        }
+        if (cr.failed())
+            return std::nullopt;
+    }
+    if (const auto crls = s.next_if(d::kContext, 1); crls && (!crls->constructed || !shape_ok(der, *crls)))
+        return std::nullopt;
+
+    const auto infos = s.next(); // signerInfos is mandatory, and may be an empty SET
+    if (!infos || !infos->constructed || !infos->is_universal(d::kSet))
+        return std::nullopt;
+    d::Reader ir = d::Reader::children(der, *infos);
+    while (!ir.empty()) {
+        const auto t = ir.next();
+        if (!t || out.signer_infos.size() >= kMaxSignerInfos)
+            return std::nullopt;
+        auto si = read_signer_info(der, *t);
+        if (!si || !unsigned_attrs_ok(si->unsigned_attrs, depth))
+            return std::nullopt;
+        out.signer_infos.push_back(*si);
+    }
+    if (ir.failed())
+        return std::nullopt;
+    if (!s.empty() || s.failed())
+        return std::nullopt;
+    return out;
+}
+
+} // namespace detail
+
+/// Walks `der`, one whole ContentInfo, to its SignedData. nullopt for any structural fault: a truncated,
+/// indefinite-length or over-deep element (a signer's unsigned attributes included, see TOTALITY), a byte after
+/// the ContentInfo, a content type that is not signedData, a SignedData out of shape (signerInfos is mandatory,
+/// and may be empty), more than kMaxCmsCerts certificates or more signer infos than detail::kMaxSignerInfos.
+/// Certificates are the Certificate elements of the [0] set; the other choices (attribute certificates) are
+/// skipped.
+[[nodiscard]] inline std::optional<SignedData> read_signed_data(std::span<const unsigned char> der) try {
+    return detail::read_level(der, 0);
+} catch (...) {
+    return std::nullopt; // an allocation failure
+}
+
+enum class Role { signer, chain, timestamp_signer, timestamp_chain };
+
+struct RoledCert {
+    std::span<const unsigned char> der; ///< the certificate, header included, as `read_signed_data` returns it
+    Role role;
+};
+
+namespace detail {
+
+/// What names a certificate to a SignerInfo.
+struct CertIds {
+    Bytes issuer; ///< the issuer Name, header included
+    Bytes serial; ///< the serialNumber INTEGER's content octets
+};
+
+/// The issuer and serial of one Certificate (RFC 5280 4.1): tbsCertificate is [0] version OPTIONAL, serialNumber,
+/// signature, issuer. nullopt for any other shape.
+[[nodiscard]] inline std::optional<CertIds> cert_ids(Bytes cert) {
+    const auto c = d::read(cert, 0, cert.size());
+    if (!c || !is_seq(*c))
+        return std::nullopt;
+    d::Reader top = d::Reader::children(cert, *c);
+    const auto tbs = top.next();
+    if (!tbs || !is_seq(*tbs))
+        return std::nullopt;
+    d::Reader t = d::Reader::children(cert, *tbs);
+    (void)t.next_if(d::kContext, 0); // the version, when present
+    const auto serial = t.next();
+    const auto signature_alg = t.next();
+    const auto issuer = t.next();
+    if (!serial || serial->constructed || !serial->is_universal(d::kInteger) || !signature_alg ||
+        !is_seq(*signature_alg) || !issuer || !is_seq(*issuer))
+        return std::nullopt;
+    return CertIds{whole(cert, *issuer), d::content_of(cert, *serial)};
+}
+
+/// The certificate is the one the SignerInfo names: same issuer bytes, same serial value (leading zero octets
+/// ignored). A SignerInfo with no issuer or serial names nothing.
+[[nodiscard]] inline bool names_cert(const SignerInfo& si, const CertIds& id) {
+    if (si.issuer.empty() || si.serial.empty() || id.serial.empty())
+        return false;
+    return std::ranges::equal(si.issuer, id.issuer) &&
+           std::ranges::equal(d::magnitude(si.serial), d::magnitude(id.serial));
+}
+
+[[nodiscard]] inline bool named_by_any(const std::vector<SignerInfo>& infos, const CertIds& id) {
+    return std::ranges::any_of(infos, [&](const SignerInfo& si) { return names_cert(si, id); });
+}
+
+/// A ContentInfo found in an attribute, and whether it is a timestamp.
+struct Nested {
+    Bytes der;
+    bool timestamp{false};
+};
+
+/// The attributes of one signer's unsigned attributes that carry more signature material: an RFC 3161 token and
+/// a nested signature (each a ContentInfo, kept in `nested`) and a countersignature (a SignerInfo, kept in
+/// `counters`). Each list holds at most kMaxSignerInfos entries; further ones are not read.
+inline void scan_unsigned_attrs(Bytes attrs, bool timestamp, std::vector<SignerInfo>& counters,
+                                std::vector<Nested>& nested) {
+    d::Reader ar(attrs, 0, attrs.size());
+    while (!ar.empty()) {
+        const auto attr = ar.next();
+        if (!attr)
+            return;
+        if (!is_seq(*attr))
+            continue;
+        d::Reader fields = d::Reader::children(attrs, *attr);
+        const auto type = fields.next();
+        const auto values = fields.next();
+        if (!type || !values || !values->constructed || !values->is_universal(d::kSet))
+            continue;
+        const auto oid = oid_text(attrs, *type);
+        if (!oid)
+            continue;
+        const bool token = *oid == kOidRfc3161Token;
+        const bool counter = *oid == kOidCounterSignature;
+        if (!token && !counter && *oid != kOidNestedSignature)
+            continue;
+        d::Reader vr = d::Reader::children(attrs, *values);
+        while (!vr.empty()) {
+            const auto v = vr.next();
+            if (!v)
+                break;
+            if (counter) {
+                if (counters.size() < kMaxSignerInfos)
+                    if (auto si = read_signer_info(attrs, *v))
+                        counters.push_back(*si);
+            } else if (nested.size() < kMaxSignerInfos) {
+                nested.push_back({whole(attrs, *v), timestamp || token});
+            }
+        }
+    }
+}
+
+/// The roles of one SignedData's certificates, then of every SignedData found in its signers' unsigned attributes.
+/// `timestamp` is true inside a timestamp token. Stops at kMaxNestedDepth and when `out` holds kMaxCmsCerts.
+inline void collect_roles(Bytes der, std::size_t depth, bool timestamp, std::vector<RoledCert>& out) {
+    if (depth > kMaxNestedDepth || out.size() >= kMaxCmsCerts)
+        return;
+    const auto sd = read_level(der, depth);
+    if (!sd)
+        return;
+    std::vector<SignerInfo> counters;
+    std::vector<Nested> nested;
+    for (const SignerInfo& si : sd->signer_infos)
+        scan_unsigned_attrs(si.unsigned_attrs, timestamp, counters, nested);
+    for (const Bytes cert : sd->certificates) {
+        if (out.size() >= kMaxCmsCerts)
+            return;
+        Role role = timestamp ? Role::timestamp_chain : Role::chain;
+        if (const auto id = cert_ids(cert)) {
+            if (named_by_any(sd->signer_infos, *id))
+                role = timestamp ? Role::timestamp_signer : Role::signer;
+            else if (named_by_any(counters, *id))
+                role = Role::timestamp_signer;
+        }
+        out.push_back({cert, role});
+    }
+    for (const Nested& n : nested)
+        collect_roles(n.der, depth + 1, n.timestamp, out);
+}
+
+} // namespace detail
+
+/// The certificates of `der` (one ContentInfo) with their roles: `signer` for a certificate a SignerInfo names by
+/// issuer and serial, `chain` for the rest; then the same for each SignedData carried in a signer's unsigned
+/// attributes (an RFC 3161 token, a nested signature), to depth kMaxNestedDepth, where a certificate of a timestamp
+/// token is `timestamp_signer` or `timestamp_chain`. The signer of a countersignature is `timestamp_signer` among the
+/// certificates of the SignedData that carries it; the rest of its chain there stays `chain`, since roles come from
+/// the signer match and no chain is built. A `der` that does not read as `read_signed_data` reads gives no roles,
+/// and a level past the depth adds nothing; neither is an error. At most kMaxCmsCerts entries in all; the same
+/// certificate in two levels is listed in each.
+[[nodiscard]] inline std::vector<RoledCert> signer_roles(std::span<const unsigned char> der) try {
+    std::vector<RoledCert> out;
+    detail::collect_roles(der, 0, false, out);
+    return out;
+} catch (...) {
+    return {}; // an allocation failure
+}
+
+} // namespace yuzu::shared::cert::cms
