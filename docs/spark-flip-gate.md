@@ -4771,8 +4771,9 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   sweeper releases `mu_` around `run_off_lock` and `unwatch()` and the failed-establishment path erase under `mu_`.
   No owed work is lost: `next_wake_locked()` is recomputed after every rotation, and a Pending, Deferred or
   health-edge-owed watch returns a wake within a sweep cadence (an inserted watch starts Pending), so only an idle
-  watch's gratuitous visit can be skipped (see the churn residual below). Below the cap each wake visits each watch once (unless the 5 ms budget truncates a
-  pass), so the per-watch visit rate above 256 watches is not identical to the 256-watch case. No rate bound exists in either case (D12 row in
+  watch's gratuitous visit can be skipped (see the churn residual below). Below the cap each wake visits each watch
+  once (unless the 5 ms budget truncates a pass), so the per-watch visit rate above 256 watches is not identical to
+  the 256-watch case. No rate bound exists in either case (D12 row in
   `docs/spark-legacy-delta-registry.md`; the re-arm rate sentence in section 3a, which says the rate is a throughput
   limited by one establishment); that both stay true here is an argument from the 256-watch case plus the rig CPU
   and verification figures below, not a test (accepted gap (a)). Alternative considered and not taken: deleting the
@@ -4819,12 +4820,13 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   mutant that never continues a rotation (the body of the `processed > 0 && sweep_rotation_visited_ < watches_.size()`
   branch deleted) passes all three. The fourth case arms 500 watches, nudges the settled sweeper once through the
   test-control call and requires the passes it earns to be 2 to 4 (expected exactly 2: 256 visits, then 256 more, 512
-  >= 500; a delta of exactly 1 is repeated once, see the retry sentence below), then repeats with a second nudge. Reasoned from the code, NOT run, it kills: the never-continues mutant
+  >= 500; a delta of exactly 1 is repeated once, see the retry sentence below), then repeats with a second nudge.
+  Reasoned from the code, NOT run, it kills: the never-continues mutant
   (one pass per nudge, delta 1) and a continuation that sets `sweep_rotation_pending_` but not `nudged_` (the sweeper
   sleeps after pass 1, delta 1); the mutant that never zeroes `sweep_rotation_visited_` in `sweeper_main()` (the count
   only grows at truncation sites and arming past 256 watches has already raised it, so the FIRST nudge is a single
-  pass; the second nudge additionally guards a shape where the first rotation works but leaves state that suppresses
-  the next); and the removal of the `!sweep_rotation_pending_` guard in `sweeper_main()` (the count is zeroed on every
+  pass, and the retry repeats it with the same delta of 1); and the removal of the `!sweep_rotation_pending_` guard in
+  `sweeper_main()` (the count is zeroed on every
   wake, so the rotation never ends and the settle fails; the 257 case fails the same way). The `< watches_.size()`
   test removed (the sweeper never sleeps above 256 watches) is killed by the 257 case and by this case's first settle;
   `processed > 0` removed is killed by the zero-progress case only (case 3), and survives the 257 and 500 cases, whose
@@ -4837,10 +4839,18 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   one stray single-pass wake would pass (unlikely). A bounded single retry was added after the adversarial review (the
   review is in the churn residual below): a nudge whose measured delta is exactly 1 is repeated once and the retry's
   delta is the one checked, because a scheduler stall of more than 5 ms before the first visit of the first pass makes
-  correct code run one zero-progress pass (no continuation, delta 1). The never-continues mutant still fails (delta 1
-  on BOTH attempts) and no other mutant above is affected, but the retry widens the never-continues-plus-stray-wake
-  residual slightly: a stray wake in either attempt's window of a nudge now suffices, one extra chance per nudge.
-  No mutant was run: no Windows rig was available.
+  correct code run one zero-progress pass (no continuation, delta 1). The retry budget is ONE USE in total across both
+  nudges (the second nudge may retry only if the first did not), and the retried attempt must earn exactly 2 passes,
+  not the 2 to 4 band: the stall that caused the delta of 1 leaves the next attempt clean, so a retried delta of 3 or
+  4 is not explained by a stall and fails. The never-continues mutant still fails (delta 1 on BOTH attempts) and no
+  other mutant above is affected, but the retry has two costs. It widens the never-continues-plus-stray-wake residual
+  slightly: a stray wake in either attempt's window of a nudge now suffices, one extra chance per nudge, and it must
+  then give exactly 2. And it opens a one-shot-suppression residual: a defect that suppresses exactly ONE nudge in the
+  whole case, its suppressed pass clearing the state (a hysteresis reset such as `visited_ > 2 * size`, or an
+  alternating flag), gives delta 1 and then 2 on the retry and PASSES, where without the retry it would fail. The
+  second nudge's reset check is therefore only partly independent of the first: it still catches a defect that
+  suppresses every nudge after the first, not one that suppresses a single nudge. The owner has not yet decided
+  between accepting this residual and removing the retry. No mutant was run: no Windows rig was available.
 - Residuals, not fixed here: a pass whose budget is spent before its first visit while a watch is due still retries
   at once (a spin with starvation while the cause lasts, N-independent); a Pending watch with no call past its
   health grace keeps the wake in the past (whether a durable instance is reachable is not established); the
@@ -4866,7 +4876,8 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   watch's gratuitous visit can slip, and it is picked up at the next wake. Found by the external adversarial review
   (2026-12-09; two reviewers independently); the wording was corrected in the code comments, this record, the
   changelog fragment and the test header, and the code is unchanged. It supersedes the governance ledger's earlier
-  UP-4 row, which judged an early-ending rotation INFO and left the claim unqualified. The owner holds the follow-up issues.
+  UP-4 row, which judged an early-ending rotation INFO and left the claim unqualified. The owner holds the
+  follow-up issues.
   (#10013 UP-8) Inherited: `sweep_cursor_` is assigned before the visit body, so a watch whose visit threw (the pass
   is retried) waits until the next rotation reaches it.
 - Owner: Dave (repository owner), who ruled option B and is also the approver of this change. The commits were
