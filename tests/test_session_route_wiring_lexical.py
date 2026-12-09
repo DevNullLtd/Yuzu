@@ -36,6 +36,11 @@ collapsed, so wrapping and comment text can neither satisfy nor break a check):
   * every Objective-C block literal in a macOS bridge or form file (agents/core/src/*.mm and
     agents/plugins/interaction/src/*.mm) starts its body with contained(...): nothing thrown
     reaches the XPC library or the dispatch queue;
+  * the macOS backend's identity checks keep their order (ADR-3003): the listener's code-signing
+    requirement is set before the listener is activated, start_helper derives the requirement (and
+    answers peer_identity_unset when the build has none) before it makes a listener or runs
+    launchctl, accept_peer reads the peer's user id and audit session id from the public getters,
+    and the helper sends its knock before it runs the loop;
   * the build option macos_session_peer_identity defaults to the empty string (every helper
     refused), and no workflow, script or packaging file passes the development value `adhoc`;
   * release.yml verifies the signed helper against the very requirement the agent compiles in (the
@@ -115,6 +120,19 @@ _XPC_CREATE = re.compile(
 # body does not start with contained(: the first token of a block body is the containment.
 _UNCONTAINED_BLOCK = re.compile(r"\^(?:\([^()]*\))?\{(?!contained\()")
 _ADHOC = re.compile(r"(?<![A-Za-z0-9_])adhoc(?![A-Za-z0-9_])")
+# The macOS backend's identity order, over the canonical text (spaces gone around punctuation).
+_ENSURE_LISTENER = re.compile(_NOT_ID + r"bool ensure_listener\(")
+_START_HELPER = re.compile(_NOT_ID + r"start_helper\(const SessionTarget&")
+_ACCEPT_PEER = re.compile(_NOT_ID + r"void accept_peer\(")
+_RUN_HELPER = re.compile(_NOT_ID + r"int run_mac_session_helper\(")
+_SET_REQUIREMENT = re.compile(_NOT_ID + r"xpc_connection_set_peer_code_signing_requirement\(listener\.get\(\),")
+_LISTENER_ACTIVATE = re.compile(_NOT_ID + r"xpc_connection_activate\(listener\.get\(\)\)")
+_PEER_REQ_CALL = re.compile(_NOT_ID + r"peer_requirement\(")
+_ENSURE_CALL = re.compile(_NOT_ID + r"ensure_listener\(")
+_KNOCK = re.compile(_NOT_ID + r"xpc_connection_send_message\([^;]*xpc_dictionary_create\(nullptr,nullptr,0\)\)")
+_LOOP = re.compile(_NOT_ID + r"run_session_helper\(")
+_PEER_EUID = re.compile(_NOT_ID + r"xpc_connection_get_euid\(")
+_PEER_ASID = re.compile(_NOT_ID + r"xpc_connection_get_asid\(")
 _SHUTDOWN_LOOP = r"for\(auto&handle:plugins_\)\{if\(handle\.descriptor\(\)->shutdown\)"
 # `(?:(?!X).)*?`: any text up to, but never across, X.
 _NOT_LOOP = r"(?:(?!for\(auto&handle:plugins_\)).)*?"
@@ -293,6 +311,44 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
         found.append(("mach-service-only", f"{MAC_BACKEND_MM} makes no XPC connection: this pin is stale{HINT}"))
     if "contained(" not in backend:
         found.append(("mac-block-contained", f"{MAC_BACKEND_MM} never calls contained(): this pin is stale{HINT}"))
+    found += backend_order_problems(backend)
+    return found
+
+
+def _first(body: str, pattern: re.Pattern[str]) -> int:
+    """The offset of the first match in `body`, or -1."""
+    m = pattern.search(body)
+    return m.start() if m else -1
+
+
+def backend_order_problems(backend: str) -> list[tuple[str, str]]:
+    """The order of the macOS backend's identity steps (ADR-3003, macOS Update). Each is read inside its own
+    function, so a copy elsewhere in the file cannot satisfy it."""
+    found: list[tuple[str, str]] = []
+    listener = function_body(backend, _ENSURE_LISTENER) or ""
+    set_at, activate_at = _first(listener, _SET_REQUIREMENT), _first(listener, _LISTENER_ACTIVATE)
+    if not 0 <= set_at < activate_at:
+        found.append(("peer-requirement-order", f"{MAC_BACKEND_MM}: ensure_listener must set the listener's "
+                      f"code-signing requirement before it activates the listener: an active listener with "
+                      f"no requirement accepts any peer{HINT}"))
+    start = function_body(backend, _START_HELPER) or ""
+    req_at, listen_at, kick_at = (_first(start, _PEER_REQ_CALL), _first(start, _ENSURE_CALL),
+                                  _first(start, _KICK))
+    if not (0 <= req_at < listen_at and req_at < kick_at) or "kMacPeerIdentityUnset" not in start[req_at:max(listen_at, 0)]:
+        found.append(("start-needs-identity", f"{MAC_BACKEND_MM}: start_helper must derive the peer requirement "
+                      f"and answer kMacPeerIdentityUnset when there is none before it makes a listener or "
+                      f"runs launchctl: a build with no signing identity must never spawn or open XPC{HINT}"))
+    accept = function_body(backend, _ACCEPT_PEER) or ""
+    if not (_PEER_EUID.search(accept) and _PEER_ASID.search(accept)):
+        found.append(("peer-identity-getters", f"{MAC_BACKEND_MM}: accept_peer must read the peer's user id "
+                      f"(xpc_connection_get_euid) and audit session id (xpc_connection_get_asid) from the "
+                      f"public getters: they key the start that expects it and the wrong-session check{HINT}"))
+    helper = function_body(backend, _RUN_HELPER) or ""
+    knock_at, loop_at = _first(helper, _KNOCK), _first(helper, _LOOP)
+    if not 0 <= knock_at < loop_at:
+        found.append(("helper-knock-first", f"{MAC_BACKEND_MM}: run_mac_session_helper must send the empty "
+                      f"dictionary knock before it runs the loop: the daemon sees a peer only at its first "
+                      f"message{HINT}"))
     return found
 
 
@@ -564,6 +620,77 @@ def selftest() -> int:
     split_block = scan_text(MAC_BACKEND_MM, "void b(){h(^\\\n{work();});}")
     expect(split_block is not None and "mac-block-contained" in ids(dict(base, **{MAC_BACKEND_MM: base[MAC_BACKEND_MM] + split_block})),
            "mac-block-contained: a block literal split by a backslash-newline was NOT detected")
+
+    # ── the macOS backend's identity order ──
+    backend_ids = lambda t: {rid for rid, _ in backend_order_problems(t)}
+    real_backend = base[MAC_BACKEND_MM]
+    expect(backend_order_problems(real_backend) == [], "the real backend must hold the identity order")
+    setter = "xpc_connection_set_peer_code_signing_requirement("
+    expect("peer-requirement-order" in backend_ids(real_backend.replace(setter, "xpc_connection_set_other(", 1)),
+           "peer-requirement-order: the setter gone from the listener (stale pin) was NOT detected")
+    expect("peer-requirement-order" in backend_ids(
+        real_backend.replace(setter, "xpc_connection_activate(listener.get());" + setter, 1)),
+        "peer-requirement-order: the listener activated before its requirement was set was NOT detected")
+    expect("peer-requirement-order" in backend_ids(real_backend.replace("bool ensure_listener(", "bool make_listener(")),
+           "peer-requirement-order: ensure_listener gone (stale pin) was NOT detected")
+    listener_ok = ("bool ensure_listener(const std::string& r){ xpc_connection_set_peer_code_signing_re\\\nquirement"
+                   "(listener.get(), r.c_str()); xpc_connection_acti\\\nvate(listener.get()); return true; }")
+    listener_late = ("bool ensure_listener(const std::string& r){ xpc_connection_acti\\\nvate(listener.get()); "
+                     "xpc_connection_set_peer_code_signing_re\\\nquirement(listener.get(), r.c_str()); return true; }")
+    split_ok, split_late = scan_text(MAC_BACKEND_MM, listener_ok), scan_text(MAC_BACKEND_MM, listener_late)
+    expect(split_ok is not None and "peer-requirement-order" not in backend_ids(split_ok),
+           "peer-requirement-order: a setter and an activate split by a backslash-newline, in order, must be read")
+    expect(split_late is not None and "peer-requirement-order" in backend_ids(split_late),
+           "peer-requirement-order: a split activate before a split setter was NOT detected")
+
+    expect("start-needs-identity" in backend_ids(real_backend.replace("peer_requirement(", "make_requirement(", 1)),
+           "start-needs-identity: peer_requirement gone from start_helper (stale pin) was NOT detected")
+    expect("start-needs-identity" in backend_ids(real_backend.replace("kMacPeerIdentityUnset", "kMacNoUserKey", 1)),
+           "start-needs-identity: the unset answer gone from start_helper was NOT detected")
+    expect("start-needs-identity" in backend_ids(real_backend.replace(
+        "const auto requirement=peer_requirement(", 'ensure_listener("");const auto requirement=peer_requirement(', 1)),
+        "start-needs-identity: a listener made before the requirement was derived was NOT detected")
+    expect("start-needs-identity" in backend_ids(real_backend.replace(
+        "const auto requirement=peer_requirement(", 'kick_session_helper(0,d);const auto requirement=peer_requirement(', 1)),
+        "start-needs-identity: launchctl run before the requirement was derived was NOT detected")
+    start_ok = ("std::expected<int,int> start_helper(const SessionTarget& t, SteadyTime u) override { "
+                "const auto r = peer_re\\\nquirement(X); if (!r) return start_error(kMacPeerIdentityUnset); "
+                "ensure_li\\\nstener(*r); kick_session_he\\\nlper(1, d); }")
+    start_late = ("std::expected<int,int> start_helper(const SessionTarget& t, SteadyTime u) override { "
+                  "ensure_li\\\nstener(*r); const auto r = peer_re\\\nquirement(X); "
+                  "if (!r) return start_error(kMacPeerIdentityUnset); kick_session_he\\\nlper(1, d); }")
+    split_start_ok, split_start_late = scan_text(MAC_BACKEND_MM, start_ok), scan_text(MAC_BACKEND_MM, start_late)
+    expect(split_start_ok is not None and "start-needs-identity" not in backend_ids(split_start_ok),
+           "start-needs-identity: split names, in order, must be read")
+    expect(split_start_late is not None and "start-needs-identity" in backend_ids(split_start_late),
+           "start-needs-identity: a split listener call before a split requirement was NOT detected")
+
+    expect("peer-identity-getters" in backend_ids(real_backend.replace("xpc_connection_get_euid(", "xpc_connection_get_other(", 1)),
+           "peer-identity-getters: the user id getter gone from accept_peer was NOT detected")
+    expect("peer-identity-getters" in backend_ids(real_backend.replace("xpc_connection_get_asid(", "xpc_connection_get_other(", 1)),
+           "peer-identity-getters: the audit session id getter gone from accept_peer was NOT detected")
+    accept_split = scan_text(MAC_BACKEND_MM, "void accept_peer(int c, int p){ auto u = xpc_connection_get_eu\\\nid(p); "
+                             "auto a = xpc_connection_get_as\\\nid(p); }")
+    expect(accept_split is not None and "peer-identity-getters" not in backend_ids(accept_split),
+           "peer-identity-getters: getters split by a backslash-newline must be read")
+    expect(accept_split is not None and "peer-identity-getters" in backend_ids(
+        accept_split.replace("xpc_connection_get_asid(", "x(")),
+        "peer-identity-getters: a missing getter beside a split one was NOT detected")
+
+    expect("helper-knock-first" in backend_ids(real_backend.replace("xpc_dictionary_create(nullptr,nullptr,0));", "nullptr);", 1)),
+           "helper-knock-first: the knock gone from the helper (stale pin) was NOT detected")
+    expect("helper-knock-first" in backend_ids(real_backend.replace(
+        "xpc_connection_send_message(link.connection->get(),", "run_session_helper(x,y);xpc_connection_send_message(link.connection->get(),", 1)),
+        "helper-knock-first: the loop run before the knock was NOT detected")
+    knock_ok = ("int run_mac_session_helper() { xpc_connection_send_message(c, xpc_dictionary_cre\\\nate(nullptr, nullptr, 0)); "
+                "auto e = run_sess\\\nion_helper(ch, t); return 0; }")
+    knock_late = ("int run_mac_session_helper() { auto e = run_sess\\\nion_helper(ch, t); "
+                  "xpc_connection_send_message(c, xpc_dictionary_cre\\\nate(nullptr, nullptr, 0)); return 0; }")
+    split_knock_ok, split_knock_late = scan_text(MAC_BACKEND_MM, knock_ok), scan_text(MAC_BACKEND_MM, knock_late)
+    expect(split_knock_ok is not None and "helper-knock-first" not in backend_ids(split_knock_ok),
+           "helper-knock-first: split names, in order, must be read")
+    expect(split_knock_late is not None and "helper-knock-first" in backend_ids(split_knock_late),
+           "helper-knock-first: a split loop call before a split knock was NOT detected")
 
     # ── the development peer identity ──
     options, others = load_adhoc()
