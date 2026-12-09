@@ -41,7 +41,7 @@ the Windows event log shows one of these, and they mean different things:
 | `SecretCodec::init() failed` … `kek_orphaned: stored secret blobs reference KEK version(s) […] absent from kek_meta` | A stored secret blob (for example one account's TOTP secret) names a key-encryption-key version that is not registered in `secrets.kek_meta` | [Stored secret names an unregistered KEK version](#stored-secret-names-an-unregistered-kek-version) |
 | `AuthDB: the MFA factor-generation trigger (auth.users_mfa_factor_gen) is missing, not ENABLE ALWAYS, or altered - auth store disabled`, followed by `Failed to open the Postgres auth store (migration or MFA trigger check failed; see the preceding AuthDB log line)` | The trigger that binds an MFA proof to the account's factor generation is not in force | [MFA binding enforcement failed](#mfa-binding-enforcement-failed) |
 | `SessionStore: sessions_mfa_rebind_guard is missing, not ENABLE ALWAYS, or altered; refusing to open …`, followed by `[PG] Refusing to start: session store migration/open failed` | The session rebind guard trigger is not in force | [MFA binding enforcement failed](#mfa-binding-enforcement-failed) |
-| `PgMigrationRunner: migration v3 failed for auth: …`, `PgMigrationRunner: migration v4 failed for auth: …` or `PgMigrationRunner: migration v3 failed for session_store: …`, ending `canceling statement due to lock timeout` (SQLSTATE `55P03`), followed by the refusal line for that store; or the same line printed by the first `yuzu-server --mfa-reset` | The migration could not get its table lock within 3 seconds because another session holds a lock on `auth.users` or `session_store.sessions`; it rolled back whole and changed nothing | [Migration lock timeout](#migration-lock-timeout) |
+| `PgMigrationRunner: migration v3 failed for auth: …`, `PgMigrationRunner: migration v4 failed for auth: …`, `PgMigrationRunner: migration v5 failed for auth: …` or `PgMigrationRunner: migration v3 failed for session_store: …`, ending `canceling statement due to lock timeout` (SQLSTATE `55P03`), followed by the refusal line for that store; or the same line printed by the first `yuzu-server --mfa-reset` | The migration could not get its table lock within 3 seconds because another session holds a lock on `auth.users` or `session_store.sessions`; it rolled back whole and changed nothing | [Migration lock timeout](#migration-lock-timeout) |
 | `[auth] Refusing to start: the 'engine:' namespace …` | An `engine:`-prefixed principal collides with the reserved namespace | `docs/ops-runbooks/engine-principal-store-recovery.md` |
 
 A server that refuses to start serves no `/metrics`, so the two binding gauges below cannot report this
@@ -155,7 +155,7 @@ opened. Usual causes, in likelihood order:
 
 ### Migration lock timeout
 
-The `PgMigrationRunner` line above means another session held a lock on `auth.users` (the `auth` v3 or v4 migration) or
+The `PgMigrationRunner` line above means another session held a lock on `auth.users` (the `auth` v3, v4 or v5 migration) or
 `session_store.sessions` (the `session_store` v3 migration) for longer than the migration's 3 second wait. Nothing
 was applied. Find the holder:
 
@@ -664,8 +664,8 @@ as an auth-store outage (see the store sections above), not a wrong code.
 
 **Pinned worker pool with no `429`s.** If `/metrics`, `/livez` or `/readyz` time out while the process is alive and no `yuzu_auth_pbkdf2_budget_rejected_total` series moves, the HTTP worker pool may be saturated by requests the budget does not count (requests waiting on a stripe or a database connection, or a stalled store). Check: (1) the rate of `yuzu_http_requests_total{status="401",principal_class="none"}` against baseline, (2) `yuzu_auth_login_stripe_waiters` (an instantaneous 15 s sample: zero does not rule it out), (3) login failure audit rows per second by source, (4) Postgres pool lease waits; the pool size is `yuzu_http_worker_pool_size` and there is no worker-busy gauge yet. Mitigate at the edge with per-source or /64 rate limits and request-body limits.
 
-**v4 migration did not apply** ("Migration lock timeout" above): the `ALTER TABLE` uses a 3 s
-`lock_timeout` and the next boot retries it. Until it applies the auth store does not open and the server refuses to start (fail closed).
+**An auth migration (v3, v4 or v5) did not apply** ("Migration lock timeout" above): the
+migration's DDL uses a 3 s `lock_timeout` and the next boot retries it. Until it applies the auth store does not open and the server refuses to start (fail closed).
 
 ## Password reset
 
@@ -2359,6 +2359,46 @@ ALTER TABLE session_store.sessions ENABLE ALWAYS TRIGGER sessions_mfa_rebind_gua
 COMMIT;
 SQL
 ```
+
+## OIDC sign-ins refused: auth store write failed
+
+**Symptom.** OIDC users finish the identity provider's steps and land on `/login?error=sso_failed`. The identity
+provider is healthy and the same users' earlier sign-ins worked. Local-password sign-in and sessions already open are
+unaffected. The server log carries `OIDC callback refused after the session was minted: the identity fact for '<user>'
+could not be written`.
+
+**What it is.** Every OIDC sign-in writes the administrator-group record on the principal's `auth.users` row. If that
+write fails, the sign-in is refused: the session just minted is ended by its own token (the user's other sessions are
+left alone) and no cookie is set.
+
+**Where to look.**
+
+- Audit: `auth.oidc_login_failed` rows with `detail=reason=identity_fact_write_failed` (`;db_persisted=false` is
+  appended when the delete of the session just minted also failed).
+- Metric: `yuzu_auth_sso_admin_fact_write_total{result="failed"}` rising (also counted under `result="error"` in
+  `yuzu_auth_oidc_login_total`).
+- Alert: `YuzuOidcSignInAuthStoreWriteFailed` (warning). A single refused sign-in fires it after its 2 minute hold.
+
+**Triage.**
+
+1. Check that the auth database is reachable and that the connection pool is not exhausted: see "Postgres substrate
+   unreachable" above, and `yuzu_auth_session_store_degrade_total` in `/metrics` (it rises when a durable session
+   operation finds the store degraded).
+2. Tell one principal from the whole fleet. In the audit rows, count the distinct principals on the refused rows. Many
+   different principals refused over the same minutes point to an outage of the auth store: recover it through the
+   sections above. One principal refused every time while others sign in points to that principal's own row
+   rather than an outage; keep the audit rows for that principal and its
+   `auth.users` row as they are and escalate with them. A refusal can also be a lock wait: the write waits at
+   most 2 seconds for the principal's `auth.users` row, so a long transaction holding that row (a deactivation or
+   role change in progress) refuses that principal's sign-in until it ends. To tell the two apart, read the server
+   log line `upsert_sso_identity failed for '<principal>' (sqlstate <code|none>)`. `55P03` means the 2 second row
+   wait expired (the Postgres server log then says `canceling statement due to lock timeout`): another transaction
+   holds that principal's `auth.users` row, so find the holder in `pg_stat_activity` and `pg_locks`; the refusal
+   clears once it ends, with no repair. Any other code, or `none`, points to the row or the store.
+3. Do not edit `auth.users` by hand to clear the alert. Nothing needs repairing afterwards.
+
+**Recovery.** There is no `auth.users` state to repair. When group provisioning applied, the refused sign-in has already synced this user's identity-provider group memberships (additions and removals), which is correct and needs no repair. Sign-ins succeed again as soon as the write can land, and each refused user
+only needs to sign in again. The alert clears once no refusal has occurred for 10 minutes.
 
 ## The last-Administrator guard counts a departed SSO administrator
 

@@ -4123,6 +4123,15 @@ public:
         metrics_.describe("yuzu_auth_sso_provision_total",
                           "Total durable SSO identity provision/refresh upserts, by source",
                           "counter");
+        // The administrator-group fact written by every OIDC sign-in (#5182): `asserted` (the
+        // sign-in resolved admin through the configured group), `cleared` (it resolved user for
+        // any reason) and `failed` (the write failed and the sign-in was refused). Closed set,
+        // pre-seeded so the first event of each result reads as an increase from 0.
+        metrics_.describe("yuzu_auth_sso_admin_fact_write_total",
+                          "Total OIDC sign-in administrator-group fact writes, by result",
+                          "counter");
+        for (const char* r : {"asserted", "cleared", "failed"})
+            metrics_.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", r}});
         // Fail-closed-path observability (governance hardening round,
         // sre BLOCKING). Every 503 an operator/agentic worker sees from a
         // `is_store_unavailable` guard on the auth/MFA surface increments

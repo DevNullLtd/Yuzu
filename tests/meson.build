@@ -6704,6 +6704,14 @@ test('rbac cross-schema query-owner seam',
   timeout: 30,
 )
 
+# #5182: only auth_db.cpp writes the OIDC administrator-group fact columns on auth.users.
+test('oidc admin-group fact write seam (#5182)',
+  _python3_test,
+  args: [files('test_idp_admin_fact_write_seam.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # #7223: the durable-session account gate wiring (the soft-delete literal, the owner's session
 # generation bump, the mode ternary, the gate position and the cache epoch guard) keeps its shape.
 test('session account gate wiring (#7223)',
