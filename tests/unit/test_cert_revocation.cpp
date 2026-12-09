@@ -209,7 +209,7 @@ TEST_CASE("cert_revocation: a key identifier is optional; one at the bound is de
     CHECK(field_of(a, "crl.aki").size() == cert::kMaxPropBytes);
     CHECK(a.notes.empty());
 
-    // one octet more, and the earlier 40000: no value is emitted cut and no field of the list is delivered
+    // one octet more, and 40000 octets: no value is emitted cut and no field of the list is delivered
     for (const std::size_t n : {kMaxKeyId + 1, std::size_t{40000}}) {
         INFO("key identifier octets " << n);
         fx::CrlParts big;
