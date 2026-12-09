@@ -6,6 +6,8 @@ import { createServer } from 'node:http';
 import puppeteer from 'puppeteer';
 
 const asset = name => readFileSync(new URL('../../server/core/' + name, import.meta.url), 'utf8');
+const echoOutput = name => readFileSync(
+  new URL('../unit/server/golden/echo-live-header/' + name + '.html', import.meta.url), 'utf8').trimEnd();
 const bundle = asset('src/static_js_bundle.cpp');
 const htmx = [...bundle.matchAll(/R"HTMXEOF\(([\s\S]*?)\)HTMXEOF"/g)].map(m => m[1]).join('');
 const sse = bundle.match(/R"SSEEOF\(([\s\S]*?)\)SSEEOF"/)[1];
@@ -61,15 +63,15 @@ try {
   assert.equal(await observer.$eval('#echo-coverage', el => el.textContent), '');
   // A command-record lookup failed for the first frame, so there is no trusted
   // schema event. The native response-provenance test pins the emitted fragments.
-  emit('output', '<thead id="results-thead" hx-swap-oob="true"><tr><th class="col-agent">Agent</th><th>Waiting for schema...</th></tr></thead>');
+  emit('output', echoOutput('header'));
 
   emit('output', '<tbody id="results-tbody" hx-swap-oob="innerHTML"><tr data-live-table-reset="true"><td>Waiting</td></tr></tbody>');
   for (const page of [submitter, observer])
     await page.waitForFunction(() => document.querySelector('#echo-live-coverage').textContent === '');
   assert.match(await submitter.$eval('#echo-coverage', el => el.textContent), /partial/);
-  emit('output', '<tbody id="results-tbody" hx-swap-oob="beforeend"><tr><td>Device A</td><td>late value</td></tr></tbody>');
+  emit('output', echoOutput('row'));
   for (const page of [submitter, observer]) {
-    await page.waitForFunction(() => document.querySelector('#results-tbody').textContent.includes('late value'));
+    await page.waitForFunction(() => document.querySelector('#results-tbody').textContent.includes('late_value'));
     assert.deepEqual(await page.$$eval('#results-thead th', cells => cells.map(c => c.textContent)),
                      ['Agent', 'Waiting for schema...']);
   }

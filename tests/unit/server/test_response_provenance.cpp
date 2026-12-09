@@ -17,6 +17,8 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -888,6 +890,16 @@ TEST_CASE("an unverified Echo schema cannot label later rows with a previous com
         if (e.event_type == "output" && e.data.find("late_value") != std::string::npos)
             row = e.data;
     }
+    // Chromium replays these same fragments in a submitting and an observing tab.
+    const auto golden = [](const char* name) {
+        std::ifstream in(std::filesystem::path(YUZU_TEST_GOLDEN_DIR) / "echo-live-header" / name);
+        REQUIRE(in.is_open());
+        std::string html;
+        REQUIRE(std::getline(in, html).good());
+        return html;
+    };
+    CHECK(header == golden("header.html"));
+    CHECK(row == golden("row.html"));
     CAPTURE(header, row);
     CHECK(header.find("Waiting for schema") != std::string::npos);
     REQUIRE_FALSE(row.empty());
