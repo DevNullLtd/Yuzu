@@ -168,19 +168,19 @@ TEST_CASE("classify_notify_add: an icon that was not added is never reported as 
     CHECK(refused.unavailable);
 }
 
-TEST_CASE("dnd_active: off, on, on until a time, and a stored value that is not a number",
-          "[interaction]") {
+TEST_CASE("dnd_active: only a value the writer produces is on", "[interaction]") {
     constexpr std::int64_t now = 1'800'000'000;
-    CHECK_FALSE(dnd_active("", "", now));        // nothing stored
-    CHECK_FALSE(dnd_active("false", "", now));
-    CHECK_FALSE(dnd_active("false", "1900000000", now)); // an expiry does not turn it on
-    CHECK_FALSE(dnd_active("TRUE", "", now));    // only exactly "true"
-    CHECK(dnd_active("true", "", now));          // on, no expiry
-    CHECK(dnd_active("true", "0", now));         // 0 is no expiry
-    CHECK(dnd_active("true", "1800000001", now)); // on before the expiry
-    CHECK_FALSE(dnd_active("true", "1800000000", now)); // the expiry itself has passed
-    CHECK_FALSE(dnd_active("true", "1700000000", now)); // on after the expiry
-    CHECK(dnd_active("true", "soon", now));      // not a number: read as 0, so still on
-    CHECK(dnd_active("true", "18000x", now));
-    CHECK(dnd_active("true", "-5", now));        // not after 0: no expiry
+    for (const char* off : {"", "false", "TRUE 0", "true", "true soon", "true 18000x", "true  0"})
+        CHECK_FALSE(dnd_active(off, now));
+    CHECK(dnd_active("true 0", now));            // 0 is no expiry
+    CHECK(dnd_active("true -5", now));           // not after 0: no expiry
+    CHECK(dnd_active("true 1800000001", now));   // on before the expiry
+    CHECK_FALSE(dnd_active("true 1800000000", now)); // the expiry itself has passed
+    CHECK_FALSE(dnd_active("true 1700000000", now)); // after the expiry: off
+
+    CHECK(dnd_state_value(false, 0) == "false");
+    CHECK(dnd_state_value(true, 0) == "true 0");
+    CHECK(dnd_active(dnd_state_value(true, now + 60), now));
+    CHECK_FALSE(dnd_active(dnd_state_value(true, now), now));
+    CHECK_FALSE(dnd_active(dnd_state_value(false, now + 60), now));
 }

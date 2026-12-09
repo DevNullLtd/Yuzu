@@ -404,7 +404,7 @@ YUZU_EXPORT int64_t yuzu_ctx_time_left_ms(YuzuCommandContext* ctx);
 /**
  * Report one result row of a collector run.
  * @return 0 on success; non-zero when the run is cancelled, a YUZU_STREAM_MAX_* budget would be
- *         passed, or the host has stopped listening.
+ *         passed, the host has stopped listening, or the host could not send the row.
  */
 YUZU_EXPORT int yuzu_stream_emit(YuzuStreamContext* stream, const char* row);
 

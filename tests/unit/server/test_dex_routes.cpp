@@ -2627,6 +2627,22 @@ TEST_CASE("DEX perf routes: dispatch, poll, degrade, and authz posture",
         CHECK(audited.empty()); // an agent-reported error is not an audited data access
     }
 
+    SECTION("result poll: a wide error| line that is not a full row is a device error, not 'no history'") {
+        fake_rows = {{"WS-1", 0,
+                      "__schema__|hour_ts|cpu_avg|mem_avg|read_lat_us_avg|write_lat_us_avg\n"
+                      "error|<i>a</i>|b|c|d|e|f\n",
+                      ""}};
+        auto r =
+            sink.Get("/fragments/dex/device/perf/result?command_id=echo-deadbeef&agent_id=WS-1&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("reported an error") != std::string::npos);
+        CHECK(r->body.find("&lt;i&gt;a&lt;/i&gt;") != std::string::npos); // escaped, not raw
+        CHECK(r->body.find("<i>a</i>") == std::string::npos);
+        CHECK(r->body.find("No performance history") == std::string::npos);
+        CHECK(r->body.find("hx-trigger") == std::string::npos); // not re-polled
+        CHECK(audited.empty()); // no `rendered` row for an error
+    }
+
     SECTION("result poll: a valid-but-empty result renders 'no history', stops polling (gov S3)") {
         // The agent is online and answered, but $Perf_Hourly has no rows yet
         // (fresh agent, no rollup completed). Distinct from offline/timeout:
@@ -2760,6 +2776,20 @@ TEST_CASE("DEX perf routes: dispatch, poll, degrade, and authz posture",
         REQUIRE(r);
         CHECK(r->body.find("chrome.exe") != std::string::npos);
         CHECK(audited == "dex.device.procperf.query|rendered|WS-1");
+    }
+    SECTION("procperf result poll: a wide error| line that is not a full row is a device error") {
+        fake_rows = {{"WS-1", 0,
+                      "__schema__|name|samples|instances_max|cpu_avg|cpu_max|ws_avg|ws_max|hours\n"
+                      "error|<i>a</i>|b|c|d|e|f|g\n",
+                      ""}};
+        auto r = sink.Get(
+            "/fragments/dex/device/procperf/result?command_id=echo-deadbeef&agent_id=WS-1&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("reported an error") != std::string::npos);
+        CHECK(r->body.find("&lt;i&gt;a&lt;/i&gt;") != std::string::npos);
+        CHECK(r->body.find("<i>a</i>") == std::string::npos);
+        CHECK(r->body.find("hx-trigger") == std::string::npos);
+        CHECK(audited.empty());
     }
     SECTION("procperf result poll: still pending is NOT audited (no per-attempt spam)") {
         auto r = sink.Get(

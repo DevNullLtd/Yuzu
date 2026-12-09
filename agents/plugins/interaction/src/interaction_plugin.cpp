@@ -1181,7 +1181,7 @@ const YuzuSessionCollector kSessionCollectors[] = {
     {"survey", kWindowsOnly, &survey_collect, "survey_result", "survey_cancel"},
 };
 
-const char* const kSessionStorageKeys[] = {"dnd_enabled", "dnd_expires_at", nullptr};
+const char* const kSessionStorageKeys[] = {yuzu::interaction::kDndStateKey, nullptr};
 
 // ── Do not disturb ──────────────────────────────────────────────────────────
 
@@ -1191,8 +1191,8 @@ bool is_dnd_active(yuzu::PluginContext storage) {
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(
                          std::chrono::system_clock::now().time_since_epoch())
                          .count();
-    return yuzu::interaction::dnd_active(storage.storage_get("dnd_enabled"),
-                                         storage.storage_get("dnd_expires_at"), now);
+    return yuzu::interaction::dnd_active(storage.storage_get(yuzu::interaction::kDndStateKey),
+                                         now);
 }
 
 // ── The survey collector ────────────────────────────────────────────────────
@@ -1420,12 +1420,12 @@ private:
 
         // Persist to KV store: the only copy. Every reader asks storage, so nothing is cached here,
         // and a setting that was not stored is an error, never an "ok" the next dialog would ignore.
-        bool stored = false;
-        if (plugin_ctx_) {
-            yuzu::PluginContext wrap{plugin_ctx_};
-            stored = wrap.storage_set("dnd_enabled", enabled ? "true" : "false") &&
-                     wrap.storage_set("dnd_expires_at", std::to_string(expires_at));
-        }
+        // One store call holds the flag and its expiry, so a call that fails changes nothing.
+        const bool stored =
+            plugin_ctx_ != nullptr &&
+            yuzu::PluginContext{plugin_ctx_}.storage_set(
+                yuzu::interaction::kDndStateKey,
+                yuzu::interaction::dnd_state_value(enabled, expires_at));
         if (!stored) {
             ctx.write_output("status|error|do-not-disturb setting could not be stored");
             return 1;
