@@ -7,11 +7,15 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "interaction_form_model.hpp"
+#include "interaction_form_run.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <future>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace yuzu::interaction;
@@ -480,4 +484,84 @@ TEST_CASE("form_wait: the fixed time, or what the call has left less the margin"
     // A form that is not shown ends as a timeout, with its status row.
     const auto out = call_outcome(survey_of(1), answered(FormEnd::timed_out));
     CHECK(out.rows == std::vector<std::string>{"status|unavailable|dialog timed out"});
+}
+
+// ── FormRun: the settle-once state of a form drawn on another thread ─────────
+
+namespace {
+/// A bound no passing test reaches: a wait that runs to it has failed.
+std::chrono::steady_clock::time_point test_bound() { return std::chrono::steady_clock::now() + 30s; }
+/// A deadline a wait that nothing releases runs to: the deadline is the answer under test.
+std::chrono::steady_clock::time_point soon() { return std::chrono::steady_clock::now() + 20ms; }
+} // namespace
+
+TEST_CASE("FormRun: the first settle wins and a later one changes nothing", "[interaction][form_run]") {
+    FormRun run;
+    const auto first = run.settle(answered(FormEnd::submitted, {"a"}, FormButton::ok));
+    CHECK(first.end == FormEnd::submitted);
+    // A later button, cancel or timeout settle answers what the run ended with, not what it was given.
+    for (const auto end : {FormEnd::dismissed, FormEnd::cancelled, FormEnd::timed_out}) {
+        const auto later = run.settle(answered(end));
+        CHECK(later.end == FormEnd::submitted);
+        CHECK(later.answers == std::vector<std::string>{"a"});
+    }
+    const auto seen = run.wait_settled(soon());
+    REQUIRE(seen.has_value());
+    CHECK(seen->end == FormEnd::submitted);
+    CHECK(seen->button == FormButton::ok);
+}
+
+TEST_CASE("FormRun: may_create is false once settled, so a late create block makes no panel",
+          "[interaction][form_run]") {
+    FormRun run;
+    CHECK(run.may_create());
+    (void)run.settle(answered(FormEnd::timed_out));
+    CHECK_FALSE(run.may_create());
+    (void)run.settle(answered(FormEnd::submitted)); // nothing un-settles it
+    CHECK_FALSE(run.may_create());
+}
+
+TEST_CASE("FormRun: wait_settled answers at the deadline, and a settle from another thread releases it",
+          "[interaction][form_run]") {
+    FormRun run;
+    CHECK_FALSE(run.wait_settled(soon()).has_value()); // nothing settles: the deadline is the answer
+
+    std::thread canceller{[&run] { (void)run.settle(answered(FormEnd::cancelled)); }};
+    const auto seen = run.wait_settled(test_bound()); // a wait that reaches the bound is a failure
+    canceller.join();
+    REQUIRE(seen.has_value());
+    CHECK(seen->end == FormEnd::cancelled);
+}
+
+TEST_CASE("FormRun: wait_closed answers after mark_closed and at its bound without it",
+          "[interaction][form_run]") {
+    FormRun run;
+    CHECK_FALSE(run.wait_closed(soon()));
+    run.mark_closed();
+    run.mark_closed(); // idempotent
+    CHECK(run.wait_closed(soon()));
+}
+
+TEST_CASE("FormRun: a block that runs after the worker has returned still owns the state",
+          "[interaction][form_run]") {
+    auto run = std::make_shared<FormRun>();
+    const std::weak_ptr<FormRun> watcher = run;
+    std::promise<void> go;
+    std::shared_future<void> gate = go.get_future().share();
+    std::promise<bool> settled_late;
+    auto result = settled_late.get_future();
+    // The queued block: it holds the run as the main-queue blocks do.
+    std::thread block{[run, gate, &settled_late] {
+        gate.wait();
+        const auto ended = run->settle(answered(FormEnd::dismissed));
+        run->mark_closed();
+        settled_late.set_value(ended.end == FormEnd::dismissed);
+    }};
+    run.reset(); // the worker returns: its reference goes
+    CHECK_FALSE(watcher.expired()); // the block's reference keeps the state alive
+    go.set_value();
+    REQUIRE(result.wait_until(test_bound()) == std::future_status::ready);
+    CHECK(result.get());
+    block.join();
+    CHECK(watcher.expired()); // and releases it when the block is done
 }

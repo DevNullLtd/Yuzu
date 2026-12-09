@@ -400,12 +400,22 @@ struct FormWait {
     YuzuStreamContext* stream{nullptr};    ///< a collector's run: the daemon's cancel closes the form
 };
 
-/// Show the form and wait for it to end. Runs entirely on the calling thread, which creates the
-/// window and pumps its messages; starts no thread. Defined in interaction_form_win.cpp, on Windows
-/// only. A form that cannot be made ends `unavailable`.
+/// Show the form and wait for it to end. A form that cannot be made ends `unavailable`.
+/// Windows (interaction_form_win.cpp): runs entirely on the calling thread, which creates the window
+/// and pumps its messages; starts no thread.
+/// macOS (interaction_form_mac.mm): the calling thread queues every AppKit call to the main queue,
+/// which the helper's main thread serves with [NSApp run], and waits for the form to end; it pumps no
+/// events and starts no thread.
 [[nodiscard]] FormAnswers show_form(const FormSpec& spec, const FormWait& wait);
 
-/// Unregister the window class. Called from the plugin's shutdown, on Windows only.
+/// macOS only (interaction_form_mac.mm): show `title` and `message` in a transient panel that takes no
+/// click and no key, for `hold`. True when the panel was shown.
+[[nodiscard]] bool show_notify(std::string_view title, std::string_view message,
+                               std::chrono::milliseconds hold);
+
+/// Windows: unregister the window class. macOS: take down every panel still open, and wait for that a
+/// bounded time (nothing is done in a process that never showed one). Called from the plugin's
+/// shutdown on both.
 void release_form_resources() noexcept;
 
 // ── Deadlines ────────────────────────────────────────────────────────────────
