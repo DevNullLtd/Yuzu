@@ -527,7 +527,11 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # 195 -> 196 (policy fragment re-approve, WP06 F4): POST /api/policy-fragments/{param}/reapprove is a
 # `exception:#4334 revisit:2027-03-31` row recorded by the ADR-1005 2026-12-02 entry (pinned below): its v1 and MCP
 # twins follow the policy-family twin work in #4334. Fragment create has no v1 or MCP twin either.
-BASELINE_UNTWINNED = 196
+# 196 -> 194 (DEX per-device perf and procperf reads, ADR-1005 2026-12-08 entry): get.fragments-dex-device-perf
+# and get.fragments-dex-device-procperf are twinned (POST /api/v1/dex/devices/{id}/perf-live and /procperf-live,
+# get_dex_device_perf_live and get_dex_device_procperf_live). Their two `*-result` rows move from
+# `exception:#5955` to `composed-of:`, which is still untwinned, so only the two twinned rows move the count.
+BASELINE_UNTWINNED = 194
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -543,7 +547,9 @@ GENERIC_PLANNED_ISSUE = 2146
 # 79 -> 78 (workflow execute twins, #2146 batch B): post.api-workflows-param-execute became twinned.
 # 78 -> 69 (instruction authoring twins, #2146 batch C): nine rows became twinned.
 # 69 -> 68 (per-device live read serves all 22 kinds, ADR-1005 2026-11-30 entry): get.fragments-device-live-run became twinned.
-BASELINE_GENERIC_PLANNED = 68
+# 68 -> 66 (DEX per-device perf and procperf reads, ADR-1005 2026-12-08 entry): get.fragments-dex-device-perf
+# and get.fragments-dex-device-procperf became twinned.
+BASELINE_GENERIC_PLANNED = 66
 
 # A revisit date outside this window is a typo (9999-12-31), a shape error. A date at or before
 # today + REVISIT_WARN_DAYS only produces ONE aggregated warning, never a failure.
@@ -598,8 +604,6 @@ STRICT_EXCEPTION_PINS = {
     "get.api-help-palette": (5955, "2026-11-30"),
     "get.api-procfetch-status": (5955, "2026-11-30"),
     "get.fragments-device-live": (5955, "2026-11-30"),
-    "get.fragments-dex-device-perf-result": (5955, "2026-11-30"),
-    "get.fragments-dex-device-procperf-result": (5955, "2026-11-30"),
     "get.fragments-results-filter-bar": (5955, "2026-11-30"),
     "post.api-export-json-to-csv": (5955, "2026-11-30"),
     "post.fragments-instructions-yaml-preview": (5955, "2026-11-30"),

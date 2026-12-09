@@ -83,8 +83,9 @@ constexpr int workflow_runs_to_drain(int engine_runs, std::size_t leased_runs) n
 
 /// `keep_draining` over every kind of in-flight work: `tracker_running` executions the tracker
 /// reports as running, `workflow_runs` runs the workflow engine holds in-process, and `live_reads`
-/// per-device live reads this process holds (the `kLiveRead` leases: the REST route, the MCP tool
-/// and the quarantine release wait). Any being non-zero extends the wait, up to the same
+/// per-device live reads this process holds (the `kLiveRead` leases: the REST live route and the
+/// MCP `get_device_live` tool, the quarantine release wait, and the DEX perf and procperf reads on
+/// REST and MCP). Any being non-zero extends the wait, up to the same
 /// `kExecutionDrainCap`. A live read holds an HTTP worker for up to its poll budget and is
 /// otherwise neither tracked nor signalled, so without this count `stop()` would close the
 /// listener under it and, past the web-thread wait, hard-exit. New live reads are refused from the

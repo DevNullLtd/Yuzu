@@ -2577,7 +2577,8 @@ TEST_CASE("MCP 2g PR2: every tool advertises all four spec hints, coherent with 
     std::set<std::string> probes;
     for (const auto sv : mcp::dispatch_probe_tool_names_for_test())
         probes.insert(std::string(sv));
-    CHECK(probes == std::set<std::string>{"get_device_live"});
+    CHECK(probes == std::set<std::string>{"get_device_live", "get_dex_device_perf_live",
+                                           "get_dex_device_procperf_live"});
 
     std::set<std::string> listed;
     for (const auto& t : tools) {
@@ -15615,6 +15616,21 @@ TEST_CASE("MCP get_device_live: a device failure text cut inside a multi-byte ch
     REQUIRE_FALSE(body.is_discarded());
     CHECK(body["error"]["message"].get<std::string>() ==
           "device query failed (device text): " + std::string(199, 'a'));
+}
+
+// The generic read cleans the device text as the DEX twins do: controls and the bidi override are
+// dropped, not just made valid UTF-8.
+TEST_CASE("MCP get_device_live: a device failure text carries no control or direction characters",
+          "[pg][mcp][integration][live][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    LiveMcpFixture f{db.dsn()};
+    f.put_row("live-cmd-1", "WS-1", 2, "", "bad\x1b[0m \xe2\x80\xae" "text");
+    f.start();
+    auto res = f.call("WS-1", "uptime");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body, nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(body.is_discarded());
+    CHECK(body["error"]["message"].get<std::string>() == "device query failed (device text): bad[0m text");
 }
 
 // CS-1 (c): a read that was ADMITTED before the drain began is allowed to finish: the drain waits
@@ -67883,5 +67899,1094 @@ TEST_CASE("MCP get_device_live process_tree: the connections pair is optional da
         t.f.start();
         CHECK(live_payload(t.f.call("WS-1", "process_tree"))["connections_omitted_reason"] ==
               "no_pid_attribution");
+    }
+}
+
+// ═══ #2146 (api-parity PR D): get_dex_device_perf_live and get_dex_device_procperf_live ═══
+//
+// The MCP twins of POST /api/v1/dex/devices/{id}/perf-live and /procperf-live. Both tools are
+// legacy dispatch branches over ONE shared flow, so every case runs for BOTH reads. They reuse the
+// get_device_live fixture (real ResponseStore, the one shared budget, a recording dispatch probe,
+// a recording scoped gate), and the same shared poll.
+
+namespace {
+struct DexEchoTool {
+    const char* read;    // the `read` label and the JSON `read` field
+    const char* tool;    // the MCP tool name
+    const char* verb;    // the audit verb (the dashboard card's own)
+    const char* array;   // the JSON array the rows are in
+    const char* good;    // an answer with two usable rows
+    const char* no_rows; // a valid schema and no row
+    std::size_t row_count;
+};
+
+const std::vector<DexEchoTool>& dex_echo_tools() {
+    static const std::vector<DexEchoTool> tools = {
+        {"perf", "get_dex_device_perf_live", "dex.device.perf.query", "points",
+         "__schema__|hour_ts|cpu_avg|mem_avg|read_lat_us_avg|write_lat_us_avg\n"
+         "7200|20|50|1000|500\n3600|10.5|40|2000|3000\n__total__|2",
+         "__schema__|hour_ts|cpu_avg|mem_avg|read_lat_us_avg|write_lat_us_avg\n", 2},
+        {"procperf", "get_dex_device_procperf_live", "dex.device.procperf.query", "apps",
+         "__schema__|name|samples|instances_max|cpu_avg|cpu_max|ws_avg|ws_max|hours\n"
+         "chrome.exe|100|5|12.5|40|1000000|2000000|20\nsvc|10|1|1|2|100|200|3\n",
+         "__schema__|name|samples|instances_max|cpu_avg|cpu_max|ws_avg|ws_max|hours\n", 2},
+    };
+    return tools;
+}
+
+std::string dex_tool_req(const DexEchoTool& t, const std::string& arguments_json, int id = 2146) {
+    return R"({"jsonrpc":"2.0","method":"tools/call","id":)" + std::to_string(id) +
+           R"(,"params":{"name":")" + t.tool + R"(","arguments":)" + arguments_json + "}}";
+}
+
+std::string dex_args(const std::string& agent = "WS-1") {
+    return R"({"agent_id":")" + agent + R"("})";
+}
+
+// Every domain row of the two reads' verbs, in order, as "<verb>|<result>".
+std::vector<std::string> dex_domain_rows(const McpTestServer& ts) {
+    std::vector<std::string> out;
+    for (const auto& a : ts.audit_log)
+        if (a.starts_with("dex.device."))
+            out.push_back(a);
+    return out;
+}
+
+double mcp_dex_count(yuzu::MetricsRegistry& m, const DexEchoTool& t, const std::string& outcome) {
+    return m.counter("yuzu_server_dex_device_read_requests_total",
+                     {{"surface", "mcp"}, {"read", t.read}, {"outcome", outcome}})
+        .value();
+}
+
+std::unique_ptr<httplib::Response> dex_call(LiveMcpFixture& f, const DexEchoTool& t,
+                                            const std::string& agent = "WS-1") {
+    return f.ts.call(dex_tool_req(t, dex_args(agent)));
+}
+
+std::string dex_requested(const DexEchoTool& t) { return std::string(t.verb) + "|requested"; }
+std::string dex_failure(const DexEchoTool& t) { return std::string(t.verb) + "|failure"; }
+} // namespace
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: a served read dispatches echo/sql as the caller "
+          "with the canned SQL only, writes the requested row then the success row, and answers the "
+          "typed JSON",
+          "[pg][mcp][integration][live][perfread][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& t : dex_echo_tools()) {
+        DYNAMIC_SECTION(t.read) {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, t.good, {}, 0, /*plugin_result_status=ok*/ 1);
+            std::size_t leases_in_dispatch = 99, leases_at_requested = 99;
+            f.probe.on_dispatch = [&] {
+                leases_in_dispatch =
+                    f.budget.active_for(yuzu::server::detail::SseSurface::kLiveRead, "test-user");
+            };
+            f.ts.audit_succeeds_for_action_ = [&](const std::string& action) {
+                if (action == t.verb)
+                    leases_at_requested = f.budget.active_for(
+                        yuzu::server::detail::SseSurface::kLiveRead, "test-user");
+                return true;
+            };
+            f.start();
+
+            auto res = dex_call(f, t);
+            const auto p = live_payload(res);
+            CHECK(p["agent_id"] == "WS-1");
+            CHECK(p["read"] == t.read);
+            CHECK(p["status"] == "ok");
+            CHECK(p["plugin_result_status"] == "ok");
+            CHECK(p["count"].get<std::size_t>() == t.row_count);
+            REQUIRE(p[t.array].size() == t.row_count);
+            CHECK(p["truncated"] == false);
+            CHECK(p["skipped_rows"] == 0);
+            CHECK(p["device_error"].is_null());
+            CHECK_FALSE(p.contains("window"));
+            CHECK_FALSE(p.contains("audit_persisted"));
+            if (std::string_view(t.read) == "perf") {
+                CHECK(p["query_limit"] == 48);
+                CHECK(p["row_cap"] == 200);
+                CHECK(p["points"][0]["hour_ts"] == 3600); // ascending whatever order was sent
+                CHECK(p["points"][0]["cpu_avg_pct"] == Catch::Approx(10.5));
+                CHECK(p["points"][1]["hour_ts"] == 7200);
+            } else {
+                CHECK(p["query_limit"] == 25);
+                CHECK(p["row_cap"] == 100);
+                CHECK(p["apps"][0]["name"] == "chrome.exe");
+                CHECK(p["apps"][0]["hours"] == 20);
+            }
+            // structuredContent mirrors the text exactly (typed output).
+            CHECK(nlohmann::json::parse(res->body)["result"]["structuredContent"] == p);
+
+            // Echo's `sql` action, the canned SQL the ONLY parameter, one target, no scope.
+            CHECK(f.probe.calls == 1);
+            CHECK(f.probe.plugin == "echo");
+            CHECK(f.probe.action == "sql");
+            CHECK(f.probe.agent_ids == std::vector<std::string>{"WS-1"});
+            CHECK(f.probe.scope.empty());
+            REQUIRE(f.probe.params.size() == 1);
+            REQUIRE(f.probe.params.contains("sql"));
+            if (std::string_view(t.read) == "perf")
+                CHECK(f.probe.params.at("sql") == yuzu::server::kDexPerfSql);
+            else
+                CHECK(f.probe.params.at("sql").find("$ProcPerf_Hourly") != std::string::npos);
+            // AS THE CALLER, with the approval ticket the fixture stamped stripped.
+            CHECK(f.probe.caller.principal == "test-user");
+            CHECK(f.probe.caller.principal_is_admin);
+            CHECK(f.probe.caller.approval_provenance == yuzu::server::ApprovalProvenance::None);
+
+            // The fail-closed `requested` row, then the generic success row. Nothing else.
+            REQUIRE(f.ts.audit_log.size() == 2);
+            CHECK(f.ts.audit_log[0] == dex_requested(t));
+            CHECK(f.ts.audit_log[1] == std::string("mcp.") + t.tool + "|success");
+            CHECK(f.ts.audit_target_ids[0] == "WS-1");
+            CHECK(f.ts.audit_target_types[0] == "Agent");
+            const auto cid = res->get_header_value("X-Correlation-Id");
+            REQUIRE_FALSE(cid.empty());
+            CHECK(f.ts.audit_details[0].find("cid=" + cid) != std::string::npos);
+            CHECK(f.ts.audit_details[0].find(std::string("MCP ") + t.read + "-live echo/sql") == 0);
+            if (std::string_view(t.read) == "procperf")
+                CHECK(f.ts.audit_details[0].find("usage-class") != std::string::npos);
+
+            // The literal gate sequence: Read, Execute, then both again after the `requested` row.
+            CHECK(f.gate_calls == std::vector<std::string>{"GuaranteedState:Read:WS-1",
+                                                           "Execution:Execute:WS-1",
+                                                           "GuaranteedState:Read:WS-1",
+                                                           "Execution:Execute:WS-1"});
+            CHECK(leases_in_dispatch == 1);
+            CHECK(leases_at_requested == 1);
+            CHECK(mcp_lease_returned(f));
+            CHECK(mcp_dex_count(f.metrics, t, "ok") == 1.0);
+            // The 22-kind live counter and the service ceiling are live-kind concepts: untouched.
+            CHECK(mcp_live_count(f.metrics, "unknown", "ok") == 0.0);
+            CHECK(f.ceiling_calls.empty());
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: the typed plugin status rides the answer, and a "
+          "degraded status over no rows is unavailable, never no history",
+          "[pg][mcp][integration][live][perfread][status][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Wire {
+        int wire;
+        const char* token;
+    };
+    for (const auto& t : dex_echo_tools()) {
+        for (const Wire w : {Wire{0, "undeclared"}, Wire{1, "ok"}, Wire{2, "unavailable"},
+                             Wire{3, "permission_denied"}, Wire{4, "constrained"}}) {
+            DYNAMIC_SECTION(t.read << " rows under " << w.token) {
+                LiveMcpFixture f{db.dsn()};
+                f.put_row("live-cmd-1", "WS-1", 1, t.good, {}, 0, w.wire);
+                f.start();
+                const auto p = live_payload(dex_call(f, t));
+                CHECK(p["plugin_result_status"] == w.token);
+                CHECK(p["status"] == "ok"); // rows were read, so the rows are reported
+            }
+            DYNAMIC_SECTION(t.read << " no rows under " << w.token) {
+                LiveMcpFixture f{db.dsn()};
+                f.put_row("live-cmd-1", "WS-1", 1, t.no_rows, {}, 0, w.wire);
+                f.start();
+                const auto p = live_payload(dex_call(f, t));
+                CHECK(p["status"] == (w.wire >= 2 ? "unavailable" : "no_history"));
+                CHECK(p["count"] == 0);
+                CHECK(p[t.array].empty());
+                // An answered read with no rows is a success: the success row is written.
+                CHECK(f.ts.audit_log.back() == std::string("mcp.") + t.tool + "|success");
+                CHECK(mcp_dex_count(f.metrics, t, "ok") == 1.0);
+            }
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: a device error and an unreadable answer are tool "
+          "errors with reason device_error and no success row, never an empty success",
+          "[pg][mcp][integration][live][perfread][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& t : dex_echo_tools()) {
+        SECTION(std::string(t.read) + ": an agent error line carries the device text") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, "error|no such table: $Perf_Hourly");
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(err["message"].get<std::string>().find("device reported an error (device text): "
+                                                         "no such table: $Perf_Hourly") !=
+                  std::string::npos);
+            CHECK(err["data"]["reason"] == "device_error");
+            CHECK(err["data"]["retry_after_ms"].is_null());
+            CHECK(mcp_dex_count(f.metrics, t, "device_error") == 1.0);
+            CHECK(mcp_dex_count(f.metrics, t, "ok") == 0.0);
+            CHECK(dex_domain_rows(f.ts) == std::vector<std::string>{dex_requested(t)});
+        }
+        // The shape the agent really sends: a RUNNING frame carrying `error|<text>` and a terminal
+        // FAILURE frame with NO error field. The device's own text must reach the message.
+        SECTION(std::string(t.read) + ": a failure frame with no error text carries the device's error| line") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 0, "error|bad sql\n", {}, 100);
+            f.put_row("live-cmd-1", "WS-1", 2, "", {}, 101);
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(err["message"] == "device query failed (device text): bad sql");
+            CHECK(err["data"]["reason"] == "device_failed");
+            CHECK(err["data"]["retry_after_ms"].is_null());
+            CHECK(mcp_dex_count(f.metrics, t, "device_failed") == 1.0);
+            CHECK(mcp_dex_count(f.metrics, t, "ok") == 0.0);
+            CHECK(dex_domain_rows(f.ts) == std::vector<std::string>{dex_requested(t)});
+        }
+        SECTION(std::string(t.read) + ": a device failure text carries no control or direction characters") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 0, "error|bad\x1b[0m \xe2\x80\xae" "text\n", {}, 100);
+            f.put_row("live-cmd-1", "WS-1", 2, "", {}, 101);
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["message"] == "device query failed (device text): bad[0m text");
+            CHECK(err["data"]["reason"] == "device_failed");
+        }
+        // The poll catches an error line only at the head of the output; every other shape is the
+        // builder's verdict, and it must be the same tool error carrying the same device text.
+        struct Shaped {
+            const char* name;
+            std::vector<std::pair<int, std::string>> rows; // (status, output), stored in order
+            const char* text;
+        };
+        const std::vector<Shaped> shapes = {
+            {"an error line behind other output", {{1, "x\nerror|y"}}, "y"},
+            {"an error line behind blank lines", {{1, "\n\nerror|y"}}, "y"},
+            {"an error line in a second chunk", {{0, "x\n"}, {0, "error|y"}, {1, ""}}, "y"},
+            {"an error line after the schema", {{1, std::string(t.no_rows) + "error|late"}}, "late"},
+        };
+        for (const auto& shape : shapes) {
+            SECTION(std::string(t.read) + ": " + shape.name) {
+                LiveMcpFixture f{db.dsn()};
+                int ts_s = 100;
+                for (const auto& [status, output] : shape.rows)
+                    f.put_row("live-cmd-1", "WS-1", status, output, {}, ts_s++);
+                f.start();
+                const auto err = live_error(dex_call(f, t));
+                CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+                CHECK(err["message"] ==
+                      std::string("device reported an error (device text): ") + shape.text);
+                CHECK(err["data"]["reason"] == "device_error");
+                CHECK(err["data"]["retry_after_ms"].is_null());
+                CHECK(mcp_dex_count(f.metrics, t, "device_error") == 1.0);
+                CHECK(mcp_dex_count(f.metrics, t, "ok") == 0.0);
+                // No success row: the requested row alone.
+                CHECK(dex_domain_rows(f.ts) == std::vector<std::string>{dex_requested(t)});
+                CHECK(f.ts.audit_log == std::vector<std::string>{dex_requested(t)});
+                CHECK(mcp_lease_returned(f));
+            }
+        }
+        SECTION(std::string(t.read) + ": device text carries no control or direction characters") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, "x\nerror|bad\x1b[0m \xe2\x80\xae" "text");
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["message"] == "device reported an error (device text): bad[0m text");
+        }
+        SECTION(std::string(t.read) + ": a degraded plugin status with no output is unavailable, an answer") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, "", {}, 0, /*plugin_result_status=constrained*/ 4);
+            f.start();
+            const auto p = live_payload(dex_call(f, t));
+            CHECK(p["status"] == "unavailable");
+            CHECK(p["plugin_result_status"] == "constrained");
+            CHECK(p["count"] == 0);
+            CHECK(mcp_dex_count(f.metrics, t, "ok") == 1.0);
+        }
+        SECTION(std::string(t.read) + ": a degraded plugin status over a wrong schema is still unreadable") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, "__schema__|foo|bar\n", {}, 0, 4);
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["message"] == "the device returned no usable live data");
+            CHECK(err["data"]["reason"] == "device_error");
+        }
+        for (const char* shaped : {"__schema__|foo|bar\n", "garbage with no schema line", ""}) {
+            SECTION(std::string(t.read) + ": unreadable output <" + shaped + ">") {
+                LiveMcpFixture f{db.dsn()};
+                f.put_row("live-cmd-1", "WS-1", 1, shaped);
+                f.start();
+                const auto err = live_error(dex_call(f, t));
+                CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+                CHECK(err["message"] == "the device returned no usable live data");
+                CHECK(err["data"]["reason"] == "device_error");
+                CHECK(err["data"]["retry_after_ms"].is_null());
+                CHECK(mcp_dex_count(f.metrics, t, "device_error") == 1.0);
+                // The success row is not written for an answer that is not one.
+                CHECK(f.ts.audit_log.back() == dex_requested(t));
+            }
+        }
+        SECTION(std::string(t.read) + ": a failed terminal row is device_failed") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 0, t.good, {}, 100);
+            f.put_row("live-cmd-1", "WS-1", 2, "", "plugin crashed", 101);
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["data"]["reason"] == "device_failed");
+            CHECK(err["message"].get<std::string>().find("plugin crashed") != std::string::npos);
+            CHECK(err["data"]["retry_after_ms"].is_null());
+            CHECK(mcp_dex_count(f.metrics, t, "device_failed") == 1.0);
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: truncated is true when the 1 MiB output cut "
+          "removed anything, and an answer cut to nothing is output_too_large",
+          "[pg][mcp][integration][live][perfread][truncation][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& t : dex_echo_tools()) {
+        SECTION(std::string(t.read) + ": the rows before the cut are served and flagged") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1,
+                      std::string(t.good) + "\n" + std::string(1'200'000, 'x'));
+            f.start();
+            const auto p = live_payload(dex_call(f, t));
+            CHECK(p["status"] == "ok");
+            CHECK(p["count"].get<std::size_t>() == t.row_count);
+            CHECK(p["truncated"] == true);
+            CHECK(f.ts.audit_details.back().find("truncated=true") != std::string::npos);
+        }
+        SECTION(std::string(t.read) + ": one line past the cap with no newline is cut to nothing and "
+                                      "is output_too_large, never a device with nothing to say") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, std::string(1'200'000, 'x'));
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["message"] == "device output too large");
+            CHECK(err["data"]["reason"] == "output_too_large");
+            CHECK(err["data"]["retry_after_ms"].is_null());
+            CHECK(mcp_dex_count(f.metrics, t, "output_too_large") == 1.0);
+            CHECK(mcp_dex_count(f.metrics, t, "device_error") == 0.0);
+        }
+        SECTION(std::string(t.read) + ": the same cut under a degraded plugin status is output_too_large, "
+                                      "not the unavailable an empty output reads as") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, std::string(1'200'000, 'x'), {}, 0,
+                      /*plugin_result_status=constrained*/ 4);
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["message"] == "device output too large");
+            CHECK(err["data"]["reason"] == "output_too_large");
+            CHECK(err["data"]["retry_after_ms"].is_null());
+            CHECK(mcp_dex_count(f.metrics, t, "output_too_large") == 1.0);
+            CHECK(mcp_dex_count(f.metrics, t, "device_error") == 0.0);
+            CHECK(mcp_dex_count(f.metrics, t, "ok") == 0.0);
+        }
+        SECTION(std::string(t.read) + ": a normal answer is not truncated") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            f.start();
+            CHECK(live_payload(dex_call(f, t))["truncated"] == false);
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: strict arguments (object, agent_id 1..256 and never "
+          "__all__, no other key); a refusal writes no row, sends nothing, takes no slot and is not counted",
+          "[mcp][integration][live][perfread][2146]") {
+    for (const auto& t : dex_echo_tools()) {
+        DYNAMIC_SECTION(t.read) {
+            yuzu::MetricsRegistry metrics;
+            yuzu::server::detail::StreamBudget budget{{.global_cap = 8}};
+            LiveDispatchProbe probe;
+            McpTestServer ts;
+            ts.metrics_for_test = &metrics;
+            ts.stream_budget_for_test = &budget;
+            ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                            const std::string&, const std::string&,
+                                            const std::string&) { return true; };
+            ts.start_with_dispatch(probe.fn(), "operator");
+
+            const std::string too_long(257, 'a');
+            const std::vector<std::string> bad = {
+                R"({})",
+                R"({"agent_id":""})",
+                R"({"agent_id":")" + too_long + R"("})",
+                R"({"agent_id":7})",
+                R"({"agent_id":null})",
+                R"({"agent_id":"__all__"})",
+                R"({"agent_id":"WS\n1"})",
+                R"({"agent_id":"WS-1","window":"7d"})",
+                R"({"agent_id":"WS-1","kind":"uptime"})",
+                R"({"agent_id":"WS-1","sql":"select 1"})",
+                R"({"agent_id":"WS-1","agent_ids":["a","b"]})",
+                R"({"agent_id":"WS-1","approval_id":"a-1"})",
+                R"("a string")",
+                R"([])",
+                R"(null)",
+            };
+            for (const auto& args : bad) {
+                INFO(args);
+                auto res = ts.call(dex_tool_req(t, args));
+                const auto err = live_error(res);
+                CHECK(err["code"] == yuzu::server::mcp::kInvalidParams);
+                REQUIRE(res);
+                CHECK(err["data"]["correlation_id"] == res->get_header_value("X-Correlation-Id"));
+                CHECK(err["data"]["retry_after_ms"].is_null());
+            }
+            auto none = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":")" +
+                                std::string(t.tool) + R"("}})");
+            CHECK(live_error(none)["code"] == yuzu::server::mcp::kInvalidParams);
+
+            CHECK(probe.calls == 0);
+            CHECK(ts.audit_log.empty());
+            CHECK(budget.active() == 0);
+            for (const char* o : {"internal", "bad_device_id", "bad_kind", "tier_refused"})
+                CHECK(mcp_dex_count(metrics, t, o) == 0.0);
+
+            // 256 bytes is the longest accepted id: it passes the argument floor and reaches the
+            // (unwired) substrate check, and 257 is refused as an argument.
+            const auto at_cap = live_error(ts.call(dex_tool_req(t, dex_args(std::string(256, 'a')))));
+            CHECK(at_cap["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(at_cap["code"] != yuzu::server::mcp::kInvalidParams);
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: a supervised or readonly token and read-only mode "
+          "are refused before any slot or domain row, counted under their own outcome",
+          "[mcp][integration][live][perfread][2146]") {
+    struct Mode {
+        const char* name;
+        const char* tier;
+        bool read_only;
+        const char* outcome;
+    };
+    for (const auto& t : dex_echo_tools()) {
+        for (const Mode m : {Mode{"supervised", "supervised", false, "approval_refused"},
+                             Mode{"readonly", "readonly", false, "tier_refused"},
+                             Mode{"--mcp-read-only", "operator", true, "read_only_refused"}}) {
+            DYNAMIC_SECTION(t.read << " " << m.name) {
+                yuzu::MetricsRegistry metrics;
+                // No room at all: a refusal that reached the lease would answer 429.
+                yuzu::server::detail::StreamBudget budget{{.global_cap = 0}};
+                LiveDispatchProbe probe;
+                McpTestServer ts;
+                ts.metrics_for_test = &metrics;
+                ts.stream_budget_for_test = &budget;
+                ts.read_only_mode_ = m.read_only;
+                ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                                const std::string&, const std::string&,
+                                                const std::string&) { return true; };
+                ts.start_with_dispatch(probe.fn(), m.tier);
+                auto res = ts.call(dex_tool_req(t, dex_args()));
+                CHECK(live_error(res)["code"] == yuzu::server::mcp::kTierDenied);
+                CHECK(probe.calls == 0);
+                CHECK(ts.audit_log ==
+                      std::vector<std::string>{std::string("mcp.") + t.tool + "|denied"});
+                CHECK(mcp_dex_count(metrics, t, m.outcome) == 1.0);
+                CHECK(budget.active() == 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: the two scoped gates are decided per device; a "
+          "withheld grant or an unwired gate sends nothing and writes nothing",
+          "[mcp][integration][live][perfread][scope][2146]") {
+    for (const auto& t : dex_echo_tools()) {
+        DYNAMIC_SECTION(t.read) {
+            LiveDispatchProbe probe;
+            std::vector<std::string> calls;
+            std::string deny;
+            {
+                McpTestServer ts;
+                ts.scoped_perm_fn_for_test = [&](const httplib::Request&, httplib::Response& res,
+                                                 const std::string& sec, const std::string& op,
+                                                 const std::string& agent) -> bool {
+                    calls.push_back(sec + ":" + op + ":" + agent);
+                    if (op == deny) {
+                        res.status = 403;
+                        res.set_content(R"({"error":"forbidden"})", "application/json");
+                        return false;
+                    }
+                    return true;
+                };
+                ts.start_with_dispatch(probe.fn(), "operator");
+                deny = "Read";
+                CHECK(ts.call(dex_tool_req(t, dex_args("WS-9")))->status == 403);
+                CHECK(calls == std::vector<std::string>{"GuaranteedState:Read:WS-9"});
+                calls.clear();
+                deny = "Execute";
+                CHECK(ts.call(dex_tool_req(t, dex_args("WS-9")))->status == 403);
+                CHECK(calls == std::vector<std::string>{"GuaranteedState:Read:WS-9",
+                                                        "Execution:Execute:WS-9"});
+                CHECK(probe.calls == 0);
+                CHECK(ts.audit_log.empty());
+            }
+            {
+                McpTestServer unwired; // scoped_perm_fn_for_test left empty: fail CLOSED
+                unwired.start_with_dispatch(probe.fn(), "operator");
+                auto res = unwired.call(dex_tool_req(t, dex_args()));
+                const auto err = live_error(res);
+                CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+                CHECK(err["message"].get<std::string>().find("scope gate not configured") !=
+                      std::string::npos);
+                CHECK(err["data"]["retry_after_ms"].is_null());
+                CHECK(probe.calls == 0);
+                CHECK(unwired.audit_log.empty());
+            }
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: an unwired substrate is a retryable internal "
+          "error up front, with no slot, no row and no dispatch",
+          "[pg][mcp][integration][live][perfread][forensics_tier][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& t : dex_echo_tools()) {
+        SECTION(std::string(t.read) + ": no response store, no dispatch") {
+            yuzu::MetricsRegistry metrics;
+            McpTestServer ts;
+            ts.metrics_for_test = &metrics;
+            ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                            const std::string&, const std::string&,
+                                            const std::string&) { return true; };
+            ts.start("operator");
+            const auto err = live_error(ts.call(dex_tool_req(t, dex_args())));
+            CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpProviderWarmupRetryMs);
+            CHECK(ts.audit_log.empty());
+            CHECK(mcp_dex_count(metrics, t, "not_configured") == 1.0);
+        }
+        SECTION(std::string(t.read) + ": an unwired Forensics plugin set") {
+            LiveMcpFixture f{db.dsn()};
+            f.ts.forensics_unwired_for_test = true;
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpProviderWarmupRetryMs);
+            CHECK(f.probe.calls == 0);
+            CHECK(f.ts.audit_log.empty());
+            CHECK(f.budget.active() == 0);
+            CHECK(mcp_dex_count(f.metrics, t, "not_configured") == 1.0);
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: a service-scoped token is refused with one "
+          "failure row, before the lease and the requested row, and the ceiling is never consulted",
+          "[pg][mcp][integration][live][perfread][scope][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& t : dex_echo_tools()) {
+        DYNAMIC_SECTION(t.read) {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            f.ts.mock_token_scope_service = "printers";
+            f.start();
+            auto res = dex_call(f, t);
+            const auto err = live_error(res);
+            CHECK(err["code"] == yuzu::server::mcp::kPermissionDenied);
+            CHECK(err["data"]["reason"] == "service_scoped_refused");
+            CHECK(err["data"]["retry_after_ms"].is_null());
+            CHECK(err["message"].get<std::string>().find("nothing was sent") != std::string::npos);
+            CHECK(f.probe.calls == 0);
+            // ONE failure row of the read's verb, and no `requested` row: nothing was asked of the
+            // device.
+            CHECK(dex_domain_rows(f.ts) == std::vector<std::string>{dex_failure(t)});
+            CHECK(f.ts.audit_details.back().find("service_scoped_refused") == 0);
+            CHECK(f.ts.audit_principals.back() == "test-user");
+            // The scoped gates ran first (a caller outside the device's scope is a plain 403), and
+            // the live service ceiling was never asked: these reads have no kind in its table.
+            CHECK(f.gate_calls == std::vector<std::string>{"GuaranteedState:Read:WS-1",
+                                                           "Execution:Execute:WS-1"});
+            CHECK(f.ceiling_calls.empty());
+            CHECK(mcp_lease_returned(f));
+            CHECK(mcp_dex_count(f.metrics, t, "gate_refused") == 1.0);
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: a service-scoped token is refused before the "
+          "lease even when the held-open budget has no room",
+          "[pg][mcp][integration][live][perfread][scope][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    using yuzu::server::detail::SseSurface;
+    using SB = yuzu::server::detail::StreamBudget;
+    for (const auto& t : dex_echo_tools()) {
+        DYNAMIC_SECTION(t.read) {
+            LiveMcpFixture f{db.dsn()};
+            f.ts.mock_token_scope_service = "printers";
+            f.start();
+            std::vector<SB::Lease> held;
+            for (const char* who : {"u1", "u2", "u3", "u4"}) {
+                auto l = f.budget.try_acquire(SseSurface::kLiveRead, who, 2);
+                REQUIRE(l.lease);
+                held.push_back(std::move(l.lease));
+            }
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["code"] == yuzu::server::mcp::kPermissionDenied); // not a 429 cap error
+            CHECK(err["data"]["reason"] == "service_scoped_refused");
+            CHECK(f.probe.calls == 0);
+            CHECK(mcp_dex_count(f.metrics, t, "gate_refused") == 1.0);
+            CHECK(mcp_dex_count(f.metrics, t, "over_budget_surface") == 0.0);
+            CHECK(f.budget.active() == held.size());
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: a non-admin caller is dispatched as itself, with "
+          "its own visible set, never as an administrator and never with the stamped approval ticket",
+          "[pg][mcp][integration][live][perfread][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& t : dex_echo_tools()) {
+        DYNAMIC_SECTION(t.read) {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            f.ts.caller_fn_for_test = [](const auth::Session& s) -> yuzu::server::DispatchCaller {
+                yuzu::server::DispatchCaller c;
+                c.principal = s.username;
+                c.principal_role = "operator";
+                c.principal_is_admin = false;
+                c.exec_visible = yuzu::server::authz::VisibleSet{std::unordered_set<std::string>{"WS-1"}};
+                c.approval_provenance = yuzu::server::ApprovalProvenance::Ticket; // must not survive
+                return c;
+            };
+            f.start();
+            const auto p = live_payload(dex_call(f, t));
+            CHECK(p["status"] == "ok");
+            CHECK(f.probe.calls == 1);
+            CHECK(f.probe.agent_ids == std::vector<std::string>{"WS-1"});
+            CHECK(f.probe.caller.principal == "test-user");
+            CHECK_FALSE(f.probe.caller.principal_is_admin);
+            CHECK(f.probe.caller.approval_provenance == yuzu::server::ApprovalProvenance::None);
+            REQUIRE(f.probe.caller.exec_visible.has_value());
+            CHECK(f.probe.caller.exec_visible->size() == 1);
+            CHECK(f.probe.caller.exec_visible->count("WS-1") == 1);
+        }
+        DYNAMIC_SECTION(t.read << " control: the administrator fixture keeps its unfiltered set") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            f.start();
+            (void)live_payload(dex_call(f, t));
+            CHECK(f.probe.caller.exec_visible == yuzu::server::authz::VisibleSet{});
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: the `requested` row is FAIL CLOSED (a failing or "
+          "throwing sink sends nothing and returns the slot); an unwired sink proceeds; a lost success "
+          "row is flagged",
+          "[pg][mcp][integration][live][perfread][audit][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& t : dex_echo_tools()) {
+        SECTION(std::string(t.read) + ": a sink that reports the row lost") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            f.ts.audit_fail_action_result_ = dex_requested(t);
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+            CHECK(err["message"].get<std::string>().find("audit subsystem unavailable") !=
+                  std::string::npos);
+            CHECK(f.probe.calls == 0);
+            CHECK(f.budget.active() == 0);
+            CHECK(mcp_dex_count(f.metrics, t, "audit_failed") == 1.0);
+        }
+        SECTION(std::string(t.read) + ": a sink that throws") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            f.ts.audit_throw_action_result_ = dex_requested(t);
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+            CHECK(f.probe.calls == 0);
+            CHECK(f.budget.active() == 0);
+            CHECK(mcp_dex_count(f.metrics, t, "audit_failed") == 1.0);
+        }
+        SECTION(std::string(t.read) + ": no audit sink wired (audit off) is not a persistence failure") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            f.ts.audit_unwired_for_test = true;
+            f.start();
+            const auto p = live_payload(dex_call(f, t));
+            CHECK(p["status"] == "ok");
+            CHECK(f.probe.calls == 1);
+            CHECK(f.ts.audit_log.empty());
+            CHECK_FALSE(p.contains("audit_persisted"));
+        }
+        SECTION(std::string(t.read) + ": a lost success row is flagged and the data is still served") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            f.ts.audit_fail_action_result_ = std::string("mcp.") + t.tool + "|success";
+            f.start();
+            const auto p = live_payload(dex_call(f, t));
+            CHECK(p["status"] == "ok");
+            CHECK(p["audit_persisted"] == false);
+            CHECK(f.probe.calls == 1);
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live (#7110): a permission or session withdrawn while the "
+          "`requested` row is written, or a gate that cannot be read, sends nothing and leaves exactly "
+          "two domain rows naming the original session",
+          "[pg][mcp][integration][live][perfread][audit][2146]") {
+    using yuzu::server::ScopedGateOutcome;
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* name;
+        ScopedGateOutcome refusal;
+        int code;
+        const char* token;
+        bool retryable;
+    };
+    const Case cases[] = {
+        {"definitive denial", ScopedGateOutcome::Denied, yuzu::server::mcp::kPermissionDenied,
+         "permission_revoked", false},
+        {"the gate could not evaluate", ScopedGateOutcome::Unavailable,
+         yuzu::server::mcp::kInternalError, "gate_unreadable", true},
+        {"an RBAC read failed", ScopedGateOutcome::RbacReadDegraded,
+         yuzu::server::mcp::kInternalError, "gate_unreadable", true},
+        {"the session lapsed", ScopedGateOutcome::Unauthenticated,
+         yuzu::server::mcp::kPermissionDenied, "caller_unresolved", false},
+    };
+    for (const auto& t : dex_echo_tools()) {
+        for (const auto& c : cases) {
+            DYNAMIC_SECTION(t.read << ": " << c.name) {
+                LiveMcpFixture f{db.dsn()};
+                f.put_row("live-cmd-1", "WS-1", 1, t.good);
+                wire_mg_session_writer(f.ts);
+                bool refuse = false;
+                f.ts.scoped_gate_fn_for_test = [&](const httplib::Request&, httplib::Response& res,
+                                                   const std::string&, const std::string&,
+                                                   const std::string&) -> ScopedGateOutcome {
+                    if (!refuse)
+                        return ScopedGateOutcome::Admitted;
+                    res.status = 403;
+                    return c.refusal;
+                };
+                f.ts.audit_succeeds_for_action_ = [&](const std::string& action) {
+                    if (action == t.verb)
+                        refuse = true;
+                    return true;
+                };
+                f.start();
+                auto res = dex_call(f, t);
+                CHECK(res->status == 200); // a handler-rendered envelope rides HTTP 200
+                const auto err = live_error(res);
+                CHECK(err["code"] == c.code);
+                CHECK(err["data"]["reason"] == c.token);
+                if (c.retryable)
+                    CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+                else
+                    CHECK(err["data"]["retry_after_ms"].is_null());
+                CHECK(f.probe.calls == 0);
+                CHECK(dex_domain_rows(f.ts) ==
+                      std::vector<std::string>{dex_requested(t), dex_failure(t)});
+                CHECK(f.ts.audit_details.back().find(c.token) == 0);
+                REQUIRE(f.ts.audit_principals.size() == f.ts.audit_log.size());
+                for (std::size_t i = 0; i < f.ts.audit_log.size(); ++i)
+                    if (f.ts.audit_log[i].starts_with("dex.device."))
+                        CHECK(f.ts.audit_principals[i] == "test-user");
+                CHECK(mcp_dex_count(f.metrics, t, c.token) == 1.0);
+                CHECK(mcp_lease_returned(f));
+            }
+        }
+        SECTION(std::string(t.read) + ": an unwired typed gate fails the re-decision closed") {
+            LiveMcpFixture f{db.dsn()};
+            f.wire_typed_gate = false;
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["data"]["reason"] == "gate_unreadable");
+            CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+            CHECK(f.probe.calls == 0);
+            CHECK(dex_domain_rows(f.ts) == std::vector<std::string>{dex_requested(t), dex_failure(t)});
+        }
+        SECTION(std::string(t.read) + ": a credential that resolves to a different principal is "
+                                      "caller_unresolved and is named as one token") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            wire_mg_session_writer(f.ts);
+            f.ts.audit_succeeds_for_action_ = [&](const std::string& action) {
+                if (action == t.verb)
+                    f.ts.mock_username = "evil\nx=y z";
+                return true;
+            };
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["data"]["reason"] == "caller_unresolved");
+            CHECK(f.probe.calls == 0);
+            const auto& detail = f.ts.audit_details.back();
+            CHECK(detail.find(" now=evil_x_y_z ") != std::string::npos);
+            CHECK(detail.find('\n') == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: a dispatch that reaches no agent is classified "
+          "with the cause as the reason, and a chokepoint refusal never reads as offline",
+          "[pg][mcp][integration][live][perfread][zeroreach][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    using yuzu::server::ConfinedDispatchOutcome;
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const int kPerm = yuzu::server::mcp::kPermissionDenied;
+    const int kInv = yuzu::server::mcp::kInvalidParams;
+    const int kInt = yuzu::server::mcp::kInternalError;
+    struct Row {
+        const char* label;
+        std::function<void(ConfinedDispatchOutcome&)> set;
+        const char* reason;
+        int code;
+        bool retryable;
+    };
+    const std::vector<Row> rows = {
+        {"offline", [](ConfinedDispatchOutcome&) {}, "no_agents_reached", kInt, true},
+        {"containment unreadable", [](auto& o) { o.containment_unreadable = true; },
+         "containment_unreadable", kInt, true},
+        {"quarantined", [](auto& o) { o.denied_quarantined_count = 1; }, "quarantined", kInv, false},
+        {"plugin not found", [](auto& o) { o.unknown_plugin_count = 1; }, "plugin_not_found", kInv,
+         false},
+        {"kill switched os", [](auto& o) { o.kill_switched_os_count = 1; }, "kill_switched_os", kPerm,
+         false},
+        {"no targets", [](auto& o) { o.intended_count = 0; }, "no_targets", kInv, false},
+    };
+    for (const auto& t : dex_echo_tools()) {
+        DYNAMIC_SECTION(t.read) {
+            LiveMcpFixture f{db.dsn()};
+            f.start();
+            for (const auto& row : rows) {
+                INFO(row.label);
+                f.ts.audit_log.clear();
+                f.ts.audit_details.clear();
+                f.probe.calls = 0;
+                f.probe.result = ConfinedDispatchOutcome{.sent = 0, .command_id = "live-cmd-z"};
+                row.set(f.probe.result);
+                const auto err = live_error(dex_call(f, t));
+                CHECK(err["code"] == row.code);
+                CHECK(err["data"]["reason"] == row.reason);
+                if (row.retryable)
+                    CHECK(err["data"]["retry_after_ms"] == 5000);
+                else
+                    CHECK(err["data"]["retry_after_ms"].is_null());
+                CHECK(f.probe.calls == 1);
+                CHECK(dex_domain_rows(f.ts) ==
+                      std::vector<std::string>{dex_requested(t), dex_failure(t)});
+                CHECK(f.ts.audit_details.back().find(std::string("reason=") + row.reason) !=
+                      std::string::npos);
+                CHECK(f.budget.active() == 0);
+            }
+            // A chokepoint refusal: the caller lacks the global Infrastructure:Read the query runs
+            // under. Read BEFORE the classifier, so a stale zero-reach signal does not win.
+            f.ts.audit_log.clear();
+            f.ts.audit_details.clear();
+            f.probe.result = ConfinedDispatchOutcome{.sent = 0, .command_id = "live-cmd-d"};
+            f.probe.result.denied = yuzu::server::detail::DispatchDenial{
+                Reason::Forbidden, "Infrastructure", yuzu::server::authz::Operation::Read};
+            f.probe.result.denied_quarantined_count = 1;
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["code"] == kPerm);
+            CHECK(err["data"]["reason"] == "forbidden");
+            CHECK(err["data"]["retry_after_ms"].is_null());
+            CHECK(err["message"].get<std::string>().find("Infrastructure:Read") != std::string::npos);
+            CHECK(f.ts.audit_details.back().find("dispatch_denied reason=forbidden") !=
+                  std::string::npos);
+            CHECK(mcp_dex_count(f.metrics, t, "dispatch_denied") == 1.0);
+            // A server-named pair the catalogue does not hold is a server fault, not the caller's.
+            f.probe.result.denied = yuzu::server::detail::DispatchDenial{
+                Reason::Unclassified, "Infrastructure", yuzu::server::authz::Operation::Read};
+            const auto fault = live_error(dex_call(f, t));
+            CHECK(fault["code"] == kInt);
+            CHECK(fault["data"]["remediation"].get<std::string>().find("server catalogue fault") !=
+                  std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: the held-open lease (per principal 2, surface 4, "
+          "global, draining) refuses with no row and no dispatch, and is returned on every exit",
+          "[pg][mcp][integration][live][perfread][lease][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    using yuzu::server::detail::SseSurface;
+    using SB = yuzu::server::detail::StreamBudget;
+    for (const auto& t : dex_echo_tools()) {
+        SECTION(std::string(t.read) + ": per-principal cap") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            f.start();
+            // The live reads hold the same lease: two of them fill this principal's share.
+            auto a = f.budget.try_acquire(SseSurface::kLiveRead, "test-user", 2);
+            auto b = f.budget.try_acquire(SseSurface::kLiveRead, "test-user", 2);
+            REQUIRE(a.lease);
+            REQUIRE(b.lease);
+            auto res = dex_call(f, t);
+            CHECK(res->status == 429);
+            CHECK(res->get_header_value("Retry-After") == "2");
+            const auto err = live_error(res);
+            CHECK(err["code"] == yuzu::server::mcp::kMcpStreamCap);
+            CHECK(err["data"]["reason"] == SB::kRejectPerPrincipal);
+            CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpLiveReadCapRetryMs);
+            CHECK(f.probe.calls == 0);
+            CHECK(f.ts.audit_log.empty());
+            CHECK(mcp_dex_count(f.metrics, t, "over_budget_principal") == 1.0);
+            CHECK(f.budget.active() == 2);
+        }
+        SECTION(std::string(t.read) + ": surface cap across principals") {
+            LiveMcpFixture f{db.dsn()};
+            f.start();
+            std::vector<SB::Lease> held;
+            for (const char* who : {"u1", "u2", "u3", "u4"}) {
+                auto l = f.budget.try_acquire(SseSurface::kLiveRead, who, 2);
+                REQUIRE(l.lease);
+                held.push_back(std::move(l.lease));
+            }
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["data"]["reason"] == SB::kRejectSurface);
+            CHECK(f.probe.calls == 0);
+            CHECK(f.ts.audit_log.empty());
+            CHECK(mcp_dex_count(f.metrics, t, "over_budget_surface") == 1.0);
+        }
+        SECTION(std::string(t.read) + ": draining refuses with 503 and no retry hint") {
+            LiveMcpFixture f{db.dsn()};
+            f.ts.draining_for_test = [] { return true; };
+            f.start();
+            auto res = dex_call(f, t);
+            CHECK(res->status == 503);
+            const auto err = live_error(res);
+            CHECK(err["code"] == yuzu::server::mcp::kMcpShuttingDown);
+            CHECK(err["data"]["reason"] == "shutting_down");
+            CHECK(err["data"]["retry_after_ms"].is_null());
+            CHECK(f.probe.calls == 0);
+            CHECK(f.ts.audit_log.empty());
+            CHECK(mcp_dex_count(f.metrics, t, "shutting_down") == 1.0);
+        }
+        SECTION(std::string(t.read) + ": returned on a throw from the dispatch, answered with no hint") {
+            LiveMcpFixture f{db.dsn()};
+            f.probe.on_dispatch = [] { throw std::runtime_error("dispatch blew up"); };
+            f.start();
+            const auto err = live_error(dex_call(f, t));
+            CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(err["data"]["reason"] == "exception");
+            CHECK(err["data"]["retry_after_ms"].is_null());
+            CHECK(f.budget.active() == 0);
+            CHECK(dex_domain_rows(f.ts) == std::vector<std::string>{dex_requested(t), dex_failure(t)});
+            CHECK(mcp_dex_count(f.metrics, t, "internal") == 1.0);
+        }
+        SECTION(std::string(t.read) + ": the gauge moves with the lease and returns to zero") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            double gauge_in_dispatch = -1.0;
+            f.probe.on_dispatch = [&] {
+                gauge_in_dispatch = f.metrics.gauge("yuzu_server_live_in_flight").value();
+            };
+            f.start();
+            (void)live_payload(dex_call(f, t));
+            CHECK(gauge_in_dispatch == 1.0);
+            CHECK(f.metrics.gauge("yuzu_server_live_in_flight").value() == 0.0);
+            CHECK(f.budget.active() == 0);
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: the poll reads the device's rows only (multi-row "
+          "join, a foreign agent's row is never read, incomplete, timeout, store degrade)",
+          "[pg][mcp][integration][live][perfread][poll][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& t : dex_echo_tools()) {
+        SECTION(std::string(t.read) + ": output streamed over several rows is joined in order") {
+            LiveMcpFixture f{db.dsn()};
+            const std::string whole = t.good;
+            const auto cut = whole.find('\n', whole.find('\n') + 1) + 1; // schema + first row
+            f.put_row("live-cmd-1", "WS-1", 0, whole.substr(0, cut), {}, 100);
+            f.put_row("live-cmd-1", "WS-1", 1, whole.substr(cut), {}, 101);
+            f.start();
+            const auto p = live_payload(dex_call(f, t));
+            CHECK(p["status"] == "ok");
+            CHECK(p["count"].get<std::size_t>() == t.row_count);
+        }
+        SECTION(std::string(t.read) + ": output with no terminal row is incomplete, partial output "
+                                      "discarded, retryable with the poll's own deadline") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-1", 0, t.good);
+            f.start();
+            const auto res = dex_call(f, t);
+            const auto err = live_error(res);
+            CHECK(err["data"]["reason"] == "incomplete");
+            CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kLiveReadIncompleteRetryMs);
+            CHECK(res->body.find("chrome.exe") == std::string::npos);
+            CHECK(mcp_dex_count(f.metrics, t, "incomplete") == 1.0);
+        }
+        SECTION(std::string(t.read) + ": a foreign agent's row under the same command id is never "
+                                      "read; the read times out") {
+            LiveMcpFixture f{db.dsn()};
+            f.put_row("live-cmd-1", "WS-2", 1, t.good);
+            f.start();
+            const auto res = dex_call(f, t);
+            const auto err = live_error(res);
+            CHECK(res->body.find("chrome.exe") == std::string::npos);
+            CHECK(err["data"]["reason"] == "timeout");
+            CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpLiveReadDeviceTimeoutRetryMs);
+            CHECK(mcp_dex_count(f.metrics, t, "timeout") == 1.0);
+        }
+        SECTION(std::string(t.read) + ": every read of the store degraded is a retryable store fault, "
+                                      "not the device's timeout") {
+            LiveMcpFixture f{db.dsn()};
+            f.start();
+            yuzu::test::SqlFault fault(f.pool,
+                                       "ALTER TABLE response_store.responses RENAME TO responses_gone",
+                                       "ALTER TABLE response_store.responses_gone RENAME TO responses");
+            fault.arm();
+            const auto err = live_error(dex_call(f, t));
+            fault.repair();
+            CHECK(err["data"]["reason"] == "store_degraded");
+            CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultShortRetryMs);
+            CHECK(mcp_dex_count(f.metrics, t, "store_degraded") == 1.0);
+        }
+        SECTION(std::string(t.read) + ": the budget closing abandons the read with shutting_down") {
+            LiveMcpFixture f{db.dsn()};
+            f.budget.begin_closing();
+            f.put_row("live-cmd-1", "WS-1", 1, t.good);
+            f.start();
+            const auto res = dex_call(f, t);
+            CHECK(res->status == 503);
+            const auto err = live_error(res);
+            CHECK(err["code"] == yuzu::server::mcp::kMcpShuttingDown);
+            CHECK(err["data"]["reason"] == "shutting_down");
+            CHECK(err["data"]["retry_after_ms"].is_null());
+            CHECK(f.probe.calls == 1);
+            CHECK(dex_domain_rows(f.ts) == std::vector<std::string>{dex_requested(t)});
+        }
+    }
+}
+
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: the served registration is a dispatch probe "
+          "(Additive, not idempotent), a bounded input and a typed output",
+          "[mcp][integration][live][perfread][2146]") {
+    McpTestServer ts;
+    ts.start("operator");
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    const auto tools = nlohmann::json::parse(res->body)["result"]["tools"];
+    for (const auto& t : dex_echo_tools()) {
+        DYNAMIC_SECTION(t.tool) {
+            const nlohmann::json* found = nullptr;
+            for (const auto& x : tools)
+                if (x["name"] == t.tool)
+                    found = &x;
+            REQUIRE(found != nullptr);
+            const auto& in = (*found)["inputSchema"];
+            CHECK(in["additionalProperties"] == false);
+            CHECK(in["required"] == nlohmann::json::array({"agent_id"}));
+            CHECK(in["properties"].size() == 1);
+            CHECK(in["properties"]["agent_id"]["maxLength"] == 256);
+            CHECK(in["properties"]["agent_id"]["minLength"] == 1);
+            CHECK_FALSE(in["properties"].contains("window"));
+            const auto& out = (*found)["outputSchema"];
+            CHECK(out["properties"]["read"]["enum"] == nlohmann::json::array({t.read}));
+            CHECK(out["properties"][t.array]["maxItems"] ==
+                  (std::string_view(t.read) == "perf" ? 200 : 100));
+            const auto& ann = (*found)["annotations"];
+            CHECK(ann["readOnlyHint"] == false);
+            CHECK(ann["destructiveHint"] == false);
+            CHECK(ann["idempotentHint"] == false);
+            CHECK(ann["openWorldHint"] == false);
+            const auto desc = (*found)["description"].get<std::string>();
+            CHECK(desc.find("Infrastructure:Read") != std::string::npos);
+            CHECK(desc.find("service_scoped_refused") != std::string::npos);
+            CHECK(desc.find("device_error") != std::string::npos);
+            CHECK(desc.find(t.verb) != std::string::npos);
+        }
     }
 }
