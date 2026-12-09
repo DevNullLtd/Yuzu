@@ -79,6 +79,8 @@
   "interaction.notify": "AdminOrApproval",
   "interaction.set_dnd": "AdminOrApproval",
   "interaction.survey": "AdminOrApproval",
+  "interaction.survey_cancel": "None",
+  "interaction.survey_result": "None",
   "ioc.check": "None",
   "msi_packages.list": "None",
   "msi_packages.product_codes": "None",

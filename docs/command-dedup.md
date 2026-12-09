@@ -161,6 +161,32 @@ this build and is tracked as a follow-up issue (#3664).
   refuse an id older than its own ring, needs a wire change and is not part of this change (tracked as #7204). No test
   observes a real agent at the production ring size.
 
+## A command that owns a stream
+
+An action that starts an answer-later stream (today `interaction.survey` sent with `answer_window_minutes`; see
+`docs/user-session-bridge.md`) answers with **handle rows** (`status|pending`, `stream_id`, `expires_at`, one `user|` per
+member) and then finishes, while the survey it created lives on in the agent's own store (`kv_store.db`, namespace
+`__bridge__`) and is read or withdrawn later by `survey_result` and `survey_cancel`. The claim decision above is unchanged
+(`should_claim`, `decide_after_claim`); three things are added for such a command.
+
+- **A crashed claim is resolved at start from the durable stream record.** The record is written in one `set()` before the
+  handle is answered, so a crash between that write and the claim's terminal outcome leaves a record and an in-flight
+  claim. At start the bridge walks the stored records and, for each one whose command id still holds an in-flight claim,
+  records the success terminal frame the command would have recorded (a first write wins, so a claim that is already
+  terminal is left alone) and counts `claim_resolved`. Without it that command id would answer `RUNNING` for ever
+  (the section above) and a redelivery could create a second survey.
+- **A failed recovery write is retried until it is stored.** On a store error the claim stays in the bridge's retry set and
+  is tried again on the backoff schedule (5, 15, 45, 135 and then every 300 s) and counted `store_failed`; a restart runs the
+  whole pass again.
+- **A duplicate delivery re-sends the handle rows.** The handle rows never reach the dedup store (the stored terminal frame
+  has no output), so when a duplicate of a stream-owning command is answered from the stored terminal, or finds an
+  in-flight claim on a record the bridge loaded at start (a claim a crash left behind), `agent.cpp` asks the bridge for the
+  stream's rows by command id and writes them in ONE output frame before the terminal answer. A duplicate that is in flight
+  for a stream made in this process is left to the original command, which is still answering. No second survey is
+  created.
+
+No answer ever reaches `command_dedup.db`; the stream's answers live only in the bridge's record.
+
 ## Related
 
 `docs/adr/2002-high-availability-architecture.md` (WS-0), `docs/ha-delivery-matrix.md` (WS-0 row),

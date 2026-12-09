@@ -214,11 +214,11 @@ process_test_() ->
       fun(S) -> {"a message to the channel it does not know is dropped; a call is {error, unsupported}",
                  fun() -> stray_messages(S) end} end,
       fun(S) -> {"a waiter is woken with the error when the connecting slot fails",
-                 {timeout, 30, fun() -> waiter_woken_when_connecting_slot_fails(S) end}} end,
+                 {timeout, 90, fun() -> waiter_woken_when_connecting_slot_fails(S) end}} end,
       fun(S) -> {"a waiter whose own timeout expires gets the last error and is not left registered",
                  {timeout, 30, fun() -> waiter_timeout_leaves_nothing_behind(S) end}} end,
       fun(S) -> {"a waiter that gave up is dropped, and one that did not is still answered",
-                 {timeout, 30, fun() -> expired_waiter_does_not_hide_a_live_one(S) end}} end,
+                 {timeout, 90, fun() -> expired_waiter_does_not_hide_a_live_one(S) end}} end,
       fun(S) -> {"await_up with every slot down (waiting out its backoff) is answered at once",
                  {timeout, 30, fun() -> await_up_with_every_slot_down(S) end}} end,
       fun(S) -> {"await_up with a connection up is answered with it",
@@ -392,27 +392,64 @@ stray_messages(#{name := Name}) ->
 %%% Callers that arrive while a connection is being opened
 %%%===================================================================
 
-%% A TLS endpoint whose server accepts and says nothing for 700 ms, then closes
-%% the connection: the slot is `connecting' for those 700 ms and then fails. The
-%% caller must be answered with the failure then, not when its own 4 s are up.
+%% A TLS endpoint whose server accepts and says nothing until the test closes
+%% the connection, so the test decides when the connecting slot fails. The slot
+%% fails only at its second loss: the first is redialled at once and the slot
+%% stays `connecting' (see failed/3), so the caller must still be waiting then.
+%% The caller must be answered with the failure when the second one comes, not
+%% when its own time is up.
+%%
+%% Nothing here races the clock: the caller's own deadline is 60 s after it
+%% asks, and the test takes its answer only within 30 s of that, so an answer
+%% that arrives at all came from the failure. An earlier version held each
+%% connection for a fixed 700 ms and required the answer within 3 s of a 4 s
+%% deadline; on a loaded CI runner the two held connection attempts took longer
+%% than that, and the test failed although the waiter had been woken with the
+%% failure.
 waiter_woken_when_connecting_slot_fails(#{name := Name} = S) ->
-    Port = start_raw_listener(S, 700),
-    start_tls(Name, Port, #{pool_size => 1, connect_timeout => 3000}),
+    Port = start_raw_listener(S, {gated, self()}),
+    %% The handshake timeout (the connect timeout) must not end a held
+    %% connection before the test closes it.
+    start_tls(Name, Port, #{pool_size => 1, connect_timeout => 60000}),
     ?assertEqual([], up_slots(Name)),
     ?assertEqual(no_connection_yet, last_error(Name)),
-    T0 = erlang:monotonic_time(millisecond),
-    Result = yuzu_grpc_client_channel:pick(Name, 4000),
-    Elapsed = erlang:monotonic_time(millisecond) - T0,
+    First = held_connection(),
+    Parent = self(),
+    Asked = erlang:monotonic_time(millisecond),
+    Caller = spawn_link(fun() ->
+                            Parent ! {picked, self(), yuzu_grpc_client_channel:pick(Name, 60000)}
+                        end),
+    ok = wait_for(fun() -> waiters(Name) =:= 1 end),
+    %% The first loss: the slot is redialled at once. The second connection is
+    %% opened by the same handler that handled the loss, so once it is held
+    %% that loss has been handled, and the caller is still registered.
+    release_connection(First),
+    Second = held_connection(),
+    ?assertEqual(1, waiters(Name)),
+    ?assertEqual(no_answer, receive {picked, Caller, Early} -> Early after 0 -> no_answer end),
+    %% The second loss: the slot is down, and the caller is answered with it.
+    release_connection(Second),
+    Result = receive {picked, Caller, R} -> R
+             after max(0, Asked + 30000 - erlang:monotonic_time(millisecond)) ->
+                 error(waiter_not_woken)
+             end,
     ?assertMatch({error, _}, Result),
     {error, Why} = Result,
+    ?assertNotEqual(timeout, Why),
     ?assertNotEqual(no_connection_yet, Why),
+    %% the next attempt (after the backoff) is held until the test closes it,
+    %% so nothing can replace the last error meanwhile
     ?assertEqual(last_error(Name), Why),
-    ?assert(Elapsed < 3000),
     ?assertEqual(0, waiters(Name)),
-    %% and a call is answered the same way
-    ok = wait_for(fun() -> last_error(Name) =/= no_connection_yet end),
-    ?assertMatch({error, _}, yuzu_grpc_client:unary(#{}, ?HEARTBEAT, #{session_id => <<"ok">>},
-                                                    def(), #{channel => Name, timeout => 5000})).
+    %% and a call is answered the same way: at once while the slot waits out
+    %% its backoff, or with the failure of the next attempt, closed here
+    Caller2 = spawn_link(fun() ->
+                             Parent ! {called, self(),
+                                       yuzu_grpc_client:unary(#{}, ?HEARTBEAT,
+                                                              #{session_id => <<"ok">>}, def(),
+                                                              #{channel => Name, timeout => 5000})}
+                         end),
+    ?assertMatch({error, _}, answer_releasing_connections(Caller2)).
 
 %% The server never answers the handshake, so the slot stays `connecting' until
 %% the connect timeout (1.5 s). A caller that gives up after 300 ms gets
@@ -464,28 +501,66 @@ await_up_with_a_connection_up(#{name := Name} = S) ->
     ?assertEqual({ok, Conn}, gen_server:call(Name, {await_up, 5000}, 5000)),
     ?assertEqual({ok, Conn}, yuzu_grpc_client_channel:pick(Name, 5000)).
 
-%% Two callers wait on one connecting slot (a server that holds the connection
-%% 700 ms and closes it): one gives up after 200 ms, the other waits 4 s. The
-%% first gets {error, timeout} and is never answered afterwards (no stray reply
-%% lands in its mailbox), the second is answered with the failure when it comes.
+%% Two callers wait on one connecting slot whose server holds each connection
+%% until the test closes it (the slot fails at its second loss, as in
+%% waiter_woken_when_connecting_slot_fails/1): one waits 60 s, the other gives
+%% up after 200 ms. The live one registers first, because registering drops
+%% only callers that have already given up; so when the slot fails, the channel
+%% holds a waiter whose deadline is past beside a live one. The quitter gets
+%% {error, timeout} and is never answered afterwards (no stray reply lands in
+%% its mailbox), the live one is answered with the failure.
+%%
+%% An earlier version held each connection 700 ms and gave the live caller 4 s:
+%% on a loaded host the two held attempts outlasted the 4 s, and the live caller
+%% got its own timeout. Here the live caller's answer is taken only within 30 s
+%% of its 60 s wait starting, so an answer that arrives at all came from the
+%% failure.
 expired_waiter_does_not_hide_a_live_one(#{name := Name} = S) ->
-    Port = start_raw_listener(S, 700),
-    start_tls(Name, Port, #{pool_size => 1, connect_timeout => 3000}),
+    Port = start_raw_listener(S, {gated, self()}),
+    %% The handshake timeout (the connect timeout) must not end a held
+    %% connection before the test closes it.
+    start_tls(Name, Port, #{pool_size => 1, connect_timeout => 60000}),
+    First = held_connection(),
     Parent = self(),
-    Quitter = spawn_link(fun() ->
-                             R = yuzu_grpc_client_channel:pick(Name, 200),
-                             Stray = receive M -> {stray, M} after 1200 -> none end,
-                             Parent ! {quitter, R, Stray}
-                         end),
+    Asked = erlang:monotonic_time(millisecond),
+    Live = spawn_link(fun() ->
+                          Parent ! {picked, self(), yuzu_grpc_client_channel:pick(Name, 60000)}
+                      end),
     ok = wait_for(fun() -> waiters(Name) =:= 1 end),
-    Result = yuzu_grpc_client_channel:pick(Name, 4000),
+    Quitter = spawn_link(fun() ->
+                             Answer = yuzu_grpc_client_channel:pick(Name, 200),
+                             Parent ! {quit, self(), Answer},
+                             %% `check' comes after the slot has failed and
+                             %% the live caller has been answered
+                             receive check -> ok end,
+                             Stray = receive M -> {stray, M} after 0 -> none end,
+                             Parent ! {quitter, self(), Stray}
+                         end),
+    QuitterResult = receive {quit, Quitter, QR} -> QR
+                    after 30000 -> error({quitter_silent, Quitter})
+                    end,
+    ?assertEqual({error, timeout}, QuitterResult),
+    %% Nothing has failed yet (the connection is held), so both are still
+    %% registered; wait until the quitter's deadline is past in the channel's
+    %% own terms (it set the deadline when it handled the call, which can be
+    %% after the quitter's own 200 ms ran out).
+    ?assertEqual(2, waiters(Name)),
+    ok = wait_for(fun() ->
+                      lists:min(waiter_deadlines(Name)) < erlang:monotonic_time(millisecond)
+                  end),
+    release_connection(First),
+    release_connection(held_connection()),
+    Result = receive {picked, Live, R} -> R
+             after max(0, Asked + 30000 - erlang:monotonic_time(millisecond)) ->
+                 error(live_waiter_not_answered)
+             end,
+    ?assertMatch({error, _}, Result),
     {error, Why} = Result,
     ?assertNotEqual(timeout, Why),
     ?assertNotEqual(no_connection_yet, Why),
-    receive {quitter, QuitterResult, Stray} ->
-            ?assertEqual({error, timeout}, QuitterResult),
-            ?assertEqual(none, Stray)
-    after 5000 -> error({quitter_silent, Quitter})
+    Quitter ! check,
+    receive {quitter, Quitter, Stray} -> ?assertEqual(none, Stray)
+    after 30000 -> error({quitter_silent, Quitter})
     end,
     ?assertEqual(0, waiters(Name)).
 
@@ -866,31 +941,76 @@ start_tls(Name, Port, Options) ->
     Pid.
 
 %% A TCP listener that is not a gRPC server: each connection is accepted, held
-%% for HoldMs milliseconds without a byte either way (`infinity': until the
-%% listener is gone), then closed. Kept in the fixture's table for cleanup.
-start_raw_listener(#{listeners := Tab}, HoldMs) ->
+%% without a byte either way, then closed. Hold is how long: HoldMs milliseconds,
+%% `infinity' (until the listener is gone), or `{gated, Controller}': the holder
+%% sends Controller {held, Holder} once it owns the socket and closes it when
+%% sent `release' (release_connection/1), or when the listener is gone. Kept in
+%% the fixture's table for cleanup.
+start_raw_listener(#{listeners := Tab}, Hold) ->
     {ok, Listen} = gen_tcp:listen(0, [binary, {ip, {127, 0, 0, 1}}, {active, false}, {reuseaddr, true}]),
     {ok, Port} = inet:port(Listen),
-    Acceptor = spawn(fun() -> raw_accept(Listen, HoldMs) end),
+    Acceptor = spawn(fun() -> raw_accept(Listen, Hold) end),
     ets:insert(Tab, {raw, Listen, Acceptor}),
     Port.
 
-raw_accept(Listen, HoldMs) ->
+raw_accept(Listen, Hold) ->
     Acceptor = self(),
     case gen_tcp:accept(Listen) of
         {ok, Socket} ->
             Holder = spawn(fun() ->
                                erlang:monitor(process, Acceptor),
-                               receive
-                                   {'DOWN', _, process, _, _} -> ok
-                               after HoldMs -> ok
-                               end,
+                               hold(Hold),
                                gen_tcp:close(Socket)
                            end),
             ok = gen_tcp:controlling_process(Socket, Holder),
-            raw_accept(Listen, HoldMs);
+            %% A gated holder reports the connection only once it owns the
+            %% socket: a release before the handover would have it close a
+            %% socket it does not own, and the handover then fail.
+            _ = case Hold of
+                    {gated, _} -> Holder ! owned;
+                    _          -> ok
+                end,
+            raw_accept(Listen, Hold);
         {error, _} ->
             ok
+    end.
+
+hold({gated, Controller}) ->
+    receive
+        owned ->
+            Controller ! {held, self()},
+            receive
+                release                    -> ok;
+                {'DOWN', _, process, _, _} -> ok
+            end;
+        {'DOWN', _, process, _, _} ->
+            ok
+    end;
+hold(HoldMs) ->
+    receive
+        {'DOWN', _, process, _, _} -> ok
+    after HoldMs -> ok
+    end.
+
+%% The next connection a `{gated, self()}' listener has accepted (and holds).
+held_connection() ->
+    receive {held, Holder} -> Holder
+    after 30000 -> error(no_connection_accepted)
+    end.
+
+release_connection(Holder) ->
+    Holder ! release,
+    ok.
+
+%% The answer Caller sends as {called, Caller, Result}, closing every connection
+%% a `{gated, self()}' listener holds meanwhile: the channel keeps redialling,
+%% and a held connection is a slot `connecting' that Caller may be waiting on.
+answer_releasing_connections(Caller) ->
+    receive
+        {called, Caller, Result} -> Result;
+        {held, Holder}           -> release_connection(Holder),
+                                    answer_releasing_connections(Caller)
+    after 30000 -> error({no_answer, Caller})
     end.
 
 %% An https endpoint whose CA file does not exist. A raw listening socket lets the
@@ -993,6 +1113,12 @@ slots(Name) ->
     State = sys:get_state(Name),
     st = element(1, State),
     element(4, State).
+
+%% The monotonic ms at which each registered waiter stops waiting (#st{waiters}).
+waiter_deadlines(Name) ->
+    State = sys:get_state(Name),
+    st = element(1, State),
+    [Deadline || {_From, Deadline} <- element(6, State)].
 
 slot_fails(Name, Id) ->
     Slot = maps:get(Id, slots(Name)),

@@ -23,9 +23,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cert_filter.hpp>
+#include <cert_openpgp.hpp>
+#include <cert_ssh.hpp>
 #include <cert_x509.hpp>
 
 #include "cert_corpus_fixtures.hpp"
+#include "cert_ssh_openpgp_fixtures.hpp"
 
 #include <algorithm>
 #include <set>
@@ -34,6 +37,7 @@
 
 namespace cert = yuzu::shared::cert;
 namespace corpus = yuzu::test::certcorpus;
+namespace ssh_fx = yuzu::test::ssh_openpgp_fixtures;
 
 namespace {
 
@@ -471,6 +475,27 @@ TEST_CASE("cert_rows: the key table is the closed set of keys a decode emits", "
     for (const std::string* hex : vectors)
         for (const auto& f : decode(*hex, 1767225600).fields)
             emitted.insert(f.key);
+    // the SSH decoder's keys come from the ssh-keygen fixtures
+    const auto ssh_blob = [](std::string_view line) {
+        const auto a = line.find(' ');
+        const auto b = line.find(' ', a + 1);
+        return *yuzu::shared::base64_decode(std::string(line.substr(a + 1, b == std::string_view::npos ? b : b - a - 1)));
+    };
+    for (const auto& c : ssh_fx::kSshCerts) {
+        const std::string blob = ssh_blob(c.line);
+        for (const auto& f : cert::decode_ssh({reinterpret_cast<const unsigned char*>(blob.data()), blob.size()}).fields)
+            emitted.insert(f.key);
+    }
+    // the OpenPGP decoder's keys come from the gpg fixtures
+    for (const auto* k : {&ssh_fx::kAlice, &ssh_fx::kBob, &ssh_fx::kCarol, &ssh_fx::kEveRevoked}) {
+        const auto split = cert::split_openpgp_keyring(k->binary, 4);
+        for (const auto& c : split.certs)
+            for (const auto& f : cert::decode_openpgp({reinterpret_cast<const unsigned char*>(c.bytes.data()), c.bytes.size()},
+                                                      [](std::span<const unsigned char> d) {
+                                                          return yuzu::certificates_x509::detail::digest_hex(EVP_sha1(), d);
+                                                      }).fields)
+                emitted.insert(f.key);
+    }
     for (const auto& key : emitted) {
         INFO("emitted key " << key);
         const cert::KeyInfo* info = cert::find_key(key);
@@ -886,4 +911,94 @@ TEST_CASE("cert_filter: a convenience filter and its predicate select the same o
     CHECK_FALSE(run(cert::expand_convenience(Given{{"key_present", "true"}}))); // no key association was read
     CHECK(run(cert::expand_convenience(Given{{"validity_over_days", "3000"}})));
     CHECK(run(cert::expand_convenience(Given{{"issuer", "Example RSA CA"}, {"subject", "leaf.example.com"}})));
+}
+
+TEST_CASE("cert_object: the kind names round-trip and the kind convenience accepts exactly them", "[cert_rows][cert_filter]") {
+    using Given = std::vector<std::pair<std::string, std::string>>;
+    CHECK(cert::kKindNames.size() == 4);
+    for (std::size_t i = 0; i < cert::kKindNames.size(); ++i) {
+        const auto k = cert::kind_from_name(cert::kKindNames[i]);
+        REQUIRE(k.has_value());
+        CHECK(cert::kind_name(*k) == cert::kKindNames[i]);
+        const auto q = cert::expand_convenience(Given{{"kind", std::string(cert::kKindNames[i])}});
+        CHECK(q.error.empty());
+    }
+    CHECK_FALSE(cert::kind_from_name("pgp").has_value());
+    CHECK_FALSE(cert::kind_from_name("X509").has_value()); // exact spelling; the convenience lower-cases first
+    CHECK(cert::expand_convenience(Given{{"kind", "pgp"}}).error == "bad_value");
+    CHECK(cert::expand_convenience(Given{{"kind", "SSH_KEY"}}).error.empty());
+}
+
+TEST_CASE("cert_filter: SSH principals and OpenPGP-style repeated values are matched by any value; typos are refused",
+          "[cert_filter]") {
+    const auto record = [](std::initializer_list<const char*> principals) {
+        cert::ObjectRecord rec;
+        rec.kind = cert::Kind::ssh_cert;
+        rec.id = std::string(64, 'a');
+        rec.decode = cert::DecodeStatus::ok;
+        for (const char* p : principals)
+            rec.fields.push_back({"ssh.principal", cert::FieldType::text, p, std::nullopt});
+        return rec;
+    };
+    const auto hit = [](const cert::ObjectRecord& rec, const std::string& where) {
+        const auto parsed = cert::parse_where(where);
+        REQUIRE(parsed.error.empty());
+        return cert::matches_all(parsed.predicates, rec, {}, cert::Occurrence{});
+    };
+    const auto alice_bob = record({"alice", "bob"});
+    const auto only_bob = record({"bob"});
+    CHECK(hit(alice_bob, "ssh.principal eq alice"));
+    CHECK_FALSE(hit(only_bob, "ssh.principal eq alice"));
+    CHECK(hit(alice_bob, "ssh.principal eq bob"));
+    CHECK(hit(only_bob, "ssh.principal contains ob"));
+    CHECK(cert::parse_where("ssh.principle eq alice").error == "unknown_key");
+    // OpenPGP user ids are matched by any value
+    cert::ObjectRecord pgp;
+    pgp.kind = cert::Kind::openpgp;
+    pgp.id = std::string(64, 'b');
+    pgp.decode = cert::DecodeStatus::ok;
+    pgp.fields = {{"openpgp.user_id", cert::FieldType::text, "Bob Example <bob@example.org>", std::nullopt},
+                  {"openpgp.user_id", cert::FieldType::text, "Bob Second <bob.second@example.org>", std::nullopt}};
+    CHECK(hit(pgp, "openpgp.user_id contains @example.org"));
+    CHECK(hit(pgp, "openpgp.user_id contains bob.second"));
+    CHECK_FALSE(hit(pgp, "openpgp.user_id contains alice"));
+    CHECK(hit(pgp, "kind eq openpgp"));
+    CHECK(cert::parse_where("openpgp.userid contains x").error == "unknown_key");
+    // a key read from a keybox is told from the same key read from a keyring by its container format
+    cert::Occurrence from_keybox;
+    from_keybox.props.push_back({"container.format", cert::FieldType::text, "gnupg_keybox", 12, false});
+    cert::Occurrence from_keyring;
+    from_keyring.props.push_back({"container.format", cert::FieldType::text, "openpgp", 7, false});
+    const auto hit_in = [](const cert::ObjectRecord& rec, const cert::Occurrence& occ, const std::string& where) {
+        const auto parsed = cert::parse_where(where);
+        REQUIRE(parsed.error.empty());
+        return cert::matches_all(parsed.predicates, rec, {}, occ);
+    };
+    CHECK(hit_in(pgp, from_keybox, "container.format eq gnupg_keybox"));
+    CHECK_FALSE(hit_in(pgp, from_keyring, "container.format eq gnupg_keybox"));
+    // an X.509-only predicate never matches an SSH object that decoded
+    cert::ObjectRecord key = record({});
+    key.kind = cert::Kind::ssh_key;
+    CHECK_FALSE(hit(key, "x509.sig_alg.name contains sha1"));
+    // the kind column says what the object is
+    CHECK(hit(alice_bob, "kind eq ssh_cert"));
+    CHECK_FALSE(hit(alice_bob, "kind eq ssh_key"));
+}
+
+TEST_CASE("cert_rows: the cert row of an SSH certificate has twelve columns and names its kind", "[cert_rows]") {
+    const auto& c = ssh_fx::kSshCerts[0];
+    const auto a = std::string_view(c.line).find(' ');
+    const auto b = std::string_view(c.line).find(' ', a + 1);
+    const std::string blob = *yuzu::shared::base64_decode(std::string(c.line.substr(a + 1, b - a - 1)));
+    const Bytes bytes(blob.begin(), blob.end());
+    const auto rec = cert::decode_ssh({bytes.data(), bytes.size()});
+    const auto w = write(rec, bytes, an_occurrence(), true);
+    const auto cert_row = std::ranges::find_if(w.rows, [](const auto& r) { return kind_of(r) == "cert"; });
+    REQUIRE(cert_row != w.rows.end());
+    CHECK(std::ranges::count(*cert_row, '|') == 11); // twelve columns: the row kind and eleven values
+    CHECK(cert_row->find("|ssh_cert|ok|") != std::string::npos);
+    CHECK(cert_row->find("|alice-laptop|") != std::string::npos);
+    // the comment of the key line is not in any row
+    for (const auto& row : w.rows)
+        CHECK(row.find("fixture@example.org") == std::string::npos);
 }

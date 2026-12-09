@@ -1530,6 +1530,10 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"interaction.input", "Show a text input dialog, return entered text"},
         {"interaction.survey", "Show a multi-question survey form, collect responses"},
         {"interaction.set_dnd", "Enable or disable Do Not Disturb mode"},
+        {"interaction.survey_result",
+         "Read the answers collected for a survey sent with an answer window, by stream id or by the survey's command id"},
+        {"interaction.survey_cancel",
+         "Withdraw a pending survey: close its forms and stop asking, keeping the answers already collected"},
         // asset_tags
         {"asset_tags.sync", "Push current structured tags from server; detect changes"},
         {"asset_tags.status", "Report locally cached tags and sync metadata"},

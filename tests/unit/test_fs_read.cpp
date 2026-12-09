@@ -424,6 +424,40 @@ TEST_CASE("fs_read: the creation time is carried by a stamp but is no part of it
     CHECK_FALSE(a.birth_s.has_value());
 }
 
+TEST_CASE("fs_read: the owner and the link count are information: stamps that differ only in them are equal and not a torn read",
+          "[fs_read]") {
+    const fr::FileStamp a{1, 2, 10, 100, 0, 100, 0};
+    CHECK_FALSE(a.owner.has_value());
+    CHECK_FALSE(a.links.has_value());
+    fr::FileStamp with_owner = a;
+    with_owner.owner = 1000;
+    fr::FileStamp with_links = a;
+    with_links.links = 2;
+    fr::FileStamp with_both = a;
+    with_both.owner = 0;
+    with_both.links = 1;
+    // equal whether or not either reports them, and whatever they say: a chown or a new link moves the change time,
+    // which is compared; the two values themselves are not a sign the content changed
+    CHECK(a == with_owner);
+    CHECK(a == with_links);
+    CHECK(a == with_both);
+    CHECK(with_owner == with_both);
+    CHECK_FALSE(with_links != with_both);
+    // every compared field still decides
+    for (const auto field : {&fr::FileStamp::dev, &fr::FileStamp::id, &fr::FileStamp::size}) {
+        fr::FileStamp moved = with_both;
+        moved.*field += 1;
+        CHECK(moved != with_both);
+    }
+    // the torn-read check does not see them, and the chunk hands them on
+    int n = 0;
+    const auto stamp = [&]() -> std::optional<fr::FileStamp> { return ++n == 1 ? a : with_both; };
+    const fr::Chunk c = fr::stamped_chunk(stamp, [] { return std::optional<std::string>("abcd"); }, 4);
+    CHECK(c.status == fr::ReadStatus::ok);
+    CHECK(c.stamp.owner == 0);
+    CHECK(c.stamp.links == 1);
+}
+
 TEST_CASE("fs_read: a stamp that changes between chunks, or differs from expect, ends failed/changed with no bytes",
           "[fs_read]") {
     FakeClock clock;
