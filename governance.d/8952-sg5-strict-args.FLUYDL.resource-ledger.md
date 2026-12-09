@@ -112,3 +112,14 @@ string literal (the `conflict` token added to a documented list), and three nume
 | comments in `mcp_server.cpp` (`get_device_live`) | comment text | no object |
 | `conflict` in the `management_group.update` OpenAPI text (`rest_api_v1.cpp`) | string literal content | static storage, as before; the segment stays under the 15,000-byte ceiling (both literal-segment gates pass) |
 | floors in `test_rest_mgmt_group_roles_floor.cpp` | integer constants in a Catch2 case | no object |
+
+## G8-ch-3 fix: REST Guardian rule success rows (the commit after 6c17be6e99)
+
+No fd, HANDLE, SOCKET, `FILE*`, SQLite object, OpenSSL object, BCrypt handle, allocated C string, mapped library,
+temp path, subprocess, thread, detached work, raw cast or manual cleanup.
+
+| Item | Kind | Ownership and lifetime |
+|---|---|---|
+| `audit_persisted` (`const bool`) in the create, update and delete handlers (`rest_api_v1.cpp`) | local value | holds the result of `detail::emit_behavioral_audit`, which sets one response header on the handler's own `res` |
+| `JObj created_body` / `updated_body` / `deleted_body` | local string builders | owned by the handler, consumed by `str()` into `res.set_content` before return |
+| `[g8ch3]` test (`test_rest_guaranteed_state.cpp`) | Catch2 case over the per-case harness and database | owned values; `audit_succeeds` is reset with the harness |

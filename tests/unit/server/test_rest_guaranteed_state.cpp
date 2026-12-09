@@ -12364,6 +12364,69 @@ TEST_CASE("REST dex/devices/{id}/live: with RBAC off a service-scoped token is r
     }
 }
 
+// ── G8-ch-3: a Guardian rule write whose success row cannot be stored is surfaced, not hidden ──
+//
+// The rule is stored (or changed, or removed) before its success row is written, so the answer
+// keeps its 2xx; what changes is that the response says the row is missing: the
+// `Sec-Audit-Failed: true` header and `audit_persisted:false` in the body (the MCP twin's shape).
+// With the row stored, neither appears.
+TEST_CASE("REST gs.rules: create, update and delete surface a success row that cannot be stored",
+          "[pg][rest][guaranteed_state][audit][g8ch3]") {
+    RestGsHarness h;
+
+    // Control: the audit store works, so no header and no body field.
+    {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules",
+                               RestGsHarness::make_rule_body("g8ch3-ok", "ok"));
+        REQUIRE(res);
+        CHECK(res->status == 201);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+        CHECK_FALSE(nlohmann::json::parse(res->body)["data"].contains("audit_persisted"));
+    }
+
+    h.audit_succeeds = false; // every audit write now reports "not stored"
+
+    {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules",
+                               RestGsHarness::make_rule_body("g8ch3-a", "a"));
+        REQUIRE(res);
+        CHECK(res->status == 201); // the rule exists: the answer is not turned into an error
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body["data"]["rule_id"] == "g8ch3-a");
+        CHECK(body["data"]["audit_persisted"] == false);
+        auto stored = h.store->get_rule("g8ch3-a");
+        REQUIRE(stored.has_value());
+        CHECK(stored->has_value());
+    }
+    {
+        auto res = h.sink.Put("/api/v1/guaranteed-state/rules/g8ch3-a",
+                              R"({"name": "a-renamed"})", "application/json");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body["data"]["updated"] == true);
+        CHECK(body["data"]["audit_persisted"] == false);
+        auto stored = h.store->get_rule("g8ch3-a");
+        REQUIRE(stored.has_value());
+        REQUIRE(stored->has_value());
+        CHECK((*stored)->name == "a-renamed");
+    }
+    {
+        auto res = h.sink.Delete("/api/v1/guaranteed-state/rules/g8ch3-a");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body["data"]["deleted"] == true);
+        CHECK(body["data"]["audit_persisted"] == false);
+        auto stored = h.store->get_rule("g8ch3-a");
+        REQUIRE(stored.has_value());
+        CHECK_FALSE(stored->has_value());
+    }
+}
+
 TEST_CASE("REST gs.rules: the create body-check, version and rule-id refusals name the rule by an id "
           "capped at 256 bytes",
           "[pg][rest][guaranteed_state][create][validation][sg5]") {
