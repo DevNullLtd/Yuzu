@@ -267,8 +267,8 @@ void poke_session_bridge() noexcept {
         bridge->poke();
 }
 
-#ifndef _WIN32
-// Windows defines its own in session_bridge_win.cpp.
+#if !defined(_WIN32) && !defined(__APPLE__)
+// Windows defines its own in session_bridge_win.cpp, macOS in session_bridge_mac.mm.
 std::unique_ptr<SessionBackend> make_platform_session_backend() { return nullptr; }
 #endif
 
