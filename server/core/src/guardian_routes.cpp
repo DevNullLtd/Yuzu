@@ -1509,20 +1509,23 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
         if (guardian_rule_error_is_store_fault(r.error())) {
             spdlog::warn("guaranteed_state.rule.create store failure: {}",
                          ::yuzu::log_key_token(r.error()));
-            audit_fn_(req, "guaranteed_state.rule.create", "failure", "GuaranteedState",
-                      row.rule_id, std::string(kGuardianTokenStoreError));
+            (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.rule.create",
+                                                "failure", "GuaranteedState", row.rule_id,
+                                                std::string(kGuardianTokenStoreError));
             return fail("The rule store is unavailable. Try again shortly.");
         }
         const bool conflict = is_conflict_error(r.error());
-        audit_fn_(req, "guaranteed_state.rule.create", conflict ? "failure" : "denied",
-                  "GuaranteedState", row.rule_id,
-                  conflict ? std::string(kGuardianTokenConflict) : r.error());
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, "guaranteed_state.rule.create", conflict ? "failure" : "denied",
+            "GuaranteedState", row.rule_id,
+            conflict ? std::string(kGuardianTokenConflict) : r.error());
         return fail("Create failed: " + std::string(strip_conflict_prefix(r.error())));
     }
 
-    audit_fn_(req, "guaranteed_state.rule.create", "success", "GuaranteedState", row.rule_id,
-              row.name + " (trigger=" + trigger + ", mode=" + row.enforcement_mode + ", action=" +
-                  action + ")");
+    (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.rule.create",
+                                        "success", "GuaranteedState", row.rule_id,
+                                        row.name + " (trigger=" + trigger + ", mode=" +
+                                            row.enforcement_mode + ", action=" + action + ")");
 
     // Success: a confirmation card in the modal, an out-of-band refresh of the
     // guards list, and a toast (the dashboard's HX-Trigger convention).
@@ -1624,8 +1627,9 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
         if (auto r = baseline_store_->set_members(id, member_ids); !r)
             return fail("Baseline created, but adding Guards failed: " + r.error());
 
-    audit_fn_(req, "guaranteed_state.baseline.create", "success", "GuaranteedState", id,
-              name + " (members=" + std::to_string(member_ids.size()) + ", draft)");
+    (void)detail::emit_behavioral_audit(
+        audit_fn_, req, res, "guaranteed_state.baseline.create", "success", "GuaranteedState", id,
+        name + " (members=" + std::to_string(member_ids.size()) + ", draft)");
 
     // Success: confirmation card in the modal + out-of-band refresh of the
     // baselines list + a toast (the dashboard's HX-Trigger convention).
@@ -1750,10 +1754,11 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     const std::string deploy = pushed >= 0 ? ("agents=" + std::to_string(pushed))
                                : degraded  ? "a store read degraded - fan-out deferred to reconcile"
                                            : "push not wired/failed";
-    audit_fn_(req, "guaranteed_state.baseline.deploy", degraded ? "degraded" : "success",
-              "GuaranteedState", baseline_id,
-              b->name + " deployed fleet-wide (" + deploy +
-                  ", members=" + std::to_string(baseline_store_->member_count(baseline_id)) + ")");
+    (void)detail::emit_behavioral_audit(
+        audit_fn_, req, res, "guaranteed_state.baseline.deploy", degraded ? "degraded" : "success",
+        "GuaranteedState", baseline_id,
+        b->name + " deployed fleet-wide (" + deploy +
+            ", members=" + std::to_string(baseline_store_->member_count(baseline_id)) + ")");
 
     if (degraded)
         res.set_header(
@@ -1834,8 +1839,9 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
         return fail("Saved name, but updating Guards failed: " + r.error());
 
     const bool deployed = b->lifecycle == kBaselineDeployed;
-    audit_fn_(req, "guaranteed_state.baseline.update", "success", "GuaranteedState", baseline_id,
-              name + " (members=" + std::to_string(member_ids.size()) + ")");
+    (void)detail::emit_behavioral_audit(
+        audit_fn_, req, res, "guaranteed_state.baseline.update", "success", "GuaranteedState",
+        baseline_id, name + " (members=" + std::to_string(member_ids.size()) + ")");
 
     // Member edits to a DEPLOYED baseline only reach agents on the next Re-deploy
     // (no generation bump here — the deferred Q-A behaviour). Nudge the operator.
@@ -1906,8 +1912,9 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
               : degraded    ? " (was deployed; a store read degraded - fan-out deferred to reconcile)"
               : not_pushed  ? " (was deployed; push not wired or failed; fleet not re-converged)"
                             : " (was deployed; reconciled agents=" + std::to_string(pushed) + ")");
-    audit_fn_(req, "guaranteed_state.baseline.delete", degraded ? "degraded" : "success",
-              "GuaranteedState", baseline_id, detail);
+    (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                        degraded ? "degraded" : "success", "GuaranteedState",
+                                        baseline_id, detail);
 
     // Close the modal (its subject is gone) and refresh both lists out-of-band.
     // No main-target content → htmx clears #guardian-modal-content; guardianModalClose

@@ -12427,6 +12427,60 @@ TEST_CASE("REST gs.rules: create, update and delete surface a success row that c
     }
 }
 
+// G8-ch-3 follow-up (G8 governance, 2026-12-09): the same helper now covers the `denied` and
+// `failure` rows of the three routes, update and delete have their own control, and a throwing
+// audit hook is answered like a lost row instead of escaping after the change was made.
+TEST_CASE("REST gs.rules: a refusal row, and a throwing audit hook, are surfaced like a lost row",
+          "[pg][rest][guaranteed_state][audit][g8ch3]") {
+    RestGsHarness h;
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules",
+                        RestGsHarness::make_rule_body("g8ch3-b", "b"))
+                ->status == 201);
+
+    // Controls for update and delete: the audit store works, so no header and no field.
+    {
+        auto res = h.sink.Put("/api/v1/guaranteed-state/rules/g8ch3-b", R"({"name": "b1"})",
+                              "application/json");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+        CHECK_FALSE(nlohmann::json::parse(res->body)["data"].contains("audit_persisted"));
+    }
+
+    h.audit_succeeds = false;
+    {
+        // A duplicate create is refused (409); its refusal row cannot be stored either.
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules",
+                               RestGsHarness::make_rule_body("g8ch3-b", "dup"));
+        REQUIRE(res);
+        CHECK(res->status == 409);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    {
+        // A delete of an absent rule is refused (404); the same holds for its refusal row.
+        auto res = h.sink.Delete("/api/v1/guaranteed-state/rules/g8ch3-absent");
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+
+    // A throwing audit hook: the change stands and is answered with the lost-row shape.
+    h.audit_succeeds = true;
+    h.audit_throws = true;
+    {
+        auto res = h.sink.Delete("/api/v1/guaranteed-state/rules/g8ch3-b");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body["data"]["deleted"] == true);
+        CHECK(body["data"]["audit_persisted"] == false);
+        auto stored = h.store->get_rule("g8ch3-b");
+        REQUIRE(stored.has_value());
+        CHECK_FALSE(stored->has_value());
+    }
+}
+
 TEST_CASE("REST gs.rules: the create body-check, version and rule-id refusals name the rule by an id "
           "capped at 256 bytes",
           "[pg][rest][guaranteed_state][create][validation][sg5]") {

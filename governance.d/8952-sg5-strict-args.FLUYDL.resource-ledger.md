@@ -123,3 +123,12 @@ temp path, subprocess, thread, detached work, raw cast or manual cleanup.
 | `audit_persisted` (`const bool`) in the create, update and delete handlers (`rest_api_v1.cpp`) | local value | holds the result of `detail::emit_behavioral_audit`, which sets one response header on the handler's own `res` |
 | `JObj created_body` / `updated_body` / `deleted_body` | local string builders | owned by the handler, consumed by `str()` into `res.set_content` before return |
 | `[g8ch3]` test (`test_rest_guaranteed_state.cpp`) | Catch2 case over the per-case harness and database | owned values; `audit_succeeds` is reset with the harness |
+
+## Scoped governance on 5a8a019a95: refusal and dashboard rows
+
+No new resource. The C++ change replaces 25 bare `audit_fn(...)` and `audit_fn_(...)` statements
+(18 REST rule create, update and delete refusal rows; 7 dashboard Guard create and baseline rows)
+with `(void)detail::emit_behavioral_audit(...)`, which holds nothing across the call and sets one
+response header on the handler's own `res` only on failure. No fd, thread, callback, allocation
+owner or cleanup path is added or changed. The OpenAPI edit is string text only; its literal
+segment stays under the MSVC literal cap.
