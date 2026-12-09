@@ -1951,6 +1951,21 @@ TEST_CASE("walk acceptance: the disk unit reads a file of each relatives extensi
     CHECK(std::ranges::none_of(a.rows, [&](const std::string& r) { return r.starts_with("bytes|" + csr_id + "|"); }));
 }
 
+TEST_CASE("walk acceptance: the disk unit reads a status-only OCSP response (a short-form DER length) by its name",
+          "[certificates_walk][acceptance][relatives]") {
+    const std::string status = as_string(rv::ocsp_status_only(3)); // `30 03 0a 01 03`
+    Rig rig;
+    rig.add("/r/pki/answer.ocsp", status);
+    rig.add("/r/pki/notes.txt", status); // the same bytes under a tier 2 name are no sniff hit: opened for the sniff only
+    cw::WalkCtx ctx;
+    const auto req = request_of();
+    const Answer a = run(walk_env(req, stages_over(rig, "/r", ctx)), req);
+    const std::string prefix =
+        "cert|" + sc::object_id({reinterpret_cast<const unsigned char*>(status.data()), status.size()}) + "|ocsp_response|";
+    CHECK(a.count("cert") == 1);
+    CHECK(std::ranges::any_of(a.rows, [&](const std::string& r) { return r.starts_with(prefix); }));
+}
+
 TEST_CASE("walk acceptance: a file reached by two stages is reported by each, as two occurrences of one certificate",
           "[certificates_walk][acceptance][stages]") {
     // ADR-3010 D12: the scan stage walks /r/s and the disk unit walks /r, which holds /r/s: the same file is read by both

@@ -341,6 +341,13 @@ inline void add_pem_relatives(const std::string& text, cd::ParsedFile& out) {
         else if (!tier2)
             cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
     };
+    // the DER of a relative that no decoder before it claimed: the object of the first decoder that accepts the bytes
+    const auto relative_der = [&] {
+        const auto kind = detail::first_accepting(bytes, detail::kRelativeKinds);
+        if (kind)
+            out.objects.push_back(ssh::detail::object_of(bytes, *kind, 0, std::nullopt, "der", false));
+        return kind.has_value();
+    };
     // a name the SSH grammars own is read by its grammar, never guessed from the bytes
     if (const auto grammar = ssh::ssh_grammar_of(lower_of(name)); grammar && *grammar != shc::SshGrammar::bare_keys)
         return ssh::parse_key_file(name, bytes, ssh::KeyFormat::ssh, false);
@@ -399,10 +406,8 @@ inline void add_pem_relatives(const std::string& text, cd::ParsedFile& out) {
             detail::set_format(*p12, "pkcs12");
             return std::move(*p12);
         }
-        if (const auto kind = detail::first_accepting(bytes, detail::kRelativeKinds)) {
-            out.objects.push_back(ssh::detail::object_of(bytes, *kind, 0, std::nullopt, "der", false));
+        if (relative_der())
             return out;
-        }
         unsupported();
         return out;
     }
@@ -460,6 +465,10 @@ inline void add_pem_relatives(const std::string& text, cd::ParsedFile& out) {
             return out;
         }
     }
+    // a file read by its name holds a relative whose DER has a short-form length (a status-only OCSP response is five
+    // bytes): the sniff never admits that framing, so no magic names it
+    if (!tier2 && relative_der())
+        return out;
     unsupported();
     return out;
 }

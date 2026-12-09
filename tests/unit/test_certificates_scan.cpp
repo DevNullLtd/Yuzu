@@ -4347,6 +4347,54 @@ TEST_CASE("scan relatives: a file named for a relative that no decoder accepts i
     CHECK(over.gaps[0].reason == "over_object_bound");
 }
 
+TEST_CASE("scan relatives: a status-only OCSP response (a short-form DER length) is read by its name, never by a sniff",
+          "[certificates_scan][relatives][short_form]") {
+    // OCSPResponseStatus other than successful and the unused value: the whole response is five bytes, `30 03 0a 01 <status>`
+    const unsigned char kStatuses[] = {1, 2, 3, 5, 6};
+    FakeTree tree;
+    for (const unsigned char status : kStatuses) {
+        INFO(static_cast<int>(status));
+        const std::string bytes = str_of(rv::ocsp_status_only(status));
+        REQUIRE(bytes.size() == 5);
+        // the control: the sniff stays narrow, so the same bytes under a tier 2 name are no hit
+        CHECK(scan::sniff_magic(bytes) == scan::Magic::none);
+        CHECK_FALSE(scan::sniff_hit(bytes));
+        std::string copy = bytes;
+        const cd::ParsedFile parsed = scan::parse_scan_file("answer.ocsp", copy);
+        REQUIRE(parsed.objects.size() == 1);
+        CHECK(parsed.objects[0].kind == sc::Kind::ocsp_response);
+        CHECK(format_of(parsed.objects[0]) == "der");
+        CHECK(parsed.gaps.empty());
+        tree.files["/r/status" + std::to_string(status) + ".ocsp"] = bytes;
+    }
+    // a scan root reads the five files and answers complete
+    const Slice slice = run_slice_rows(one_root(tree), request_with({}, cd::kScanSourceKinds));
+    REQUIRE(slice.exit_code == 0);
+    const auto coverage = coverage_of(slice);
+    REQUIRE(coverage.size() == 1);
+    CHECK(coverage[0].first == "complete");
+    for (const unsigned char status : kStatuses)
+        CHECK(has_row(slice, "cert|" + id_of(str_of(rv::ocsp_status_only(status))) + "|ocsp_response|ok|"));
+    // the same bytes under a tier 2 name are opened for the sniff and no further, and say nothing
+    FakeTree tier2;
+    tier2.files["/r/notes.txt"] = str_of(rv::ocsp_status_only(3));
+    const Walked w = scan_walk(tier2);
+    CHECK(tier2.reads["/r/notes.txt"] == 1);
+    CHECK(w.items.empty());
+    CHECK(w.gaps.empty());
+    // a short-form SEQUENCE that no decoder accepts under a relative's name stays a gap: the status 0 with no responseBytes
+    // and the unused status 4
+    for (const unsigned char status : {0, 4}) {
+        INFO(static_cast<int>(status));
+        std::string bad = str_of(rv::ocsp_status_only(status));
+        const cd::ParsedFile parsed = scan::parse_scan_file("answer.ocsp", bad);
+        CHECK(parsed.objects.empty());
+        REQUIRE(parsed.gaps.size() == 1);
+        CHECK(parsed.gaps[0].state == "partial");
+        CHECK(parsed.gaps[0].reason == "unreadable_file");
+    }
+}
+
 TEST_CASE("scan key directories: a relatives-extension file inside .ssh is not opened",
           "[certificates_scan][relatives][ssh][roots]") {
     const std::string pub = key_line_of("ed25519") + "\n";
