@@ -65,6 +65,9 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      is declared after the sniff read and before the first `stamp_refused(sniff.stamp)` refusal, and `WipeOnExit
      wipe_read{read.bytes}` after the whole read and before `stamp_refused(f.stamp)`. The buffers are locals of
      `process`, so no behavioural test can read them after the return: the order is pinned on the text.
+  8. no runtime socket (ADR-3010 container source): no file under the plugin source names `docker.sock`,
+     `containerd.sock`, `podman.sock`, `sockaddr_un` or `AF_UNIX`, in code or in a string. A container store is read from
+     its own metadata files (certificates_container_layers.hpp), never by asking a daemon.
 
   6. the keystore password (ADR-3011): `yuzu_ctx_get_secret(` appears exactly once under the plugin source, in
      certificates_plugin.cpp inside run_slice_action, and the C++ wrapper `get_secret(` nowhere; the identifier
@@ -245,6 +248,9 @@ KEY_FILE_LITERALS = {".p12", ".pfx", ".pkcs12", ".key", ".p8", ".jks", ".keystor
 # any other file, is still a finding (self_check holds both). Every other rule still applies inside it.
 REFUSAL_FILE = "protocols_legs.hpp"
 REFUSAL_FUNCTION = re.compile(r"\bnames_secret\s*\([^)]*\)\s*\{")
+# ADR-3010 container source: the stores are read from their own metadata files, so no source names a runtime socket or a
+# local socket of any kind.
+RUNTIME_SOCKET = re.compile(r"docker\.sock|containerd\.sock|podman\.sock|\bsockaddr_un\b|\bAF_UNIX\b")
 PKCS11_CALL = re.compile(r"\bC_(?:Login|Initialize|FindObjects\w*|GetAttributeValue|Sign\w*|Decrypt\w*|"
                          r"WrapKey|UnwrapKey|OpenSession)\b|\bdlopen\b|\bdlsym\b")
 
@@ -757,6 +763,9 @@ def findings(name: str, src: str) -> list[str]:
         out.append(f"{name}: names {m.group(0)} (no key, identity or password item, no keychain write)")
     for m in PKCS11_CALL.finditer(ident):
         out.append(f"{name}: names {m.group(0)} (no PKCS#11 module is loaded or called)")
+    for m in RUNTIME_SOCKET.finditer(code):
+        out.append(f"{name}: names {m.group(0)} (a container store is read from its own metadata files: no runtime "
+                   "socket is named or opened)")
     refusal = _function_span(code, REFUSAL_FUNCTION) if name == REFUSAL_FILE else None
     for m in LITERAL.finditer(code):
         text = m.group(1)
@@ -1418,6 +1427,21 @@ def self_check() -> list[str]:
                           ("certificates_scan.hpp", 'auto n = "key4.db";')):
         if not findings(bad_file, bad):
             errs.append(f"self-check: did not flag {bad!r} in {bad_file}")
+    # no runtime socket: each spelling is named wherever it sits, in a path literal or in code, in the plugin's files; a
+    # comment that mentions one, the store's own directory and the store sources' ids are not
+    for token, bad in (("docker.sock", 'const char* s = "/var/run/docker.sock";'),
+                       ("containerd.sock", 'const char* s = "/run/containerd/containerd.sock";'),
+                       ("podman.sock", 'const char* s = "/run/podman/" "podman.sock";'),
+                       ("sockaddr_un", "struct sockaddr_un addr{};"),
+                       ("AF_UNIX", "int fd = socket(AF_UNIX, SOCK_STREAM, 0);")):
+        for bad_file in ("certificates_scan.hpp", "certificates_container_layers.hpp", "certificates_scan_linux.cpp"):
+            if not any(token in f for f in findings(bad_file, bad)):
+                errs.append(f"self-check: did not name the runtime socket {token!r} in {bad!r} in {bad_file}")
+    for good in ("// the daemon's docker.sock is never opened\n", "/* AF_UNIX sockaddr_un */ int x = 0;\n",
+                 'const char* root = "/var/lib/docker";\n', 'auto id = "scan:container_layers:docker_overlay2";\n',
+                 'const char* s = "/var/lib/containers/storage";\n'):
+        if findings("certificates_scan.hpp", good):
+            errs.append(f"self-check: flagged a spelling that is no runtime socket: {good!r}: {findings('certificates_scan.hpp', good)}")
     # the refusal predicate of the protocols report: the key-file literals are allowed inside names_secret() of
     # protocols_legs.hpp and nowhere else (positive controls: still flagged outside it, in another file, and
     # for every other rule inside it)
