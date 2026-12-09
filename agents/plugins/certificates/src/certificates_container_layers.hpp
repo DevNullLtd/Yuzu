@@ -20,12 +20,14 @@
 // characters (is_id), so `..`, a separator or any other character in a metadata value yields no root and a partial
 // answer. Names (image tags) are copied only when short and free of control characters.
 //
-// COVERAGE. A store root that is absent is complete with no roots; a permission refusal is inaccessible
-// (permission_denied) and carries no root; metadata that does not parse, holds a malformed entry, a member of the
-// wrong type or names an unreadable layer is partial (format_unsupported); a read that failed is partial
-// (read_failed); a refused owner or link count is partial (owner_or_link_refused) when it is metadata and inaccessible
-// when it is the store root or the layer directory; a bound reached is partial (walk_budget). When several reasons
-// apply, walk_budget wins (the dropped roots are the larger gap) and otherwise the first one noted stays.
+// COVERAGE. A store root that is absent is complete with reason `absent` and no roots. A permission refusal on the
+// store root is inaccessible (permission_denied) with no root; on anything below it the store is partial
+// (permission_denied) and the roots resolved from the rest are kept. Metadata that does not parse, holds a malformed
+// entry, a member of the wrong type or names an unreadable layer is partial (format_unsupported); a read that failed
+// is partial (read_failed); a refused owner or link count is partial (owner_or_link_refused) when it is metadata and
+// inaccessible when it is the store root or the layer directory; a bound reached is partial (walk_budget). When
+// several reasons apply, `state` and `reason` hold the first one met and `more` holds every further pair, each once,
+// so the wiring can report each as a gap.
 //
 // OWNERSHIP. Owned by uid 0, an unknown owner counting as a refusal: the store root, every metadata directory this
 // header lists, every metadata file it reads (which must also have exactly one link) and the directory that holds the
@@ -311,7 +313,7 @@ public:
             return finish();
         const ListDir probe = fs_.list_dir(root_, kListCap);
         if (probe.state == ReadState::absent)
-            return answer("complete", "");
+            return answer("complete", "absent");
         if (probe.state == ReadState::permission_denied)
             return answer("inaccessible", "permission_denied");
         if (probe.state != ReadState::ok)
@@ -319,15 +321,13 @@ public:
         if (!root_owned(probe.owner))
             return answer("inaccessible", "owner_or_link_refused");
         if (probe.truncated)
-            over_ = true;
+            note("walk_budget");
         if (const auto closed = layer_dir_gate())
             return *closed;
         if (kind == StoreKind::docker_overlay2)
             docker();
         else
             containers_storage();
-        if (denied_ && !interrupted_)
-            return answer("inaccessible", "permission_denied");
         return finish();
     }
 
@@ -347,7 +347,7 @@ private:
         if (!root_owned(dir.owner))
             return answer("inaccessible", "owner_or_link_refused");
         if (dir.truncated)
-            over_ = true;
+            note("walk_budget");
         return std::nullopt;
     }
 
@@ -363,7 +363,7 @@ private:
             return false;
         }
         if (calls_ >= kMaxStoreMetaCalls || bytes_ + room > kMaxStoreMetaBytes) {
-            over_ = true;
+            note("walk_budget");
             spent_ = true;
             return false;
         }
@@ -371,13 +371,13 @@ private:
         return true;
     }
 
-    /// A refusal, a stop or a spent bound: nothing more is read.
-    [[nodiscard]] bool ended() const noexcept { return denied_ || interrupted_ || spent_; }
+    /// A stop or a spent bound: nothing more is read.
+    [[nodiscard]] bool ended() const noexcept { return interrupted_ || spent_; }
 
-    /// The first reason noted stays; finish() lets walk_budget outrank it.
+    /// A gap: the store is partial for this reason. Each reason is kept once, in the order it was met.
     void note(std::string_view reason) {
-        if (reason_.empty())
-            reason_ = reason;
+        if (std::find(reasons_.begin(), reasons_.end(), reason) == reasons_.end())
+            reasons_.emplace_back(reason);
     }
 
     [[nodiscard]] std::string path_of(std::string_view rel) const { return root_ + "/" + std::string{rel}; }
@@ -399,7 +399,7 @@ private:
         case ReadState::ok:
             bytes_ += rs.bytes.size();
             if (rs.bytes.size() > kMaxReadBytes) { // a boundary past its own cap: the file is dropped unread
-                over_ = true;
+                note("walk_budget");
                 return Got::unusable;
             }
             if (!root_owned(rs.owner) || !single_link(rs.links)) {
@@ -412,7 +412,7 @@ private:
             if (!absent_ok)
                 note("format_unsupported");
             return Got::absent;
-        case ReadState::permission_denied: denied_ = true; return Got::unusable;
+        case ReadState::permission_denied: note("permission_denied"); return Got::unusable;
         case ReadState::failed: note("read_failed"); return Got::unusable;
         }
         return Got::unusable;
@@ -455,14 +455,14 @@ private:
                 return std::nullopt;
             }
             if (ld.truncated) // names beyond the cap are not seen
-                over_ = true;
+                note("walk_budget");
             std::sort(ld.names.begin(), ld.names.end());
             return std::move(ld.names);
         case ReadState::absent:
             if (!absent_ok)
                 note("format_unsupported");
             return std::nullopt;
-        case ReadState::permission_denied: denied_ = true; return std::nullopt;
+        case ReadState::permission_denied: note("permission_denied"); return std::nullopt;
         case ReadState::failed: note("read_failed"); return std::nullopt;
         }
         return std::nullopt;
@@ -474,7 +474,7 @@ private:
         if (const auto it = acc_.find(root_id); it != acc_.end())
             return &it->second;
         if (acc_.size() >= kMaxLayersPerStore) {
-            over_ = true;
+            note("walk_budget");
             const auto highest = std::prev(acc_.end());
             if (root_id > highest->first)
                 return nullptr;
@@ -526,8 +526,14 @@ private:
             }
             out.roots.push_back(std::move(r));
         }
-        out.state = (over_ || !reason_.empty()) ? "partial" : "complete";
-        out.reason = over_ ? "walk_budget" : reason_;
+        if (reasons_.empty()) {
+            out.state = "complete";
+            return out;
+        }
+        out.state = "partial"; // the first reason met is the answer's; each further one is a pair of its own
+        out.reason = reasons_.front();
+        for (std::size_t i = 1; i < reasons_.size(); ++i)
+            out.more.emplace_back("partial", reasons_[i]);
         return out;
     }
 
@@ -725,12 +731,10 @@ private:
     std::string store_;
     std::string layer_dir_;
     std::map<std::string, Acc> acc_;
-    std::string reason_;
+    std::vector<std::string> reasons_; ///< the partial reasons met, each once, in order
     std::size_t calls_{};
     std::size_t bytes_{};
-    bool over_{};     ///< a bound was reached: calls, bytes, a cut listing, or more roots than kMaxLayersPerStore
     bool spent_{};    ///< the calls or the bytes are used up: nothing more is read
-    bool denied_{};
     bool interrupted_{};
 };
 

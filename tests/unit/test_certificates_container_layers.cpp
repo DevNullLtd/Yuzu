@@ -28,7 +28,8 @@
  *    would accept, so a refused file that is parsed shows as format_unsupported.
  *  - [stop]: asking `stop` after a call instead of before it, or ending the walk without the interrupted flag, or
  *    returning the roots met so far, fails the cancellation case.
- *  - [coverage]: the three coverage mappings and the depth check fail their cases; accepting an image
+ *  - [coverage]: the coverage mappings (an absent store, a refusal on the store root and below it, a first reason in
+ *    state/reason with each further one in `more`) and the depth check fail their cases; accepting an image
  *    configuration whose shape is not object/rootfs object/diff_ids array of strings, or a layer whose parent is
  *    present and not a string, fails the shape cases.
  */
@@ -54,6 +55,8 @@
 namespace cl = yuzu::certificates_layers;
 
 namespace {
+
+using Pairs = std::vector<std::pair<std::string, std::string>>;
 
 constexpr const char* kDocker = "/var/lib/docker";
 constexpr const char* kStorage = "/var/lib/containers/storage";
@@ -374,13 +377,23 @@ TEST_CASE("containers_storage: the parent chain of an image and a container laye
     CHECK(same_roots(out, cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage)));
 }
 
-TEST_CASE("containers_storage: a parent cycle ends and is a gap [storage]", "[certificates][container_layers]") {
+TEST_CASE("containers_storage: a parent cycle ends the chain as partial|format_unsupported [storage]", "[certificates][container_layers]") {
     FakeFs f = storage_fixture();
     f.file(std::string{kStorage} + "/overlay-layers/layers.json", storage_layers(/*bottom_parent=*/kStoreTop));
     const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
     CHECK(out.state == "partial");
     CHECK(out.reason == "format_unsupported");
     CHECK(by_layer(out, kStoreTop) != nullptr);
+    CHECK(f.calls() == 5); // the cycle costs no call: root, layer directory, the three metadata files
+
+    // a parent that names no entry ends the chain the same way
+    FakeFs missing = storage_fixture();
+    missing.file(std::string{kStorage} + "/overlay-layers/layers.json", storage_layers(/*bottom_parent=*/hex64(0x99)));
+    const auto none = cl::resolve_layers(missing.fs(), kStorage, cl::StoreKind::containers_storage);
+    CHECK(none.state == "partial");
+    CHECK(none.reason == "format_unsupported");
+    CHECK(by_layer(none, kStoreTop) != nullptr);
+    CHECK(missing.calls() == 5);
 }
 
 TEST_CASE("stop is asked before every call; true ends the resolve with no roots [stop]",
@@ -637,7 +650,8 @@ TEST_CASE("a listing that is cut at the cap is partial|walk_budget [bound]", "[c
     f.dir(std::string{kDocker} + "/image/overlay2/layerdb/sha256", chains);
     const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
     CHECK(out.state == "partial");
-    CHECK(has_reason(out, "walk_budget"));
+    CHECK(out.reason == "walk_budget"); // met when the listing came back, before the junk names were read
+    CHECK(out.more == Pairs{{"partial", "format_unsupported"}}); // 4,093 junk names are one pair, not 4,093
     CHECK(out.roots.size() == 4); // what was listed is still resolved
     REQUIRE_FALSE(f.caps.empty());
     for (const auto cap : f.caps)
@@ -680,19 +694,30 @@ TEST_CASE("a store root or layer directory listing cut at the cap is partial|wal
     }
 }
 
-TEST_CASE("walk_budget outranks a reason noted earlier [bound]", "[certificates][container_layers]") {
+TEST_CASE("state and reason hold the first reason met and more every further pair [coverage]",
+          "[certificates][container_layers]") {
     FakeFs f = docker_many(1'025);
-    f.file(std::string{kDocker} + "/image/overlay2/repositories.json", "not json"); // format_unsupported, noted first
+    f.file(std::string{kDocker} + "/image/overlay2/repositories.json", "not json"); // format_unsupported is met first
     const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
     CHECK(out.state == "partial");
-    CHECK(out.reason == "walk_budget");
+    CHECK(out.reason == "format_unsupported");
+    CHECK(out.more == Pairs{{"partial", "walk_budget"}}); // met after it, when the 1,025th root arrives
     CHECK(out.roots.size() == 1'024);
 
-    FakeFs few = docker_many(3); // under the bound the earlier reason stands
+    FakeFs few = docker_many(3); // one reason, nothing further
     few.file(std::string{kDocker} + "/image/overlay2/repositories.json", "not json");
     const auto small = cl::resolve_layers(few.fs(), kDocker, cl::StoreKind::docker_overlay2);
     CHECK(small.state == "partial");
     CHECK(small.reason == "format_unsupported");
+    CHECK(small.more.empty());
+
+    FakeFs s = storage_fixture(); // two different reasons from two files
+    s.file(std::string{kStorage} + "/overlay-images/images.json", "not json");
+    s.read_state[std::string{kStorage} + "/overlay-containers/containers.json"] = cl::ReadState::failed;
+    const auto two = cl::resolve_layers(s.fs(), kStorage, cl::StoreKind::containers_storage);
+    CHECK(two.state == "partial");
+    CHECK(two.reason == "format_unsupported");
+    CHECK(two.more == Pairs{{"partial", "read_failed"}});
 }
 
 TEST_CASE("an id that is not 64 lowercase hex yields no root [path]", "[certificates][container_layers]") {
@@ -1063,7 +1088,8 @@ TEST_CASE("coverage: absent store, refusal, malformed and too deep metadata [cov
         for (const auto kind : {cl::StoreKind::docker_overlay2, cl::StoreKind::containers_storage}) {
             const auto out = cl::resolve_layers(f.fs(), kDocker, kind);
             CHECK(out.state == "complete");
-            CHECK(out.reason.empty());
+            CHECK(out.reason == "absent");
+            CHECK(out.more.empty());
             CHECK(out.roots.empty());
         }
     }
@@ -1075,14 +1101,52 @@ TEST_CASE("coverage: absent store, refusal, malformed and too deep metadata [cov
         CHECK(out.reason == "permission_denied");
         CHECK(out.roots.empty());
     }
-    SECTION("a refusal on a metadata file is inaccessible and carries no root") {
-        FakeFs f = docker_fixture();
-        f.read_state[std::string{kDocker} + "/image/overlay2/layerdb/mounts/" + kContainer + "/mount-id"] =
-            cl::ReadState::permission_denied;
+    SECTION("a refusal below the store root is partial|permission_denied and the other roots are kept") {
+        const std::string base = std::string{kDocker} + "/image/overlay2";
+
+        FakeFs f = docker_fixture(); // the container's mount-id: its layer is the one that goes missing
+        f.read_state[base + "/layerdb/mounts/" + kContainer + "/mount-id"] = cl::ReadState::permission_denied;
         const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
-        CHECK(out.state == "inaccessible");
+        CHECK(out.state == "partial");
         CHECK(out.reason == "permission_denied");
-        CHECK(out.roots.empty());
+        CHECK(out.more.empty());
+        CHECK(keys_of(out) == std::vector<std::string>{kCacheBase, kCacheA, kCacheB});
+
+        FakeFs image = docker_fixture(); // image A's configuration: the layer only A lists goes missing
+        image.read_state[base + "/imagedb/content/sha256/" + kImgA] = cl::ReadState::permission_denied;
+        const auto no_a = cl::resolve_layers(image.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(no_a.state == "partial");
+        CHECK(no_a.reason == "permission_denied");
+        CHECK(keys_of(no_a) == std::vector<std::string>{kCacheBase, kCacheB, kMount});
+
+        FakeFs mounts = docker_fixture(); // a metadata listing
+        mounts.list_state[base + "/layerdb/mounts"] = cl::ReadState::permission_denied;
+        const auto no_mounts = cl::resolve_layers(mounts.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(no_mounts.state == "partial");
+        CHECK(no_mounts.reason == "permission_denied");
+        CHECK(keys_of(no_mounts) == std::vector<std::string>{kCacheBase, kCacheA, kCacheB});
+
+        FakeFs dir = docker_fixture(); // the layer directory: no root is returned without its owner
+        dir.list_state[std::string{kDocker} + "/overlay2"] = cl::ReadState::permission_denied;
+        const auto no_dir = cl::resolve_layers(dir.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(no_dir.state == "partial");
+        CHECK(no_dir.reason == "permission_denied");
+        CHECK(no_dir.roots.empty());
+
+        FakeFs s = storage_fixture(); // layers.json: nothing can be resolved without it
+        s.read_state[std::string{kStorage} + "/overlay-layers/layers.json"] = cl::ReadState::permission_denied;
+        const auto no_layers = cl::resolve_layers(s.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(no_layers.state == "partial");
+        CHECK(no_layers.reason == "permission_denied");
+        CHECK(no_layers.more.empty());
+        CHECK(no_layers.roots.empty());
+
+        FakeFs c = storage_fixture(); // containers.json: the image layers are kept
+        c.read_state[std::string{kStorage} + "/overlay-containers/containers.json"] = cl::ReadState::permission_denied;
+        const auto no_ctrs = cl::resolve_layers(c.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(no_ctrs.state == "partial");
+        CHECK(no_ctrs.reason == "permission_denied");
+        CHECK(keys_of(no_ctrs) == std::vector<std::string>{kStoreBottom, kStoreTop});
     }
     SECTION("malformed JSON is partial format_unsupported") {
         FakeFs f = storage_fixture();
