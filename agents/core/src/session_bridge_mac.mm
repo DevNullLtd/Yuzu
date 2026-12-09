@@ -384,8 +384,12 @@ private:
                 [&] {
                     if (xpc_get_type(event) == XPC_TYPE_CONNECTION)
                         accept_peer(core, (xpc_connection_t)event);
-                    else if (event == XPC_ERROR_CONNECTION_INVALID)
-                        core->broken.store(true); // launchd does not own the name, or it was cancelled
+                    else if (event == XPC_ERROR_CONNECTION_INVALID) {
+                        // launchd does not give this process the name, or the listener was cancelled.
+                        core->broken.store(true);
+                        spdlog::error("session bridge: the listener on the Mach service {} is invalid",
+                                      kMacBridgeService);
+                    }
                 },
                 [&] {});
         });
