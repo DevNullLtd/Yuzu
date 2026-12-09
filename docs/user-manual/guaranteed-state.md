@@ -514,6 +514,23 @@ All four actions above additionally deny a service-scoped API token outright (40
 
 **Rule delivery is protected from the kill switch.** Every Guardian push to an agent — a Baseline deploy, the normal `/api/v1/guaranteed-state/push` call, and the periodic reconcile re-push — dispatches through the server's one internal `__guard__.push_rules` capability. That capability is a *protective action*: it is exempt from the per-plugin/action kill switch, the per-OS switch and a degraded plugin-config store, because a contained device must keep receiving the rules that make containment meaningful. The `__guard__`/`push_rules` kill switch was previously an emergency stop for rule delivery; it no longer is. A row can still be written via `PUT /api/v1/plugin-config/__guard__/kill-switch?action=push_rules` or the MCP `set_plugin_kill_switch` tool, and `GET .../kill-switch` (or `get_plugin_kill_switch`) will display it, but it has no dispatch effect and never stops a push; the write is audited with `protective_exempt=true`. **During an incident, stop delivery by disabling or removing the rules** ([§6](#6-enabledisable-a-guard-from-the-dashboard)). That lever is state-only and disarms the rule rather than freezing pushes: it takes effect on the agent's next Baseline deploy or heartbeat reconcile, so the latency is the reconcile cadence. It needs `GuaranteedState:Write` (disable) or `GuaranteedState:Delete` (remove); `PluginConfig:Write` alone no longer stops anything, and a service-scoped API token is denied rule writes. Upgrading with a hold in place: see [Upgrading](upgrading.md#behaviour-change-protective-actions-exempt-from-plugin-enablement). See [ADR-3005](../adr/3005-plugin-config-store.md) for the plugin-config/kill-switch design (the REST/MCP surface itself is not yet documented in the user manual — tracked as #3275, a pre-existing gap, not introduced here).
 
+### Reading Baselines over the API
+
+Two read routes and two MCP tools return what the Baselines panel shows, as JSON, for an agentic worker or an external system:
+
+| What | REST | MCP |
+|---|---|---|
+| List every Baseline (configuration only) | `GET /api/v1/guaranteed-state/baselines` | `list_guardian_baselines` |
+| One Baseline in full | `GET /api/v1/guaranteed-state/baselines/{baseline_id}` | `get_guardian_baseline` |
+
+Baselines are addressed by their 12-character hexadecimal `baseline_id` here, not by name (the per-device `device-compliance` read above is the one that takes a name). The list returns each Baseline's lifecycle (`draft` or `deployed`), its live member count, whether it has `drifted` from its deployed snapshot, and its include and exclude group counts, ordered by name and capped at 500 rows (`total` and `truncated` say whether the cap cut it). The detail adds the live member Guards (each with its own status census), the `deployed_snapshot_members` the fleet actually enforces, the stored assignment, and a census summed over the members. Neither read returns a rule spec or an event.
+
+Both reads need a **global** `GuaranteedState:Read` grant. A grant that arrives only through a management group, and a service-scoped API token, are refused with `403`: a Baseline is fleet-wide configuration and its detail tallies every device's verdicts. Opening one Baseline's detail is audited as `guaranteed_state.baseline.view`; on REST the read fails closed (`503` with `Sec-Audit-Failed: true`) when that row cannot be stored, and on MCP it is served with `audit_persisted:false`. The list is not audited.
+
+> **The detail census is a raw count, not the dashboard percentage.** It counts each member's stored per-device verdicts as they are (`census_basis` is `raw`). It does not fold an offline device to `unknown` and does not account for rules a platform cannot arm, which the dashboard does. The same Baseline can therefore show a different compliant figure in the API and on the dashboard. Use the dashboard percentage for a headline figure; use the API census to see exactly which verdicts are stored. A device the Baseline's rule has never reported on is not in the census at all.
+
+Creating, editing, deploying and deleting a Baseline remain dashboard-only: there is no REST or MCP route for them.
+
 ## Assignment
 
 A Baseline's **assignment** is its device targeting: a set of *included* minus *excluded* management groups (exclude wins). It is **deferred — management-group targeting is not yet wired** (see the targeting note above), so every deploy currently converges the **whole fleet** and the dashboard labels the assignment area "coming soon". Until assignment lands, a *deployed* Baseline applies to every device; do not rely on assignment to contain a Baseline's blast radius.

@@ -13064,6 +13064,30 @@ Raise the server's Guardian policy generation to a chosen value. This is the sup
 - **Metrics:** `yuzu_server_guardian_policy_generation_raise_total{transport="rest",result}` with `result` one of `applied`, `unchanged`, `refused` (a rejected body or target, or an empty rule set sent without `acknowledge_empty_rule_set`, `400`), `failed` (a store fault, an unreadable count or an unwritable `attempted` row, `503`). On MCP, `refused` is counted for the empty-rule-set refusal as well as on REST; a bad argument type is rejected by the MCP input-schema check before the handler runs and is not counted. A caller turned away by a gate is not counted. See [Metrics](metrics.md).
 - **MCP twin:** `raise_guardian_policy_generation`, same arguments (including the optional `acknowledge_empty_rule_set`) and the same result fields; supervised tier with an approval ticket and the same administrator check (there is no MFA on MCP; the protection is the approval ticket plus the administrator check). The read-only counterpart is `GET /api/v1/guaranteed-state/policy-generation` (MCP `get_guardian_policy_generation`).
 
+#### `GET /api/v1/guaranteed-state/baselines`
+
+List the Guardian Baselines. A Baseline is a named set of Guards plus an assignment of management groups (see [Guaranteed State](guaranteed-state.md), "Baselines"). This is the machine-readable twin of the Baselines list on the Guardian dashboard, and it is configuration only.
+
+- **Permission:** global `GuaranteedState:Read`. A Baseline is fleet-wide configuration, so a management-group-confined grant and a service-scoped API token are both refused with `403`; the error body names no `.permission`, because the Read grant would not admit a service-scoped caller.
+- **Response:** `data[]` ordered by `name`, each `{baseline_id, name, description, lifecycle, deployed_by, created_by, updated_by, deployed_at, created_at, updated_at, member_count, drifted, include_group_count, exclude_group_count}`. `lifecycle` is `draft` or `deployed`. `member_count` is the LIVE member set an operator last edited. `drifted` is `true` when a deployed Baseline's live members differ from its deployed snapshot, which is the set the fleet actually enforces, so a re-deploy is needed. The row carries no status census, no rule spec and no event; read one Baseline in full with the route below.
+- **Cap:** the list is unpaged and capped at 500 rows. `pagination` is `{total, start, page_size, truncated}`: `total` is the number of Baselines that exist, `start` is always `0`, `page_size` is the number returned, and `truncated` is `true` when the cap cut the list.
+- **4xx:** `401` not authenticated; `403` as above (A4 envelope).
+- **5xx:** `503` (A4 envelope, `retry_after_ms: 5000`) when the Guaranteed State or Baseline store is degraded; a degraded read is never a short or empty list.
+- **Audit:** none. The list is not audited; a service-scoped denial writes `guaranteed_state.baseline.read` (`denied`).
+- **MCP twin:** `list_guardian_baselines`.
+
+#### `GET /api/v1/guaranteed-state/baselines/{baseline_id}`
+
+Read one Baseline in full. `baseline_id` is the 12 lowercase hexadecimal characters the list returns; Baselines are addressed by id only on this route.
+
+- **Permission:** global `GuaranteedState:Read`, with the same refusals as the list (a management-group-confined grant and a service-scoped API token get `403`).
+- **Response:** `data` holds the list-row fields above and, in addition, `members[]` (the LIVE member Guards, each `{rule_id, name, severity, enforcement_mode, rule_resolved, census}`), `deployed_snapshot_members[]` (the rule ids the fleet actually enforces; empty until the first deploy), `assignment` (`{include_groups[], exclude_groups[]}` management-group ids), `census` (the per-member census summed over the live members) and `census_basis` (always `"raw"`). Each census is `{compliant, drifted, errored, unknown, uncertain, total}`.
+- **The census is raw.** It counts each member's stored per-device verdicts as they are: `total` is the number of (device, rule) pairs, and a stored state that is none of compliant, drifted or errored counts as `unknown`. A pair whose order cannot be proven is also counted in `uncertain`, which is not a fifth bucket, so `uncertain` is not part of `total`. It does NOT fold an offline device to `unknown` and does NOT account for rules a platform cannot arm, so it can differ from the percentage the dashboard shows for the same Baseline. No rule spec, no event and no device id is returned; read events with `GET /api/v1/guaranteed-state/events`.
+- **4xx:** `400` when `baseline_id` is not 12 lowercase hex characters; `401` not authenticated; `403` as above; `404` when no Baseline has the id.
+- **5xx:** `503` (A4 envelope, `retry_after_ms: 5000`) when the store is degraded, which is never a `404` or a partial detail; and `503` with `Sec-Audit-Failed: true` (`retry_after_ms: 5000`) when the audit row cannot persist, in which case nothing is served (see [`Sec-Audit-Failed` and the behavioural-PII audit posture](#sec-audit-failed-and-the-behavioural-pii-audit-posture)).
+- **Audit:** `guaranteed_state.baseline.view` (`success` or `not_found`), `target_type=GuaranteedState`, `target_id=<baseline_id>`, written on open and before any `404`, because the detail names every device's verdict tally. The id is audited only after it passes the 12-hex check. MCP twin: `get_guardian_baseline` (`audit_persisted:false` posture instead of fail-closed).
+- **Scope:** read only. Creating, editing, deploying and deleting a Baseline remain dashboard-only, and no REST or MCP route for them is shipped here.
+
 #### `GET /api/v1/guaranteed-state/events`
 
 Query Guaranteed State events (rule violations, remediations, agent sync events).
