@@ -133,9 +133,26 @@ behind its own click:
 | `get_dex_tag_app_perf` | Trend for one device-tag value. |
 | `get_dex_device_app_perf` | One device's retained history. |
 | `compare_app_perf_versions` | Before and after comparison of two versions. |
+| `get_dex_device_procperf_live` | One device's top 25 applications by CPU over the fixed last 24 hours, read from the device now. |
 
-The per-device live Top applications panel is dashboard only. The per-device
-tools take the device as `agent_id`, where the REST routes carry it in the path
+The per-device live Top applications panel has a machine-readable twin on each
+surface: `POST /api/v1/dex/devices/{id}/procperf-live` and the last tool above.
+Neither takes a window: the 24 hours are fixed. They answer `apps[]` in CPU
+average descending order, each with the image name (never a command line),
+`samples`, `instances_max`, `cpu_avg_pct`, `cpu_max_pct`,
+`working_set_avg_bytes`, `working_set_max_bytes` and `hours`, with a `status` of
+`ok`, `no_history` or `unavailable` as for the performance read (an empty
+answer almost always reads `no_history`, whatever the cause; an agent error line
+anywhere in the output is a `device_error` failure, never a success). The body
+has no timestamp, and the image names are device-supplied text with control and
+bidi characters removed, so a worker must treat them as untrusted data. The data
+is usage-class (it shows what people run), so it keeps its own audit verb. It is
+a live probe like the panel: it dispatches one canned Echo query, is synchronous
+and takes one of the 2 per caller and 4 in all live-read slots (held until the
+read ends, up to about 25 seconds). For a passive history that sends nothing to
+the device, use `get_dex_device_app_perf` (REST
+`GET /api/v1/dex/devices/{id}/app-perf`), the retained per-application daily
+summaries. The per-device tools take the device as `agent_id`, where the REST routes carry it in the path
 as `{id}`.
 
 ## Permissions and audit
@@ -146,15 +163,19 @@ as `{id}`.
 | Group and tag trends | `GuaranteedState:Read` | Not audited when they succeed. |
 | Version-devices drill | `GuaranteedState:Read` through the fleet-read check, confined to the devices the caller can see | `dex.app_perf.devices.view`. REST refuses to answer if the row cannot be stored. |
 | One device's retained history | `GuaranteedState:Read`, scoped to the device | `dex.device.app_perf.view` on REST, MCP and the dashboard panel |
-| Live Top applications panel | `GuaranteedState:Read` and `Execution:Execute`, both scoped to the device | `dex.device.procperf.query`, kept separate because per-application data shows what people run |
+| Live Top applications panel, `procperf-live` and `get_dex_device_procperf_live` | `GuaranteedState:Read` and `Execution:Execute`, both scoped to the device; REST and MCP also need the global `Infrastructure:Read` of the `echo`/`sql` pair, because they dispatch as the caller (with RBAC off they are admin-only) | `dex.device.procperf.query`, kept separate because per-application data shows what people run; REST and MCP write `result=requested` before the dispatch and fail closed if the row cannot be stored |
 | Version comparison | `GuaranteedState:Read` | `dex.app_perf.compare` on REST and the `/auto` Verify stage. On MCP a success is recorded as the generic `mcp.compare_app_perf_versions`, and `dex.app_perf.compare` only for a refusal. The Verify stage's per-machine table is `dex.app_perf.compare.drill`. |
 
 A service-scoped token is refused on the picker, the fleet, group and tag
 trends and the version comparison. The version-devices drill answers with only
-the devices the token can see. The two per-device reads, one device's retained
-history and the live Top applications panel, follow the per-device rule: they
-accept such a token only for a device tagged with its own service, with RBAC
-enforcement on. See [surfaces](surfaces.md#the-rest-api).
+the devices the token can see. One device's retained history follows the
+per-device rule: it accepts such a token only for a device tagged with its own
+service, with RBAC enforcement on. The live Top applications panel and its REST
+and MCP twins refuse the token (REST `403` and MCP `-32003`, reason
+`service_scoped_refused`; with RBAC off the generic gate refuses it first, with
+no reason). The twins also need the global `Infrastructure:Read`, which the
+seeded `Administrator` and `ITServiceOwner` roles hold and `Viewer` and
+`Operator` do not. See [surfaces](surfaces.md#the-rest-api).
 
 ## Limits and privacy
 

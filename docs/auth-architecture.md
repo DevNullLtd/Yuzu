@@ -813,8 +813,8 @@ by each handler.
   class (`kPendingRuling`) for routes whose classification is still being
   decided, which the chokepoint treats as exempt: 73 REST rows today, a count
   pinned in a `static_assert` (`kPendingRulingMax`) that can only shrink. The
-  table has 266 mutating REST rows: 41 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
-  147 `kExempt` and 73 `kPendingRuling`. Policy fragment create and re-approve, the two routes
+  table has 268 mutating REST rows: 41 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
+  149 `kExempt` and 73 `kPendingRuling`. Policy fragment create and re-approve, the two routes
   that store a fragment's authorised-pair record, are exempt under their own class
   (`kPolicySnapshotApproval`, owner ruling 2026-12-02); the rest of the policy routes are
   `kPolicyLifecycle`.
@@ -2413,13 +2413,22 @@ fixed:
   `password_hash`/`salt_hex` are `''` (never resolvable on the local login
   path — see the constant-time-compare note at the top of this document),
   `role` defaults `'user'` on first insert only. The `ON CONFLICT` refresh
-  arm updates **only** `display_name`/`last_seen_at`/`is_active` — it
-  deliberately never touches `role` or `elevation_eligible`, so a standing
-  admin grant and elevation eligibility survive every re-login. **Fail-soft
-  by design:** a provisioning error is logged and the login still succeeds
-  (a login must never fail because a secondary bookkeeping write failed);
-  the principal simply cannot elevate until a later successful login
-  provisions it. IdP-side deprovisioning has no push signal into Yuzu today
+  arm updates **only** `display_name`/`last_seen_at` and the
+  two administrator-group columns (`idp_admin_group`, `idp_admin_asserted_at`,
+  set from this sign-in's group decision, both cleared when it resolved user);
+  it deliberately never touches `role` or `elevation_eligible`, so a standing
+  admin grant and elevation eligibility survive every re-login. **A failed
+  write refuses the sign-in:** `provision_sso_identity` answers `kWriteFailed`,
+  the session just minted is invalidated by its own token, no cookie is set and
+  the callback audits `auth.oidc_login_failed` with
+  `reason=identity_fact_write_failed`, because a demoting sign-in whose write
+  failed would leave an earlier administrator record in place. An id the store
+  cannot hold (`kInvalidPrincipal`) has no row and still signs in. The callback runs
+  `reconcile_idp_memberships` (when group provisioning applies; its own committed transaction)
+  before the session mint and this write, so a refusal here leaves the IdP-synced
+  memberships already applied, with no
+  session, SCIM link or login observation written.
+  IdP-side deprovisioning has no push signal into Yuzu today
   — a removed IdP account's row goes stale, aged by `last_seen_at`; a
   reaper/SCIM-driven sweep of long-unseen SSO rows is a tracked follow-up,
   not built in this slice.
@@ -4504,8 +4513,8 @@ an advisory `administrator` verdict (`may`, `may_not`, `unconfirmed`); the MCP t
   user-type grants count with enforcement on, and the local account role with it off (clause 3).
   An OpenID Connect principal reads `may` with enforcement on once it holds a durable
   Administrator grant (the assignment routes accept the `oidc:` id, `rbac_assignable_principal.hpp`)
-  and has an active `auth.users` row; a first sign-in whose account provisioning failed leaves no
-  account row (`provision_sso_identity` is fail-soft: a failure is logged and the login proceeds)
+  and has an active `auth.users` row; a principal id the store cannot hold has no account row
+  (`provision_sso_identity` answers `kInvalidPrincipal` and the login proceeds)
   and reads `may_not`, as does a SAML principal (no row at all, see #5182). An OpenID Connect
   administrator's `may` under enforcement on does not mean it can switch enforcement off: disabling is refused at
   the destination check unless the caller is an active local `role=admin` account. A just-revoked Administrator
