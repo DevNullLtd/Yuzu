@@ -5,7 +5,8 @@
  *
  * Everything is built here from invented names and serial numbers: no real certificate, no real signature and
  * no captured file. The Certificate carries the fields a reader walks (version, serial, signature algorithm,
- * issuer, validity, subject, public key info) with placeholder key and signature bytes; nothing verifies it.
+ * issuer, validity, subject, public key info, and a subject key identifier extension when asked) with placeholder
+ * key and signature bytes; nothing verifies it.
  * Test-only; included by quoted relative path.
  */
 
@@ -114,7 +115,9 @@ inline Der name(std::string_view cn) {
 struct CertSpec {
     std::string issuer;
     std::string subject;
-    Der serial; // the serialNumber INTEGER's content octets, as written
+    Der serial;                    // the serialNumber INTEGER's content octets, as written
+    Der subject_key_id{};          // when not empty, the value of a subject key identifier extension (2.5.29.14)
+    bool other_extension_first{false}; // a critical basic constraints extension comes before the key identifier
 };
 
 inline Der certificate(const CertSpec& c) {
@@ -122,8 +125,14 @@ inline Der certificate(const CertSpec& c) {
     const Der validity = seq(cat(tlv(0x17, bytes("260101000000Z")), tlv(0x17, bytes("360101000000Z"))));
     const Der spki =
         seq(cat(seq(cat(oid("1.2.840.113549.1.1.1"), null_der())), tlv(0x03, Der{0x00, 0x01, 0x02, 0x03})));
-    const Der tbs = seq(cat(ctx(0, integer(2)), tlv(0x02, c.serial), sig_alg, name(c.issuer), validity,
-                            name(c.subject), spki));
+    Der tbs_body =
+        cat(ctx(0, integer(2)), tlv(0x02, c.serial), sig_alg, name(c.issuer), validity, name(c.subject), spki);
+    if (!c.subject_key_id.empty()) {
+        const Der basic = seq(cat(oid("2.5.29.19"), tlv(0x01, Der{0xFF}), octets(seq(tlv(0x01, Der{0xFF})))));
+        const Der key = seq(cat(oid("2.5.29.14"), octets(octets(c.subject_key_id))));
+        tbs_body = cat(tbs_body, ctx(3, seq(c.other_extension_first ? cat(basic, key) : key)));
+    }
+    const Der tbs = seq(tbs_body);
     return seq(cat(tbs, sig_alg, tlv(0x03, Der{0x00, 0xAA, 0xBB})));
 }
 

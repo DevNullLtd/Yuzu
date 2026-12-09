@@ -6,10 +6,10 @@
  *
  * `read_signed_data` walks ContentInfo to SignedData and returns the encapsulated content, the carried
  * certificates and the signer identities. `signer_roles` names what each carried certificate is for: the
- * certificate that signed (matched to a SignerInfo by issuer and serial), the certificates that chain it, and
- * the certificates of a timestamp (an RFC 3161 token, or the signer of a countersignature), found through each
- * signer's unsigned attributes and through a nested signature. A nested SignedData is walked the same way, to
- * a fixed depth.
+ * certificate that signed (matched to a SignerInfo by issuer and serial, or by the value of its subject key
+ * identifier extension), the certificates that chain it, and the certificates of a timestamp (an RFC 3161 token,
+ * or the signer of a countersignature), found through each signer's unsigned attributes and through a nested
+ * signature. A nested SignedData is walked the same way, to a fixed depth.
  *
  * LENGTH FORMS. The framing is read in both forms: a definite length (der::read) and an indefinite length (the
  * length octet 0x80) on a constructed value, closed by end-of-contents octets, to nesting depth `der::kMaxDepth`,
@@ -48,11 +48,12 @@ namespace yuzu::shared::cert::cms {
 /// (namespace yuzu::certificates_discover) and cannot be named from agents/shared.
 inline constexpr std::size_t kMaxCmsCerts = 4096;
 
-/// One SignerInfo, by what identifies its certificate and what it carries unsigned. A signer named by
-/// subject key identifier has empty `issuer` and `serial`, and is never matched to a certificate.
+/// One SignerInfo, by what identifies its certificate and what it carries unsigned. A signer named by issuer and
+/// serial has an empty `subject_key_id`; one named by subject key identifier has empty `issuer` and `serial`.
 struct SignerInfo {
     std::span<const unsigned char> issuer;        ///< the issuer Name of issuerAndSerialNumber, header included
     std::span<const unsigned char> serial;        ///< the serialNumber INTEGER's content octets
+    std::span<const unsigned char> subject_key_id; ///< the content octets of the [0] subjectKeyIdentifier
     std::span<const unsigned char> unsigned_attrs; ///< the content of [1] unsignedAttrs: the Attribute elements, or empty
 };
 
@@ -232,7 +233,9 @@ private:
             return std::nullopt;
         si.issuer = whole(b, *issuer);
         si.serial = d::content_of(b, *serial);
-    } else if (!sid->is(d::kContext, 0) || sid->constructed) { // [0] subjectKeyIdentifier, an OCTET STRING
+    } else if (sid->is(d::kContext, 0) && !sid->constructed) { // [0] subjectKeyIdentifier, an OCTET STRING
+        si.subject_key_id = d::content_of(b, *sid);
+    } else {
         return std::nullopt;
     }
     const auto digest_alg = r.next();
@@ -427,12 +430,54 @@ namespace detail {
 
 /// What names a certificate to a SignerInfo.
 struct CertIds {
-    Bytes issuer; ///< the issuer Name, header included
-    Bytes serial; ///< the serialNumber INTEGER's content octets
+    Bytes issuer;         ///< the issuer Name, header included
+    Bytes serial;         ///< the serialNumber INTEGER's content octets
+    Bytes subject_key_id; ///< the key identifier of its subject key identifier extension, or empty
 };
 
-/// The issuer and serial of one Certificate (RFC 5280 4.1): tbsCertificate is [0] version OPTIONAL, serialNumber,
-/// signature, issuer. nullopt for any other shape.
+inline constexpr unsigned char kOidSubjectKeyId[] = {0x55, 0x1D, 0x0E}; // 2.5.29.14
+
+/// The key identifier of the subject key identifier extension (2.5.29.14) of a tbsCertificate, the reader `t` of
+/// which stands after the issuer: validity, subject and subjectPublicKeyInfo, then [1] and [2] OPTIONAL, then
+/// [3] extensions. One pass over the extensions, bounded by the bytes of the certificate. Empty when the
+/// certificate has none, or the walk does not read.
+[[nodiscard]] inline Bytes subject_key_id_of(Bytes cert, d::Reader& t) {
+    for (int skipped = 0; skipped < 3; ++skipped)
+        (void)t.next();
+    (void)t.next_if(d::kContext, 1); // issuerUniqueID
+    (void)t.next_if(d::kContext, 2); // subjectUniqueID
+    const auto exts = t.next_if(d::kContext, 3);
+    if (!exts || !exts->constructed)
+        return {};
+    d::Reader er = d::Reader::children(cert, *exts);
+    const auto list = er.next();
+    if (!list || !is_seq(*list))
+        return {};
+    d::Reader xr = d::Reader::children(cert, *list);
+    while (!xr.empty()) {
+        const auto x = xr.next();
+        if (!x || !is_seq(*x))
+            return {};
+        d::Reader f = d::Reader::children(cert, *x); // extnID, critical BOOLEAN DEFAULT FALSE, extnValue
+        const auto id = f.next();
+        (void)f.next_if(d::kUniversal, d::kBoolean);
+        const auto value = f.next();
+        if (!id || !value || id->constructed || !id->is_universal(d::kOid) || value->constructed ||
+            !value->is_universal(d::kOctetString))
+            return {};
+        if (!std::ranges::equal(d::content_of(cert, *id), kOidSubjectKeyId))
+            continue;
+        d::Reader vr(cert, value->content_off, value->end()); // extnValue holds the KeyIdentifier OCTET STRING
+        const auto key = vr.next();
+        if (!key || key->constructed || !key->is_universal(d::kOctetString) || !vr.empty() || vr.failed())
+            return {};
+        return d::content_of(cert, *key);
+    }
+    return {};
+}
+
+/// The issuer, serial and subject key identifier of one Certificate (RFC 5280 4.1): tbsCertificate is [0] version
+/// OPTIONAL, serialNumber, signature, issuer, ... nullopt for any other shape up to the issuer.
 [[nodiscard]] inline std::optional<CertIds> cert_ids(Bytes cert) {
     const auto c = d::read(cert, 0, cert.size());
     if (!c || !is_seq(*c))
@@ -449,12 +494,16 @@ struct CertIds {
     if (!serial || serial->constructed || !serial->is_universal(d::kInteger) || !signature_alg ||
         !is_seq(*signature_alg) || !issuer || !is_seq(*issuer))
         return std::nullopt;
-    return CertIds{whole(cert, *issuer), d::content_of(cert, *serial)};
+    return CertIds{whole(cert, *issuer), d::content_of(cert, *serial), subject_key_id_of(cert, t)};
 }
 
-/// The certificate is the one the SignerInfo names: same issuer bytes, same serial value (leading zero octets
-/// ignored). A SignerInfo with no issuer or serial names nothing.
+/// The certificate is the one the SignerInfo names: a signer named by key identifier names the certificate whose
+/// subject key identifier extension holds the same value; one named by issuer and serial names the certificate with
+/// the same issuer bytes and the same serial value (leading zero octets ignored). A SignerInfo with neither names
+/// nothing.
 [[nodiscard]] inline bool names_cert(const SignerInfo& si, const CertIds& id) {
+    if (!si.subject_key_id.empty())
+        return std::ranges::equal(si.subject_key_id, id.subject_key_id);
     if (si.issuer.empty() || si.serial.empty() || id.serial.empty())
         return false;
     return std::ranges::equal(si.issuer, id.issuer) &&

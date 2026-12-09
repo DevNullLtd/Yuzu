@@ -8,6 +8,9 @@
  *  - the issuer comparison in `names_cert`: "a certificate is the signer only when its issuer and serial both
  *    match" (a certificate of another issuer with the same serial becomes a signer).
  *  - the serial comparison in `names_cert`: the same case (a certificate of the same issuer with another serial).
+ *  - the key identifier comparison in `names_cert`: "a signer named by subject key identifier is matched".
+ *  - the extension loop of `subject_key_id_of` (the `continue` past an extension that is not 2.5.29.14): the same
+ *    case, where the key identifier comes after a critical extension.
  *  - leading zero octets ignored in the serial comparison: "a serial is compared by value".
  *  - the depth cap `kMaxNestedDepth` in `collect_roles`: "signer_roles stops at depth 3".
  *  - the total cap `kMaxCmsCerts` in `collect_roles`: "signer_roles reports at most kMaxCmsCerts".
@@ -72,7 +75,7 @@ bool same_read(const SignedData& a, const SignedData& b) {
         const SignerInfo& x = a.signer_infos[i];
         const SignerInfo& y = b.signer_infos[i];
         if (!same_bytes(x.issuer, y.issuer) || !same_bytes(x.serial, y.serial) ||
-            !same_bytes(x.unsigned_attrs, y.unsigned_attrs))
+            !same_bytes(x.subject_key_id, y.subject_key_id) || !same_bytes(x.unsigned_attrs, y.unsigned_attrs))
             return false;
     }
     return true;
@@ -150,6 +153,7 @@ TEST_CASE("cert_cms: read_signed_data returns the type, content, certificates an
     CHECK(equals(sd->signer_infos[0].issuer, name(kLeaf.issuer)));
     CHECK(equals(sd->signer_infos[0].serial, kLeaf.serial));
     CHECK(inside(sd->signer_infos[0].issuer, der));
+    CHECK(sd->signer_infos[0].subject_key_id.empty());
     CHECK(sd->signer_infos[0].unsigned_attrs.empty());
 }
 
@@ -209,7 +213,7 @@ TEST_CASE("cert_cms: read_signed_data takes the certificates and the signer iden
         REQUIRE(sd->certificates.size() == 1);
         CHECK(equals(sd->certificates[0], certificate(kLeaf)));
     }
-    SECTION("a signer named by subject key identifier has no issuer or serial") {
+    SECTION("a signer named by subject key identifier has the identifier, and no issuer or serial") {
         SdSpec spec;
         spec.signers = {signer_info(ctx_primitive(0, bytes("key-identifier")))};
         const Der der = signed_data(spec);
@@ -218,6 +222,8 @@ TEST_CASE("cert_cms: read_signed_data takes the certificates and the signer iden
         REQUIRE(sd->signer_infos.size() == 1);
         CHECK(sd->signer_infos[0].issuer.empty());
         CHECK(sd->signer_infos[0].serial.empty());
+        CHECK(equals(sd->signer_infos[0].subject_key_id, bytes("key-identifier")));
+        CHECK(inside(sd->signer_infos[0].subject_key_id, der));
     }
     SECTION("unsigned attributes come back as the attribute elements") {
         const Der attrs = cat(attribute("1.2.3.4", integer(5)), attribute("1.2.3.5", integer(6)));
@@ -533,16 +539,39 @@ TEST_CASE("cert_cms: a serial is compared by value, leading zero octets ignored"
     require_roles(signer_roles(sp(der)), der, {{certificate(cert), Role::signer}});
 }
 
-TEST_CASE("cert_cms: a signer named by key identifier, or by nothing carried, matches no certificate",
-          "[cert_cms]") {
+TEST_CASE("cert_cms: a signer named by subject key identifier is matched", "[cert_cms]") {
+    // The matching certificate carries a critical extension before its key identifier; another certificate carries
+    // a different identifier of the same length, and a third carries none.
+    const CertSpec keyed{"Key CA", "Keyed Signer", {0x41}, bytes("key-id-A"), true};
+    const CertSpec other_key{"Key CA", "Other Key", {0x42}, bytes("key-id-B")};
+    const CertSpec no_key{"Key CA", "Unkeyed", {0x43}};
     SdSpec spec;
-    spec.certs = {certificate(kLeaf)};
-    spec.signers = {signer_info(ctx_primitive(0, bytes("key-identifier")))};
-    const Der by_key = signed_data(spec);
-    require_roles(signer_roles(sp(by_key)), by_key, {{certificate(kLeaf), Role::chain}});
+    spec.certs = {certificate(other_key), certificate(keyed), certificate(no_key)};
+    spec.signers = {signer_info(ctx_primitive(0, bytes("key-id-A")))};
+    const Der der = signed_data(spec);
+    require_roles(signer_roles(sp(der)), der,
+                  {{certificate(other_key), Role::chain},
+                   {certificate(keyed), Role::signer},
+                   {certificate(no_key), Role::chain}});
+}
+
+TEST_CASE("cert_cms: a signer named by a key identifier no certificate carries, or by nothing carried, matches none",
+          "[cert_cms]") {
+    const CertSpec keyed{"Key CA", "Keyed Signer", {0x41}, bytes("key-id-A")};
+    SdSpec spec;
+    spec.certs = {certificate(kLeaf), certificate(keyed)};
+    // A key identifier that is a prefix of the certificate's, one the certificate does not hold, and a certificate
+    // without the extension: none is named.
+    for (const char* kid : {"key-id", "key-id-A-longer", "key-identifier"}) {
+        spec.signers = {signer_info(ctx_primitive(0, bytes(kid)))};
+        const Der by_key = signed_data(spec);
+        require_roles(signer_roles(sp(by_key)), by_key,
+                      {{certificate(kLeaf), Role::chain}, {certificate(keyed), Role::chain}});
+    }
     spec.signers = {signer_info_for(kInter)};
     const Der by_other = signed_data(spec);
-    require_roles(signer_roles(sp(by_other)), by_other, {{certificate(kLeaf), Role::chain}});
+    require_roles(signer_roles(sp(by_other)), by_other,
+                  {{certificate(kLeaf), Role::chain}, {certificate(keyed), Role::chain}});
 }
 
 TEST_CASE("cert_cms: the signer of a countersignature is a timestamp signer among the carried certificates",
