@@ -19,8 +19,9 @@
 //     getters. The audit session id is the bridge's session id; the portable check refuses a helper that
 //     is in another session (wrong_session).
 //
-// ARC owns every XPC object here: no xpc_release is spelled. Every block body is contained(): nothing
-// thrown reaches the XPC library's frames.
+// ARC owns every XPC object here: no xpc_release is spelled. A connection is cancelled in one place, the
+// destructor of its ConnectionHandle. Every block body is contained(): nothing thrown reaches the XPC
+// library's frames.
 
 #include "hard_exit.hpp"
 #include "mac_gui_sessions.hpp"
@@ -117,15 +118,10 @@ private:
     bool closed_{false};
 };
 
-/// What to do with the connection a bad event came from: end it, so the peer's blocked send returns.
-void refuse(const std::shared_ptr<ChannelState>& state, xpc_connection_t from) {
-    state->shut();
-    if (from != nullptr)
-        xpc_connection_cancel(from);
-}
-
 /// The body of every event of a connection: an error ends the channel, the knock is taken, a frame goes
-/// into the inbox and is acknowledged, and anything else ends the connection.
+/// into the inbox and is acknowledged, and anything else ends the channel. The channel's reader ends the
+/// connection (its close() releases the connection's owner, whose destructor cancels it); a link no
+/// channel has adopted ends with whatever holds it.
 void on_event(const std::shared_ptr<ChannelState>& state, xpc_object_t event) {
     const xpc_type_t type = xpc_get_type(event);
     if (type == XPC_TYPE_ERROR) {
@@ -133,7 +129,7 @@ void on_event(const std::shared_ptr<ChannelState>& state, xpc_object_t event) {
         return;
     }
     if (type != XPC_TYPE_DICTIONARY) {
-        refuse(state, nullptr);
+        state->shut(); // not a message of the protocol
         return;
     }
     xpc_connection_t from = xpc_dictionary_get_remote_connection(event);
@@ -145,7 +141,7 @@ void on_event(const std::shared_ptr<ChannelState>& state, xpc_object_t event) {
     case MessageClass::knock:
         return;
     case MessageClass::reject:
-        refuse(state, from);
+        state->shut(); // neither the knock nor one whole frame
         return;
     case MessageClass::frame:
         break;
@@ -153,14 +149,14 @@ void on_event(const std::shared_ptr<ChannelState>& state, xpc_object_t event) {
     // A frame is sent with a reply expected; a message that cannot be answered is not the protocol.
     xpc_object_t reply = xpc_dictionary_create_reply(event);
     if (reply == nullptr) {
-        refuse(state, from);
+        state->shut();
         return;
     }
     const PushResult pushed = state->inbox.push_wait(
         std::string{reinterpret_cast<const char*>(frame->data()), frame->size()},
         Clock::now() + kMacInboxPushBound);
     if (pushed != PushResult::pushed) {
-        refuse(state, from);
+        state->shut(); // the channel is closed, or its reader is wedged
         return;
     }
     xpc_connection_send_message(from, reply);
@@ -168,59 +164,58 @@ void on_event(const std::shared_ptr<ChannelState>& state, xpc_object_t event) {
 
 // ── One connection, owned ────────────────────────────────────────────────────
 
-/// An XPC connection with its state, its reply queue and the audit session id of its peer. The
-/// destructor ends the connection, so a link that is dropped (a peer nobody expected, a start that gave
-/// up) cannot outlive its owner.
-class XpcLink {
+/// An XPC connection, cancelled by its destructor: the one place a connection of this file is cancelled. A
+/// connection must be cancelled before its last release.
+class ConnectionHandle {
 public:
-    XpcLink(xpc_connection_t connection, std::shared_ptr<ChannelState> state,
-            dispatch_queue_t reply_queue, std::optional<std::uint32_t> asid)
-        : connection_{connection}, reply_queue_{reply_queue}, state_{std::move(state)}, asid_{asid} {}
-    XpcLink(const XpcLink&) = delete;
-    XpcLink& operator=(const XpcLink&) = delete;
-    XpcLink(XpcLink&& other) noexcept
-        : connection_{other.connection_}, reply_queue_{other.reply_queue_},
-          state_{std::move(other.state_)}, asid_{other.asid_} {
+    ConnectionHandle() = default;
+    explicit ConnectionHandle(xpc_connection_t connection) : connection_{connection} {}
+    ConnectionHandle(const ConnectionHandle&) = delete;
+    ConnectionHandle& operator=(const ConnectionHandle&) = delete;
+    ConnectionHandle(ConnectionHandle&& other) noexcept : connection_{other.connection_} {
         other.connection_ = nullptr;
-        other.reply_queue_ = nullptr;
     }
-    XpcLink& operator=(XpcLink&&) = delete;
-    ~XpcLink() { shut(); }
-
-    /// End the channel and cancel the connection. Idempotent; safe from any thread.
-    void shut() noexcept {
-        if (connection_ == nullptr)
-            return;
-        state_->shut();
-        xpc_connection_cancel(connection_);
+    ConnectionHandle& operator=(ConnectionHandle&& other) noexcept {
+        // Swap: what this held is cancelled when `other` goes.
+        xpc_connection_t held = connection_;
+        connection_ = other.connection_;
+        other.connection_ = held;
+        return *this;
     }
-
-    [[nodiscard]] xpc_connection_t connection() const { return connection_; }
-    [[nodiscard]] dispatch_queue_t reply_queue() const { return reply_queue_; }
-    [[nodiscard]] const std::shared_ptr<ChannelState>& state() const { return state_; }
-    [[nodiscard]] std::optional<std::uint32_t> asid() const { return asid_; }
+    ~ConnectionHandle() {
+        if (connection_ != nullptr)
+            xpc_connection_cancel(connection_);
+    }
+    [[nodiscard]] xpc_connection_t get() const { return connection_; }
 
 private:
-    xpc_connection_t connection_;
-    dispatch_queue_t reply_queue_;
-    std::shared_ptr<ChannelState> state_;
-    std::optional<std::uint32_t> asid_;
+    xpc_connection_t connection_{nullptr};
+};
+
+/// A connection with its state, its reply queue and the audit session id of its peer. Dropping a link that
+/// no channel adopted (a peer nobody expected, a start that gave up) drops its handle, which cancels the
+/// connection.
+struct XpcLink {
+    std::shared_ptr<ConnectionHandle> connection;
+    std::shared_ptr<ChannelState> state;
+    dispatch_queue_t reply_queue;
+    std::optional<std::uint32_t> asid;
 };
 
 /// Wire one connection into a link and activate it: its event handler on its own serial queue, its
 /// reply queue made. A connection is never left inactive: the library crashes on the last release of
-/// one that was not activated, so the link takes ownership and the activation in one function.
+/// one that was not activated, so the handle takes ownership and the activation happens in one function.
 XpcLink make_link(xpc_connection_t connection, bool expect_knock, std::optional<std::uint32_t> asid) {
+    auto handle = std::make_shared<ConnectionHandle>(connection);
     auto state = std::make_shared<ChannelState>(expect_knock);
     xpc_connection_set_target_queue(
         connection, dispatch_queue_create("com.yuzu.session-bridge.events", DISPATCH_QUEUE_SERIAL));
     xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
         contained([&] { on_event(state, event); }, [&] { state->shut(); });
     });
-    XpcLink link{connection, std::move(state),
-                 dispatch_queue_create("com.yuzu.session-bridge.replies", DISPATCH_QUEUE_SERIAL), asid};
     xpc_connection_activate(connection);
-    return link;
+    return XpcLink{std::move(handle), std::move(state),
+                   dispatch_queue_create("com.yuzu.session-bridge.replies", DISPATCH_QUEUE_SERIAL), asid};
 }
 
 // ── The channel ──────────────────────────────────────────────────────────────
@@ -228,27 +223,33 @@ XpcLink make_link(xpc_connection_t connection, bool expect_knock, std::optional<
 /// The HelperChannel contract (session_bridge.hpp) over one XPC connection.
 class XpcChannel final : public HelperChannel {
 public:
-    explicit XpcChannel(XpcLink link) : link_{std::move(link)} {}
+    explicit XpcChannel(XpcLink link)
+        : state_{std::move(link.state)}, reply_queue_{link.reply_queue}, asid_{link.asid},
+          connection_{std::move(link.connection)} {}
 
-    std::optional<std::uint32_t> peer_session_id() override { return link_.asid(); }
+    std::optional<std::uint32_t> peer_session_id() override { return asid_; }
 
     /// One whole frame per call (every caller passes one), sent with a reply expected, and answered
     /// when the receiver has it in its inbox: ok on that reply, closed on an error reply or once the
-    /// channel is closed, timeout at `until`. A reply that is not the acknowledgement closes it.
+    /// channel is closed, timeout at `until`. A reply that is not the acknowledgement shuts the state.
     ChannelStatus send(std::span<const std::byte> data, SteadyTime until) override {
         const std::lock_guard lock{send_mu_};
         if (!is_whole_frame(data)) {
             close();
             return ChannelStatus::closed;
         }
-        const std::shared_ptr<AckWaiter> waiter = link_.state()->begin_send();
+        // This call's own reference: a close() from another thread cannot release the connection under it.
+        const std::shared_ptr<ConnectionHandle> connection = held_connection();
+        if (!connection)
+            return ChannelStatus::closed;
+        const std::shared_ptr<ChannelState> state = state_;
+        const std::shared_ptr<AckWaiter> waiter = state->begin_send();
         if (!waiter)
             return ChannelStatus::closed;
         xpc_object_t message = xpc_dictionary_create(nullptr, nullptr, 0);
         xpc_dictionary_set_data(message, kMacFrameKey.data(), data.data(), data.size());
-        const std::shared_ptr<ChannelState> state = link_.state();
         xpc_connection_send_message_with_reply(
-            link_.connection(), message, link_.reply_queue(), ^(xpc_object_t reply) {
+            connection->get(), message, reply_queue_, ^(xpc_object_t reply) {
                 contained(
                     [&] {
                         const bool is_dictionary = xpc_get_type(reply) == XPC_TYPE_DICTIONARY;
@@ -261,7 +262,7 @@ public:
                             waiter->settle(AckResult::closed);
                             break;
                         case ReplyClass::reject:
-                            state->shut(); // settles this waiter too; send() cancels the connection
+                            state->shut(); // settles this waiter too
                             break;
                         }
                     },
@@ -280,15 +281,32 @@ public:
     }
 
     ChannelRead recv(std::span<std::byte> buffer, SteadyTime until) override {
-        return link_.state()->inbox.pop_into(buffer, until);
+        return state_->inbox.pop_into(buffer, until);
     }
 
-    /// Never takes the send mutex: it ends the channel, which wakes a blocked send(), recv() and a
-    /// handler waiting for room in the inbox.
-    void close() noexcept override { link_.shut(); }
+    /// Ends the channel at once: the state is shut (which wakes a blocked send(), recv() and a handler
+    /// waiting for room in the inbox) and the connection's owner is released, so its destructor cancels
+    /// the connection, after the send() that still holds it. Never takes the send mutex.
+    void close() noexcept override {
+        state_->shut();
+        std::shared_ptr<ConnectionHandle> released;
+        {
+            const std::lock_guard lock{connection_mu_};
+            released = std::move(connection_);
+        }
+    }
 
 private:
-    XpcLink link_;
+    std::shared_ptr<ConnectionHandle> held_connection() {
+        const std::lock_guard lock{connection_mu_};
+        return connection_;
+    }
+
+    const std::shared_ptr<ChannelState> state_;
+    const dispatch_queue_t reply_queue_;
+    const std::optional<std::uint32_t> asid_;
+    std::mutex connection_mu_;
+    std::shared_ptr<ConnectionHandle> connection_; ///< null once close() has released it
     std::mutex send_mu_;
 };
 
@@ -302,7 +320,7 @@ struct ListenerCore {
 
 /// A connection the listener accepted: its identity from the public getters, handed to the start that
 /// expects a helper of that user id. A peer nobody expects, or any peer of a listener that is broken (its
-/// code-signing requirement was refused), is dropped: its link ends the connection.
+/// code-signing requirement was refused), is dropped: its link's handle ends the connection.
 void accept_peer(const std::shared_ptr<ListenerCore>& core, xpc_connection_t peer) {
     const auto uid = static_cast<std::uint32_t>(xpc_connection_get_euid(peer));
     const auto asid = static_cast<std::uint32_t>(xpc_connection_get_asid(peer));
@@ -310,34 +328,6 @@ void accept_peer(const std::shared_ptr<ListenerCore>& core, xpc_connection_t pee
     if (core->broken.load() || !core->waiters.deliver(uid, link))
         spdlog::warn("session bridge: a helper that no start expects dialled in (uid {})", uid);
 }
-
-/// The listener connection, cancelled by its destructor: a connection must be cancelled before its last
-/// release.
-class ListenerHandle {
-public:
-    ListenerHandle() = default;
-    explicit ListenerHandle(xpc_connection_t connection) : connection_{connection} {}
-    ListenerHandle(const ListenerHandle&) = delete;
-    ListenerHandle& operator=(const ListenerHandle&) = delete;
-    ListenerHandle(ListenerHandle&& other) noexcept : connection_{other.connection_} {
-        other.connection_ = nullptr;
-    }
-    ListenerHandle& operator=(ListenerHandle&& other) noexcept {
-        // Swap: what this held is cancelled when `other` goes.
-        xpc_connection_t held = connection_;
-        connection_ = other.connection_;
-        other.connection_ = held;
-        return *this;
-    }
-    ~ListenerHandle() {
-        if (connection_ != nullptr)
-            xpc_connection_cancel(connection_);
-    }
-    [[nodiscard]] xpc_connection_t get() const { return connection_; }
-
-private:
-    xpc_connection_t connection_{nullptr};
-};
 
 class MacSessionBackend final : public SessionBackend {
 public:
@@ -388,7 +378,7 @@ private:
         if (listener_tried_)
             return listener_.get() != nullptr && !core_->broken.load();
         listener_tried_ = true;
-        ListenerHandle listener{xpc_connection_create_mach_service(
+        ConnectionHandle listener{xpc_connection_create_mach_service(
             kMacBridgeService.data(),
             dispatch_queue_create("com.yuzu.session-bridge.listener", DISPATCH_QUEUE_SERIAL),
             XPC_CONNECTION_MACH_SERVICE_LISTENER)};
@@ -424,7 +414,7 @@ private:
     const std::shared_ptr<ListenerCore> core_{std::make_shared<ListenerCore>()};
     std::mutex listener_mu_;
     bool listener_tried_{false};
-    ListenerHandle listener_;
+    ConnectionHandle listener_;
 };
 
 } // namespace
@@ -450,7 +440,7 @@ int run_mac_session_helper() {
                                            XPC_CONNECTION_MACH_SERVICE_PRIVILEGED),
         /*expect_knock=*/false, std::nullopt);
     // XPC shows the daemon this peer only at its first message: the knock, an empty dictionary.
-    xpc_connection_send_message(link.connection(), xpc_dictionary_create(nullptr, nullptr, 0));
+    xpc_connection_send_message(link.connection->get(), xpc_dictionary_create(nullptr, nullptr, 0));
     XpcChannel channel{std::move(link)};
 
     HelperExit ended = run_session_helper(channel, HelperTimes{});
