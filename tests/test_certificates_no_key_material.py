@@ -93,7 +93,8 @@ KEYCHAIN_CPP = ROOT / "agents/core/src/keychain_read.cpp"
 KEYCHAIN_HPP = ROOT / "agents/core/include/yuzu/agent/keychain_read.hpp"
 SHARED_NAMES = ("cert_der.hpp", "cert_object.hpp", "cert_rows.hpp", "cert_filter.hpp", "cert_x509.hpp",
                 "cert_ssh_blob.hpp", "cert_ssh.hpp", "cert_openpgp.hpp", "cert_keybox.hpp",
-                "sealed_token.hpp")
+                "sealed_token.hpp", "cert_revocation.hpp", "cert_request.hpp", "cert_cvc.hpp", "cert_cms.hpp",
+                "cert_signed_relatives.hpp", "cert_efi_siglist.hpp")
 WIN_READ = WIN_READ_CPP.name
 
 # The SSH and OpenPGP fixtures hold PUBLIC material only and say where they came from.
