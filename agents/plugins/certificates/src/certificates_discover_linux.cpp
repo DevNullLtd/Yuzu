@@ -59,7 +59,7 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     if (table_ok)
         mounts = yuzu::shared::network_mount_points(table.data, /*strict=*/true);
 
-    const FileLeg leg = make_posix_file_leg(mounts, ctx.stop);
+    const FileLeg leg = paced(make_posix_file_leg(mounts, ctx.stop), ctx.pace);
 
     const auto add = [&](std::string_view root, bool p11kit_only) {
         Source s;
