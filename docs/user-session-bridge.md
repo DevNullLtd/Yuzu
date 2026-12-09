@@ -179,10 +179,12 @@ its stop). The install and uninstall scripts treat both files like the agent's o
    restart the agent under a LaunchDaemon definition that declares the service;
 3. registers a wait slot for that uid, then runs `launchctl kickstart -k gui/<uid>/com.yuzu.session-helper`
    through the bounded argv runner (5 s for every `launchctl` run of one start together). When
-   launchctl answers that the job is not loaded in that domain (exit 113: a user who signed in before
-   the install, or a job that was booted out) it runs `launchctl bootstrap gui/<uid>
+   launchctl answers that the job is not loaded in that domain (exit 113, measured on kickstart in a
+   stand-in: a user who signed in before the install, or a job that was booted out) it runs `launchctl bootstrap gui/<uid>
    /Library/LaunchAgents/com.yuzu.session-helper.plist` once and starts again; nothing is remembered
-   between calls. Exit 112 (no such domain) is `macos:no_gui_session`; a plist missing at its fixed path
+   between calls. Exit 112, launchctl's own code for a missing domain (`launchctl error 112` prints "Could not find
+   specified domain"; a kickstart into a gui domain that does not exist was not run), is
+   `macos:no_gui_session`; a plist missing at its fixed path
    (one `lstat`, before any `launchctl` run) is `macos:helper_not_installed`; a deadline is
    `macos:trigger:deadline_exceeded`; a bootstrap that failed and a second start that still found no
    job is `macos:bootstrap_failed`; anything else is `macos:trigger_failed`. A second start for a uid
