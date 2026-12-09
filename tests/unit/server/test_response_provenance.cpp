@@ -12,6 +12,7 @@
 // way each kind of reader would. Every PG case runs the same expectations through both paths: the
 // two paths share one function, and a divergence is the defect.
 #include <algorithm>
+#include <atomic>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -855,6 +856,60 @@ TEST_CASE("numbered plugin output matching control text survives both ingest pat
         CHECK(row.response_frame_position == (row.output == "__keepalive__" ? 1 : 2));
         CHECK((row.output == "__keepalive__" || row.output == "__timing__|10"));
     }
+}
+
+TEST_CASE("a failed live update preserves the only response frame and its completion",
+          "[pg][server][response_provenance][live_response_failure]") {
+    const bool direct = GENERATE(false, true);
+    const std::string event = GENERATE(as<std::string>{}, "timing", "output");
+    CAPTURE(direct, event);
+    YUZU_REQUIRE_PG_DB_TPL(db, provenance_tpl);
+    Harness h(db.dsn(), direct);
+    const std::string id = "echo-one-frame";
+    const std::string attempt = "11111111-1212-4111-8111-123456789abc";
+    const auto exec = make_execution(h, "def-prov-live-update");
+    h.dispatched(id, "echo", exec);
+    h.svc.record_send_time(id);
+    std::atomic<bool> interrupted{false};
+    const auto listener = h.bus.subscribe([&](const auto& e) {
+        if (e.event_type == event) {
+            interrupted = true;
+            throw std::bad_alloc();
+        }
+    });
+    auto data = running(id, "one witnessed row");
+    data.set_response_attempt_id(attempt);
+    data.set_response_frame_position(1);
+    h.ingest(data);
+    h.bus.unsubscribe(listener);
+    REQUIRE(interrupted.load());
+    const auto running_rows = h.all_rows(id);
+    REQUIRE(running_rows.size() == 1);
+    CHECK(running_rows[0].output == "one witnessed row");
+    auto statuses = h.tracker->get_agent_statuses(exec);
+    REQUIRE(statuses.size() == 1);
+    CHECK(statuses[0].agent_id == h.agent());
+    CHECK(statuses[0].status == "running");
+    CHECK_FALSE(statuses[0].response_dropped);
+
+    auto done = frame(id, apb::CommandResponse::SUCCESS, "");
+    done.set_response_attempt_id(attempt);
+    done.set_response_frame_position(1);
+    done.set_plugin_result_status(apb::CommandResponse::PLUGIN_RESULT_OK);
+    done.set_response_completeness(apb::CommandResponse::RESPONSE_COMPLETENESS_FULL);
+    h.ingest(done);
+    const auto rows = h.all_rows(id);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].execution_id == exec);
+    CHECK(rows[0].output == "one witnessed row");
+    CHECK(rows[0].response_attempt_id == attempt);
+    CHECK(rows[0].response_frame_position == 1);
+    CHECK(rows[0].response_frame_count == 1);
+    CHECK(rows[0].response_completeness == 1);
+    statuses = h.tracker->get_agent_statuses(exec);
+    REQUIRE(statuses.size() == 1);
+    CHECK(statuses[0].status == "success");
+    CHECK_FALSE(statuses[0].response_dropped);
 }
 
 TEST_CASE("an unverified Echo schema cannot label later rows with a previous command's columns",

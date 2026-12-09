@@ -505,7 +505,7 @@ public:
 
     void reset_echo_header(const std::string& command_id);
     void publish_output_rows(const std::string& command_id, const std::string& agent_id, const std::string& plugin,
-                             const std::string& raw_output);
+                             const std::string& raw_output) noexcept;
 
     // -- OTA Update RPCs -------------------------------------------------------
 

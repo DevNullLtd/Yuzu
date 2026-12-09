@@ -16,6 +16,7 @@
 #include <grpc/grpc_security_constants.h>
 
 #include <chrono>
+#include <cstdio>
 #include <ctime>
 
 #include "analytics_event_store.hpp"
@@ -1794,22 +1795,6 @@ grpc::Status AgentServiceImpl::Subscribe(
             if (prov.outcome == ProvenanceOutcome::kLookupDegraded)
                 note_unverified_frame(resp.command_id(), agent_id);
 
-            // Track first response for server-side latency
-            {
-                std::lock_guard lock(cmd_times_mu_);
-                if (!cmd_first_seen_.contains(resp.command_id())) {
-                    cmd_first_seen_.insert(resp.command_id());
-                    auto it = cmd_send_times_.find(resp.command_id());
-                    if (it != cmd_send_times_.end()) {
-                        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                           std::chrono::steady_clock::now() - it->second)
-                                           .count();
-                        bus_.publish("timing", "<strong id=\"stat-network\" hx-swap-oob=\"true\">" +
-                                                   std::to_string(elapsed) + " ms</strong>");
-                    }
-                }
-            }
-
             // The plugin is the one the SERVER recorded at dispatch (or the unverified label),
             // never one parsed from the command id the agent echoes (#4990).
             const std::string& plugin = prov.plugin;
@@ -2246,22 +2231,6 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
         }
         if (prov.outcome == ProvenanceOutcome::kLookupDegraded) // see the Subscribe twin
             note_unverified_frame(resp.command_id(), agent_id);
-
-        // Track first response for server-side latency
-        {
-            std::lock_guard lock(cmd_times_mu_);
-            if (!cmd_first_seen_.contains(resp.command_id())) {
-                cmd_first_seen_.insert(resp.command_id());
-                auto it = cmd_send_times_.find(resp.command_id());
-                if (it != cmd_send_times_.end()) {
-                    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::steady_clock::now() - it->second)
-                                       .count();
-                    bus_.publish("timing", "<strong id=\"stat-network\" hx-swap-oob=\"true\">" +
-                                               std::to_string(elapsed) + " ms</strong>");
-                }
-            }
-        }
 
         const std::string& plugin = prov.plugin;
         publish_output_rows(resp.command_id(), agent_id, plugin, resp.output());
@@ -2752,7 +2721,22 @@ void AgentServiceImpl::reset_echo_header(const std::string& command_id) {
 
 void AgentServiceImpl::publish_output_rows(const std::string& command_id, const std::string& agent_id,
                                           const std::string& plugin,
-                                           const std::string& raw_output) {
+                                           const std::string& raw_output) noexcept try {
+    // Timing and output are live dashboard observations. Either publication can
+    // throw when a listener cannot enqueue an event. It must not abort ingestion
+    // before the sole copy of the agent's frame reaches the store and tracker.
+    std::optional<std::chrono::milliseconds> elapsed;
+    {
+        std::lock_guard lock(cmd_times_mu_);
+        if (cmd_first_seen_.insert(command_id).second) {
+            if (const auto it = cmd_send_times_.find(command_id); it != cmd_send_times_.end())
+                elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - it->second);
+        }
+    }
+    if (elapsed)
+        bus_.publish("timing", "<strong id=\"stat-network\" hx-swap-oob=\"true\">" +
+                                   std::to_string(elapsed->count()) + " ms</strong>");
     if (raw_output.empty())
         return;
     // #4990: the "output" stream is shared by every dashboard session, with no per-subscriber
@@ -2845,6 +2829,9 @@ void AgentServiceImpl::publish_output_rows(const std::string& command_id, const 
             html += "<tr id=\"empty-row\" hx-swap-oob=\"delete\"></tr>";
         bus_.publish("output", html);
     }
+} catch (...) {
+    // The listener may have exhausted memory. Keep the diagnostic allocation-free.
+    std::fputs("Yuzu: live response update failed; continuing response ingestion\n", stderr);
 }
 
 // -- OTA Update RPCs ----------------------------------------------------------
