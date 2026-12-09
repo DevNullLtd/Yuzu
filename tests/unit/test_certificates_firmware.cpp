@@ -9,7 +9,7 @@
  *  - the variable set and order of each source: "the two sources read their variables in order".
  *  - the `efi.variable` and `efi.owner` properties, the occurrence's store and discriminator: "rows for each variable".
  *  - a hash-only list giving no row and no gap: "hash-only dbx is complete with zero rows".
- *  - too_large and the framing's `ok` being gaps: "over-cap variable is partial".
+ *  - too_large, the framing's `ok` and its `capped` being gaps: "over-cap variable is partial".
  *  - `unknown_lists` being a gap: "unknown signature list type is partial|format_unsupported".
  *  - the absent answer: "no efi directory is complete and absent" (a source reading every variable absent is complete
  *    with the reason `absent`; one absent variable among read ones is not).
@@ -220,7 +220,7 @@ TEST_CASE("firmware sources: over-cap variable is partial", "[cert][firmware]") 
         CHECK(c.items.size() == sc::efi::kMaxSigListCerts); // what framed is kept
         REQUIRE(c.gaps.size() == 1);
         CHECK(c.gaps[0].state == "partial");
-        CHECK(c.gaps[0].reason == "format_unsupported");
+        CHECK(c.gaps[0].reason == "walk_budget");
     }
 }
 

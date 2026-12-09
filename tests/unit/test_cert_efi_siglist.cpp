@@ -14,7 +14,8 @@
  *  - S4 the signature size floor and the whole-entries test: "a signature size of zero", "an entry area that is not
  *    whole entries" and "an empty list ignores its signature size".
  *  - S5 an X.509 entry with no certificate octets: "an X.509 entry with no certificate".
- *  - S6 the certificate cap, per variable and not per list: "the cap, one list" and "the cap, across lists".
+ *  - the certificate cap, per variable and not per list, stopping with `capped` set and `ok` kept: "the cap, one
+ *    list" and "the cap, across lists".
  *  - a failing list giving no entry (it is read whole or not at all): "a list that fails gives no entry".
  *  - the owner GUID text (mixed-endian fields): "one X.509 list".
  */
@@ -268,12 +269,14 @@ TEST_CASE("efi siglist: the cap, one list: 4,096 certificates are read and the 4
         entries.push_back(entry(cert(static_cast<unsigned char>(i))));
     const auto at_cap = parse(list(kX509, entries));
     CHECK(at_cap.ok);
+    CHECK_FALSE(at_cap.capped); // nothing was left unread
     CHECK(at_cap.x509.size() == 4096);
 
     entries.push_back(entry(cert(0xFF)));
     const Bytes over_data = list(kX509, entries);
     const auto over = parse(over_data);
-    CHECK_FALSE(over.ok);
+    CHECK(over.ok); // what was read is well formed
+    CHECK(over.capped);
     CHECK(over.x509.size() == 4096);
     CHECK(of(over.x509.back()) == cert(static_cast<unsigned char>(4095)));
 }
@@ -283,7 +286,8 @@ TEST_CASE("efi siglist: the cap, across lists: the total is bounded, not each li
     for (std::size_t i = 0; i < efi::kMaxSigListCerts; ++i)
         many.push_back(entry(cert(1)));
     const auto r = parse(cat({list(kX509, many), list(kX509, {entry(cert(2))})}));
-    CHECK_FALSE(r.ok);
+    CHECK(r.ok);
+    CHECK(r.capped);
     CHECK(r.x509.size() == 4096);
 }
 

@@ -26,10 +26,13 @@
  *   S4 a list that holds entries and a signature size below 16 (zero included), or an entry area that is not a
  *      whole number of entries; a list with no entry area is empty, whatever its signature size says;
  *   S5 an X.509 entry with no certificate octets after its owner GUID;
- *   S6 a 4,097th certificate (kMaxSigListCerts): the first 4,096 are kept and `ok` is cleared.
  * A list is read whole or not at all: a list that fails S2 to S5 gives no entry. Each list is at least 28 octets,
  * so the walk always advances; the work is bounded by the input, a hash list is counted and not walked, and an
  * X.509 list by kMaxSigListCerts. An empty input is `ok` with nothing in it.
+ *
+ * THE CAP. A 4,097th certificate (kMaxSigListCerts) stops the walk: the first 4,096 are kept and `capped` is set.
+ * `ok` stays true, because what was read is well formed; `capped` says that the rest of the input was not read, so
+ * a caller never takes the answer for the whole variable.
  *
  * NOT DONE. No signature, owner or hash is verified; nothing here says a certificate is trusted or that a hash
  * revokes anything. A signature list is a list of public objects (certificates and hashes of them): no private
@@ -61,7 +64,8 @@ struct SigLists {
     std::vector<SigEntry> x509;
     std::size_t hashes{};        ///< entries in lists of a hash type
     std::size_t unknown_lists{}; ///< lists of any other type, never read
-    bool ok{};                   ///< every list framed to the end of the input (see TOTALITY)
+    bool capped{};               ///< the walk stopped at kMaxSigListCerts with input left unread (see THE CAP)
+    bool ok{};                   ///< every list read was framed (see TOTALITY); stays true when `capped`
 };
 
 namespace detail {
@@ -150,8 +154,11 @@ inline constexpr std::array<Guid, 8> kHashTypes = {
             if (count != 0 && sig_size == kGuidBytes) // S5
                 return out;
             for (std::uint64_t i = 0; i < count; ++i) {
-                if (out.x509.size() == kMaxSigListCerts) // S6
+                if (out.x509.size() == kMaxSigListCerts) { // the cap
+                    out.capped = true;
+                    out.ok = true;
                     return out;
+                }
                 const auto entry = entries.subspan(static_cast<std::size_t>(i * sig_size), static_cast<std::size_t>(sig_size));
                 out.x509.push_back({guid_text(entry), entry.subspan(kGuidBytes)});
             }

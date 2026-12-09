@@ -18,8 +18,9 @@
 // COVERAGE, per variable, never an empty success for a variable that was not read:
 //   every variable absent                               complete, reason `absent`, no rows
 //   read, every list framed, no list of another type    complete (a hash-only dbx is complete with no rows)
-//   read, a list that does not frame to the end, a list of a type this build does not read, or more than
-//     kMaxSigListCerts certificates                     partial, `format_unsupported`; the certificates framed are kept
+//   read, a list that does not frame to the end, or a list of a type this build does not read
+//                                                       partial, `format_unsupported`; the certificates framed are kept
+//   read, more than kMaxSigListCerts certificates       partial, `walk_budget`; the first kMaxSigListCerts are kept
 //   too_large (over the read's cap)                     partial, `format_unsupported`; no row of that variable
 //   permission_denied                                   inaccessible, `permission_denied`
 //   timed_out (no answer inside the read's deadline)    partial, `deadline_exceeded`
@@ -124,6 +125,8 @@ struct VariableResult {
         const sc::efi::SigLists lists = sc::efi::parse_signature_lists(got.data);
         if (!lists.ok || lists.unknown_lists != 0)
             out.gaps.push_back({"partial", "format_unsupported"});
+        if (lists.capped) // the walk stopped with input unread: never taken for the whole variable
+            out.gaps.push_back({"partial", "walk_budget"});
         const std::string name{variable_name(var)};
         for (const sc::efi::SigEntry& e : lists.x509) {
             cd::Item item;
