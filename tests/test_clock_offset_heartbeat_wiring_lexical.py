@@ -23,15 +23,20 @@ agent.cpp, #1492). This gate pins the wiring those cases cannot see:
    and the jump count and last size are class members declared after it (so they survive a
    reconnect).
 4. Just before the RPC, in this order: the step check on its own fresh (wall, sleep-inclusive)
-   pair (it may log, so it runs before the exchange is timed), then the send time on the wall,
-   sleep-inclusive and steady clocks, then `hb_stub->Heartbeat(`. Reusing `sent_at` (stamped before
-   the tags are built) would bias the offset; dropping the sleep-inclusive read would let a sleep
-   during the call through.
+   pair (it may log, so it runs before the exchange is timed), then the send time on the
+   sleep-inclusive, steady and wall clocks, then `hb_stub->Heartbeat(`. Both round-trip brackets
+   start before the wall read, so a suspend between the reads is inside the brackets (hidden sleep)
+   rather than between a pre-sleep wall reading and a post-sleep reply. Reusing `sent_at` (stamped
+   before the tags are built) would bias the offset; dropping the sleep-inclusive read would let a
+   sleep during the call through.
 5. The sample is made only under the `status.ok()` guard, only when the step check after the call
    saw no step, and is passed the sleep-inclusive round trip.
 6. Each of the four tag constants is written exactly once, and the tag block's catch erases all
    four (inside its own try) before warning, so a throw between two writes never sends an offset
    without its uncertainty.
+7. When the step check just before the RPC sees a step, it erases the offset pair (offset first)
+   from the request's tags: those values came from the window the step just flushed, and would
+   otherwise go out on this one heartbeat.
 
 The flag count in (1) is exact on purpose: a new read of `clock_offset_disable` (a fifth
 occurrence) is either a fourth guarded site that must also be pinned here, or a mistake.
@@ -63,12 +68,15 @@ POST_STEP = "!hb_clock_step(static_cast<std::int64_t>(wall_after), *mono)"
 T1_ORDER = (r"if \( ?! ?cfg_\.clock_offset_disable ?\) \{ const auto pre_wall_ms = "
             r"std::chrono::duration_cast<std::chrono::milliseconds>\( ?"
             r"std::chrono::system_clock::now\(\)\.time_since_epoch\(\) ?\) ?\.count\(\); "
-            r"if \( ?const auto pre_incl = clockoff::suspend_inclusive_now_ms\(\) ?\) "
-            r"\(void\)hb_clock_step\( ?static_cast<std::int64_t>\(pre_wall_ms\), \*pre_incl\); \} "
-            r"const auto hb_t1_wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>\( ?"
-            r"std::chrono::system_clock::now\(\)\.time_since_epoch\(\) ?\) ?\.count\(\); "
+            r"if \( ?const auto pre_incl = clockoff::suspend_inclusive_now_ms\(\); ?pre_incl && "
+            r"hb_clock_step\( ?static_cast<std::int64_t>\(pre_wall_ms\), \*pre_incl\) ?\) \{ "
+            r"try \{ tags\.erase\(clockoff::kClockTagOffsetMs\); "
+            r"tags\.erase\(clockoff::kClockTagUncertMs\); \} catch \(\.\.\.\) \{ "
+            r"hb_clock_contain\( ?0, (?:\"[^\"]*\" ?)+\); \} \} \} "
             r"const auto hb_t1_incl = clockoff::suspend_inclusive_now_ms\(\); "
             r"const auto hb_t1_steady = std::chrono::steady_clock::now\(\); "
+            r"const auto hb_t1_wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>\( ?"
+            r"std::chrono::system_clock::now\(\)\.time_since_epoch\(\) ?\) ?\.count\(\); "
             r"auto status = hb_stub->Heartbeat\(")
 SAMPLE = (SAMPLE_GUARD + r" const auto mono = clockoff::suspend_inclusive_now_ms\(\); "
           r"const auto wall_after = std::chrono::duration_cast<std::chrono::milliseconds>\( ?"
@@ -121,8 +129,9 @@ def problems(src):
             out.append(f"`{member}` must be a class member declared once, after the heartbeat "
                        "loop (3)")
     if len(re.findall(T1_ORDER, t)) != 1:
-        out.append("the pre-call step check, then the wall, sleep-inclusive and steady send "
-                   "times, must come immediately before hb_stub->Heartbeat(, in that order (4)")
+        out.append("the pre-call step check (erasing the offset pair on a step), then the "
+                   "sleep-inclusive, steady and wall send times, must come immediately before "
+                   "hb_stub->Heartbeat(, in that order (4), (7)")
     if len(re.findall(SAMPLE, t)) != 1 or t.count("clockoff::make_sample(") != 1:
         out.append("the sample must be made once, under the status.ok() guard, with the "
                    "sleep-inclusive round trip (5)")
@@ -192,8 +201,24 @@ class ClockOffsetWiringLexical(unittest.TestCase):
         self.assertTrue(problems(mutated), "mutation was NOT detected by the gate")
 
     def test_pre_rpc_step_check_dropped(self):  # (2), (4)
-        self.mutation_is_caught(r"\(void\)hb_clock_step\(static_cast<std::int64_t>\(pre_wall_ms\),"
-                                r"\s*\*pre_incl\);", "")
+        self.mutation_is_caught(r"pre_incl &&\s*hb_clock_step\(static_cast<std::int64_t>\(pre_wall_ms\),"
+                                r"\s*\*pre_incl\)", "pre_incl")
+
+    def test_pre_rpc_step_keeps_stale_pair(self):  # (7)
+        self.mutation_is_caught(r"tags\.erase\(clockoff::kClockTagOffsetMs\);\s*"
+                                r"tags\.erase\(clockoff::kClockTagUncertMs\);\s*\}\s*catch \(\.\.\.\) \{\s*"
+                                r"hb_clock_contain\(\s*0,",
+                                "} catch (...) { hb_clock_contain(0,")
+
+    def test_wall_read_before_brackets(self):  # (4)
+        wall = ("const auto hb_t1_wall_ms =\n"
+                "                                std::chrono::duration_cast<std::chrono::milliseconds>(\n"
+                "                                    std::chrono::system_clock::now().time_since_epoch())\n"
+                "                                    .count();\n")
+        incl = "const auto hb_t1_incl = clockoff::suspend_inclusive_now_ms();\n"
+        self.assertEqual(self.raw.count(wall), 1)
+        mutated = self.raw.replace(wall, "", 1).replace(incl, wall.lstrip() + "                            " + incl, 1)
+        self.assertTrue(problems(mutated), "mutation was NOT detected by the gate")
 
     def test_catch_erase_dropped(self):  # (6)
         self.mutation_is_caught(r"tags\.erase\(clockoff::kClockTagUncertMs\);", "")

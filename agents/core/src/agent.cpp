@@ -4047,16 +4047,36 @@ public:
                                     std::chrono::duration_cast<std::chrono::milliseconds>(
                                         std::chrono::system_clock::now().time_since_epoch())
                                         .count();
-                                if (const auto pre_incl = clockoff::suspend_inclusive_now_ms())
-                                    (void)hb_clock_step(static_cast<std::int64_t>(pre_wall_ms),
-                                                        *pre_incl);
+                                if (const auto pre_incl = clockoff::suspend_inclusive_now_ms();
+                                    pre_incl &&
+                                    hb_clock_step(static_cast<std::int64_t>(pre_wall_ms),
+                                                  *pre_incl)) {
+                                    // A step since the tag build: the offset pair in `tags`
+                                    // came from the window that step just flushed, so it does
+                                    // not describe the clock this heartbeat is sent under.
+                                    // Offset first: if the second erase throws, what is left
+                                    // is an uncertainty with no offset, which claims nothing.
+                                    // If the first throws, the stale pair goes out once and
+                                    // the next beat reports from the flushed (empty) window.
+                                    try {
+                                        tags.erase(clockoff::kClockTagOffsetMs);
+                                        tags.erase(clockoff::kClockTagUncertMs);
+                                    } catch (...) {
+                                        hb_clock_contain(0, "Stale clock-offset heartbeat tags "
+                                                            "may not have been removed");
+                                    }
+                                }
                             }
+                            // Both round-trip brackets start before the wall read, so a
+                            // suspend between them lands inside the brackets and is seen as
+                            // hidden sleep, rather than before them with the wall reading
+                            // already taken.
+                            const auto hb_t1_incl = clockoff::suspend_inclusive_now_ms();
+                            const auto hb_t1_steady = std::chrono::steady_clock::now();
                             const auto hb_t1_wall_ms =
                                 std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::system_clock::now().time_since_epoch())
                                     .count();
-                            const auto hb_t1_incl = clockoff::suspend_inclusive_now_ms();
-                            const auto hb_t1_steady = std::chrono::steady_clock::now();
                             auto status = hb_stub->Heartbeat(&ctx, req, &resp);
                             const auto hb_rtt_ms =
                                 std::chrono::duration_cast<std::chrono::milliseconds>(
