@@ -13,6 +13,11 @@
  * LC_VERSION_MIN_* commands and LC_SOURCE_VERSION. Every other command is skipped by its size.
  * When a command kind repeats, the first one wins. LC_BUILD_VERSION and the LC_VERSION_MIN_*
  * commands fill the one build_version, so the first of either kind wins.
+ *
+ * locate_macho_signatures reads one more command, LC_CODE_SIGNATURE, and only on that call (read_macho
+ * skips it by size): it follows the command to the slice's embedded-signature SuperBlob and
+ * returns the file range of the CMS SignedData in the blob's signature slot. Nothing is verified and
+ * no digest is computed. The SuperBlob is big-endian whatever the slice's byte order.
  */
 
 #pragma once
@@ -37,6 +42,7 @@ struct MachoLimits {
     std::size_t max_load_commands{1024};
     std::size_t max_commands_bytes{512 * 1024};
     std::size_t max_string_bytes{1024};
+    std::size_t max_superblob_count{64}; // BlobIndex entries locate_macho_signatures reads per slice
 };
 
 struct MachoDylibId {
@@ -76,6 +82,12 @@ struct MachoInfo {
     std::vector<MachoSlice> slices; // one for a thin file
 };
 
+// The CMS SignedData of one slice's code signature, as a range of the file.
+struct MachoSignature {
+    std::uint64_t offset{0}; // file offset of the SignedData bytes (past the wrapper blob's 8-byte header)
+    std::uint64_t size{0};
+};
+
 // X.Y.Z from the 16.8.8 packing of a Mach-O version word.
 [[nodiscard]] inline std::string format_dylib_version(std::uint32_t v) {
     return std::to_string(v >> 16) + '.' + std::to_string((v >> 8) & 0xFFu) + '.' +
@@ -106,12 +118,27 @@ inline constexpr std::uint32_t kLcSourceVersion = 0x2A;     // LC_SOURCE_VERSION
 inline constexpr std::uint32_t kLcVersionMinTvos = 0x2F;    // LC_VERSION_MIN_TVOS
 inline constexpr std::uint32_t kLcVersionMinWatchos = 0x30; // LC_VERSION_MIN_WATCHOS
 inline constexpr std::uint32_t kLcBuildVersion = 0x32;      // LC_BUILD_VERSION
+inline constexpr std::uint32_t kLcCodeSignature = 0x1D;     // LC_CODE_SIGNATURE
 
 inline constexpr std::size_t kMinDylibCmd = 24;       // dylib_command
 inline constexpr std::size_t kMinUuidCmd = 24;        // uuid_command: 8 + 16
 inline constexpr std::size_t kMinBuildVersionCmd = 24; // build_version_command (tools[] ignored)
 inline constexpr std::size_t kMinVersionMinCmd = 16;  // version_min_command
 inline constexpr std::size_t kMinSourceVersionCmd = 16; // source_version_command
+inline constexpr std::size_t kMinLinkeditDataCmd = 16;  // linkedit_data_command: cmd, cmdsize, dataoff, datasize
+
+inline constexpr std::uint32_t kCsMagicEmbeddedSignature = 0xFADE0CC0u; // CSMAGIC_EMBEDDED_SIGNATURE, a SuperBlob
+inline constexpr std::uint32_t kCsMagicBlobWrapper = 0xFADE0B01u;       // CSMAGIC_BLOBWRAPPER, the CMS signature
+inline constexpr std::uint32_t kCsSlotSignature = 0x10000u;             // CSSLOT_SIGNATURESLOT
+inline constexpr std::size_t kSuperBlobHeaderBytes = 12; // magic, length, count
+inline constexpr std::size_t kBlobIndexBytes = 8;        // type, offset
+inline constexpr std::size_t kBlobHeaderBytes = 8;       // magic, length
+
+// LC_CODE_SIGNATURE's data, relative to the start of its slice.
+struct CodeSignature {
+    std::uint32_t dataoff{0};
+    std::uint32_t datasize{0};
+};
 
 [[nodiscard]] constexpr bool is_fat_magic(std::uint32_t m) noexcept {
     return m == kFatMagic || m == kFatMagic64;
@@ -134,9 +161,12 @@ slice_read(Reader& r, std::uint64_t base, std::uint64_t slice_size, std::uint64_
 }
 
 // The first min(size, 32) bytes of the slice, already read by the caller.
+// `code_signature`, when given, receives the slice's first LC_CODE_SIGNATURE; a caller that passes
+// none (read_macho) skips that command by its size like any other.
 [[nodiscard]] inline std::expected<MachoSlice, ParseError>
 parse_thin(Reader& r, std::uint64_t base, std::uint64_t size, std::string_view head,
-           const MachoLimits& lim, std::optional<std::uint32_t>* header_file_type) {
+           const MachoLimits& lim, std::optional<std::uint32_t>* header_file_type,
+           std::optional<CodeSignature>* code_signature = nullptr) {
     if (head.size() < 4)
         return std::unexpected(ParseError::truncated);
     const std::uint32_t magic = u32(head, 0, std::endian::big);
@@ -249,27 +279,32 @@ parse_thin(Reader& r, std::uint64_t base, std::uint64_t size, std::string_view h
             }
             break;
         }
+        case kLcCodeSignature: {
+            if (!code_signature)
+                break;
+            if (csz < kMinLinkeditDataCmd)
+                return std::unexpected(ParseError::malformed);
+            if (!*code_signature)
+                *code_signature = CodeSignature{u32(c, 8, o), u32(c, 12, o)};
+            break;
+        }
         default: break; // skipped by its size
         }
     }
     return s;
 }
 
-} // namespace macho_detail
-
-// `thin_file_type`, when given, is cleared on entry and set to a THIN file's filetype as soon as its
-// header is read, so a caller can still classify a file whose load commands do not parse. A universal
-// file leaves it empty: each slice carries its own file_type.
+// The thin or universal walk over a Reader the caller owns, so one budget can serve more than the
+// slice headers. `thin_file_type` is cleared on entry, as read_macho documents. `code_signatures`,
+// when given, receives one entry per slice, in slice order: its LC_CODE_SIGNATURE, or none.
 [[nodiscard]] inline std::expected<MachoInfo, ParseError>
-read_macho(const Source& src, const MachoLimits& lim = {}, ReadBudget budget = {},
-           std::optional<std::uint32_t>* thin_file_type = nullptr) {
-    using namespace macho_detail;
+read_slices(Reader& r, const MachoLimits& lim, std::optional<std::uint32_t>* thin_file_type,
+            std::vector<std::optional<CodeSignature>>* code_signatures = nullptr) {
     if (thin_file_type)
         thin_file_type->reset();
-    if (src.size < 4)
+    if (r.size() < 4)
         return std::unexpected(ParseError::not_this_format);
-    Reader r(src, budget);
-    const std::uint64_t head_len = src.size < kHeader64Bytes ? src.size : kHeader64Bytes;
+    const std::uint64_t head_len = r.size() < kHeader64Bytes ? r.size() : kHeader64Bytes;
     auto head_read = r.read(0, static_cast<std::size_t>(head_len));
     if (!head_read)
         return std::unexpected(head_read.error());
@@ -278,10 +313,14 @@ read_macho(const Source& src, const MachoLimits& lim = {}, ReadBudget budget = {
 
     MachoInfo info;
     if (!is_fat_magic(magic)) {
-        auto thin = parse_thin(r, 0, src.size, head, lim, thin_file_type);
+        std::optional<CodeSignature> code_signature;
+        auto thin = parse_thin(r, 0, r.size(), head, lim, thin_file_type,
+                               code_signatures ? &code_signature : nullptr);
         if (!thin)
             return std::unexpected(thin.error());
         info.slices.push_back(std::move(*thin));
+        if (code_signatures)
+            code_signatures->push_back(code_signature);
         return info;
     }
 
@@ -307,6 +346,8 @@ read_macho(const Source& src, const MachoLimits& lim = {}, ReadBudget budget = {
 
     info.fat = true;
     info.slices.reserve(nfat); // so keeping a slice cannot fail after its type was read
+    if (code_signatures)
+        code_signatures->reserve(nfat);
     for (std::uint32_t i = 0; i < nfat; ++i) {
         const std::size_t at = static_cast<std::size_t>(i) * entry;
         MachoSlice s;
@@ -321,7 +362,8 @@ read_macho(const Source& src, const MachoLimits& lim = {}, ReadBudget budget = {
             s.size = u32(table, at + 12, std::endian::big);
         }
         const auto end = checked_add(s.offset, s.size);
-        if (!end || *end > src.size || s.size < 4) {
+        std::optional<CodeSignature> code_signature;
+        if (!end || *end > r.size() || s.size < 4) {
             s.error = ParseError::truncated;
         } else {
             const std::size_t n =
@@ -334,7 +376,8 @@ read_macho(const Source& src, const MachoLimits& lim = {}, ReadBudget budget = {
                 if (!sh) {
                     s.error = sh.error();
                 } else {
-                    auto parsed = parse_thin(r, s.offset, s.size, *sh, lim, &seen);
+                    auto parsed = parse_thin(r, s.offset, s.size, *sh, lim, &seen,
+                                             code_signatures ? &code_signature : nullptr);
                     if (parsed)
                         s = std::move(*parsed);
                     else
@@ -349,8 +392,118 @@ read_macho(const Source& src, const MachoLimits& lim = {}, ReadBudget budget = {
             }
         }
         info.slices.push_back(std::move(s));
+        if (code_signatures)
+            code_signatures->push_back(code_signature);
     }
     return info;
+}
+
+// The CMS SignedData range of one slice's embedded signature, or none: no data, no signature slot,
+// or an empty wrapper (what an ad hoc signature carries). Everything the SuperBlob names is checked
+// against its own length, which is checked against the command's data, which is checked against the
+// slice, before it is read.
+[[nodiscard]] inline std::expected<std::optional<MachoSignature>, ParseError>
+locate_in_slice(Reader& r, const MachoSlice& slice, const CodeSignature& cs, const MachoLimits& lim) {
+    const std::endian big = std::endian::big;
+    if (cs.datasize == 0)
+        return std::optional<MachoSignature>{};
+    const auto data_end = checked_add(cs.dataoff, cs.datasize);
+    if (!data_end || *data_end > slice.size)
+        return std::unexpected(ParseError::truncated);
+    if (cs.datasize < kSuperBlobHeaderBytes)
+        return std::unexpected(ParseError::malformed);
+    auto head = slice_read(r, slice.offset, slice.size, cs.dataoff, kSuperBlobHeaderBytes);
+    if (!head)
+        return std::unexpected(head.error());
+    if (u32(*head, 0, big) != kCsMagicEmbeddedSignature)
+        return std::unexpected(ParseError::malformed);
+    const std::uint64_t length = u32(*head, 4, big);
+    const std::uint64_t count = u32(*head, 8, big);
+    if (count > lim.max_superblob_count)
+        return std::unexpected(ParseError::limit_exceeded);
+    // The count is at most max_superblob_count, so the index size cannot overflow.
+    const std::uint64_t index_end = kSuperBlobHeaderBytes + count * kBlobIndexBytes;
+    if (length > cs.datasize || length < index_end)
+        return std::unexpected(ParseError::malformed);
+    if (count == 0)
+        return std::optional<MachoSignature>{};
+    auto index = slice_read(r, slice.offset, slice.size, cs.dataoff + kSuperBlobHeaderBytes,
+                            static_cast<std::size_t>(count * kBlobIndexBytes));
+    if (!index)
+        return std::unexpected(index.error());
+    std::optional<std::uint64_t> wrapper_at; // the first signature slot's blob, relative to the SuperBlob
+    for (std::uint64_t i = 0; i < count; ++i) {
+        const std::uint32_t type = u32(*index, i * kBlobIndexBytes, big);
+        const std::uint64_t offset = u32(*index, i * kBlobIndexBytes + 4, big);
+        if (offset > length || length - offset < kBlobHeaderBytes)
+            return std::unexpected(ParseError::malformed); // a blob header must lie inside the SuperBlob
+        if (type == kCsSlotSignature && !wrapper_at)
+            wrapper_at = offset;
+    }
+    if (!wrapper_at)
+        return std::optional<MachoSignature>{};
+    auto blob = slice_read(r, slice.offset, slice.size, cs.dataoff + *wrapper_at, kBlobHeaderBytes);
+    if (!blob)
+        return std::unexpected(blob.error());
+    if (u32(*blob, 0, big) != kCsMagicBlobWrapper)
+        return std::unexpected(ParseError::malformed);
+    const std::uint64_t blob_length = u32(*blob, 4, big);
+    if (blob_length < kBlobHeaderBytes || blob_length > length - *wrapper_at)
+        return std::unexpected(ParseError::malformed);
+    if (blob_length == kBlobHeaderBytes)
+        return std::optional<MachoSignature>{}; // an empty wrapper: an ad hoc signature
+    // Inside the slice (checked above), which read_slices has put inside the file.
+    const auto at = checked_add(slice.offset, cs.dataoff + *wrapper_at + kBlobHeaderBytes);
+    if (!at)
+        return std::unexpected(ParseError::malformed);
+    return MachoSignature{*at, blob_length - kBlobHeaderBytes};
+}
+
+} // namespace macho_detail
+
+// `thin_file_type`, when given, is cleared on entry and set to a THIN file's filetype as soon as its
+// header is read, so a caller can still classify a file whose load commands do not parse. A universal
+// file leaves it empty: each slice carries its own file_type.
+[[nodiscard]] inline std::expected<MachoInfo, ParseError>
+read_macho(const Source& src, const MachoLimits& lim = {}, ReadBudget budget = {},
+           std::optional<std::uint32_t>* thin_file_type = nullptr) {
+    Reader r(src, budget);
+    return macho_detail::read_slices(r, lim, thin_file_type);
+}
+
+// The CMS SignedData of each slice's code signature, in slice order, as file ranges: one per slice
+// that has a signature with a non-empty CMS blob. A slice with no LC_CODE_SIGNATURE, no data, no
+// signature slot, or an ad hoc signature (an empty wrapper) adds nothing and is not an error. Errors
+// are those of read_macho, plus: truncated for signature data outside its slice, malformed for an
+// LC_CODE_SIGNATURE under 16 bytes, a SuperBlob or wrapper with the wrong magic or a length or
+// offset outside its container, limit_exceeded for more than lim.max_superblob_count index
+// entries. Unlike read_macho, a slice that fails fails the call: a signature is never reported as
+// absent because its slice did not parse. A Source that throws, or an allocation that fails, reads
+// as io: nothing escapes. One Reader serves the whole call.
+[[nodiscard]] inline std::expected<std::vector<MachoSignature>, ParseError>
+locate_macho_signatures(const Source& src, const MachoLimits& lim = {}, ReadBudget budget = {}) try {
+    using namespace macho_detail;
+    Reader r(src, budget);
+    std::vector<std::optional<CodeSignature>> signatures;
+    const auto info = read_slices(r, lim, nullptr, &signatures);
+    if (!info)
+        return std::unexpected(info.error());
+    std::vector<MachoSignature> out;
+    for (std::size_t i = 0; i < info->slices.size(); ++i) {
+        const MachoSlice& slice = info->slices[i];
+        if (slice.error)
+            return std::unexpected(*slice.error);
+        if (!signatures[i])
+            continue;
+        const auto found = locate_in_slice(r, slice, *signatures[i], lim);
+        if (!found)
+            return std::unexpected(found.error());
+        if (*found)
+            out.push_back(**found);
+    }
+    return out;
+} catch (...) {
+    return std::unexpected(ParseError::io); // a throwing Source, or an allocation failure
 }
 
 } // namespace yuzu::shared::binary_header
