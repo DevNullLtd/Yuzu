@@ -18,7 +18,7 @@
  * certificate is returned as the exact bytes of its own definite-length SEQUENCE.
  *
  * TOTALITY. Nothing escapes: a throw (an allocation failure, in practice) reads as nullopt from
- * `read_signed_data` and as no roles with Stop::count from `signer_roles`. Nothing reads outside its span. Every
+ * `read_signed_data` and as no roles with Stop::failed from `signer_roles`. Nothing reads outside its span. Every
  * element a SignedData holds is checked to `der::kMaxDepth` (detail::structure_ok) before it is used, so a
  * truncated element, a missing end-of-contents or a deeper nest is refused. A signer's unsigned attributes are
  * checked attribute by attribute: each is an OID and a SET, and one that carries more signature material is
@@ -75,8 +75,9 @@ struct SignedData {
 /// certificates or more than `detail::kMaxSignerInfos` signer infos (or countersignatures or nested values of one
 /// level). `malformed`: the outer value, a signer info or an attribute or an attribute value of a type the walk
 /// follows did not parse, or a certificate set entry that does not read or is not a definite-length SEQUENCE was
-/// skipped.
-enum class Stop { none, depth, count, malformed };
+/// skipped. `failed`: the walk threw (an allocation failure): it is no bound and no fault of the signature, and what it
+/// had found is not returned.
+enum class Stop { none, depth, count, malformed, failed };
 
 namespace detail {
 
@@ -757,14 +758,15 @@ inline void collect_roles(Bytes der, std::size_t depth, bool timestamp, Walk& w)
 ///
 /// `stop` is Stop::none only when the walk saw everything; in every other case the certificates found up to there
 /// are returned. A `der` whose outer value does not read as a ContentInfo to a SignedData gives no certificates and
-/// Stop::malformed. At most kMaxCmsCerts entries in all: a list that reaches that many is Stop::count (a further
-/// distinct certificate is dropped), as is a SignedData with more than detail::kMaxSignerInfos signer infos.
+/// Stop::malformed. A walk that threw (an allocation failure) gives no certificates and Stop::failed. At most
+/// kMaxCmsCerts entries in all: a list that reaches that many is Stop::count (a further distinct certificate is
+/// dropped), as is a SignedData with more than detail::kMaxSignerInfos signer infos.
 [[nodiscard]] inline Roles signer_roles(std::span<const unsigned char> der) try {
     detail::Walk w;
     detail::collect_roles(der, 0, false, w);
     return {std::move(w.certs), w.stop};
 } catch (...) {
-    return {{}, Stop::count}; // an allocation failure: the walk is incomplete
+    return {{}, Stop::failed}; // an allocation failure: the walk is incomplete, and no bound was reached
 }
 
 } // namespace yuzu::shared::cert::cms

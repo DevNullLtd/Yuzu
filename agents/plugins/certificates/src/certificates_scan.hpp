@@ -346,8 +346,8 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
 /// (a certificate it did not return has none) and `sign.format` is `format` (`authenticode`, `macho` or `catalogue`). Offsets
 /// are the blob's own (0): the reader adds the blob's place in the file, so one certificate held by two signatures of a file is
 /// two occurrences. Completeness: a walk that ended at the depth or count bound is `partial|walk_budget`, one that met a
-/// malformed part `partial|format_unsupported`, and the certificates found are reported in both; a blob neither input reads is
-/// `partial|unreadable_file`. The SignedData is read and never verified.
+/// malformed part `partial|format_unsupported`, and the certificates found are reported in both; a walk that threw (an
+/// allocation failure) and a blob neither input reads are `partial|unreadable_file`. The SignedData is read and never verified.
 [[nodiscard]] inline cd::ParsedFile signed_data_objects(std::string_view blob, std::string_view format) {
     cd::ParsedFile out;
     std::optional<cd::ParsedFile> outer = keystore::parse_pkcs7_der(blob);
@@ -392,6 +392,7 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
     case cms::Stop::depth:
     case cms::Stop::count: cd::detail::push_unique(out.gaps, {"partial", "walk_budget"}); break;
     case cms::Stop::malformed: cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"}); break;
+    case cms::Stop::failed: cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); break;
     }
     return out;
 }
