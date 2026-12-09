@@ -18,6 +18,8 @@
  *    follows the read, parsing the image configuration into a document (a second parse, or through with_json) or
  *    swapping its SAX parse for a document parse fails the lexical pin; the mutated copies of the header's code in
  *    that case prove the pin sees each of those edits.
+ *  - [stop]: asking `stop` after a call instead of before it, or ending the walk without the interrupted flag, or
+ *    returning the roots met so far, fails the cancellation case.
  *  - [coverage]: the three coverage mappings and the depth check fail their cases; accepting an image
  *    configuration whose shape is not object/rootfs object/diff_ids array of strings, or a layer whose parent is
  *    present and not a string, fails the shape cases.
@@ -27,10 +29,13 @@
 
 #include "certificates_container_layers.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -55,18 +60,21 @@ std::string quoted(const std::string& s) {
     return "\"" + s + "\"";
 }
 
-/// An in-memory tree: a file map, a directory map, and the paths every call asked for.
+/// An in-memory tree: a file map, a directory map, and the calls the resolve made.
 struct FakeFs {
     std::map<std::string, std::string> files;
     std::map<std::string, std::vector<std::string>> dirs;
-    std::map<std::string, cl::FsStatus> read_status; ///< overrides, by path
-    std::map<std::string, cl::FsStatus> list_status;
+    std::map<std::string, cl::ReadState> read_state; ///< overrides, by path
+    std::map<std::string, cl::ReadState> list_state;
     std::vector<std::string> reads;
     std::vector<std::string> lists;
+    std::size_t stops{};       ///< how many times `stop` was asked
+    std::size_t stop_before{}; ///< n > 0: `stop` is true when it is asked before call n (n - 1 calls were made)
     bool throw_on_read{};
 
     void file(const std::string& path, std::string content) { files[path] = std::move(content); }
     void dir(const std::string& path, std::vector<std::string> names) { dirs[path] = std::move(names); }
+    [[nodiscard]] std::size_t calls() const { return reads.size() + lists.size(); }
 
     cl::StoreFs fs() {
         cl::StoreFs out;
@@ -75,22 +83,43 @@ struct FakeFs {
             reads.push_back(path);
             if (throw_on_read)
                 throw std::runtime_error("boundary failure");
-            if (const auto o = read_status.find(path); o != read_status.end())
-                return cl::ReadSmall{o->second, {}};
+            cl::ReadSmall r;
+            r.owner = 0;
+            r.links = 1;
+            if (const auto o = read_state.find(path); o != read_state.end()) {
+                r.state = o->second;
+                return r;
+            }
             const auto it = files.find(path);
-            if (it == files.end())
-                return cl::ReadSmall{cl::FsStatus::not_found, {}};
-            return cl::ReadSmall{cl::FsStatus::ok, it->second};
+            if (it == files.end()) {
+                r.state = cl::ReadState::absent;
+                return r;
+            }
+            r.state = cl::ReadState::ok;
+            r.bytes = it->second;
+            return r;
         };
-        out.list_dir = [this](std::string_view p) {
+        out.list_dir = [this](std::string_view p, std::size_t) {
             const std::string path{p};
             lists.push_back(path);
-            if (const auto o = list_status.find(path); o != list_status.end())
-                return cl::ListDir{o->second, {}};
+            cl::ListDir r;
+            r.owner = 0;
+            if (const auto o = list_state.find(path); o != list_state.end()) {
+                r.state = o->second;
+                return r;
+            }
             const auto it = dirs.find(path);
-            if (it == dirs.end())
-                return cl::ListDir{cl::FsStatus::not_found, {}};
-            return cl::ListDir{cl::FsStatus::ok, it->second};
+            if (it == dirs.end()) {
+                r.state = cl::ReadState::absent;
+                return r;
+            }
+            r.state = cl::ReadState::ok;
+            r.names = it->second;
+            return r;
+        };
+        out.stop = [this] {
+            ++stops;
+            return stop_before != 0 && calls() + 1 == stop_before;
         };
         return out;
     }
@@ -171,6 +200,27 @@ bool anywhere(const cl::Layers& l, std::string_view needle) {
     return false;
 }
 
+std::vector<std::string> keys_of(const cl::Layers& l) {
+    std::vector<std::string> out;
+    for (const auto& r : l.roots)
+        out.push_back(r.key);
+    return out;
+}
+
+bool same_roots(const cl::Layers& a, const cl::Layers& b) {
+    if (a.roots.size() != b.roots.size())
+        return false;
+    for (std::size_t i = 0; i < a.roots.size(); ++i) {
+        const auto& x = a.roots[i];
+        const auto& y = b.roots[i];
+        if (x.path != y.path || x.key != y.key || x.store != y.store || x.image_id != y.image_id ||
+            x.image_name != y.image_name || x.image_refs != y.image_refs || x.layer != y.layer ||
+            x.container != y.container)
+            return false;
+    }
+    return true;
+}
+
 // ---- containers_storage fixture ----
 // One image of two layers (bottom, top) and one container above the top layer.
 
@@ -236,6 +286,12 @@ TEST_CASE("docker_overlay2: images sharing a base layer, and a container [docker
     CHECK(ctr->container == kContainer);
     CHECK(ctr->image_refs == 0);
     CHECK(ctr->image_name.empty());
+
+    // the key is the directory's name; the roots come back sorted by it, and the same store gives the same list
+    CHECK(base->key == kCacheBase);
+    CHECK(ctr->key == kMount);
+    CHECK(keys_of(out) == std::vector<std::string>{kCacheBase, kCacheA, kCacheB, kMount});
+    CHECK(same_roots(out, cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2)));
 }
 
 TEST_CASE("docker_overlay2: a layer no image lists is not a root, an untagged image keeps its id [docker]",
@@ -283,6 +339,10 @@ TEST_CASE("containers_storage: the parent chain of an image and a container laye
     CHECK(ctr->container == kStoreCtr);
     CHECK(ctr->image_name.empty());
     CHECK_FALSE(anywhere(out, kSentinel));
+
+    CHECK(top->key == kStoreTop);
+    CHECK(keys_of(out) == std::vector<std::string>{kStoreBottom, kStoreTop, kStoreCtrLayer});
+    CHECK(same_roots(out, cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage)));
 }
 
 TEST_CASE("containers_storage: a parent cycle ends and is a gap [storage]", "[certificates][container_layers]") {
@@ -292,6 +352,35 @@ TEST_CASE("containers_storage: a parent cycle ends and is a gap [storage]", "[ce
     CHECK(out.state == "partial");
     CHECK(out.reason == "format_unsupported");
     CHECK(by_layer(out, kStoreTop) != nullptr);
+}
+
+TEST_CASE("stop is asked before every call; true ends the resolve with no roots [stop]",
+          "[certificates][container_layers]") {
+    FakeFs whole = docker_fixture();
+    const auto full = cl::resolve_layers(whole.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    const std::size_t total = whole.calls();
+    REQUIRE(full.roots.size() == 4);
+    REQUIRE(total > 4);
+    CHECK_FALSE(full.interrupted);
+    CHECK(whole.stops == total); // asked once before each call, never in between
+
+    // before the first call, in the middle, and before the last call (three roots are resolved by then)
+    for (const std::size_t n : {std::size_t{1}, total / 2, total}) {
+        FakeFs f = docker_fixture();
+        f.stop_before = n;
+        const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(out.interrupted);
+        CHECK(out.roots.empty()); // a cut resolve is retried whole, never used in part
+        CHECK(f.calls() == n - 1);
+        CHECK(f.stops == n);
+    }
+
+    FakeFs s = storage_fixture();
+    s.stop_before = 3;
+    const auto cut = cl::resolve_layers(s.fs(), kStorage, cl::StoreKind::containers_storage);
+    CHECK(cut.interrupted);
+    CHECK(cut.roots.empty());
+    CHECK(s.calls() == 2);
 }
 
 namespace {
@@ -596,7 +685,7 @@ TEST_CASE("coverage: absent store, refusal, malformed and too deep metadata [cov
     }
     SECTION("a refusal on the store root is inaccessible") {
         FakeFs f = docker_fixture();
-        f.list_status[kDocker] = cl::FsStatus::permission_denied;
+        f.list_state[kDocker] = cl::ReadState::permission_denied;
         const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
         CHECK(out.state == "inaccessible");
         CHECK(out.reason == "permission_denied");
@@ -604,8 +693,8 @@ TEST_CASE("coverage: absent store, refusal, malformed and too deep metadata [cov
     }
     SECTION("a refusal on a metadata file is inaccessible and carries no root") {
         FakeFs f = docker_fixture();
-        f.read_status[std::string{kDocker} + "/image/overlay2/layerdb/mounts/" + kContainer + "/mount-id"] =
-            cl::FsStatus::permission_denied;
+        f.read_state[std::string{kDocker} + "/image/overlay2/layerdb/mounts/" + kContainer + "/mount-id"] =
+            cl::ReadState::permission_denied;
         const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
         CHECK(out.state == "inaccessible");
         CHECK(out.reason == "permission_denied");
@@ -650,7 +739,7 @@ TEST_CASE("coverage: absent store, refusal, malformed and too deep metadata [cov
     }
     SECTION("a failed read is partial read_failed") {
         FakeFs f = storage_fixture();
-        f.read_status[std::string{kStorage} + "/overlay-images/images.json"] = cl::FsStatus::failed;
+        f.read_state[std::string{kStorage} + "/overlay-images/images.json"] = cl::ReadState::failed;
         const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
         CHECK(out.state == "partial");
         CHECK(out.reason == "read_failed");

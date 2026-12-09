@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <map>
@@ -53,30 +54,42 @@ namespace yuzu::certificates_layers {
 namespace cd = ::yuzu::certificates_discover;
 
 inline constexpr std::size_t kMaxLayersPerStore = 1'024;
+inline constexpr std::size_t kListCap = 4'096; ///< names every listing is asked for
 inline constexpr int kMaxJsonDepth = 16;
 inline constexpr std::size_t kMaxNameBytes = 256;
 
-enum class FsStatus { ok, not_found, permission_denied, failed };
+enum class ReadState { ok, absent, permission_denied, failed };
 
+/// A whole small regular file. `owner` and `links` are the stamp of the read that delivered `bytes`; an unknown value
+/// is nullopt.
 struct ReadSmall {
-    FsStatus status{FsStatus::failed};
+    ReadState state{ReadState::failed};
     std::string bytes;
+    std::optional<std::uint64_t> owner;
+    std::optional<std::uint64_t> links;
 };
 
+/// One listing of at most the asked number of names. `owner` is the listed directory's; `truncated` holds when the
+/// directory has more names than were asked for.
 struct ListDir {
-    FsStatus status{FsStatus::failed};
+    ReadState state{ReadState::failed};
     std::vector<std::string> names;
+    std::optional<std::uint64_t> owner;
+    bool truncated{};
 };
 
+/// The boundary. `stop` is asked before every call to the other two; true ends the resolve.
 struct StoreFs {
-    std::function<ReadSmall(std::string_view path)> read_small; ///< a whole small regular file
-    std::function<ListDir(std::string_view path)> list_dir;     ///< the entry names of one directory
+    std::function<ReadSmall(std::string_view path)> read_small;
+    std::function<ListDir(std::string_view path, std::size_t cap)> list_dir;
+    std::function<bool()> stop;
 };
 
 enum class StoreKind { docker_overlay2, containers_storage };
 
 struct LayerRoot {
     std::string path;
+    std::string key;        ///< the layer directory's name: a cache id (docker) or a layer id (containers storage)
     std::string store;      ///< docker_overlay2 or containers_storage
     std::string image_id;
     std::string image_name; ///< the lexically first tag that reaches the layer; empty when untagged
@@ -86,9 +99,11 @@ struct LayerRoot {
 };
 
 struct Layers {
-    std::vector<LayerRoot> roots;
+    std::vector<LayerRoot> roots; ///< sorted by key, one root per key
     std::string state;
     std::string reason;
+    std::vector<std::pair<std::string, std::string>> more; ///< every further state and reason pair, in the order met
+    bool interrupted{}; ///< `stop` ended the resolve: no roots, and the caller resolves again
 };
 
 namespace detail {
@@ -235,6 +250,14 @@ private:
     bool bad_{};
 };
 
+/// An answer that holds no root.
+[[nodiscard]] inline Layers answer(std::string_view state, std::string_view reason) {
+    Layers out;
+    out.state = state;
+    out.reason = reason;
+    return out;
+}
+
 struct Acc {
     std::string layer;
     std::string container;
@@ -251,23 +274,38 @@ public:
     }
 
     Layers resolve(StoreKind kind) {
-        const ListDir probe = fs_.list_dir(root_);
-        if (probe.status == FsStatus::not_found)
-            return {{}, "complete", ""};
-        if (probe.status == FsStatus::permission_denied)
-            return {{}, "inaccessible", "permission_denied"};
-        if (probe.status != FsStatus::ok)
-            return {{}, "partial", "read_failed"};
+        if (!admit())
+            return finish();
+        const ListDir probe = fs_.list_dir(root_, kListCap);
+        if (probe.state == ReadState::absent)
+            return answer("complete", "");
+        if (probe.state == ReadState::permission_denied)
+            return answer("inaccessible", "permission_denied");
+        if (probe.state != ReadState::ok)
+            return answer("partial", "read_failed");
         if (kind == StoreKind::docker_overlay2)
             docker();
         else
             containers_storage();
-        if (denied_)
-            return {{}, "inaccessible", "permission_denied"};
+        if (denied_ && !interrupted_)
+            return answer("inaccessible", "permission_denied");
         return finish();
     }
 
 private:
+    /// Asked before every call to the boundary: false ends the walk, because `stop` is true (the action's stop or the
+    /// resolve's time budget) and the answer is the interrupted one.
+    [[nodiscard]] bool admit() {
+        if (interrupted_)
+            return false;
+        if (fs_.stop && fs_.stop())
+            interrupted_ = true;
+        return !interrupted_;
+    }
+
+    /// A refusal or a stop: nothing more is read.
+    [[nodiscard]] bool ended() const noexcept { return denied_ || interrupted_; }
+
     /// The first reason noted stays; finish() lets walk_budget outrank it.
     void note(std::string_view reason) {
         if (reason_.empty())
@@ -280,16 +318,18 @@ private:
     /// gap unless `absent_ok`.
     template <class F>
     void with_file(std::string_view rel, bool absent_ok, F&& use) {
+        if (!admit())
+            return;
         ReadSmall rs = fs_.read_small(path_of(rel));
         const cd::WipeOnExit wipe{rs.bytes};
-        switch (rs.status) {
-        case FsStatus::ok: use(rs.bytes); return;
-        case FsStatus::not_found:
+        switch (rs.state) {
+        case ReadState::ok: use(rs.bytes); return;
+        case ReadState::absent:
             if (!absent_ok)
                 note("format_unsupported");
             return;
-        case FsStatus::permission_denied: denied_ = true; return;
-        case FsStatus::failed: note("read_failed"); return;
+        case ReadState::permission_denied: denied_ = true; return;
+        case ReadState::failed: note("read_failed"); return;
         }
     }
 
@@ -309,17 +349,19 @@ private:
     }
 
     [[nodiscard]] std::optional<std::vector<std::string>> list(std::string_view rel, bool absent_ok) {
-        ListDir ld = fs_.list_dir(path_of(rel));
-        switch (ld.status) {
-        case FsStatus::ok:
+        if (!admit())
+            return std::nullopt;
+        ListDir ld = fs_.list_dir(path_of(rel), kListCap);
+        switch (ld.state) {
+        case ReadState::ok:
             std::sort(ld.names.begin(), ld.names.end());
             return std::move(ld.names);
-        case FsStatus::not_found:
+        case ReadState::absent:
             if (!absent_ok)
                 note("format_unsupported");
             return std::nullopt;
-        case FsStatus::permission_denied: denied_ = true; return std::nullopt;
-        case FsStatus::failed: note("read_failed"); return std::nullopt;
+        case ReadState::permission_denied: denied_ = true; return std::nullopt;
+        case ReadState::failed: note("read_failed"); return std::nullopt;
         }
         return std::nullopt;
     }
@@ -356,9 +398,16 @@ private:
 
     [[nodiscard]] Layers finish() {
         Layers out;
-        for (const auto& [id, a] : acc_) {
+        if (interrupted_) { // a cut resolve is never used in part: the caller resolves again
+            out.state = "partial";
+            out.reason = "walk_budget";
+            out.interrupted = true;
+            return out;
+        }
+        for (const auto& [id, a] : acc_) { // acc_ is ordered by key
             LayerRoot r;
             r.path = root_ + "/" + layer_dir_ + "/" + id + "/diff";
+            r.key = id;
             r.store = store_;
             r.layer = a.layer;
             r.container = a.container;
@@ -380,7 +429,7 @@ private:
 
     void docker() {
         constexpr std::string_view kImage = "image/overlay2";
-        if (!list(kImage, /*absent_ok=*/false) || denied_)
+        if (!list(kImage, /*absent_ok=*/false) || ended())
             return; // no image database: another storage driver, or a store never started
 
         std::map<std::string, std::set<std::string>> tags; // image id -> tags
@@ -405,7 +454,7 @@ private:
                 }
             }
         });
-        if (denied_)
+        if (ended())
             return;
 
         std::map<std::string, std::set<std::string>> joins; // diff id -> images that list it
@@ -420,7 +469,7 @@ private:
             with_file("image/overlay2/imagedb/content/sha256/" + name, false, [&](const std::string& bytes) {
                 parsed = json::sax_parse(bytes, &sax);
             });
-            if (denied_)
+            if (ended())
                 return;
             if (!parsed || !sax.shaped())
                 note("format_unsupported");
@@ -431,12 +480,12 @@ private:
                     note("format_unsupported");
             }
         }
-        if (denied_)
+        if (ended())
             return;
 
         const auto chains = list("image/overlay2/layerdb/sha256", true);
         for (const auto& chain : chains.value_or(std::vector<std::string>{})) {
-            if (over_ || denied_)
+            if (over_ || ended())
                 break;
             if (!is_id(chain)) {
                 note("format_unsupported");
@@ -467,12 +516,12 @@ private:
                 add_image(*cache, *diff, image, t == tags.end() ? kNone : t->second);
             }
         }
-        if (denied_)
+        if (ended())
             return;
 
         const auto mounts = list("image/overlay2/layerdb/mounts", true);
         for (const auto& container : mounts.value_or(std::vector<std::string>{})) {
-            if (over_ || denied_)
+            if (over_ || ended())
                 break;
             if (!is_id(container)) {
                 note("format_unsupported");
@@ -509,7 +558,7 @@ private:
                 parents[*id] = *parent;
             }
         });
-        if (denied_)
+        if (ended())
             return;
 
         with_json("overlay-images/images.json", true, [&](const json& doc) {
@@ -545,7 +594,7 @@ private:
                 }
             }
         });
-        if (denied_)
+        if (ended())
             return;
 
         with_json("overlay-containers/containers.json", true, [&](const json& doc) {
@@ -587,6 +636,7 @@ private:
     std::string reason_;
     bool over_{};
     bool denied_{};
+    bool interrupted_{};
 };
 
 } // namespace detail
@@ -599,7 +649,7 @@ private:
             return detail::Run{fs, store_root, "docker_overlay2", "overlay2"}.resolve(kind);
         return detail::Run{fs, store_root, "containers_storage", "overlay"}.resolve(kind);
     } catch (...) {
-        return {{}, "partial", "read_failed"};
+        return detail::answer("partial", "read_failed");
     }
 }
 
