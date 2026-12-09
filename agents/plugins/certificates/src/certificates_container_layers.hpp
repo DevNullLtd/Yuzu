@@ -129,6 +129,23 @@ using json = nl::json;
            std::none_of(s.begin(), s.end(), [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7f; });
 }
 
+/// The ownership rule: owned by uid 0; an owner the boundary could not report is a refusal.
+[[nodiscard]] inline bool root_owned(const std::optional<std::uint64_t>& owner) noexcept {
+    return owner.has_value() && *owner == 0;
+}
+
+/// A metadata file has exactly one link; a link count the boundary could not report is a refusal.
+[[nodiscard]] inline bool single_link(const std::optional<std::uint64_t>& links) noexcept {
+    return links.has_value() && *links == 1;
+}
+
+/// The text of a value file as a 64-hex id, or nothing.
+[[nodiscard]] inline std::optional<std::string> id_of(std::string_view s) {
+    if (!is_id(s))
+        return std::nullopt;
+    return std::string{s};
+}
+
 [[nodiscard]] inline std::string_view trimmed(std::string_view s) noexcept {
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' '))
         s.remove_suffix(1);
@@ -283,6 +300,10 @@ public:
             return answer("inaccessible", "permission_denied");
         if (probe.state != ReadState::ok)
             return answer("partial", "read_failed");
+        if (!root_owned(probe.owner))
+            return answer("inaccessible", "owner_or_link_refused");
+        if (const auto closed = layer_dir_gate())
+            return *closed;
         if (kind == StoreKind::docker_overlay2)
             docker();
         else
@@ -293,6 +314,23 @@ public:
     }
 
 private:
+    /// The directory that holds the layer directories must be root-owned, or no root is returned: a root is a path
+    /// below it.
+    [[nodiscard]] std::optional<Layers> layer_dir_gate() {
+        if (!admit())
+            return finish();
+        const ListDir dir = fs_.list_dir(path_of(layer_dir_), kListCap);
+        switch (dir.state) {
+        case ReadState::ok: break;
+        case ReadState::absent: return answer("partial", "format_unsupported"); // not a store of this driver
+        case ReadState::permission_denied: return answer("partial", "permission_denied");
+        case ReadState::failed: return answer("partial", "read_failed");
+        }
+        if (!root_owned(dir.owner))
+            return answer("inaccessible", "owner_or_link_refused");
+        return std::nullopt;
+    }
+
     /// Asked before every call to the boundary: false ends the walk, because `stop` is true (the action's stop or the
     /// resolve's time budget) and the answer is the interrupted one.
     [[nodiscard]] bool admit() {
@@ -314,28 +352,50 @@ private:
 
     [[nodiscard]] std::string path_of(std::string_view rel) const { return root_ + "/" + std::string{rel}; }
 
+    /// What a file read came to: its bytes were handed on, the file is not there, or it could not be used (a stop, a
+    /// refusal or a failed read: the reason is noted).
+    enum class Got { used, absent, unusable };
+
     /// Reads one file and hands its bytes to `use`; the buffer is wiped when this returns. A missing file is a
-    /// gap unless `absent_ok`.
+    /// gap unless `absent_ok`. A file that is not root-owned or does not have exactly one link is not parsed.
     template <class F>
-    void with_file(std::string_view rel, bool absent_ok, F&& use) {
+    Got with_file(std::string_view rel, bool absent_ok, F&& use) {
         if (!admit())
-            return;
+            return Got::unusable;
         ReadSmall rs = fs_.read_small(path_of(rel));
         const cd::WipeOnExit wipe{rs.bytes};
         switch (rs.state) {
-        case ReadState::ok: use(rs.bytes); return;
+        case ReadState::ok:
+            if (!root_owned(rs.owner) || !single_link(rs.links)) {
+                note("owner_or_link_refused");
+                return Got::unusable;
+            }
+            use(rs.bytes);
+            return Got::used;
         case ReadState::absent:
             if (!absent_ok)
                 note("format_unsupported");
-            return;
-        case ReadState::permission_denied: denied_ = true; return;
-        case ReadState::failed: note("read_failed"); return;
+            return Got::absent;
+        case ReadState::permission_denied: denied_ = true; return Got::unusable;
+        case ReadState::failed: note("read_failed"); return Got::unusable;
         }
+        return Got::unusable;
+    }
+
+    /// A file that holds one value: `valid` applied to its trimmed text. Nothing when the file could not be used (the
+    /// reason is noted) or its text is not a value.
+    template <class V>
+    [[nodiscard]] std::optional<std::string> value_of(std::string_view rel, V&& valid) {
+        std::optional<std::string> out;
+        const Got got = with_file(rel, false, [&](const std::string& b) { out = valid(trimmed(b)); });
+        if (got == Got::used && !out)
+            note("format_unsupported");
+        return out;
     }
 
     template <class F>
-    void with_json(std::string_view rel, bool absent_ok, F&& use) {
-        with_file(rel, absent_ok, [&](const std::string& bytes) {
+    Got with_json(std::string_view rel, bool absent_ok, F&& use) {
+        return with_file(rel, absent_ok, [&](const std::string& bytes) {
             if (!depth_ok(bytes, kMaxJsonDepth)) {
                 note("format_unsupported");
                 return;
@@ -354,6 +414,10 @@ private:
         ListDir ld = fs_.list_dir(path_of(rel), kListCap);
         switch (ld.state) {
         case ReadState::ok:
+            if (!root_owned(ld.owner)) { // what is listed in a directory this header does not trust is not read
+                note("owner_or_link_refused");
+                return std::nullopt;
+            }
             std::sort(ld.names.begin(), ld.names.end());
             return std::move(ld.names);
         case ReadState::absent:
@@ -466,11 +530,13 @@ private:
             }
             DiffIdSax sax;
             bool parsed = false;
-            with_file("image/overlay2/imagedb/content/sha256/" + name, false, [&](const std::string& bytes) {
-                parsed = json::sax_parse(bytes, &sax);
-            });
+            const Got got =
+                with_file("image/overlay2/imagedb/content/sha256/" + name, false,
+                          [&](const std::string& bytes) { parsed = json::sax_parse(bytes, &sax); });
             if (ended())
                 return;
+            if (got != Got::used)
+                continue; // the reason is noted, and no layer joins through this image
             if (!parsed || !sax.shaped())
                 note("format_unsupported");
             for (const auto& d : sax.diff_ids) {
@@ -492,24 +558,15 @@ private:
                 continue;
             }
             const std::string dir = "image/overlay2/layerdb/sha256/" + chain;
-            std::optional<std::string> diff;
-            with_file(dir + "/diff", false, [&](const std::string& b) { diff = digest_hex(trimmed(b)); });
-            if (!diff) {
-                note("format_unsupported");
+            const auto diff = value_of(dir + "/diff", digest_hex);
+            if (!diff)
                 continue;
-            }
             const auto joined = joins.find(*diff);
             if (joined == joins.end())
                 continue; // a layer no image lists: not reached from an image
-            std::optional<std::string> cache;
-            with_file(dir + "/cache-id", false, [&](const std::string& b) {
-                if (is_id(trimmed(b)))
-                    cache = std::string{trimmed(b)};
-            });
-            if (!cache) {
-                note("format_unsupported");
+            const auto cache = value_of(dir + "/cache-id", id_of);
+            if (!cache)
                 continue;
-            }
             for (const auto& image : joined->second) {
                 const auto t = tags.find(image);
                 static const std::set<std::string> kNone;
@@ -527,15 +584,8 @@ private:
                 note("format_unsupported");
                 continue;
             }
-            std::optional<std::string> mount;
-            with_file("image/overlay2/layerdb/mounts/" + container + "/mount-id", false, [&](const std::string& b) {
-                if (is_id(trimmed(b)))
-                    mount = std::string{trimmed(b)};
-            });
-            if (mount)
+            if (const auto mount = value_of("image/overlay2/layerdb/mounts/" + container + "/mount-id", id_of))
                 add_container(*mount, container);
-            else
-                note("format_unsupported");
         }
     }
 
@@ -543,7 +593,7 @@ private:
 
     void containers_storage() {
         std::map<std::string, std::string> parents; // layer id -> parent id ("" at the bottom)
-        with_json("overlay-layers/layers.json", true, [&](const json& doc) {
+        const Got layered = with_json("overlay-layers/layers.json", true, [&](const json& doc) {
             if (!doc.is_array()) {
                 note("format_unsupported");
                 return;
@@ -558,8 +608,8 @@ private:
                 parents[*id] = *parent;
             }
         });
-        if (ended())
-            return;
+        if (ended() || layered == Got::unusable)
+            return; // the layers are not known, so what names them resolves to nothing
 
         with_json("overlay-images/images.json", true, [&](const json& doc) {
             if (!doc.is_array()) {

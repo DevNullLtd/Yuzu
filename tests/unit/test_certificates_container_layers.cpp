@@ -18,6 +18,9 @@
  *    follows the read, parsing the image configuration into a document (a second parse, or through with_json) or
  *    swapping its SAX parse for a document parse fails the lexical pin; the mutated copies of the header's code in
  *    that case prove the pin sees each of those edits.
+ *  - [owner]: deleting the owner test on the store root, the layer directory, a listed metadata directory or a
+ *    metadata file (or its single-link test) fails the case named for it; each refusal case holds content no reader
+ *    would accept, so a refused file that is parsed shows as format_unsupported.
  *  - [stop]: asking `stop` after a call instead of before it, or ending the walk without the interrupted flag, or
  *    returning the roots met so far, fails the cancellation case.
  *  - [coverage]: the three coverage mappings and the depth check fail their cases; accepting an image
@@ -66,6 +69,8 @@ struct FakeFs {
     std::map<std::string, std::vector<std::string>> dirs;
     std::map<std::string, cl::ReadState> read_state; ///< overrides, by path
     std::map<std::string, cl::ReadState> list_state;
+    std::map<std::string, std::optional<std::uint64_t>> owner_of; ///< the owner a path reports (default 0)
+    std::map<std::string, std::optional<std::uint64_t>> links_of; ///< the link count a file reports (default 1)
     std::vector<std::string> reads;
     std::vector<std::string> lists;
     std::size_t stops{};       ///< how many times `stop` was asked
@@ -76,6 +81,14 @@ struct FakeFs {
     void dir(const std::string& path, std::vector<std::string> names) { dirs[path] = std::move(names); }
     [[nodiscard]] std::size_t calls() const { return reads.size() + lists.size(); }
 
+    using Stamps = std::map<std::string, std::optional<std::uint64_t>>;
+
+    [[nodiscard]] static std::optional<std::uint64_t> stamp(const Stamps& m, const std::string& path,
+                                                            std::uint64_t otherwise) {
+        const auto it = m.find(path);
+        return it == m.end() ? std::optional<std::uint64_t>{otherwise} : it->second;
+    }
+
     cl::StoreFs fs() {
         cl::StoreFs out;
         out.read_small = [this](std::string_view p) {
@@ -84,8 +97,8 @@ struct FakeFs {
             if (throw_on_read)
                 throw std::runtime_error("boundary failure");
             cl::ReadSmall r;
-            r.owner = 0;
-            r.links = 1;
+            r.owner = stamp(owner_of, path, 0);
+            r.links = stamp(links_of, path, 1);
             if (const auto o = read_state.find(path); o != read_state.end()) {
                 r.state = o->second;
                 return r;
@@ -103,7 +116,7 @@ struct FakeFs {
             const std::string path{p};
             lists.push_back(path);
             cl::ListDir r;
-            r.owner = 0;
+            r.owner = stamp(owner_of, path, 0);
             if (const auto o = list_state.find(path); o != list_state.end()) {
                 r.state = o->second;
                 return r;
@@ -166,6 +179,7 @@ FakeFs docker_fixture() {
     FakeFs f;
     const std::string base = std::string{kDocker} + "/image/overlay2";
     f.dir(kDocker, {"image", "overlay2"});
+    f.dir(std::string{kDocker} + "/overlay2", {kCacheBase, kCacheA, kCacheB, kMount});
     f.dir(base, {"imagedb", "layerdb", "repositories.json"});
     f.file(base + "/repositories.json", docker_repositories());
     f.dir(base + "/imagedb/content/sha256", {kImgB, kImgA});
@@ -238,7 +252,8 @@ std::string storage_layers(const std::string& bottom_parent = "") {
 
 FakeFs storage_fixture() {
     FakeFs f;
-    f.dir(kStorage, {"overlay-layers", "overlay-images", "overlay-containers"});
+    f.dir(kStorage, {"overlay", "overlay-layers", "overlay-images", "overlay-containers"});
+    f.dir(std::string{kStorage} + "/overlay", {kStoreBottom, kStoreTop, kStoreCtrLayer});
     f.file(std::string{kStorage} + "/overlay-layers/layers.json", storage_layers());
     f.file(std::string{kStorage} + "/overlay-images/images.json",
            "[{\"id\":\"" + kStoreImg + "\",\"names\":[\"registry.example/team/svc:3\"],\"layer\":\"" + kStoreTop +
@@ -390,7 +405,8 @@ FakeFs docker_many(unsigned n) {
     FakeFs f;
     const std::string base = std::string{kDocker} + "/image/overlay2";
     const std::string image = hex64(0xa1);
-    f.dir(kDocker, {"image"});
+    f.dir(kDocker, {"image", "overlay2"});
+    f.dir(std::string{kDocker} + "/overlay2", {});
     f.dir(base, {"imagedb"});
     f.file(base + "/repositories.json", "{\"Repositories\":{\"bulk/img\":{\"bulk/img:1\":\"sha256:" + image + "\"}}}");
     f.dir(base + "/imagedb/content/sha256", {image});
@@ -431,7 +447,8 @@ TEST_CASE("past the bound, a later image still counts its tags on the layers tha
         layers += std::string{layers.empty() ? "" : ","} + "{\"id\":\"" + layer(i) + "\"" +
                   (i == 0 ? "" : ",\"parent\":\"" + layer(i - 1) + "\"") + "}";
     FakeFs f;
-    f.dir(kStorage, {"overlay-layers", "overlay-images"});
+    f.dir(kStorage, {"overlay", "overlay-layers", "overlay-images"});
+    f.dir(std::string{kStorage} + "/overlay", {});
     f.file(std::string{kStorage} + "/overlay-layers/layers.json", "[" + layers + "]");
     f.file(std::string{kStorage} + "/overlay-images/images.json",
            "[{\"id\":\"" + hex64(0x41) + "\",\"names\":[\"zzz/first:1\"],\"layer\":\"" + layer(1'029) +
@@ -593,6 +610,163 @@ TEST_CASE("a layer whose parent is present and not a string is a gap, an absent 
 
 namespace {
 
+/// What the ownership rule refuses: an owner that is not uid 0, an owner the boundary could not report.
+const std::vector<std::optional<std::uint64_t>> kNotRoot = {std::uint64_t{1000}, std::nullopt};
+
+/// A metadata file that is refused: not root-owned, an unknown owner, two links, an unknown link count.
+struct Refusal {
+    std::optional<std::uint64_t> owner;
+    std::optional<std::uint64_t> links;
+};
+const std::vector<Refusal> kRefusals = {
+    {std::uint64_t{1000}, std::uint64_t{1}}, {std::nullopt, std::uint64_t{1}},
+    {std::uint64_t{0}, std::uint64_t{2}},    {std::uint64_t{0}, std::nullopt}};
+
+void refuse(FakeFs& f, const std::string& path, const Refusal& r) {
+    f.owner_of[path] = r.owner;
+    f.links_of[path] = r.links;
+}
+
+} // namespace
+
+TEST_CASE("store root not owned by root is inaccessible|owner_or_link_refused with no roots [owner]",
+          "[certificates][container_layers]") {
+    for (const auto& owner : kNotRoot) {
+        FakeFs d = docker_fixture();
+        d.owner_of[kDocker] = owner;
+        const auto dout = cl::resolve_layers(d.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(dout.state == "inaccessible");
+        CHECK(dout.reason == "owner_or_link_refused");
+        CHECK(dout.roots.empty());
+        CHECK(d.calls() == 1); // nothing below the root is asked for
+
+        FakeFs s = storage_fixture();
+        s.owner_of[kStorage] = owner;
+        const auto sout = cl::resolve_layers(s.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(sout.state == "inaccessible");
+        CHECK(sout.reason == "owner_or_link_refused");
+        CHECK(sout.roots.empty());
+        CHECK(s.calls() == 1);
+    }
+}
+
+TEST_CASE("the directory holding the layer directories not owned by root is inaccessible|owner_or_link_refused [owner]",
+          "[certificates][container_layers]") {
+    for (const auto& owner : kNotRoot) {
+        FakeFs d = docker_fixture();
+        d.owner_of[std::string{kDocker} + "/overlay2"] = owner;
+        const auto dout = cl::resolve_layers(d.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(dout.state == "inaccessible");
+        CHECK(dout.reason == "owner_or_link_refused");
+        CHECK(dout.roots.empty());
+        CHECK(d.calls() == 2); // the root and the layer directory; no metadata is read
+
+        FakeFs s = storage_fixture();
+        s.owner_of[std::string{kStorage} + "/overlay"] = owner;
+        const auto sout = cl::resolve_layers(s.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(sout.state == "inaccessible");
+        CHECK(sout.reason == "owner_or_link_refused");
+        CHECK(sout.roots.empty());
+        CHECK(s.calls() == 2);
+    }
+}
+
+TEST_CASE("a metadata directory not owned by root contributes nothing: partial|owner_or_link_refused [owner]",
+          "[certificates][container_layers]") {
+    const std::string base = std::string{kDocker} + "/image/overlay2";
+    struct Case {
+        std::string dir;
+        std::vector<std::string> keys; ///< the roots that remain
+    };
+    const std::vector<Case> cases = {
+        {base, {}},                                    // the image database: nothing in it is read
+        {base + "/imagedb/content/sha256", {kMount}},  // no image configuration is read, so no layer joins an image
+        {base + "/layerdb/sha256", {kMount}},          // no chain is read
+        {base + "/layerdb/mounts", {kCacheBase, kCacheA, kCacheB}},
+    };
+    for (const auto& c : cases) {
+        for (const auto& owner : kNotRoot) {
+            FakeFs f = docker_fixture();
+            f.owner_of[c.dir] = owner;
+            const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+            CHECK(out.state == "partial");
+            CHECK(out.reason == "owner_or_link_refused");
+            CHECK(out.more.empty());
+            CHECK(keys_of(out) == c.keys);
+            for (const auto& p : f.reads)
+                CHECK_FALSE(p.starts_with(c.dir + "/")); // nothing in the refused directory is read
+        }
+    }
+}
+
+TEST_CASE("a metadata file that is not root-owned, has an unknown owner or has two links is not parsed [owner]",
+          "[certificates][container_layers]") {
+    // Every metadata file in turn holds text that no reader accepts: a refused file is not read as a value, so the
+    // only gap is the refusal. With the check deleted the text is parsed and the gap is format_unsupported.
+    const FakeFs docker = docker_fixture();
+    std::size_t files = 0;
+    for (const auto& [path, content] : docker.files) {
+        if (path.find("/image/overlay2/") == std::string::npos)
+            continue; // a container's own configuration is never asked for
+        ++files;
+        for (const auto& r : kRefusals) {
+            FakeFs f = docker_fixture();
+            f.file(path, kSentinel);
+            refuse(f, path, r);
+            const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+            CHECK(out.state == "partial");
+            CHECK(out.reason == "owner_or_link_refused");
+            CHECK(out.more.empty());
+            CHECK_FALSE(anywhere(out, kSentinel));
+        }
+    }
+    CHECK(files == 10); // repositories.json, two image configurations, three chains of two files, one mount-id
+
+    const FakeFs storage = storage_fixture();
+    for (const auto& [path, content] : storage.files) {
+        for (const auto& r : kRefusals) {
+            FakeFs f = storage_fixture();
+            f.file(path, kSentinel);
+            refuse(f, path, r);
+            const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+            CHECK(out.state == "partial");
+            CHECK(out.reason == "owner_or_link_refused");
+            CHECK(out.more.empty());
+            CHECK_FALSE(anywhere(out, kSentinel));
+        }
+    }
+    CHECK(storage.files.size() == 3);
+}
+
+TEST_CASE("a refused file's content reaches no output [owner]", "[certificates][container_layers]") {
+    // valid content, so only the refusal keeps it out
+    for (const auto& r : kRefusals) {
+        FakeFs d = docker_fixture();
+        const std::string tag = "sentinel.example/img:9";
+        d.file(std::string{kDocker} + "/image/overlay2/repositories.json",
+               "{\"Repositories\":{\"sentinel.example/img\":{\"" + tag + "\":\"sha256:" + kImgA + "\"}}}");
+        refuse(d, std::string{kDocker} + "/image/overlay2/repositories.json", r);
+        const auto dout = cl::resolve_layers(d.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(dout.state == "partial");
+        CHECK(dout.reason == "owner_or_link_refused");
+        CHECK(dout.roots.size() == 4);
+        CHECK_FALSE(anywhere(dout, "sentinel.example"));
+
+        FakeFs s = storage_fixture();
+        const std::string images = std::string{kStorage} + "/overlay-images/images.json";
+        s.file(images, "[{\"id\":\"" + kStoreImg + "\",\"names\":[\"sentinel.example/svc:9\"],\"layer\":\"" +
+                           kStoreTop + "\"}]");
+        refuse(s, images, r);
+        const auto sout = cl::resolve_layers(s.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(sout.state == "partial");
+        CHECK(sout.reason == "owner_or_link_refused");
+        CHECK(keys_of(sout) == std::vector<std::string>{kStoreCtrLayer}); // the container layer only
+        CHECK_FALSE(anywhere(sout, "sentinel.example"));
+    }
+}
+
+namespace {
+
 /// The header's code with its comments dropped: what a lexical pin reads (the precedent is
 /// test_hardware_estate_parsers.cpp).
 std::string header_code() {
@@ -736,6 +910,13 @@ TEST_CASE("coverage: absent store, refusal, malformed and too deep metadata [cov
         const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
         CHECK(out.state == "partial");
         CHECK(out.reason == "format_unsupported");
+
+        FakeFs g;
+        g.dir(kDocker, {"overlay2"});
+        g.dir(std::string{kDocker} + "/overlay2", {});
+        const auto layered = cl::resolve_layers(g.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(layered.state == "partial");
+        CHECK(layered.reason == "format_unsupported");
     }
     SECTION("a failed read is partial read_failed") {
         FakeFs f = storage_fixture();
