@@ -1,0 +1,668 @@
+/**
+ * test_certificates_container_layers.cpp -- the container layer roots read from a store's own metadata
+ * (agents/plugins/certificates/src/certificates_container_layers.hpp), over an in-memory fake of the boundary.
+ * Portable, no file, no process, no socket. Every store tree here is invented: the ids are generated, the image
+ * names use reserved example domains.
+ *
+ * MUTATION NOTES (each case FAILS if the named line is removed):
+ *  - [docker]: a layer that does not join an image through its diff id, a tag count that is not distinct, a
+ *    container layer taken from anywhere but mount-id fail the first case.
+ *  - [storage]: a parent chain that stops at the top layer, a container layer taken from the image fails.
+ *  - [bound]: the kMaxLayersPerStore check in Run::slot fails the 1,025-layer case; a bound off by one fails the
+ *    1,024-layer case; leaving the image walk at the first dropped root fails the retained-layer provenance case;
+ *    letting an earlier malformed entry's reason stand fails the walk_budget precedence case.
+ *  - [path]: deleting is_id from the cache-id, mount-id, layer id or chain name checks yields a root whose path
+ *    holds `..` or a non-hex character.
+ *  - [secret]: copying any member of the image configuration but rootfs.diff_ids puts the Env sentinel into a
+ *    string; reading a container's configuration file records its path in the fake. Deleting the wipe guard that
+ *    follows the read, parsing the image configuration into a document (a second parse, or through with_json) or
+ *    swapping its SAX parse for a document parse fails the lexical pin; the mutated copies of the header's code in
+ *    that case prove the pin sees each of those edits.
+ *  - [coverage]: the three coverage mappings and the depth check fail their cases; accepting an image
+ *    configuration whose shape is not object/rootfs object/diff_ids array of strings, or a layer whose parent is
+ *    present and not a string, fails the shape cases.
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "certificates_container_layers.hpp"
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace cl = yuzu::certificates_layers;
+
+namespace {
+
+constexpr const char* kDocker = "/var/lib/docker";
+constexpr const char* kStorage = "/var/lib/containers/storage";
+constexpr const char* kSentinel = "SENTINEL_ENV_VALUE_7f3a";
+
+std::string hex64(unsigned n) {
+    char buf[65];
+    std::snprintf(buf, sizeof buf, "%064x", n);
+    return buf;
+}
+
+std::string quoted(const std::string& s) {
+    return "\"" + s + "\"";
+}
+
+/// An in-memory tree: a file map, a directory map, and the paths every call asked for.
+struct FakeFs {
+    std::map<std::string, std::string> files;
+    std::map<std::string, std::vector<std::string>> dirs;
+    std::map<std::string, cl::FsStatus> read_status; ///< overrides, by path
+    std::map<std::string, cl::FsStatus> list_status;
+    std::vector<std::string> reads;
+    std::vector<std::string> lists;
+    bool throw_on_read{};
+
+    void file(const std::string& path, std::string content) { files[path] = std::move(content); }
+    void dir(const std::string& path, std::vector<std::string> names) { dirs[path] = std::move(names); }
+
+    cl::StoreFs fs() {
+        cl::StoreFs out;
+        out.read_small = [this](std::string_view p) {
+            const std::string path{p};
+            reads.push_back(path);
+            if (throw_on_read)
+                throw std::runtime_error("boundary failure");
+            if (const auto o = read_status.find(path); o != read_status.end())
+                return cl::ReadSmall{o->second, {}};
+            const auto it = files.find(path);
+            if (it == files.end())
+                return cl::ReadSmall{cl::FsStatus::not_found, {}};
+            return cl::ReadSmall{cl::FsStatus::ok, it->second};
+        };
+        out.list_dir = [this](std::string_view p) {
+            const std::string path{p};
+            lists.push_back(path);
+            if (const auto o = list_status.find(path); o != list_status.end())
+                return cl::ListDir{o->second, {}};
+            const auto it = dirs.find(path);
+            if (it == dirs.end())
+                return cl::ListDir{cl::FsStatus::not_found, {}};
+            return cl::ListDir{cl::FsStatus::ok, it->second};
+        };
+        return out;
+    }
+};
+
+// ---- docker_overlay2 fixture ----
+// Two images (alpha/web:1 and beta/app:2) share the base layer; one container.
+
+const std::string kImgA = hex64(0xa1);
+const std::string kImgB = hex64(0xb2);
+const std::string kDiffBase = hex64(0xd0);
+const std::string kDiffA = hex64(0xd1);
+const std::string kDiffB = hex64(0xd2);
+const std::string kChainBase = hex64(0xc0);
+const std::string kChainA = hex64(0xc1);
+const std::string kChainB = hex64(0xc2);
+const std::string kCacheBase = hex64(0xe0);
+const std::string kCacheA = hex64(0xe1);
+const std::string kCacheB = hex64(0xe2);
+const std::string kContainer = hex64(0xf0);
+const std::string kMount = hex64(0xf1);
+
+std::string docker_repositories() {
+    return "{\"Repositories\":{\"alpha/web\":{\"alpha/web:1\":\"sha256:" + kImgA +
+           "\"},\"beta/app\":{\"beta/app:2\":\"sha256:" + kImgB + "\"}}}";
+}
+
+std::string docker_config(const std::vector<std::string>& diffs) {
+    std::string ids;
+    for (const auto& d : diffs)
+        ids += (ids.empty() ? "" : ",") + quoted("sha256:" + d);
+    return std::string{"{\"architecture\":\"amd64\",\"config\":{\"Env\":[\"API_TOKEN="} + kSentinel +
+           "\"],\"Labels\":{\"maintainer\":\"" + kSentinel + "\"}},\"history\":[{\"created_by\":\"RUN echo " +
+           kSentinel + "\"}],\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[" + ids + "]}}";
+}
+
+void add_docker_chain(FakeFs& f, const std::string& chain, const std::string& diff, const std::string& cache) {
+    const std::string dir = std::string{kDocker} + "/image/overlay2/layerdb/sha256/" + chain;
+    f.file(dir + "/diff", "sha256:" + diff);
+    f.file(dir + "/cache-id", cache);
+}
+
+FakeFs docker_fixture() {
+    FakeFs f;
+    const std::string base = std::string{kDocker} + "/image/overlay2";
+    f.dir(kDocker, {"image", "overlay2"});
+    f.dir(base, {"imagedb", "layerdb", "repositories.json"});
+    f.file(base + "/repositories.json", docker_repositories());
+    f.dir(base + "/imagedb/content/sha256", {kImgB, kImgA});
+    f.file(base + "/imagedb/content/sha256/" + kImgA, docker_config({kDiffBase, kDiffA}));
+    f.file(base + "/imagedb/content/sha256/" + kImgB, docker_config({kDiffBase, kDiffB}));
+    f.dir(base + "/layerdb/sha256", {kChainA, kChainB, kChainBase});
+    add_docker_chain(f, kChainBase, kDiffBase, kCacheBase);
+    add_docker_chain(f, kChainA, kDiffA, kCacheA);
+    add_docker_chain(f, kChainB, kDiffB, kCacheB);
+    f.dir(base + "/layerdb/mounts", {kContainer});
+    f.file(base + "/layerdb/mounts/" + kContainer + "/mount-id", kMount);
+    // a container's configuration holds environment values: it must never be asked for
+    f.file(std::string{kDocker} + "/containers/" + kContainer + "/config.v2.json", kSentinel);
+    f.file(std::string{kDocker} + "/containers/" + kContainer + "/hostconfig.json", kSentinel);
+    return f;
+}
+
+const cl::LayerRoot* by_layer(const cl::Layers& l, const std::string& layer) {
+    for (const auto& r : l.roots)
+        if (r.layer == layer)
+            return &r;
+    return nullptr;
+}
+
+bool anywhere(const cl::Layers& l, std::string_view needle) {
+    const auto has = [&](const std::string& s) { return s.find(needle) != std::string::npos; };
+    if (has(l.state) || has(l.reason))
+        return true;
+    for (const auto& r : l.roots)
+        if (has(r.path) || has(r.store) || has(r.image_id) || has(r.image_name) || has(r.layer) || has(r.container))
+            return true;
+    return false;
+}
+
+// ---- containers_storage fixture ----
+// One image of two layers (bottom, top) and one container above the top layer.
+
+const std::string kStoreBottom = hex64(0x11);
+const std::string kStoreTop = hex64(0x12);
+const std::string kStoreCtrLayer = hex64(0x13);
+const std::string kStoreImg = hex64(0x21);
+const std::string kStoreCtr = hex64(0x31);
+
+std::string storage_layers(const std::string& bottom_parent = "") {
+    return "[{\"id\":\"" + kStoreBottom + "\"" + (bottom_parent.empty() ? "" : ",\"parent\":\"" + bottom_parent + "\"") +
+           ",\"created\":\"2026-01-01T00:00:00Z\"},{\"id\":\"" + kStoreTop + "\",\"parent\":\"" + kStoreBottom +
+           "\"},{\"id\":\"" + kStoreCtrLayer + "\",\"parent\":\"" + kStoreTop + "\"}]";
+}
+
+FakeFs storage_fixture() {
+    FakeFs f;
+    f.dir(kStorage, {"overlay-layers", "overlay-images", "overlay-containers"});
+    f.file(std::string{kStorage} + "/overlay-layers/layers.json", storage_layers());
+    f.file(std::string{kStorage} + "/overlay-images/images.json",
+           "[{\"id\":\"" + kStoreImg + "\",\"names\":[\"registry.example/team/svc:3\"],\"layer\":\"" + kStoreTop +
+               "\",\"metadata\":\"" + kSentinel + "\"}]");
+    f.file(std::string{kStorage} + "/overlay-containers/containers.json",
+           "[{\"id\":\"" + kStoreCtr + "\",\"names\":[\"job\"],\"image\":\"" + kStoreImg + "\",\"layer\":\"" +
+               kStoreCtrLayer + "\"}]");
+    return f;
+}
+
+} // namespace
+
+TEST_CASE("docker_overlay2: images sharing a base layer, and a container [docker]", "[certificates][container_layers]") {
+    FakeFs f = docker_fixture();
+    const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+
+    CHECK(out.state == "complete");
+    CHECK(out.reason.empty());
+    REQUIRE(out.roots.size() == 4);
+
+    const auto* base = by_layer(out, kDiffBase);
+    REQUIRE(base != nullptr);
+    CHECK(base->path == std::string{kDocker} + "/overlay2/" + kCacheBase + "/diff");
+    CHECK(base->store == "docker_overlay2");
+    CHECK(base->image_name == "alpha/web:1"); // the lexically first tag that reaches the shared layer
+    CHECK(base->image_id == kImgA);
+    CHECK(base->image_refs == 2);
+    CHECK(base->container.empty());
+
+    const auto* top_a = by_layer(out, kDiffA);
+    REQUIRE(top_a != nullptr);
+    CHECK(top_a->path == std::string{kDocker} + "/overlay2/" + kCacheA + "/diff");
+    CHECK(top_a->image_name == "alpha/web:1");
+    CHECK(top_a->image_refs == 1);
+
+    const auto* top_b = by_layer(out, kDiffB);
+    REQUIRE(top_b != nullptr);
+    CHECK(top_b->image_name == "beta/app:2");
+    CHECK(top_b->image_id == kImgB);
+    CHECK(top_b->image_refs == 1);
+
+    const auto* ctr = by_layer(out, kMount);
+    REQUIRE(ctr != nullptr);
+    CHECK(ctr->path == std::string{kDocker} + "/overlay2/" + kMount + "/diff");
+    CHECK(ctr->container == kContainer);
+    CHECK(ctr->image_refs == 0);
+    CHECK(ctr->image_name.empty());
+}
+
+TEST_CASE("docker_overlay2: a layer no image lists is not a root, an untagged image keeps its id [docker]",
+          "[certificates][container_layers]") {
+    FakeFs f = docker_fixture();
+    const std::string base = std::string{kDocker} + "/image/overlay2";
+    f.file(base + "/repositories.json", "{\"Repositories\":{}}"); // no tag at all
+    const std::string orphan_chain = hex64(0xc9);
+    f.dir(base + "/layerdb/sha256", {kChainA, kChainB, kChainBase, orphan_chain});
+    add_docker_chain(f, orphan_chain, hex64(0xd9), hex64(0xe9));
+
+    const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(out.state == "complete");
+    CHECK(out.roots.size() == 4); // base, A, B and the container; the orphan is left out
+    const auto* shared = by_layer(out, kDiffBase);
+    REQUIRE(shared != nullptr);
+    CHECK(shared->image_name.empty());
+    CHECK(shared->image_refs == 0);
+    CHECK(shared->image_id == kImgA); // the lexically first image that reaches it
+    CHECK(by_layer(out, hex64(0xd9)) == nullptr);
+}
+
+TEST_CASE("containers_storage: the parent chain of an image and a container layer [storage]",
+          "[certificates][container_layers]") {
+    FakeFs f = storage_fixture();
+    const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+
+    CHECK(out.state == "complete");
+    REQUIRE(out.roots.size() == 3);
+
+    const auto* top = by_layer(out, kStoreTop);
+    REQUIRE(top != nullptr);
+    CHECK(top->path == std::string{kStorage} + "/overlay/" + kStoreTop + "/diff");
+    CHECK(top->store == "containers_storage");
+    CHECK(top->image_id == kStoreImg);
+    CHECK(top->image_name == "registry.example/team/svc:3");
+    CHECK(top->image_refs == 1);
+
+    const auto* bottom = by_layer(out, kStoreBottom); // reached through the parent of the top layer
+    REQUIRE(bottom != nullptr);
+    CHECK(bottom->image_name == "registry.example/team/svc:3");
+
+    const auto* ctr = by_layer(out, kStoreCtrLayer);
+    REQUIRE(ctr != nullptr);
+    CHECK(ctr->container == kStoreCtr);
+    CHECK(ctr->image_name.empty());
+    CHECK_FALSE(anywhere(out, kSentinel));
+}
+
+TEST_CASE("containers_storage: a parent cycle ends and is a gap [storage]", "[certificates][container_layers]") {
+    FakeFs f = storage_fixture();
+    f.file(std::string{kStorage} + "/overlay-layers/layers.json", storage_layers(/*bottom_parent=*/kStoreTop));
+    const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+    CHECK(out.state == "partial");
+    CHECK(out.reason == "format_unsupported");
+    CHECK(by_layer(out, kStoreTop) != nullptr);
+}
+
+namespace {
+
+/// A docker store of `n` joined layers under one tagged image.
+FakeFs docker_many(unsigned n) {
+    FakeFs f;
+    const std::string base = std::string{kDocker} + "/image/overlay2";
+    const std::string image = hex64(0xa1);
+    f.dir(kDocker, {"image"});
+    f.dir(base, {"imagedb"});
+    f.file(base + "/repositories.json", "{\"Repositories\":{\"bulk/img\":{\"bulk/img:1\":\"sha256:" + image + "\"}}}");
+    f.dir(base + "/imagedb/content/sha256", {image});
+    std::vector<std::string> diffs;
+    std::vector<std::string> chains;
+    for (unsigned i = 0; i < n; ++i) {
+        diffs.push_back(hex64(0x10000 + i));
+        chains.push_back(hex64(0x20000 + i));
+        add_docker_chain(f, chains.back(), diffs.back(), hex64(0x30000 + i));
+    }
+    f.file(base + "/imagedb/content/sha256/" + image, docker_config(diffs));
+    f.dir(base + "/layerdb/sha256", chains);
+    return f;
+}
+
+} // namespace
+
+TEST_CASE("layer count over the bound is partial|walk_budget [bound]", "[certificates][container_layers]") {
+    static_assert(cl::kMaxLayersPerStore == 1'024);
+    FakeFs over = docker_many(1'025);
+    const auto out = cl::resolve_layers(over.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(out.state == "partial");
+    CHECK(out.reason == "walk_budget");
+    CHECK(out.roots.size() == 1'024);
+
+    FakeFs exact = docker_many(1'024);
+    const auto full = cl::resolve_layers(exact.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(full.state == "complete");
+    CHECK(full.roots.size() == 1'024);
+}
+
+TEST_CASE("past the bound, a later image still counts its tags on the layers that were kept [bound]",
+          "[certificates][container_layers]") {
+    // image one is a 1,030-layer chain, so its last six layers are dropped; image two sits on layer 500 of it
+    const auto layer = [](unsigned i) { return hex64(0x40000 + i); };
+    std::string layers;
+    for (unsigned i = 0; i < 1'030; ++i)
+        layers += std::string{layers.empty() ? "" : ","} + "{\"id\":\"" + layer(i) + "\"" +
+                  (i == 0 ? "" : ",\"parent\":\"" + layer(i - 1) + "\"") + "}";
+    FakeFs f;
+    f.dir(kStorage, {"overlay-layers", "overlay-images"});
+    f.file(std::string{kStorage} + "/overlay-layers/layers.json", "[" + layers + "]");
+    f.file(std::string{kStorage} + "/overlay-images/images.json",
+           "[{\"id\":\"" + hex64(0x41) + "\",\"names\":[\"zzz/first:1\"],\"layer\":\"" + layer(1'029) +
+               "\"},{\"id\":\"" + hex64(0x42) + "\",\"names\":[\"aaa/second:1\"],\"layer\":\"" + layer(500) + "\"}]");
+
+    const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+    CHECK(out.state == "partial");
+    CHECK(out.reason == "walk_budget");
+    REQUIRE(out.roots.size() == 1'024);
+    CHECK(by_layer(out, layer(5)) == nullptr); // dropped
+    const auto* shared = by_layer(out, layer(500));
+    REQUIRE(shared != nullptr);
+    CHECK(shared->image_refs == 2);
+    CHECK(shared->image_name == "aaa/second:1");
+    CHECK(shared->image_id == hex64(0x42));
+    const auto* top = by_layer(out, layer(1'029));
+    REQUIRE(top != nullptr);
+    CHECK(top->image_refs == 1);
+    CHECK(top->image_name == "zzz/first:1");
+}
+
+TEST_CASE("walk_budget outranks a reason noted earlier [bound]", "[certificates][container_layers]") {
+    FakeFs f = docker_many(1'025);
+    f.file(std::string{kDocker} + "/image/overlay2/repositories.json", "not json"); // format_unsupported, noted first
+    const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(out.state == "partial");
+    CHECK(out.reason == "walk_budget");
+    CHECK(out.roots.size() == 1'024);
+
+    FakeFs few = docker_many(3); // under the bound the earlier reason stands
+    few.file(std::string{kDocker} + "/image/overlay2/repositories.json", "not json");
+    const auto small = cl::resolve_layers(few.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(small.state == "partial");
+    CHECK(small.reason == "format_unsupported");
+}
+
+TEST_CASE("an id that is not 64 lowercase hex yields no root [path]", "[certificates][container_layers]") {
+    const std::string traversal = "../../../../etc";
+    const std::string upper = std::string(64, 'A');
+    const std::string short_id(63, 'a');
+
+    SECTION("docker cache-id") {
+        for (const auto& bad : {traversal, upper, short_id, std::string(63, 'a') + "g"}) {
+            FakeFs f = docker_fixture();
+            f.file(std::string{kDocker} + "/image/overlay2/layerdb/sha256/" + kChainA + "/cache-id", bad);
+            const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+            CHECK(out.state == "partial");
+            CHECK(out.reason == "format_unsupported");
+            CHECK(by_layer(out, kDiffA) == nullptr);
+            CHECK_FALSE(anywhere(out, ".."));
+            CHECK(out.roots.size() == 3);
+        }
+    }
+    SECTION("docker mount-id") {
+        FakeFs f = docker_fixture();
+        f.file(std::string{kDocker} + "/image/overlay2/layerdb/mounts/" + kContainer + "/mount-id", traversal);
+        const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(out.state == "partial");
+        CHECK(out.roots.size() == 3);
+        CHECK_FALSE(anywhere(out, ".."));
+    }
+    SECTION("docker chain directory name") {
+        FakeFs f = docker_fixture();
+        f.dir(std::string{kDocker} + "/image/overlay2/layerdb/sha256", {"../x"});
+        const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(out.state == "partial");
+        for (const auto& p : f.reads)
+            CHECK(p.find("..") == std::string::npos); // no metadata value reached a path
+    }
+    SECTION("containers storage layer ids") {
+        FakeFs f = storage_fixture();
+        f.file(std::string{kStorage} + "/overlay-images/images.json",
+               "[{\"id\":\"" + kStoreImg + "\",\"names\":[\"x:1\"],\"layer\":\"" + traversal + "\"}]");
+        f.file(std::string{kStorage} + "/overlay-containers/containers.json",
+               "[{\"id\":\"" + kStoreCtr + "\",\"layer\":\"" + upper + "\"}]");
+        const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(out.state == "partial");
+        CHECK(out.roots.empty());
+        CHECK_FALSE(anywhere(out, ".."));
+    }
+}
+
+TEST_CASE("an image configuration's other members reach no output and no container file is read [secret]",
+          "[certificates][container_layers]") {
+    FakeFs f = docker_fixture();
+    const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    REQUIRE(out.roots.size() == 4);
+    CHECK_FALSE(anywhere(out, kSentinel));
+    for (const auto& p : f.reads) {
+        CHECK(p.find("config.v2.json") == std::string::npos);
+        CHECK(p.find("hostconfig") == std::string::npos);
+        CHECK(p.find("/containers/") == std::string::npos);
+    }
+    bool config_read = false;
+    for (const auto& p : f.reads)
+        config_read = config_read || p.find("/imagedb/content/sha256/" + kImgA) != std::string::npos;
+    CHECK(config_read); // the image configuration itself is read, for rootfs.diff_ids only
+}
+
+namespace {
+
+/// The docker fixture with image A's configuration replaced, resolved.
+cl::Layers docker_with_config_a(const std::string& config) {
+    FakeFs f = docker_fixture();
+    f.file(std::string{kDocker} + "/image/overlay2/imagedb/content/sha256/" + kImgA, config);
+    return cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+}
+
+std::string storage_layers_top_parent(const std::string& json_value) {
+    return "[{\"id\":\"" + kStoreBottom + "\"},{\"id\":\"" + kStoreTop + "\",\"parent\":" + json_value +
+           "},{\"id\":\"" + kStoreCtrLayer + "\",\"parent\":\"" + kStoreTop + "\"}]";
+}
+
+} // namespace
+
+TEST_CASE("an image configuration of the wrong shape is a gap, never an image with no layers [coverage]",
+          "[certificates][container_layers]") {
+    const std::vector<std::string> wrong = {
+        "{\"rootfs\":{\"diff_ids\":[42]}}",   // a scalar element
+        "{\"rootfs\":{\"diff_ids\":[{}]}}",   // an object element
+        "{\"rootfs\":{\"diff_ids\":[[]]}}",   // an array element
+        "{\"rootfs\":{\"diff_ids\":\"x\"}}", // diff_ids that is not an array
+        "{\"rootfs\":{\"type\":\"layers\"}}", // no diff_ids
+        "{\"rootfs\":[]}",                    // rootfs that is not an object
+        "{\"rootfs\":5}",
+        "{\"architecture\":\"amd64\"}",        // no rootfs
+        "[]",                                 // a document that is not an object
+    };
+    for (const auto& config : wrong) {
+        const auto out = docker_with_config_a(config);
+        CHECK(out.state == "partial");
+        CHECK(out.reason == "format_unsupported");
+        CHECK(by_layer(out, kDiffA) == nullptr); // the layer only image A lists is the one that goes missing
+        CHECK(by_layer(out, kDiffB) != nullptr);
+    }
+
+    // an image with no layers at all is a valid configuration, and is not a gap
+    const auto scratch = docker_with_config_a("{\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[]}}");
+    CHECK(scratch.state == "complete");
+    CHECK(by_layer(scratch, kDiffA) == nullptr);
+    CHECK(scratch.roots.size() == 3);
+}
+
+TEST_CASE("a layer whose parent is present and not a string is a gap, an absent parent is the bottom [coverage]",
+          "[certificates][container_layers]") {
+    for (const char* value : {"42", "null", "{}", "[]", "true"}) {
+        FakeFs f = storage_fixture();
+        f.file(std::string{kStorage} + "/overlay-layers/layers.json", storage_layers_top_parent(value));
+        const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(out.state == "partial");
+        CHECK(out.reason == "format_unsupported");
+        CHECK(by_layer(out, kStoreTop) == nullptr);
+    }
+    FakeFs ok = storage_fixture(); // the fixture's bottom layer has no parent member at all
+    const auto out = cl::resolve_layers(ok.fs(), kStorage, cl::StoreKind::containers_storage);
+    CHECK(out.state == "complete");
+    CHECK(by_layer(out, kStoreBottom) != nullptr);
+}
+
+namespace {
+
+/// The header's code with its comments dropped: what a lexical pin reads (the precedent is
+/// test_hardware_estate_parsers.cpp).
+std::string header_code() {
+    const auto path = std::filesystem::path(YUZU_PLUGIN_SRC_DIR) / "certificates" / "src" /
+                      "certificates_container_layers.hpp";
+    std::ifstream in(path);
+    std::string code, line;
+    while (std::getline(in, line)) {
+        code += line.substr(0, line.find("//"));
+        code += '\n';
+    }
+    return code;
+}
+
+constexpr std::string_view kWipeGuard = "const cd::WipeOnExit wipe{rs.bytes};";
+
+std::size_t count_of(const std::string& code, std::string_view needle) {
+    std::size_t n = 0;
+    for (auto pos = code.find(needle); pos != std::string::npos; pos = code.find(needle, pos + 1))
+        ++n;
+    return n;
+}
+
+/// What breaks the two memory-handling contracts in `code`: a metadata read that the statement after it does not wipe,
+/// and an image configuration that is parsed in any way but through the SAX handler.
+std::vector<std::string> memory_findings(const std::string& code) {
+    std::vector<std::string> out;
+    std::size_t reads = 0;
+    for (auto pos = code.find("read_small("); pos != std::string::npos; pos = code.find("read_small(", pos + 1)) {
+        ++reads;
+        const auto end = code.find(';', pos);
+        const auto next = end == std::string::npos ? end : code.find_first_not_of(" \t\r\n", end + 1);
+        if (next == std::string::npos || code.compare(next, kWipeGuard.size(), kWipeGuard) != 0)
+            out.push_back("a read is not followed by its wipe guard");
+    }
+    if (reads == 0)
+        out.push_back("no read found");
+    if (count_of(code, "parse(") != 2 || count_of(code, "json::parse(") != 1 || count_of(code, "json::sax_parse(") != 1)
+        out.push_back("a document is parsed outside with_json, or the SAX parse is gone");
+    const auto image = code.find("imagedb/content/sha256/\" + name");
+    const auto call = image == std::string::npos ? image : code.rfind("with_", image);
+    if (call == std::string::npos || code.compare(call, 10, "with_file(") != 0)
+        out.push_back("the image configuration is not read through with_file");
+    return out;
+}
+
+std::string mutated(std::string code, std::string_view from, std::string_view to) {
+    const auto pos = code.find(from);
+    REQUIRE(pos != std::string::npos); // a mutation that does not apply would prove nothing
+    code.replace(pos, from.size(), to);
+    return code;
+}
+
+} // namespace
+
+TEST_CASE("metadata buffers are wiped and the image configuration is only SAX-parsed (lexical pin) [secret]",
+          "[certificates][container_layers]") {
+    // LEXICAL, not behavioural: the buffer a read returns is freed by the time the call returns, so a wipe cannot
+    // be observed from outside, and a throw-away document leaves no trace in any output.
+    const std::string code = header_code();
+    REQUIRE_FALSE(code.empty());
+    CHECK(memory_findings(code).empty());
+
+    // each mutation is a copy of the header's code with one of the edits the pin exists to catch
+    const std::string no_guard = mutated(code, kWipeGuard, "");
+    const std::string second_parse =
+        mutated(code, "parsed = json::sax_parse(",
+                "const json dom = json::parse(bytes, nullptr, false);\nparsed = json::sax_parse(");
+    const std::string through_with_json =
+        mutated(code, "with_file(\"image/overlay2/imagedb/content/sha256/\" + name",
+                "with_json(\"image/overlay2/imagedb/content/sha256/\" + name");
+    const std::string document_parse =
+        mutated(code, "parsed = json::sax_parse(bytes, &sax);", "parsed = !json::parse(bytes).is_null();");
+    CHECK_FALSE(memory_findings(no_guard).empty());
+    CHECK_FALSE(memory_findings(second_parse).empty());
+    CHECK_FALSE(memory_findings(through_with_json).empty());
+    CHECK_FALSE(memory_findings(document_parse).empty());
+}
+
+TEST_CASE("coverage: absent store, refusal, malformed and too deep metadata [coverage]",
+          "[certificates][container_layers]") {
+    SECTION("absent store root is complete with no roots") {
+        FakeFs f;
+        for (const auto kind : {cl::StoreKind::docker_overlay2, cl::StoreKind::containers_storage}) {
+            const auto out = cl::resolve_layers(f.fs(), kDocker, kind);
+            CHECK(out.state == "complete");
+            CHECK(out.reason.empty());
+            CHECK(out.roots.empty());
+        }
+    }
+    SECTION("a refusal on the store root is inaccessible") {
+        FakeFs f = docker_fixture();
+        f.list_status[kDocker] = cl::FsStatus::permission_denied;
+        const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(out.state == "inaccessible");
+        CHECK(out.reason == "permission_denied");
+        CHECK(out.roots.empty());
+    }
+    SECTION("a refusal on a metadata file is inaccessible and carries no root") {
+        FakeFs f = docker_fixture();
+        f.read_status[std::string{kDocker} + "/image/overlay2/layerdb/mounts/" + kContainer + "/mount-id"] =
+            cl::FsStatus::permission_denied;
+        const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(out.state == "inaccessible");
+        CHECK(out.reason == "permission_denied");
+        CHECK(out.roots.empty());
+    }
+    SECTION("malformed JSON is partial format_unsupported") {
+        FakeFs f = storage_fixture();
+        f.file(std::string{kStorage} + "/overlay-layers/layers.json", "[{\"id\":");
+        const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(out.state == "partial");
+        CHECK(out.reason == "format_unsupported");
+        CHECK(out.roots.empty());
+
+        FakeFs d = docker_fixture();
+        d.file(std::string{kDocker} + "/image/overlay2/repositories.json", "not json");
+        const auto dout = cl::resolve_layers(d.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(dout.state == "partial");
+        CHECK(dout.reason == "format_unsupported");
+    }
+    SECTION("nesting over the depth bound is partial format_unsupported") {
+        FakeFs f = storage_fixture();
+        std::string deep(40, '[');
+        deep += std::string(40, ']');
+        f.file(std::string{kStorage} + "/overlay-images/images.json", deep);
+        const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(out.state == "partial");
+        CHECK(out.reason == "format_unsupported");
+
+        FakeFs d = docker_fixture();
+        d.file(std::string{kDocker} + "/image/overlay2/imagedb/content/sha256/" + kImgA,
+               "{\"rootfs\":" + std::string(40, '[') + std::string(40, ']') + "}");
+        const auto dout = cl::resolve_layers(d.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(dout.state == "partial");
+        CHECK(dout.reason == "format_unsupported");
+    }
+    SECTION("a docker root without the overlay2 image database is not read as an empty store") {
+        FakeFs f;
+        f.dir(kDocker, {"containers"});
+        const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(out.state == "partial");
+        CHECK(out.reason == "format_unsupported");
+    }
+    SECTION("a failed read is partial read_failed") {
+        FakeFs f = storage_fixture();
+        f.read_status[std::string{kStorage} + "/overlay-images/images.json"] = cl::FsStatus::failed;
+        const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(out.state == "partial");
+        CHECK(out.reason == "read_failed");
+    }
+}
+
+TEST_CASE("a throw from the boundary does not escape [coverage]", "[certificates][container_layers]") {
+    FakeFs f = storage_fixture();
+    f.throw_on_read = true;
+    const auto fs = f.fs();
+    cl::Layers out;
+    CHECK_NOTHROW(out = cl::resolve_layers(fs, kStorage, cl::StoreKind::containers_storage));
+    CHECK(out.state == "partial");
+    CHECK(out.reason == "read_failed");
+}

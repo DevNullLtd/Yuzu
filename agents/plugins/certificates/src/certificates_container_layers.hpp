@@ -1,0 +1,606 @@
+#pragma once
+
+// certificates_container_layers.hpp -- which directories hold the layers of the container images and containers a
+// host stores on disk, read from the stores' own metadata files (ADR-3010 container source). Pure over an injected
+// boundary (StoreFs): this header opens nothing itself and calls no runtime API; every byte comes
+// from a file the wiring reads under the walker's bounds, so a layer root is only ever a path the metadata names.
+//
+// TWO STORES. docker_overlay2 (store root /var/lib/docker): image tags from image/overlay2/repositories.json; each
+// image's `rootfs.diff_ids` from image/overlay2/imagedb/content/sha256/<image id> (that one member, nothing else of
+// the image configuration is copied: it can hold environment values and build history); layers from
+// image/overlay2/layerdb/sha256/<chain>/{diff,cache-id}, joined to an image through the diff id (two chains that
+// hold the same diff id both join every image that lists it); a container's writable layer from
+// image/overlay2/layerdb/mounts/<container>/mount-id. A layer's root is overlay2/<cache-id>/diff. containers_storage
+// (store root /var/lib/containers/storage): overlay-layers/layers.json (id and parent), overlay-images/images.json
+// (id, names, top layer) and overlay-containers/containers.json (id, writable layer); an image's layers are its top
+// layer and the parent chain below it, and a layer's root is overlay/<layer id>/diff. A container's merged mount is
+// never a root (its layers are), and a container's own configuration files are never read.
+//
+// NO METADATA VALUE STEERS A PATH. An id is joined into a path only after it is checked to be 64 lowercase hex
+// characters (is_id), so `..`, a separator or any other character in a metadata value yields no root and a partial
+// answer. Names (image tags) are copied only when short and free of control characters.
+//
+// COVERAGE. A store root that is absent is complete with no roots; a permission refusal is inaccessible
+// (permission_denied) and carries no root; metadata that does not parse, holds a malformed entry, a member of the
+// wrong type or names an unreadable layer is partial (format_unsupported); a read that failed is partial
+// (read_failed); more than kMaxLayersPerStore roots keeps that many and is partial (walk_budget). When several
+// reasons apply, walk_budget wins (the dropped roots are the larger gap) and otherwise the first one noted stays.
+// Reads and listings are bounded by the wiring, not here: this header reads each of the store's index files once,
+// each image configuration once, each layer directory twice (diff and cache-id) and each container once (mount-id).
+//
+// SECRETS. The metadata buffers are wiped when each read is done (cd::WipeOnExit). The image configuration is read
+// through a SAX handler that keeps `rootfs.diff_ids` only, so no environment value is built into a document;
+// the parser's own transient copy of a token is freed, not wiped, which is the residual. No file content is logged.
+
+#include "certificates_discover.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cstddef>
+#include <exception>
+#include <functional>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace yuzu::certificates_layers {
+
+namespace cd = ::yuzu::certificates_discover;
+
+inline constexpr std::size_t kMaxLayersPerStore = 1'024;
+inline constexpr int kMaxJsonDepth = 16;
+inline constexpr std::size_t kMaxNameBytes = 256;
+
+enum class FsStatus { ok, not_found, permission_denied, failed };
+
+struct ReadSmall {
+    FsStatus status{FsStatus::failed};
+    std::string bytes;
+};
+
+struct ListDir {
+    FsStatus status{FsStatus::failed};
+    std::vector<std::string> names;
+};
+
+struct StoreFs {
+    std::function<ReadSmall(std::string_view path)> read_small; ///< a whole small regular file
+    std::function<ListDir(std::string_view path)> list_dir;     ///< the entry names of one directory
+};
+
+enum class StoreKind { docker_overlay2, containers_storage };
+
+struct LayerRoot {
+    std::string path;
+    std::string store;      ///< docker_overlay2 or containers_storage
+    std::string image_id;
+    std::string image_name; ///< the lexically first tag that reaches the layer; empty when untagged
+    std::size_t image_refs{}; ///< how many tags reach the layer
+    std::string layer;      ///< the diff id (docker) or the layer id (containers storage), as 64 hex characters
+    std::string container;  ///< the container id when the layer is that container's writable layer
+};
+
+struct Layers {
+    std::vector<LayerRoot> roots;
+    std::string state;
+    std::string reason;
+};
+
+namespace detail {
+
+namespace nl = ::nlohmann;
+using json = nl::json;
+
+[[nodiscard]] inline bool is_id(std::string_view s) noexcept {
+    return s.size() == 64 &&
+           std::all_of(s.begin(), s.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+/// "sha256:<64 hex>" -> the hex.
+[[nodiscard]] inline std::optional<std::string> digest_hex(std::string_view s) {
+    constexpr std::string_view kPrefix = "sha256:";
+    if (!s.starts_with(kPrefix) || !is_id(s.substr(kPrefix.size())))
+        return std::nullopt;
+    return std::string{s.substr(kPrefix.size())};
+}
+
+[[nodiscard]] inline bool name_ok(std::string_view s) noexcept {
+    return !s.empty() && s.size() <= kMaxNameBytes &&
+           std::none_of(s.begin(), s.end(), [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7f; });
+}
+
+[[nodiscard]] inline std::string_view trimmed(std::string_view s) noexcept {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' '))
+        s.remove_suffix(1);
+    return s;
+}
+
+/// True when no array or object nests deeper than `max_depth`: the check that stands before a document is built.
+[[nodiscard]] inline bool depth_ok(std::string_view s, int max_depth) noexcept {
+    int depth = 0;
+    bool in_string = false;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (in_string) {
+            if (c == '\\')
+                ++i;
+            else if (c == '"')
+                in_string = false;
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == '{' || c == '[') {
+            if (++depth > max_depth)
+                return false;
+        } else if (c == '}' || c == ']') {
+            --depth;
+        }
+    }
+    return true;
+}
+
+/// Keeps `rootfs.diff_ids` of an image configuration and nothing else: no other member is copied anywhere, and no key
+/// is stored (only the names `rootfs` and `diff_ids` are compared). `shaped()` holds when the document is an object
+/// whose `rootfs` is an object whose `diff_ids` is an array of strings: any other shape is not read as "no layers".
+struct DiffIdSax final : nl::json_sax<json> {
+    std::vector<std::string> diff_ids;
+
+    [[nodiscard]] bool shaped() const noexcept { return !bad_ && saw_diff_ids_; }
+
+    bool null() override { return begin(V::other); }
+    bool boolean(bool) override { return begin(V::other); }
+    bool number_integer(json::number_integer_t) override { return begin(V::other); }
+    bool number_unsigned(json::number_unsigned_t) override { return begin(V::other); }
+    bool number_float(json::number_float_t, const std::string&) override { return begin(V::other); }
+    bool binary(json::binary_t&) override { return begin(V::other); }
+    bool string(std::string& v) override {
+        begin(V::string);
+        if (at_ == At::diff_element)
+            diff_ids.push_back(v);
+        return true;
+    }
+    bool start_object(std::size_t) override {
+        begin(V::object);
+        return ++depth_ <= kMaxJsonDepth;
+    }
+    bool start_array(std::size_t) override {
+        begin(V::array);
+        return ++depth_ <= kMaxJsonDepth;
+    }
+    bool end_object() override {
+        --depth_;
+        return true;
+    }
+    bool end_array() override {
+        --depth_;
+        return true;
+    }
+    bool key(std::string& k) override {
+        if (depth_ == 1) {
+            rootfs_key_ = k == "rootfs";
+            diff_key_ = false;
+        } else if (depth_ == 2) {
+            diff_key_ = k == "diff_ids";
+        }
+        return true;
+    }
+    bool parse_error(std::size_t, const std::string&, const nl::detail::exception&) override { return false; }
+
+private:
+    enum class V { string, object, array, other };
+    enum class At { other, document, rootfs, diff_ids, diff_element };
+
+    [[nodiscard]] At where() const noexcept {
+        if (depth_ == 0)
+            return At::document;
+        if (!rootfs_key_)
+            return At::other;
+        if (depth_ == 1)
+            return At::rootfs;
+        if (!diff_key_)
+            return At::other;
+        return depth_ == 2 ? At::diff_ids : depth_ == 3 ? At::diff_element : At::other;
+    }
+
+    /// A value of kind `v` begins inside a container at depth_ (0 is the document itself): where it sits decides the
+    /// shape it must have. Always true, so the parse goes on and `shaped()` carries the verdict.
+    bool begin(V v) {
+        at_ = where();
+        switch (at_) {
+        case At::document:
+        case At::rootfs: bad_ = bad_ || v != V::object; break;
+        case At::diff_ids:
+            if (v == V::array) {
+                saw_diff_ids_ = true;
+                diff_ids.clear();
+            } else {
+                bad_ = true;
+            }
+            break;
+        case At::diff_element: bad_ = bad_ || v != V::string; break;
+        case At::other: break;
+        }
+        return true;
+    }
+
+    At at_{At::other};
+    int depth_{};
+    bool rootfs_key_{};
+    bool diff_key_{};
+    bool saw_diff_ids_{};
+    bool bad_{};
+};
+
+struct Acc {
+    std::string layer;
+    std::string container;
+    std::map<std::string, std::string> tags; ///< tag -> the image that carries it
+    std::set<std::string> images;
+};
+
+class Run {
+public:
+    Run(const StoreFs& fs, std::string_view root, std::string store, std::string layer_dir)
+        : fs_(fs), root_(root), store_(std::move(store)), layer_dir_(std::move(layer_dir)) {
+        while (root_.size() > 1 && root_.back() == '/')
+            root_.pop_back();
+    }
+
+    Layers resolve(StoreKind kind) {
+        const ListDir probe = fs_.list_dir(root_);
+        if (probe.status == FsStatus::not_found)
+            return {{}, "complete", ""};
+        if (probe.status == FsStatus::permission_denied)
+            return {{}, "inaccessible", "permission_denied"};
+        if (probe.status != FsStatus::ok)
+            return {{}, "partial", "read_failed"};
+        if (kind == StoreKind::docker_overlay2)
+            docker();
+        else
+            containers_storage();
+        if (denied_)
+            return {{}, "inaccessible", "permission_denied"};
+        return finish();
+    }
+
+private:
+    /// The first reason noted stays; finish() lets walk_budget outrank it.
+    void note(std::string_view reason) {
+        if (reason_.empty())
+            reason_ = reason;
+    }
+
+    [[nodiscard]] std::string path_of(std::string_view rel) const { return root_ + "/" + std::string{rel}; }
+
+    /// Reads one file and hands its bytes to `use`; the buffer is wiped when this returns. A missing file is a
+    /// gap unless `absent_ok`.
+    template <class F>
+    void with_file(std::string_view rel, bool absent_ok, F&& use) {
+        ReadSmall rs = fs_.read_small(path_of(rel));
+        const cd::WipeOnExit wipe{rs.bytes};
+        switch (rs.status) {
+        case FsStatus::ok: use(rs.bytes); return;
+        case FsStatus::not_found:
+            if (!absent_ok)
+                note("format_unsupported");
+            return;
+        case FsStatus::permission_denied: denied_ = true; return;
+        case FsStatus::failed: note("read_failed"); return;
+        }
+    }
+
+    template <class F>
+    void with_json(std::string_view rel, bool absent_ok, F&& use) {
+        with_file(rel, absent_ok, [&](const std::string& bytes) {
+            if (!depth_ok(bytes, kMaxJsonDepth)) {
+                note("format_unsupported");
+                return;
+            }
+            const json doc = json::parse(bytes, nullptr, /*allow_exceptions=*/false);
+            if (doc.is_discarded())
+                note("format_unsupported");
+            else
+                use(doc);
+        });
+    }
+
+    [[nodiscard]] std::optional<std::vector<std::string>> list(std::string_view rel, bool absent_ok) {
+        ListDir ld = fs_.list_dir(path_of(rel));
+        switch (ld.status) {
+        case FsStatus::ok:
+            std::sort(ld.names.begin(), ld.names.end());
+            return std::move(ld.names);
+        case FsStatus::not_found:
+            if (!absent_ok)
+                note("format_unsupported");
+            return std::nullopt;
+        case FsStatus::permission_denied: denied_ = true; return std::nullopt;
+        case FsStatus::failed: note("read_failed"); return std::nullopt;
+        }
+        return std::nullopt;
+    }
+
+    /// The accumulator of one layer root; null once the store holds the bound and this root is not among them.
+    [[nodiscard]] Acc* slot(const std::string& root_id) {
+        if (const auto it = acc_.find(root_id); it != acc_.end())
+            return &it->second;
+        if (acc_.size() >= kMaxLayersPerStore) {
+            over_ = true;
+            return nullptr;
+        }
+        return &acc_[root_id];
+    }
+
+    /// Adds the image to the root; a root over the bound is dropped, one already kept still takes the image.
+    void add_image(const std::string& root_id, const std::string& layer, const std::string& image_id,
+                   const std::set<std::string>& names) {
+        Acc* a = slot(root_id);
+        if (a == nullptr)
+            return;
+        a->layer = layer;
+        a->images.insert(image_id);
+        for (const auto& n : names)
+            a->tags.emplace(n, image_id);
+    }
+
+    void add_container(const std::string& root_id, const std::string& container) {
+        if (Acc* a = slot(root_id)) {
+            a->layer = root_id;
+            a->container = container;
+        }
+    }
+
+    [[nodiscard]] Layers finish() {
+        Layers out;
+        for (const auto& [id, a] : acc_) {
+            LayerRoot r;
+            r.path = root_ + "/" + layer_dir_ + "/" + id + "/diff";
+            r.store = store_;
+            r.layer = a.layer;
+            r.container = a.container;
+            if (!a.tags.empty()) {
+                r.image_name = a.tags.begin()->first;
+                r.image_id = a.tags.begin()->second;
+                r.image_refs = a.tags.size();
+            } else if (!a.images.empty()) {
+                r.image_id = *a.images.begin();
+            }
+            out.roots.push_back(std::move(r));
+        }
+        out.state = (over_ || !reason_.empty()) ? "partial" : "complete";
+        out.reason = over_ ? "walk_budget" : reason_;
+        return out;
+    }
+
+    // ---- docker_overlay2 ----
+
+    void docker() {
+        constexpr std::string_view kImage = "image/overlay2";
+        if (!list(kImage, /*absent_ok=*/false) || denied_)
+            return; // no image database: another storage driver, or a store never started
+
+        std::map<std::string, std::set<std::string>> tags; // image id -> tags
+        with_json("image/overlay2/repositories.json", true, [&](const json& doc) {
+            const auto repos = doc.find("Repositories");
+            if (repos == doc.end() || !repos->is_object()) {
+                note("format_unsupported");
+                return;
+            }
+            for (const auto& repo : repos->items()) {
+                if (!repo.value().is_object()) {
+                    note("format_unsupported");
+                    continue;
+                }
+                for (const auto& ref : repo.value().items()) {
+                    const auto id = ref.value().is_string() ? digest_hex(ref.value().get_ref<const std::string&>())
+                                                            : std::nullopt;
+                    if (!id || !name_ok(ref.key()))
+                        note("format_unsupported");
+                    else
+                        tags[*id].insert(ref.key());
+                }
+            }
+        });
+        if (denied_)
+            return;
+
+        std::map<std::string, std::set<std::string>> joins; // diff id -> images that list it
+        const auto images = list("image/overlay2/imagedb/content/sha256", true);
+        for (const auto& name : images.value_or(std::vector<std::string>{})) {
+            if (!is_id(name)) {
+                note("format_unsupported");
+                continue;
+            }
+            DiffIdSax sax;
+            bool parsed = false;
+            with_file("image/overlay2/imagedb/content/sha256/" + name, false, [&](const std::string& bytes) {
+                parsed = json::sax_parse(bytes, &sax);
+            });
+            if (denied_)
+                return;
+            if (!parsed || !sax.shaped())
+                note("format_unsupported");
+            for (const auto& d : sax.diff_ids) {
+                if (const auto hex = digest_hex(d))
+                    joins[*hex].insert(name);
+                else
+                    note("format_unsupported");
+            }
+        }
+        if (denied_)
+            return;
+
+        const auto chains = list("image/overlay2/layerdb/sha256", true);
+        for (const auto& chain : chains.value_or(std::vector<std::string>{})) {
+            if (over_ || denied_)
+                break;
+            if (!is_id(chain)) {
+                note("format_unsupported");
+                continue;
+            }
+            const std::string dir = "image/overlay2/layerdb/sha256/" + chain;
+            std::optional<std::string> diff;
+            with_file(dir + "/diff", false, [&](const std::string& b) { diff = digest_hex(trimmed(b)); });
+            if (!diff) {
+                note("format_unsupported");
+                continue;
+            }
+            const auto joined = joins.find(*diff);
+            if (joined == joins.end())
+                continue; // a layer no image lists: not reached from an image
+            std::optional<std::string> cache;
+            with_file(dir + "/cache-id", false, [&](const std::string& b) {
+                if (is_id(trimmed(b)))
+                    cache = std::string{trimmed(b)};
+            });
+            if (!cache) {
+                note("format_unsupported");
+                continue;
+            }
+            for (const auto& image : joined->second) {
+                const auto t = tags.find(image);
+                static const std::set<std::string> kNone;
+                add_image(*cache, *diff, image, t == tags.end() ? kNone : t->second);
+            }
+        }
+        if (denied_)
+            return;
+
+        const auto mounts = list("image/overlay2/layerdb/mounts", true);
+        for (const auto& container : mounts.value_or(std::vector<std::string>{})) {
+            if (over_ || denied_)
+                break;
+            if (!is_id(container)) {
+                note("format_unsupported");
+                continue;
+            }
+            std::optional<std::string> mount;
+            with_file("image/overlay2/layerdb/mounts/" + container + "/mount-id", false, [&](const std::string& b) {
+                if (is_id(trimmed(b)))
+                    mount = std::string{trimmed(b)};
+            });
+            if (mount)
+                add_container(*mount, container);
+            else
+                note("format_unsupported");
+        }
+    }
+
+    // ---- containers_storage ----
+
+    void containers_storage() {
+        std::map<std::string, std::string> parents; // layer id -> parent id ("" at the bottom)
+        with_json("overlay-layers/layers.json", true, [&](const json& doc) {
+            if (!doc.is_array()) {
+                note("format_unsupported");
+                return;
+            }
+            for (const auto& l : doc) {
+                const auto id = string_member(l, "id");
+                const auto parent = string_member(l, "parent", /*optional=*/true);
+                if (!id || !is_id(*id) || !parent || (!parent->empty() && !is_id(*parent))) {
+                    note("format_unsupported");
+                    continue;
+                }
+                parents[*id] = *parent;
+            }
+        });
+        if (denied_)
+            return;
+
+        with_json("overlay-images/images.json", true, [&](const json& doc) {
+            if (!doc.is_array()) {
+                note("format_unsupported");
+                return;
+            }
+            for (const auto& im : doc) {
+                const auto id = string_member(im, "id");
+                const auto top = string_member(im, "layer");
+                if (!id || !is_id(*id) || !top || !is_id(*top)) {
+                    note("format_unsupported");
+                    continue;
+                }
+                std::set<std::string> names;
+                if (const auto n = im.find("names"); n != im.end() && n->is_array()) {
+                    for (const auto& v : *n) {
+                        if (v.is_string() && name_ok(v.get_ref<const std::string&>()))
+                            names.insert(v.get_ref<const std::string&>());
+                        else
+                            note("format_unsupported");
+                    }
+                }
+                std::set<std::string> seen;
+                for (std::string cur = *top; !cur.empty();) {
+                    const auto p = parents.find(cur);
+                    if (p == parents.end() || !seen.insert(cur).second) {
+                        note("format_unsupported"); // a layer layers.json does not hold, or a parent cycle
+                        break;
+                    }
+                    add_image(cur, cur, *id, names);
+                    cur = p->second;
+                }
+            }
+        });
+        if (denied_)
+            return;
+
+        with_json("overlay-containers/containers.json", true, [&](const json& doc) {
+            if (!doc.is_array()) {
+                note("format_unsupported");
+                return;
+            }
+            for (const auto& c : doc) {
+                const auto id = string_member(c, "id");
+                const auto layer = string_member(c, "layer");
+                if (!id || !is_id(*id) || !layer || !is_id(*layer) || !parents.contains(*layer)) {
+                    note("format_unsupported");
+                    continue;
+                }
+                add_container(*layer, *id);
+            }
+        });
+    }
+
+    /// A string member. An absent one reads as "" when `optional` and as no value otherwise; a present member of
+    /// any other type has no value either way, so a wrong type is never taken for an absent member.
+    [[nodiscard]] static std::optional<std::string> string_member(const json& obj, const char* key,
+                                                                  bool optional = false) {
+        if (!obj.is_object())
+            return std::nullopt;
+        const auto it = obj.find(key);
+        if (it == obj.end())
+            return optional ? std::optional<std::string>{std::string{}} : std::nullopt;
+        if (!it->is_string())
+            return std::nullopt;
+        return it->get<std::string>();
+    }
+
+    const StoreFs& fs_;
+    std::string root_;
+    std::string store_;
+    std::string layer_dir_;
+    std::map<std::string, Acc> acc_;
+    std::string reason_;
+    bool over_{};
+    bool denied_{};
+};
+
+} // namespace detail
+
+/// The layer roots of the store at `store_root`. Nothing escapes: a throw anywhere below (an allocation, the
+/// boundary) reads as a partial answer.
+[[nodiscard]] inline Layers resolve_layers(const StoreFs& fs, std::string_view store_root, StoreKind kind) noexcept {
+    try {
+        if (kind == StoreKind::docker_overlay2)
+            return detail::Run{fs, store_root, "docker_overlay2", "overlay2"}.resolve(kind);
+        return detail::Run{fs, store_root, "containers_storage", "overlay"}.resolve(kind);
+    } catch (...) {
+        return {{}, "partial", "read_failed"};
+    }
+}
+
+} // namespace yuzu::certificates_layers
