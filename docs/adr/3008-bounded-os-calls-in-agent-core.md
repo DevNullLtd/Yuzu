@@ -179,6 +179,16 @@ Three macOS reads of the certificates `discover` action (`yuzu::agent`, `keychai
 | `read_keychain_search_list_bounded` | `kKeychainListDeadline` | 5000 ms | `g_keychain_list_slot` | the system and common domain search lists, up to 64 keychains |
 | `read_trust_settings_page_bounded` | `kTrustSettingsDeadline` | 15000 ms | `g_trust_settings_slot` | the certificates with trust settings in one domain and the settings of one page, up to 20,000 certificates looked at |
 
+Two macOS calls of the user-session bridge (`yuzu::agent`, internal to agent-core, not in the include directory a plugin sees) run on the same driver, each on its own slot, beside the macOS connect wait of the channel (`kMacConnectBound`), which is a wait on a condition and not a driver call:
+
+| Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|---|
+| `read_gui_sessions` | `mac_gui_sessions.hpp` | `kGuiSessionsDeadline` | 5000 ms | `g_gui_sessions_slot` | one copy of the SystemConfiguration value `State:/Users/ConsoleUser` and its `SessionInfo` array, up to 256 rows; the worker creates the store and releases every Core Foundation value it took |
+| `kick_session_helper` | `mac_session_trigger.hpp` | `kSessionKickDeadline` | 5000 ms | the shared subprocess runner's own deadline, `run_bounded_subprocess` | at most three `launchctl` runs of one start (the kickstart, one bootstrap when the job is not loaded, the kickstart again), each given the time left |
+| the helper's first message (`MacSessionBackend::start_helper`) | `session_bridge_mac.mm` | `kMacConnectBound` | 10000 ms | one wait slot per uid (`PeerWaiters`) | the wait for the helper to dial in after launchd was told to start it |
+
+The measured worst healthy times, all stand-in measurements on one Mac (macOS 27.2.1, arm64): `read_gui_sessions` 70 microseconds on a fresh store and 18 on a reused one over 100 reads; a `kickstart` of a job that is not running returned in 4.2 ms with the helper's first message after 27.5 ms (20 runs); a `kickstart -k` that replaces a running instance took 1.04 s to the first message with `ThrottleInterval` 1 (10 runs; 10.03 s with launchd's default interval, which is why the plist sets 1). Each constant is at least four times its figure (the start deadline is about five times the replacing start, the connect bound about ten times it). The reading with the shipped helper on a real host is recorded in the pull request.
+
 The measured worst healthy time that sets each constant is reported in the pull request that adds the function, as D6 requires; each constant is to be at least four times it.
 
 `read_binary_version` (`yuzu::agent`, `binary_version_read.hpp`, constant `kBinaryVersionDeadline`, 2000 ms, slot `g_slot`) is a portable read: a Linux, macOS and Windows worker that re-opens one file and reads its executable header, one file per call, and waits behind a healthy call inside the same deadline. Its worker owns every descriptor and handle (D3) and sets its own thread environment. The measured worst healthy time that sets the constant is reported in the pull request that adds the function, as D6 requires.
