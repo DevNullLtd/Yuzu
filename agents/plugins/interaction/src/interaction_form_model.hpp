@@ -2,15 +2,15 @@
 
 /**
  * interaction_form_model.hpp -- the pure model of the native form the interaction plugin draws on
- * Windows for message_box, input and survey: what a form may hold, how it is laid out at a DPI and
- * scrolled, how an answer is cleaned, how an ending becomes result rows, a return code and a typed
- * status, and how long a form may stay up.
+ * Windows and macOS for message_box, input and survey: what a form may hold, how it is laid out at a
+ * DPI and scrolled, how an answer is cleaned, how an ending becomes result rows, a return code and a
+ * typed status, and how long a form may stay up.
  *
  * No OS header and no OS call, so all of it is tested on every host (test_interaction_form_model.cpp).
- * The window itself is interaction_form_win.cpp, which defines show_form() and release_form_resources()
- * on Windows only and holds nothing the model decides.
+ * The window itself is interaction_form_win.cpp on Windows and interaction_form_mac.mm on macOS; each
+ * defines show_form() and release_form_resources() and holds nothing the model decides.
  *
- * Limits (Windows): 20 questions and 32 choices per question, 500 UTF-16 units per text answer, 1,024
+ * Limits (both operating systems): 20 questions and 32 choices per question, 500 UTF-16 units per text answer, 1,024
  * for input, 255 per choice. A full survey always fits the budget of one collector run (see the
  * static_asserts): an answer is at most 3 bytes per UTF-16 unit once it is UTF-8.
  */
