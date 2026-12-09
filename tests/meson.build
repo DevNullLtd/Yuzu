@@ -1934,6 +1934,7 @@ if build_server
       'unit/server/test_file_search_job_store.cpp', # file search job: born-on-Postgres store
       'unit/server/test_file_search_job_runner.cpp', # file search job: the runner and its production stored-answer read
       'unit/server/test_file_search_job_real_stack.cpp', # file search job: the production chokepoint, ingest and approval cover, end to end
+      'unit/server/test_file_search_job_routes.cpp', # file search job: the REST routes (pure parse, refusal table, route matrix over fake ports)
       'unit/server/test_forensics_visibility_stored.cpp', # Forensics visibility for a stored principal (no session)
       'unit/server/test_preflight_routes.cpp',
       'unit/server/test_deployment_parse.cpp',
@@ -5573,6 +5574,20 @@ test('guardian baseline fleet signal drift gate (#5605)',
 test('guardian spark fault fleet signal drift gate (#7658)',
   _python3_test,
   args: [files('test_guardian_spark_fault_fleet_tags_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# File mechanism verification stats surface (#7658): lexical pins for what no Linux or macOS build
+# can see, because spark_file.cpp is Windows-only. The stats() fill (six values from their own
+# atomics, behind the engagement latch, no lock), the latch store (once, after the registration
+# block, never reset) and the launch-class counting (by the class recorded at staging). Carries its
+# own in-memory mutation self-tests. No build required. Suite 'docs', like the other source-text
+# gates: a 'server'-only label is covered by neither the Windows --suite list nor its
+# --exclude-suite list (assert-suite-cover.py).
+test('file mechanism verification stats surface drift gate (#7658)',
+  _python3_test,
+  args: [files('test_spark_file_verify_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

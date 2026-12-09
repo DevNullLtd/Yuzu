@@ -24,6 +24,7 @@
 #include "event_bus.hpp"
 #include "execution_event_bus.hpp"
 #include "execution_tracker.hpp"
+#include "file_search_job_routes.hpp"
 #include "file_search_job_rules.hpp"
 #include "file_search_job_runner.hpp"
 #include "file_search_job_store.hpp"
@@ -36,10 +37,12 @@
 
 #include "../test_helpers.hpp"
 #include "test_forensics_tier_fixture.hpp"
+#include "test_route_sink.hpp"
 #include "test_tracker_scope.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <nlohmann/json.hpp>
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
 #include <yuzu/server/auto_approve.hpp>
@@ -55,6 +58,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -152,6 +156,14 @@ public:
     std::vector<DispatchDenialReason> denials; ///< the reason of every dispatch it refused
     std::int64_t now{1'000'000};
     std::int64_t epoch{0};
+    /// What the creator may see at dispatch: an unfiltered set, or a restricted one.
+    authz::VisibleSet visible{std::nullopt};
+    /// The runner's audit sink answers this, and keeps every row it was given.
+    bool audit_ok{true};
+    std::vector<AuditEvent> audit_rows;
+    /// The runner's dispatch-permission check (the arming check): false is a creator the dispatch
+    /// chokepoint would refuse for the search's own permission, FileRetrieval:Read.
+    bool arming_permits{true};
 
     Stack() {
         if (yuzu::test::pg_admin_dsn_env() == nullptr)
@@ -220,8 +232,8 @@ public:
         const bool admin =
             yuzu::server::stored_creator_is_admin(name, read_user(), false).value_or(false);
         return yuzu::server::caller_for_stored_username(
-            name, /*principal_resolves=*/true, yuzu::server::auth::role_to_string(role),
-            authz::VisibleSet{std::nullopt}, admin);
+            name, /*principal_resolves=*/true, yuzu::server::auth::role_to_string(role), visible,
+            admin);
     }
 
     /// The runner's dispatch dependency, built from the production parts: the chokepoint, the
@@ -292,13 +304,21 @@ public:
                     return FileSearchJobStore::Fence{yuzu::server::kServerBackgroundLeaderLock,
                                                      epoch};
                 },
-            .audit = [](const AuditEvent&) { return true; },
+            .audit =
+                [this](const AuditEvent& ev) {
+                    audit_rows.push_back(ev);
+                    return audit_ok;
+                },
             .approval_covers =
                 [this](const std::string& approval_id, const std::string& creator,
                        const std::string& subject) {
                     return yuzu::server::file_search_job_approval_covers(approvals.get(),
                                                                          approval_id, creator, subject);
                 },
+            .arming_check =
+                [this](const std::string&, const std::string&, const std::string&,
+                       const std::unordered_map<std::string, std::string>&)
+                    -> std::expected<bool, std::string> { return arming_permits; },
         }};
     }
 
@@ -589,4 +609,437 @@ TEST_CASE("the production approval adapter covers only a spent ticket of its own
     CHECK_FALSE(*unknown);
     const auto unwired = yuzu::server::file_search_job_approval_covers(nullptr, good, "carol", subject);
     REQUIRE_FALSE(unwired.has_value());
+}
+
+// ── the routes over the production ports and the real stack ─────────────────
+
+namespace {
+
+using nlohmann::json;
+namespace routes = yuzu::server::file_search_job_routes;
+using yuzu::server::test::TestRouteSink;
+
+constexpr const char* kJobsPath = "/api/v1/file-search/jobs";
+
+/// The three routes registered on a TestRouteSink over `make_ports(runner, jobs, approvals)`: the
+/// ONE production binding. The principal the routes see is `session`, which a case may change (an
+/// engine session, another user).
+struct Api {
+    Stack& fx;
+    yuzu::server::auth::Session session;
+    std::vector<std::pair<std::string, std::string>> route_audit; ///< the route's own rows: action, result
+    TestRouteSink sink;
+
+    Api(Stack& stack, FileSearchJobRunner& runner, const std::string& user = "alice") : fx(stack) {
+        session.username = user;
+        session.role = yuzu::server::auth::Role::user;
+        session.auth_source = "api_token"; // not a cookie session: the same-site gate admits it
+        routes::Deps deps;
+        deps.auth_fn = [this](const httplib::Request&, httplib::Response&)
+            -> std::optional<yuzu::server::auth::Session> { return session; };
+        deps.perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                          const std::string&) { return true; };
+        deps.audit_as_session = [this](const httplib::Request&, const yuzu::server::auth::Session&,
+                                       const std::string&, const std::string& action,
+                                       const std::string& result, const std::string&,
+                                       const std::string&, const std::string&) {
+            route_audit.emplace_back(action, result);
+            return true;
+        };
+        deps.event_for_session = [](const httplib::Request&, const yuzu::server::auth::Session&,
+                                    const std::string&, const std::string&, const std::string&,
+                                    const std::string&, const std::string&) {
+            AuditEvent ev;
+            ev.source_ip = "127.0.0.1";
+            return ev;
+        };
+        // The write gate reads the auth source from its own resolver; with none it treats the
+        // request as a browser write with no origin and refuses every POST.
+        deps.write_gate.resolve_session =
+            [this](const httplib::Request&) -> std::optional<yuzu::server::auth::Session> {
+            return session;
+        };
+        deps.metrics = &fx.metrics;
+        deps.ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
+        routes::register_file_search_job_routes(sink, std::move(deps));
+    }
+
+    static json body_for(const std::vector<std::string>& ids, std::string_view root = "/srv",
+                         std::string_view pattern = "*.log", const std::string& approval_id = {},
+                         bool confirm = false) {
+        json body{{"root", std::string(root)},
+                  {"pattern", std::string(pattern)},
+                  {"kinds", "files"},
+                  {"agent_ids", ids}};
+        if (!approval_id.empty())
+            body["approval_id"] = approval_id;
+        if (confirm)
+            body["confirm"] = true;
+        return body;
+    }
+    std::unique_ptr<httplib::Response> create(const json& body) {
+        return sink.Post(kJobsPath, body.dump());
+    }
+    std::unique_ptr<httplib::Response> status(const std::string& id) {
+        return sink.Get(std::string(kJobsPath) + "/" + id);
+    }
+    std::unique_ptr<httplib::Response> cancel(const std::string& id) {
+        return sink.Post(std::string(kJobsPath) + "/" + id + "/cancel", "{}");
+    }
+};
+
+json data_of(const httplib::Response& res) { return json::parse(res.body).at("data"); }
+std::string reason_of(const httplib::Response& res) {
+    return json::parse(res.body).at("error").value("reason", std::string());
+}
+std::string without_correlation_id(const httplib::Response& res) {
+    auto body = json::parse(res.body);
+    body.at("error").erase("correlation_id");
+    return body.dump();
+}
+
+const std::vector<std::string> kOneAgent{kAgent};
+
+/// The approval row, read back.
+yuzu::server::Approval approval_row(ApprovalManager& approvals, const std::string& id) {
+    const auto row = approvals.get(id);
+    REQUIRE(row.has_value());
+    return *row;
+}
+
+/// A non-administrator's first request: the approval id it is answered with, approved by a second
+/// user, not yet spent.
+std::string approved_ticket(Stack& fx, Api& api, const std::vector<std::string>& ids) {
+    const auto asked = api.create(Api::body_for(ids));
+    REQUIRE(asked->status == 202);
+    REQUIRE(data_of(*asked).at("status") == "pending_approval");
+    const std::string id = data_of(*asked).at("approval_id");
+    REQUIRE(fx.approvals->approve(id, "second-reviewer", "").has_value());
+    return id;
+}
+
+std::size_t active_jobs(Stack& fx) {
+    const auto active = fx.jobs->list_active();
+    REQUIRE(active.has_value());
+    return active->size();
+}
+
+} // namespace
+
+TEST_CASE("route 1: an administrator creates, reads and cancels a job over the routes",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Api api(fx, runner);
+
+    const auto created = api.create(Api::body_for(kOneAgent));
+    REQUIRE(created->status == 202);
+    CHECK(data_of(*created).at("status") == "started");
+    const std::string job = data_of(*created).at("job_id");
+
+    runner.tick();
+    REQUIRE(fx.sent().size() == 1);
+    REQUIRE(fx.callers_seen.size() == 1);
+    CHECK(fx.callers_seen.front().principal_is_admin); // judged on the administrator role
+    CHECK(fx.callers_seen.front().approval_provenance == ApprovalProvenance::None);
+
+    const auto running = api.status(job);
+    REQUIRE(running->status == 200);
+    CHECK(data_of(*running).at("status") == "running");
+    CHECK(data_of(*running).at("devices").at("in_flight") == 1);
+    CHECK(data_of(*running).at("completed_at_ms").is_null());
+
+    const auto first = api.cancel(job);
+    REQUIRE(first->status == 200);
+    CHECK(data_of(*first).at("changed") == true);
+    CHECK(data_of(*first).at("status") == "cancelled");
+    const auto second = api.cancel(job);
+    REQUIRE(second->status == 200);
+    CHECK(data_of(*second).at("changed") == false);
+
+    const auto ended = api.status(job);
+    CHECK(data_of(*ended).at("status") == "cancelled");
+    CHECK(data_of(*ended).at("devices").at("unknown") == 1);
+    CHECK(data_of(*ended).at("devices").at("in_flight") == 0);
+    CHECK_FALSE(data_of(*ended).at("completed_at_ms").is_null());
+}
+
+TEST_CASE("route 2: a non-administrator asks for an approval, then spends it in the request that "
+          "creates the job",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    Api api(fx, runner);
+
+    // The first request mints: the stored approval is of this surface and names this request.
+    const auto asked = api.create(Api::body_for(kOneAgent));
+    REQUIRE(asked->status == 202);
+    CHECK(data_of(*asked).at("status") == "pending_approval");
+    const std::string ticket = data_of(*asked).at("approval_id");
+    const auto minted = approval_row(*fx.approvals, ticket);
+    CHECK(minted.origin == ApprovalOrigin::kFileSearchJob);
+    CHECK(minted.definition_id == fsj::kApprovalDefinitionId);
+    CHECK(minted.scope_expression == subject_for(kOneAgent)); // byte-equal to the runner's subject
+    CHECK(minted.status == "pending");
+    CHECK(minted.submitted_by == "alice");
+    // The route wrote its attempt before the mint, then the outcome.
+    using Rows = std::vector<std::pair<std::string, std::string>>;
+    CHECK(api.route_audit == Rows{{"file_search_job.create", "attempted"},
+                                  {"file_search_job.create", "pending"}});
+
+    // Not approved yet: one uniform refusal, and nothing is spent.
+    const auto early = api.create(Api::body_for(kOneAgent, "/srv", "*.log", ticket));
+    CHECK(early->status == 403);
+    CHECK(reason_of(*early) == "approval_refused");
+    CHECK(approval_row(*fx.approvals, ticket).consumed_at == 0);
+
+    // A second user approves; the same request now starts the job.
+    REQUIRE(fx.approvals->approve(ticket, "second-reviewer", "").has_value());
+    const auto started = api.create(Api::body_for(kOneAgent, "/srv", "*.log", ticket));
+    REQUIRE(started->status == 202);
+    CHECK(data_of(*started).at("status") == "started");
+    const std::string job = data_of(*started).at("job_id");
+    CHECK(fx.job(job).approval_id == ticket);
+    const auto spent = approval_row(*fx.approvals, ticket);
+    CHECK(spent.consumed_at != 0);
+    CHECK(spent.consumed_by == "alice");
+    CHECK(api.route_audit.back() == std::pair<std::string, std::string>{"file_search_job.create",
+                                                                        "attempted"});
+    const auto rows_before_repeat = api.route_audit.size();
+
+    // The tick runs the job under the ticket: the caller is not an administrator, holds
+    // ApprovalProvenance::Ticket, and the command is queued.
+    runner.tick();
+    REQUIRE(fx.sent().size() == 1);
+    REQUIRE_FALSE(fx.callers_seen.empty());
+    CHECK_FALSE(fx.callers_seen.back().principal_is_admin);
+    CHECK(fx.callers_seen.back().approval_provenance == ApprovalProvenance::Ticket);
+
+    // A repeat of the same request joins the job and creates nothing.
+    const auto repeat = api.create(Api::body_for(kOneAgent, "/srv", "*.log", ticket));
+    REQUIRE(repeat->status == 202);
+    CHECK(data_of(*repeat).at("status") == "joined");
+    CHECK(data_of(*repeat).at("job_id") == job);
+    CHECK(api.route_audit.size() == rows_before_repeat); // a joined answer writes no row
+    CHECK(active_jobs(fx) == 1);
+
+    // The same ticket with another root is refused, and no second job is made.
+    const auto elsewhere = api.create(Api::body_for(kOneAgent, "/etc", "*.log", ticket));
+    CHECK(elsewhere->status == 403);
+    CHECK(reason_of(*elsewhere) == "approval_refused");
+    CHECK(active_jobs(fx) == 1);
+}
+
+TEST_CASE("route 3: a ticket spent when the job could not be stored still covers the retry",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    Api api(fx, runner);
+    const std::string ticket = approved_ticket(fx, api, kOneAgent);
+
+    // The runner's audit sink cannot store the requested row: nothing is created, and the ticket,
+    // which the route spent first, stays spent.
+    fx.audit_ok = false;
+    const auto failed = api.create(Api::body_for(kOneAgent, "/srv", "*.log", ticket));
+    CHECK(failed->status == 503);
+    CHECK(reason_of(*failed) == "audit_unavailable");
+    CHECK(failed->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(approval_row(*fx.approvals, ticket).consumed_at != 0);
+    CHECK(active_jobs(fx) == 0);
+
+    // With the sink back, the same request starts the job: the spent ticket's cover carries it.
+    fx.audit_ok = true;
+    const auto retried = api.create(Api::body_for(kOneAgent, "/srv", "*.log", ticket));
+    REQUIRE(retried->status == 202);
+    CHECK(data_of(*retried).at("status") == "started");
+    CHECK(active_jobs(fx) == 1);
+}
+
+TEST_CASE("route 4: an approved ticket presented with another request is refused and stays unspent",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    Api api(fx, runner);
+    const std::string ticket = approved_ticket(fx, api, kOneAgent);
+
+    const auto other_pattern = api.create(Api::body_for(kOneAgent, "/srv", "*.txt", ticket));
+    CHECK(other_pattern->status == 403);
+    CHECK(reason_of(*other_pattern) == "approval_refused");
+    CHECK(approval_row(*fx.approvals, ticket).consumed_at == 0);
+    CHECK(active_jobs(fx) == 0);
+}
+
+TEST_CASE("route 5: another principal and another surface cannot spend the ticket",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    Api alice(fx, runner, "alice");
+    Api mallory(fx, runner, "mallory");
+    const std::string ticket = approved_ticket(fx, alice, kOneAgent);
+
+    const auto stolen = mallory.create(Api::body_for(kOneAgent, "/srv", "*.log", ticket));
+    CHECK(stolen->status == 403);
+    CHECK(reason_of(*stolen) == "approval_refused");
+    CHECK(approval_row(*fx.approvals, ticket).consumed_at == 0);
+
+    // The same definition id and subject minted for another surface is not a ticket of this one.
+    const std::string instruction = spent_ticket(*fx.approvals, "alice", subject_for(kOneAgent),
+                                                 ApprovalOrigin::kInstruction, /*consume=*/false);
+    const auto foreign = alice.create(Api::body_for(kOneAgent, "/srv", "*.log", instruction));
+    CHECK(foreign->status == 403);
+    CHECK(reason_of(*foreign) == "approval_refused");
+    CHECK(approval_row(*fx.approvals, instruction).consumed_at == 0);
+    CHECK(active_jobs(fx) == 0);
+}
+
+TEST_CASE("route 6: two requests with one approved ticket make one job", "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    Api api(fx, runner);
+    const std::string ticket = approved_ticket(fx, api, kOneAgent);
+
+    const auto first = api.create(Api::body_for(kOneAgent, "/srv", "*.log", ticket));
+    const auto second = api.create(Api::body_for(kOneAgent, "/srv", "*.log", ticket));
+    REQUIRE(first->status == 202);
+    REQUIRE(second->status == 202);
+    CHECK(data_of(*first).at("status") == "started");
+    CHECK(data_of(*second).at("status") == "joined"); // never a second job
+    CHECK(data_of(*second).at("job_id") == data_of(*first).at("job_id"));
+    CHECK(active_jobs(fx) == 1);
+}
+
+TEST_CASE("route 7: a restricted creator's job is sent only to the devices the creator may see",
+          "[pg][file_search_job]") {
+    Stack fx;
+    // A second, reachable device the creator's visible set does not name.
+    apb::AgentInfo info;
+    info.set_agent_id("agent-2");
+    info.set_hostname("agent-2.local");
+    (void)fx.registry.register_agent(info);
+    REQUIRE(fx.registry.set_gateway_route(
+        "agent-2", /*session_id=*/{}, "test-gateway",
+        {std::string(yuzu::server::detail::kGatewayWireCapabilityDispatchTagV1)}));
+    fx.visible = authz::VisibleSet{std::unordered_set<std::string>{kAgent}};
+    auto runner = fx.make_runner();
+    Api api(fx, runner);
+
+    const auto created = api.create(Api::body_for({kAgent, "agent-2"}));
+    REQUIRE(created->status == 202);
+    runner.tick();
+
+    // The exact send set: the visible device, and nothing for the hidden one.
+    std::set<std::string> reached;
+    for (const auto& queued : fx.sent())
+        reached.insert(queued.agent_id);
+    CHECK(reached == std::set<std::string>{kAgent});
+}
+
+TEST_CASE("route 8: a stranger reads and cancels as an unknown id does, and another administrator may "
+          "read and cancel",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Api alice(fx, runner, "alice");
+    const auto created = alice.create(Api::body_for(kOneAgent));
+    REQUIRE(created->status == 202);
+    const std::string job = data_of(*created).at("job_id");
+
+    // From here the stored role of every account is user: mallory is a stranger.
+    fx.role = yuzu::server::auth::Role::user;
+    Api mallory(fx, runner, "mallory");
+    const auto stranger_status = mallory.status(job);
+    const auto unknown_status = mallory.status("no-such-job");
+    CHECK(stranger_status->status == 404);
+    CHECK(without_correlation_id(*stranger_status) == without_correlation_id(*unknown_status));
+    fx.audit_rows.clear();
+    const auto stranger_cancel = mallory.cancel(job);
+    const auto unknown_cancel = mallory.cancel("no-such-job");
+    CHECK(stranger_cancel->status == 404);
+    CHECK(without_correlation_id(*stranger_cancel) == without_correlation_id(*unknown_cancel));
+    CHECK(without_correlation_id(*stranger_cancel) == without_correlation_id(*stranger_status));
+    // The refusal is evidenced, and the job is untouched.
+    const auto denied = std::ranges::count_if(fx.audit_rows, [](const AuditEvent& row) {
+        return row.action == "file_search_job.cancel" && row.result == "denied";
+    });
+    CHECK(denied >= 1);
+    CHECK(fx.job(job).status == "running");
+
+    // Another administrator reads and cancels the job.
+    fx.role = yuzu::server::auth::Role::admin;
+    Api bob(fx, runner, "bob");
+    const auto read = bob.status(job);
+    REQUIRE(read->status == 200);
+    CHECK(data_of(*read).at("job_id") == job);
+    const auto cancelled = bob.cancel(job);
+    REQUIRE(cancelled->status == 200);
+    CHECK(data_of(*cancelled).at("changed") == true);
+}
+
+TEST_CASE("route 9: an unconfirmed request for 101 devices is refused and mints nothing",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user; // the request would otherwise ask for an approval
+    Api api(fx, runner);
+    std::vector<std::string> ids;
+    for (int i = 0; i < 101; ++i)
+        ids.push_back("agent-" + std::to_string(1000 + i));
+
+    const auto res = api.create(Api::body_for(ids));
+    CHECK(res->status == 400);
+    CHECK(reason_of(*res) == "confirmation_required");
+    const auto pending = fx.approvals->pending_count_checked();
+    REQUIRE(pending.has_value());
+    CHECK(*pending == 0);
+    CHECK(active_jobs(fx) == 0);
+}
+
+TEST_CASE("route 11: a non-administrator the dispatch would refuse is refused before any approval is "
+          "minted",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    fx.arming_permits = false; // no FileRetrieval:Read: every slice would be refused at the chokepoint
+    Api api(fx, runner);
+
+    const auto refused = api.create(Api::body_for(kOneAgent));
+    CHECK(refused->status == 403);
+    CHECK(reason_of(*refused) == "file_retrieval_read_required");
+    CHECK(json::parse(refused->body).at("error").value("permission", std::string()) ==
+          "FileRetrieval:Read");
+    const auto pending = fx.approvals->pending_count_checked();
+    REQUIRE(pending.has_value());
+    CHECK(*pending == 0); // the approval store gains no row: there is nothing to approve
+    CHECK(active_jobs(fx) == 0);
+
+    // The same creator with the permission is asked for the approval.
+    fx.arming_permits = true;
+    const auto asked = api.create(Api::body_for(kOneAgent));
+    CHECK(asked->status == 202);
+    CHECK(data_of(*asked).at("status") == "pending_approval");
+}
+
+TEST_CASE("route 10: an engine session is refused on all three routes and no approval row is made",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user; // an engine's create would reach the unbound mint
+    Api api(fx, runner, "engine:probe");
+    api.session.principal_kind = "engine";
+    api.session.auth_source = "engine_token";
+
+    const auto create = api.create(Api::body_for(kOneAgent));
+    CHECK(create->status == 403);
+    CHECK(api.status("any-job")->status == 403);
+    CHECK(api.cancel("any-job")->status == 403);
+    const auto pending = fx.approvals->pending_count_checked();
+    REQUIRE(pending.has_value());
+    CHECK(*pending == 0); // the approval store holds no new row
+    CHECK(active_jobs(fx) == 0);
 }

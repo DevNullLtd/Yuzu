@@ -942,7 +942,8 @@ struct DirWatch {
     /// cleared only at a decided Same or at a commit: an episode that ends Unverifiable does not
     /// re-arm the warn or the count until the next Same or commit. The warn is per WATCH (a
     /// pinned lane or a post-resume queue can emit one per queued watch in a single pass) and
-    /// the count is a debug counter, not exported (stated residual, no standing gauge).
+    /// the count is a debug counter, also surfaced on SparkMechanismStats::file_verify as
+    /// verify_starved_total (#7658); no per-watch gauge.
     bool verify_starved{false};
     /// Path-loss damping (#5719 item 5). A loss is a FLAP when this watch was just
     /// re-established from a path-loss fault and no verify has decided Same since that commit.
@@ -1036,13 +1037,17 @@ struct FilePassWork {
         DetachedLaunch status{DetachedLaunch::LaunchFailed};
         std::optional<DetachedCall<FileProbeResult>> call;
         /// An identity verification (launched on verify_lane_, `gen` is the
-        /// watch's verify_gen), not a discovery probe. Deliberately the LAST
-        /// member: every discovery staging site aggregate-initialises the first
-        /// five positionally.
+        /// watch's verify_gen), not a discovery probe. Placed after the first five
+        /// members because every discovery staging site aggregate-initialises those
+        /// five positionally; `rearm` and `sentinel` follow for the same reason.
         bool verify{false};
         /// A standalone sentinel re-arm (launched on rearm_lane_, `gen` is the watch's
         /// sentinel_gen). After `verify`, for the same positional-initialisation reason.
         bool rearm{false};
+        /// An identity verification staged for sentinel debt rather than periodically (only
+        /// meaningful with `verify`). Recorded at staging so reconcile counts the launch in its
+        /// own class even when its watch was removed or restaged before reconcile (#7658).
+        bool sentinel{false};
     };
     struct Notice {
         enum class Kind : std::uint8_t { Emit, Fault } kind{Kind::Emit};
@@ -1347,6 +1352,15 @@ public:
                 throw;
             }
         }
+
+        // #7658: a registration has now COMMITTED, so stats().file_verify engages. Set under mu_,
+        // after either branch above has finished (a throw in either branch rolls back and
+        // rethrows before this line). Covers a fresh registration, a key joining an existing
+        // directory, the #1981 re-arm path and a watch whose establishment is deferred. NOT
+        // reached by a wrong-parameter call, a not-started mechanism or the retiring_ cap
+        // refusal (all return earlier). A throw LATER in this same call still leaves it set. It
+        // is never reset: not by the last unwatch(), not by stop().
+        file_engaged_.store(true, std::memory_order_relaxed);
 
         if (!fresh) {
             // #2012/#3840 review finding 9: a key joining an EXISTING watch
@@ -1742,6 +1756,22 @@ public:
         const bool degraded = degraded_.load(std::memory_order_acquire);
         const bool stalled = pulse_.stalled(
             std::chrono::nanoseconds{stall_deadline_ns_.load(std::memory_order_relaxed)});
+        // #7658: engaged once a watch registration has committed (file_engaged_); nullopt means
+        // "not measured", never zero. Seven more relaxed loads, not one coherent snapshot.
+        // Lock-free like every other line here: no mu_, no allocation, no OS call, no
+        // debug_counters() (which takes mu_). SparkEngine::stats_by_type() holds the engine's
+        // mu_ across this call, so a lock here would close an ABBA cycle.
+        std::optional<SparkFileVerifyStats> fv;
+        if (file_engaged_.load(std::memory_order_relaxed)) {
+            fv = SparkFileVerifyStats{
+                .verify_launched_total = verify_launched_.load(std::memory_order_relaxed),
+                .verify_unverifiable_total = verify_unverifiable_.load(std::memory_order_relaxed),
+                .verify_refused_total = verify_refused_.load(std::memory_order_relaxed),
+                .verify_launch_failed_total = verify_launch_failed_.load(std::memory_order_relaxed),
+                .path_lost_stuck_total = path_lost_stuck_.load(std::memory_order_relaxed),
+                .verify_starved_total = verify_starved_.load(std::memory_order_relaxed),
+            };
+        }
         return {
             .retiring = retiring_gauge_.load(std::memory_order_relaxed),
             .retiring_cap = kRetiringCap,
@@ -1751,6 +1781,7 @@ public:
             .inert = boot || degraded || stalled,
             .boot_inert = boot,
             .stalled = stalled,
+            .file_verify = fv,
         };
     }
 
@@ -1767,6 +1798,14 @@ public:
                 std::make_shared<const std::function<void()>>(std::move(c.emit_bookkeeping_hook));
         else
             test_emit_bookkeeping_hook_.reset();
+        if (c.verify_launch_hook)
+            test_verify_launch_hook_ =
+                std::make_shared<const std::function<void()>>(std::move(c.verify_launch_hook));
+        else if (test_verify_launch_hook_) // a null-to-null reset would race run_off_lock's read
+            test_verify_launch_hook_.reset();
+        // Assigned on every control call (sticky until a later call clears it): the lane then
+        // answers every verification launch LaunchFailed (#7658).
+        verify_lane_.set_fail_launch_for_test(c.verify_lane_fail_launch);
         // Both of the following are read only under mu_ (route_noop_rearm /
         // process_completion_locked run exclusively on run()'s owner thread,
         // which always holds mu_) and only ever written here, also under
@@ -2336,7 +2375,8 @@ private:
     // least-recently-verified (verified_at) first. A watch that stays due and
     // unlaunched for kVerifyStarvedIntervals is counted (verify_starved) and
     // warned once per episode (the flag clears at a decided Same or a commit; the warn is
-    // per watch, the count a debug counter, not exported); verify_refused stays 0 in
+    // per watch, the count a debug counter, also surfaced on SparkMechanismStats::file_verify as
+    // verify_starved_total, #7658); verify_refused stays 0 in
     // steady state (it is a tripwire).
     // LRU turns starvation into lag, it does not remove it. A verify that stays in flight is
     // flagged once per episode, after fsn::kSentinelDebtStarvedFloors floors (the parent
@@ -2434,7 +2474,9 @@ private:
         job.sentinel_open_hook = sentinel_open_hook_;
         w.verify_gen = ++gen_;
         work.probe_launches.push_back({std::move(dirkey_copy), w.verify_gen, std::move(job),
-                                       DetachedLaunch::LaunchFailed, std::nullopt, true});
+                                       DetachedLaunch::LaunchFailed, std::nullopt,
+                                       /*verify=*/true, /*rearm=*/false,
+                                       /*sentinel=*/for_sentinel_debt});
     }
 
     /// Consume a finished verification, if any. Same resets the could-not-decide
@@ -4876,9 +4918,11 @@ private:
                 // test of "verification off" asserts this stays 0 (it cannot rely on the
                 // verify hook alone, because the launch returns before the worker runs).
                 // A check staged for sentinel debt is counted apart, so verify_launched keeps
-                // meaning "periodic" (it stays 0 with the periodic check off).
+                // meaning "periodic" (it stays 0 with the periodic check off). The class is the
+                // one recorded at staging (pl.sentinel), so a launch whose watch was removed or
+                // restaged before this point is still counted in its own class (#7658).
                 const bool current = vw && vw->verify_gen == pl.gen;
-                (current && vw->verify_is_sentinel ? sentinel_verify_launched_ : verify_launched_)
+                (pl.sentinel ? sentinel_verify_launched_ : verify_launched_)
                     .fetch_add(1, std::memory_order_relaxed);
                 if (current && !vw->verify_call && verify_eligible(*vw) && !vw->path_lost) {
                     vw->verify_call = std::move(pl.call);
@@ -4923,15 +4967,21 @@ private:
     /// Off-lock half of a pass: launches, then dispatch in recorded order.
     void run_off_lock(FilePassWork& work) {
         bool had_probe_launches = false; // discovery probes only: the test hook below models a probe
+        bool had_verify_launches = false;
         for (auto& pl : work.probe_launches) {
             if (!pl.verify && !pl.rearm)
                 had_probe_launches = true;
+            if (pl.verify)
+                had_verify_launches = true;
             auto lr = (pl.rearm ? rearm_lane_ : pl.verify ? verify_lane_ : probe_lane_)
                           .launch(std::move(*pl.job));
             pl.job.reset();
             pl.status = lr.status;
             pl.call = std::move(lr.call);
         }
+        if (had_verify_launches && test_verify_launch_hook_ && *test_verify_launch_hook_)
+            (*test_verify_launch_hook_)(); // test seam (#7658): holds a launched verification
+                                           // before its reconcile
         if (had_probe_launches && test_emit_bookkeeping_hook_ && *test_emit_bookkeeping_hook_)
             (*test_emit_bookkeeping_hook_)(); // test seam (mirrors PR #4225's fix): models an
                                               // allocation failure landing right after a probe in
@@ -5997,6 +6047,8 @@ private:
     std::atomic<std::uint64_t> fault_failed_{0};
     std::atomic<std::uint64_t> resync_retries_{0};
     std::atomic<std::uint64_t> established_failed_{0}; ///< established() threw when invoked
+    // #7658: verify_launched_, verify_unverifiable_, verify_refused_, verify_launch_failed_,
+    // path_lost_stuck_ and verify_starved_ are also surfaced on stats().file_verify.
     std::atomic<std::uint64_t> verify_same_{0};         ///< #5719 item 5 verification outcomes
     std::atomic<std::uint64_t> verify_lost_{0};
     std::atomic<std::uint64_t> verify_unverifiable_{0};
@@ -6009,6 +6061,10 @@ private:
     std::atomic<std::uint64_t> verify_starved_{0};       ///< due verifications unlaunched past the threshold
     std::atomic<std::uint64_t> sweep_passes_{0};         ///< sweep_probes_locked passes (debug: spin check)
     std::atomic<std::uint64_t> stash_dropped_{0};        ///< handed-back stash entries dropped, not replayed
+    /// A watch registration has been committed (#7658). Stored (true, idempotent) under mu_ on
+    /// every committed watch_incarnation; never reset, so it outlives the last unwatch and stop().
+    /// Gates stats().file_verify only.
+    std::atomic<bool> file_engaged_{false};
 
     // Parent-directory watch, the "sentinel" (#7877 F2): counters (test surface only) and the
     // test-control state. See FileMechanismDebugCounters for what each counter means.
@@ -6070,6 +6126,7 @@ private:
 
     std::shared_ptr<const std::function<void(std::wstring_view)>> probe_hook_; ///< test seam
     std::shared_ptr<const std::function<void()>> test_emit_bookkeeping_hook_;  ///< test seam
+    std::shared_ptr<const std::function<void()>> test_verify_launch_hook_;     ///< test seam (#7658)
     /// test seam; read/written only under mu_ (see apply_test_controls's comment).
     std::function<bool(std::wstring_view)> ancestor_rearm_fail_hook_;
     std::function<void(std::wstring_view)> completion_hook_; ///< test seam; only under mu_
