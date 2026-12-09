@@ -2,18 +2,25 @@
  * test_session_bridge_mac_state.cpp -- the concurrency core of the macOS session channel
  * (session_bridge_mac_state.hpp): FrameInbox, AckWaiter, PeerWaiters and contained(). No XPC type is
  * used, so every case runs on every OS. Every wait in a test is bounded and FAILS when it expires; no
- * test sleeps to let another thread get ahead.
+ * test sleeps to let another thread get ahead. A worker that blocks in the call under test is a Blocked:
+ * its return is the property, so it is joined under must_return_within (docs/testing/unit-test-
+ * conventions.md), never through std::async and a timed wait.
  */
 
 #include <catch2/catch_test_macros.hpp>
 
 #include "session_bridge_mac_state.hpp"
 
+#include "test_bounded_return.hpp"
+
 #include <chrono>
+#include <functional>
 #include <future>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -25,9 +32,35 @@ namespace {
 
 constexpr auto kTestBound = 10s; // a wait that should return at once; expiry is a failure
 
-template <typename T> bool ready_in_time(std::future<T>& f) {
-    return f.wait_for(kTestBound) == std::future_status::ready;
-}
+/// A worker thread that blocks in the call under test. The wake that must end the call is the test's;
+/// the worker's RETURN is the property, so every join runs under must_return_within: a call the wake did
+/// not reach ends the process naming it, where a timed wait on a future would hang in the future's
+/// destructor when a failed REQUIRE unwinds. The destructor joins the same way, so a worker is never
+/// destroyed joinable.
+template <typename T> class Blocked {
+public:
+    Blocked(const char* what, std::function<T()> body)
+        : what_{what}, thread_{[this, body = std::move(body)] { result_ = body(); }} {}
+    Blocked(const Blocked&) = delete;
+    Blocked& operator=(const Blocked&) = delete;
+    ~Blocked() { join(); }
+
+    /// What the call answered, once it has returned.
+    T take() {
+        join();
+        return std::move(*result_);
+    }
+
+private:
+    void join() {
+        if (thread_.joinable())
+            yuzu::test::must_return_within(kTestBound, what_, [&] { thread_.join(); });
+    }
+
+    const char* what_;
+    std::optional<T> result_;
+    std::thread thread_; // last: it starts in the constructor and uses the members above
+};
 
 std::string drain(FrameInbox& inbox, std::size_t buffer_size, std::size_t total) {
     std::string out;
@@ -53,15 +86,14 @@ TEST_CASE("FrameInbox: bytes of two frames come out in order across partial read
 TEST_CASE("FrameInbox: close wakes a blocked pop, which answers closed", "[session_bridge][mac_state]") {
     auto inbox = std::make_shared<FrameInbox>(64);
     std::promise<void> started;
-    auto reader = std::async(std::launch::async, [&] {
+    Blocked<ChannelStatus> reader{"FrameInbox::pop_into woken by close", [&] {
         std::byte buffer[8];
         started.set_value();
-        return inbox->pop_into(buffer, Clock::time_point::max()); // no deadline: only close ends it
-    });
+        return inbox->pop_into(buffer, Clock::time_point::max()).status; // no deadline: only close ends it
+    }};
     started.get_future().wait();
     inbox->close();
-    REQUIRE(ready_in_time(reader));
-    CHECK(reader.get().status == ChannelStatus::closed);
+    CHECK(reader.take() == ChannelStatus::closed);
 }
 
 TEST_CASE("FrameInbox: frames queued before close are returned before closed",
@@ -85,14 +117,13 @@ TEST_CASE("FrameInbox: a push_wait on a full inbox returns only after a pop make
     CHECK(inbox->push_wait("CCCCCCCCCC", Clock::now()) == PushResult::timeout);
 
     std::promise<void> started;
-    auto pusher = std::async(std::launch::async, [&] {
+    Blocked<PushResult> pusher{"FrameInbox::push_wait woken by a pop", [&] {
         started.set_value();
         return inbox->push_wait("CCCCCCCCCC", Clock::now() + kTestBound);
-    });
+    }};
     started.get_future().wait();
     CHECK(drain(*inbox, 10, 10) == "AAAAAAAAAA"); // room
-    REQUIRE(ready_in_time(pusher));
-    CHECK(pusher.get() == PushResult::pushed);
+    CHECK(pusher.take() == PushResult::pushed);
     CHECK(drain(*inbox, 10, 20) == "BBBBBBBBBBCCCCCCCCCC");
 }
 
@@ -101,14 +132,13 @@ TEST_CASE("FrameInbox: close releases a blocked push_wait, and a push_wait after
     auto inbox = std::make_shared<FrameInbox>(10);
     REQUIRE(inbox->push_wait("AAAAAAAAAA", Clock::now() + kTestBound) == PushResult::pushed);
     std::promise<void> started;
-    auto pusher = std::async(std::launch::async, [&] {
+    Blocked<PushResult> pusher{"FrameInbox::push_wait woken by close", [&] {
         started.set_value();
         return inbox->push_wait("BBBBBBBBBB", Clock::time_point::max());
-    });
+    }};
     started.get_future().wait();
     inbox->close();
-    REQUIRE(ready_in_time(pusher));
-    CHECK(pusher.get() == PushResult::closed);
+    CHECK(pusher.take() == PushResult::closed);
     CHECK(inbox->push_wait("C", Clock::now() + kTestBound) == PushResult::closed);
 }
 
@@ -125,15 +155,14 @@ TEST_CASE("FrameInbox: the last owner may go while a pusher still holds the shar
     auto inbox = std::make_shared<FrameInbox>(10);
     REQUIRE(inbox->push_wait("AAAAAAAAAA", Clock::now() + kTestBound) == PushResult::pushed);
     std::promise<void> started;
-    auto pusher = std::async(std::launch::async, [held = inbox, &started] {
+    Blocked<PushResult> pusher{"FrameInbox::push_wait of a copy, woken by close", [held = inbox, &started] {
         started.set_value();
         return held->push_wait("BBBBBBBBBB", Clock::time_point::max());
-    });
+    }};
     started.get_future().wait();
     inbox->close();
     inbox.reset(); // the owner is gone; the pusher's copy keeps the state alive
-    REQUIRE(ready_in_time(pusher));
-    CHECK(pusher.get() == PushResult::closed);
+    CHECK(pusher.take() == PushResult::closed);
 }
 
 TEST_CASE("AckWaiter: an ack releases the waiter with ok; a closed settle with closed; the first wins",
@@ -157,14 +186,13 @@ TEST_CASE("AckWaiter: an ack releases the waiter with ok; a closed settle with c
     SECTION("a settle from another thread releases a blocked wait") {
         auto w = std::make_shared<AckWaiter>();
         std::promise<void> started;
-        auto waiting = std::async(std::launch::async, [w, &started] {
+        Blocked<AckResult> waiting{"AckWaiter::wait woken by settle", [w, &started] {
             started.set_value();
             return w->wait(Clock::time_point::max());
-        });
+        }};
         started.get_future().wait();
         w->settle(AckResult::ok);
-        REQUIRE(ready_in_time(waiting));
-        CHECK(waiting.get() == AckResult::ok);
+        CHECK(waiting.take() == AckResult::ok);
     }
 }
 
@@ -254,15 +282,14 @@ TEST_CASE("PeerWaiters: a delivery from another thread releases a blocked wait",
     auto slot = waiters.expect(501);
     REQUIRE(slot.has_value());
     std::promise<void> started;
-    auto waiting = std::async(std::launch::async, [&] {
+    Blocked<bool> waiting{"PeerWaiters::Slot::wait woken by a delivery", [&] {
         started.set_value();
         return slot->wait(Clock::time_point::max()).has_value();
-    });
+    }};
     started.get_future().wait();
     CountedPeer peer{&alive};
     REQUIRE(waiters.deliver(501, peer));
-    REQUIRE(ready_in_time(waiting));
-    CHECK(waiting.get());
+    CHECK(waiting.take());
 }
 
 TEST_CASE("contained: a throwing body runs the failure action and nothing escapes",

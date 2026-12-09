@@ -8,6 +8,7 @@
 
 #include "interaction_form_model.hpp"
 #include "interaction_form_run.hpp"
+#include "test_helpers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -557,9 +558,23 @@ TEST_CASE("FormRun: a block that runs after the worker has returned still owns t
         run->mark_closed();
         settled_late.set_value(ended.end == FormEnd::dismissed);
     }};
+    bool gate_open = false;
+    const auto open_gate = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            go.set_value();
+        }
+    };
+    // Declared after the thread, so it runs first on every exit: a failing REQUIRE below must neither
+    // destroy a joinable thread nor leave the block waiting on the gate.
+    yuzu::test::ScopeExit release_block{[&] {
+        open_gate();
+        if (block.joinable())
+            block.join();
+    }};
     run.reset(); // the worker returns: its reference goes
     CHECK_FALSE(watcher.expired()); // the block's reference keeps the state alive
-    go.set_value();
+    open_gate();
     REQUIRE(result.wait_until(test_bound()) == std::future_status::ready);
     CHECK(result.get());
     block.join();
