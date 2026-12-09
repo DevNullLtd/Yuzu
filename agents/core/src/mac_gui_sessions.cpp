@@ -70,7 +70,7 @@ GuiSessionsRead read_raw() {
     if (!store)
         return out;
     ScopedCFRef<CFPropertyListRef> value{
-        SCDynamicStoreCopyValue(store.get(), CFSTR("State:/Users/ConsoleUser"))};
+        SCDynamicStoreCopyValue(store.get(), CFSTR("State:/Users/ConsoleUser"))}; // personal-data-ok: a SystemConfiguration key name, not a home path
     if (!value) {
         // No key: nobody is signed in (the login window). Any other error: the list is unknown.
         out.well_formed = SCError() == kSCStatusNoKey;

@@ -1,7 +1,7 @@
 #pragma once
 
 // mac_gui_sessions.hpp -- the graphical sessions of a macOS host: the signed-in users the user-session
-// bridge may reach. One bounded read of the SystemConfiguration dynamic store (`State:/Users/ConsoleUser`,
+// bridge may reach. One bounded read of the SystemConfiguration dynamic store (`State:/Users/ConsoleUser`, // personal-data-ok: a SystemConfiguration key name, not a home path
 // its `SessionInfo` array), on the shared single-flight driver (bounded_single_flight.hpp), so a stalled
 // configd costs the caller its deadline and nothing else. Internal to agent-core (not a plugin header).
 //

@@ -72,7 +72,7 @@ elif host_machine.system() == 'darwin'
   # merge time, as both slices' comments anticipated.
   agent_platform_deps += dependency('appleframeworks', modules: ['IOKit', 'CoreFoundation'],
                                      include_type: 'system')
-  # SystemConfiguration: mac_gui_sessions.cpp reads State:/Users/ConsoleUser from the dynamic store
+  # SystemConfiguration: mac_gui_sessions.cpp reads State:/Users/ConsoleUser from the dynamic store # personal-data-ok: a SystemConfiguration key name, not a home path
   # (the signed-in sessions the user-session bridge may reach). Hard dependency, like IOKit above.
   agent_platform_deps += dependency('appleframeworks', modules: ['SystemConfiguration', 'CoreFoundation'],
                                      include_type: 'system')
