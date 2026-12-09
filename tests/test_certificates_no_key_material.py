@@ -160,7 +160,8 @@ DEFAULT_PASSWORD_IDENT = re.compile(r"\bkDefaultPassword\b")
 PER_FILE_LITERALS = {
     "certificates_scan.hpp": {".p12", ".pfx", ".jks", ".keystore"},
 }
-PKCS12_TEXT_FILES = {"certificates_scan.hpp", "cert_rows.hpp", KEYSTORE_FILE}
+# certificates_profiles.hpp compares the profile payload type token com.apple.security.pkcs12 in place.
+PKCS12_TEXT_FILES = {"certificates_scan.hpp", "cert_rows.hpp", KEYSTORE_FILE, "certificates_profiles.hpp"}
 PRIVATE_KEY_IDENT = re.compile(r"\b\w*[Pp]rivate_?[Kk]ey\w*\b")
 PRIVATE_KEY_IDENT_ALLOWED = {"private_key_hashes"}
 
@@ -981,6 +982,9 @@ def self_check() -> list[str]:
     for file in sorted(PKCS12_TEXT_FILES):
         if findings(file, 'const char* a[] = {"pkcs12", "PKCS#12 friendly name"};'):
             errs.append(f"self-check: flagged a PKCS#12 spelling in {file}, where it is allowed")
+        for never in ('"-----BEGIN PRIVATE KEY-----"', '".pkcs12"'):
+            if not findings(file, f"const char* a[] = {{{never}}};"):
+                errs.append(f"self-check: did not flag {never} inside {file}, where only a PKCS#12 spelling is allowed")
     if not findings("elsewhere.hpp", 'const char* a[] = {"pkcs12"};'):
         errs.append("self-check: did not flag a PKCS#12 spelling outside the files that may use one")
     # key-derivation work: an entry point only inside a budgeted_* wrapper that asks .admit( first (a positive
