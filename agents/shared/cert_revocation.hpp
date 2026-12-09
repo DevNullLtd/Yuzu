@@ -20,7 +20,8 @@
  * which cannot run past the span, and is counted, never stored. The record holds nothing per entry or per
  * response, so its size does not depend on how many there are (an entry's extension OID, a response's
  * algorithm and times are read into short-lived strings that are not kept). An object over kMaxObjectBytes is
- * not read, and a value over kMaxPropBytes is not emitted (a note `over_bound:<key>` names it).
+ * not read, and an object whose issuer name, key identifier or responder is over kMaxPropBytes is refused (as
+ * `walked_as_certificate` false), like every other relative: no value is emitted cut.
  *
  * WHAT IS EMITTED. A CRL: issuer, thisUpdate (not_before), nextUpdate (not_after, empty when absent), the
  * signature algorithm, and the fields `crl.number`, `crl.entries`, `crl.delta` (only when the delta indicator is
@@ -204,23 +205,19 @@ struct RevExt {
     return w.framed && w.complete && w.error.empty();
 }
 
-/// Adds a field unless its value is over kMaxPropBytes, in which case a note names the key.
+/// Adds a field. Every value is already within kMaxPropBytes: a name, a key identifier or a responder over it
+/// refuses the object before the record is built, and the others are a count, a status or at most twenty octets.
 inline void rev_add(ObjectRecord& rec, std::string key, FieldType type, std::string value,
                     std::optional<Span> span = std::nullopt) {
-    if (value.size() > kMaxPropBytes) {
-        rec.notes.push_back("over_bound:" + key);
-        return;
-    }
     rec.fields.push_back(Field{std::move(key), type, std::move(value), span});
 }
 
-/// Adds the hex of `bytes` as a field; the length is checked before the text is built.
+/// The most octets of a key identifier or a responder key: its hex is at most kMaxPropBytes.
+inline constexpr std::size_t kMaxKeyIdBytes = kMaxPropBytes / 2;
+
+/// Adds the hex of `bytes` as a field (at most kMaxKeyIdBytes: the caller has refused the object otherwise).
 inline void rev_add_hex(ObjectRecord& rec, std::string key, FieldType type, std::span<const unsigned char> bytes,
                         const d::Tlv& tlv) {
-    if (bytes.size() > kMaxPropBytes / 2) {
-        rec.notes.push_back("over_bound:" + key);
-        return;
-    }
     rev_add(rec, std::move(key), type, d::hex(bytes), tlv.content());
 }
 
@@ -352,6 +349,10 @@ inline void rev_add_hex(ObjectRecord& rec, std::string key, FieldType type, std:
             return std::nullopt;
     }
 
+    // a value the record cannot carry whole refuses the list, as every other relative refuses what it cannot read
+    if (dn.size() > kMaxPropBytes || (kid && d::content_of(b, *kid).size() > kMaxKeyIdBytes))
+        return std::nullopt;
+
     ObjectRecord rec;
     rec.id = std::move(id);
     rec.decode = DecodeStatus::ok;
@@ -359,10 +360,7 @@ inline void rev_add_hex(ObjectRecord& rec, std::string key, FieldType type, std:
     rec.not_before = this_update->rfc3339;
     rec.not_after = next_update ? next_update->rfc3339 : "";
     rec.sig_alg = d::oid_name(algid->oid);
-    if (dn.size() > kMaxPropBytes)
-        rec.notes.push_back("over_bound:issuer");
-    else
-        rec.issuer = std::move(dn);
+    rec.issuer = std::move(dn);
     if (number)
         rev_add(rec, "crl.number", FieldType::text, d::canonical_hex(d::content_of(b, *number)), number->content());
     rev_add(rec, "crl.entries", FieldType::integer, std::to_string(entries), entries_span);
@@ -517,12 +515,12 @@ struct SingleResponse {
     std::string responder;
     if (is_explicit(t, 1)) { // byName
         const auto name = inner_of(b, *t);
-        if (!name || !d::walk_name(b, *name, "", nullptr, responder))
+        if (!name || !d::walk_name(b, *name, "", nullptr, responder) || responder.size() > kMaxPropBytes)
             return std::nullopt;
         rev_add(rec, "ocsp.responder", FieldType::text, std::move(responder), t->content());
     } else if (is_explicit(t, 2)) { // byKey
         const auto key = inner_of(b, *t);
-        if (!is_primitive(key, d::kOctetString))
+        if (!is_primitive(key, d::kOctetString) || d::content_of(b, *key).size() > kMaxKeyIdBytes)
             return std::nullopt;
         rev_add_hex(rec, "ocsp.responder", FieldType::text, d::content_of(b, *key), *key);
     } else {

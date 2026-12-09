@@ -4334,6 +4334,34 @@ TEST_CASE("scan relatives: every relative file is accepted by exactly one kind, 
     }
 }
 
+TEST_CASE("scan relatives: a revocation list or an OCSP response with a value over the bound is partial with unreadable_file, never a cut value",
+          "[certificates_scan][relatives][gaps][over_bound]") {
+    // an issuer, a key identifier or a responder over kMaxPropBytes refuses the object: the file is a gap, not an object
+    rv::CrlParts big_issuer;
+    big_issuer.issuer = rv::name(std::string(sc::kMaxPropBytes, 'A'));
+    rv::OcspParts big_responder;
+    big_responder.responder = rv::explicit_tag(1, rv::name(std::string(sc::kMaxPropBytes, 'A')));
+    FakeTree tree;
+    tree.files["/r/big.crl"] = str_of(rv::crl(big_issuer));
+    tree.files["/r/big.ocsp"] = str_of(rv::ocsp_response(rv::basic_ocsp(big_responder)));
+    const Slice slice = run_slice_rows(one_root(tree), request_with({}, cd::kScanSourceKinds));
+    REQUIRE(slice.exit_code == 0);
+    const auto coverage = coverage_of(slice);
+    REQUIRE(coverage.size() == 1);
+    CHECK(has_coverage(coverage, "partial", "unreadable_file"));
+    CHECK_FALSE(has_row(slice, "cert|"));
+    CHECK_FALSE(any_row_has(slice, "over_bound"));
+    // each file alone is the gap
+    for (const char* name : {"big.crl", "big.ocsp"}) {
+        INFO(name);
+        FakeTree one;
+        one.files[std::string("/r/") + name] = tree.files[std::string("/r/") + name];
+        const Walked w = scan_walk(one);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "unreadable_file"));
+    }
+}
+
 TEST_CASE("scan relatives: a file named for a relative that no decoder accepts is partial with unreadable_file, never a clean answer",
           "[certificates_scan][relatives][gaps]") {
     const std::string crl = str_of(rv::from_hex(rv::kCrlHex));

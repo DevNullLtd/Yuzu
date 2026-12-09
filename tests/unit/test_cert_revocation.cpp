@@ -19,7 +19,9 @@
  *  - a carried certificate is one the certificate walk reads whole (`carried_certificate`): "carried certificates".
  *  - an OCSP response carries responseBytes exactly when it is successful, of the basic type only: "status".
  *  - the BasicOCSPResponse fills its OCTET STRING: "trailing bytes".
- *  - the size cap on an object and on one value: "bounds".
+ *  - the size cap on an object: "an object over the object cap is not read"; on one value (an issuer, a key
+ *    identifier, a responder: `kMaxPropBytes`, the key forms `kMaxKeyIdBytes`): "a key identifier is optional", "a CRL
+ *    issuer at the bound" and "an OCSP responder at the bound": a value over it refuses the object, never a cut value.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -190,22 +192,52 @@ TEST_CASE("cert_revocation: a delta CRL names its indicator; a CRL with no exten
     CHECK(b.fields.size() == 1);
 }
 
-TEST_CASE("cert_revocation: a key identifier is optional and an over-bound one is dropped with a note", "[cert_revocation]") {
+TEST_CASE("cert_revocation: a key identifier is optional; one at the bound is delivered and one over it refuses the list",
+          "[cert_revocation]") {
     fx::CrlParts none;
     none.extensions = fx::extensions_wrap({fx::extension(fx::oid_aki(), fx::seq({}))});
     const auto n = crl_of(fx::crl(none));
     REQUIRE(n.walked_as_certificate);
     CHECK_FALSE(has_field(n, "crl.aki"));
 
-    fx::CrlParts big;
-    big.extensions = fx::extensions_wrap({fx::aki_ext(Bytes(40000, 0x5c))});
-    const auto b = crl_of(fx::crl(big));
-    REQUIRE(b.walked_as_certificate);
-    CHECK_FALSE(has_field(b, "crl.aki"));
-    REQUIRE(b.notes.size() == 1);
-    CHECK(b.notes[0] == "over_bound:crl.aki");
-    for (const auto& f : b.fields)
-        CHECK(f.value.size() <= cert::kMaxPropBytes);
+    // a key identifier is at most kMaxPropBytes / 2 octets: its hex is then exactly kMaxPropBytes
+    constexpr std::size_t kMaxKeyId = cert::kMaxPropBytes / 2;
+    fx::CrlParts at;
+    at.extensions = fx::extensions_wrap({fx::aki_ext(Bytes(kMaxKeyId, 0x5c))});
+    const auto a = crl_of(fx::crl(at));
+    REQUIRE(a.walked_as_certificate);
+    CHECK(field_of(a, "crl.aki").size() == cert::kMaxPropBytes);
+    CHECK(a.notes.empty());
+
+    // one octet more, and the earlier 40000: no value is emitted cut and no field of the list is delivered
+    for (const std::size_t n : {kMaxKeyId + 1, std::size_t{40000}}) {
+        INFO("key identifier octets " << n);
+        fx::CrlParts big;
+        big.extensions = fx::extensions_wrap({fx::aki_ext(Bytes(n, 0x5c))});
+        const auto b = crl_of(fx::crl(big));
+        CHECK_FALSE(b.walked_as_certificate);
+        CHECK(b.fields.empty());
+        CHECK(b.notes.empty());
+    }
+}
+
+TEST_CASE("cert_revocation: a CRL issuer at the bound is delivered and one over it refuses the list", "[cert_revocation]") {
+    // the issuer reads as `CN=<value>`: three octets of prefix
+    constexpr std::size_t kRoom = cert::kMaxPropBytes - 3;
+    fx::CrlParts at;
+    at.issuer = fx::name(std::string(kRoom, 'A'));
+    const auto a = crl_of(fx::crl(at));
+    REQUIRE(a.walked_as_certificate);
+    CHECK(a.issuer.size() == cert::kMaxPropBytes);
+    CHECK(a.notes.empty());
+
+    fx::CrlParts over;
+    over.issuer = fx::name(std::string(kRoom + 1, 'A'));
+    const auto o = crl_of(fx::crl(over));
+    CHECK_FALSE(o.walked_as_certificate);
+    CHECK(o.issuer.empty());
+    CHECK(o.fields.empty());
+    CHECK(o.notes.empty());
 }
 
 TEST_CASE("cert_revocation: the authority key identifier is read to its end", "[cert_revocation]") {
@@ -529,6 +561,32 @@ TEST_CASE("cert_revocation: an OCSP response written by OpenSSL decodes with eve
     CHECK(field_of(rec, "ocsp.certs") == "1");
     CHECK(rec.fields.size() == 7);
     CHECK(rec.notes.empty());
+}
+
+TEST_CASE("cert_revocation: an OCSP responder at the bound is delivered and one over it refuses the response, by name and by key",
+          "[cert_revocation]") {
+    constexpr std::size_t kRoom = cert::kMaxPropBytes - 3; // `CN=<value>`
+    constexpr std::size_t kMaxKeyId = cert::kMaxPropBytes / 2;
+    const auto with_responder = [](const Bytes& responder) {
+        fx::OcspParts p;
+        p.responder = responder;
+        return ocsp_with(p);
+    };
+    const auto by_name = [](std::size_t n) { return fx::explicit_tag(1, fx::name(std::string(n, 'A'))); };
+    const auto by_key = [](std::size_t n) { return fx::explicit_tag(2, fx::octets(Bytes(n, 0xaa))); };
+
+    const auto name_at = with_responder(by_name(kRoom));
+    REQUIRE(name_at.walked_as_certificate);
+    CHECK(field_of(name_at, "ocsp.responder").size() == cert::kMaxPropBytes);
+    const auto key_at = with_responder(by_key(kMaxKeyId));
+    REQUIRE(key_at.walked_as_certificate);
+    CHECK(field_of(key_at, "ocsp.responder").size() == cert::kMaxPropBytes);
+
+    for (const auto& over : {with_responder(by_name(kRoom + 1)), with_responder(by_key(kMaxKeyId + 1))}) {
+        CHECK_FALSE(over.walked_as_certificate);
+        CHECK(over.fields.empty()); // no field of a refused response is delivered, and no note stands for one
+        CHECK(over.notes.empty());
+    }
 }
 
 TEST_CASE("cert_revocation: an OCSP responder by key, no certificates, no nextUpdate and a v1 version decode", "[cert_revocation]") {
