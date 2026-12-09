@@ -299,7 +299,11 @@ between two slices is missed and one added above it is seen. Inside a run of ide
 the position carries the run's identity and length with the count already delivered; the count is
 used only while the run is still that run at that length, and otherwise the whole run is delivered
 again (a duplicate, never a skip). The console user's login keychain resumes by object identity and
-restarts from its first certificate when the recorded one is gone. A `discover` or `scan` file source lists a directory whole, at most 50,000 names (`WalkLimits::max_dir_entries`, the cap the
+restarts from its first certificate when the recorded one is gone. A firmware source (D5) reads its variables whole on
+every slice and positions by `<index>@<occurrence id>`, the index and the occurrence id of the entry about to be
+delivered: a resume starts at the recorded index when that occurrence is still there, at the place that occurrence is
+when the list shifted, and at the first entry when it is gone (a duplicate, never a skip). An entry that is added, or
+that moves, ahead of the resume point between two slices is not delivered, and nothing reports a gap. A `discover` or `scan` file source lists a directory whole, at most 50,000 names (`WalkLimits::max_dir_entries`, the cap the
 file search uses): a directory over it is skipped whole, none of its entries is read, and its source is `partial` with
 `walk_budget`. Only the disk root of `walk` (D12) sets `paged_dirs`; no other certificates source does. There a directory over
 the cap is read in pages. The page listing is interruptible: it asks the slice's stop hook as it reads names and answers an
