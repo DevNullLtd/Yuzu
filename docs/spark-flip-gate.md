@@ -4790,14 +4790,17 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   Zero lost verifications in every cell. Per-pass CPU p99 was at most 0.51 ms in every cell; the `mu_` hold per pass
   was not measured as such, so the "`mu_` held below 5 ms at p99" clause of the #9603 acceptance is not claimed met.
   Two 600 s cells (N=200 and N=500) are single runs. Under 1 percent of a core at 500 idle watches at both
-  intervals is met on this evidence. The three new cases (`[10013]`, `agent spark registry sweeper scale (#10013)`)
+  intervals is met on this evidence. The first three of the four new cases (`[10013]`, `agent spark registry sweeper scale (#10013)`)
   passed in 3 of 3 runs on the same rig on 2026-12-09 (01:19 UTC), about 1.6 s each (1.62 to 1.68 s) and about 5 s
   together (4.95 to 4.97 s wall), against the library and test executable built from `505a539b90` (library
   `ac606e95`, executable `c3cfdf39`; not the `adb39022` library above). That run used the test code of
   `505a539b90`, BEFORE the RAII change to the test's scratch-key owner and the `passes > pre` guard in the
   zero-progress case, and before the quiet-window bound was raised from 2 to 10 passes, the meson timeout was set to
   60 s and `is_parallel: false` was removed from the entry; none of those edits was ever compiled or run on Windows
-  (they were authored on Linux). The run left no new scratch key behind (4 `SparkB1_` keys before and
+  (they were authored on Linux). The fourth case (one nudge earns a full rotation at 500 watches, see accepted gap (d)) was
+  added after that run; it too was authored on Linux and never compiled or run on Windows, and its duration is unmeasured
+  (expected a few seconds: arming 500 keys and four settle windows of at least 0.5 s; the 60 s meson timeout is unchanged,
+  and the in-test worst-case deadlines of the entry now add up to well over it, see the comment in `tests/meson.build`). The run left no new scratch key behind (4 `SparkB1_` keys before and
   4 after).
 - Accepted gaps, recorded and not fixed here:
   (a) No test proves that a watch beyond position 256 is still served, or measures its harvest latency (the plan's
@@ -4806,9 +4809,19 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   (b) The "fails on unfixed code" property of the 257-watch case and the zero-progress case is reasoned from the
   code, not run: the unpatched library would not load against the test executable on the rig (0xC0000139).
   (c) The two residual spins named below are not yet filed as issues; the owner ruled they are held until push time.
-  (d) The three cases cannot tell a rotation that completes from a single pass only: a mutant that never continues
-  a rotation passes all three. Case 3 does kill the two guard mutants (`processed > 0` removed, and the visited
-  check removed).
+  (d) Narrowed by a fourth case, added after the governance runs (not yet governed, and never compiled or run on
+  Windows). The first three cases cannot tell a rotation that completes from a single pass only: a mutant that never
+  continues a rotation (the body of the `processed > 0 && sweep_rotation_visited_ < watches_.size()` branch deleted)
+  passes all three. The fourth case arms 500 watches, nudges the settled sweeper once through the test-control call and
+  requires the passes it earns to be 2 to 4 (expected exactly 2: 256 visits, then 256 more, 512 >= 500), then repeats
+  with a second nudge. Reasoned from the code, NOT run: it kills the never-continues mutant (one pass per nudge, delta 1)
+  and the mutant that never zeroes `sweep_rotation_visited_` in `sweeper_main()` (the count only grows, so a later wake
+  is a single pass; the second nudge is the one that cannot escape it). Case 3 kills the two guard mutants (`processed >
+  0` removed, and the visited check removed). Still open: the `<` to `<=` mutant is expected to SURVIVE (at N=500 the
+  count after pass 2 is 512 and `512 <= 500` is false, so it behaves like the original; the two differ only where the
+  count lands exactly on the watch count, for example N=512, where the mutant runs one extra pass: a near-equivalent
+  mutant, one wasted pass and no wrong result; killing it would need N=512 and an exact count that a stray wake
+  defeats). No mutant was run: no Windows rig was available.
 - Residuals, not fixed here: a pass whose budget is spent before its first visit while a watch is due still retries
   at once (a spin with starvation while the cause lasts, N-independent); a Pending watch with no call past its
   health grace keeps the wake in the past (whether a durable instance is reachable is not established); the

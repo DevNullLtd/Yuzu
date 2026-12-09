@@ -5419,20 +5419,23 @@ is unsharded and unchanged. `component_inventory windows host walk` (Windows onl
 300 s) is a separate entry too: it runs the one hidden `[.][component_inventory_host_walk]` case, which
 walks the host's real Program Files three times (`scan`, `native` and `sweep`, 45 s each at most) and has no room in a shard.
 `agent spark registry sweeper scale (#10013)` (Windows only, suite `agent`, 60 s) is a separate
-entry too: it runs the three hidden `[10013]` Registry sweeper cases (257 and 256 idle watches, and the zero-progress
-pass), which arm real registry keys. The `[.]` tag hides them from every shard, and agent shards B and D have little
+entry too: it runs the four hidden `[10013]` Registry sweeper cases (257 and 256 idle watches, the zero-progress
+pass, and the pass count of a full rotation at 500 watches), which arm real registry keys. The `[.]` tag hides them from every shard, and agent shards B and D have little
 headroom for the seconds they cost, so they run here alone (the same reasoning as the comment above the entry in
-`tests/meson.build`). The three cases took about 5 s together on one Windows rig (author-reported, 3 of 3 runs), on the
-test code of `505a539b90`, before the RAII scratch-key owner and the `passes > pre` guard were added. The later edits
-(the quiet-window bound constant, the 60 s timeout and the removal of `is_parallel: false`) were authored on Linux and were
-never compiled or run on Windows either, and the fails-on-unfixed property is reasoned from the code, not run. The 60 s
-timeout is about twelve times the measurement and well inside the 50 percent budget rule, but it is not a guarantee. The cases'
-own deadlines (30 s to arm, up to 10 s of settling in each of the 257 and 256 cases) can add up to more than 60 s, so a
+`tests/meson.build`). The first three cases took about 5 s together on one Windows rig (author-reported, 3 of 3 runs), on the
+test code of `505a539b90`, before the RAII scratch-key owner and the `passes > pre` guard were added. The fourth case
+was added after that run and its duration is unmeasured (expected a few seconds: arming 500 keys plus four settle windows
+of at least 0.5 s; the entry as a whole is estimated under 15 s, an estimate and not a measurement). The later edits
+(the quiet-window bound constant, the 60 s timeout, the removal of `is_parallel: false` and the fourth case) were authored
+on Linux and were never compiled or run on Windows either, and the fails-on-unfixed property is reasoned from the code, not run. The 60 s
+timeout is twelve times the measured 5 s and four times the 15 s estimate, so inside the 50 percent budget rule on both
+figures and unchanged by the fourth case, but it is not a guarantee. The cases' own deadlines (30 s to arm, up to 10 s of
+settling in each of the 257 and 256 cases, and for the 500 case 10 + 5 + 10 s per nudge, 80 s with its arming) can add up to more than 60 s, so a
 pathologically slow runner can hit the meson timeout before a named check fails. The scratch tree of the killed
 process is then leaked (no janitor covers the `SparkB1_*` keys). The entry is parallel: the cases run with the periodic
 path verification off, so the ancestor event chain is off too and key churn elsewhere under `HKCU\Software` cannot wake
 the sweeper during the cases' quiet windows. The reverse direction is not proven either: the entry creates and deletes up
-to 257 child keys under `HKCU\Software\Yuzu\SparkB1_<tag>_<pid>_<salt>_<n>` (salted per process) while other shards create
+to 500 child keys under `HKCU\Software\Yuzu\SparkB1_<tag>_<pid>_<salt>_<n>` (salted per process) while other shards create
 `SparkB1_` siblings concurrently. The shard F chain cases root their own salted trees at `HKCU\Software\<salted>` and watch
 their ancestors without the subtree flag, so by reading the code this churn, two levels below `HKCU\Software`, is not a
 direct-child change of the node every chain shares (the exception is the first creation of `HKCU\Software\Yuzu`). The
