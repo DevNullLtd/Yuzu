@@ -1553,6 +1553,19 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
         # The recovery pointer is written through a temporary name (uh-1).
         self.assertLess(pre.index('> "$RECOVERY_FILE.new"'), pre.index('mv -f "$RECOVERY_FILE.new" "$RECOVERY_FILE"'))
 
+    def test_preinstall_snapshots_the_session_helper_and_its_launch_agent(self) -> None:
+        # ADR-3003, macOS Update: the helper and its LaunchAgent plist are snapshotted with the daemon's files
+        # and restored in the same recovery. The recovery tests above write the snapshot by hand, so they
+        # pass without these two lines; deleting either one fails here.
+        pre = (BUILD_PKG.parent / "preinstall").read_text()
+        cleanup = pre.index('rm -rf "$APP_ROOT/.YuzuAgent.incoming.app"')
+        daemon_plist = pre.index('copy_if_present "$PLIST" "$RECOVERY/LaunchDaemons/com.yuzu.agent.plist"')
+        for line in ('copy_if_present "$LOOSE_BIN/yuzu-session-helper" "$RECOVERY/loose/yuzu-session-helper"',
+                     'copy_if_present "$HELPER_PLIST" "$RECOVERY/LaunchAgents/com.yuzu.session-helper.plist"'):
+            self.assertIn(line, pre)
+            self.assertLess(daemon_plist, pre.index(line), line)
+            self.assertLess(pre.index(line), cleanup, line)
+
     # ── Governance ch-4: content a non-root account could have written ─────────
     @macos_userland
     def test_untrusted_code_entries_are_listed_and_refused(self) -> None:
