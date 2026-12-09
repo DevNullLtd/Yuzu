@@ -74,6 +74,13 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      `run_slice_contained` has no catch of its own and one run_contained( call (the recovery whose log line a test
      captures).
 
+  8. no object is ever fetched (a certificate, a revocation list, a signed relative and a firmware variable all
+     carry URLs: an issuer, a distribution point, an OCSP responder, a timestamp authority): no file the gate reads
+     names a network client or a socket call (libcurl, an http client, name resolution, WinHttp or WinInet,
+     URLSession, an OpenSSL HTTP or OCSP request, `connect(` or `socket(`). A decoder reports a URL as text and
+     nothing opens it; the shared decoders and every source of the plugin are held to this, whatever file name a
+     later object type brings.
+
 `python3 tests/test_certificates_no_key_material.py` scans the tree; `--selftest` plants each forbidden
 spelling in a snippet and requires it be named, and requires a comment or a string that merely mentions a
 name not to be.
@@ -829,6 +836,20 @@ def wipe_findings(name: str, src: str) -> list[str]:
     return out
 
 
+# ---- 8. no URL in an object is ever fetched ----
+FETCH_BANNED = re.compile(
+    r"\b(?:curl\w*|CURL\w*|\w*[Hh]ttp_?[Cc]lient\w*|getaddrinfo|gethostbyname\w*|WinHttp\w*|WinInet\w*|InternetOpen\w*|"
+    r"InternetConnect\w*|URLSession\w*|NSURL\w*|CFURL\w*|OSSL_HTTP\w*|OCSP_sendreq\w*|X509_load_http|X509_CRL_load_http|"
+    r"BIO_(?:new|do|set)_\w*connect\w*)\b|\b(?:connect|socket)\s*\(")
+
+
+def fetch_findings(name: str, src: str) -> list[str]:
+    """No file this gate reads names a network client: an object's URLs are text, never an address to open."""
+    ident = lexh.lex(src, keep_strings=False)
+    return [f"{name}: names {''.join(m.group(0).split())} (an object's URL is reported as text and never fetched)"
+            for m in FETCH_BANNED.finditer(ident)]
+
+
 def scanned_files() -> list[pathlib.Path]:
     plugin = sorted(p for p in PLUGIN_DIR.rglob("*") if p.is_file())
     return plugin + [WIN_READ_CPP, WIN_READ_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
@@ -864,6 +885,7 @@ def scan() -> list[str]:
         out.extend(wiring_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(sniff_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(wipe_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(fetch_findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
             out.extend(wipe_guard_findings(path.read_text(encoding="utf-8")))
@@ -1501,6 +1523,27 @@ def self_check() -> list[str]:
     for bad in wipe_bad:
         if not wipe_findings(DISCOVER_FILE, bad):
             errs.append(f"self-check: did not flag a mutated wipe order: {bad!r}")
+    # no object is fetched: each spelling is named in a plugin source and in a shared header (a later object type's
+    # header is read by name, so a new header must be listed in SHARED_NAMES: the non-vacuity check names a missing one)
+    fetch_plants = ("curl_easy_perform(h);", "CURLcode rc = curl_global_init(0);", "yuzu::http_client c;", "HttpClient c;",
+                    "getaddrinfo(host, port, &h, &r);", "gethostbyname(host);", "WinHttpOpen(a, 0, 0, 0, 0);",
+                    "InternetOpenA(a, 0, 0, 0, 0);", "[NSURLSession sharedSession];", "URLSession s;",
+                    "OSSL_HTTP_get(u, 0, 0, 0, 0, 0, 0, 0, 0);", "OCSP_sendreq_bio(b, p, r);", "X509_load_http(u, 0, 0, 0);",
+                    "connect(fd, addr, len);", "::connect (fd, addr, len);", "int fd = socket(2, 1, 0);")
+    for name in ("certificates_scan.hpp", "certificates_discover_linux.cpp", "cert_revocation.hpp", "cert_new_object.hpp"):
+        for plant in fetch_plants:
+            if not fetch_findings(name, f"void f() {{ {plant} }}\n"):
+                errs.append(f"self-check: did not flag {plant!r} planted in {name}")
+        for good in ("// the distribution point is never fetched: curl, getaddrinfo, connect(fd) and WinHttp stay out\n"
+                     "void f() { const char* s = \"curl getaddrinfo socket(\"; (void)s; }\n",
+                     "void f() { reconnect(1); disconnect(2); blocked_by_socket_count = 3; urlsession_note = 4; }\n",
+                     "void f() { r.emplace_back(\"crl.distribution_point\", url_text); }\n"):
+            if fetch_findings(name, good):
+                errs.append(f"self-check: flagged {good!r} in {name}: {fetch_findings(name, good)}")
+    for header in ("cert_revocation.hpp", "cert_request.hpp", "cert_cvc.hpp", "cert_cms.hpp", "cert_signed_relatives.hpp",
+                   "cert_efi_siglist.hpp"):
+        if header not in SHARED_NAMES:
+            errs.append(f"self-check: {header} is not among the files this gate reads")
     provenance = ("// debian:trixie-slim@sha256:" + "a" * 64 + " GnuPG 2.4.7 OpenSSH_10.5p1\n")
     if fixture_findings(provenance):
         errs.append(f"self-check: flagged good fixture text: {fixture_findings(provenance)}")
