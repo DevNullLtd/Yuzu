@@ -29,9 +29,11 @@
  * document of at most kMaxFileBytes is built; the members of a file other than `keys` are bounded by that
  * size only. A file that breaks a bound of the file (not an object, bad JSON, too deep, too large, a `keys`
  * that is not an array or holds too many entries) is not ok and yields nothing. A key member is bounded at
- * kMaxMemberChars and an `x5c` entry at kMaxObjectBytes decoded. An entry that is not a public key this build
- * reads (kty `oct`, an unknown kty, a missing or malformed member) yields no key and leaves the rest of the
- * file as it is; an `x5c` entry that is malformed or over its bound is left out of its key.
+ * kMaxMemberChars and an `x5c` entry at kMaxObjectBytes decoded. An entry of kty `oct` or of an unknown kty is no
+ * public key this build reads: it yields no key and leaves the rest of the file as it is. An entry that is not an
+ * object or names no kty, an RSA, EC or OKP entry with a missing or malformed member, and an `x5c` that is not an
+ * array or holds an entry that is malformed or over its bound, are left out and set `dropped`: the keys and
+ * certificates that did read are still yielded, and the caller reports the file as partial.
  *
  * Nothing here verifies a signature or a certificate chain, and no exception leaves either function.
  */
@@ -76,6 +78,7 @@ struct JwkFile {
     std::vector<JwkKey> keys;       ///< in file order
     bool private_seen{false};       ///< a private member name anywhere in the file
     bool ok{false};                 ///< false when the file is refused or malformed; true with no key is a file of no public key
+    bool dropped{false};            ///< an entry or an `x5c` entry of a file that is ok was left out (the banner says which)
 };
 
 namespace detail {
@@ -348,8 +351,12 @@ struct KeyFacts {
 
         for (const detail::json* key : keys) {
             const auto facts = detail::check_key(*key);
-            if (!facts)
+            if (!facts) {
+                // kty `oct` and an unknown kty are the documented skip; every other failed entry is a key that did not read
+                const std::string* kty = key->is_object() ? detail::string_member(*key, "kty") : nullptr;
+                out.dropped = out.dropped || !kty || *kty == "RSA" || *kty == "EC" || *kty == "OKP";
                 continue;
+            }
             JwkKey& out_key = out.keys.emplace_back();
             out_key.canonical = facts->canonical;
             out_key.kid = detail::bounded_text(*key, "kid", out_key.kid_over);
@@ -357,8 +364,12 @@ struct KeyFacts {
             out_key.alg = detail::bounded_text(*key, "alg", out_key.alg_over);
 
             const auto chain = key->find("x5c");
-            if (chain == key->end() || !chain->is_array())
+            if (chain == key->end())
                 continue;
+            if (!chain->is_array()) {
+                out.dropped = true;
+                continue;
+            }
             for (const auto& entry : *chain) {
                 const std::string* b64 = entry.is_string() ? entry.get_ptr<const std::string*>() : nullptr;
                 // a base64 text of more than this many characters decodes past kMaxObjectBytes
@@ -366,6 +377,8 @@ struct KeyFacts {
                 auto der = in_bound ? yuzu::shared::base64_decode(*b64) : std::nullopt;
                 if (der && !der->empty() && der->size() <= kMaxObjectBytes)
                     out_key.x5c.push_back(std::move(*der));
+                else
+                    out.dropped = true;
             }
         }
         out.ok = true;

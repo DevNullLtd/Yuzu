@@ -22,6 +22,9 @@
  *    the events the parser delivers after the name).
  *  - check_key's kty test: "kty oct and an unknown kty skip that entry only" (an oct entry is no key, and the file
  *    around it is read).
+ *  - parse_jwk_file setting `dropped` for an RSA, EC or OKP entry that fails check_key, an entry that is no object
+ *    or names no kty, and an x5c entry or x5c member that did not read: "jwk says what it left out"; setting it for
+ *    kty oct or an unknown kty fails "kty oct and an unknown kty skip that entry only".
  *  - bounded_text: "jwk occurrence identifiers" (the C1 control, non-ASCII and over-bound cases).
  *  - Preflight::element, the `kMaxKeys` count: "jwk counts the keys as they are read" and "hostile input".
  *  - Preflight::open, the `kMaxDepth` test: "jwk hostile input" (nesting) and "jwk bounds nesting at 16 levels".
@@ -397,9 +400,11 @@ TEST_CASE("kty oct and an unknown kty skip that entry only", "[cert][jwk]") {
         REQUIRE(mixed.ok);
         REQUIRE(mixed.keys.size() == 1);
         CHECK(mixed.keys[0].canonical == kRsaCanonical);
+        CHECK_FALSE(mixed.dropped); // the documented skip, not a key that failed to read
         const auto alone = jwk::parse_jwk_file(oct);
         CHECK(alone.ok);
         CHECK_FALSE(alone.private_seen);
+        CHECK_FALSE(alone.dropped);
         CHECK(empty_result(alone));
     }
     SECTION("an oct entry with k refuses the file by the name k") {
@@ -412,9 +417,53 @@ TEST_CASE("kty oct and an unknown kty skip that entry only", "[cert][jwk]") {
     SECTION("an unknown kty yields no key and leaves the others") {
         const auto r = jwk::parse_jwk_file(jwks_of({unknown, ed_key()}));
         CHECK_FALSE(r.private_seen);
+        CHECK_FALSE(r.dropped);
         REQUIRE(r.ok);
         REQUIRE(r.keys.size() == 1);
         CHECK(r.keys[0].canonical == kEdCanonical);
+    }
+}
+
+TEST_CASE("jwk says what it left out", "[cert][jwk]") {
+    const std::string over_long = object({member("kty", "RSA"), member("n", std::string(jwk::kMaxMemberChars + 4, 'A')), member("e", "AQAB")});
+    const std::string short_y = object({member("kty", "EC"), member("crv", "P-256"), member("x", kEcX), member("y", kEcX.substr(0, 40))});
+    SECTION("a clean file leaves nothing out") {
+        const auto r = jwk::parse_jwk_file(jwks_of({rsa_key(), ec_key(), ed_key()}));
+        REQUIRE(r.ok);
+        CHECK(r.keys.size() == 3);
+        CHECK_FALSE(r.dropped);
+    }
+    SECTION("an RSA entry over the member bound is left out, and the key beside it is yielded") {
+        const auto r = jwk::parse_jwk_file(jwks_of({over_long, ed_key()}));
+        REQUIRE(r.ok);
+        REQUIRE(r.keys.size() == 1);
+        CHECK(r.keys[0].canonical == kEdCanonical);
+        CHECK(r.dropped);
+    }
+    SECTION("an EC entry with a wrong-sized coordinate is left out") {
+        const auto r = jwk::parse_jwk_file(jwks_of({short_y, ed_key()}));
+        REQUIRE(r.ok);
+        CHECK(r.keys.size() == 1);
+        CHECK(r.dropped);
+    }
+    SECTION("an entry that is no object, or names no kty, is left out") {
+        for (const std::string& entry : {std::string("7"), std::string("\"text\""), object({member("kid", "no-kty")}),
+                                         std::string("{\"kty\":[\"EC\"]}")}) {
+            const auto r = jwk::parse_jwk_file(jwks_of({entry, ed_key()}));
+            INFO(entry);
+            REQUIRE(r.ok);
+            CHECK(r.keys.size() == 1);
+            CHECK(r.dropped);
+        }
+    }
+    SECTION("an x5c entry that did not read, or an x5c that is no array, is left out") {
+        for (const std::string& chain : {"\"x5c\":[" + q("not base64!") + "]", std::string("\"x5c\":[42]"), "\"x5c\":" + q(kCertB64)}) {
+            const auto r = jwk::parse_jwk_file(ec_key({chain}));
+            INFO(chain);
+            REQUIRE(r.ok);
+            CHECK(r.keys.size() == 1);
+            CHECK(r.dropped);
+        }
     }
 }
 
@@ -436,12 +485,14 @@ TEST_CASE("jwk x5c and x5u", "[cert][jwk]") {
         REQUIRE(s.ok);
         REQUIRE(s.keys.size() == 1);
         CHECK(s.keys[0].x5c.size() == 1);
+        CHECK(s.dropped);
     }
     SECTION("the url alphabet is not accepted for an x5c entry") {
         const std::string url = "\"x5c\":[" + q("MIIB-_8=") + "]";
         const auto s = jwk::parse_jwk_file(ec_key({url}));
         REQUIRE(s.keys.size() == 1);
         CHECK(s.keys[0].x5c.empty());
+        CHECK(s.dropped);
     }
 }
 
@@ -555,6 +606,7 @@ TEST_CASE("jwk hostile input", "[cert][jwk]") {
         CHECK(r.ok);
         REQUIRE(r.keys.size() == 1);
         CHECK(r.keys[0].x5c.empty());
+        CHECK(r.dropped);
     }
     SECTION("members that are not strings leave the entry out") {
         const std::string number_n = object({member("kty", "RSA"), "\"n\":123", member("e", "AQAB")});
@@ -564,6 +616,7 @@ TEST_CASE("jwk hostile input", "[cert][jwk]") {
         REQUIRE(r.ok);
         REQUIRE(r.keys.size() == 1);
         CHECK(r.keys[0].canonical == kEdCanonical);
+        CHECK(r.dropped);
     }
     SECTION("keys that is not an array, and a chain that is not an array") {
         CHECK_FALSE(jwk::parse_jwk_file("{\"keys\":{}}").ok);
@@ -572,6 +625,7 @@ TEST_CASE("jwk hostile input", "[cert][jwk]") {
         REQUIRE(r.ok);
         REQUIRE(r.keys.size() == 1);
         CHECK(r.keys[0].x5c.empty());
+        CHECK(r.dropped);
     }
     SECTION("invalid base64url members leave the key out") {
         const std::string padded = object({member("kty", "RSA"), member("n", kRsaN + "="), member("e", "AQAB")});
@@ -589,6 +643,7 @@ TEST_CASE("jwk hostile input", "[cert][jwk]") {
         const auto r = jwk::parse_jwk_file(jwks_of(bad));
         REQUIRE(r.ok);
         CHECK(r.keys.empty());
+        CHECK(r.dropped);
     }
 }
 

@@ -403,8 +403,10 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
 /// the `kid`, `use` and `alg` its own entry gives as properties of the occurrence, then the certificate of every `x5c` entry
 /// of every key as an `x509` object. The key's position in the file is its index, so two entries with one thumbprint are two
 /// occurrences, and a certificate held by two keys is two as well. A private member anywhere refuses the whole file
-/// (`partial|format_unsupported`, no object); a file that is not a JWK or a JWKS is `unsupported|format_unsupported`. The
-/// canonical bytes and the certificates are derived from the text, so no object has an offset in the file.
+/// (`partial|format_unsupported`, no object); a file that is not a JWK or a JWKS is `unsupported|format_unsupported`; a
+/// file in which an entry or an `x5c` entry did not read (jwk::JwkFile::dropped) is `partial|format_unsupported` with the keys
+/// and certificates that did. The canonical bytes and the certificates are derived from the text, so no object has an
+/// offset in the file.
 [[nodiscard]] inline cd::ParsedFile parse_jwk_text(const std::string& bytes) {
     cd::ParsedFile out;
     const jwk::JwkFile file = jwk::parse_jwk_file(bytes);
@@ -416,6 +418,8 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
         cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
         return out;
     }
+    if (file.dropped)
+        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
     const auto room = [&] {
         if (out.objects.size() < cd::kMaxCertsPerContainer)
             return true;

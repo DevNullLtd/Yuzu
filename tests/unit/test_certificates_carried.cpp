@@ -1238,6 +1238,31 @@ TEST_CASE("carried jwk: a file with a private member yields partial format_unsup
     CHECK(coverage_row_has(rows, "|partial|format_unsupported|"));
 }
 
+TEST_CASE("carried jwk: a key or an x5c entry that did not read is partial format_unsupported, and the rest is yielded",
+          "[certificates_carried][jwk]") {
+    const std::string bad_ec = "{" + member("kty", "EC") + "," + member("crv", "P-256") + "," + member("x", kEcX) + "," +
+                               member("y", kEcX.substr(0, 40)) + "}";
+    const std::string oct = "{" + member("kty", "oct") + "}";
+    Tree tree;
+    tree.files["/r/bad_key.jwks"] = jwks_of({bad_ec, ed_jwk()});
+    const Walked bad_key = walk_scan(tree);
+    CHECK(has_gap(bad_key, "partial", "format_unsupported"));
+    REQUIRE(bad_key.items.size() == 1);
+    CHECK(bad_key.items[0].id == kEdId);
+
+    Tree chain;
+    chain.files["/r/bad_chain.jwks"] = jwks_of({ec_jwk(",\"x5c\":[" + q("not base64!") + "," + q(kCertB64) + "]")});
+    const Walked bad_x5c = walk_scan(chain);
+    CHECK(has_gap(bad_x5c, "partial", "format_unsupported"));
+    CHECK(bad_x5c.items.size() == 2); // the key and the certificate that read
+
+    Tree skipped; // the control: kty oct is the documented skip and reads complete
+    skipped.files["/r/oct.jwks"] = jwks_of({oct, ed_jwk()});
+    const Walked clean = walk_scan(skipped);
+    CHECK(clean.gaps.empty());
+    CHECK(clean.items.size() == 1);
+}
+
 TEST_CASE("carried jwk: a file under a JWK name that is no JWK is unsupported", "[certificates_carried][jwk]") {
     Tree tree;
     tree.files["/r/not.jwk"] = "this is not json";
