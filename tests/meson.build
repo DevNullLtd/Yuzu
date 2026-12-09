@@ -576,6 +576,10 @@ agent_test_exe = executable(
     'unit/test_cert_ssh.cpp',                 # cert discover: SSH key and certificate decode, the three line grammars and the sniff (agents/shared/cert_ssh.hpp), ssh-keygen fixtures
     'unit/test_cert_openpgp.cpp',              # cert discover: OpenPGP armor, packet framing, keyring split and certificate decode (agents/shared/cert_openpgp.hpp), gpg fixtures
     'unit/test_cert_keybox.cpp',               # cert discover: the GnuPG keybox framing (bounds K1-K8) and split into OpenPGP certificates (agents/shared/cert_keybox.hpp), gpg and gpgsm fixtures
+    'unit/test_cert_cms_signers.cpp',          # cert discover: CMS SignedData reader and signer roles (agents/shared/cert_cms.hpp), signed and timestamped fixtures, hostile set
+    'unit/test_cert_jwk.cpp',                  # cert discover: JWK and JWKS reader, RFC 7638 canonical form and decode_jwk (agents/shared/cert_jwk.hpp), private members refuse the file
+    'unit/test_certificates_profiles.cpp',     # cert discover: configuration and provisioning profile reader (certificates_profiles.hpp), certificate payloads only, pure
+    'unit/test_certificates_container_layers.cpp',  # cert discover: container store layer resolution from files on disk (certificates_container_layers.hpp), temp trees use the yuzu_test_ prefix
     'unit/test_win_cert_store_read.cpp',      # cert discover: the Windows system-store reads (agent-core), the property rule and the two-pass paging over an injected store walk
     'unit/test_certificates_discover.cpp',    # cert discover: the pure driver (request, keyed adapter, slices, paging inside a row group, sealed cursor) over fake sources
     'unit/test_certificates_discover_legs.cpp',  # cert discover: the file source over a temp tree (POSIX), the cert-file, p11-kit and Windows blob parsers; temp files use the yuzu_test_ prefix
