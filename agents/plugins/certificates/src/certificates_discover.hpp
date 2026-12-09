@@ -1137,7 +1137,9 @@ struct Located {
         // nowhere else: no gap, the cursor does not pass the file, the next slice reads it again from the same position.
         // An image with no signature or an ad hoc one has no region, so it yields nothing and no gap. A certificate table
         // with an entry of another type than PKCS#7 is partial|format_unsupported, and one with more PKCS#7 entries than the
-        // locator lists is partial|walk_budget with the listed ones read. True: the walk stops at this file.
+        // locator lists is partial|walk_budget with the listed ones read. The objects of every region together are at most
+        // kMaxCertsPerContainer: the one that would pass it ends the file's read as partial|walk_budget. True: the walk
+        // stops at this file.
         const auto read_signatures = [&](const std::string& name, const std::string& path, BinaryFormat format,
                                          const rd::FileStamp& stamp) -> bool {
             detail::RangeReader ranges(leg, path, stamp, leg.now() + kFileReadDeadline);
@@ -1172,6 +1174,10 @@ struct Located {
                     detail::push_unique(f.parsed.gaps, {"partial", "over_object_bound"});
                     continue;
                 }
+                if (f.parsed.objects.size() >= kMaxCertsPerContainer) { // the bound is the file's, not each blob's
+                    detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
+                    break; // no further region is read
+                }
                 const auto len = static_cast<std::size_t>(range.size);
                 // the first read is classified before the second, the second before any compare
                 std::string first;
@@ -1186,6 +1192,10 @@ struct Located {
                     return emit_gap(path, {"partial", "store_changed_during_read"});
                 ParsedFile parsed = root.parse_signature(name, format, first);
                 for (FileObject& o : parsed.objects) {
+                    if (f.parsed.objects.size() >= kMaxCertsPerContainer) {
+                        detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
+                        break;
+                    }
                     o.offset = range.offset + o.offset.value_or(0); // the blob's place in the file, so two blobs never share one
                     f.parsed.objects.push_back(std::move(o));
                 }

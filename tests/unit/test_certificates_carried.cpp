@@ -449,6 +449,29 @@ Walked walk_root(Tree& tree, const std::string& root = "/r") {
     return walk_all(cd::file_reader(carried_root(root, leg), leg));
 }
 
+/// The walk of a root whose signature blobs are read by `parser` instead of the one-object stand-in.
+Walked walk_root_parsed(Tree& tree, cd::SignatureParser parser) {
+    const cd::FileLeg leg = tree.leg();
+    cd::FileRoot root = carried_root("/r", leg);
+    root.parse_signature = std::move(parser);
+    return walk_all(cd::file_reader(root, leg));
+}
+
+/// A stand-in signature parser that yields `n` objects from every blob, each its own (a SignedData holding many certificates).
+cd::SignatureParser many_objects_parser(std::size_t n) {
+    return [n](const std::string&, cd::BinaryFormat, std::string& blob) {
+        cd::ParsedFile out;
+        for (std::size_t i = 0; i < n; ++i) {
+            cd::FileObject o;
+            const std::string text = blob + "#" + std::to_string(i);
+            o.der.assign(text.begin(), text.end());
+            o.offset = i;
+            out.objects.push_back(std::move(o));
+        }
+        return out;
+    };
+}
+
 bool has_gap(const Walked& w, std::string_view state, std::string_view reason) {
     return std::ranges::any_of(w.gaps, [&](const cd::SourceStatus& g) { return g.state == state && g.reason == reason; });
 }
@@ -844,6 +867,36 @@ TEST_CASE("carried ranged: a certificate table of 17 PKCS#7 entries yields the f
         CHECK(item_with(w, id_of(blobs[i])) != nullptr);
     CHECK(item_with(w, id_of(blobs[16])) == nullptr);
     CHECK(tree.reads_at(img.blob_offs[16]) == 0);
+}
+
+TEST_CASE("carried ranged: the objects of every signature region together are at most kMaxCertsPerContainer",
+          "[certificates_carried][ranged]") {
+    constexpr std::size_t kCap = cd::kMaxCertsPerContainer;
+    const auto blob = [](std::size_t i) { return kBlob + std::to_string(i); };
+    Tree tree;
+    SECTION("two regions that fill the bound exactly are complete") {
+        const Image img = build_pe_blobs({blob(0), blob(1)}, 1024);
+        tree.files["/r/app.exe"] = img.bytes;
+        const Walked w = walk_root_parsed(tree, many_objects_parser(kCap / 2));
+        CHECK(w.items.size() == kCap);
+        CHECK_FALSE(has_gap(w, "partial", "walk_budget"));
+    }
+    SECTION("a region that would pass the bound keeps what fits and is partial walk_budget") {
+        const Image img = build_pe_blobs({blob(0), blob(1)}, 1024);
+        tree.files["/r/app.exe"] = img.bytes;
+        const Walked w = walk_root_parsed(tree, many_objects_parser(kCap / 2 + 1));
+        CHECK(w.items.size() == kCap);
+        CHECK(has_gap(w, "partial", "walk_budget"));
+    }
+    SECTION("a region after the bound is reached is never read") {
+        const Image img = build_pe_blobs({blob(0), blob(1), blob(2)}, 1024);
+        tree.files["/r/app.exe"] = img.bytes;
+        const Walked w = walk_root_parsed(tree, many_objects_parser(kCap / 2));
+        CHECK(w.items.size() == kCap);
+        CHECK(has_gap(w, "partial", "walk_budget"));
+        CHECK(tree.reads_at(img.blob_offs[1]) == 2);
+        CHECK(tree.reads_at(img.blob_offs[2]) == 0);
+    }
 }
 
 TEST_CASE("carried ranged: a signature blob over the cap is partial over_object_bound and is never read",
