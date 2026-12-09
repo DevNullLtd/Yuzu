@@ -907,6 +907,54 @@ const std::string& openapi_spec() {
           "last_updated": {"type": "string", "nullable": true, "description": "max guards[].updated_at — 'compliance as of'; null ONLY when this device has reported no applicable guard. A reported guard contributes its timestamp even if its verdict token is unrecognized (status pending)."},
           "guards": {"type": "array", "items": {"type": "object", "properties": {"rule_id": {"type": "string"}, "name": {"type": "string"}, "status": {"type": "string", "enum": ["compliant", "drifted", "errored", "pending"]}, "updated_at": {"type": "string", "nullable": true, "description": "ISO-8601 this device last reported this guard's verdict; null ONLY when this device has not reported this guard. A reported guard carries its timestamp even when status is pending (unrecognized verdict token)."}, "order_uncertain": {"type": "boolean", "description": "Sticky: the ordering of the persisted verdict for this pair cannot be proven. false does not prove freshness or completeness."}, "projection_pending": {"type": "boolean", "description": "A retained event for this pair is not yet reflected in the row."}}}}
         }
+      },
+      "GuaranteedStateBaselineSummary": {
+        "type": "object",
+        "required": ["baseline_id", "name", "description", "lifecycle", "deployed_by", "created_by", "updated_by", "deployed_at", "created_at", "updated_at", "member_count", "drifted", "include_group_count", "exclude_group_count"],
+        "properties": {
+          "baseline_id": {"type": "string", "pattern": "^[0-9a-f]{12}$", "description": "Server-generated 12-character lowercase hex id."},
+          "name": {"type": "string", "description": "Operator-authored, unique."},
+          "description": {"type": "string", "description": "Operator-authored free text."},
+          "lifecycle": {"type": "string", "enum": ["draft", "deployed"]},
+          "deployed_by": {"type": "string", "description": "Empty until the first deploy."},
+          "created_by": {"type": "string"},
+          "updated_by": {"type": "string"},
+          "deployed_at": {"type": "integer", "description": "Epoch seconds; 0 when the Baseline was never deployed."},
+          "created_at": {"type": "integer", "description": "Epoch seconds."},
+          "updated_at": {"type": "integer", "description": "Epoch seconds."},
+          "member_count": {"type": "integer", "minimum": 0, "description": "Guards in the live member set (what an operator last edited), not the deployed snapshot."},
+          "drifted": {"type": "boolean", "description": "True when the Baseline is deployed and its live members differ from its deployed snapshot, so a re-deploy is needed to apply the edit. False for a draft, a never-deployed Baseline and an unparsable snapshot."},
+          "include_group_count": {"type": "integer", "minimum": 0},
+          "exclude_group_count": {"type": "integer", "minimum": 0}
+        }
+      },
+      "GuaranteedStateBaselineCensus": {
+        "type": "object",
+        "required": ["compliant", "drifted", "errored", "unknown", "uncertain", "total"],
+        "properties": {
+          "compliant": {"type": "integer", "minimum": 0},
+          "drifted": {"type": "integer", "minimum": 0},
+          "errored": {"type": "integer", "minimum": 0},
+          "unknown": {"type": "integer", "minimum": 0, "description": "Stored states that are not compliant, drifted or errored."},
+          "uncertain": {"type": "integer", "minimum": 0, "description": "Pairs whose ordering cannot be proven or whose retained event is not yet reflected. Each is also counted in one of the four buckets, so this is not part of total."},
+          "total": {"type": "integer", "minimum": 0, "description": "compliant + drifted + errored + unknown: (device, rule) pairs, not distinct devices."}
+        }
+      },
+      "GuaranteedStateBaselineDetail": {
+        "allOf": [
+          {"$ref": "#/components/schemas/GuaranteedStateBaselineSummary"},
+          {
+            "type": "object",
+            "required": ["members", "deployed_snapshot_members", "assignment", "census", "census_basis"],
+            "properties": {
+              "members": {"type": "array", "description": "The live member Guards, sorted by rule_id.", "items": {"type": "object", "required": ["rule_id", "name", "severity", "enforcement_mode", "rule_resolved", "census"], "properties": {"rule_id": {"type": "string"}, "name": {"type": "string", "description": "Falls back to rule_id when the rule is no longer in the catalogue."}, "severity": {"type": "string", "description": "Empty when the rule is no longer in the catalogue."}, "enforcement_mode": {"type": "string", "description": "Empty when the rule is no longer in the catalogue."}, "rule_resolved": {"type": "boolean", "description": "False when the rule is no longer in the catalogue."}, "census": {"$ref": "#/components/schemas/GuaranteedStateBaselineCensus"}}}},
+              "deployed_snapshot_members": {"type": "array", "items": {"type": "string"}, "description": "Rule ids captured at the last deploy, sorted. This is the set the fleet enforces; empty until the first deploy."},
+              "assignment": {"type": "object", "required": ["include_groups", "exclude_groups"], "properties": {"include_groups": {"type": "array", "items": {"type": "string"}}, "exclude_groups": {"type": "array", "items": {"type": "string"}}}},
+              "census": {"$ref": "#/components/schemas/GuaranteedStateBaselineCensus"},
+              "census_basis": {"type": "string", "enum": ["raw"], "description": "raw: each figure counts a member's stored state as is. An offline device is not folded to unknown and a rule a platform cannot arm is neither excluded nor added, so a figure can differ from the dashboard percentage."}
+            }
+          }
+        ]
       },)json"
         R"json(
       "GuaranteedStateEvent": {
@@ -2498,6 +2546,14 @@ const std::string& openapi_spec() {
         // byte-identical to the unsplit form (the next token continues the same line).
         R"json(    "/guaranteed-state/agents/{agent_id}/rules": {
       "get": {"operationId": "getGuaranteedStateAgentsByAgentIdRules", "summary": "Per-device all-guards view", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Read, checked per device (a management-group grant that covers the device is enough), the same check GET /guaranteed-state/device-compliance uses. Every guard's state for ONE device, not limited to any Baseline, and distinct from device-compliance, which is scoped to one named Baseline (requires both agent_id AND baseline, and returns a baseline-shaped response). A device with no reported guards returns an empty guards[] array, not an error. guards[] lists represented pairs only (pairs with a census row); a pair for which the device holds retained projection-pending census evidence but no census row yet is not a guard and is reported only as unrepresented_pending_guards (exact count) and unrepresented_pending_rule_ids (first 50 in ascending byte order of the rule id; a larger count means truncation). A nonzero count with an empty guards[] means evidence exists that has not reached the census. The census read and the unrepresented-evidence read are two separate non-atomic observations, and a zero count or false flag establishes neither freshness nor completeness. If any read fails the route answers a 503, never zeros: a retryable one (retry_after_ms) for an ordinary store fault, and a non-retryable one (retry_after_ms null) when the pending-evidence read exceeds its time budget, most likely because of a large retained pending backlog. ordering is the device's stored emit-order pair state, or null when the device has no order row (no census-bearing event was ever accepted, it was decommissioned, or its first deliveries all failed the per-agent order step; a redelivery repair can leave a blank row, an object whose clock fields are null and whose counters are 0): epoch, emit_seq_hwm and epoch_recv_ns are the pair clock, unpaired_recv_ns is the latest accepted event without a pair, and currently_unordered is true when that is later than epoch_recv_ns (a never-paired device counts) or when epoch_recv_ns is recorded more than 300 s in the database's future; the database decides it from its own clock on each read, so it can change with no event. The counters classify each census-bearing first delivery by its pair against the clock: unpaired_held (no pair while the clock was fresh: refused and flagged against a paired verdict, while over a row that holds no pair the census key rule decides as before), pair_regressions (a lower epoch while the clock was fresh), pair_stragglers (a sequence not above the highest seen in the same epoch, while the clock was fresh), pair_recoveries (a stale clock re-based) and retired_events (an event of an epoch a recovery retired); pair_duplicates counts equal pairs (two processes sharing one epoch) refused at first delivery; a redelivery repair counts none of them. MCP twin: get_guardian_device_guards.", "parameters": [{"name": "agent_id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "{data:{agent_id, guards[], total_guards, unrepresented_pending_guards, unrepresented_pending_rule_ids, ordering}, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"agent_id": {"type": "string"}, "guards": {"type": "array", "items": {"type": "object", "properties": {"rule_id": {"type": "string"}, "name": {"type": "string"}, "state": {"type": "string"}, "updated_at": {"type": "string"}, "order_uncertain": {"type": "boolean", "description": "Sticky: the ordering of the persisted verdict for this pair cannot be proven. false does not prove freshness or completeness."}, "projection_pending": {"type": "boolean", "description": "A retained event for this pair is not yet reflected in the row."}}}}, "total_guards": {"type": "integer", "description": "Length of guards[]; excludes unrepresented_pending_guards."}, "unrepresented_pending_guards": {"type": "integer", "minimum": 0, "description": "Exact number of distinct rule_ids (any rule, not limited to a Baseline) for which this device holds retained projection-pending census evidence but NO census row yet. Excluded from guards[] and total_guards. Read separately from the census rows (non-atomic); 0 does not establish freshness or completeness."}, "unrepresented_pending_rule_ids": {"type": "array", "maxItems": 50, "uniqueItems": true, "items": {"type": "string"}, "description": "First 50 of those rule_ids in ascending byte order of the rule id; unrepresented_pending_guards greater than the list length means truncation. An id is an agent-reported identifier: it may not correspond to any rule in the catalogue and may be long; names are not resolved."}, "ordering": {"type": "object", "nullable": true, "description": "The device's stored emit-order pair state (its guardian_agent_order row), or null when the device has no order row: no census-bearing event was ever accepted, the device was decommissioned, or its first deliveries all failed the per-agent order step. A redelivery repair can leave a blank row, an object whose clock fields are null and whose counters are 0. The clock and counters the census ordering decides by: an event without a pair is held, and a paired event refused or re-based, from this row. All integers are 64-bit and can exceed 2^53 (nanosecond clock readings and agent-asserted epochs), so read them as 64-bit integers.", "required": ["epoch", "emit_seq_hwm", "epoch_recv_ns", "retired_epoch", "unpaired_recv_ns", "currently_unordered", "unpaired_events", "unpaired_held", "pair_regressions", "pair_stragglers", "pair_recoveries", "pair_duplicates", "retired_events"], "properties": {"epoch": {"type": "integer", "format": "int64", "nullable": true, "description": "The agent's current boot epoch, or null when no paired event was ever accepted."}, "emit_seq_hwm": {"type": "integer", "format": "int64", "nullable": true, "description": "Greatest emit_seq accepted in epoch, or null."}, "epoch_recv_ns": {"type": "integer", "format": "int64", "nullable": true, "description": "Server database clock (Unix nanoseconds) at which an accepted current event, or a re-base, last advanced the pair clock; null when no paired event was ever accepted."}, "retired_epoch": {"type": "integer", "format": "int64", "nullable": true, "description": "The epoch retired by the most recent lower-epoch recovery, or null."}, "unpaired_recv_ns": {"type": "integer", "format": "int64", "nullable": true, "description": "Server database clock (Unix nanoseconds) of the latest accepted census-bearing event that carried no pair, or null when none was accepted."}, "currently_unordered": {"type": "boolean", "description": "True when unpaired_recv_ns is set and later than epoch_recv_ns (a null epoch_recv_ns reads as 0), or when epoch_recv_ns is recorded more than 300 s in the database's future: the device is currently sending events without a pair, or its pair clock is not trustworthy. Decided by the database on each read from its own clock, so it can change with no event. Same SQL predicate as the unordered_agents count."}, "unpaired_events": {"type": "integer", "format": "int64", "minimum": 0, "description": "Accepted census-bearing events that carried no pair."}, "unpaired_held": {"type": "integer", "format": "int64", "minimum": 0, "description": "Unpaired events that arrived while the pair clock was fresh."}, "pair_regressions": {"type": "integer", "format": "int64", "minimum": 0, "description": "Lower-epoch events that arrived while the pair clock was fresh."}, "pair_stragglers": {"type": "integer", "format": "int64", "minimum": 0, "description": "Same-epoch events with a sequence not above the high-water mark that arrived while the pair clock was fresh."}, "pair_recoveries": {"type": "integer", "format": "int64", "minimum": 0, "description": "Times the pair clock was re-based after it went stale."}, "pair_duplicates": {"type": "integer", "format": "int64", "minimum": 0, "description": "Equal pairs refused at first delivery or in a batch (two processes sharing one agent id and one epoch). A redelivery repair does not count."}, "retired_events": {"type": "integer", "format": "int64", "minimum": 0, "description": "Events that carried the retired epoch."}}}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "503": {"description": "Scoped-permission gate unwired (non-retryable), store degraded (retryable, standard error envelope with retry_after_ms), the pending-evidence read exceeded its time budget, most likely because of a large retained pending backlog (NOT retryable: retry_after_ms is null and a retry usually fails identically until the cause clears; counted on yuzu_server_guardian_read_degrade_total{source=\"guardian_census_device\",reason=\"statement_timeout\"}), or the guardian.device.view audit row could not persist (FAIL-CLOSED, Sec-Audit-Failed: true)", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}}}}}}
+    },
+)json"
+        R"json(
+    "/guaranteed-state/baselines": {
+      "get": {"operationId": "getGuaranteedStateBaselines", "summary": "List Guardian Baselines", "tags": ["Guaranteed State"], "description": "Requires global GuaranteedState:Read. A Baseline is a named set of Guards with an assignment of management groups. Each row is configuration only: lifecycle, the live member count, whether the live members have drifted from the deployed snapshot, and the include and exclude group counts. No status census, no rule spec and no event is returned, and the read is not audited. Ordered by name and capped at 500 rows: pagination.total is the number of Baselines that exist, pagination.page_size the number returned, and pagination.truncated is true when the cap cut the list. A management-group-confined grant and a service-scoped API token are refused with 403, because a Baseline is fleet-wide configuration. A degraded store answers 503 with retry_after_ms, never a short or empty list. MCP twin: list_guardian_baselines. Read one Baseline with GET /guaranteed-state/baselines/{baseline_id}.", "responses": {"200": {"description": "{data:[baseline], pagination, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/GuaranteedStateBaselineSummary"}}, "pagination": {"type": "object", "required": ["total", "start", "page_size", "truncated"], "properties": {"total": {"type": "integer", "description": "Baselines that exist, before the cap."}, "start": {"type": "integer", "enum": [0]}, "page_size": {"type": "integer", "description": "Rows returned."}, "truncated": {"type": "boolean", "description": "True when total exceeds the rows returned."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "No global GuaranteedState:Read grant (including a management-group-confined grant), or a service-scoped API token (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "Guaranteed-state or Baseline store degraded, retryable (standard error envelope, retry_after_ms: 5000)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
+    },
+    "/guaranteed-state/baselines/{baseline_id}": {
+      "get": {"operationId": "getGuaranteedStateBaselinesByBaselineId", "summary": "Get a Guardian Baseline in full", "tags": ["Guaranteed State"], "description": "Requires global GuaranteedState:Read. One Baseline: its summary fields, the live member Guards (rule_id, name, severity, enforcement_mode and a per-member status census), the deployed snapshot members, the assignment (include and exclude management groups) and the census summed over the live members. The fleet enforces the deployed snapshot, not the live members: drifted is true when the two differ. The census is raw (census_basis raw): it counts each member's stored per-device state as is, so it can differ from the dashboard percentage, which folds an offline device to unknown and accounts for rules a platform cannot arm. No rule spec and no event is returned; read events with GET /guaranteed-state/events. Every read is audited as guaranteed_state.baseline.view (success or not_found) before any 404, and FAILS CLOSED: if the audit row cannot persist the route answers 503 with Sec-Audit-Failed: true. A management-group-confined grant and a service-scoped API token are refused with 403. A degraded store answers 503 with retry_after_ms, never a 404 or a partial detail. MCP twin: get_guardian_baseline.", "parameters": [{"name": "baseline_id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{12}$"}}], "responses": {"200": {"description": "{data:baseline detail, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/GuaranteedStateBaselineDetail"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "baseline_id is not 12 lowercase hex characters (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "No global GuaranteedState:Read grant (including a management-group-confined grant), or a service-scoped API token (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "404": {"description": "No such Baseline (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "Guaranteed-state or Baseline store degraded (retryable, retry_after_ms: 5000), or the guaranteed_state.baseline.view audit row could not persist so the read is refused without durable evidence (retryable, Sec-Audit-Failed: true) (standard error envelope)", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when the read was refused because the audit row could not persist."}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
     },
 )json"
         R"json(
@@ -19717,6 +19773,186 @@ void RestApiV1::register_routes(
                 ++total;
             }
             res.set_content(list_json(arr.str(), total), "application/json");
+        });
+
+    // Guardian Baseline reads (config, never a rule spec or an event). Both routes are GLOBAL
+    // `GuaranteedState:Read` only: a Baseline is fleet-wide operator configuration and its census
+    // names every device's verdicts, so a service-scoped token and a management-group-confined
+    // caller are refused (the same posture as the Baseline dashboard fragments), and the A4 body
+    // names no `.permission` because Read would not admit a service-scoped caller. Both go
+    // through GuardianApi, the seam MCP `list_guardian_baselines` / `get_guardian_baseline` call.
+    auto baseline_summary_to_jobj = [](const BaselineSummary& s) {
+        JObj o;
+        o.add("baseline_id", s.baseline_id)
+            .add("name", s.name)
+            .add("description", s.description)
+            .add("lifecycle", s.lifecycle)
+            .add("deployed_by", s.deployed_by)
+            .add("created_by", s.created_by)
+            .add("updated_by", s.updated_by)
+            .add("deployed_at", s.deployed_at)
+            .add("created_at", s.created_at)
+            .add("updated_at", s.updated_at)
+            .add("member_count", static_cast<int64_t>(s.member_count))
+            .add("drifted", s.drifted)
+            .add("include_group_count", static_cast<int64_t>(s.include_group_count))
+            .add("exclude_group_count", static_cast<int64_t>(s.exclude_group_count));
+        return o;
+    };
+
+    sink.Get("/api/v1/guaranteed-state/baselines",
+             [perm_fn, guardian_api, baseline_summary_to_jobj,
+              deny_fleet_wide_service_scoped](const httplib::Request& req,
+                                              httplib::Response& res) {
+                 if (deny_fleet_wide_service_scoped(
+                         req, res, "guaranteed_state.baseline.read", "GuaranteedState",
+                         "fleet-wide Guaranteed State Baseline list denied to a service-scoped "
+                         "token",
+                         "service-scoped tokens may not read the fleet-wide Guaranteed State "
+                         "Baseline list",
+                         "", ""))
+                     return;
+                 if (!perm_fn(req, res, "GuaranteedState", "Read"))
+                     return;
+                 if (!guardian_api) {
+                     res.status = 503;
+                     res.set_content(detail::a4_error(res, "service unavailable"),
+                                     "application/json");
+                     return;
+                 }
+                 // A degrade of any read behind the list (the Baselines, a member count, an
+                 // assignment) is a 503, never a short or empty list.
+                 auto list = guardian_api->list_baselines();
+                 if (!list) {
+                     res.status = 503;
+                     res.set_content(detail::a4_error(res, "guaranteed-state store degraded",
+                                                      {.retry_after_ms = 5000}),
+                                     "application/json");
+                     return;
+                 }
+                 JArr arr;
+                 for (const auto& s : list->items)
+                     arr.add(baseline_summary_to_jobj(s));
+                 // `total` is the number of Baselines that exist; `page_size` the number
+                 // returned; `truncated` says the hard cap cut the list.
+                 const auto pag = JObj()
+                                      .add("total", static_cast<int64_t>(list->total))
+                                      .add("start", int64_t{0})
+                                      .add("page_size", static_cast<int64_t>(list->items.size()))
+                                      .add("truncated", list->truncated)
+                                      .str();
+                 res.set_content(JObj()
+                                     .raw("data", arr.str())
+                                     .raw("pagination", pag)
+                                     .raw("meta", R"({"api_version":"v1"})")
+                                     .str(),
+                                 "application/json");
+             });
+
+    sink.Get(
+        R"(/api/v1/guaranteed-state/baselines/([^/]+))",
+        [perm_fn, audit_fn, guardian_api, baseline_summary_to_jobj,
+         deny_fleet_wide_service_scoped](const httplib::Request& req, httplib::Response& res) {
+            const auto baseline_id = req.matches[1].str();
+            // A Baseline id is 12 lowercase hex characters (server-generated). The segment is
+            // attacker-shaped (the route regex is `[^/]+`), so it reaches an audit row only
+            // after it passes this check.
+            const bool id_ok = baseline_id.size() == 12 &&
+                               std::all_of(baseline_id.begin(), baseline_id.end(), [](char c) {
+                                   return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                               });
+            if (deny_fleet_wide_service_scoped(
+                    req, res, "guaranteed_state.baseline.read", "GuaranteedState",
+                    "Guaranteed State Baseline read denied to a service-scoped token",
+                    "service-scoped tokens may not read Guaranteed State Baselines",
+                    id_ok ? baseline_id : std::string{}, ""))
+                return;
+            if (!perm_fn(req, res, "GuaranteedState", "Read"))
+                return;
+            if (!id_ok) {
+                res.status = 400;
+                res.set_content(detail::a4_error(res, "baseline_id must be 12 lowercase hex "
+                                                      "characters"),
+                                "application/json");
+                return;
+            }
+            if (!guardian_api) {
+                res.status = 503;
+                res.set_content(detail::a4_error(res, "service unavailable"), "application/json");
+                return;
+            }
+            // Three-state read: found / genuinely absent / degraded. A degrade of any read behind
+            // the detail (the Baseline, its members or assignment, the rule catalogue, a member's
+            // census) is a 503, never a 404 or a partial detail.
+            auto row = guardian_api->get_baseline_detail(baseline_id);
+            if (!row) {
+                res.status = 503;
+                res.set_content(detail::a4_error(res, "guaranteed-state store degraded",
+                                                 {.retry_after_ms = 5000}),
+                                "application/json");
+                return;
+            }
+            const bool found = row->has_value();
+            // Audit-on-open BEFORE the 404 branch, as the rule-status drilldown does: an audit
+            // outage must never reveal that a Baseline exists without durable evidence. The
+            // detail names every device's verdict tally, so the read FAILS CLOSED.
+            if (!detail::emit_behavioral_audit(
+                    audit_fn, req, res, "guaranteed_state.baseline.view",
+                    found ? "success" : "not_found", "GuaranteedState", baseline_id,
+                    "Guardian Baseline detail via REST")) {
+                res.status = 503;
+                res.set_content(
+                    detail::a4_error(res,
+                                     "audit subsystem unavailable; refusing to serve Baseline "
+                                     "detail without durable evidence",
+                                     {.retry_after_ms = 5000, .remediation = "retry the request"}),
+                    "application/json");
+                return;
+            }
+            if (!found) {
+                res.status = 404;
+                res.set_content(detail::a4_error(res, "baseline not found"), "application/json");
+                return;
+            }
+            const BaselineDetail& d = **row;
+            const auto census_to_jobj = [](const BaselineStatusCensus& c) {
+                return JObj()
+                    .add("compliant", c.compliant)
+                    .add("drifted", c.drifted)
+                    .add("errored", c.errored)
+                    .add("unknown", c.unknown)
+                    .add("uncertain", c.uncertain)
+                    .add("total", c.total());
+            };
+            const auto id_array = [](const std::vector<std::string>& ids) {
+                JArr a;
+                for (const auto& i : ids)
+                    a.add(i);
+                return a.str();
+            };
+            JArr members;
+            for (const auto& m : d.members) {
+                members.add(JObj()
+                                .add("rule_id", m.rule_id)
+                                .add("name", m.name)
+                                .add("severity", m.severity)
+                                .add("enforcement_mode", m.enforcement_mode)
+                                .add("rule_resolved", m.rule_resolved)
+                                .raw("census", census_to_jobj(m.census).str()));
+            }
+            // The summary fields sit flat in `data` (the same names the list rows use), then the
+            // members, the enforced snapshot, the assignment and the census.
+            auto out = baseline_summary_to_jobj(d.summary);
+            out.raw("members", members.str())
+                .raw("deployed_snapshot_members", id_array(d.deployed_snapshot_members))
+                .raw("assignment",
+                     JObj()
+                         .raw("include_groups", id_array(d.assignment.include_groups))
+                         .raw("exclude_groups", id_array(d.assignment.exclude_groups))
+                         .str())
+                .raw("census", census_to_jobj(d.census).str())
+                .add("census_basis", std::string(kBaselineCensusBasis));
+            res.set_content(ok_json(out.str()), "application/json");
         });
 
     sink.Put(R"(/api/v1/guaranteed-state/rules/([A-Za-z0-9._\-]+))",
