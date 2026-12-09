@@ -97,7 +97,7 @@ struct Prop {
 
 /// One place an object sits: a store, a keychain, a file.
 struct Occurrence {
-    std::string source_kind; // machine user service policy enterprise trust file keychain
+    std::string source_kind; // machine user service policy enterprise trust file disk keychain
     std::string source_id;
     std::string store_id; // canonical: LocalMachine\Root, CurrentUser\My, /etc/ssl/certs, a keychain path
     std::string store_or_path;

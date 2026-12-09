@@ -3,18 +3,18 @@ status: accepted
 date: 2026-12-04
 owner: "@Doomgoose (Alex Young)"
 deciders: >-
-  @Doomgoose (author and product owner for this decision; scoping rulings of 2026-12-03 and
-  2026-12-04). Ratified by PR approval from the engineering colleagues under the dev-branch
+  @Doomgoose (author and product owner for this decision; scoping rulings of 2026-12-03,
+  2026-12-04 and 2026-12-06). Ratified by PR approval from the engineering colleagues under the dev-branch
   protection rule (at least one non-author approval).
 effective: >-
-  Binding on merge for the `certificates` plugin: the `discover`, `scan` and `protocols` actions (D10 and D11), the
-  restricted stored-row tier of every certificates action, and the shared extractors under `agents/shared/cert_*.hpp`
-  (the X.509 extractor and the SSH, OpenPGP and GnuPG keybox decoders, D4 and D9).
+  Binding on merge for the `certificates` plugin: the `discover`, `scan`, `protocols` and `walk` actions (D10, D11
+  and D12), the restricted stored-row tier of every certificates action, and the shared extractors under
+  `agents/shared/cert_*.hpp` (the X.509 extractor and the SSH, OpenPGP and GnuPG keybox decoders, D4 and D9).
 scope: >-
   agent, server: how certificates held in operating-system stores are discovered on demand, who
   may read the stored answer, how long it is kept, what personal data it carries, and the bounds
   every read keeps; and (D11) what a device is configured to speak and which certificate each of
-  its services presents
+  its services presents; and (D12) the certificates found on the local disks by a walk that reads after the likely places
 builds-on: >-
   ADR-3008 (bounded OS calls in agent core), ADR-0033 (restricted tier for stored rows)
 related: ["3008-bounded-os-calls-in-agent-core", "3011-agent-secret-delivery", "0070-cryptographic-asset-inventory-placement"]
@@ -49,7 +49,7 @@ answer carries is the sealed token, stored like every other row of the plugin, i
 
 ### D2. Access: every certificates result is restricted
 
-Every row of the plugin (`list`, `details`, `delete`, `discover`, `protocols`, `scan`) carries
+Every row of the plugin (`list`, `details`, `delete`, `discover`, `protocols`, `scan`, `walk`) carries
 `StoredRowTier::ForensicsRead`. The tier is per plugin because the response store records the
 plugin, not the action, and `derive_forensics_plugin_set` refuses a plugin whose rows disagree. No
 new read path, permission or audit verb is added: a stored certificates result is read through
@@ -63,8 +63,8 @@ What the tier means for a certificates action, stated once:
 - Nothing is published to the live output stream for any caller, and the text of a failure is reduced
   before it reaches a sink.
 - A policy check on a certificates read action (`list`, `details`, `discover` or `protocols`) is dispatched, but its answer
-  is withheld from the evaluator, so the target reads `unknown`; a check on `certificates.scan` is gated
-  (D10) and shows `blocked`, because it is refused before anything is sent.
+  is withheld from the evaluator, so the target reads `unknown`; a check on `certificates.scan` or `certificates.walk` is gated
+  (D10, D12) and shows `blocked`, because it is refused before anything is sent.
 - A certificates result cannot seed a result set.
 - The demo pack's certificates chart is empty for a reader without `Forensics:Read`.
 
@@ -90,7 +90,7 @@ certificate's own bytes, which the `bytes` rows return whole. **Never stored:** 
 option value, and a known_hosts host name, salt or hash (a known_hosts line gives a hashed-or-plain flag and a host
 count only, and an `authorized_keys` line gives option names only); GnuPG's ownertrust, validity, user id flags and
 keyring-use timestamps (a keybox is read for its keyblocks only, so its privacy is that of an OpenPGP keyring: the
-user ids come from the keyblock's user id packets). Per-user SSH and OpenPGP files are read only by `scan`: the dedicated
+user ids come from the keyblock's user id packets). Per-user SSH and OpenPGP files are read only by `scan` and by `walk` (D12): the dedicated
 roots of a Linux user's home read them, and every root of every OS reads a `.ssh` or `.gnupg` directory it meets under the
 owner rule below (D10a); `discover` reads the machine's SSH directory and the system keyrings (D5).
 
@@ -234,13 +234,12 @@ between two slices is missed and one added above it is seen. Inside a run of ide
 the position carries the run's identity and length with the count already delivered; the count is
 used only while the run is still that run at that length, and otherwise the whole run is delivered
 again (a duplicate, never a skip). The console user's login keychain resumes by object identity and
-restarts from its first certificate when the recorded one is gone. A file source lists a directory
-whole, at most 50,000 names (`WalkLimits::max_dir_entries`, the cap the file search uses): a directory
-over it is skipped whole, none of its entries is read, and its source is `partial` with `walk_budget`.
-Paged listing is not used. It was first set here, and the owner ruled on 2026-12-04 that this change does
-not set `paged_dirs`, because the shared walker's own acceptance criterion (#9314) is that no consumer
-sets it before the page listing is interruptible and filters names before decoding; turning it on is one
-line once #9314 lands. A file source resumes by name between two slices, so an entry created below the
+restarts from its first certificate when the recorded one is gone. A `discover` or `scan` file source lists a directory whole, at most 50,000 names (`WalkLimits::max_dir_entries`, the cap the
+file search uses): a directory over it is skipped whole, none of its entries is read, and its source is `partial` with
+`walk_budget`. Only the disk root of `walk` (D12) sets `paged_dirs`; no other certificates source does. There a directory over
+the cap is read in pages. The page listing is interruptible: it asks the slice's stop hook as it reads names and answers an
+interrupted page, and a read already in flight is not interrupted. It builds no entry for a name the page cannot take; the
+Windows leg converts each name before that test (#9607). A file source resumes by name between two slices, so an entry created below the
 resume point between two slices is not visited, and nothing reports a gap. A replayed cursor repeats
 its slice and never skips. The
 `(id, occ_id)` pair is the dedupe key of an `occ` row and the join key of its `prop` rows.
@@ -313,7 +312,7 @@ Linux a changed list of local users is a changed plan (`bad_cursor`).
 
 **Gate.** `scan` is `ReadOnly` at `Security:Read` with risk `Medium` and `ExecuteGate::AdminOrApproval`,
 `StoredRowTier::ForensicsRead`, no continuation parameter (an approval covers one dispatch, a resumed slice is
-another). `discover` opens the fixed stores of the OS; `scan` opens files nobody named, which is the difference
+another; `walk` alone declares one, D12). `discover` opens the fixed stores of the OS; `scan` opens files nobody named, which is the difference
 the gate answers. It is on by default; the plugin-config kill switch turns it off (`?action=scan`).
 
 **Locations (D10a).** Linux: `/etc` 4 levels, `/etc/pki/ca-trust/extracted/java` 1, `/opt` 4, `/srv` 4,
@@ -341,7 +340,7 @@ system drive. **The per-user profile directories of Windows and macOS are not re
 measured them under antivirus, cloud placeholders or consent prompts, so each is one coverage row,
 `not_attempted` with `user_dir_unmeasured`; Linux local-user NSS profiles are read (no placeholder or prompt
 exists there, and a network or autofs home is refused by the mount check). The tables are a starting point: the
-file counts and times per root on the lab hosts go in the pull request and any change is recorded in the pull request.
+file counts and times per root go in the pull request and any change is recorded in the pull request.
 
 **Candidates (D10b).** A name decides whether a file is opened (tier 1 read in full; tier 2, a file with no
 extension, a `.pub`, `.gpg`, `.pgp`, `.asc` or `.kbx` extension, or a configuration or text extension, read in full only
@@ -454,12 +453,18 @@ answer on all three. Widening it is one decision once it is measured on all thre
 **Integrity of a read (D10f, #9364).** Every chunk call opens the file again by path, so only bytes that came from
 one chunk call rest on a single stamped handle. Bytes assembled from more than one chunk call are read a second
 time and the two reads compared byte for byte; a mismatch is `partial` with `store_changed_during_read` and
-nothing from that file is reported (a first read cut by the deadline, and a second read that fails or is cut by it, is reported as that, never as a
-change; the one exception is a second read that finds the file gone or no longer a regular file, which is
-`store_changed_during_read`). The rule is keyed on how the bytes were assembled, never on file size, and a
-tier 2 file that hits the sniff is read from offset 0 again through the same path. It cannot see a rewrite that
-lands identically twice. `paged_dirs` stays off (#9314): a directory over the entry cap is `partial` with
-`walk_budget`.
+nothing from that file is reported. A read, a second read, a sniff or a key derivation that the action's stop
+predicate cut is read again by the next slice from the same position, and the third cut at one position is
+`partial` with `deadline_exceeded`; a read cut by the file's own 30 second deadline is `deadline_exceeded` at once.
+A second read that fails or is cut is that, never a change; the one exception is a second read that finds the file
+gone, or a link or another non-regular file in its place, which is `store_changed_during_read`. The rule is keyed on how the bytes were
+assembled, never on file size, and a tier 2 file that hits the sniff is read from offset 0 again through the same
+path. It cannot see a rewrite that lands identically twice. A listing the walker could not finish before it entered
+a directory, completed an entry or restarted is tried again, and the third such cut at one position skips the
+innermost directory of the position, or ends the root, with `partial` and `no_progress`; a walk that ends with an
+exception outside a listing is counted the same way. A listing that ends with an exception is that directory's gap,
+`partial` with `unreadable_directory`, and the walk goes on. `paged_dirs` is off for
+`discover` and `scan`: a directory over the entry cap is `partial` with `walk_budget`.
 
 **What a reader may rely on.** Every refusal and reason is a closed token of the coverage table; a failed or cut
 read is a gap, never `absent` (a file that is gone, or has become a link or a non-regular file, between its listing and its
@@ -539,11 +544,103 @@ that is wiped, and no block labelled as a key is decoded), spawns nothing and fo
   foreign cursor reads nothing. A certificate a binding names is read only through the bounded content reader (at
   most 4 MiB, into a buffer zeroed on every exit) or the bounded store find, never by another open or a process.
 
+### D12. `walk` reads the local disks after the likely places
+
+`walk` is `discover`'s driver over one more list of sources, in the same plugin and under the same tier (every `walk` row is
+`StoredRowTier::ForensicsRead`, D2). One slice reads, in order, **four stages under one cursor**: `discover`'s plan, `scan`'s
+plan, the notes (a mount the walk refuses, the user directories it leaves, a disk list it could not read) and one `disk`
+unit per local mount, or per fixed drive on Windows. A stage's plan is built only when a slice reaches it. The cursor names the
+stage and carries the plan hash of that stage only: a changed list in a stage already finished, or in the notes (which are
+read again from their first source, never refused), does not refuse the cursor, and a changed list in the current bound stage
+answers `bad_cursor`. A slice that ends between two stages, or whose next stage's plan throws, leaves a cursor at that stage
+marked *plan not set*: it carries no hash, index or position, and the next slice builds that plan and starts the stage from its
+first source. A plan that throws again answers `internal_error` with `plan_failed`, and the cursor that was sent stays the one to
+send. The cursor is sealed under its own label (`yuzu.certificates.walk.cursor`), so a `discover` or `scan` cursor never opens as
+a walk cursor and the reverse; its bound is 65,408 bytes, the 64 KiB instruction-parameter limit less the request allowance,
+and the walk's depth, 45 levels, is the deepest position of 765-byte names that seals within it (`static_assert`s in
+`certificates_walk.hpp`). A directory deeper is `partial` with `walk_budget`, never an unsealable cursor. `source_kinds` accepts
+`discover`'s six kinds, `file` and `disk`; `discover` and `scan` refuse `disk`.
+
+**Gate.** `walk` is `ReadOnly` at `Security:Read`, risk `High`, `ExecuteGate::AdminOrApproval`, and declares
+`continuation_param = "cursor"`, the second row to do so after `file_search.search`: over raw MCP one approval covers the slices
+of one walk on one device for 24 hours from its first use (`approval_continuation.hpp`). The server never retains `cursor`, so no
+approval record holds a token. A cursor is one device's: a call that continues a walk carries that device's cursor and names the
+same targets (every other target answers `bad_cursor`), and a call narrowed to one device of a larger target set is another approval
+subject (#8502). A non-administrator can run a walk over raw MCP only. REST, the UI and definition runs give a non-administrator no
+way to redeem an approval and refuse the call; an administrator needs none. The first call that uses an approval spends it even when it
+reads nothing (`busy`, or `bad_cursor` for a cursor the agent did not issue, #9561); a call that carries a cursor rides an already-spent approval and consumes none. It is
+on by default; the plugin-config kill switch turns it off (`?action=walk`). Declaring the continuation parameter on a row is a
+security decision recorded here, in the catalogue's `static_assert`s and in the capability tests.
+
+**Disks.** On Linux and macOS the units and notes are `build_plan`'s answer over `/` (`agents/shared/file_search_volume_plan.hpp`):
+a mount of a local filesystem on its allow-list is a unit, and a network or pseudo mount, a private namespace, a second mount of
+one filesystem, a mount beneath a network mount and the macOS data volume each are a note, `not_attempted` (`partial` for the data
+volume) with the reason `network_mount`, `fstype_not_allowed`, `private_namespace`, `duplicate_mount`, `behind_network_mount` or
+`firmlinks_only`; a walk from `/` therefore reads `partial` wherever a mount is refused. On Windows a fixed drive is a unit
+`X:/`, a drive that is not fixed a note, and a reparse point the walk skips is `partial` with `reparse_point_not_read`. A volume
+reached by two drive letters is walked twice. A disk unit opens the files `scan`'s candidate rule admits (D10b) and no others, except in a directory named `.ssh` or
+`.gnupg`, compared without regard to case, or a directory inside one, the unit's root included when it is or lies in such a
+directory, where it opens only the names D4 admits there, by file name and never by the candidate rule
+or the sniff, and parses a file only when the stamp of the read that delivered its bytes says root or the owner of the file's
+own directory and one hard link; a directory whose owner is not known refuses its files before any read, and a refused file is
+`partial` with `owner_or_link_refused`. This is the rule a `scan` root applies (D4), through the one helper both actions use
+(`general_key_dir`) (owner amendment, 2026-12-08). Outside those directories a
+name the rule skips (`.key` among them) is never opened, and a name it recognises without a reader (`cert8.db`) is
+`unsupported` with `format_unsupported` and is not read.
+
+**D10a holds for the walk, with one Windows exception: a profile on a volume that has two drive letters is read under the letter its path does not name (Residuals, #9681).** Windows and macOS user profile directories are not read and are named in one note, `not_attempted` with
+`user_dir_unmeasured` (#9317, #9311); Linux homes are read. On macOS the rule is a path rule: `/Users/<name>` (not
+`/Users/Shared`), `/private/var/root`, and the same paths below a volume mounted at `/Volumes/<name>`; a macOS home kept anywhere
+else is read. The rule is applied to every entry of a
+listing (a pruned entry is retyped, never erased, so a page that ends in them still reaches the entries after it), to every
+unit root and to every refused mount: a volume mounted at or beneath a user directory is neither a unit nor a note. On Windows the
+profile list is read whole before any record is dropped; a list that could not be read in full, is cut, or names a profile
+directory that is, or is reached through, a link or a mount point (its label does not name where it is, so another drive would
+walk it) walks no drive and says so in the note `walk:profiles`.
+
+**Busy before any plan.** One walk runs at a time per device (a try-lock held by a guard). A second call, or a device the load check
+reads busy, answers `busy` with the cursor it was given, builds no plan and reads nothing. The file search's slice governor paces
+every listing and read at a half duty cycle and ends the slice when the device stays busy; a slice ends after 60 seconds.
+
+**Deadline sizing (#9610).** A POSIX page is one full pass of its directory. The walker's list deadline (20 seconds) plus a file's
+read deadline (30) fit the 60 second action budget (`static_assert`): a floor, not a proof, because a sniffed file read in more than
+one chunk makes three reads, each under its own deadline. What bounds a file is the three-tries rule of D10f. The list deadline is
+more than six times the slowest healthy enumeration measured: the largest real directory on a local Windows host (below), 2.97 s at most. A
+seeded directory of 1,000,000 entries listed with a warm cache took 0.85 s at most (a local Mac host; 0.32 s on a local Linux lane, 0.41 s on
+a local Windows host; the README's Privileges table has each figure and its scope). The largest real directory found by a read-only scan of one volume of each host (the Windows system volume, the macOS data volume and the Linux lane's root filesystem), listed warm: 37,379 entries under the Windows directory on a local Windows host took 2.83 to 2.87 s in three runs (14.3 percent of the deadline; 2.81 to 2.97 s on a confirming pass), 21,604 entries under a user home on a local Mac host 0.012 to 0.018 s, and 3,372 entries on a local Linux lane 0.002 s or less (the README's Privileges table and deadline-sizing bullet give each figure's scope). A cold cache is not yet measured. The Windows 11 proofs ran on an ARM64 virtual machine with the x64 agent under emulation: the junction at `ProfileList`, the synthetic sync root (skipped whole, no fetch callback) and the antivirus cost (0.159 of one core on the first walk, 0.012 on the repeat) are in the README.
+
+**Residuals.** Directory listings run on the agent's command thread under a cooperative deadline (ADR-3008 D7, #9401), and so does
+the read of the mount table, which has no deadline of its own: `/proc/self/mountinfo` through a size-capped no-follow read (up to
+16 MiB) on Linux, the kernel's cached table (`getmntinfo_r_np`, `MNT_NOWAIT`) on macOS. A mount table over 16,384 entries is no plan: it
+reads `inaccessible` with `read_failed` and no disk is walked, the bound the file search and the macOS shell hold. On Windows the
+plan makes the same kind of call on the command thread, with no deadline and no pacing: `GetLogicalDrives`, `GetDriveTypeW` once
+per letter (and again inside each root-state open), the ProfileList registry enumeration (up to 512 subkeys) and one root-state open per profile record. The Windows plan prunes a profile directory only under the drive letter its path names and does not de-duplicate volumes, so a profile at `D:\Profiles\x` is excluded under D and read under E when E names the same volume; this is the profile half of the volume walked twice (D10), and #9681 tracks the root fix, which prunes and de-duplicates by directory or volume identity. A read
+the bounded content reader does not answer (it is busy with another call) is `partial` with `unreadable_file`, never a clean miss, and the next file is read; a file reached by two stages is
+reported by each; a slice is not a snapshot (D8). Antivirus cost, with Defender real-time protection on, was measured on two Windows hosts: a local Windows host, 0.07 of one core over a walk
+of 452 seconds (the host excludes the Yuzu and build paths from Defender, so the figure covers only paths outside them); and a Windows 11 ARM64
+virtual machine with the x64 agent under emulation and no exclusions, 0.159 of one core over the first walk after boot (the whole small `C:`
+drive with a 2,000 file seeded tree, 118 seconds) and 0.012 over the repeat. Neither reaches half of one core; a larger disk with no
+exclusions is not measured. The measured full walks of the README's
+Privileges table each used a device-side `subject=` filter, an in-process slice driver (no server, no approval, no round trip) and a raised capture cap
+(10 MiB on Linux and Windows, 16 MiB on macOS; the stock 2 MiB cap truncates a slice); their peak memory is the driver process's peak, and their
+"rows" are slice rows, not a server's stored rows. One walk ran through a server: a throwaway single-host stack (server, gateway and one real
+agent) in a privileged Linux arm64 container on a local Mac host, a debug build with RBAC enforcement switched on. A user who is not an
+administrator, holding built-in roles and a supervised MCP token, called `walk` over raw MCP and was answered `approval_required`; after one
+administrator approval six slices ran under it, the 3,150,383 byte object reassembled from the server's stored response rows matched its
+seed's SHA-256, the 5,000 seeded certificates each appeared once, and after the real agent was killed and started again the next slice of a
+second walk answered `bad_cursor` and spent no approval. The RHEL family ran in a Rocky Linux 9.9 container on a local Linux lane (its WSL2
+kernel, SELinux not enforced, a debug build, seeds on an ext4 bind mount): six slices found each seeded certificate once, the EL trust paths
+read `complete`, and a finished walk's cursor given to a new slice-driver process answered `bad_cursor`. Not measured: disk load, a cold
+cache, macOS as the root daemon and the folders macOS protects, an x64 Windows 11 host with no Defender exclusions, a host with more than one fixed drive, a real cloud
+sync provider, `walk` as an unprivileged Linux account, an RHEL host kernel with SELinux enforcing, and the server-stack walk with a Windows
+or macOS agent.
+
 ## Consequences
 
 - A reader of stored certificates results who does not hold global `Forensics:Read` loses the
   read; `docs/user-manual/upgrading.md` records it.
 - A later reader of the daily sync can reuse the extractor without a second decoder.
+- `walk` opens files on every local disk, is gated like `scan` at a higher risk and is covered by one approval over raw MCP; its limits (the mounts it refuses, the user directories of Windows and macOS, one walk at a time, the formats `scan` does not read) are stated in the README, and the mounts it refuses and the user directories it leaves are named by coverage rows.
 - `scan` opens files on the device that an operator did not name: it is gated (D10), restricted like every other
   certificates row (D2), and its limits (the per-user profiles of Windows and macOS, the unsupported formats, the
   legacy PKCS#12 ciphers, the tier 2 sniff window) are stated in the README rather than implied by an empty answer.

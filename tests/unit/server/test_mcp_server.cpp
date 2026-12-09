@@ -23979,6 +23979,60 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     CHECK(consumed_rows == 1);
     CHECK(continuation_rows == 2);
     CHECK(success_rows == 3);
+
+    // 6. The same cover spans the slices of a certificates walk, the second row that declares `cursor` (and
+    // gated AdminOrApproval): one approval, the first slice spends it, a cursor slice rides it, and a call with no
+    // cursor or another target set is refused.
+    REQUIRE(registry.classify("certificates", "walk").has_value());
+    const auto walk_arguments = [](const std::string& cursor, const std::string& approval_id,
+                                   const std::string& agent = "dev-1") {
+        nlohmann::json a = {{"plugin", "certificates"},
+                            {"action", "walk"},
+                            {"agent_ids", nlohmann::json::array({agent})},
+                            {"params", {{"source_kinds", "disk"}}}};
+        if (!cursor.empty())
+            a["params"]["cursor"] = cursor;
+        if (!approval_id.empty())
+            a["approval_id"] = approval_id;
+        return a;
+    };
+    const std::size_t before_walk = dispatched.size();
+    const std::size_t pending_before_walk = appr.pending_count();
+    const auto walk_minted = call(walk_arguments("", ""));
+    REQUIRE(refused_with(walk_minted, yuzu::server::mcp::kApprovalRequired));
+    const std::string walk_approval = walk_minted["error"]["data"]["approval_id"].get<std::string>();
+    {
+        // the stored subject names the continuation and holds no cursor (as the file_search ticket's does in step 1)
+        const auto row = appr.get(walk_approval);
+        REQUIRE(row.has_value());
+        const auto newline = row->scope_expression.find('\n');
+        REQUIRE(newline != std::string::npos);
+        CHECK(row->scope_expression.substr(0, newline) == "continuation=cursor window_s=86400");
+        const auto stored_arguments = row->scope_expression.substr(newline + 1);
+        CHECK(stored_arguments.find("cursor") == std::string::npos);
+        CHECK(stored_arguments.find("tok-w-pre") == std::string::npos);
+        CHECK(stored_arguments.find("\"source_kinds\":\"disk\"") != std::string::npos);
+    }
+    // A call that already carries a cursor mints the SAME ticket (the dedup key is the subject, which leaves the cursor out).
+    const auto walk_reminted = call(walk_arguments("tok-w-pre", ""));
+    REQUIRE(refused_with(walk_reminted, yuzu::server::mcp::kApprovalRequired));
+    CHECK(walk_reminted["error"]["data"]["approval_id"] == walk_approval);
+    CHECK(appr.pending_count() == pending_before_walk + 1);
+    REQUIRE(appr.approve(walk_approval, "reviewer-bob", "").has_value());
+    const auto walk_first = call(walk_arguments("", walk_approval));
+    INFO("first walk slice: " << walk_first.dump());
+    REQUIRE_FALSE(walk_first.contains("error"));
+    REQUIRE(dispatched.size() == before_walk + 1);
+    CHECK(dispatched.back().provenance == yuzu::server::ApprovalProvenance::Ticket);
+    const auto walk_slice = call(walk_arguments("tok-w1", walk_approval));
+    INFO("second walk slice: " << walk_slice.dump());
+    REQUIRE_FALSE(walk_slice.contains("error"));
+    REQUIRE(dispatched.size() == before_walk + 2);
+    CHECK(dispatched.back().provenance == yuzu::server::ApprovalProvenance::Ticket); // stamped ticketed
+    CHECK(dispatched.back().cursor == "tok-w1");
+    CHECK(refused_with(call(walk_arguments("", walk_approval)), yuzu::server::mcp::kPermissionDenied));
+    CHECK(refused_with(call(walk_arguments("tok-w2", walk_approval, "dev-2")), yuzu::server::mcp::kPermissionDenied));
+    CHECK(dispatched.size() == before_walk + 2); // nothing else was dispatched
 }
 
 // ── 25. Missing plugin ───────────────────────────────────────────────────
