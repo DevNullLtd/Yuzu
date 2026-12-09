@@ -30,8 +30,9 @@
  * kMaxValues values is built, so the memory it takes is bounded by those two; the members of a file other than
  * `keys` are bounded by them only. A file that breaks a bound of the file (not an object, bad JSON, too deep, too
  * large, too many values, a `keys` that is not an array or holds too many entries) is not ok and yields nothing. A
- * key member is bounded at kMaxMemberChars and an `x5c` entry at kMaxObjectBytes decoded. An entry of kty `oct` or
- * of an unknown kty is no public key this build reads: it yields no key and leaves the rest of the file as it is.
+ * key member is bounded at kMaxMemberChars and an `x5c` entry at kMaxObjectBytes decoded. An entry of kty `oct` that
+ * holds the member `k` refuses the file (the name is a private member, above). An `oct` entry without it and an entry
+ * of an unknown kty are no public key this build reads: they yield no key and leave the rest of the file as it is.
  * An entry that is not an object or names no kty, an RSA, EC or OKP entry with a missing or malformed member, and an
  * `x5c` that is not an array or holds an entry that is malformed or over its bound, are left out and set `dropped`:
  * the keys and certificates that did read are still yielded, and the caller reports the file as partial.
