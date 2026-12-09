@@ -49,9 +49,14 @@
 #include "certificates_keystore_fixtures.hpp"
 #include "cert_ssh_openpgp_fixtures.hpp"
 #include "certificates_operator_password_fixtures.hpp"
+#include "fs_walk_fixture_tree.hpp"
 #include "test_log_capture.hpp"
 
 
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
+
+#include <openssl/pkcs12.h>
 #include <openssl/pkcs7.h>
 #include <openssl/x509.h>
 
@@ -65,6 +70,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -102,6 +108,7 @@ struct FakeTree {
     std::function<void(const std::string& path, std::size_t read_number, std::string& served)> mutate;
     std::map<std::string, std::size_t> read_number;
     std::set<std::string> deny; ///< paths whose every read answers permission_denied
+    std::set<std::string> unanswered; ///< paths whose every read the reader never answers
     std::map<std::string, std::size_t> deny_from_read; ///< path -> read number from which its reads answer permission_denied
     std::size_t chunk_limit = 1024 * 1024; ///< the most one call serves: the real reader's chunk size
     std::map<std::string, std::uint64_t> owners;      ///< path -> the uid its stamp reports (absent: the stamp reports none)
@@ -146,6 +153,10 @@ struct FakeTree {
             }
             if (deny.contains(path)) {
                 c.status = cd::rd::ReadStatus::permission_denied;
+                return c;
+            }
+            if (unanswered.contains(path)) {
+                c.status = cd::rd::ReadStatus::unanswered;
                 return c;
             }
             ++reads[path];
@@ -195,9 +206,8 @@ struct Walked {
     std::vector<cd::SourceStatus> gaps;
 };
 
-Walked walk_all(const cd::ReadFn& read) {
+Walked walk_all_from(const cd::ReadFn& read, std::string position = {}) {
     Walked out;
-    std::string position;
     for (int guard = 0; guard < 1000; ++guard) {
         cd::Chunk c = read(position, 256, 1u << 24);
         REQUIRE(c.ok);
@@ -211,6 +221,10 @@ Walked walk_all(const cd::ReadFn& read) {
     }
     FAIL("the walk did not finish");
     return out;
+}
+
+Walked walk_all(const cd::ReadFn& read) {
+    return walk_all_from(read);
 }
 
 cd::Request request_with(std::map<std::string, std::string> params, std::span<const std::string_view> kinds) {
@@ -363,22 +377,28 @@ TEST_CASE("scan integrity: bytes assembled from two chunk calls are read twice a
         CHECK(walked.gaps[0].state == "partial");
         CHECK(walked.gaps[0].reason == "store_changed_during_read");
     }
-    SECTION("the second read is cut by the deadline: deadline_exceeded, not a content change, and no object") {
+    SECTION("the second read is cut by the stop: the file is read again by the next slice, never a content change") {
         bool stop = false;
         tree.mutate = [&](const std::string&, std::size_t read_number, std::string&) {
             if (read_number == 2)
-                stop = true; // the clock runs out as the second read begins
+                stop = true; // the action's clock runs out as the second read begins
         };
         cd::FileLeg leg = tree.leg();
         leg.stop = [&] { return stop; };
         const cd::Chunk c = cd::file_reader(root, leg)("", 256, 1u << 24);
         REQUIRE(c.ok);
         CHECK(c.items.empty());
-        REQUIRE(c.gaps.size() == 1);
-        CHECK(c.gaps[0].state == "partial");
-        CHECK(c.gaps[0].reason == "deadline_exceeded");
+        CHECK(c.gaps.empty()); // no store_changed_during_read, and no deadline gap on the first or second cut
+        CHECK(c.interrupted);
+        CHECK_FALSE(c.finished);
+        // the next slice has a whole budget: the file is delivered, once
+        stop = false;
+        tree.mutate = {};
+        const Walked next = walk_all_from(cd::file_reader(root, tree.leg()), c.end_position);
+        CHECK(next.items.size() == 1);
+        CHECK(next.gaps.empty());
     }
-    SECTION("the first read is cut by the deadline: deadline_exceeded, not a content change, and no object") {
+    SECTION("the first read is cut by the stop: no content change, no object, and the file is not read a second time") {
         FakeTree longer;
         longer.files["/r/big.pem"] = padded_pem(2560 * 1024); // three chunk calls
         bool fired = false;
@@ -393,9 +413,8 @@ TEST_CASE("scan integrity: bytes assembled from two chunk calls are read twice a
         const cd::Chunk c = cd::file_reader(root, leg)("", 256, 1u << 24);
         REQUIRE(c.ok);
         CHECK(c.items.empty());
-        REQUIRE(c.gaps.size() == 1);
-        CHECK(c.gaps[0].state == "partial");
-        CHECK(c.gaps[0].reason == "deadline_exceeded");
+        CHECK(c.gaps.empty());
+        CHECK(c.interrupted);
         CHECK(longer.reads_from_zero == 1); // it was not read a second time
     }
     SECTION("the second read fails: its own reason, not a content change, and no object") {
@@ -404,6 +423,28 @@ TEST_CASE("scan integrity: bytes assembled from two chunk calls are read twice a
         CHECK(walked.items.empty());
         REQUIRE(walked.gaps.size() == 1);
         CHECK(walked.gaps[0].reason == "permission_denied");
+    }
+    SECTION("the second read finds the file gone, or a link or a non-regular file in its place: store_changed_during_read and no object") {
+        for (const auto place : {cd::rd::ReadStatus::not_found, cd::rd::ReadStatus::link, cd::rd::ReadStatus::not_regular}) {
+            FakeTree swapped;
+            swapped.files["/r/big.pem"] = padded_pem(1536 * 1024);
+            cd::FileLeg leg = swapped.leg();
+            const auto inner = leg.read_chunk;
+            int starts = 0; // reads of the file from its first byte: the first is the first read, the second is the check
+            leg.read_chunk = [&, inner](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+                if (offset == 0 && ++starts >= 2) {
+                    cd::rd::Chunk c;
+                    c.status = place;
+                    return c;
+                }
+                return inner(path, offset, max_bytes);
+            };
+            const Walked walked = walk_all(cd::file_reader(root, leg));
+            CHECK(walked.items.empty()); // nothing from the file is parsed or emitted
+            REQUIRE(walked.gaps.size() == 1);
+            CHECK(walked.gaps[0].state == "partial");
+            CHECK(walked.gaps[0].reason == "store_changed_during_read");
+        }
     }
     SECTION("the control: a second read that is not cut and does not differ delivers the certificate with no gap") {
         bool stop = false;
@@ -532,47 +573,272 @@ TEST_CASE("scan sniff: a tier 2 file is read in full, from offset 0, only when i
     }
 }
 
-TEST_CASE("scan stop: a stop inside the tier 2 sniff or the read is a gap for that file, never a clean miss",
-          "[certificates_scan][stop][sniff]") {
-    // a tier 2 PEM file and a tier 1 PKCS#12: the stop turns true from the K-th call of a slice on, for every K. Every
-    // slice that made no progress is retried with no stop, as the driver retries a slice with a fresh clock.
-    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
-    bool saw_cut = false;
-    bool saw_whole = false;
-    for (int from = 1; from <= 24; ++from) {
-        FakeTree tree;
-        tree.files["/r/app.conf"] = leaf;
-        tree.files["/r/store.p12"] = fx::kP12ModernKey;
-        std::vector<cd::Item> items;
-        std::vector<cd::SourceStatus> gaps;
-        std::string position;
-        bool limited = true;
-        for (int slice = 0; slice < 100; ++slice) {
-            int calls = 0;
-            cd::FileLeg sliced = tree.leg();
-            sliced.stop = [&, limited] { return limited && ++calls >= from; };
-            const cd::Chunk c = scan::scan_source({"/r", 2}, sliced, nullptr).read(position, 256, 1u << 24);
-            REQUIRE(c.ok);
-            for (const auto& g : c.gaps)
-                gaps.push_back(g);
-            for (const auto& i : c.items)
-                items.push_back(i);
-            if (c.finished)
-                break;
-            limited = c.end_position != position; // a slice that went nowhere is retried with no stop
-            position = c.end_position;
-        }
-        const bool cut = std::ranges::any_of(gaps, [](const cd::SourceStatus& g) { return g.reason == "deadline_exceeded"; });
-        // every file is parsed or reported: the answer is both certificates, or a gap says what was cut
-        CHECK((items.size() == 2 || !gaps.empty()));
-        saw_cut = saw_cut || cut;
-        saw_whole = saw_whole || (items.size() == 2 && gaps.empty());
-    }
-    CHECK(saw_cut);   // the sweep did reach a cut sniff or read (the negative is exercised)
-    CHECK(saw_whole); // and a stop that came too late to cut anything left a clean answer (the control)
+namespace {
+
+/// Every certificate a walk delivered, by where it is and what it is: two runs that find the same things are equal.
+std::vector<std::string> identities(const Walked& w) {
+    std::vector<std::string> out;
+    for (const auto& i : w.items)
+        out.push_back(i.occ.store_or_path + "#" + i.id + "#" + std::to_string(i.occ.ordinal));
+    std::ranges::sort(out);
+    return out;
 }
 
-TEST_CASE("scan stop: a sniff that is stopped answers deadline_exceeded for that file", "[certificates_scan][stop][sniff]") {
+} // namespace
+
+TEST_CASE("scan stop: the stop fired once at the n-th call of a run loses no certificate and delivers none twice",
+          "[certificates_scan][stop][sweep]") {
+    // a tier 2 PEM file (a sniff, then the read), a file of two chunk calls (read twice and compared), and a PKCS#12
+    // (a key derivation): the stop turns true at call `fire_at` of the whole run and at no other. #9558: a file the
+    // stop cut is read again by the next slice, and no root ends partial|no_progress.
+    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    const auto run_with = [&](int fire_at, int& calls_made) {
+        FakeTree tree;
+        tree.files["/r/app.conf"] = leaf;
+        tree.files["/r/big.pem"] = padded_pem(1536 * 1024);
+        tree.files["/r/store.p12"] = fx::kP12ModernKey;
+        int calls = 0;
+        cd::FileLeg leg = tree.leg();
+        leg.stop = [&] { return ++calls == fire_at; };
+        const Walked walked = walk_all(scan::scan_source({"/r", 2}, leg, nullptr).read);
+        calls_made = calls;
+        return walked;
+    };
+    int clean_calls = 0;
+    const Walked clean = run_with(0, clean_calls);
+    REQUIRE(clean.items.size() >= 3);
+    REQUIRE(clean.gaps.empty());
+    REQUIRE(clean_calls > 10); // the sniff, the reads, the key derivation and the walker's checks are all positions
+    for (int n = 1; n <= clean_calls + 2; ++n) {
+        INFO("the stop fires at call " << n);
+        int calls = 0;
+        const Walked cut = run_with(n, calls);
+        CHECK(identities(cut) == identities(clean)); // each certificate once
+        CHECK(cut.gaps.empty());                      // no deadline_exceeded, no no_progress
+    }
+}
+
+namespace {
+
+/// A PKCS#12 file with one plain certificate safe and a MAC of `mac_iterations` derivation rounds (OpenSSL's own
+/// builder calls, test code only): a MAC count over the per-derivation bound reaches the file source as kdf_over_bound.
+std::string p12_with_mac_iterations(int mac_iterations) {
+    const std::string der = raw_of(corpus::kRsaLeafHex);
+    const unsigned char* in = reinterpret_cast<const unsigned char*>(der.data());
+    X509* cert = d2i_X509(nullptr, &in, static_cast<long>(der.size()));
+    REQUIRE(cert != nullptr);
+    STACK_OF(PKCS12_SAFEBAG)* bags = nullptr;
+    REQUIRE(PKCS12_add_cert(&bags, cert) != nullptr);
+    STACK_OF(PKCS7)* safes = nullptr;
+    REQUIRE(PKCS12_add_safe(&safes, bags, -1, 2048, "changeit") == 1);
+    PKCS12* p12 = PKCS12_add_safes(safes, 0);
+    REQUIRE(p12 != nullptr);
+    REQUIRE(PKCS12_set_mac(p12, "changeit", -1, nullptr, 0, mac_iterations, nullptr) == 1);
+    unsigned char* out = nullptr;
+    const int n = i2d_PKCS12(p12, &out);
+    REQUIRE(n > 0);
+    std::string bytes(reinterpret_cast<char*>(out), static_cast<std::size_t>(n));
+    OPENSSL_free(out);
+    PKCS12_free(p12);
+    sk_PKCS7_pop_free(safes, PKCS7_free);
+    sk_PKCS12_SAFEBAG_pop_free(bags, PKCS12_SAFEBAG_free);
+    X509_free(cert);
+    return bytes;
+}
+
+} // namespace
+
+TEST_CASE("scan kdf budget: a MAC over the per-derivation bound reaches the file source as partial|kdf_over_bound",
+          "[certificates_scan][kdf_budget]") {
+    FakeTree tree;
+    tree.files["/r/over.p12"] = p12_with_mac_iterations(static_cast<int>(scan::kKdfMaxIterations) + 1);
+    const Walked over = walk_all(scan::scan_source({"/r", 2}, tree.leg(), nullptr).read);
+    CHECK(over.items.empty()); // no derivation ran, so nothing was opened
+    REQUIRE(over.gaps.size() == 1);
+    CHECK(over.gaps[0].state == "partial");
+    CHECK(over.gaps[0].reason == "kdf_over_bound");
+    // the control: the same file at the bound's edge opens and delivers its certificate with no gap
+    FakeTree edge;
+    edge.files["/r/edge.p12"] = p12_with_mac_iterations(static_cast<int>(scan::kKdfMaxIterations));
+    const Walked ok = walk_all(scan::scan_source({"/r", 2}, edge.leg(), nullptr).read);
+    CHECK(ok.items.size() == 1);
+    CHECK(ok.gaps.empty());
+}
+
+TEST_CASE("scan kdf budget: several keystores whose derivations outlast the stop end the slice at the file that was cut",
+          "[certificates_scan][stop][kdf_budget]") {
+    // the budget is per file, so what bounds the derivations of a slice is the stop: it is asked before every
+    // derivation, a cut file is read again by the next slice, and the files after it are not opened
+    const auto tree_of = [] {
+        FakeTree tree;
+        for (const char* name : {"/r/a.p12", "/r/b.p12", "/r/c.p12"})
+            tree.files[name] = fx::kP12ModernKey;
+        return tree;
+    };
+    FakeTree whole = tree_of();
+    const Walked clean = walk_all(scan::scan_source({"/r", 2}, whole.leg(), nullptr).read);
+    REQUIRE(clean.items.size() >= 3);
+    REQUIRE(clean.gaps.empty());
+
+    FakeTree tree = tree_of();
+    bool stopped = false;
+    tree.mutate = [&](const std::string& path, std::size_t, std::string&) {
+        if (path == "/r/b.p12")
+            stopped = true; // the clock runs out as the second keystore is read: its derivations come after the stop
+    };
+    cd::FileLeg leg = tree.leg();
+    leg.stop = [&] { return stopped; };
+    const auto read = scan::scan_source({"/r", 2}, leg, nullptr).read;
+    std::vector<cd::Item> delivered;
+    std::string position;
+    bool cut = false;
+    for (int guard = 0; guard < 100 && !cut; ++guard) { // one slice: reads until the stop ends it
+        cd::Chunk c = read(position, 256, 1u << 24);
+        REQUIRE(c.ok);
+        CHECK(c.gaps.empty()); // never a deadline_exceeded gap, never a half-derived file
+        for (auto& item : c.items)
+            delivered.push_back(std::move(item));
+        cut = c.interrupted;
+        REQUIRE((c.finished || c.interrupted || !c.items.empty() || c.end_position != position));
+        position = c.end_position;
+    }
+    REQUIRE(cut);
+    CHECK_FALSE(tree.reads.contains("/r/c.p12")); // the keystore after the cut one is not opened in this slice
+    // the next slice has a whole clock: the rest is delivered, each certificate once
+    stopped = false;
+    tree.mutate = {};
+    const Walked rest = walk_all_from(read, position);
+    CHECK(rest.gaps.empty());
+    for (auto& item : rest.items)
+        delivered.push_back(item);
+    Walked together;
+    together.items = std::move(delivered);
+    CHECK(identities(together) == identities(clean));
+}
+
+TEST_CASE("scan stop: the third cut at one position consumes the file as deadline_exceeded and the next file is read",
+          "[certificates_scan][stop][tries]") {
+    FakeTree tree;
+    tree.files["/r/a.conf"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    tree.files["/r/b.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    bool cutting = false;
+    cd::FileLeg leg = tree.leg();
+    leg.stop = [&] { return cutting; };
+    cd::FileRoot root = scan_root("/r");
+    // the stop is true while a.conf is being decided, false for every other file and at each slice's start
+    root.admit = [&](const std::string& name) {
+        cutting = name == "a.conf";
+        return scan::candidate(name);
+    };
+    const auto read = cd::file_reader(root, leg);
+    std::string position;
+    for (int slice = 1; slice <= 2; ++slice) { // the first and the second cut are tried again
+        cutting = false;
+        const cd::Chunk c = read(position, 256, 1u << 24);
+        REQUIRE(c.ok);
+        CHECK(c.items.empty());
+        CHECK(c.gaps.empty());
+        CHECK(c.interrupted);
+        CHECK_FALSE(c.finished);
+        CHECK(c.end_position != position);
+        position = c.end_position;
+    }
+    cutting = false;
+    const cd::Chunk third = read(position, 256, 1u << 24);
+    REQUIRE(third.ok);
+    CHECK(third.items.empty());
+    CHECK_FALSE(third.interrupted);
+    REQUIRE(third.gaps.size() == 1);
+    CHECK(third.gaps[0].state == "partial");
+    CHECK(third.gaps[0].reason == "deadline_exceeded");
+    cutting = false;
+    const Walked rest = walk_all_from(read, third.end_position);
+    REQUIRE(rest.items.size() == 1); // the next file is read, and the count did not carry to it
+    CHECK(rest.items[0].occ.store_or_path == "/r/b.pem");
+    CHECK(rest.gaps.empty());
+}
+
+TEST_CASE("scan stop: a read cut by the file's own deadline is consumed at once, never tried again",
+          "[certificates_scan][stop][deadline]") {
+    FakeTree tree;
+    tree.files["/r/big.pem"] = padded_pem(1536 * 1024); // two chunk calls
+    auto clock = std::chrono::steady_clock::now();
+    cd::FileLeg leg = tree.leg();
+    leg.now = [&] { return clock; };
+    const auto inner = leg.read_chunk;
+    leg.read_chunk = [&, inner](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+        auto c = inner(path, offset, max_bytes);
+        clock += cd::kFileReadDeadline + std::chrono::seconds(1); // the file's own deadline passes after one chunk
+        return c;
+    };
+    const cd::Chunk c = cd::file_reader(scan_root("/r"), leg)("", 256, 1u << 24);
+    REQUIRE(c.ok);
+    CHECK_FALSE(c.interrupted); // the positive control of the retry: the file's own deadline is not the action's stop
+    REQUIRE_FALSE(c.gaps.empty());
+    CHECK(c.gaps[0].reason == "deadline_exceeded");
+}
+
+TEST_CASE("scan stop: a parse the stop cut is parsed whole by the next slice, and the third cut keeps what parsed",
+          "[certificates_scan][stop][parse]") {
+    FakeTree tree;
+    tree.files["/r/store.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    tree.files["/r/z.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    bool cut_parse = true;
+    int parses = 0;
+    cd::FileRoot root = root_over("/r");
+    root.parse = [&](const std::string& name, std::string& bytes) {
+        cd::ParsedFile parsed = cd::parse_cert_file(name, bytes);
+        if (name == "store.pem") {
+            ++parses;
+            if (cut_parse) // the stop cut the derivations after some certificates were parsed
+                parsed.gaps.push_back({"partial", "deadline_exceeded"});
+        }
+        return parsed;
+    };
+    const auto read = cd::file_reader(root, tree.leg());
+    const cd::Chunk first = read("", 256, 1u << 24);
+    CHECK(first.items.empty()); // what parsed in part is not delivered: the file is read again
+    CHECK(first.gaps.empty());
+    CHECK(first.interrupted);
+    // the next slice finishes the parse: the certificate is delivered once
+    cut_parse = false;
+    const Walked whole = walk_all_from(read, first.end_position);
+    CHECK(identities(whole).size() == 2);
+    CHECK(whole.gaps.empty());
+    CHECK(parses == 2);
+
+    // a parse that is cut on three tries in a row delivers what parsed, with the gap, and moves on
+    cut_parse = true;
+    parses = 0;
+    std::string position;
+    cd::Chunk last;
+    for (int slice = 0; slice < 3; ++slice) {
+        last = read(position, 256, 1u << 24);
+        position = last.end_position;
+    }
+    CHECK(parses == 3);
+    CHECK_FALSE(last.interrupted);
+    CHECK(last.items.size() == 1);
+    REQUIRE(last.gaps.size() == 1);
+    CHECK(last.gaps[0].reason == "deadline_exceeded");
+}
+
+TEST_CASE("scan unanswered: a read the reader never answered is a gap for that file, and the next file is read",
+          "[certificates_scan][unanswered]") {
+    FakeTree tree;
+    tree.files["/r/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    tree.files["/r/b.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    tree.unanswered.insert("/r/a.pem");
+    const Walked walked = walk_all(cd::file_reader(root_over("/r"), tree.leg()));
+    REQUIRE(walked.items.size() == 1);
+    CHECK(walked.items[0].occ.store_or_path == "/r/b.pem");
+    REQUIRE(walked.gaps.size() == 1);
+    CHECK(walked.gaps[0].state == "partial");
+    CHECK(walked.gaps[0].reason == "unreadable_file"); // never a clean miss, and the root is never complete
+}
+
+TEST_CASE("scan stop: a sniff that is stopped is read again, and nothing was read when the cut came first",
+          "[certificates_scan][stop][sniff]") {
     FakeTree tree;
     tree.files["/r/app.conf"] = pem_of(raw_of(corpus::kRsaLeafHex));
     cd::FileLeg leg = tree.leg();
@@ -588,9 +854,8 @@ TEST_CASE("scan stop: a sniff that is stopped answers deadline_exceeded for that
     const cd::Chunk c = cd::file_reader(root, leg)("", 256, 1u << 24);
     REQUIRE(c.ok);
     CHECK(c.items.empty());
-    REQUIRE_FALSE(c.gaps.empty());
-    CHECK(c.gaps[0].state == "partial");
-    CHECK(c.gaps[0].reason == "deadline_exceeded");
+    CHECK(c.gaps.empty());
+    CHECK(c.interrupted);
     CHECK(tree.reads.empty()); // nothing was read: the cut came first
 }
 
@@ -1063,6 +1328,36 @@ TEST_CASE("scan parser: the file buffer is zero after the parse, and after a thr
                     std::runtime_error);
     CHECK(thrown.size() == text.size());
     CHECK(all_zero(thrown));
+}
+
+TEST_CASE("scan wipe: the object guard zeroes its bytes on a normal exit, on a continue and on a throw", "[certificates_scan][wipe]") {
+    // the driver declares one WipeBytesOnExit per object (run_slice): the guard is the whole contract of that exit, and
+    // the buffers it wipes are the item's own (a test cannot read a driver local after the driver returns)
+    const auto all_zero = [](const std::vector<unsigned char>& v) {
+        return std::ranges::all_of(v, [](unsigned char c) { return c == 0; });
+    };
+    const std::vector<unsigned char> filled(48, 0x5A);
+    std::vector<unsigned char> control = filled; // no guard: the bytes stay
+    std::vector<unsigned char> normal = filled;
+    {
+        const cd::WipeBytesOnExit guard{normal};
+    }
+    std::vector<unsigned char> skipped = filled;
+    for (int i = 0; i < 1; ++i) { // an object that is not a certificate leaves the loop body by `continue`
+        const cd::WipeBytesOnExit guard{skipped};
+        continue;
+    }
+    std::vector<unsigned char> thrown = filled;
+    try {
+        const cd::WipeBytesOnExit guard{thrown};
+        throw std::runtime_error("x");
+    } catch (const std::runtime_error&) {
+    }
+    CHECK_FALSE(all_zero(control));
+    for (const auto* buffer : {&normal, &skipped, &thrown}) {
+        CHECK(buffer->size() == filled.size()); // wiped in place, never released
+        CHECK(all_zero(*buffer));
+    }
 }
 
 TEST_CASE("scan keys: every property key a scan reader sets is a filter key and a typo is unknown_key",
@@ -1567,6 +1862,560 @@ TEST_CASE("scan roots: the per-user profiles row is one definition, in the close
     CHECK(chunk.failure.state == "not_attempted");
     CHECK(chunk.failure.reason == "user_dir_unmeasured");
     CHECK(cd::known_reason(chunk.failure.reason));
+}
+
+// ---- paging: off for every root but the disk walk's (#9609) ----
+
+namespace {
+
+constexpr std::size_t kOverCap = 50'001; // one entry over WalkLimits::max_dir_entries
+
+/// A directory of 50,000 plain files and one certificate that sorts last, so a whole listing is over the cap and the
+/// certificate is on the second page. Built straight into the tree: adding the entries one by one is quadratic.
+struct BigDir {
+    yuzu::shared::fs_walk::fixture::MemTree mem;
+    FakeTree tree;
+    BigDir() {
+        auto& entries = mem.dirs["/r/d"];
+        for (std::size_t i = 0; i + 1 < kOverCap; ++i) {
+            char name[24];
+            std::snprintf(name, sizeof name, "f%05zu.dat", i);
+            entries.push_back({name, cd::fsw::DirEntry::Type::file});
+        }
+        entries.push_back({"zzz.pem", cd::fsw::DirEntry::Type::file});
+        mem.dirs["/r"] = {{"d", cd::fsw::DirEntry::Type::dir}};
+        tree.files["/r/d/zzz.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    }
+    /// `with_identity`: the pages report their directory's device and file id, which paging needs to resume.
+    [[nodiscard]] cd::FileLeg leg(bool with_identity) {
+        cd::FileLeg l = tree.leg();
+        l.fs = mem.ops();
+        if (with_identity) {
+            const auto inner = l.fs.list_page;
+            l.fs.list_page = [inner](const std::string& d, const cd::fsw::ListFloor& floor, std::size_t cap,
+                                     const std::function<bool()>& stop) {
+                auto r = inner(d, floor, cap, stop);
+                r.dev = 1;
+                r.file_id = 2;
+                return r;
+            };
+        }
+        l.now = [this] { return mem.clock; }; // one clock: the walker's deadline is set and checked on the tree's own
+        return l;
+    }
+};
+
+cd::FileRoot pem_only_root(bool paged) {
+    cd::FileRoot r = root_over("/r", [](const std::string& name) { return name.ends_with(".pem") ? cd::Admit::read : cd::Admit::skip; });
+    r.depth = 2;
+    r.paged_dirs = paged;
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("scan paging: a scan root over a 50,001-entry directory is walk_budget and never pages (#9609)",
+          "[certificates_scan][paging]") {
+    BigDir big;
+    const Walked walked = walk_all(cd::file_reader(scan_root("/r"), big.leg(true))); // list_page is offered
+    CHECK(walked.items.empty());
+    REQUIRE_FALSE(walked.gaps.empty());
+    CHECK(walked.gaps[0].state == "partial");
+    CHECK(walked.gaps[0].reason == "walk_budget");
+    CHECK(big.mem.page_calls.empty()); // the root does not set paged_dirs, so no page is read
+    // the same walk through the scan source of the plugin
+    BigDir again;
+    const Walked scanned = walk_all(scan::scan_source({"/r", 3}, again.leg(true), nullptr).read);
+    CHECK(scanned.items.empty());
+    CHECK(again.mem.page_calls.empty());
+}
+
+TEST_CASE("scan paging: with FileRoot.paged_dirs the certificate at the far end of an over-cap directory is found",
+          "[certificates_scan][paging]") {
+    BigDir big;
+    const Walked walked = walk_all(cd::file_reader(pem_only_root(true), big.leg(true)));
+    REQUIRE(walked.items.size() == 1);
+    CHECK(walked.items[0].occ.store_or_path == "/r/d/zzz.pem");
+    CHECK(walked.gaps.empty());
+    CHECK(big.mem.page_calls.size() >= 2); // the directory was read in pages
+
+    // pages that report no file id cannot be resumed: the directory is walk_budget, never paged
+    BigDir no_id;
+    const Walked blind = walk_all(cd::file_reader(pem_only_root(true), no_id.leg(false)));
+    CHECK(blind.items.empty());
+    REQUIRE_FALSE(blind.gaps.empty());
+    CHECK(blind.gaps[0].reason == "walk_budget");
+}
+
+// ---- the stall rule: a listing that cannot finish is tried three times, then skipped ----
+
+namespace {
+
+/// A tree whose page reads the test can cut, as a deadline or a row cap cuts a page it is still reading, over the
+/// walker's own fixture. The pages report one directory identity unless `fresh_ids` is set.
+struct StallRig {
+    yuzu::shared::fs_walk::fixture::MemTree mem;
+    FakeTree tree;
+    std::function<bool(const std::string& dir)> cut; ///< true: this page read is cut
+    std::function<bool(const std::string& dir)> throws; ///< true: this page read throws (what() holds a path and a subject)
+    std::set<std::string> denied;                    ///< directories whose page read is refused
+    bool fresh_ids = false;
+    std::uint64_t ids = 10;
+
+    [[nodiscard]] cd::FileLeg leg() {
+        cd::FileLeg l = tree.leg();
+        l.fs = mem.ops();
+        const auto inner = l.fs.list_page;
+        l.fs.list_page = [this, inner](const std::string& d, const cd::fsw::ListFloor& floor, std::size_t cap,
+                                       const std::function<bool()>& stop) {
+            if (cut && cut(d))
+                return cd::fsw::interrupted_page();
+            if (throws && throws(d))
+                throw std::runtime_error("/home/alice/secret-store CN=Alice Example");
+            if (denied.contains(d)) {
+                cd::fsw::ListResult refused;
+                refused.error = true;
+                refused.cause = cd::fsw::ListError::permission_denied;
+                return refused;
+            }
+            auto r = inner(d, floor, cap, stop);
+            r.dev = 1;
+            r.file_id = fresh_ids ? ++ids : 2;
+            return r;
+        };
+        l.now = [this] { return mem.clock; };
+        return l;
+    }
+};
+
+std::uint32_t tries_of(const cd::Chunk& c) {
+    const auto pos = cd::detail::decode_file_pos(c.end_position);
+    REQUIRE(pos.has_value());
+    return pos->tries;
+}
+
+std::size_t depth_of(const cd::Chunk& c) {
+    return cd::detail::decode_file_pos(c.end_position)->pos.dirs.size();
+}
+
+bool has_gap(const cd::Chunk& c, std::string_view reason) {
+    return std::ranges::any_of(c.gaps, [&](const cd::SourceStatus& g) { return g.reason == reason; });
+}
+
+} // namespace
+
+TEST_CASE("scan stall: a cut in the root's first page counts one try, then two, and the third ends the unit",
+          "[certificates_scan][stall]") {
+    StallRig rig;
+    rig.mem.add_file("/r/b/c.pem", "");
+    rig.tree.files["/r/b/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    int cuts_left = 1000;
+    rig.cut = [&](const std::string&) { return cuts_left-- > 0; };
+    const auto read = cd::file_reader(pem_only_root(true), rig.leg());
+
+    const cd::Chunk one = read("", 256, 1u << 24);
+    REQUIRE(one.ok);
+    CHECK_FALSE(one.finished);
+    CHECK(one.gaps.empty());
+    CHECK(tries_of(one) == 1);
+    const cd::Chunk two = read(one.end_position, 256, 1u << 24);
+    CHECK(tries_of(two) == 2);
+    CHECK(two.gaps.empty());
+    const cd::Chunk three = read(two.end_position, 256, 1u << 24);
+    CHECK(three.finished); // nothing was entered: the root's own listing ends the source
+    CHECK(has_gap(three, "no_progress"));
+    CHECK(three.items.empty());
+
+    // the control: a listing that finishes on the third read is not skipped, and the certificate is found
+    StallRig fine;
+    fine.mem.add_file("/r/b/c.pem", "");
+    fine.tree.files = rig.tree.files;
+    int fine_cuts = 2;
+    fine.cut = [&](const std::string&) { return fine_cuts-- > 0; };
+    const Walked walked = walk_all(cd::file_reader(pem_only_root(true), fine.leg()));
+    CHECK(walked.items.size() == 1);
+    CHECK(walked.gaps.empty());
+}
+
+TEST_CASE("scan stall: a cut in a freshly entered child is an advance, a try only from the next read, and the child is then skipped",
+          "[certificates_scan][stall]") {
+    StallRig rig;
+    rig.mem.add_file("/r/a/x.dat", "");
+    rig.mem.add_file("/r/b/c.pem", "");
+    rig.tree.files["/r/b/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    rig.cut = [](const std::string& dir) { return dir == "/r/a"; }; // /r/a never lists in time
+    const auto read = cd::file_reader(pem_only_root(true), rig.leg());
+
+    const cd::Chunk entered = read("", 256, 1u << 24);
+    REQUIRE(entered.ok);
+    CHECK(depth_of(entered) == 1); // the walk entered /r/a before its page was cut: an advance
+    CHECK(tries_of(entered) == 0);
+    CHECK(entered.gaps.empty());
+    const cd::Chunk one = read(entered.end_position, 256, 1u << 24);
+    CHECK(tries_of(one) == 1);
+    const cd::Chunk two = read(one.end_position, 256, 1u << 24);
+    CHECK(tries_of(two) == 2);
+    const cd::Chunk skipped = read(two.end_position, 256, 1u << 24);
+    CHECK_FALSE(skipped.finished); // the directory is given up, the unit goes on
+    CHECK(has_gap(skipped, "no_progress"));
+    CHECK(depth_of(skipped) == 0);
+    CHECK(tries_of(skipped) == 0); // the count starts over
+    // the sibling is walked: its certificate is delivered
+    const Walked rest = walk_all_from(read, skipped.end_position);
+    REQUIRE(rest.items.size() == 1);
+    CHECK(rest.items[0].occ.store_or_path == "/r/b/c.pem");
+
+    // the control: a listing that finishes on its second try is not skipped
+    StallRig fine;
+    fine.mem.add_file("/r/a/x.dat", "");
+    fine.mem.add_file("/r/b/c.pem", "");
+    fine.tree.files = rig.tree.files;
+    int cuts = 2;
+    fine.cut = [&](const std::string& dir) { return dir == "/r/a" && cuts-- > 0; };
+    const Walked walked = walk_all(cd::file_reader(pem_only_root(true), fine.leg()));
+    CHECK(walked.items.size() == 1);
+    CHECK(walked.gaps.empty());
+}
+
+TEST_CASE("scan stall: a directory replaced on every page restarts and never counts",
+          "[certificates_scan][stall]") {
+    StallRig rig;
+    auto& entries = rig.mem.dirs["/r/d"];
+    for (std::size_t i = 0; i < kOverCap; ++i) {
+        char name[24];
+        std::snprintf(name, sizeof name, "f%05zu.dat", i);
+        entries.push_back({name, cd::fsw::DirEntry::Type::file});
+    }
+    rig.mem.dirs["/r"] = {{"d", cd::fsw::DirEntry::Type::dir}};
+    rig.fresh_ids = true;                                  // every page names another directory
+    rig.mem.list_step = std::chrono::milliseconds(7000);   // a page costs a third of the walker's list deadline
+    const auto read = cd::file_reader(pem_only_root(true), rig.leg());
+    std::string position;
+    for (int slice = 0; slice < 3; ++slice) {
+        const cd::Chunk c = read(position, 256, 1u << 24);
+        REQUIRE(c.ok);
+        CHECK(c.restarted); // the replaced directory is listed again from its start: the read advanced
+        CHECK_FALSE(has_gap(c, "no_progress"));
+        CHECK(tries_of(c) == 0);
+        position = c.end_position;
+    }
+}
+
+// ---- links and over-long paths are reported, never silent ----
+
+TEST_CASE("scan links: with links_are_gaps a skipped link is partial|reparse_point_not_read, without it nothing is said",
+          "[certificates_scan][gaps]") {
+    const auto walk = [](bool links_are_gaps) {
+        StallRig rig;
+        rig.mem.add_link("/r/l");
+        rig.mem.add_file("/r/z.pem", "");
+        rig.tree.files["/r/z.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+        cd::FileRoot root = pem_only_root(false);
+        root.links_are_gaps = links_are_gaps;
+        return walk_all(cd::file_reader(root, rig.leg()));
+    };
+    const Walked on = walk(true);
+    CHECK(on.items.size() == 1);
+    REQUIRE(on.gaps.size() == 1);
+    CHECK(on.gaps[0].state == "partial");
+    CHECK(on.gaps[0].reason == "reparse_point_not_read");
+    const Walked off = walk(false); // the control
+    CHECK(off.items.size() == 1);
+    CHECK(off.gaps.empty());
+    CHECK(cd::known_reason("reparse_point_not_read"));
+}
+
+TEST_CASE("scan names: a path of 4,096 bytes is read whole and one of 4,097 is partial|name_too_long with no row",
+          "[certificates_scan][gaps]") {
+    // "/r" and 19 directories of 200 bytes put the file's directory at 3,821 bytes
+    const auto walk_with_name = [](std::size_t name_length) {
+        FakeTree tree;
+        std::string dir = "/r";
+        for (int i = 0; i < 19; ++i)
+            dir += "/" + std::string(200, 'd');
+        const std::string path = dir + "/" + std::string(name_length - 4, 'f') + ".pem";
+        tree.files[path] = pem_of(raw_of(corpus::kRsaLeafHex));
+        cd::FileRoot root = root_over("/r");
+        root.depth = 30;
+        return std::pair{walk_all(cd::file_reader(root, tree.leg())), path.size()};
+    };
+    const auto [whole, whole_size] = walk_with_name(274);
+    REQUIRE(whole_size == 4096);
+    REQUIRE(whole.items.size() == 1);
+    CHECK(whole.items[0].occ.store_or_path.size() == 4096);
+    CHECK(whole.gaps.empty());
+    const auto [long_one, long_size] = walk_with_name(275);
+    REQUIRE(long_size == 4097);
+    CHECK(long_one.items.empty());
+    REQUIRE(long_one.gaps.size() == 1);
+    CHECK(long_one.gaps[0].state == "partial");
+    CHECK(long_one.gaps[0].reason == "name_too_long");
+}
+
+TEST_CASE("scan gaps: a link, a stall skip and a permission gap in one unit are three gaps on one row with one reason",
+          "[certificates_scan][gaps]") {
+    StallRig rig;
+    rig.mem.add_link("/r/l");
+    rig.mem.add_dir("/r/p");
+    rig.mem.add_dir("/r/s");
+    rig.mem.add_file("/r/z.pem", "");
+    rig.tree.files["/r/z.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    rig.denied.insert("/r/p");
+    rig.cut = [](const std::string& dir) { return dir == "/r/s"; };
+    cd::FileRoot root = pem_only_root(true);
+    root.links_are_gaps = true;
+
+    const Walked walked = walk_all(cd::file_reader(root, rig.leg()));
+    CHECK(walked.items.size() == 1); // the certificate after the three gaps is read
+    std::vector<std::string> reasons;
+    for (const auto& g : walked.gaps)
+        reasons.push_back(g.reason);
+    std::ranges::sort(reasons);
+    CHECK(reasons == std::vector<std::string>{"no_progress", "permission_denied", "reparse_point_not_read"});
+
+    // through the driver: one coverage row, partial, carrying the first reason only
+    std::vector<cd::Source> plan(1);
+    plan[0].id = "walk:/r";
+    plan[0].kind = "file";
+    plan[0].read = cd::file_reader(root, rig.leg());
+    const cd::Request req = request_with({}, cd::kScanSourceKinds);
+    const Slice slice = run_slice_rows(std::move(plan), req);
+    std::size_t coverage_rows = 0;
+    for (const auto& row : slice.rows)
+        if (row.starts_with("coverage|")) {
+            ++coverage_rows;
+            CHECK(row.starts_with("coverage|walk:/r|file|partial|"));
+        }
+    CHECK(coverage_rows == 1);
+    CHECK(slice.trailer.find("coverage=partial") != std::string::npos);
+}
+
+// ---- what a throw leaves in a row or a log line ----
+
+namespace {
+
+/// Captures spdlog output for one case and restores the default logger.
+class LogCapture {
+public:
+    LogCapture() : saved_(spdlog::default_logger()) {
+        auto logger = std::make_shared<spdlog::logger>("certificates_capture", std::make_shared<spdlog::sinks::ostream_sink_mt>(stream_));
+        logger->set_level(spdlog::level::trace);
+        logger->set_pattern("%v");
+        spdlog::set_default_logger(logger);
+    }
+    ~LogCapture() { spdlog::set_default_logger(saved_); }
+    LogCapture(const LogCapture&) = delete;
+    LogCapture& operator=(const LogCapture&) = delete;
+    [[nodiscard]] std::string text() const { return stream_.str(); }
+
+private:
+    std::ostringstream stream_;
+    std::shared_ptr<spdlog::logger> saved_;
+};
+
+} // namespace
+
+TEST_CASE("scan log: an exception whose what() holds a path and a subject reaches neither a row nor a log line",
+          "[certificates_scan][log]") {
+    const std::string secret = "/home/alice/secret-store CN=Alice Example";
+    FakeTree tree;
+    tree.files["/r/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    tree.files["/r/b.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    cd::FileRoot root = root_over("/r");
+    root.parse = [&](const std::string& name, std::string& bytes) -> cd::ParsedFile {
+        if (name == "a.pem")
+            throw std::runtime_error(secret);
+        return cd::parse_cert_file(name, bytes);
+    };
+    LogCapture log;
+    std::vector<cd::Source> plan(1);
+    plan[0].id = "walk:/r";
+    plan[0].kind = "file";
+    plan[0].read = cd::file_reader(root, tree.leg());
+    const Slice slice = run_slice_rows(std::move(plan), request_with({}, cd::kScanSourceKinds));
+    for (const auto& row : slice.rows) {
+        CHECK(row.find("secret-store") == std::string::npos);
+        CHECK(row.find("Alice Example") == std::string::npos);
+    }
+    const std::string logged = log.text();
+    CHECK(logged.find("secret-store") == std::string::npos);
+    CHECK(logged.find("Alice Example") == std::string::npos);
+    // the control: the fixed line is logged, once, and the file after the throwing one is read
+    CHECK(logged.find("a file's read or parse ended with an exception") != std::string::npos);
+    CHECK(logged.find("a file's read or parse ended with an exception") == logged.rfind("a file's read or parse ended with an exception"));
+    CHECK(any_row_has(slice, "b.pem"));
+}
+
+// ---- a listing that throws is that directory's gap, never a try ----
+
+namespace {
+
+/// Every slice of a walk, each cursor read in turn: what it delivered and the highest try count a cursor held.
+struct TriedWalk {
+    Walked walked;
+    std::uint32_t tries = 0;
+};
+
+TriedWalk walk_counting_tries(const cd::ReadFn& read) {
+    TriedWalk out;
+    std::string position;
+    for (int guard = 0; guard < 100; ++guard) {
+        cd::Chunk c = read(position, 256, 1u << 24);
+        REQUIRE(c.ok);
+        for (auto& g : c.gaps)
+            out.walked.gaps.push_back(g);
+        for (auto& i : c.items)
+            out.walked.items.push_back(std::move(i));
+        if (c.finished)
+            return out;
+        out.tries = std::max(out.tries, tries_of(c));
+        position = c.end_position;
+    }
+    FAIL("the walk did not finish");
+    return out;
+}
+
+/// What a listing that threw leaves: one unreadable_directory gap, no try, the fixed line logged once and no what() text.
+void expect_listing_gap(const TriedWalk& w, const LogCapture& log, std::size_t items) {
+    CHECK(w.tries == 0);
+    CHECK(w.walked.items.size() == items);
+    REQUIRE(w.walked.gaps.size() == 1);
+    CHECK(w.walked.gaps[0].state == "partial");
+    CHECK(w.walked.gaps[0].reason == "unreadable_directory");
+    const std::string logged = log.text();
+    const std::string line = "a directory listing ended with an exception";
+    CHECK(logged.find(line) != std::string::npos);
+    CHECK(logged.find(line) == logged.rfind(line));
+    CHECK(logged.find("secret-store") == std::string::npos); // fixed text: what() reaches no log line
+    CHECK(logged.find("Alice Example") == std::string::npos);
+}
+
+} // namespace
+
+TEST_CASE("scan throw: a listing that throws is that directory's gap wherever the walk stands, and what follows it is read",
+          "[certificates_scan][stall][throw]") {
+    SECTION("the thrower first, from an empty cursor") {
+        StallRig rig;
+        rig.mem.add_file("/r/a/x.dat", "");
+        rig.mem.add_file("/r/b/c.pem", "");
+        rig.tree.files["/r/b/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+        rig.throws = [](const std::string& dir) { return dir == "/r/a"; };
+        LogCapture log;
+        const TriedWalk w = walk_counting_tries(cd::file_reader(pem_only_root(true), rig.leg()));
+        expect_listing_gap(w, log, 1);
+        CHECK(w.walked.items[0].occ.store_or_path == "/r/b/c.pem");
+
+        // through the driver: the unit is partial with the reason, and no row holds the exception text
+        std::vector<cd::Source> plan(1);
+        plan[0].id = "walk:/r";
+        plan[0].kind = "file";
+        plan[0].read = cd::file_reader(pem_only_root(true), rig.leg());
+        const Slice slice = run_slice_rows(std::move(plan), request_with({}, cd::kScanSourceKinds));
+        for (const auto& row : slice.rows) {
+            CHECK(row.find("secret-store") == std::string::npos);
+            CHECK(row.find("Alice Example") == std::string::npos);
+        }
+        CHECK(any_row_has(slice, "coverage|walk:/r|file|partial|unreadable_directory"));
+    }
+    SECTION("the thrower after a clean sibling") {
+        StallRig rig;
+        rig.mem.add_file("/r/a/x.dat", "");
+        rig.mem.add_file("/r/b/y.dat", "");
+        rig.mem.add_file("/r/c/c.pem", "");
+        rig.tree.files["/r/c/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+        rig.throws = [](const std::string& dir) { return dir == "/r/b"; };
+        LogCapture log;
+        const TriedWalk w = walk_counting_tries(cd::file_reader(pem_only_root(true), rig.leg()));
+        expect_listing_gap(w, log, 1);
+        CHECK(w.walked.items[0].occ.store_or_path == "/r/c/c.pem");
+    }
+    SECTION("the root's own listing") {
+        StallRig rig;
+        rig.mem.add_file("/r/b/c.pem", "");
+        rig.throws = [](const std::string& dir) { return dir == "/r"; };
+        LogCapture log;
+        const TriedWalk w = walk_counting_tries(cd::file_reader(pem_only_root(true), rig.leg()));
+        expect_listing_gap(w, log, 0); // the root cannot be listed: the unit ends with its one gap
+    }
+    SECTION("a listing that is not paged") {
+        FakeTree tree;
+        tree.files["/r/a/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+        tree.files["/r/b/b.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+        cd::FileLeg leg = tree.leg();
+        const auto inner = leg.fs.list;
+        leg.fs.list = [inner](const std::string& dir, std::size_t cap) {
+            if (dir == "/r/a")
+                throw std::runtime_error("/home/alice/secret-store CN=Alice Example");
+            return inner(dir, cap);
+        };
+        LogCapture log;
+        const TriedWalk w = walk_counting_tries(cd::file_reader(pem_only_root(false), leg));
+        expect_listing_gap(w, log, 1);
+        CHECK(w.walked.items[0].occ.store_or_path == "/r/b/b.pem");
+    }
+}
+
+TEST_CASE("scan throw: a listing that throws once is that directory's gap with no second try, and a root check that throws is a failed unit",
+          "[certificates_scan][stall][throw]") {
+    const auto tree_of = [](StallRig& rig) {
+        for (const char* path : {"/r/a/a.pem", "/r/b/b.pem", "/r/c/c.pem"}) {
+            rig.mem.add_file(path, "");
+            rig.tree.files[path] = pem_of(raw_of(corpus::kRsaLeafHex));
+        }
+    };
+    StallRig once;
+    tree_of(once);
+    int throws_left = 1;
+    once.throws = [&](const std::string& dir) { return dir == "/r/b" && throws_left-- > 0; };
+    LogCapture once_log;
+    const TriedWalk w = walk_counting_tries(cd::file_reader(pem_only_root(true), once.leg()));
+    expect_listing_gap(w, once_log, 2); // /r/b is not listed again: its certificate is not read, its siblings are
+
+    StallRig calm; // the control: the same tree with no throw delivers all three and says nothing
+    tree_of(calm);
+    const TriedWalk control = walk_counting_tries(cd::file_reader(pem_only_root(true), calm.leg()));
+    CHECK(control.walked.items.size() == 3);
+    CHECK(control.walked.gaps.empty());
+
+    StallRig root;
+    cd::FileLeg leg = root.leg();
+    LogCapture log;
+    leg.root_state = [](const std::string&) -> cd::fsw::RootState { throw std::runtime_error("/home/alice/secret-store"); };
+    const cd::Chunk c = cd::file_reader(pem_only_root(true), leg)("", 256, 1u << 24);
+    CHECK_FALSE(c.ok);
+    CHECK(c.failure.state == "inaccessible");
+    CHECK(c.failure.reason == "read_failed");
+    CHECK(log.text().find("secret-store") == std::string::npos);
+    CHECK(log.text().find("a root check ended with an exception") != std::string::npos);
+}
+
+TEST_CASE("scan throw: a stop hook that throws is a try at the position the read started from, and the third ends the root",
+          "[certificates_scan][stall][throw]") {
+    StallRig rig;
+    rig.mem.add_file("/r/b/c.pem", "");
+    rig.tree.files["/r/b/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    cd::FileLeg leg = rig.leg();
+    leg.stop = []() -> bool { throw std::runtime_error("/home/alice/secret-store CN=Alice Example"); };
+    const auto read = cd::file_reader(pem_only_root(true), leg);
+    LogCapture log;
+
+    const cd::Chunk one = read("", 256, 1u << 24);
+    REQUIRE(one.ok); // never a failed slice with the cursor it was given
+    CHECK_FALSE(one.finished);
+    CHECK(tries_of(one) == 1);
+    CHECK(one.gaps.empty());
+    const cd::Chunk two = read(one.end_position, 256, 1u << 24);
+    REQUIRE(two.ok);
+    CHECK(tries_of(two) == 2);
+    const cd::Chunk three = read(two.end_position, 256, 1u << 24);
+    REQUIRE(three.ok);
+    CHECK(three.finished); // nothing was entered: the root's own listing ends the source
+    CHECK(has_gap(three, "no_progress"));
+    CHECK(three.items.empty());
+    const std::string logged = log.text();
+    CHECK(logged.find("a walk ended with an exception outside a listing") != std::string::npos);
+    CHECK(logged.find("secret-store") == std::string::npos);
+    CHECK(logged.find("Alice Example") == std::string::npos);
 }
 
 // ---- SSH public keys, OpenPGP public keyrings and GnuPG keyboxes ----
@@ -2281,8 +3130,8 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
     REQUIRE_FALSE(positions.empty());
     // the control for the decoded names: a position names a file of the root, so the names are what a leak would sit in
     CHECK(std::ranges::any_of(names, [&](const std::string& name) { return tree.files.contains("/r/" + name); }));
-    CHECK(logged.find("a file's read or parse threw") != std::string::npos);
-    CHECK(logged.find(kStopMarker) != std::string::npos); // the exception text reaches the log: why no throw may carry the password
+    CHECK(logged.find("a file's read or parse ended with an exception") != std::string::npos);
+    CHECK(logged.find(kStopMarker) == std::string::npos); // a fixed line: what() can carry a path or a certificate subject
     // the password, its UTF-16BE bytes and its hex are in no row, no cursor position (as sealed or decoded) and no log line
     for (const std::string& form : password_forms(op::kPassword)) {
         INFO("form of length " << form.size());
@@ -2296,7 +3145,7 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
     }
 }
 
-TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs the exception text and never the password",
+TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs a fixed line, never the exception text or the password",
           "[certificates_scan][nondisclosure][passwords]") {
     FakeTree tree;
     tree.files["/r/a_open.p12"] = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
@@ -2330,14 +3179,15 @@ TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs the exce
         [&] { ++statuses; }, "scan");
     log.stop();
     const std::string logged = log.text();
-    // positive controls, all required: the recovery ran, the secret was live and used, the capture is live and the
-    // exception text does reach the log
+    // positive controls, all required: the recovery ran, the secret was live and used, and the capture is live (the
+    // fixed line is in it); the exception text is not, since what() can carry a path or a certificate subject
     CHECK(code == 1);
     REQUIRE(recovery.size() == 1);
     CHECK(recovery[0].starts_with("discover|internal_error|action_failed|"));
     CHECK(statuses == 1);
     CHECK(any_row_has(Slice{rows, {}, 0}, "operator_password"));
-    CHECK(logged.find(std::string("ended with an escaping exception (internal_error): ") + kMarker) != std::string::npos);
+    CHECK(logged.find("certificates: scan ended with an escaping exception (internal_error)") != std::string::npos);
+    CHECK(logged.find(kMarker) == std::string::npos);
     // the password, its UTF-16BE bytes and its hex are in no emitted row, not in the recovery trailer, not in the log
     for (const std::string& form : password_forms(op::kPassword)) {
         INFO("form of length " << form.size());
@@ -3102,13 +3952,14 @@ TEST_CASE("scan rotation: a position carries a stamp and a count together, or ne
     CHECK(back->skip == 1);
     CHECK(back->stamp == part.stamp);
     const std::string token = whole.substr(0, whole.find('|'));
-    const std::string stamp = whole.substr(token.size() + 3, whole.rfind('|') - token.size() - 3);
-    CHECK(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4").has_value()); // the control: the spelling is right
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp).has_value());       // a stamp and no count
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1||4").has_value());              // a count and no stamp
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|x").has_value()); // a count that is no number
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|-1").has_value());
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|").has_value());
+    const std::string stamp = cd::detail::stamp_text(*part.stamp);
+    CHECK(whole == token + "|1|" + stamp + "|4|0"); // the fields: token, skip, stamp, count, tries
+    CHECK(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4|0").has_value()); // the control: the spelling is right
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "||0").has_value());   // a stamp and no count
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1||4|0").has_value());               // a count and no stamp
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|x|0").has_value());  // a count that is no number
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|-1|0").has_value());
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4").has_value());    // no tries field
 }
 
 // ---- the reference a scan names ----

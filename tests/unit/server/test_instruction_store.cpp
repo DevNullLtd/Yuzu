@@ -289,6 +289,55 @@ TEST_CASE("InstructionStore: the guardian. definition-id namespace is reserved w
     }
 }
 
+TEST_CASE("InstructionStore: the file_search_job. definition-id namespace is reserved with its own message",
+          "[instruction_store][security][pg]") {
+    // File search job approvals are minted under `file_search_job.<...>`; the prefix is refused at
+    // the authoring chokepoint like `mcp.` and `guardian.`, with its own denial token.
+    YUZU_REQUIRE_PG_DB_TPL(db, instruction_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    InstructionStore store{pool};
+    REQUIRE(store.is_open());
+
+    InstructionDefinition def;
+    def.name = "File Search Job Namespace Probe";
+    def.type = "question";
+    def.plugin = "test";
+    def.action = "test";
+    def.version = "1.0";
+
+    SECTION("a file_search_job.-prefixed id is rejected with its own token") {
+        def.id = "file_search_job.create";
+        auto result = store.create_definition(def);
+        REQUIRE(!result.has_value());
+        CHECK(result.error() == std::string(yuzu::server::kReservedFileSearchJobDefinitionIdError));
+        CHECK(result.error() != std::string(yuzu::server::kReservedDefinitionIdError));
+        CHECK(result.error() != std::string(yuzu::server::kReservedGuardianDefinitionIdError));
+    }
+    SECTION("the bare prefix with nothing after the dot is rejected too") {
+        def.id = "file_search_job.";
+        auto result = store.create_definition(def);
+        REQUIRE(!result.has_value());
+        CHECK(result.error() == std::string(yuzu::server::kReservedFileSearchJobDefinitionIdError));
+    }
+    SECTION("an import of an envelope under the prefix is rejected with the same token") {
+        // Import reaches the same chokepoint (validate_and_prepare) as create.
+        store.set_require_signed_definitions(false);
+        const std::string envelope =
+            R"({"id":"file_search_job.create","name":"File Search Job Import Probe","type":"question",)"
+            R"("plugin":"os_info","action":"os_name","version":"1.0"})";
+        const auto result = store.import_definition_json(envelope);
+        REQUIRE(!result.has_value());
+        CHECK(result.error() == std::string(yuzu::server::kReservedFileSearchJobDefinitionIdError));
+    }
+    SECTION("no dot boundary, other case or non-leading: not reserved") {
+        for (const char* id : {"file_search_jobx.thing", "File_search_job.x", "my.file_search_job.x"}) {
+            def.id = id;
+            INFO(id);
+            CHECK(store.create_definition(def).has_value());
+        }
+    }
+}
+
 TEST_CASE("InstructionStore: NUL in yaml_source is rejected at the store chokepoint",
           "[instruction_store][pg]") {
     // libpq's text-format binding is C-string-based, so a NUL-bearing source would silently

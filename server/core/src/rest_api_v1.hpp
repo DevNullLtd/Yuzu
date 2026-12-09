@@ -936,7 +936,8 @@ public:
 
     /// True while the server is draining or stopping (`ServerImpl::draining_` or
     /// `stop_requested_`, the same predicate MCP's `set_draining_fn` reads). The per-device live
-    /// read and the quarantine release-confirm wait refuse a NEW wait while it holds: a live read
+    /// read, the quarantine release-confirm wait and the two DEX reads (perf-live, procperf-live)
+    /// refuse a NEW wait while it holds: a live read
     /// holds an HTTP worker for up to the poll budget, and the shutdown drain waits only for the
     /// reads it counted. Unset (tests, a deployment with no drain) = never draining. MUST be
     /// called BEFORE `register_routes()` (captured by value).

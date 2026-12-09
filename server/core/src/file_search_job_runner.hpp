@@ -5,7 +5,9 @@
 /// comes into being; `tick` collects stored answers, moves each job on and
 /// dispatches the next slices. The server owns the thread that calls `tick`
 /// (leader only) and joins it before the stores. The rules are in
-/// file_search_job_rules.hpp and the state is in FileSearchJobStore.
+/// file_search_job_rules.hpp and the state is in FileSearchJobStore. The surface that calls
+/// `precheck`, `create`, `cancel` and `view` is the REST routes of file_search_job_routes.hpp
+/// (`/api/v1/file-search/jobs`); the runner, not a route, owns every authority decision.
 ///
 /// A tick gives each active job ONE TURN, oldest first: its authority, the collection of its
 /// answers, its verdict, its window and its admission, in that order. An error in one job's turn
@@ -240,27 +242,41 @@ public:
         std::function<std::expected<bool, std::string>(
             const std::string& approval_id, const std::string& creator, const std::string& subject)>
             approval_covers;
+        /// May the stored creator send the slice's own pair (`file_search.search`, which the
+        /// dispatch chokepoint gates on `FileRetrieval:Read`) with this job's `root`, `pattern` and
+        /// `kinds`? The shape of `ScheduleRunner::ArmingCheckFn`, bound to the same
+        /// `schedule_arming` the schedule runner and the command outbox ask. true = yes; false = the
+        /// chokepoint would refuse it; unexpected = could not be determined. Asked by `create` and
+        /// `precheck` so a creator whose every slice would be refused is told so before an approval
+        /// is minted or spent. The tick does not ask it: the chokepoint decides each send. Unset =
+        /// unanswerable.
+        std::function<std::expected<bool, std::string>(
+            const std::string& principal, const std::string& plugin, const std::string& action,
+            const std::unordered_map<std::string, std::string>& parameters)>
+            arming_check;
     };
 
     explicit FileSearchJobRunner(Deps deps);
 
     /// The job id, or a refusal token: `invalid_root`, `invalid_pattern`, `invalid_kinds`,
     /// `invalid_targets` (an id that cannot be written to an audit row), `empty_targets`,
-    /// `forensics_read_required`, `confirmation_required`, `creator_not_administrator`,
-    /// `approval_refused`, `unavailable` or `audit_unavailable`. The last two are the retryable
-    /// ones, faults of the server and not of the request: `unavailable` is Forensics,
-    /// administrator or approval authority that could not be determined, an audit sink that is not
-    /// wired, a store that is not open or no random id; `audit_unavailable` is a `requested` row
-    /// that did not persist. A refusal stores nothing and dispatches nothing. The shape of the
-    /// request is judged first and asks no authority. The checks run in this order: shape,
-    /// targets, entitlement (Forensics), confirmation, administrator, store; each refusal asks
-    /// nothing after it.
+    /// `forensics_read_required`, `file_retrieval_read_required`, `confirmation_required`,
+    /// `creator_not_administrator`, `approval_refused`, `unavailable` or `audit_unavailable`. The
+    /// last two are the retryable ones, faults of the server and not of the request: `unavailable`
+    /// is Forensics, dispatch-permission, administrator or approval authority that could not be
+    /// determined, an audit sink that is not wired, a store that is not open or no random id;
+    /// `audit_unavailable` is a `requested` row that did not persist. A refusal stores nothing and
+    /// dispatches nothing. The shape of the request is judged first and asks no authority. The
+    /// checks run in this order: shape, targets, entitlement (Forensics), dispatch permission
+    /// (`Deps::arming_check`: `FileRetrieval:Read`, else `file_retrieval_read_required`),
+    /// confirmation, administrator, store; each refusal asks nothing after it.
     /// `confirm` is the caller's explicit choice and is never inferred. `create` asks the same
     /// `admin_for` as `tick`: a creator who is not an administrator is refused, and `tick` ends the
     /// job of a creator who stops being one.
     ///
     /// Audit. Every refusal that `create` decides for a reason that is the caller's (the shape,
-    /// the targets, no Forensics grant, no confirmation, not an administrator) writes ONE
+    /// the targets, no Forensics grant, no dispatch permission, no confirmation, not an
+    /// administrator) writes ONE
     /// `file_search_job.create` row with result `denied`, `reason=<token>` and no job id, best
     /// effort: a row that does not persist changes nothing and the caller gets the same token.
     /// `unavailable` and `audit_unavailable` are faults of the server and write no row. A request
@@ -283,6 +299,17 @@ public:
     create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
            const std::string& creator, const std::string& approval_id = {},
            const Origin& origin = {});
+
+    /// Everything `create` decides before it asks for an administrator or an approval, in the same
+    /// order and with the same tokens: the shape of the request, the targets, the Forensics
+    /// entitlement, the dispatch permission, the confirmation and the digest. The answer is the approval subject of the
+    /// request (`file_search_job::approval_subject`), or the refusal token `create` would answer. It
+    /// asks no administrator or approval authority, stores nothing and writes no audit row. A
+    /// surface that mints or spends a ticket asks it first, so the subject it names is the one
+    /// `create` spells and a request `create` would refuse for a reason of its own uses no ticket.
+    [[nodiscard]] std::expected<std::string, std::string>
+    precheck(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
+             const std::string& creator) const;
 
     /// Ends a job `cancelled`, or answers the status it already has. `actor` may cancel a job it
     /// created, and an administrator (the stored role, `Deps::admin_for`) any job. A token on
@@ -311,11 +338,56 @@ public:
     [[nodiscard]] std::expected<CancelResult, std::string>
     cancel(const std::string& job_id, const std::string& actor, const Origin& origin = {});
 
+    /// A job's state and its device counts, as `actor` may read them. `find_for` (the lookup
+    /// `cancel` runs) decides who may read, and nothing else of its row is used; the answer is then
+    /// the one statement of `FileSearchJobStore::get_job_view`, returned as the store gave it, so
+    /// the status and the counts are one snapshot. A token on refusal: `not_found` (no such job, a
+    /// job of another creator and an actor who is not an administrator, or a job gone between the
+    /// lookup and the read: the same answer for all three) or `unavailable` (the store, the
+    /// administrator check or the view read could not answer, or is not wired). A read writes no
+    /// audit row.
+    ///
+    /// The reading rule: `status` is the job's state and the counts are progress, so a client
+    /// decides on `status`. A job reads `running` with no device `pending` or `in_flight` from the
+    /// moment its last device settles until a tick turn ends it `complete`. That turn comes at the
+    /// leader's next scheduler cycle, and a turn that is held (an authority or a store read could not
+    /// answer) or cut by the tick budget leaves the job so for longer.
+    [[nodiscard]] std::expected<FileSearchJobStore::JobView, std::string>
+    view(const std::string& job_id, const std::string& actor) const;
+
     /// One scheduler cycle: a page of the active jobs from the resume point, one turn each,
     /// within the budget.
     void tick();
 
 private:
+    /// What the shared pre-authority checks of a create settle: the sorted distinct target ids,
+    /// their digest and the approval subject.
+    struct Judged {
+        std::vector<std::string> ids;
+        std::string digest;
+        std::string subject;
+    };
+    /// The checks `create` and `precheck` share. The token is a refusal; `unavailable` is the only
+    /// one that is a fault of the server and not of the request.
+    [[nodiscard]] std::expected<Judged, std::string>
+    judge(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
+          const std::string& creator) const;
+
+    /// The answer of `find_for`. `job` is set only for `found`.
+    struct Lookup {
+        enum class Kind {
+            found,       ///< the actor's own job, or any job to an administrator
+            hidden,      ///< no such job to an actor who is not an administrator: unknown or foreign
+            absent,      ///< no such job, to an administrator
+            unavailable, ///< the store or the administrator check could not answer, or is not wired
+        };
+        Kind kind;
+        FileSearchJobStore::JobRow job;
+    };
+    /// The creator-or-administrator lookup `cancel` and `view` share: `actor` is shown a job it
+    /// created, and an administrator (the stored role, `Deps::admin_for`) any job.
+    [[nodiscard]] Lookup find_for(const std::string& job_id, const std::string& actor) const;
+
     /// What one tick carries from job to job; defined in the .cpp.
     struct Pass;
 

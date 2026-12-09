@@ -265,8 +265,9 @@ They are valid callers:
 - `passwd_lookup.cpp` (account database lookups).
 - `enrollment_token_file.hpp` (the enrollment token file read).
 - `server_address_resolver.cpp` (server name resolution).
-- `sync_source_installed_software.cpp` (the time limit on a plugin capture). Its worker runs plugin
-  code, so teardown waits for it and hard-exits instead of unloading under it.
+- `bounded_collectors.cpp` (the time limit on a plugin capture, for the installed-software and
+  device_ci sources). Its worker runs plugin code, so teardown waits for it and hard-exits instead of
+  unloading under it.
 
 ## The #3925 acceptance criteria
 

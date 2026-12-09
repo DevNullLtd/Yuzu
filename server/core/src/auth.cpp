@@ -3211,24 +3211,38 @@ std::string AuthManager::create_oidc_session(const std::string& display_name,
     return token;
 }
 
-// #1852 — see the header doc for the fail-soft / lock-ordering contract.
-void AuthManager::provision_sso_identity(const std::string& principal, const std::string& iss,
-                                         const std::string& sub,
-                                         const std::string& display_name) {
+// #1852, #5182: see the header doc for the outcome and lock-ordering contract.
+SsoProvisionOutcome AuthManager::provision_sso_identity(const std::string& principal,
+                                                        const std::string& iss,
+                                                        const std::string& sub,
+                                                        const std::string& display_name,
+                                                        const std::string& idp_admin_group) {
     if (!auth_db_) {
-        // Legacy config-file-only deployment — no durable store to
-        // provision into. Not an error: elevation is unreachable for this
-        // deployment mode regardless (POST /api/v1/elevate 503s without
-        // auth_db_ptr()).
-        return;
+        // Legacy config-file-only deployment: no durable store to provision into. Not an
+        // error: elevation is unreachable for this deployment mode regardless (POST
+        // /api/v1/elevate 503s without auth_db_ptr()).
+        return SsoProvisionOutcome::kOk;
     }
-    auto result = auth_db_->upsert_sso_identity(principal, iss, sub, display_name, "oidc");
+    const auto count_fact = [this](const char* result) {
+        if (metrics_)
+            metrics_->counter("yuzu_auth_sso_admin_fact_write_total", {{"result", result}})
+                .increment();
+    };
+    auto result =
+        auth_db_->upsert_sso_identity(principal, iss, sub, display_name, "oidc", idp_admin_group);
     if (!result) {
-        spdlog::warn("provision_sso_identity failed for '{}': error={} (login proceeds; this "
-                     "principal cannot elevate until a future login provisions it)",
-                     ::yuzu::log_key_token(principal), static_cast<int>(result.error()));
-        return;
+        if (result.error() == yuzu::server::AuthDBError::InvalidUsername) {
+            spdlog::warn("provision_sso_identity failed for '{}': error={} (the principal id is "
+                         "not storable; no durable row exists and the sign-in proceeds)",
+                         ::yuzu::log_key_token(principal), static_cast<int>(result.error()));
+            return SsoProvisionOutcome::kInvalidPrincipal;
+        }
+        spdlog::error("provision_sso_identity failed for '{}': error={} (the sign-in is refused)",
+                      ::yuzu::log_key_token(principal), static_cast<int>(result.error()));
+        count_fact("failed");
+        return SsoProvisionOutcome::kWriteFailed;
     }
+    count_fact(idp_admin_group.empty() ? "cleared" : "asserted");
     // governance round (sec-LOW/UP-5) — observable IdP-provisioning volume.
     // Every successful login re-runs this upsert (it is also the re-login
     // refresh path, not just first-provision), so a sustained spike is a
@@ -3238,6 +3252,7 @@ void AuthManager::provision_sso_identity(const std::string& principal, const std
     if (metrics_) {
         metrics_->counter("yuzu_auth_sso_provision_total", {{"source", "oidc"}}).increment();
     }
+    return SsoProvisionOutcome::kOk;
 }
 
 // ── SAML session creation ───────────────────────────────────────────────────
