@@ -58,12 +58,18 @@ struct DispatchCaller {
     /// `nullopt`. See each surface's `CallerFn` doc comment for its specific
     /// fail-closed contract.
     yuzu::server::authz::VisibleSet exec_visible;
-    /// True ONLY for a background/system dispatcher that has no session at
-    /// all (a policy-engine tick, a scheduled fire with no operator in the
-    /// loop, ...). Set explicitly at each such call site — never a default
-    /// stand-in for "principal happens to be empty" — so a background
-    /// dispatch is a deliberate, greppable statement rather than a value
-    /// that merely looks the same as an unwired one.
+    /// True when the dispatch is authorized as the SYSTEM identity, with no
+    /// operator principal: a background dispatcher with no session at all (a
+    /// policy-engine tick, a scheduled fire with no operator in the loop, ...),
+    /// and ONE operator-driven exception, `ServerImpl::derive_live_dispatch_caller`
+    /// (#9703: the DEX perf/procperf polls and the device live cards). There the
+    /// authorization identity is still system and `principal` stays empty, but
+    /// `command_execution.owner_key` records the dispatching operator, so the
+    /// result poll can bind to them (a display bind, not an authorization
+    /// control). Set explicitly at each such call site — never a default
+    /// stand-in for "principal happens to be empty" — so a system dispatch is
+    /// a deliberate, greppable statement rather than a value that merely looks
+    /// the same as an unwired one.
     bool system = false;
 
     /// #1398: mirrors `auth::effective_role(session) == auth::Role::admin`
@@ -87,7 +93,7 @@ struct DispatchCaller {
     /// Decision 5) — deliberately a DISTINCT value from `Ticket` so neither
     /// an audit reader nor a future maintainer can mistake one for the
     /// other. Trust-by-construction, exactly like `system` above: set ONLY
-    /// at these three production sites, closed list —
+    /// at these four production sites, closed list —
     ///   1. `CommandOutboxDelivery::deliver` (`command_outbox_delivery.cpp`,
     ///      WS-3 3.3) — `Ticket` when the outbox occurrence carries a non-empty
     ///      `approval_id`, `None` otherwise. This SUPERSEDES the former
@@ -140,8 +146,19 @@ struct DispatchCaller {
     ///      builds for its content_dist dispatches) — `GovernedPipeline`. It is the
     ///      only file that stamps it; `deployment_routes.cpp` reaches the engine and
     ///      stamps nothing itself.
+    ///   4. `FileSearchJobRunner::admit` (`file_search_job_runner.cpp`, the file search job tick)
+    ///      — `Ticket`, for a job whose row holds an approval id and whose approval still covered
+    ///      it at this turn (`file_search_job_approval_covers`, the second production caller of
+    ///      `ApprovalManager::covers_continuation`; owner ruling 2026-12-07). The ticket was
+    ///      spent by the surface in the request that created the job, and covers every slice of
+    ///      that one job for the creator who spent it, for the cover window, and never past the
+    ///      approval's lifetime; it binds the search, the device count and a digest of the device
+    ///      ids (`file_search_job::approval_subject`, recomputed from the stored row at each
+    ///      turn). The stamp is set after the claim and before the dispatch, and nothing is
+    ///      consumed on this path. A job with no approval id is never stamped: the chokepoint
+    ///      judges its creator's administrator role.
     /// `BundleOrchestrator::dispatch()` (`bundle_orchestrator.cpp`) is NOT a
-    /// fourth stamping site — it is a pass-through conduit. MCP `execute_bundle`
+    /// fifth stamping site — it is a pass-through conduit. MCP `execute_bundle`
     /// derives provenance at site 2 above (via `approval_ticket_just_consumed`)
     /// and threads it in as a parameter, same as `principal`/`exec_visible`.
     /// REST `execute_bundle` (`rest_api_v1.cpp`) stamps NOTHING: it threads only
@@ -159,7 +176,7 @@ struct DispatchCaller {
     /// the steps' pairs are resolved from stored instructions, so for the policy reason given
     /// for the other store-resolved tools above an approval of them is not taken to lift a
     /// step's own approval mode or ExecuteGate.
-    /// A fifth stamping site (or a new pass-through conduit) is a diff
+    /// A sixth stamping site (or a new pass-through conduit) is a diff
     /// against this stated list, not a silent addition — if you are adding
     /// one, update this comment too.
     ApprovalProvenance approval_provenance = ApprovalProvenance::None;
@@ -181,7 +198,7 @@ struct DispatchCaller {
     /// gate). NOT carried by the callers built by hand rather than derived from a session (the REST
     /// `caller_from_session` helpers, the REST result-set create literal,
     /// `DeploymentRoutes::caller_from_session`, `caller_for_stored_username` (the schedule fire
-    /// path), headless and `system` callers do not stamp it; MCP `quarantine_caller` and the REST
+    /// path and the file search job tick), headless and `system` callers do not stamp it; MCP `quarantine_caller` and the REST
     /// bundle `pre_caller` DO, from the session's `token_scope_service`): a new surface that
     /// dispatches caller-chosen pairs on a service-scoped token's behalf must stamp it.
     /// `tests/test_dispatch_caller_stamping_sites_lexical.py` lists every construction site as
@@ -190,23 +207,28 @@ struct DispatchCaller {
     bool service_scoped = false;
 
     /// #9163: the owner string written to `command_execution.owner_key` for this dispatch, so a
-    /// later result poll can bind a record to the session that dispatched it. STAMPED ONLY by
-    /// `ServerImpl::derive_dispatch_caller`, from `execution_owner_key(session)` through
-    /// `record_owner_of` (`execution_scope_rules.hpp`); READ ONLY at the record call in
-    /// `ServerImpl::build_classified_command` (pinned by
+    /// later result poll can bind a record to the session that dispatched it. WRITTEN ONLY by
+    /// `stamp_record_owner` (`execution_scope_rules.hpp`), from `execution_owner_key(session)`
+    /// through `record_owner_of`, and that helper is called only from the TWO sanctioned
+    /// derivations in server.cpp: `ServerImpl::derive_dispatch_caller` (the operator session
+    /// caller) and `ServerImpl::derive_live_dispatch_caller` (#9703: the system-authorized caller
+    /// of the DEX perf panels and the device live cards, owner only, nothing else copied from the
+    /// session). READ ONLY at the record call in `ServerImpl::build_classified_command` (pinned by
     /// `tests/test_record_owner_read_site_lexical.py`). NEVER an authorization input: no gate,
     /// visibility filter or audit row consults it. Empty means "owns nothing": a service-scoped
     /// session, an empty username, and every hand-built caller (REST `caller_from_session`,
-    /// `DeploymentRoutes`, `caller_for_stored_username`, the scheduler and system callers, and the
+    /// `DeploymentRoutes`, `caller_for_stored_username` (the schedule fire path and the file search job
+    /// tick), the scheduler and system callers, and the
     /// callers `BundleOrchestrator::dispatch` rebuilds) leave it empty and so record `''`. A new
-    /// stamping site is a diff against this comment and against
+    /// stamping site is a diff against this comment, against
+    /// `tests/test_record_owner_read_site_lexical.py` and against
     /// `tests/test_dispatch_caller_stamping_sites_lexical.py`.
     std::string record_owner{};
 };
 
-/// Build the `DispatchCaller` for a STORED username with no live session —
-/// today only `ScheduleRunner`'s fire path, which re-resolves the schedule
-/// creator's authority from a bare string at fire time. Pure so the one
+/// Build the `DispatchCaller` for a STORED username with no live session. Its two users are the
+/// schedule fire path (`ScheduleRunner`) and the file search job tick (`FileSearchJobRunner`), which
+/// re-resolve a stored creator's authority from a bare string at each dispatch. Pure so the one
 /// decision that matters is directly testable:
 ///
 /// `principal_resolves == false` (the account no longer exists, the auth

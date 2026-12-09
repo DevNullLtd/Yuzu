@@ -1,8 +1,17 @@
 #include "file_search_job_runner.hpp"
 
+#include "approval_continuation.hpp"
+#include "approval_manager.hpp"
+#include "audit_store.hpp"
 #include "capability_decls/plugin_action_catalogue_file_search.hpp"
+#include "forensics_read_audit.hpp"
+#include "reserved_definition_id.hpp"
 #include "response_store.hpp"
 #include "secure_random.hpp"
+#include "sha256_hex.hpp"
+
+#include <yuzu/log_token.hpp>
+#include <yuzu/server/auth.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -21,6 +30,67 @@ namespace {
 constexpr const CommandCapability& kSliceCapability =
     capdecls::detail::kPluginActionCatalogueFileSearch[0];
 static_assert(kSliceCapability.action == "search", "a slice runs the search action");
+// `judge` answers `file_retrieval_read_required` for a creator the dispatch chokepoint would refuse:
+// the token names the permission the catalogue row declares, so it cannot drift from the row.
+static_assert(kSliceCapability.securable == "FileRetrieval" &&
+                  kSliceCapability.operation == authz::Operation::Read,
+              "the slice's dispatch permission is FileRetrieval:Read, the one the refusal token names");
+// A job's approval covers it for as long as one first use covers a continuation, and the job window is
+// what the approval subject names: the two windows are one number.
+static_assert(fsj::kJobWindowMs == approval_continuation::kCoverSeconds * 1000,
+              "the approval cover window and the job window must be the same");
+// The job's approval definition id sits in the reserved namespace, so no instruction definition can be
+// authored under it.
+static_assert(fsj::kApprovalDefinitionId.starts_with(kFileSearchJobDefinitionPrefix),
+              "the file search job approval definition id must sit under its reserved prefix");
+
+constexpr std::string_view kCreateVerb = "file_search_job.create";
+constexpr std::string_view kCancelVerb = "file_search_job.cancel";
+constexpr std::string_view kEndVerb = "file_search_job.end";
+/// The most bytes of any one caller-supplied text a row carries, before it is neutralised.
+constexpr std::size_t kAuditValueCap = 256;
+
+std::string bounded_token(std::string_view value) {
+    return ::yuzu::log_token(value.substr(0, kAuditValueCap));
+}
+
+AuditEvent job_event(std::int64_t now_ms, const std::string& principal,
+                     const FileSearchJobRunner::Origin& origin, std::string_view action,
+                     std::string_view result, std::string_view job_id, std::string detail) {
+    AuditEvent ev;
+    ev.timestamp = now_ms / 1000;
+    ev.principal = principal;
+    ev.principal_role = origin.principal_role;
+    ev.action = std::string(action);
+    ev.target_type = "FileSearchJob";
+    ev.target_id = std::string(job_id);
+    ev.detail = std::move(detail);
+    ev.source_ip = origin.source_ip;
+    ev.user_agent = origin.user_agent;
+    ev.session_id = origin.session_id;
+    ev.result = std::string(result);
+    ev.principal_class = origin.principal_class;
+    return ev;
+}
+
+/// The detail of a create row: the refusal token (absent on `requested`), then the request by its
+/// counts and its bounded texts. The target ids are counted, never written.
+std::string create_detail(const FileSearchJobRunner::JobSpec& spec, std::size_t targets, bool confirm,
+                          std::string_view reason, std::string_view approval_id) {
+    std::string out;
+    if (!reason.empty()) {
+        out += "reason=";
+        out += ::yuzu::log_token(reason);
+        out += ' ';
+    }
+    out += "targets=" + std::to_string(targets) + " confirmed=" + (confirm ? "true" : "false") +
+           " kinds=" + bounded_token(spec.kinds) + " root=" + bounded_token(spec.root) +
+           " pattern=" + bounded_token(spec.pattern);
+    // Only the head of an approval id is evidence: enough to find the ticket, never the whole.
+    if (!approval_id.empty())
+        out += " approval=" + ::yuzu::log_token(approval_id.substr(0, 8));
+    return out;
+}
 
 fsj::DeviceView view_of(const FileSearchJobStore::DeviceRow& d) {
     return {.state = fsj::device_state_from_token(d.state).value_or(fsj::DeviceState::unknown),
@@ -34,8 +104,10 @@ fsj::DeviceView view_of(const FileSearchJobStore::DeviceRow& d) {
 /// A creator's authority as a tick came to know it: definite answers only. An answer that could
 /// not be determined is never stored here; `Pass::authority_unavailable` holds the pass instead.
 struct Authority {
-    bool granted{false};       ///< global Forensics:Read
-    bool administrator{false}; ///< asked only after a grant
+    bool granted{false}; ///< global Forensics:Read
+    /// The creator's administrator role, asked at the first job of this creator that runs on it
+    /// (a job under an approval never asks), and only after a grant.
+    std::optional<bool> administrator;
     authz::VisibleSet visible; ///< what the stored-answer read goes through: nullopt for a grant
 };
 
@@ -92,6 +164,19 @@ read_slice_chunks(const ResponseStore& store, const ForensicsPluginSet* plugins,
     }
 }
 
+std::expected<bool, std::string>
+file_search_job_approval_covers(const ApprovalManager* approvals, const std::string& approval_id,
+                                const std::string& creator, const std::string& subject) {
+    if (approvals == nullptr)
+        return std::unexpected(std::string("approval store not wired"));
+    const auto covered =
+        approvals->covers_continuation(approval_id, creator, ApprovalOrigin::kFileSearchJob,
+                                       std::string(fsj::kApprovalDefinitionId), subject);
+    if (!covered)
+        return std::unexpected(covered.error().message);
+    return *covered;
+}
+
 FileSearchJobRunner::FileSearchJobRunner(Deps deps) : d_(std::move(deps)) {
     if (!d_.now_ms) {
         d_.now_ms = [] {
@@ -107,6 +192,10 @@ FileSearchJobRunner::FileSearchJobRunner(Deps deps) : d_(std::move(deps)) {
         d_.fence = [] { return FileSearchJobStore::Fence{}; };
     if (!d_.on_job_error)
         d_.on_job_error = [](const std::string&, const std::string&) {};
+    if (!d_.on_job_end)
+        d_.on_job_end = [](const JobEnd&) {};
+    if (!d_.on_tick)
+        d_.on_tick = [](const TickReport&) {};
     if (!d_.mono_ms) {
         d_.mono_ms = [] {
             return static_cast<std::int64_t>(
@@ -117,11 +206,19 @@ FileSearchJobRunner::FileSearchJobRunner(Deps deps) : d_(std::move(deps)) {
     }
 }
 
-std::expected<std::string, std::string>
-FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
-                            const std::string& creator) {
+std::expected<FileSearchJobRunner::Judged, std::string>
+FileSearchJobRunner::judge(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
+                           const std::string& creator) const {
     const auto refuse = [](std::string_view token) { return std::unexpected(std::string(token)); };
-    const std::vector<std::string> ids = fsj::normalize_targets(std::move(targets));
+    // The shape of the request first: a refusal asks no authority.
+    if (const fsj::SpecDecision shape = fsj::validate_spec(spec.root, spec.pattern, spec.kinds);
+        shape != fsj::SpecDecision::ok)
+        return refuse(fsj::to_token(shape));
+    std::vector<std::string> ids = fsj::normalize_targets(std::move(targets));
+    // Every target id reaches an audit row and a log line: one that cannot be written safely is
+    // refused here, whole, and none of the others is used.
+    if (!std::ranges::all_of(ids, [](const std::string& id) { return auth::agent_id_is_audit_safe(id); }))
+        return refuse("invalid_targets");
     const fsj::CreateDecision decision = fsj::decide_create(ids.size(), confirm);
     if (decision == fsj::CreateDecision::empty_targets)
         return refuse(fsj::to_token(decision));
@@ -134,11 +231,97 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
         return refuse("unavailable");
     if (visible->has_value()) // a present set is Denied; only nullopt is a global grant
         return refuse("forensics_read_required");
+    // The creator must also be one the dispatch chokepoint will send the slice for: a job whose
+    // every slice would be refused is never minted an approval or spent one. The tick does not ask
+    // this again; the chokepoint decides each send.
+    if (!d_.arming_check)
+        return refuse("unavailable");
+    const auto armed = d_.arming_check(
+        creator, std::string(kSliceCapability.plugin), std::string(kSliceCapability.action),
+        {{"root", spec.root}, {"pattern", spec.pattern}, {"kinds", spec.kinds}});
+    if (!armed)
+        return refuse("unavailable");
+    if (!*armed)
+        return refuse("file_retrieval_read_required");
     if (decision == fsj::CreateDecision::confirmation_required)
         return refuse(fsj::to_token(decision));
+    // The digest of the target ids is stored with every job and bound into an approved job's
+    // subject. The provider failing is a fault of the server.
+    std::optional<std::string> digest = sha256_hex(fsj::targets_digest_input(ids));
+    if (!digest)
+        return refuse("unavailable");
+    std::string subject =
+        fsj::approval_subject(spec.root, spec.pattern, spec.kinds, ids.size(), *digest);
+    return Judged{std::move(ids), std::move(*digest), std::move(subject)};
+}
 
+std::expected<std::string, std::string>
+FileSearchJobRunner::precheck(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
+                              const std::string& creator) const {
+    auto judged = judge(spec, std::move(targets), confirm, creator);
+    if (!judged)
+        return std::unexpected(std::move(judged.error()));
+    return std::move(judged->subject);
+}
+
+std::expected<std::string, std::string>
+FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
+                            const std::string& creator, const std::string& approval_id,
+                            const Origin& origin) {
+    const auto refuse = [](std::string_view token) { return std::unexpected(std::string(token)); };
+    // No audit sink, no evidence, so no job: a fault of the server, which writes no row.
+    if (!d_.audit)
+        return refuse("unavailable");
+    const std::size_t named = targets.size();
+    const auto row = [&](std::string_view result, std::string_view job_id,
+                         std::string_view reason) {
+        return job_event(d_.now_ms(), creator, origin, kCreateVerb, result, job_id,
+                         create_detail(spec, named, confirm, reason, approval_id));
+    };
+    // A refusal for a reason that is the caller's is evidenced by one row, best effort: a row
+    // that does not persist changes nothing, and the caller gets the same token.
+    const auto deny = [&](std::string_view token) {
+        static_cast<void>(d_.audit(row("denied", "", token)));
+        return refuse(token);
+    };
+    // Everything that precedes the administrator or the approval, in the order `judge` runs it. A
+    // token that is a fault of the server (`unavailable`) writes no row; every other one is the
+    // caller's and is evidenced by one `denied` row.
+    auto judged = judge(spec, std::move(targets), confirm, creator);
+    if (!judged)
+        return judged.error() == "unavailable" ? refuse(judged.error()) : deny(judged.error());
+    const std::vector<std::string>& ids = judged->ids;
+    const std::string& digest = judged->digest;
+    if (approval_id.empty()) {
+        // The creator must be an administrator now, as the tick requires it at every turn: a job a
+        // creator could not keep running is never stored. The same binding and the same
+        // three-state answer as the tick: an answer that could not be determined is retryable,
+        // never a denial.
+        if (!d_.admin_for)
+            return refuse("unavailable");
+        const auto administrator = d_.admin_for(creator);
+        if (!administrator)
+            return refuse("unavailable");
+        if (!*administrator)
+            return deny("creator_not_administrator");
+    } else {
+        // An approval replaces the role: the ticket must already be spent by this creator for
+        // exactly this job. Nothing is trusted from the caller; the approval store says.
+        if (!fsj::is_valid_approval_id(approval_id))
+            return deny("approval_refused");
+        if (!d_.approval_covers)
+            return refuse("unavailable");
+        const auto covered = d_.approval_covers(approval_id, creator, judged->subject);
+        if (!covered)
+            return refuse("unavailable");
+        if (!*covered)
+            return deny("approval_refused");
+    }
+
+    if (!d_.store || !d_.store->is_open())
+        return refuse("unavailable");
     const auto job_id = random_hex(8);
-    if (!d_.store || !job_id)
+    if (!job_id)
         return refuse("unavailable");
     FileSearchJobStore::JobRow job;
     job.job_id = *job_id;
@@ -150,15 +333,152 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
     job.status = fsj::to_token(fsj::initial_job_status(ids.size()));
     job.created_at_ms = d_.now_ms();
     job.deadline_at_ms = job.created_at_ms + fsj::kJobWindowMs;
+    job.approval_id = approval_id;
+    job.targets_sha256 = digest;
+    // Evidence first: no row, no write. A fault of the server, so no denied row.
+    if (!d_.audit(row("requested", job.job_id, "")))
+        return refuse("audit_unavailable");
     switch (d_.store->create_job(job, ids, fsj::canary_cohort(ids))) {
     case FileSearchJobStore::CreateJobResult::created:
         return job.job_id;
     case FileSearchJobStore::CreateJobResult::confirmation_required:
-        return refuse(fsj::to_token(fsj::CreateDecision::confirmation_required));
+        return deny(fsj::to_token(fsj::CreateDecision::confirmation_required));
+    case FileSearchJobStore::CreateJobResult::approval_used:
+        return deny("approval_refused");
     case FileSearchJobStore::CreateJobResult::error:
         break;
     }
+    static_cast<void>(d_.audit(row("failure", job.job_id, "unavailable")));
     return refuse("unavailable");
+}
+
+bool FileSearchJobRunner::finish(const FileSearchJobStore::JobRow& job, std::string_view to,
+                                 std::string_view reason, std::int64_t now) {
+    const bool applied =
+        d_.store->finish_job(job.job_id, job.status, std::string(to), std::string(reason), now);
+    d_.on_job_end({.job_id = job.job_id,
+                   .created_by = job.created_by,
+                   .status = std::string(to),
+                   .reason = std::string(reason),
+                   .applied = applied});
+    // The end row only when the transition applied: a finish that lost to another writer, or that
+    // the store did not answer, changed nothing and is asked again by the next tick. Set and
+    // proceed: there is no caller to refuse, and a sink that cannot persist it counts the loss.
+    if (applied)
+        static_cast<void>(d_.audit(job_event(
+            now, "system", {}, kEndVerb, "success", job.job_id,
+            "status=" + ::yuzu::log_token(to) + " reason=" +
+                (reason.empty() ? std::string("none") : ::yuzu::log_token(reason)) +
+                " created_by=" + bounded_token(job.created_by))));
+    return applied;
+}
+
+void FileSearchJobRunner::audit_forensics_read(const FileSearchJobStore::JobRow& job,
+                                               std::size_t rows, std::int64_t now) {
+    ForensicsServed served;
+    served.rows = rows;
+    served.plugins.emplace(kSliceCapability.plugin);
+    static_cast<void>(d_.audit(job_event(now, job.created_by, {}, kForensicsReadVerb, "success",
+                                         job.job_id, served.detail(ForensicsSurface::kJob))));
+}
+
+FileSearchJobRunner::Lookup FileSearchJobRunner::find_for(const std::string& job_id,
+                                                          const std::string& actor) const {
+    if (!d_.store || !d_.admin_for)
+        return {Lookup::Kind::unavailable, {}};
+    // The owner's own job first. A job that is not the actor's reads as absent here, whether it is
+    // another creator's or does not exist; only an administrator may look further.
+    auto owned = d_.store->get_job_checked(job_id, actor);
+    if (!owned)
+        return {Lookup::Kind::unavailable, {}};
+    if (*owned)
+        return {Lookup::Kind::found, std::move(**owned)};
+    const auto administrator = d_.admin_for(actor);
+    if (!administrator)
+        return {Lookup::Kind::unavailable, {}};
+    if (!*administrator)
+        return {Lookup::Kind::hidden, {}};
+    auto any = d_.store->get_job(job_id);
+    if (!any)
+        return {Lookup::Kind::unavailable, {}};
+    if (!*any)
+        return {Lookup::Kind::absent, {}};
+    return {Lookup::Kind::found, std::move(**any)};
+}
+
+std::expected<FileSearchJobRunner::CancelResult, std::string>
+FileSearchJobRunner::cancel(const std::string& job_id, const std::string& actor,
+                            const Origin& origin) {
+    const auto refuse = [](std::string_view token) { return std::unexpected(std::string(token)); };
+    if (!d_.audit)
+        return refuse("unavailable");
+    const auto row = [&](std::string_view result, std::string_view reason) {
+        return job_event(d_.now_ms(), actor, origin, kCancelVerb, result, bounded_token(job_id),
+                         reason.empty() ? std::string() : "reason=" + ::yuzu::log_token(reason));
+    };
+    const auto is_active = [](const FileSearchJobStore::JobRow& job) {
+        return job.status == fsj::to_token(fsj::JobStatus::canary) ||
+               job.status == fsj::to_token(fsj::JobStatus::running);
+    };
+
+    auto found = find_for(job_id, actor);
+    switch (found.kind) {
+    case Lookup::Kind::unavailable:
+        return refuse("unavailable");
+    case Lookup::Kind::hidden:
+        // The same answer as an unknown id, with the refusal evidenced.
+        static_cast<void>(d_.audit(row("denied", "not_administrator")));
+        return refuse("not_found");
+    case Lookup::Kind::absent:
+        return refuse("not_found"); // nothing was refused and nothing changes: no row
+    case Lookup::Kind::found:
+        break;
+    }
+    const FileSearchJobStore::JobRow& job = found.job;
+    if (!is_active(job))
+        return CancelResult{job.status, job.reason, false};
+
+    // Evidence first: no row, no change.
+    if (!d_.audit(row("requested", "")))
+        return refuse("audit_unavailable");
+    const std::int64_t now = d_.now_ms();
+    if (finish(job, "cancelled", "cancelled", now))
+        return CancelResult{"cancelled", "cancelled", true};
+    // The guarded transition missed: another writer moved the job between the read and the write.
+    // Read it once more. An ended job answers as it stands; a job that advanced from `canary` to
+    // `running` in that moment is ended from its new status, once.
+    const auto again = d_.store->get_job(job_id);
+    if (again && *again) {
+        const FileSearchJobStore::JobRow& current = **again;
+        if (!is_active(current))
+            return CancelResult{current.status, current.reason, false};
+        if (finish(current, "cancelled", "cancelled", now))
+            return CancelResult{"cancelled", "cancelled", true};
+    }
+    static_cast<void>(d_.audit(row("failure", "unavailable")));
+    return refuse("unavailable");
+}
+
+std::expected<FileSearchJobStore::JobView, std::string>
+FileSearchJobRunner::view(const std::string& job_id, const std::string& actor) const {
+    const auto refuse = [](std::string_view token) { return std::unexpected(std::string(token)); };
+    const Lookup found = find_for(job_id, actor);
+    switch (found.kind) {
+    case Lookup::Kind::unavailable:
+        return refuse("unavailable");
+    case Lookup::Kind::hidden:
+    case Lookup::Kind::absent:
+        return refuse("not_found"); // a read refuses nothing and changes nothing: no row
+    case Lookup::Kind::found:
+        break;
+    }
+    // The lookup said who may read. The row and the counts are read together, once.
+    auto read = d_.store->get_job_view(job_id);
+    if (!read)
+        return refuse("unavailable");
+    if (!*read)
+        return refuse("not_found"); // the job was removed between the lookup and the read
+    return std::move(**read);
 }
 
 bool FileSearchJobRunner::spent(const Pass& pass) const {
@@ -183,7 +503,7 @@ void FileSearchJobRunner::guarded(const std::string& job_id, const std::function
 
 void FileSearchJobRunner::tick() {
     if (!d_.store || !d_.store->is_open() || !d_.caller_for || !d_.dispatch || !d_.forensics_for ||
-        !d_.admin_for || !d_.read_chunks || d_.should_stop())
+        !d_.admin_for || !d_.read_chunks || !d_.audit || d_.should_stop())
         return;
     const int page_rows =
         d_.active_page_rows > 0 ? d_.active_page_rows : FileSearchJobStore::kActivePageRows;
@@ -200,28 +520,35 @@ void FileSearchJobRunner::tick() {
         if (!page)
             return;
     }
-    if (page->empty())
+    if (page->empty()) {
+        d_.on_tick({.active_jobs = 0, .duration_ms = std::nullopt});
         return;
+    }
     Pass pass;
     pass.now = d_.now_ms();
     // The budget counts from here, after the page read, so the first turn always has all of it.
     pass.started_mono = d_.mono_ms();
-    for (std::size_t i = 0; i < page->size(); ++i) {
-        FileSearchJobStore::JobRow& job = (*page)[i];
-        if (spent(pass))
-            return;
-        const bool whole = turn(job, pass);
-        // The point moves past a job whose turn ended whole. A turn that was cut leaves it, so
-        // that job is first at the next tick with the whole budget; unless it was already first
-        // in this one, when it is passed, so one job that cannot finish in a budget does not hold
-        // the others.
-        if (whole || i == 0)
-            resume_after_ = FileSearchJobStore::ActiveCursor{job.created_at_ms, job.job_id};
-        if (!whole)
-            return;
-    }
-    if (page->size() < static_cast<std::size_t>(page_rows))
-        resume_after_.reset(); // a short page walked to its end: begin again at the oldest
+    const auto walk = [&] {
+        for (std::size_t i = 0; i < page->size(); ++i) {
+            FileSearchJobStore::JobRow& job = (*page)[i];
+            if (spent(pass))
+                return;
+            const bool whole = turn(job, pass);
+            // The point moves past a job whose turn ended whole. A turn that was cut leaves it, so
+            // that job is first at the next tick with the whole budget; unless it was already first
+            // in this one, when it is passed, so one job that cannot finish in a budget does not
+            // hold the others.
+            if (whole || i == 0)
+                resume_after_ = FileSearchJobStore::ActiveCursor{job.created_at_ms, job.job_id};
+            if (!whole)
+                return;
+        }
+        if (page->size() < static_cast<std::size_t>(page_rows))
+            resume_after_.reset(); // a short page walked to its end: begin again at the oldest
+    };
+    walk();
+    d_.on_tick({.active_jobs = d_.store->count_active(),
+                .duration_ms = d_.mono_ms() - pass.started_mono});
 }
 
 bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
@@ -239,31 +566,62 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
                 pass.authority_unavailable = true;
                 return;
             }
-            Authority fresh{.granted = !visible->has_value(), .visible = *visible};
-            if (fresh.granted) { // the administrator check follows a Forensics grant
+            known = pass.authority
+                        .emplace(job.created_by,
+                                 Authority{.granted = !visible->has_value(), .visible = *visible})
+                        .first;
+        }
+        Authority& authority = known->second;
+        if (!authority.granted) {
+            finish(job, "failed", "forensics_read_denied", pass.now);
+            ended = true;
+            return;
+        }
+        if (job.approval_id.empty()) {
+            // A job that runs on its creator's role: the administrator check follows a Forensics
+            // grant, and is asked once per creator per tick.
+            if (!authority.administrator) {
                 const auto admin = d_.admin_for(job.created_by);
                 if (!admin) {
                     pass.authority_unavailable = true;
                     return;
                 }
-                fresh.administrator = *admin;
+                authority.administrator = *admin;
             }
-            known = pass.authority.emplace(job.created_by, std::move(fresh)).first;
+            if (!*authority.administrator) {
+                finish(job, "failed", "creator_not_administrator", pass.now);
+                ended = true;
+                return;
+            }
+        } else {
+            // A job under an approval runs only while the approval still covers it: asked again
+            // at every turn, for the subject recomputed from the stored row. An answer that could
+            // not be determined holds this job and every later one, as the role check does; the
+            // job's own window still ends it.
+            const auto covered =
+                d_.approval_covers
+                    ? d_.approval_covers(job.approval_id, job.created_by,
+                                         fsj::approval_subject(job.root, job.pattern, job.kinds,
+                                                               static_cast<std::size_t>(job.total),
+                                                               job.targets_sha256))
+                    : std::expected<bool, std::string>(
+                          std::unexpected(std::string("approval cover not wired")));
+            if (!covered) {
+                pass.authority_unavailable = true;
+                return;
+            }
+            if (!*covered) {
+                finish(job, "failed", "approval_cover_ended", pass.now);
+                ended = true;
+                return;
+            }
         }
-        const Authority& authority = known->second;
-        if (!authority.granted) {
-            d_.store->finish_job(job.job_id, job.status, "failed", "forensics_read_denied",
-                                 pass.now);
-            ended = true;
-            return;
-        }
-        if (!authority.administrator) {
-            d_.store->finish_job(job.job_id, job.status, "failed", "creator_not_administrator",
-                                 pass.now);
-            ended = true;
-            return;
-        }
-        const bool collected = collect(job, authority.visible, pass);
+        std::size_t rows_read = 0;
+        const bool collected = collect(job, authority.visible, pass, rows_read);
+        // The tick read stored Forensics rows for this job's creator: one row says so, in its own
+        // guarded call so that a sink that throws cannot end the turn.
+        if (rows_read > 0)
+            guarded(job.job_id, [&] { audit_forensics_read(job, rows_read, pass.now); });
         if (spent(pass)) {
             cut = true; // a part-collected job gets no verdict
             return;
@@ -296,9 +654,7 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
     // cut by the failure bound or the budget: it applies outside the guarded work above, and
     // before a cut turn returns. What this tick collected is stored.
     if (pass.now >= job.deadline_at_ms) {
-        guarded(job.job_id, [&] {
-            d_.store->finish_job(job.job_id, job.status, "failed", "job_window", pass.now);
-        });
+        guarded(job.job_id, [&] { finish(job, "failed", "job_window", pass.now); });
         return true;
     }
     if (cut)
@@ -311,7 +667,8 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
 }
 
 bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
-                                  const authz::VisibleSet& visible, Pass& pass) {
+                                  const authz::VisibleSet& visible, Pass& pass,
+                                  std::size_t& rows_read) {
     const auto in_flight =
         d_.store->list_devices(job.job_id, fsj::to_token(fsj::DeviceState::in_flight),
                                static_cast<int>(fsj::kMaxInFlightSlices));
@@ -328,6 +685,7 @@ bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
             store_failed(pass); // unreadable: no stall, asked again next tick
             continue;
         }
+        rows_read += read->chunks.size();
         std::vector<fsj::StoredChunk> chunks;
         chunks.reserve(read->chunks.size());
         for (const SliceChunk& c : read->chunks)
@@ -383,7 +741,7 @@ FileSearchJobRunner::settle(FileSearchJobStore::JobRow& job,
         const fsj::CanaryVerdict verdict = fsj::canary_verdict(
             trial, job.canary_deadline_ms && now >= *job.canary_deadline_ms);
         if (verdict.action == fsj::CanaryAction::fail) {
-            d_.store->finish_job(job.job_id, job.status, "failed", verdict.reason, now);
+            finish(job, "failed", verdict.reason, now);
             return true;
         }
         if (verdict.action == fsj::CanaryAction::running && d_.store->advance_job(job.job_id, now))
@@ -398,7 +756,7 @@ FileSearchJobRunner::settle(FileSearchJobStore::JobRow& job,
     }
     if (!*terminal)
         return false;
-    d_.store->finish_job(job.job_id, job.status, "complete", "", now);
+    finish(job, "complete", "", now);
     return true;
 }
 
@@ -470,9 +828,15 @@ bool FileSearchJobRunner::admit(FileSearchJobStore::JobRow& job,
         // One slice, one named device, as the creator.
         ConfinedDispatchOutcome outcome;
         try {
+            DispatchCaller caller = d_.caller_for(job.created_by);
+            // The one stamping site of the tick (dispatch_caller.hpp): a job that holds an approval
+            // was covered at this turn (`turn` does not reach `admit` otherwise), so its slice is
+            // dispatched as covered by that ticket.
+            if (!job.approval_id.empty())
+                caller.approval_provenance = ApprovalProvenance::Ticket;
             outcome = d_.dispatch(std::string(kSliceCapability.plugin),
                                   std::string(kSliceCapability.action), {claimed->agent_id},
-                                  parameters, claimed->execution_id, d_.caller_for(job.created_by));
+                                  parameters, claimed->execution_id, caller);
         } catch (...) {
             // Free the claim before the error leaves, so the device is tried again next tick
             // and does not wait out its answer timeout. If the slice was in fact sent, its

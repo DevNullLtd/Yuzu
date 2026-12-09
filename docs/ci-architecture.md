@@ -873,6 +873,29 @@ registered allowlist (if it is a legitimate, reviewed acquisition
 path) or removing the raw spawn in favour of the sanctioned subprocess
 runner.
 
+### Required "CHANGELOG order" check and its shards (`docs-lint.yml`, #8380)
+
+"CHANGELOG order", one of the required checks in both rulesets, is the `changelog-order` aggregator
+job in `docs-lint.yml`. It runs no gate itself: its gates run in four parallel shards
+(`docs-lint-changelog-docs`, `docs-lint-wiring-tripwires`, `docs-lint-wiring-selftests`,
+`docs-lint-release-packaging`), and the aggregator (`if: always()`) goes green only when the exact
+set of four shards it expects all finished `success`. A failed, skipped or cancelled shard, including
+one cancelled at its own limit, reds the required check; the error line names the shard. Only the
+aggregator's name is required, so a shard can be renamed, added or re-cut without a ruleset change,
+as long as `needs:` and the aggregator's expected-shard set change together.
+
+Every shard has `timeout-minutes: 10` as a backstop. The real margin is the load: each shard is
+kept to about half its limit on a normal run. Before #8380 the shards had 5 minutes, and the
+wiring-tripwires shard, which ran 3 to 5+ minutes, was cancelled at that limit on about one run in six
+in early December 2026; 6ca9b445f9 then raised that shard alone to 8 minutes. #8380 moved
+six of its heaviest gates, with their self-tests (which mutate the real sources in memory), into
+`docs-lint-wiring-selftests`, which checks out shallow because none of its steps reads git history.
+Measured on the green runs of 2026-12-06 to 12-08, the medians are about 147 s (changelog-docs),
+136 s (wiring-tripwires), 132 s (wiring-selftests) and 172 s (release-packaging), the two wiring
+figures estimated from each run's measured step times. When a shard's typical run passes about
+5 minutes, move steps or add a shard rather than raising the limit again; the workflow's `BUDGET`
+comment above the shards says how to measure per-step times.
+
 ### Plugin README gates (`docs` suite + `docs-lint.yml`, `docs/plugin-readme-standard.md`)
 
 Two gates keep each plugin's `agents/plugins/<name>/README.md` honest. The
@@ -966,6 +989,19 @@ repository owner may add the job to branch protection. Both tests are also regis
 self-test still gates on the required `Linux gcc-15 debug` leg without depending on the advisory
 job. A red self-test job means a frozen set no longer matches or a mutation went undetected; it is
 fixed by reviewing the edit, not by re-running the job.
+
+### Token issuance tripwire and self-test (`docs` suite + `docs-lint.yml`)
+
+`tests/test_token_issuance_tripwire.py` is a best-effort lexical check, not a control-flow proof,
+that production API-token issuance goes through the checked `create_token_for` /
+`rotate_token_for` forms with `IssuanceCaller::from_session_fields`, that the issuance gate is
+wired and asserted at the serve point, and that the bearer recheck runs under the principal
+advisory lock; an alias or a rename can slip past it. It runs as a step of the
+`docs-lint-wiring-tripwires` job. Its `--selftest` (about 25 seconds of CPU) mutates the server sources
+in memory and requires every mutation to be caught; it is its own advisory job,
+`token-issuance-selftest` (check name "Token issuance tripwire self-test"), for the same run-time
+reason as the owner-key self-test above. Both runs are also registered in `tests/meson.build`
+(suite `docs`), so the self-test still gates on the required `Linux gcc-15 debug` leg.
 
 ### ClusterFuzzLite (`cflite-pr.yml` + `cflite-batch.yml`)
 
@@ -1743,17 +1779,41 @@ a persistent local cache, so each of those steps reads the `YUZU_PACKAGE_REFRESH
 which the workflow sets to `<run_id>-<run_attempt>`: every run attempt takes current packages,
 and the scan build and the push build of one attempt share the layer. That writes new blobs into
 the cache on every attempt; `cache-prune.yml` removes the ones no cache index references (see
-"Cache pruning + weekly maintenance"). `tests/test_image_vuln_gate.py` (`docs` suite) is a
-lexical tripwire over every workflow job: it flags a job whose steps match a push marker (the
-`push:` input, `docker`/`podman`/`buildah`/`nerdctl` push or manifest push, one through a
-variable named for the tool, `--push` or `--push=true`, an `--output`/`-o`/`outputs:` of
-`type=registry` or `push=true`, a registry copy or retag with `imagetools create`, crane, skopeo,
-oras, regctl or `cosign copy`), following local composite actions, local reusable workflows and
-the repository scripts a job names, and counting a remote reusable workflow as a push; it fails
-unless the job is a gated release job or listed as not a release image. It reads text, so it
-cannot see a push assembled at run time (an `eval`, a command read from a file) or inside a remote
-action. It also pins the gate-before-push order, `--release`, the evidence upload and its status
+"Cache pruning + weekly maintenance"). `tests/test_image_vuln_gate.py` (`docs` suite) is a lexical
+tripwire over every workflow job. It flags a job whose steps match a push marker: the `push:` input;
+a `docker`, `podman`, `buildah` or `nerdctl` push, manifest push or compose push, with global flags
+before the subcommand (a value containing a space is not matched), or one through a variable named
+for the tool; a `docker-compose` or `podman-compose` push; `--push` or `--push=true`; an
+`--output`/`-o`/`outputs:` of `type=registry` or `push=true`; or a registry copy or retag with
+`imagetools create`, crane, skopeo, oras, regctl or `cosign copy`. It follows local composite
+actions, local reusable workflows and the repository scripts a job names, counts a remote reusable
+workflow as a push, and fails unless the job is a gated release job or listed as not a release
+image. It also pins the gate-before-push order, `--release`, the evidence upload and its status
 function, `--error-on=any` and the refresh argument.
+
+Four further rules hold whatever the lists say. A job whose own text names a registry retag tool
+(crane, skopeo, oras, regctl, `imagetools` other than `inspect`, or `cosign copy`) fails even if it
+is a gated release job or is listed as not a release image, and a gated job's own text may push only
+once (a script or action it runs is not counted): release tags move only through
+`image-publish.sh tag`. Every workflow must set top-level `permissions:`. Every job whose token gets
+`packages: write` must be a gated release job or listed as not a release image, so the workflow
+token's registry write cannot reach an unlisted job; this is a step towards #8224, whose runtime
+guard on registry write credentials, and stricter rule that only gated jobs hold `packages: write`,
+are still open.
+
+The checks read text, so some things are not seen: a push assembled at run time (an `eval`, a
+command read from a file) or inside a remote action; a tag call or retag tool reached through a
+variable, a wrapper script or an action (an unlisted job that pushes through a local script or
+action is still caught by the push markers); a flag value containing a space (a `$(...)` one
+included) or a line continuation before `push`; a tool name in quotes, with an extension
+(`docker.exe`) or found by `command -v`; a workflow whose `jobs:` key is quoted; a `packages: write`
+grant spelled through a YAML alias, tag or folded scalar; an ordinary push of a release tag from a
+job listed as not a release image (that listing's rationale is the review point); and a raw registry
+API write (curl or `gh api` to a manifests URL) or a marketplace action's push, which with the
+workflow token needs `packages: write` and so must be listed, but with another credential, such as a
+personal access token, a registry login by OIDC or a GitHub App token, is not seen. This applies the
+owner ruling on #9273, made for the metadata-action flavor lint: lexical checks like these target
+accidental edits, not disguised scripts.
 
 **Trivy.** The script downloads Trivy `0.70.0` and checks it against a sha256 pinned in the
 script (the release's checksums file and tarball were verified with `cosign verify-blob` when
@@ -2191,6 +2251,11 @@ than the tag under test (#5150). The other jobs check the following:
 - **install-windows**: two install/uninstall passes. With `/NOTLS` the service
   must start and stay Running. With the default TLS posture the agent must
   fail closed because no CA is pinned. The uninstall wait is bounded (#5145).
+  The job also requires `yuzu-session-helper.exe` to be installed and the
+  scheduled task `YuzuSessionHelper` to be registered with no triggers and the
+  helper as its action (the installer ignores the exit code of
+  `--register-session-task`, so this is the only place a failed registration
+  shows).
 - **install-macos**: the `.pkg` is present and installs, `--version` runs, the
   launchd plist is in place, and at least 5 plugins are installed.
 - **artifact-verify**: checks the archive contents and ELF hardening (a

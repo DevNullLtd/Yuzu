@@ -164,6 +164,9 @@ covers the wait for the slot and the call together.
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
+| `read_account_sids` | `win_account_sid.hpp` | `kAccountSidDeadline` | 5000 ms | `g_account_sid_slot` | one lookup call for up to 64 account names |
+| `run_session_task` | `win_session_task.hpp` (agent-core `src/`, not in the include directory a plugin sees) | `kSessionTaskRunDeadline` | 10000 ms | `g_run_slot` | one start of the helper task in one session |
+| `register_session_task`, `unregister_session_task` | `win_session_task.hpp` (same) | `kSessionTaskRegisterDeadline` | 30000 ms | `g_register_slot` | one registration or one removal of the task |
 | `read_cert_store_names` | `win_cert_store_read.hpp` | `kCertStoreNamesDeadline` | 5000 ms | `g_cert_names_slot` | one `CertEnumSystemStore` of one location, up to 1,024 names |
 | `read_cert_store_page` | `win_cert_store_read.hpp` | `kCertStorePageDeadline` | 15000 ms | `g_cert_page_slot` | the open of one system store (read-only, existing-only) and both enumeration passes of one page: every identity into the page selector, then the bytes and the properties of the selected contexts, up to 256 items |
 | `read_cert_store_item_by_sha1` | `win_cert_store_read.hpp` | `kCertStoreFindDeadline` | 5000 ms | `g_cert_find_slot` | the read-only, existing-only open of one system store and one find by SHA-1 thumbprint; only the SHA-256 identity of the certificate found comes back (the protocols action's binding resolver, ADR-3010 D11). The store name is host data (the HTTP.sys `SslCertStoreName` value, an IIS store name), so a name that is not `valid_cert_store_name` (1 to 64 bytes of ASCII letters, digits, space, `_`, `-` and `.`: no computer prefix, path, colon or control byte) is refused before the worker starts, on every OS, as `open_error` 123. The open and the find keep their own errors (`open_error`, `find_error`): not found is only no such store (2) or `CRYPT_E_NOT_FOUND` from the find, and any other failure of either is a read that could not find out |
@@ -252,8 +255,9 @@ They are valid callers:
 - `passwd_lookup.cpp` (account database lookups).
 - `enrollment_token_file.hpp` (the enrollment token file read).
 - `server_address_resolver.cpp` (server name resolution).
-- `sync_source_installed_software.cpp` (the time limit on a plugin capture). Its worker runs plugin
-  code, so teardown waits for it and hard-exits instead of unloading under it.
+- `bounded_collectors.cpp` (the time limit on a plugin capture, for the installed-software and
+  device_ci sources). Its worker runs plugin code, so teardown waits for it and hard-exits instead of
+  unloading under it.
 
 ## The #3925 acceptance criteria
 

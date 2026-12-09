@@ -814,8 +814,10 @@ yuzu_server_core_lib = static_library(
     'src/legacy_shim.cpp',
     'src/management_group_store.cpp',
     'src/api_token_store.cpp',
+    'src/token_issuance_gate.cpp', # pre-lock principal-state gate for API-token issuance
     'src/engine_principal_store.cpp',
     'src/access_review_grant_owner.cpp',
+    'src/collection_settings_orphan_owner.cpp', # #7274: ADR-0012 s3 owner reaping a deleted group's collection settings + history
     'src/access_review_model.cpp',
     'src/access_review_store.cpp',
     'src/session_store.cpp',
@@ -912,6 +914,7 @@ yuzu_server_core_lib = static_library(
     'src/preflight_runner.cpp',
     'src/file_search_job_store.cpp',
     'src/file_search_job_runner.cpp',
+    'src/file_search_job_routes.cpp', # file search job REST routes (create with approval mint and spend, status, cancel)
     'src/verify_api.cpp', # ADR-0031 WS-A4: the second per-family in-process API seam
     'src/dex_api.cpp', # ADR-0031 WS-A4: the fifth per-family in-process API seam (DEX signals)
     'src/dex_perf_api.cpp', # ADR-0031 WS-A4: the sixth per-family in-process API seam (DEX app-perf-over-time)

@@ -369,6 +369,27 @@ TEST_CASE("server.cpp: web_thread_.join() runs before schedule_engine_.reset() "
 }
 
 /**
+ * The file search job routes hold `FileSearchJobRunner` by raw pointer (their ports) and call it
+ * from web handlers. `web_server_->stop()` only stops accepting, so an admitted handler can still be
+ * running until the listener join, and the runner may be reset only after that join. This pins the
+ * relative source order the way the schedule-engine guard above does (same technique, same limit:
+ * it proves order only, not that the join completes).
+ */
+TEST_CASE("server.cpp: web_thread_.join() runs before file_search_job_runner_.reset() "
+          "(file search job routes)",
+          "[shutdown_order]") {
+    const std::string& text = stripped_source("server.cpp");
+
+    const int web_join_line = require_one_line(text, "web_thread_.join()", "web_thread_.join()");
+    const int runner_reset_line =
+        require_one_line(text, "file_search_job_runner_.reset()", "file_search_job_runner_.reset()");
+
+    INFO("web_thread_.join() at server.cpp:" << web_join_line);
+    INFO("file_search_job_runner_.reset() at server.cpp:" << runner_reset_line);
+    CHECK(web_join_line < runner_reset_line);
+}
+
+/**
  * #2146: the shutdown drain waits for workflow runs in flight. The pure rule is in
  * shutdown_drain_rules.hpp; the loop that feeds it lives in ServerImpl::stop(), which is not
  * unit-constructible, so the wiring is pinned by scan: the engine's in-process counter is read

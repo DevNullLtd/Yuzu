@@ -30,6 +30,29 @@ std::string detail_of(std::string_view text) {
     return std::string(utf8_clamp_prefix(text, kLiveDetailMaxBytes));
 }
 
+/// The text after the first NON-EMPTY `error|` at the start of a line of `text`, cut at the end of
+/// that line (a trailing '\r' dropped). An `error|` line with nothing after it is skipped and the
+/// scan goes on, so an empty first line does not hide the device's real words. Empty when no line
+/// qualifies. Mid-line occurrences never match.
+std::string_view first_error_line_text(std::string_view text) {
+    constexpr std::string_view kPrefix = "error|";
+    while (!text.empty()) {
+        const auto nl = text.find('\n');
+        std::string_view line = text.substr(0, nl);
+        if (line.starts_with(kPrefix)) {
+            line.remove_prefix(kPrefix.size());
+            if (!line.empty() && line.back() == '\r')
+                line.remove_suffix(1);
+            if (!line.empty())
+                return line;
+        }
+        if (nl == std::string_view::npos)
+            break;
+        text.remove_prefix(nl + 1);
+    }
+    return {};
+}
+
 } // namespace
 
 LiveRowsVerdict reduce_rows(std::span<const StoredResponse> rows, std::string_view agent_id,
@@ -74,7 +97,41 @@ LiveRowsVerdict reduce_rows(std::span<const StoredResponse> rows, std::string_vi
     // before any joining work is spent on output that will be discarded.
     if (failed) {
         v.outcome = LiveOutcome::kDeviceFailed;
-        v.detail = detail_of(failure_text);
+        // The agent reports a plugin failure by writing `error|<text>` to the output and returning
+        // non-zero, which the frame mapping makes a FAILURE frame with no `error` field. With no
+        // failure text, the device's own words are the first non-empty `error|` line, searched in
+        // this order and the first hit wins:
+        //   1. the true head chunk from the facts, ONLY when the store's cut dropped the oldest
+        //      rows (the head is the device's first words; a later surviving chunk must not beat it);
+        //   2. the output of the terminal (status >= 2) rows, so an earlier chunk of data that
+        //      happens to start a line with `error|` (an application named `error`) cannot win;
+        //   3. every row's output in ingest order;
+        //   4. the head chunk from the facts, when the cut did not apply.
+        // A failure that has text keeps it; nothing else changes. The text is clamped as a view, so
+        // a huge line is never copied whole.
+        std::string_view device_text;
+        const bool head_first = facts != nullptr && rows_cut;
+        if (failure_text.empty() && head_first)
+            device_text = first_error_line_text(facts->head_output);
+        if (failure_text.empty() && device_text.empty()) {
+            for (const auto* r : mine) {
+                if (r->status < 2)
+                    continue;
+                device_text = first_error_line_text(r->output);
+                if (!device_text.empty())
+                    break;
+            }
+        }
+        if (failure_text.empty() && device_text.empty()) {
+            for (const auto* r : mine) {
+                device_text = first_error_line_text(r->output);
+                if (!device_text.empty())
+                    break;
+            }
+        }
+        if (failure_text.empty() && device_text.empty() && facts != nullptr && !head_first)
+            device_text = first_error_line_text(facts->head_output);
+        v.detail = failure_text.empty() ? detail_of(device_text) : detail_of(failure_text);
         return v;
     }
 

@@ -87,6 +87,7 @@ class SoftwareInventoryStore;
 // the .cpp includes engine_principal_store.hpp.
 class EnginePrincipalStore;
 class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
+class CollectionSettingsOrphanOwner; // #7274, borrowed (reaps a deleted group's collection settings)
 // Periodic Access Reviews (SOC 2 CC6.2). AccessReviewStore is the campaign
 // persistence (open/attest/close); DirectorySync is optional read-model
 // enrichment (user email best-effort). Both forward-declared (pointer-only in
@@ -764,6 +765,14 @@ public:
         access_review_grant_owner_ = owner;
     }
 
+    /// #7274 - the cross-store owner that reaps a deleted management group's collection settings
+    /// and history. The group-delete route calls its post-delete pass AFTER the audit rows, only
+    /// for a delete confirmed committed. Borrowed; MUST outlive this object and be set BEFORE
+    /// `register_routes()`. Unset (nullptr) = no reap on this surface; the next restart reaps.
+    void set_collection_settings_orphan_owner(CollectionSettingsOrphanOwner* owner) {
+        collection_settings_orphan_owner_ = owner;
+    }
+
     /// PR 4.3 — see `UserExistsFn`'s doc comment above. MUST be called
     /// BEFORE `register_routes()`, same timing contract as
     /// `set_engine_principal_store`.
@@ -927,7 +936,8 @@ public:
 
     /// True while the server is draining or stopping (`ServerImpl::draining_` or
     /// `stop_requested_`, the same predicate MCP's `set_draining_fn` reads). The per-device live
-    /// read and the quarantine release-confirm wait refuse a NEW wait while it holds: a live read
+    /// read, the quarantine release-confirm wait and the two DEX reads (perf-live, procperf-live)
+    /// refuse a NEW wait while it holds: a live read
     /// holds an HTTP worker for up to the poll budget, and the shutdown drain waits only for the
     /// reads it counted. Unset (tests, a deployment with no drain) = never draining. MUST be
     /// called BEFORE `register_routes()` (captured by value).
@@ -948,6 +958,7 @@ private:
     std::function<bool()> draining_fn_; // see set_draining_fn
     EnginePrincipalStore* engine_principal_store_{nullptr};
     const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
+    CollectionSettingsOrphanOwner* collection_settings_orphan_owner_{nullptr}; // #7274, borrowed
     UserExistsFn user_exists_fn_;
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990 - see set_forensics_plugin_set
     ForensicsVisibilityFn forensics_visibility_fn_;         // #4990 - see set_forensics_visibility_fn

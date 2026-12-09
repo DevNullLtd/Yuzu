@@ -150,6 +150,7 @@ FRAGMENT_FILES = [
     "server/core/src/capability_decls/plugin_action_catalogue_update_source_trust.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_app_control.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_firmware_posture.hpp",
+    "server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_component_inventory.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_runtimes.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_platform_security.hpp",
@@ -271,7 +272,8 @@ FRAGMENT_FILES = [
 # certificates.scan: +1 (ReadOnly/None, Security:Read, Medium, gate AdminOrApproval, ForensicsRead) on top of 262 (certificates.discover + file_search.package_files) = 263, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # certificates.protocols: +1 (ReadOnly/None, Security:Read, Low, gate None, ForensicsRead) on top of 263 (certificates.scan) = 264, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES). Ships enabled: no kill-switch seed.
 # ADR-3011 example.secret_check: +1 (ReadOnly/None, Inventory:Read escalated to PluginSecret on `secret_ref`, Medium, gate AdminOrApproval) on top of 264 (certificates.protocols) = 265, re-derived by running this test. Ships enabled: no kill-switch seed.
-EXPECTED_TOTAL_ROWS = 265
+# certificates.walk: +1 (ReadOnly/None, Security:Read, High, gate AdminOrApproval, ForensicsRead, continuation_param cursor) and interaction.survey_result and interaction.survey_cancel: +2 (survey_result ReadOnly/None, Infrastructure:Read, gate None; survey_cancel Mutating/Irreversible, Infrastructure:Write, gate None; both StoredRowTier::ForensicsRead) on top of 265 (ADR-3011 example.secret_check) = 268, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES). The other five interaction rows sit in the same fragment and are counted in the 265.
+EXPECTED_TOTAL_ROWS = 268
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

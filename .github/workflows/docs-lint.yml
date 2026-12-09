@@ -2,7 +2,7 @@ name: Docs Lint
 
 # Lightweight hygiene checks for the changelog (and docs). The `changelog-order`
 # job publishes the **required** "CHANGELOG order" status check (it aggregates
-# the three `docs-lint-*` shard jobs, see the comment above them), so this
+# the four `docs-lint-*` shard jobs, see the comment above them), so this
 # workflow must run on EVERY pull request to main/dev. A `paths:` filter here
 # was the bug: a PR that didn't touch CHANGELOG.md never reported the required
 # check and got wedged forever on a status that never arrived (the
@@ -16,10 +16,10 @@ name: Docs Lint
 # digest-pinned Prometheus image from Docker Hub and a hash-pinned PyYAML from
 # PyPI. `definition-descriptions` reaches one, a hash-pinned PyYAML from PyPI.
 # `cbom-schema` reaches one too, a hash-pinned jsonschema from PyPI.
-# `execution-owner-key-selftest` is split off for run time, not for a registry: its
-# half minute of CPU must not eat into the required check's budget. It is advisory (only
-# "CHANGELOG order" is required here, and the owner may add it to branch protection); the
-# same self-test also gates through the meson `docs` suite on the required Linux leg.
+# `execution-owner-key-selftest` and `token-issuance-selftest` are split off for run time, not
+# for a registry: their CPU must not eat into the required check's budget. Both are advisory
+# (only "CHANGELOG order" is required here, and the owner may add them to branch protection);
+# the same self-tests also gate through the meson `docs` suite on the required Linux leg.
 on:
   # No paths filter: the required CHANGELOG-order status must report on every
   # PR. push fires only on mainline branches so a feature/fix branch with an
@@ -39,20 +39,36 @@ concurrency:
 
 jobs:
   # The required "CHANGELOG order" check is the AGGREGATOR job `changelog-order`
-  # at the end of this group. Its gates run in the three `docs-lint-*` shards
+  # at the end of this group. Its gates run in the four `docs-lint-*` shards
   # below, in parallel; the aggregator goes green only when every shard
   # succeeded, so each gate still blocks merge exactly as when they shared one
   # job. The shards exist for run time: run one after another, the gates came to
-  # about 260s of a 300s budget and timed out once runners slowed. A NEW gate goes
-  # into a shard (and a new shard into the aggregator's `needs:`), never into
-  # the aggregator itself. Each shard checks out full history (fetch-depth 0):
+  # about 260s of a 300s budget and timed out once runners slowed (b893248cc8 cut
+  # it into three; #8380 added the fourth once the wiring shard reached the same
+  # point, cancelled at its limit on about one run in six in early December 2026).
+  #
+  # BUDGET: every shard has `timeout-minutes: 10` as a backstop, and is kept to
+  # under about half of it on a normal run. Measured on the green runs of
+  # 2026-12-06 to 12-08 (63 to 95 per shard), the two wiring shards estimated by
+  # moving each run's measured step times (#8380): changelog-docs median 147 s
+  # (max 199), wiring-tripwires about 136 s (max about 200), wiring-selftests
+  # about 132 s (max about 256), release-packaging 172 s (max 219). When a shard's
+  # typical run passes about 300 s, move steps to another shard or add one: do
+  # not raise the limit again first. Per-step durations come from
+  # `gh api repos/<owner>/<repo>/actions/runs/<id>/jobs` (the steps'
+  # started_at/completed_at); the slowest steps are the self-tests that mutate
+  # the real sources, and a full-history checkout (about 50 s).
+  #
+  # A NEW gate goes into a shard (and a new shard into the aggregator's `needs:`
+  # AND its expected-shard set), never into the aggregator itself. Every shard
+  # except `docs-lint-wiring-selftests` checks out full history (fetch-depth 0):
   # several gates read it (the personal-data ratchet's merge-base, the
   # governance-ledger and docs-drift self-tests, whats-new). Steps have no `if:`, so
   # a red step stops only its own shard; the other shards still report.
   docs-lint-changelog-docs:
     name: Docs lint (changelog and docs hygiene)
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -190,7 +206,11 @@ jobs:
   docs-lint-wiring-tripwires:
     name: Docs lint (wiring tripwires)
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # The heaviest gates of this shard (the source-mutating self-tests of the file search source,
+    # Forensics tier, live and bundle service-token ceiling, record owner and poll owner gates)
+    # moved to `docs-lint-wiring-selftests` below (#8380): at 3m20s to 5m+ this shard was cancelled
+    # at its limit on loaded runners. See the BUDGET note above the shards.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -236,28 +256,6 @@ jobs:
       - name: File search read tier tripwire self-test
         run: python3 -I tests/test_file_search_read_tier_tripwire.py --selftest
 
-      # The file_search plugin sources spell no call that reads a matched file's bytes, writes, syncs
-      # or creates a file (the pinned spellings are listed in the script's docstring), and the
-      # one-approval cover of a multi-slice read keeps its single production caller (the MCP
-      # execute_instruction arm). The self-test appends each forbidden spelling and deletes each
-      # required statement in memory and proves the gate names it.
-      - name: File search source tripwire
-        run: python3 -I tests/test_file_search_source_tripwire.py
-
-      - name: File search source tripwire self-test
-        run: python3 -I tests/test_file_search_source_tripwire.py --selftest
-
-      # #4990: server.cpp keeps wiring the Forensics plugin set and the visibility resolver into
-      # every surface that reads stored responses. A route class built without them fails closed
-      # and would silently lose Forensics rows for every caller, so no unit test notices a
-      # dropped line; this lexical gate does. The self-test deletes each required statement in
-      # memory and proves the gate names it.
-      - name: Forensics tier wiring gate (#4990)
-        run: python3 -I tests/test_forensics_tier_wiring_lexical.py
-
-      - name: Forensics tier wiring gate self-test (#4990)
-        run: python3 -I tests/test_forensics_tier_wiring_lexical_selftest.py
-
       # G01: server.cpp keeps handing the policy evaluator its capability registry (an evaluator
       # without one refuses every dispatch, so a dropped line stops every policy and no unit test
       # notices) and policy_evaluator.cpp keeps one dispatch site behind the refusal seam. The
@@ -286,20 +284,16 @@ jobs:
       # guards and gate refusals are frozen exact sets. Its self-test, which mutates the sources in
       # memory and proves every mutation is caught, runs in the separate `execution-owner-key-selftest`
       # job below: it costs about half a minute of CPU, and this shard feeds the required check
-      # under a five minute budget.
+      # (see the BUDGET note above the shards).
       - name: Execution owner key tripwire (#5557)
         run: python3 -I tests/test_execution_owner_key_tripwire.py
 
-      # #9163: DispatchCaller::record_owner is stamped in derive_dispatch_caller and read only at
-      # the dispatch-record call in build_classified_command; the gate runs its own self-test.
-      - name: Record owner read-site gate (#9163)
-        run: python3 -I tests/test_record_owner_read_site_lexical.py
-
-      # #9163: every Echo and hardware result poll is bound to its dispatch record and owner (Echo also
-      # to the action), each Echo run arm refuses a service-scoped token before dispatching; the gate
-      # runs its own self-test.
-      - name: Poll owner binding wiring gate (#9163)
-        run: python3 -I tests/test_poll_owner_binding_wiring_lexical.py
+      # Token issuance hardening: production API-token issuance uses the checked, caller-aware
+      # entry points, the pre-lock gate is wired and boot-asserted, and the bearer recheck runs
+      # under the principal advisory lock. Best-effort lexical. Its --selftest (about 25 seconds of CPU)
+      # runs in the separate `token-issuance-selftest` job below.
+      - name: Token issuance tripwire
+        run: python3 -I tests/test_token_issuance_tripwire.py
 
       # WP13 (agent privilege and trust): installer file capabilities (none set, any found are
       # stripped, --check status), plugin-allowlist refusal wiring, no brew as root, no task port
@@ -315,20 +309,6 @@ jobs:
           python3 -I tests/cpp_lex_helper.py
           python3 -I tests/test_echo_module_signing_wiring_lexical.py
           python3 -I tests/test_services_readback_wiring_lexical.py
-
-      # #2146: server.cpp wires the service-token ceiling function onto the REST live read, the MCP
-      # get_device_live tool and the dashboard "Get live info" route, and each handler decides it
-      # before its first dispatch (no unit test builds ServerImpl). Its self-test mutates the real
-      # sources in memory (about ten seconds of CPU).
-      - name: Live service-token ceiling wiring gate (#2146)
-        run: python3 -I tests/test_live_service_ceiling_wiring_lexical.py
-
-      # #9162: the bundle surfaces hold a service-scoped token to its ceiling per step through
-      # DispatchCaller::service_scoped (stamped, threaded by the orchestrator, read by the two
-      # server.cpp binders); no unit test builds ServerImpl, so this pins the wiring. Its self-test
-      # mutates the real sources in memory.
-      - name: Bundle service-token ceiling wiring gate (#9162)
-        run: python3 -I tests/test_bundle_service_ceiling_wiring_lexical.py
 
       # The one set_known_plugins(...) line in server.cpp bounds the yuzu_fleet_plugin_init_failed
       # label; no unit test builds ServerImpl, so dropping it leaves every test green.
@@ -370,6 +350,12 @@ jobs:
       # registered in tests/meson.build for local `meson test --suite docs` parity.
       - name: RBAC cross-schema query-owner seam (ADR-0012 s3)
         run: python3 tests/test_rbac_query_owner_seam.py
+
+      # #5182: only auth_db.cpp may write the OIDC administrator-group fact columns
+      # (auth.users.idp_admin_group / idp_admin_asserted_at). Also registered in
+      # tests/meson.build for local `meson test --suite docs` parity.
+      - name: OIDC administrator-group fact write seam (#5182)
+        run: python3 -I tests/test_idp_admin_fact_write_seam.py
 
       # #7223: the durable-session account gate keeps its wiring shape (one soft-delete literal,
       # the owner's session generation bump, the mode ternary, the gate position, the cache
@@ -442,10 +428,70 @@ jobs:
           YUZU_REQUIRE_TOOLCHAIN: "1"
         run: python3 tests/test_core_presentation_link_selftest.py
 
+  docs-lint-wiring-selftests:
+    name: Docs lint (wiring self-tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Shallow (the default fetch-depth): no step in this shard reads git history, they read the
+      # checked-out sources only, and a full-history checkout costs about 50 s here against about
+      # 13 s shallow (measured, #8380). A NEW step that needs history (a merge-base, a log) goes in
+      # a full-history shard, or this checkout gains fetch-depth: 0 in the same change.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The file_search plugin sources spell no call that reads a matched file's bytes, writes, syncs
+      # or creates a file (the pinned spellings are listed in the script's docstring), and the
+      # one-approval cover of a multi-slice read keeps its single production caller (the MCP
+      # execute_instruction arm). The self-test appends each forbidden spelling and deletes each
+      # required statement in memory and proves the gate names it.
+      - name: File search source tripwire
+        run: python3 -I tests/test_file_search_source_tripwire.py
+
+      - name: File search source tripwire self-test
+        run: python3 -I tests/test_file_search_source_tripwire.py --selftest
+
+      # #4990: server.cpp keeps wiring the Forensics plugin set and the visibility resolver into
+      # every surface that reads stored responses. A route class built without them fails closed
+      # and would silently lose Forensics rows for every caller, so no unit test notices a
+      # dropped line; this lexical gate does. The self-test deletes each required statement in
+      # memory and proves the gate names it.
+      - name: Forensics tier wiring gate (#4990)
+        run: python3 -I tests/test_forensics_tier_wiring_lexical.py
+
+      - name: Forensics tier wiring gate self-test (#4990)
+        run: python3 -I tests/test_forensics_tier_wiring_lexical_selftest.py
+
+      # #9163: DispatchCaller::record_owner is stamped in derive_dispatch_caller and read only at
+      # the dispatch-record call in build_classified_command; the gate runs its own self-test.
+      - name: Record owner read-site gate (#9163)
+        run: python3 -I tests/test_record_owner_read_site_lexical.py
+
+      # #9163: every Echo and hardware result poll is bound to its dispatch record and owner (Echo also
+      # to the action), each Echo run arm refuses a service-scoped token before dispatching; the gate
+      # runs its own self-test.
+      - name: Poll owner binding wiring gate (#9163)
+        run: python3 -I tests/test_poll_owner_binding_wiring_lexical.py
+
+      # #2146: server.cpp wires the service-token ceiling function onto the REST live read, the MCP
+      # get_device_live tool and the dashboard "Get live info" route, and each handler decides it
+      # before its first dispatch (no unit test builds ServerImpl). Its self-test mutates the real
+      # sources in memory (about ten seconds of CPU).
+      - name: Live service-token ceiling wiring gate (#2146)
+        run: python3 -I tests/test_live_service_ceiling_wiring_lexical.py
+
+      # #9162: the bundle surfaces hold a service-scoped token to its ceiling per step through
+      # DispatchCaller::service_scoped (stamped, threaded by the orchestrator, read by the two
+      # server.cpp binders); no unit test builds ServerImpl, so this pins the wiring. Its self-test
+      # mutates the real sources in memory.
+      - name: Bundle service-token ceiling wiring gate (#9162)
+        run: python3 -I tests/test_bundle_service_ceiling_wiring_lexical.py
+
   docs-lint-release-packaging:
     name: Docs lint (release and packaging)
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -597,14 +643,14 @@ jobs:
       # Every DispatchCaller construction site is a recorded stamped/unstamped decision for
       # `service_scoped` (the service-token ceiling); a new hand-built caller fails here until
       # someone adds a row with a reason. Its self-test mutates the real sources in memory
-      # (about 10 s; kept in this shard because the wiring-tripwires shard has little headroom
-      # under its 5 minute timeout).
+      # (about 15 s on a hosted runner; kept in this shard, not a wiring shard, to spread the load:
+      # see the BUDGET note above the shards).
       - name: DispatchCaller stamping sites gate (#9193)
         run: python3 -I tests/test_dispatch_caller_stamping_sites_lexical.py
 
   changelog-order:
     name: CHANGELOG order
-    needs: [docs-lint-changelog-docs, docs-lint-wiring-tripwires, docs-lint-release-packaging]
+    needs: [docs-lint-changelog-docs, docs-lint-wiring-tripwires, docs-lint-wiring-selftests, docs-lint-release-packaging]
     # always(): a failed or cancelled shard must turn THIS required check red,
     # not leave it skipped (a skipped required check counts as passing).
     if: always()
@@ -618,11 +664,17 @@ jobs:
           python3 -I -c '
           import json, os, sys
           needs = json.loads(os.environ["NEEDS_JSON"])
+          # The exact shard set, not a count, so a renamed or swapped shard
+          # fails here too. Keep it equal to the needs: list above.
+          want = {"docs-lint-changelog-docs", "docs-lint-wiring-tripwires",
+                  "docs-lint-wiring-selftests", "docs-lint-release-packaging"}
+          if set(needs) != want:
+              sys.exit(f"expected shards {sorted(want)}, got {sorted(needs)}")
           bad = {k: v["result"] for k, v in needs.items() if v["result"] != "success"}
-          if not needs or len(needs) != 3:
-              sys.exit(f"expected 3 shards, got {sorted(needs)}")
           for k, r in sorted(bad.items()):
-              print(f"::error::{k} finished {r}")
+              hint = (" (with no failed step, this can mean the shard hit its "
+                      "timeout-minutes)") if r == "cancelled" else ""
+              print(f"::error::{k} finished {r}{hint}")
           sys.exit(1 if bad else 0)
           '
 
@@ -759,6 +811,22 @@ jobs:
 
       - name: Execution owner key tripwire self-test (#5557)
         run: python3 -I tests/test_execution_owner_key_tripwire_selftest.py
+
+  # Token issuance hardening: the self-test of the token issuance tripwire that
+  # `docs-lint-wiring-tripwires` runs. It mutates the server sources in memory and requires every
+  # mutation to be caught. ITS OWN JOB for the same run-time reason as the execution owner key
+  # self-test above (about 25 seconds of CPU, more on a hosted runner). Stdlib only, no build.
+  token-issuance-selftest:
+    name: Token issuance tripwire self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Token issuance tripwire self-test
+        run: python3 -I tests/test_token_issuance_tripwire.py --selftest
 
   # Definition-description lint: shipped definitions (content/definitions and
   # content/packs, as embed_content.py walks them) must carry

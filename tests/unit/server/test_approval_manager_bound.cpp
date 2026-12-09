@@ -250,6 +250,27 @@ TEST_CASE("reserved definition ids: guardian. is reserved beside mcp., with its 
     CHECK(kReservedGuardianDefinitionIdError != kReservedDefinitionIdError);
 }
 
+TEST_CASE("reserved definition ids: file_search_job. is reserved with its own message",
+          "[approval_manager][bound][reserved]") {
+    CHECK(is_reserved_definition_id("file_search_job.create"));
+    CHECK(is_reserved_definition_id("file_search_job."));
+    // A file search job id is reserved but is NOT an MCP tool call.
+    CHECK_FALSE(is_mcp_definition_id("file_search_job.create"));
+
+    // Exact, case-sensitive prefix; the dot is part of it.
+    CHECK_FALSE(is_reserved_definition_id("file_search_job"));
+    CHECK_FALSE(is_reserved_definition_id("file_search_jobx.y"));
+    CHECK_FALSE(is_reserved_definition_id("File_search_job.x"));
+    CHECK_FALSE(is_reserved_definition_id("my.file_search_job.x"));
+
+    // Its own denial token; the mcp. and guardian. tokens are each their own.
+    CHECK(reserved_definition_id_error("file_search_job.x") == kReservedFileSearchJobDefinitionIdError);
+    CHECK(kReservedFileSearchJobDefinitionIdError != kReservedDefinitionIdError);
+    CHECK(kReservedFileSearchJobDefinitionIdError != kReservedGuardianDefinitionIdError);
+    CHECK(reserved_definition_id_error("mcp.x") == kReservedDefinitionIdError);
+    CHECK(reserved_definition_id_error("guardian.x") == kReservedGuardianDefinitionIdError);
+}
+
 // -- origin_redeemable_as: the full matrix --------------------------------------
 
 TEST_CASE("origin_redeemable_as: all 36 (stored, expected) pairs; true ONLY for equal concrete surfaces",

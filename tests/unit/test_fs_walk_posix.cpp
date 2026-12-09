@@ -542,6 +542,30 @@ TEST_CASE("component_fs_posix: list fills the device and inode of the directory 
     CHECK(missing.file_id == 0);
 }
 
+TEST_CASE("fs_walk_posix: a listing reports the owner of the listed directory, whole or paged, and none for a failed one",
+          "[fs_walk][fs_posix]") {
+    // a real directory: the only proof that the uid of the opened directory's own fstat reaches the listing
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "d"));
+    write_file(t.root / "d" / "a.txt", "a");
+    write_file(t.root / "d" / "b.txt", "b");
+    const std::string dir = (t.root / "d").string();
+    struct stat st {};
+    REQUIRE(::stat(dir.c_str(), &st) == 0);
+    const auto whole = plain_ops().list(dir, 100);
+    REQUIRE_FALSE(whole.error);
+    CHECK(whole.owner == static_cast<std::uint64_t>(st.st_uid));
+    CHECK(whole.owner == static_cast<std::uint64_t>(::geteuid())); // the test made the directory
+    const auto page = plain_ops().list_page(dir, {}, 100, {});
+    REQUIRE_FALSE(page.error);
+    CHECK(page.owner == whole.owner);
+    // a directory that cannot be listed has no owner, and a cut listing still has one
+    CHECK_FALSE(plain_ops().list((t.root / "nope").string(), 100).owner.has_value());
+    const auto cut = plain_ops().list(dir, 1);
+    CHECK(cut.truncated);
+    CHECK(cut.owner == whole.owner);
+}
+
 TEST_CASE("component_fs_posix: a directory the account may not open is a permission_denied listing",
           "[runtime][component_inventory][fs_posix][component_fs_posix]") {
     if (::geteuid() == 0) {
@@ -1136,6 +1160,28 @@ TEST_CASE("fs_walk_posix: open_checked says permission_denied for a file the acc
     CHECK(opened.error() == fs_read::ReadStatus::permission_denied);
 }
 
+TEST_CASE("fs_walk_posix: content_stamp reports the owner and the link count of the open file", "[fs_walk][fs_posix]") {
+    // a real file: this is the only proof that the uid and the link count of the descriptor's own fstat reach the stamp
+    Tree t;
+    const fs::path file = t.root / "linked.bin";
+    write_file(file, "abc");
+    const auto first = PosixFs{}.open_checked(file.string());
+    REQUIRE(first.has_value());
+    const auto one = content_stamp(first->file.fd());
+    REQUIRE(one.has_value());
+    CHECK(one->owner == static_cast<std::uint64_t>(::geteuid()));
+    CHECK(one->links == 1);
+    const fs::path second_name = t.root / "linked-again.bin";
+    REQUIRE(::link(file.c_str(), second_name.c_str()) == 0);
+    const auto after = content_stamp(first->file.fd());
+    REQUIRE(after.has_value());
+    CHECK(after->links == 2);
+    CHECK(after->owner == one->owner);
+    const auto again = PosixFs{}.open_checked(second_name.string());
+    REQUIRE(again.has_value());
+    CHECK(content_stamp(again->file.fd())->links == 2); // either name reads the same count
+}
+
 TEST_CASE("fs_walk_posix: content_stamp under stamped_chunk shows a file that moved during the read (P1)",
           "[fs_walk][fs_posix]") {
     using fs_read::ReadStatus;
@@ -1282,6 +1328,48 @@ TEST_CASE("fs_walk_posix: list_page asks the stop hook on the first name and eve
     asked = 0;
     CHECK(ops.list_page(big, {}, 10, [&asked] { return ++asked == 2; }).interrupted);
     CHECK(asked == 2);
+}
+
+TEST_CASE("fs_walk_posix: a page whose floor refuses a name builds no entry for it and makes no lookup for it",
+          "[fs_walk][fs_posix][interrupted]") {
+    // ADR-3010 D8: the page builds no entry for a name it cannot take. Every entry is reported untyped (DT_UNKNOWN), so each
+    // name the page takes costs one logged no-follow stat, and a name it refuses costs none.
+    Tree t;
+    make_files(t.root / "d", 30);
+    const std::string dir = (t.root / "d").string();
+    PosixFsOptions opts;
+    opts.read_dir = [](DIR* d) {
+        struct dirent* e = ::readdir(d);
+        if (e != nullptr)
+            e->d_type = DT_UNKNOWN;
+        return e;
+    };
+    std::vector<std::string> log;
+    const PosixFs fs{std::vector<std::string>{}, [&log](const std::string& p) { log.push_back(p); }, opts};
+    const auto name_lookups = [&] { // the lookups of the page's own names (the directory's hops are logged too)
+        return static_cast<std::size_t>(std::ranges::count_if(log, [&](const std::string& p) { return p.starts_with(dir + "/"); }));
+    };
+
+    // the control: with no floor every name is taken, and each is looked up once
+    const ListResult all = fs.list_page(dir, {}, 100, {});
+    REQUIRE_FALSE(all.error);
+    CHECK(all.entries.size() == 30);
+    CHECK(name_lookups() == 30);
+
+    // a floor at the 20th name: the 20 names at or below it are refused and never looked up, the 10 above it are
+    log.clear();
+    const ListResult above = fs.list_page(dir, {"n000019", false}, 100, {});
+    CHECK(names_of(above).front() == "n000020");
+    CHECK(above.entries.size() == 10);
+    CHECK(name_lookups() == 10);
+    for (const auto& p : log)
+        if (p.starts_with(dir + "/"))
+            CHECK(p > dir + "/n000019");
+
+    // a floor above every name refuses all of them: the directory is read and nothing is looked up
+    log.clear();
+    CHECK(fs.list_page(dir, {"zzz", false}, 100, {}).entries.empty());
+    CHECK(name_lookups() == 0);
 }
 
 TEST_CASE("fs_walk_posix: a directory of exactly kStopPollNames names is asked once, one more name is asked again, "

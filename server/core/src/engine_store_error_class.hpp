@@ -48,7 +48,35 @@ enum class EngineStoreErrorClass {
     // guarantee rather than just documentation. REST 403, MCP
     // kPermissionDenied.
     SecretMismatch,
+    // Token issuance hardening: the store refused to issue (the principal-state gate refused,
+    // the bearer caller's own token failed the under-lock recheck, or the caller was not
+    // recognised). A permission outcome, not input validation and not a conflict: retrying the
+    // same call cannot succeed until the principal's state changes. REST 403, MCP
+    // kPermissionDenied. Distinct from SecretMismatch (a confirm-only outcome): issuance is not
+    // a confirm outcome, so `confirm_result_label` maps it to the shared `client_error` label and
+    // the closed five-label set is unchanged (it has no label of its own).
+    IssuanceRefused,
+    // Token issuance hardening: the issuance INSERT (or the rotation's INSERT/stamp) was
+    // rejected by the database with a PERMANENT SQLSTATE (`is_permanent_store_sqlstate`): the
+    // same statement fails the same way on every retry, so it is a non-retryable server fault,
+    // never the retryable default. REST 500, MCP kInternalError without a retry hint. Chosen by
+    // the store from the SQLSTATE and carried as `kIssuanceStoreRejectedMsg`; never inferred
+    // from free text.
+    PermanentStoreFault,
 };
+
+/// Is this PostgreSQL SQLSTATE a PERMANENT rejection of the statement as written: class 22
+/// (data exception), 23 (integrity constraint violation) or 42 (syntax error or access rule
+/// violation, e.g. 42P01 undefined_table, 42501 insufficient_privilege)? Anything else,
+/// including the connection (08), serialization/deadlock (40), resource (53), lock-not-available
+/// (55P03) and operator-intervention (57) classes, is NOT permanent and keeps the retryable
+/// default. An absent or malformed code is not permanent (fail toward retry, the existing
+/// posture for an unrecognised store fault).
+[[nodiscard]] inline bool is_permanent_store_sqlstate(std::string_view sqlstate) noexcept {
+    return sqlstate.size() == 5 &&
+           (sqlstate.starts_with("22") || sqlstate.starts_with("23") ||
+            sqlstate.starts_with("42"));
+}
 
 [[nodiscard]] inline EngineStoreErrorClass classify_engine_store_error(const std::string& msg) {
     const auto has = [&](std::string_view s) { return msg.find(s) != std::string_view::npos; };
@@ -83,6 +111,22 @@ enum class EngineStoreErrorClass {
     //     independent, but grouped with the other confirm-outcome entries).
     if (has("rotation secret mismatch"))
         return EngineStoreErrorClass::SecretMismatch;
+
+    // 1d. Token issuance refused (`kIssuanceRefusedMsg`, token_issuance_caller.hpp). No
+    //     substring overlap with any key below ("token issuance refused" contains neither
+    //     "unavailable" nor "rotation lock"); the retryable counterparts
+    //     ("token issuance check unavailable, try again", "token issuance lock unavailable,
+    //     try again", `kIssuanceStoreFailedMsg` "token store unavailable, try again")
+    //     deliberately fall to the broad "unavailable" Transient at step 5.
+    if (has("token issuance refused"))
+        return EngineStoreErrorClass::IssuanceRefused;
+
+    // 1e. A permanent SQLSTATE rejection of the issuance statement (`kIssuanceStoreRejectedMsg`,
+    //     token_issuance_caller.hpp). No substring overlap with any key below: it contains
+    //     neither "unavailable" nor "not open" nor "rotation lock", so it must not fall to
+    //     the retryable default at step 7.
+    if (has("token store rejected the request"))
+        return EngineStoreErrorClass::PermanentStoreFault;
 
     // 2. Conflict strings that ALSO contain a broad transient substring —
     //    must win before the broad "unavailable" check below.
@@ -249,6 +293,10 @@ enum class EngineStoreErrorClass {
         return "transient";
     case EngineStoreErrorClass::SecretMismatch:
         return "secret_mismatch";
+    case EngineStoreErrorClass::IssuanceRefused:
+        return "client_error"; // issuance is not a confirm outcome; the closed label set is unchanged
+    case EngineStoreErrorClass::PermanentStoreFault:
+        return "client_error"; // likewise an issuance-only class, unreachable from a confirm
     }
     return "transient"; // unreachable — all enum cases return above
 }

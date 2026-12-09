@@ -175,6 +175,8 @@ follow-ups rather than in-PR changes — none blocks the substrate migration:
   independent pooled connections, a `create_token(principal)` committing concurrently with a bulk
   `revoke_for_principal(principal)` can leave the new token live — a window the old shared
   `db_mtx_` closed. Tracked with #2173.
+  *Update:* issuance now takes the principal lock through the READ COMMITTED helper, so a
+  `revoke_for_principal` queued behind an issuance covers the token it minted (see ADR-2001).
 - **`create_token` DB-error attribution (tracked).** The store now surfaces DB-unavailable /
   pool-timeout errors from `create_token`; the REST/settings callers currently map every
   `create_token` failure to the CSPRNG-entropy metric/audit marker. HTTP status is correct (503);

@@ -841,6 +841,7 @@ jobs:
           # Collect all EXE and DLL files to sign
           $filesToSign = @()
           $filesToSign += Get-ChildItem build-windows -Filter "yuzu-agent.exe" -Recurse
+          $filesToSign += Get-ChildItem build-windows -Filter "yuzu-session-helper.exe" -Recurse
           $filesToSign += Get-ChildItem build-windows -Filter "yuzu_agent_core.dll" -Recurse
           $filesToSign += Get-ChildItem build-windows/agents/plugins -Filter "*.dll" -Recurse
 
@@ -876,6 +877,10 @@ jobs:
 
           # Agent only (ADR-0035): no yuzu-server.exe.
           Copy-Item "build-windows/agents/core/yuzu-agent.exe" "${staging}/bin/"
+
+          # The user-session helper the installer's scheduled task starts in a signed-in user's
+          # session (docs/user-session-bridge.md); it loads yuzu_agent_core.dll from this bin/.
+          Copy-Item "build-windows/agents/core/yuzu-session-helper.exe" "${staging}/bin/"
 
           # Agent core DLL
           Get-ChildItem -Path build-windows -Filter "yuzu_agent_core.dll" -Recurse | Copy-Item -Destination "${staging}/bin/"

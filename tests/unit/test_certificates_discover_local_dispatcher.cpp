@@ -26,6 +26,7 @@
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
 
+#include "command_secrets.hpp"
 #include "local_dispatcher.hpp"
 
 #include "certificates_discover.hpp"
@@ -152,7 +153,7 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan"});
+    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan", "walk"});
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "discover")
@@ -167,6 +168,12 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
     CHECK(found->macos_leg.mechanism != nullptr);
     CHECK(found->windows_leg.mechanism != nullptr);
     CHECK(found->linux_leg.mechanism != nullptr);
+    // the text of each leg names the SSH read, and the OpenPGP read where there is a system keyring location
+    for (const auto* leg : {&found->linux_leg, &found->macos_leg, &found->windows_leg})
+        CHECK(std::string_view(leg->mechanism).find("SSH") != std::string_view::npos);
+    CHECK(std::string_view(found->linux_leg.mechanism).find("OpenPGP") != std::string_view::npos);
+    for (const auto* leg : {&found->macos_leg, &found->windows_leg})
+        CHECK(std::string_view(leg->fallback).find("no system OpenPGP keyring location is read") != std::string_view::npos);
 }
 
 TEST_CASE("certificates plugin: list, details and an unknown action keep their contract beside discover",
@@ -332,6 +339,66 @@ TEST_CASE("certificates plugin: a filter that matches nothing returns coverage a
     plugin->descriptor->shutdown(ctx.get());
 }
 
+TEST_CASE("certificates plugin: discover names this OS's machine SSH directory in one coverage row, and the kind names are checked",
+          "[certificates_discover][dispatcher][ssh]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    // a request the filters cannot match writes coverage rows only, and shape assertions are all this makes about the host
+    constexpr int kMaxSlices = 2;
+    std::string cursor;
+    std::size_t ssh_rows = 0;
+    bool finished = false;
+    for (int i = 0; i < kMaxSlices; ++i) {
+        std::vector<std::pair<std::string, std::string>> params = {{"where", "ssh.principal eq no-such-principal-yuzu-test"}};
+        if (!cursor.empty())
+            params.emplace_back("cursor", cursor);
+        const auto r = run(*plugin, "discover", params);
+        CHECK(r.rc == 0);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE_FALSE(rows.empty());
+        if (columns(rows.back())[1] == "busy") {
+            plugin->descriptor->shutdown(ctx.get());
+            return;
+        }
+        cursor.clear();
+        for (const auto& row : rows) {
+            const auto c = columns(row);
+            if (c[0] == "cursor")
+                cursor = c[1];
+            if (c[0] == "coverage" && (c[1].starts_with("linux:ssh:") || c[1].starts_with("mac:ssh:") || c[1].starts_with("win:ssh"))) {
+                ++ssh_rows;
+                CHECK(c[2] == "machine");
+                CHECK(std::ranges::find(cd::kCoverageStates, std::string_view(c[3])) != cd::kCoverageStates.end());
+                CHECK(cd::known_reason(c[4] == "-" ? std::string_view{} : std::string_view(c[4])));
+            }
+        }
+        if (cursor.empty()) {
+            finished = true;
+            break;
+        }
+    }
+    if (finished)
+        CHECK(ssh_rows == 1); // one source, one row, whatever the host holds
+    // the kind names the table accepts, and one it does not
+    for (const char* kind : {"ssh_key", "ssh_cert", "openpgp", "x509"}) {
+        const auto r = run(*plugin, "discover", {{"kind", kind}, {"where", "occ.source_id eq no-such-source-yuzu-test"}});
+        const auto rows = captured_rows(r.captured);
+        REQUIRE_FALSE(rows.empty());
+        CHECK_FALSE(rows.back().starts_with("discover|invalid|"));
+    }
+    const auto bad = run(*plugin, "discover", {{"kind", "pgp"}});
+    CHECK(bad.rc == 1);
+    const auto bad_rows = captured_rows(bad.captured);
+    REQUIRE(bad_rows.size() == 1); // the trailer alone: nothing was read
+    CHECK(bad_rows[0].starts_with("discover|invalid|bad_value|seq=0|q="));
+    plugin->descriptor->shutdown(ctx.get());
+}
+
 // ---- `scan`, on the same loaded plugin ----
 //
 // The two plugin-level cases of the scan action live here, with the loader helpers. The real per-OS plan is NOT run
@@ -350,7 +417,7 @@ TEST_CASE("certificates plugin: scan is declared on all three legs and its text 
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan"});
+    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan", "walk"});
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "scan")
@@ -372,7 +439,18 @@ TEST_CASE("certificates plugin: scan is declared on all three legs and its text 
         CHECK(note.find(format) != std::string::npos);
     for (const auto* leg : {&found->macos_leg, &found->windows_leg})
         CHECK(std::string_view(leg->fallback).find("user_dir_unmeasured") != std::string_view::npos);
+    // the SSH and OpenPGP names, extensions and the key directories' rule are in the text of the Linux leg
+    for (const char* phrase : {"authorized_keys", ".pub", ".gpg", ".kbx", ".ssh and .gnupg", "owns the file with one link"})
+        CHECK(note.find(phrase) != std::string::npos);
+    // every leg runs the shared SSH and OpenPGP candidate rules and decoders and says so; none opens a file in a key
+    // directory by the general rule
+    for (const auto* leg : {&found->linux_leg, &found->macos_leg, &found->windows_leg}) {
+        CHECK(std::string_view(leg->mechanism).find("SSH and OpenPGP decoders") != std::string_view::npos);
+        CHECK(std::string_view(leg->fallback).find("directory") != std::string_view::npos);
+        CHECK(std::string_view(leg->fallback).find(".gnupg") != std::string_view::npos);
+    }
     CHECK(note.find("changeit") == std::string::npos); // the default password's text is one constant, nowhere else
+    CHECK(note.find("keystore_secret_ref") != std::string::npos); // the one reference parameter, named in the order of tries
 }
 
 TEST_CASE("certificates plugin: an invalid scan request or a forged cursor is refused with exit code 1 and no read",
@@ -397,9 +475,117 @@ TEST_CASE("certificates plugin: an invalid scan request or a forged cursor is re
     refuse("scan", {{"source_kinds", "trust"}}, "bad_source_kinds");
     refuse("scan", {{"source_kinds", "machine,file"}}, "bad_source_kinds");
     refuse("discover", {{"source_kinds", "file"}}, "bad_source_kinds");
+    // `disk` is the walk's own kind: neither of the other two reads it
+    refuse("discover", {{"source_kinds", "disk"}}, "bad_source_kinds");
+    refuse("scan", {{"source_kinds", "disk"}}, "bad_source_kinds");
     refuse("scan", {{"where", "container.formt eq jks"}}, "unknown_key"); // a typo is never an empty answer
     refuse("scan", {{"where", "ks.opened_with near x"}}, "unknown_operator");
     refuse("scan", {{"expires_within_days", "30"}}, "as_of_required");
     refuse("scan", {{"cursor", "cd1.AAAA.00000000000000000000000000000000"}}, "bad_cursor");
+    // a named reference with nothing delivered reads nothing: no scope is installed here, so the one secret read gets NULL
+    refuse("scan", {{"keystore_secret_ref", "it_ks"}}, "secret_not_delivered");
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+TEST_CASE("certificates plugin: scan reads the secret its parameter names, once, by that key, for this plugin only",
+          "[certificates_scan][plugin][secret_ref]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const std::string forged = "cd1.AAAA.00000000000000000000000000000000";
+    const auto first_row = [&](std::string_view action, std::vector<std::pair<std::string, std::string>> params) {
+        const auto r = run(*plugin, action, std::move(params));
+        CHECK(r.rc == 1);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE(rows.size() == 1);
+        return rows[0];
+    };
+    yuzu::agent::CommandSecrets bag;
+    std::string delivered = "value-the-test-delivers"; // CommandSecrets::add takes ownership of the text, wiping this copy
+    bag.add("it_ks", delivered);
+    {
+        yuzu::agent::ScopedCommandSecrets scope("certificates", bag);
+        // the positive control: with the secret delivered the request passes the secret check and reaches the cursor
+        // check, which refuses the forged cursor: the one call site read the value by the key the parameter named
+        CHECK(first_row("scan", {{"keystore_secret_ref", "it_ks"}, {"cursor", forged}}).starts_with("discover|invalid|bad_cursor|"));
+        // another key than the one delivered, and no reference at all, are not the same answer
+        CHECK(first_row("scan", {{"keystore_secret_ref", "it_other"}}).starts_with("discover|invalid|secret_not_delivered|"));
+        CHECK(first_row("scan", {{"cursor", forged}}).starts_with("discover|invalid|bad_cursor|"));
+        // `discover` has no such parameter: it reads no secret, so the reference changes nothing for it
+        CHECK(first_row("discover", {{"keystore_secret_ref", "it_other"}, {"cursor", forged}}).starts_with("discover|invalid|bad_cursor|"));
+    }
+    {
+        // a secret delivered to another plugin is not this plugin's
+        yuzu::agent::ScopedCommandSecrets other_plugin("example", bag);
+        CHECK(first_row("scan", {{"keystore_secret_ref", "it_ks"}}).starts_with("discover|invalid|secret_not_delivered|"));
+    }
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+// ---- `walk`, on the same loaded plugin ----
+//
+// As for `scan`, the real walk plan is never run by a unit test: it would walk the disks of whatever host builds this.
+// What a real host answers is proved by the real-host round, the stages and every rule of the plan over an injected
+// tree in test_certificates_walk.cpp. Here: the declaration, and the refusals that precede any plan.
+
+TEST_CASE("certificates plugin: walk is declared constrained on all three legs and its text says what is not walked",
+          "[certificates_walk][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto* d = plugin->descriptor;
+    std::vector<std::string> actions;
+    for (const char* const* a = d->actions; *a != nullptr; ++a)
+        actions.emplace_back(*a);
+    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan", "walk"});
+    const YuzuActionDescriptor* found = nullptr;
+    for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
+        if (std::string_view{d->action_descriptors[i].action} == "walk")
+            found = &d->action_descriptors[i];
+    REQUIRE(found != nullptr);
+    // the macOS leg spawns the login-keychain argv in its discover stage (the hop discover's own leg declares, rung 2)
+    CHECK(found->linux_leg.rung == 1);
+    CHECK(found->macos_leg.rung == 2);
+    CHECK(found->windows_leg.rung == 1);
+    for (const auto* leg : {&found->linux_leg, &found->macos_leg, &found->windows_leg}) {
+        CHECK(leg->support == YUZU_SUPPORT_CONSTRAINED);
+        REQUIRE(leg->mechanism != nullptr);
+        REQUIRE(leg->fallback != nullptr);
+        CHECK(std::string_view(leg->fallback).find("not_attempted") != std::string_view::npos);
+    }
+    for (const auto* leg : {&found->macos_leg, &found->windows_leg})
+        CHECK(std::string_view(leg->fallback).find("user_dir_unmeasured") != std::string_view::npos);
+}
+
+TEST_CASE("certificates plugin: an invalid walk request or a forged cursor is refused with exit code 1 and no plan built",
+          "[certificates_walk][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const auto refuse = [&](std::vector<std::pair<std::string, std::string>> params, std::string_view reason) {
+        const auto r = run(*plugin, "walk", std::move(params));
+        CHECK(r.rc == 1);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE(rows.size() == 1); // the trailer alone: nothing was read
+        INFO(rows[0]);
+        CHECK(rows[0].starts_with("discover|invalid|" + std::string(reason) + "|seq=0|q="));
+    };
+    refuse({{"source_kinds", "dsik"}}, "bad_source_kinds"); // a typo is never an empty answer
+    refuse({{"source_kinds", "machine,everything"}}, "bad_source_kinds");
+    refuse({{"as_of", "yesterday"}}, "bad_as_of");
+    refuse({{"where", "container.formt eq jks"}}, "unknown_key");
+    refuse({{"expires_within_days", "30"}}, "as_of_required");
+    refuse({{"cursor", "cd1.AAAA.00000000000000000000000000000000"}}, "bad_cursor"); // a forged token
+    refuse({{"cursor", "not a token"}}, "bad_cursor");
     plugin->descriptor->shutdown(ctx.get());
 }

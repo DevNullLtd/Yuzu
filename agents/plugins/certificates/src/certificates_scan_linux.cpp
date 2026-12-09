@@ -21,7 +21,7 @@ constexpr std::size_t kPasswdCap = 4u * 1024 * 1024;
 
 } // namespace
 
-std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {
+std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password) {
     std::vector<cd::Source> plan;
 
     const auto table = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", kMountTableCap);
@@ -29,7 +29,7 @@ std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {
     std::vector<std::string> mounts;
     if (table_ok)
         mounts = yuzu::shared::network_mount_points(table.data, /*strict=*/true);
-    const cd::FileLeg leg = cd::make_posix_file_leg(std::move(mounts), ctx.stop);
+    const cd::FileLeg leg = cd::paced(cd::make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace);
 
     // The local users: a size-capped no-follow read of /etc/passwd, with no deadline of its own (uid 0 and from 1000,
     // at most kMaxScanUsers). A file that cannot be read is one failed source; past the limit, or for a home whose
@@ -45,7 +45,7 @@ std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {
     }
 
     for (const ScanRoot& root : linux_roots(users.users))
-        plan.push_back(table_ok ? scan_source(root, leg) : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
+        plan.push_back(table_ok ? scan_source(root, leg, operator_password) : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
     if (users_gap)
         plan.push_back(std::move(*users_gap));
     return plan;
