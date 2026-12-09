@@ -268,6 +268,33 @@ The field, property and column keys a `field`, `prop` or `occ` row carries and a
 | `openpgp.subkey.usage` | text | `field` row | a usage a subkey's binding signature claims |
 | `openpgp.subkey.expires` | time | `field` row | a subkey's expiry as its binding signature claims it |
 | `openpgp.subkey.revoked` | bool | `field` row | a revocation self-signature of the subkey is present |
+| `crl.number` | text | `field` row | CRL number, uppercase hex with no leading zeros (absent when the list has none) |
+| `crl.entries` | int | `field` row | how many revoked entries the list holds (counted, never listed) |
+| `crl.delta` | bool | `field` row | true on a delta CRL (present only then) |
+| `crl.aki` | bytes | `field` row | the list's authority key identifier |
+| `ocsp.status` | text | `field` row | OCSP response status: successful, malformed_request, internal_error, try_later, sig_required or unauthorized |
+| `ocsp.responder` | text | `field` row | the responder's name, or the hex of its key hash when the response names it by key |
+| `ocsp.responses` | int | `field` row | how many single responses a successful response holds |
+| `ocsp.good` | int | `field` row | how many of them say good |
+| `ocsp.revoked` | int | `field` row | how many of them say revoked |
+| `ocsp.unknown` | int | `field` row | how many of them say unknown |
+| `ocsp.certs` | int | `field` row | how many certificates the response carries (counted, not delivered) |
+| `csr.version` | int | `field` row | PKCS#10 request version number (1) |
+| `csr.attributes` | int | `field` row | how many attributes the request holds (only the extensionRequest attribute is entered) |
+| `ac.serial` | text | `field` row | attribute certificate serial, uppercase hex with no leading zeros |
+| `ac.holder` | text | `field` row | a holder of the attribute certificate: a base certificate's issuer name, then ;serial= and its serial in hex, or the first name of an entity name |
+| `ac.attributes` | int | `field` row | how many attributes the attribute certificate holds (their values are never read) |
+| `ctl.usage` | text | `field` row | the subject usage OIDs of a certificate trust list, comma-joined |
+| `ctl.sequence` | text | `field` row | the sequence number of a certificate trust list, hex |
+| `ctl.entries` | int | `field` row | how many trusted subjects the trust list holds (counted, never listed) |
+| `tst.policy` | oid | `field` row | the policy of a timestamp token |
+| `tst.serial` | text | `field` row | the serial number of a timestamp token, hex |
+| `tst.hash_alg` | text | `field` row | the hash algorithm of a timestamp token's message imprint |
+| `tst.tsa` | text | `field` row | the name of the time-stamping authority, when the token names one |
+| `cvc.profile` | int | `field` row | the profile identifier of a card verifiable certificate |
+| `cvc.role` | oid | `field` row | the OID of the holder's authorisation template in a card verifiable certificate |
+| `efi.variable` | text | `prop` row | the firmware variable a certificate was read from: PK, KEK, db, dbx, MokListRT or MokListXRT |
+| `efi.owner` | text | `prop` row | the owner GUID of the signature entry a firmware certificate was read from |
 | `occ.added` | time | `prop` row | when the store recorded the certificate (store-added time) |
 | `occ.modified` | time | `prop` row | when the store last changed the entry |
 | `file.birth` | time | `prop` row | file birth time |
@@ -311,7 +338,7 @@ The field, property and column keys a `field`, `prop` or `occ` row carries and a
 | `occ.user` | text | `occ` column | user of a per-user place |
 | `occ.container` | text | `occ` column | container (service) of a place |
 | `occ.alias` | text | `occ` column | alias in the store |
-| `kind` | text | the object | x509, ssh_cert, ssh_key or openpgp |
+| `kind` | text | the object | x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc |
 
 ```mermaid
 sequenceDiagram

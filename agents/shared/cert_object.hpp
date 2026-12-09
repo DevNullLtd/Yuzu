@@ -38,10 +38,12 @@
 
 namespace yuzu::shared::cert {
 
-enum class Kind : std::uint8_t { x509, ssh_cert, ssh_key, openpgp };
+enum class Kind : std::uint8_t { x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc };
 
-/// The `kind` column's vocabulary, in enum order.
-inline constexpr std::array<std::string_view, 4> kKindNames = {"x509", "ssh_cert", "ssh_key", "openpgp"};
+/// The `kind` column's vocabulary, in enum order. A kind travels by this name (a row, a `kind` predicate, a cursor),
+/// never by its number.
+inline constexpr std::array<std::string_view, 11> kKindNames = {
+    "x509", "ssh_cert", "ssh_key", "openpgp", "crl", "ctl", "csr", "attr_cert", "ocsp_response", "timestamp_token", "cvc"};
 
 [[nodiscard]] constexpr std::string_view kind_name(Kind k) noexcept {
     return kKindNames[static_cast<std::size_t>(k)];
@@ -69,10 +71,10 @@ struct ObjectRecord {
     Kind kind{Kind::x509};
     std::string id; // object_id of the exact bytes
     DecodeStatus decode{DecodeStatus::failed};
-    /// The bytes read as an object of their kind (CertWalk::certificate_shaped, or libcrypto parsed them as X.509):
-    /// a malformed one is still a certificate and is delivered as a failed decode. false for anything else a label
-    /// framed (a key body, a request, a CRL), or an SSH or OpenPGP item its decoder refuses: a driver delivers no
-    /// row, and no bytes, of such an object.
+    /// The bytes read as an object of their kind (CertWalk::certificate_shaped, or libcrypto parsed them as X.509, or
+    /// the decoder of a relative kind accepted them): a malformed X.509 one is still a certificate and is delivered
+    /// as a failed decode. false for anything else a label framed (a key body), or an item its decoder refuses: a
+    /// driver delivers no row, and no bytes, of such an object.
     bool walked_as_certificate{false};
     // the common columns; "unknown" or empty when the object did not give them
     std::string subject, issuer, not_before, not_after, key_alg, sig_alg;

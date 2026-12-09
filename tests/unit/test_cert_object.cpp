@@ -10,6 +10,8 @@
  *  - occurrence identity: leaving alias, ordinal or a property out of the NON-inputs, or a place field out of
  *    the inputs, fails the stability and difference cases; writing the fields without a length prefix fails
  *    the moved-byte vectors.
+ *  - kinds: a kind added to the enum without its name (or in another place than its name), or a name that does
+ *    not read back to its kind, fails the kind case.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -18,7 +20,10 @@
 
 #include "cert_corpus_fixtures.hpp"
 
+#include <array>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace cert = yuzu::shared::cert;
@@ -290,4 +295,30 @@ TEST_CASE("cert_object: occ_id length-prefixes every field, so a byte moved betw
     put("c");
     put("0");
     CHECK(cert::occ_id(id, pinned) == yuzu::shared::sha256_hex(expected_input).substr(0, 32));
+}
+
+TEST_CASE("cert_object: the eleven kinds are named in enum order and read back by name", "[cert_object]") {
+    constexpr std::array<std::pair<cert::Kind, std::string_view>, 11> kKinds = {{
+        {cert::Kind::x509, "x509"},
+        {cert::Kind::ssh_cert, "ssh_cert"},
+        {cert::Kind::ssh_key, "ssh_key"},
+        {cert::Kind::openpgp, "openpgp"},
+        {cert::Kind::crl, "crl"},
+        {cert::Kind::ctl, "ctl"},
+        {cert::Kind::csr, "csr"},
+        {cert::Kind::attr_cert, "attr_cert"},
+        {cert::Kind::ocsp_response, "ocsp_response"},
+        {cert::Kind::timestamp_token, "timestamp_token"},
+        {cert::Kind::cvc, "cvc"},
+    }};
+    REQUIRE(cert::kKindNames.size() == kKinds.size());
+    for (std::size_t i = 0; i < kKinds.size(); ++i) {
+        INFO(kKinds[i].second);
+        CHECK(static_cast<std::size_t>(kKinds[i].first) == i); // the name table is indexed by the enum
+        CHECK(cert::kind_name(kKinds[i].first) == kKinds[i].second);
+        CHECK(cert::kind_from_name(kKinds[i].second) == kKinds[i].first);
+    }
+    CHECK_FALSE(cert::kind_from_name("ocsp").has_value());
+    CHECK_FALSE(cert::kind_from_name("CRL").has_value());
+    CHECK_FALSE(cert::kind_from_name("").has_value());
 }
