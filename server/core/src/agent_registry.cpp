@@ -17,6 +17,7 @@
 #include "dex_perf_rules.hpp"
 #include "guardian_backend_fleet_tags.hpp" // yuzu.guardian_backend fleet rollup + device accessors (#2240)
 #include "guardian_health_fleet_tags.hpp" // Guardian M1 health-stream fleet telemetry table (#2298 gate 3, item 6d)
+#include "spark_file_verify_fleet_tags.hpp" // File verification count set (#7658)
 #include "guardian_arm_fleet_tags.hpp" // Guardian arm-ledger fleet telemetry table (rung 9c PR-3)
 #include "guardian_baseline_fleet_tags.hpp" // Guardian baseline-persistence fleet telemetry table (#5605)
 #include "guardian_io_ceiling_fleet_tags.hpp" // Guardian io-ceiling fleet telemetry table (rung 9c PR-3)
@@ -3625,6 +3626,17 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             keys[i] = kGuardianSparkFaultMetrics[i].tag;
         return keys;
     }();
+    // #7658: the File mechanism's directory-identity verification set (kSparkFileVerifyRows): the
+    // same COUNT OF AGENTS per normalized `os` shape as the fault trio above, read through the
+    // shared closed-set helper. One bucket per os the sweep saw, built from THIS sweep only.
+    std::unordered_map<std::string, SparkCountOsBucket<kNSparkFileVerifyRows>> sfv_os;
+    // Same static-destruction-safety rationale as gj_keys above.
+    static const std::array<std::string, kNSparkFileVerifyRows> sfv_keys = [] {
+        std::array<std::string, kNSparkFileVerifyRows> keys;
+        for (std::size_t i = 0; i < kNSparkFileVerifyRows; ++i)
+            keys[i] = kSparkFileVerifyRows[i].tag;
+        return keys;
+    }();
     // Same static-destruction-safety rationale as gj_keys above.
     static const std::array<std::string, kNGuardianHealthMetrics> gh_keys = [] {
         std::array<std::string, kNGuardianHealthMetrics> keys;
@@ -4107,6 +4119,30 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             }
         }
 
+        // #7658: the File verification set, a count of agents per os. The bucket is touched for
+        // EVERY agent so `_reporting`/`_tag_rejected` publish (0 included) for each os the sweep
+        // saw. Measured only if the presence row (a 0/1 witness the agent writes LAST) is valid AND
+        // all six tags are present; a partial set or a refused value is counted once in `rejected`
+        // and a partial set is in no count. A measured agent with a refused sibling value is in
+        // `reporting` AND `rejected`; its valid rows count and a count never exceeds `reporting`.
+        // A fully absent set is skipped (every released agent today). Six in-place lookups under
+        // the existing mu_ pass: no copy, no new lock.
+        {
+            auto& bucket = sfv_os[net_os];
+            SparkCountSetTally tally;
+            std::array<bool, kNSparkFileVerifyRows> counted{};
+            tally_spark_count_rows(snap.status_tags, sfv_keys, kSparkFileVerifyPresenceIndex, tally,
+                                   counted);
+            if (tally.rejected(kNSparkFileVerifyRows))
+                ++bucket.rejected;
+            if (tally.measured(kNSparkFileVerifyRows)) {
+                ++bucket.reporting;
+                for (std::size_t i = 0; i < kNSparkFileVerifyRows; ++i)
+                    if (counted[i])
+                        ++bucket.counts[i];
+            }
+        }
+
         // Guardian durable lifecycle-journal telemetry (#2298 gate 3). Unconditional -
         // unlike spark there is no posture/denominator tag to gate on: the writer is
         // sparse, so simply having a key IS the report. Reads go through get_view() so
@@ -4532,6 +4568,15 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
                     .gauge(kGuardianSparkFaultMetrics[i].gauge, {{kGuardianSparkFaultLabelOs, os}})
                     .set(static_cast<double>(bucket.counts[i]));
     }
+
+    // #7658: the File verification set, published from the SAME table the HELP is registered from.
+    // The whole family (six counts and both meta gauges) is cleared and republished by one call,
+    // from this sweep's buckets only (NOT scrape-atomic: see the publisher's note, which sets
+    // `_reporting` last). An os with a fresh agent publishes both meta gauges (0 included), its
+    // counts exist only while its `_reporting` is above 0, and when the last fresh agent of an os
+    // ages out every series for that os disappears at the next sweep.
+    publish_spark_count_set(metrics, kSparkFileVerifyRows, kSparkFileVerifyReportingGauge,
+                            kSparkFileVerifyTagRejectedGauge, sfv_os);
 
     // #7658: reached only when every step above completed (a throw leaves the previous value). A
     // sweep that throws part-way leaves the families above half-published, which is why this
