@@ -466,7 +466,7 @@ certificates read before it are kept. A property list is read up to 1 MiB (after
 payloads and 8 levels of nested payload dictionaries, and a data element decodes to at most 4 MiB; a bound reached is
 `partial` with `format_unsupported`. The byte bound is what bounds the parse's memory, because the size of libxml2's tree
 follows the count of nodes, attributes and text runs and no count taken before the parse bounds it (the plugin's own parse of
-a 1 MiB document of five shapes peaked at 41 to 61 MB resident on a local Mac host, one run each). Each certificate of a
+a 1 MiB document of five shapes peaked at 40 to 61 MB resident on a local Mac host, one run each). Each certificate of a
 profile carries `profile.kind` and `profile.payload`.
 
 **Passwords and keys (D10c).** A scan takes at most one keystore password, and takes it by reference. The owner
