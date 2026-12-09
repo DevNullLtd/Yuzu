@@ -1573,42 +1573,44 @@ if host_machine.system() == 'windows'
 endif
 
 # The Registry sweeper scale cases (#10013), four hidden cases. They arm 257, 256 and 500 real
-# registry watches and watch the sweeper's pass counter, which costs seconds per case, and agent shards B and D have almost no
-# headroom (see the shard budget notes above), so the cases are hidden from every shard by their [.]
-# tag and run here alone, the same pattern as the component_inventory entry above. Windows only: the
-# cases do not exist elsewhere (the Registry mechanism is Windows-only). No --allow-running-no-tests,
-# so a renamed tag fails loudly.
+# registry watches and watch the sweeper's pass counter, which costs seconds per case, and agent
+# shards B and D have almost no headroom (see the shard budget notes above), so the cases are hidden
+# from every shard by their [.] tag and run here alone, the same pattern as the component_inventory
+# entry above. Windows only: the cases do not exist elsewhere (the Registry mechanism is
+# Windows-only). No --allow-running-no-tests, so a renamed tag fails loudly.
 #
 # Measured: about 5 s for the first three cases together on one Windows rig (author-reported, 3 of 3
 # runs), on the test code of 505a539b90, BEFORE the RAII ScratchRegTree and the `passes > pre` guard
-# were added. The fourth case (a nudge earns a full rotation at 500 watches) was added after that run
-# and its duration is unmeasured: expected a few seconds (arming 500 keys, then four settle windows
-# of at least 0.5 s each, two around each of its two nudges), so the entry should take under 15 s,
-# which is an estimate and not a measurement. The later edits (the quiet-window bound constant, the 60 s
-# timeout below, the removal of is_parallel: false and the fourth case) were authored on Linux and
-# were never compiled or run on Windows either. The fails-on-unfixed property is reasoned from the
-# code, not run. timeout is 60 s, which is twelve times the measured 5 s and four times the 15 s
-# estimate: inside the 50 percent budget rule (docs/testing/unit-test-conventions.md) on both
-# figures, and unchanged by the fourth case. It is not tighter on purpose, and it is not a
-# guarantee: the cases' own deadlines add up to more than 60 s in the worst case (30 s to arm, then
-# up to 10 s of settling in each of the 257 and 256 cases; the 500 case alone allows 30 s to arm
-# and, per nudge, 10 + 5 + 10 s of settling and waiting, 80 s in all), so on a
-# pathologically slow runner meson can kill the process before a named CHECK fails, and the scratch tree of a killed process is leaked
-# (no janitor covers the `SparkB1_*` keys under HKCU\Software\Yuzu).
+# were added. The fourth case (a nudge earns a full rotation at 500 watches) was added after that
+# run and its duration is unmeasured: expected a few seconds (arming 500 keys, then four settle
+# windows of at least 0.5 s each, two around each of its two nudges), so the entry should take under
+# 15 s, which is an estimate and not a measurement. The later edits (the quiet-window bound
+# constant, the 60 s timeout below, the removal of is_parallel: false and the fourth case) were
+# authored on Linux and were never compiled or run on Windows either. The fails-on-unfixed property
+# is reasoned from the code, not run. timeout is 60 s, which is twelve times the measured 5 s and
+# four times the 15 s estimate: inside the 50 percent budget rule
+# (docs/testing/unit-test-conventions.md) on both figures, and unchanged by the fourth case. It is
+# not tighter on purpose, and it is not a guarantee: the cases' own deadlines add up to more than 60
+# s in the worst case (30 s to arm, then up to 10 s of settling in each of the 257 and 256 cases;
+# the 500 case alone allows 30 s to arm and, per nudge, 10 + 5 + 10 s of settling and waiting, 80 s
+# in all), so on a pathologically slow runner meson can kill the process before a named CHECK fails,
+# and the scratch tree of a killed process is leaked (no janitor covers the `SparkB1_*` keys under
+# HKCU\Software\Yuzu).
 #
-# The entry stays parallel (no is_parallel: false). Direction 1, other shards disturbing these cases:
-# the cases run with the periodic path verification off (make_registry_mechanism() seeds it to 0), so
-# the ancestor event chain is off too (chain_enabled() requires an interval above 0) and key churn
-# elsewhere under HKCU\Software cannot wake these watches during the quiet windows. Direction 2,
-# these cases disturbing other shards: this entry creates and deletes up to 500 child keys under
-# HKCU\Software\Yuzu\SparkB1_<tag>_<pid>_<salt>_<n> (salted per process) while other shards create
-# SparkB1_ siblings concurrently. The chain cases of shard F root their own salted trees at
-# HKCU\Software\<salted> and watch their ancestors without the subtree flag, for name changes, so by
-# reading the code the churn here, two levels below HKCU\Software, is not a direct-child change of
-# the node every chain shares (the one exception is the first creation of HKCU\Software\Yuzu, if it
-# does not yet exist). Shard F's notes say exact-count and quiet-window checks there have
-# been broken by sibling writers under the shared node HKCU\Software. This is therefore not a new
-# class of exposure, but it has not been run concurrently, and no claim is made that it is safe.
+# The entry stays parallel (no is_parallel: false). Direction 1, other shards disturbing these
+# cases: the cases run with the periodic path verification off (make_registry_mechanism() seeds it
+# to 0), so the ancestor event chain is off too (chain_enabled() requires an interval above 0) and
+# key churn elsewhere under HKCU\Software cannot wake these watches during the quiet windows.
+# Direction 2, these cases disturbing other shards: this entry creates and deletes up to 500 child
+# keys under HKCU\Software\Yuzu\SparkB1_<tag>_<pid>_<salt>_<n> (salted per process) while other
+# shards create SparkB1_ siblings concurrently. The chain cases of shard F root their own salted
+# trees at HKCU\Software\<salted> and watch their ancestors without the subtree flag, for name
+# changes, so by reading the code the churn here, two levels below HKCU\Software, is not a
+# direct-child change of the node every chain shares (the one exception is the first creation of
+# HKCU\Software\Yuzu, if it does not yet exist). Shard F's notes say exact-count and quiet-window
+# checks there have been broken by sibling writers under the shared node HKCU\Software. This is
+# therefore not a new class of exposure, but it has not been run concurrently, and no claim is made
+# that it is safe.
 if host_machine.system() == 'windows'
   test(
     'agent spark registry sweeper scale (#10013)',

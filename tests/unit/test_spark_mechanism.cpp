@@ -37591,7 +37591,7 @@ TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this p
 //
 // These cases are hidden (`[.]`) and run only through the dedicated Windows-only entry
 // 'agent spark registry sweeper scale (#10013)' in tests/meson.build, selected by [10013]: arming
-// 257 real keys costs seconds, and the agent shards B and D have almost no headroom.
+// up to 500 real keys costs seconds, and the agent shards B and D have almost no headroom.
 //
 // Status (author-reported, one Windows rig, 2026-12-09): the first three cases were built under
 // MSVC and run against the fixed Registry mechanism, and all three passed in 3 of 3 runs (about
@@ -37827,27 +37827,43 @@ TEST_CASE("Registry sweeper (real mechanism): one nudge earns a full rotation ab
     // it continues), pass 2 makes 256 more (512 >= 500, so it stops): exactly 2. The bound is
     // [2, 4]: one stray wake is a full rotation of its own (two more passes), and a loaded
     // runner that spends the 5 ms budget early adds a pass; a third stray wake is not tolerated.
-    // The second nudge repeats the check because it is the one that needs the reset: it starts
-    // with the count at 512 or more, so only a zeroing wake earns its rotation.
+    // The second nudge repeats the check as a second, independent observation: it guards the
+    // shape where the first rotation works but leaves state behind that suppresses the next one.
     //
     // Mutants, REASONED FROM THE CODE and NOT RUN (no Windows rig was available):
     //   M-a  the body of the `processed > 0 && visited < size` branch deleted (never continues):
-    //        one pass per nudge, delta 1, fails the lower bound. Cases 1 and 2 and the zero-progress
-    //        case all still pass (the sweeper sleeps), which is why this case exists.
-    //   M-e  the zeroing in sweeper_main() removed: the count only grows, so once a rotation has
-    //        ended it is 500 or more and every later wake is a single pass. Arming has usually
-    //        pushed it past 500 already (the first nudge fails); if it had not, the first nudge
-    //        takes it to 512 or more and the SECOND nudge is a single pass. Delta 1, fails.
-    //   M-b  `processed > 0` removed, M-c  the `< watches_.size()` test removed: killed by the
-    //        existing cases (the 257 case and the zero-progress case; the sweeper never sleeps
-    //        and this case's own first settle fails too).
-    //   M-d  `<` changed to `<=`: EXPECTED TO SURVIVE here. At N=500 the count after pass 2 is 512
+    //        one pass per nudge, delta 1, fails the lower bound. Cases 1 and 2 and the
+    //        zero-progress case all still pass (the sweeper sleeps), which is why this case
+    //        exists. The same delta of 1 kills a continuation that sets
+    //        sweep_rotation_pending_ but not nudged_ (the sweeper sleeps after pass 1).
+    //   M-e  the zeroing in sweeper_main() removed: the count is raised only at truncation sites
+    //        and only grows. Arming past 256 watches runs truncated passes (256 visits each), so
+    //        it is already 256 or more before the first nudge; one more truncated pass takes it
+    //        past 500 and the rotation stops. The FIRST nudge earns one pass: delta 1, fails.
+    //        (Arming usually pushes the count past 512 by itself.)
+    //   M-f  the `!sweep_rotation_pending_` guard removed in sweeper_main() (zero on every wake,
+    //        continuations included): each pass counts 256 from zero, so 256 < 500 holds forever,
+    //        the rotation never ends and the first settle below fails. The 257 case fails the
+    //        same way (256 < 257 on every pass).
+    //   M-c  the `< watches_.size()` test removed: every truncated pass with progress continues,
+    //        so the sweeper never sleeps above 256 watches. Killed by the 257 case and by the
+    //        first settle below. It survives the zero-progress case (no progress, no nudge).
+    //   M-b  `processed > 0` removed: killed by the zero-progress case ONLY (progress 0 keeps the
+    //        count under the watch count and the pass re-nudges at once). It survives this case
+    //        and the 257 case: a pass at N=257 or N=500 always has visits.
+    //   Survivors (residuals, not killed here):
+    //   M-d  `<` changed to `<=`: EXPECTED TO SURVIVE. At N=500 the count after pass 2 is 512
     //        and 512 <= 500 is false, so the mutant behaves exactly like the original. The two
     //        differ only where the count lands exactly on the watch count (N = 512, 768, ...,
     //        or an exact landing after a budget truncation), where the mutant runs one extra
     //        pass of 256 visits: a near-equivalent mutant (one wasted pass, no wrong result).
     //        Killing it would need N=512 and a delta of exactly 2 against a 3, which a stray
     //        wake (two more passes) makes unreliable, so no bound here tries.
+    //   M-h  a continuation threshold of `2 * watches_.size()`: four passes at N=500 (256, 512,
+    //        768 and 1024 visits; stops at 1024 >= 1000), which is the upper bound. An
+    //        over-rotation, wasteful and not wrong, and not killed.
+    //   M-a plus one stray single-pass wake in a nudge window gives delta 2 and passes; it needs
+    //        a stray wake in each of the two windows (unlikely, not excluded).
     // Unfixed code (reasoned): the sweeper never sleeps at N=500, so the first settle below fails.
     constexpr std::size_t kWatches = 500;
     ScratchRegTree tree("s10013_rot", kWatches);
