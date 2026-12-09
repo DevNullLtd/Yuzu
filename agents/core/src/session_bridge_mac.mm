@@ -57,14 +57,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using SteadyTime = Clock::time_point;
 
-/// How long a start waits for the helper to dial in after launchd was told to start it. A start that
-/// replaces a running instance took 1.04 s with the helper's launchd throttle set to one second (stand-in
-/// measurement on one Mac, memo outcome 6), a first start 28 ms; the bound is ten times the slower.
-constexpr std::chrono::seconds kMacConnectBound{10};
-/// How long a received frame may wait for room in the inbox. A reader that does not drain two frames in
-/// this time is wedged: the channel is closed rather than hold the connection's queue for ever.
-constexpr std::chrono::seconds kMacInboxPushBound{10};
-
 std::chrono::milliseconds time_left(SteadyTime until) {
     return (std::max)(std::chrono::milliseconds::zero(),
                       std::chrono::duration_cast<std::chrono::milliseconds>(until - Clock::now()));

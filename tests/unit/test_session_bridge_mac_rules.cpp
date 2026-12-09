@@ -6,10 +6,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "mac_session_trigger.hpp"
+#include "session_bridge.hpp"
 #include "session_bridge_mac_rules.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <span>
 #include <string>
@@ -47,6 +50,17 @@ std::string frame_of(std::uint32_t id = 7) {
 }
 
 } // namespace
+
+// The figures an accepted clause names. A change to one is a change to the clause, so it stops the build
+// here until the ADR text moves with it. ADR-3003, macOS Update: the helper leaves after 60 s idle.
+// ADR-3008 D6, the user-session bridge table: read_gui_sessions 5000 ms, the launchctl start 5000 ms,
+// and the helper's connect wait, 10 s. The inbox bound is the channel's own: a reader that does not drain
+// two frames in 10 s is wedged.
+static_assert(kHelperIdle == std::chrono::seconds{60});
+static_assert(kGuiSessionsDeadline == std::chrono::milliseconds{5000});
+static_assert(kSessionKickDeadline == std::chrono::milliseconds{5000});
+static_assert(kMacConnectBound == std::chrono::seconds{10});
+static_assert(kMacInboxPushBound == std::chrono::seconds{10});
 
 TEST_CASE("mac rules: the user key round trips and is strict", "[session_bridge][mac_rules]") {
     CHECK(user_key_of_uid(501) == "uid:501");

@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -42,6 +43,16 @@ inline constexpr std::string_view kMacHelperSigningId = "com.yuzu.session-helper
 inline constexpr std::string_view kLaunchctlPath = "/bin/launchctl";
 /// The one key of an XPC message that carries a frame.
 inline constexpr std::string_view kMacFrameKey = "f";
+
+// ── Bounds ───────────────────────────────────────────────────────────────────
+
+/// How long a start waits for the helper to dial in after launchd was told to start it. A start that
+/// replaces a running instance took 1.04 s with the helper's launchd throttle set to one second (stand-in
+/// measurement on one Mac, memo outcome 6), a first start 28 ms; the bound is ten times the slower.
+inline constexpr std::chrono::seconds kMacConnectBound{10};
+/// How long a received frame may wait for room in the inbox. A reader that does not drain two frames in
+/// this time is wedged: the channel is closed rather than hold the connection's queue for ever.
+inline constexpr std::chrono::seconds kMacInboxPushBound{10};
 
 // ── The account key ──────────────────────────────────────────────────────────
 
