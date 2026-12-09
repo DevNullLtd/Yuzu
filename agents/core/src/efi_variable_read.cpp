@@ -125,7 +125,7 @@ const EfiSyscalls kRealSyscalls{
     const std::string path = std::string(kEfivarsDir) + '/' + std::string(detail::efivars_file_name(var));
     int raw;
     do {
-        raw = sys.open_path(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        raw = sys.open_path(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
     } while (raw < 0 && errno == EINTR);
     const ScopedFd fd{raw}; // the statement after the open: nothing below closes it by hand
     if (!fd) {

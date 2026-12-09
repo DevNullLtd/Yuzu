@@ -24,7 +24,7 @@
  *  - the regular-file test (`is_regular` in judge): "the descriptor must be a regular file", and "never read".
  *  - the pre-read check in read_os (`if (!is_efivarfs(...) || !is_regular(...)) return f;`): "never read" (a refused
  *    descriptor receives zero reads).
- *  - the open's flags (O_RDONLY, O_NOFOLLOW, O_CLOEXEC): "the open".
+ *  - the open's flags (O_RDONLY, O_NOFOLLOW, O_NONBLOCK, O_NOCTTY, O_CLOEXEC): "the open".
  *  - the cap (`> kMaxEfiVariableBytes`) and the buffer one octet past it: "the cap" (both the verdict and how many
  *    octets the worker asks for).
  *  - the attribute octets being dropped: "an ok answer".
@@ -615,7 +615,7 @@ TEST_CASE("efi variable read: a read that blocks past the deadline answers Timed
 #if defined(__linux__)
 
 TEST_CASE("efi variable read (OS calls): the open reaches the fixed file of the variable, read-only, without following a "
-          "link, close-on-exec",
+          "link or blocking on a planted node, close-on-exec",
           "[efi][efi_variable_read]") {
     for (const EfiVar var : {EfiVar::pk, EfiVar::kek, EfiVar::db, EfiVar::dbx, EfiVar::mok_list, EfiVar::mok_list_x}) {
         INFO("variable " << static_cast<int>(var));
@@ -631,6 +631,8 @@ TEST_CASE("efi variable read (OS calls): the open reaches the fixed file of the 
         CHECK((g_os.flags & O_ACCMODE) == O_RDONLY);
         CHECK((g_os.flags & O_NOFOLLOW) != 0);
         CHECK((g_os.flags & O_CLOEXEC) != 0);
+        CHECK((g_os.flags & O_NONBLOCK) != 0); // a FIFO planted at the path does not block the open
+        CHECK((g_os.flags & O_NOCTTY) != 0);
         CHECK((g_os.flags & (O_CREAT | O_TRUNC | O_APPEND)) == 0);
     }
 }

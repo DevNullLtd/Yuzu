@@ -11,10 +11,11 @@
  * /sys/firmware/efi/efivars. No caller passes a path or a name, so no caller-supplied text reaches the open. The
  * six names and their GUIDs are in detail::efivars_file_name.
  *
- * THE WORKER OWNS THE DESCRIPTOR (ADR-3008 D3). Linux: the file is opened O_RDONLY | O_NOFOLLOW | O_CLOEXEC, the
- * descriptor is owned by a ScopedFd from the statement after the open, and the worker closes it on its own thread
- * when it returns. The caller receives copied bytes. The open is NOT closed by the caller, and nothing the worker
- * opened outlives it. No privilege is enabled or changed: the read is made with whatever the agent already holds.
+ * THE WORKER OWNS THE DESCRIPTOR (ADR-3008 D3). Linux: the file is opened O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
+ * O_NOCTTY | O_CLOEXEC (the flags of a read of a fixed path, posix_secure_read.hpp), the descriptor is owned by a
+ * ScopedFd from the statement after the open, and the worker closes it on its own thread when it returns. The caller
+ * receives copied bytes. The open is NOT closed by the caller, and nothing the worker opened outlives it. No privilege
+ * is enabled or changed: the read is made with whatever the agent already holds.
  *
  * TWO ANSWERS. `status` is the single-flight driver's own BoundedStatus, unchanged (TimedOut, Busy, Abandoned and
  * Rejected are four causes, not one timeout: ADR-3008 D4). `variable` and `data` mean something only when `status`
@@ -41,9 +42,10 @@
  *                       file too short to hold the attribute octets
  *   unsupported         this OS has no read
  *
- * RESIDUALS. fstatfs judges the descriptor after the open, so an open that blocks inside a filesystem that is not
- * efivarfs holds this call's slot until the OS returns (the deadline frees the caller, not the worker). No stamp is
- * taken: a variable rewritten between the open and the read reads as whatever the read finds.
+ * RESIDUALS. fstatfs judges the descriptor after the open, so an open that the filesystem itself blocks holds this
+ * call's slot until the OS returns (the deadline frees the caller, not the worker); O_NONBLOCK keeps a planted node
+ * such as a FIFO from blocking it. No stamp is taken: a variable rewritten between the open and the read reads as
+ * whatever the read finds.
  */
 
 #include <yuzu/agent/bounded_status.hpp> // types only: a plugin includes this header (ADR-3008 D5)
