@@ -196,8 +196,11 @@ enum class ReplyClass { ack, closed, reject };
 
 enum class KickOutcome { started, not_loaded, no_gui_domain, deadline, failed };
 
-/// launchctl exit codes measured on one Mac (stand-ins; see docs/user-session-bridge.md): 0 started;
-/// 113 "Could not find service ... in domain for user gui"; 112 "Could not find domain for user gui".
+/// launchctl exit codes. 0 and 113 were measured on kickstart (step 0, a stand-in on one Mac): 0 started;
+/// 113 "Could not find service ... in domain for user gui". 112 is launchctl's own code for a missing
+/// domain (`launchctl error 112` prints "Could not find specified domain"); a kickstart into a gui domain
+/// that does not exist was not run. Any other non-zero code ends the start as `failed`, so only the
+/// provenance token differs between 112 and the rest.
 inline constexpr int kLaunchctlNoDomain = 112;
 inline constexpr int kLaunchctlNoService = 113;
 
