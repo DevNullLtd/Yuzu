@@ -5,10 +5,12 @@
  * agents/shared header whose includers must carry it.
  *
  * PUBLIC KEYS ONLY. The refusal is decided on member NAMES alone, by a scan that runs before any value is
- * built (`detail::Preflight`, one SAX pass over every member of the text, repeated ones included): a member named
- * d, p, q, dp, dq, qi, oth or k at ANY depth refuses the whole file. The scan stops at the name, so the value of
- * a private member is never lexed, copied or measured. `private_seen` is set by that name and by nothing else,
- * and nothing at all is yielded: a file with one private key and two public ones yields none of the three.
+ * built (`detail::Preflight`, one SAX pass over every member of the text): a member named d, p, q, dp, dq, qi, oth
+ * or k at ANY depth refuses the whole file. The scan stops at the name, so the value of a private member is never
+ * lexed, copied or measured. `private_seen` is set by that name and by nothing else, and nothing at all is
+ * yielded: a file with one private key and two public ones yields none of the three. The same scan refuses a file
+ * in which one object names a member twice (`{"kty":"RSA","kty":"EC"}`), so every key is read from one reading of
+ * its members: the file is not ok, `private_seen` stays false and no key is yielded.
  *
  * ONE RESULT PER KEY. `keys` holds one JwkKey per accepted key, in file order, so each key's canonical bytes, its
  * `kid`, `use` and `alg` and its own certificates travel together. Each accepted RSA, EC or OKP key yields its
@@ -43,6 +45,7 @@
 #include <array>
 #include <cstddef>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -119,13 +122,14 @@ inline constexpr std::array<Curve, 8> kCurves = {{
 }
 
 /// Why a text was refused before any value of it was built.
-enum class Refusal { none, private_member, too_large, too_deep, too_many_keys, malformed };
+enum class Refusal { none, private_member, too_large, too_deep, too_many_keys, repeated_member, malformed };
 
 /// One SAX pass over the text that decides, from structure and member NAMES, everything that must be known
 /// before a value is built: that the file is one object nested at most kMaxDepth levels, that no member is
-/// named like a private one (at any depth, every occurrence of a repeated member included), and that no `keys`
-/// member of the file's own object holds more than kMaxKeys entries. It stops at the first breach: at a private member's name, before the lexer reads its value; at entry kMaxKeys + 1,
-/// before the next one. It keeps no value, only the frames of the open containers.
+/// named like a private one (at any depth), that no object repeats a member name, and that no `keys` member of the
+/// file's own object holds more than kMaxKeys entries. It stops at the first breach: at a private member's name,
+/// before the lexer reads its value; at a repeated name, before its value; at entry kMaxKeys + 1, before the next
+/// one. It keeps no value: the frames of the open containers, each with the names its object has seen.
 class Preflight final : public nlohmann::json_sax<json> {
   public:
     Refusal refusal{Refusal::none};
@@ -144,6 +148,9 @@ class Preflight final : public nlohmann::json_sax<json> {
     bool key(json::string_t& name) override {
         if (is_private_member(name))
             return stop(Refusal::private_member);
+        // ponytail: a std::set of names per open object, bounded by the file's size; hashes if that ever measures
+        if (!stack_[depth_ - 1].names.insert(name).second)
+            return stop(Refusal::repeated_member);
         key_is_keys_ = name == "keys";
         return true;
     }
@@ -156,6 +163,7 @@ class Preflight final : public nlohmann::json_sax<json> {
         bool object;
         bool keys; // the array that is the `keys` member of the file's own object
         std::size_t elements;
+        std::set<std::string> names; // the member names of an open object seen so far
     };
 
     bool stop(Refusal why) {
@@ -180,7 +188,7 @@ class Preflight final : public nlohmann::json_sax<json> {
             return false;
         if (depth_ == kMaxDepth)
             return stop(Refusal::too_deep);
-        stack_[depth_] = Frame{object, !object && depth_ == 1 && key_is_keys_, 0};
+        stack_[depth_] = Frame{object, !object && depth_ == 1 && key_is_keys_, 0, {}};
         ++depth_;
         return true;
     }

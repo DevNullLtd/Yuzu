@@ -17,6 +17,9 @@
  * MUTATION NOTES (the line named is the one whose removal turns the named case red):
  *  - Preflight::key, the `is_private_member` test: "jwk with a private member yields no object", "every private
  *    member name refuses the file" and "jwk refuses a private member by name, before its value is read".
+ *  - Preflight::key, the repeated-name test: "a repeated member name is refused".
+ *  - the scan stopping at a private name: "a private member's value is never read" (both sections; the second counts
+ *    the events the parser delivers after the name).
  *  - check_key's kty test: "kty oct and an unknown kty skip that entry only" (an oct entry is no key, and the file
  *    around it is read).
  *  - bounded_text: "jwk occurrence identifiers" (the C1 control, non-ASCII and over-bound cases).
@@ -162,6 +165,44 @@ std::string thumbprint_of_id(const std::string& hex) {
     std::ranges::replace(text, '/', '_');
     return text;
 }
+
+// The scan with a count of the events the parser delivers after the name of a private member.
+class CountingScan final : public nlohmann::json_sax<jwk::detail::json> {
+  public:
+    using json = jwk::detail::json;
+    jwk::detail::Preflight scan;
+    std::size_t events_after_private_name{0};
+
+    bool null() override { return after(scan.null()); }
+    bool boolean(bool v) override { return after(scan.boolean(v)); }
+    bool number_integer(json::number_integer_t v) override { return after(scan.number_integer(v)); }
+    bool number_unsigned(json::number_unsigned_t v) override { return after(scan.number_unsigned(v)); }
+    bool number_float(json::number_float_t v, const json::string_t& text) override {
+        return after(scan.number_float(v, text));
+    }
+    bool string(json::string_t& v) override { return after(scan.string(v)); }
+    bool binary(json::binary_t& v) override { return after(scan.binary(v)); }
+    bool start_object(std::size_t n) override { return after(scan.start_object(n)); }
+    bool end_object() override { return after(scan.end_object()); }
+    bool start_array(std::size_t n) override { return after(scan.start_array(n)); }
+    bool end_array() override { return after(scan.end_array()); }
+    bool key(json::string_t& name) override {
+        after(true);
+        private_name_seen_ = private_name_seen_ || jwk::detail::is_private_member(name);
+        return scan.key(name);
+    }
+    bool parse_error(std::size_t pos, const std::string& last, const nlohmann::detail::exception& e) override {
+        return after(scan.parse_error(pos, last, e));
+    }
+
+  private:
+    bool after(bool result) {
+        if (private_name_seen_)
+            ++events_after_private_name;
+        return result;
+    }
+    bool private_name_seen_{false};
+};
 
 } // namespace
 
@@ -516,15 +557,6 @@ TEST_CASE("jwk hostile input", "[cert][jwk]") {
         REQUIRE(r.keys.size() == 1);
         CHECK(r.keys[0].x5c.empty());
     }
-    SECTION("duplicate members: the last one is read, and a repeated private name still refuses") {
-        const auto r = jwk::parse_jwk_file(ed_key({member("kty", "EC")}));
-        CHECK(r.ok);
-        CHECK(r.keys.empty());
-        const auto twice = jwk::parse_jwk_file(object({member("kty", "OKP"), member("kty", "OKP"), member("crv", "Ed25519"),
-                                                       member("x", kEdX), member("x", kEdX)}));
-        REQUIRE(twice.keys.size() == 1);
-        CHECK(twice.keys[0].canonical == kEdCanonical);
-    }
     SECTION("invalid base64url members leave the key out") {
         const std::string padded = object({member("kty", "RSA"), member("n", kRsaN + "="), member("e", "AQAB")});
         const std::string standard_alphabet = object({member("kty", "RSA"), member("n", "ab+/"), member("e", "AQAB")});
@@ -577,13 +609,76 @@ TEST_CASE("jwk refuses a private member by name, before its value is read", "[ce
     }
 }
 
-TEST_CASE("a repeated member cannot hide a private one", "[cert][jwk]") {
+TEST_CASE("a private member's value is never read", "[cert][jwk]") {
+    const std::string head = "{\"kty\":\"RSA\",\"n\":" + q(kRsaN) + ",\"e\":\"AQAB\",\"d\":";
+    SECTION("bytes that are not JSON follow the name: the file is refused by the name, not as malformed") {
+        const std::string text = head + "\x01\x02 not json at all";
+        CHECK(jwk::detail::preflight(text) == jwk::detail::Refusal::private_member);
+        const auto r = jwk::parse_jwk_file(text);
+        CHECK(r.private_seen);
+        CHECK_FALSE(r.ok);
+        CHECK(empty_result(r));
+    }
+    SECTION("the parser delivers the scan no event after the name") {
+        for (const std::string& value : {q(kCanary), std::string("12345"), std::string("[1,2,3]"), std::string("{\"a\":1}"),
+                                         std::string("\x01\x02 not json at all")}) {
+            const std::string text = head + value + "}";
+            CountingScan counting;
+            const bool complete = jwk::detail::json::sax_parse(text.data(), text.data() + text.size(), &counting);
+            CHECK_FALSE(complete);
+            CHECK(counting.scan.refusal == jwk::detail::Refusal::private_member);
+            CHECK(counting.events_after_private_name == 0);
+        }
+    }
+}
+
+TEST_CASE("a repeated member name is refused", "[cert][jwk]") {
+    const auto refused = [](const std::string& text) {
+        const auto r = jwk::parse_jwk_file(text);
+        return !r.ok && !r.private_seen && empty_result(r);
+    };
+    SECTION("n twice on one key") {
+        const std::string text = object({member("kty", "RSA"), member("n", kRsaN), member("n", kRsaN), member("e", "AQAB")});
+        CHECK(refused(text));
+        CHECK(jwk::detail::preflight(text) == jwk::detail::Refusal::repeated_member);
+    }
+    SECTION("kty twice, in either order, whatever the values") {
+        CHECK(refused(ed_key({member("kty", "EC")})));
+        CHECK(refused(ed_key({member("kty", "OKP")})));
+        CHECK(refused(object({member("kty", "oct"), member("kty", "RSA"), member("n", kRsaN), member("e", "AQAB")})));
+        CHECK(refused(object({member("kty", "RSA"), member("n", kRsaN), member("e", "AQAB"), member("kty", "oct")})));
+    }
+    SECTION("a repeated `keys` member refuses the file, the private name in the second one unread") {
+        const std::string public_keys = "\"keys\":[" + ed_key() + "]";
+        const std::string private_keys = "\"keys\":[" + object({member("d", kCanary)}) + "]";
+        CHECK(refused("{" + public_keys + "," + private_keys + "}"));
+        CHECK(refused("{" + public_keys + "," + public_keys + "}"));
+    }
+    SECTION("a repeat on one key refuses the keys beside it") {
+        CHECK(refused(jwks_of({rsa_key(), ed_key({member("x", kEdX)})})));
+    }
+    SECTION("a repeat of kid, use, alg, x5c or an unread member") {
+        for (const char* name : {"kid", "use", "alg", "x5c", "x5u", "extra"})
+            CHECK(refused(ed_key({member(name, "a"), member(name, "b")})));
+    }
+    SECTION("the same name in two different objects is not a repeat") {
+        const std::string text = jwks_of({ed_key({member("kid", "a")}), ed_key({member("kid", "a")})});
+        const auto r = jwk::parse_jwk_file(text);
+        CHECK(r.ok);
+        CHECK(r.keys.size() == 2);
+        CHECK(jwk::parse_jwk_file("{\"keys\":[" + ed_key() + "],\"meta\":{\"kty\":\"x\"}}").ok);
+    }
+    SECTION("a repeated name is refused before its value is read") {
+        CHECK(jwk::detail::preflight("{\"a\":1,\"a\":" + std::string("\"unfinished")) == jwk::detail::Refusal::repeated_member);
+    }
+}
+
+TEST_CASE("a repeated private name is refused as private", "[cert][jwk]") {
     const std::string public_keys = "\"keys\":[" + ed_key() + "]";
     const std::string private_keys = "\"keys\":[" + object({member("d", kCanary)}) + "]";
     const std::string overwritten_d = ed_key({member("d", kCanary), "\"d\":null"});
     const std::vector<std::string> files = {
-        "{" + private_keys + "," + public_keys + "}",   // the later `keys` replaces the earlier in a document
-        "{" + public_keys + "," + private_keys + "}",
+        "{" + private_keys + "," + public_keys + "}", // the private name comes first: refused by the name
         overwritten_d,
     };
     for (const auto& file : files) {
@@ -614,9 +709,10 @@ TEST_CASE("jwk counts the keys as they are read", "[cert][jwk]") {
         CHECK(jwk::detail::preflight("{\"keys\":[" + entries(jwk::kMaxKeys + 1, "[]") + ",!") == Refusal::too_many_keys);
         CHECK(jwk::detail::preflight("{\"keys\":[" + entries(jwk::kMaxKeys + 1, "null") + ",!") == Refusal::too_many_keys);
     }
-    SECTION("each `keys` member is counted on its own, and an array that is not `keys` is not counted") {
+    SECTION("a `keys` member is counted on its own, and an array that is not `keys` is not counted") {
         const std::string full = "\"keys\":[" + entries(jwk::kMaxKeys, "{}") + "]";
-        CHECK(jwk::detail::preflight("{" + full + "," + full + "}") == Refusal::none);
+        CHECK(jwk::detail::preflight("{" + full + "}") == Refusal::none);
+        CHECK(jwk::detail::preflight("{" + full + "," + full + "}") == Refusal::repeated_member);
         CHECK(jwk::detail::preflight("{\"z\":[" + entries(2 * jwk::kMaxKeys, "{}") + "]}") == Refusal::none);
         CHECK(jwk::detail::preflight("{\"z\":{\"keys\":[" + entries(2 * jwk::kMaxKeys, "7") + "]}}") == Refusal::none);
     }
