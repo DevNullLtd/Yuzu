@@ -20,6 +20,12 @@
 // the file source checks. A tier 2 hit that no reader claims reports nothing: only a tier 1 name, or a keystore name,
 // is `unsupported` when unread.
 //
+// SIGNED FILES. A tier 2 file whose first bytes are a PE or a Mach-O image (the `.exe`, `.dll`, `.sys`, `.ocx`, `.cpl`, `.efi`,
+// `.mui` and `.dylib` names) is never read whole: file_reader reads its headers and its signature regions by range and hands
+// each region to signature_parser, so the certificates a signed binary carries are reported with the role each has
+// (`sign.role`) and the format of the signature (`sign.format`). A `.cat` catalogue is a tier 1 name read whole and given the
+// same roles. A signature is read, never verified; an unsigned or ad hoc signed image yields nothing.
+//
 // KEY-DERIVATION WORK is bounded in total, not only per call (KdfBudget): the driver checks its deadline between two
 // reads and then runs the parser synchronously, so a planted file holding many derivations, each within a per-call
 // limit, could hold a worker far past the action's deadline.
@@ -32,6 +38,8 @@
 #include "certificates_keystore_pkcs.hpp"
 #include "certificates_ssh_openpgp.hpp"
 
+#include <cert_cms.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -41,6 +49,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -50,20 +60,24 @@ namespace cd = ::yuzu::certificates_discover;
 namespace keystore = ::yuzu::certificates_keystore;
 namespace ssh = ::yuzu::certificates_ssh_openpgp;
 namespace shc = ::yuzu::shared::cert;
+namespace cms = ::yuzu::shared::cert::cms;
 
 // ---- candidates ----
 
-inline constexpr std::array<std::string_view, 15> kTier1Extensions = {
+inline constexpr std::array<std::string_view, 16> kTier1Extensions = {
     ".pem", ".crt", ".cer", ".der", ".p7b", ".p7c", ".spc",
     ".p12", ".pfx", ".jks", ".jceks", ".keystore", ".truststore", ".bks", ".ks",
+    ".cat",
 };
 inline constexpr std::array<std::string_view, 8> kTier1Names = {
     "cacerts", "jssecacerts", "cert9.db", "authorized_keys", "authorized_keys2", "administrators_authorized_keys",
     "known_hosts", "ssh_known_hosts",
 };
-inline constexpr std::array<std::string_view, 17> kTier2Extensions = {
+/// The executable images among them (`.exe` to `.dylib`) are read by range, never whole (file_reader).
+inline constexpr std::array<std::string_view, 25> kTier2Extensions = {
     ".conf", ".cnf", ".cfg", ".config", ".ini", ".yaml", ".yml", ".json", ".xml", ".properties", ".ovpn", ".txt",
     ".pub", ".gpg", ".pgp", ".asc", ".kbx",
+    ".exe", ".dll", ".sys", ".ocx", ".cpl", ".efi", ".mui", ".dylib",
 };
 /// Never opened in any rule: the name of a keyring that holds secret keys (a `.gpg` file is otherwise a candidate).
 inline constexpr std::array<std::string_view, 1> kNeverOpenedNames = {"secring.gpg"};
@@ -118,8 +132,9 @@ inline constexpr std::array<std::string_view, 5> kCertificatePemLabels = {
 /// The property that names the format of the file a certificate came from (a key of cert_rows.hpp's kKeyTable).
 inline constexpr std::string_view kContainerFormatKey = "container.format";
 
-/// What the first bytes of a file are.
-enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh };
+/// What the first bytes of a file are. `pe` and `macho` are executable images (cd::binary_format_of), which are read by
+/// range and never whole.
+enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, pe, macho };
 
 /// True when `text` holds the BEGIN marker of a certificate or PKCS#7 block at the start of a line (the line rule
 /// scan_pem applies), so the PEM readers would find a block to read.
@@ -136,6 +151,11 @@ enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh };
 
 [[nodiscard]] inline Magic sniff_magic(std::string_view b) {
     const auto starts = [&](std::string_view m) { return b.size() >= m.size() && b.substr(0, m.size()) == m; };
+    switch (cd::binary_format_of(b)) { // the one classification file_reader asks too
+    case cd::BinaryFormat::pe: return Magic::pe;
+    case cd::BinaryFormat::macho: return Magic::macho;
+    case cd::BinaryFormat::none: break;
+    }
     if (shc::keybox_magic(b))
         return Magic::keybox;
     if (starts("\xFE\xED\xFE\xED"))
@@ -158,10 +178,13 @@ enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh };
 /// FileRoot::sniff_hit of the scan roots: a tier 2 file is read in full when its first bytes hold a binary magic, an
 /// SSH public key line at the start of a line, or a certificate, PKCS#7 or OpenPGP public key PEM block at the start of
 /// a line. A PEM marker of any other label (a private key above all) is no hit, so such a file gets no read beyond the
-/// sniff. The sniff parses nothing: it looks at the first 64 KiB of a file and decides whether the file is read.
+/// sniff. An executable image is no hit either: it is read by range, never whole. The sniff parses nothing: it looks at
+/// the first 64 KiB of a file and decides whether the file is read.
 [[nodiscard]] inline bool sniff_hit(std::string_view first_bytes) {
     const Magic m = sniff_magic(first_bytes);
-    return m == Magic::pem ? has_certificate_pem(first_bytes) : m != Magic::none;
+    if (m == Magic::pem)
+        return has_certificate_pem(first_bytes);
+    return m != Magic::none && m != Magic::pe && m != Magic::macho;
 }
 
 // ---- the key-derivation work budget ----
@@ -261,6 +284,93 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
            lower == "jssecacerts";
 }
 
+// ---- the certificates of a signature ----
+
+inline constexpr std::string_view kSignRoleKey = "sign.role";
+inline constexpr std::string_view kSignFormatKey = "sign.format";
+
+[[nodiscard]] inline std::string_view role_token(cms::Role role) noexcept {
+    switch (role) {
+    case cms::Role::signer: return "signer";
+    case cms::Role::chain: return "chain";
+    case cms::Role::timestamp_signer: return "timestamp_signer";
+    case cms::Role::timestamp_chain: return "timestamp_chain";
+    }
+    return "chain";
+}
+
+[[nodiscard]] inline std::string_view bytes_view(const std::vector<unsigned char>& v) noexcept {
+    return {reinterpret_cast<const char*>(v.data()), v.size()};
+}
+
+[[nodiscard]] inline std::string_view bytes_view(std::span<const unsigned char> v) noexcept {
+    return {reinterpret_cast<const char*>(v.data()), v.size()};
+}
+
+/// The certificates of one CMS SignedData and what each is for, from two inputs that are both always read. The outer set
+/// of the PKCS#7 reader (parse_pkcs7_der, which enumerates only the outer SignedData's certificate set) comes first, in its
+/// order; then every certificate cms::signer_roles returns whose bytes are not already an object (a certificate carried only
+/// inside a timestamp token or a nested signature), in its order. `sign.role` comes from the walker's entry with equal bytes
+/// (a certificate it did not return has none) and `sign.format` is `format` (`authenticode`, `macho` or `catalogue`). Offsets
+/// are the blob's own (0): the reader adds the blob's place in the file, so one certificate held by two signatures of a file is
+/// two occurrences. Completeness: a walk that ended at the depth or count bound is `partial|walk_budget`, one that met a
+/// malformed part `partial|format_unsupported`, and the certificates found are reported in both; a blob neither input reads is
+/// `partial|unreadable_file`. The SignedData is read and never verified.
+[[nodiscard]] inline cd::ParsedFile signed_data_objects(const std::string& blob, std::string_view format) {
+    cd::ParsedFile out;
+    std::optional<cd::ParsedFile> outer = keystore::parse_pkcs7_der(blob);
+    const cms::Roles roles = cms::signer_roles(as_bytes(blob));
+    if (!outer && roles.certs.empty() && roles.stop == cms::Stop::malformed) {
+        cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+        return out;
+    }
+    if (outer)
+        out = std::move(*outer);
+    // room for every object first: the views below point into the objects' own buffers and stay valid while none is moved
+    out.objects.reserve(std::min(cd::kMaxCertsPerContainer, out.objects.size() + roles.certs.size()));
+    std::unordered_map<std::string_view, cms::Role> role_of;
+    for (const cms::RoledCert& rc : roles.certs)
+        role_of.emplace(bytes_view(rc.der), rc.role);
+    std::unordered_set<std::string_view> held;
+    for (cd::FileObject& o : out.objects) {
+        held.insert(bytes_view(o.der));
+        if (const auto it = role_of.find(bytes_view(o.der)); it != role_of.end())
+            o.props.push_back(keystore::text_prop(std::string(kSignRoleKey), role_token(it->second)));
+    }
+    for (const cms::RoledCert& rc : roles.certs) {
+        if (held.contains(bytes_view(rc.der)))
+            continue;
+        if (out.objects.size() >= cd::kMaxCertsPerContainer) {
+            cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
+            break;
+        }
+        cd::FileObject o;
+        o.der.assign(rc.der.begin(), rc.der.end());
+        o.offset = 0;
+        o.props.push_back(keystore::text_prop(std::string(kSignRoleKey), role_token(rc.role)));
+        out.objects.push_back(std::move(o));
+    }
+    std::size_t index = 0;
+    for (cd::FileObject& o : out.objects) {
+        o.index = index++;
+        o.props.push_back(keystore::text_prop(std::string(kSignFormatKey), format));
+    }
+    switch (roles.stop) {
+    case cms::Stop::none: break;
+    case cms::Stop::depth:
+    case cms::Stop::count: cd::detail::push_unique(out.gaps, {"partial", "walk_budget"}); break;
+    case cms::Stop::malformed: cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"}); break;
+    }
+    return out;
+}
+
+/// A `.cat` catalogue: a PKCS#7 SignedData, so every certificate it carries with its role, and `container.format` `pkcs7`.
+[[nodiscard]] inline cd::ParsedFile parse_catalogue(const std::string& bytes) {
+    cd::ParsedFile out = signed_data_objects(bytes, "catalogue");
+    set_format(out, "pkcs7");
+    return out;
+}
+
 } // namespace detail
 
 /// A candidate read in full, by its magic: PEM (certificate blocks, and PKCS#7 blocks), a DER certificate, a DER
@@ -281,6 +391,9 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
         if (!tier2)
             cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
     };
+    // a catalogue is read as one, whatever its first bytes are
+    if (extension_of(lower_of(name)) == ".cat")
+        return detail::parse_catalogue(bytes);
     // a name the SSH grammars own is read by its grammar, never guessed from the bytes
     if (const auto grammar = ssh::ssh_grammar_of(lower_of(name)); grammar && *grammar != shc::SshGrammar::bare_keys)
         return ssh::parse_key_file(name, bytes, ssh::KeyFormat::ssh, false);
@@ -369,6 +482,10 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
         }
         return out;
     }
+    case Magic::pe:
+    case Magic::macho: // an image is read by range (file_reader); a tier 1 name that holds one is no certificate file
+        unsupported();
+        return out;
     case Magic::none: break;
     }
     if (detail::has_keystore_extension(name)) {
@@ -400,6 +517,14 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
 [[nodiscard]] inline cd::FileParser scan_parser(std::function<bool()> stop, const char* operator_password) {
     return [stop = std::move(stop), operator_password](const std::string& name, std::string& bytes) {
         return parse_scan_file(name, bytes, stop, operator_password);
+    };
+}
+
+/// The FileRoot::parse_signature of a scan root and of a walk unit: the certificates of one signature blob of a PE or
+/// Mach-O image, each with its role and `authenticode` or `macho` as the format. Nothing is verified.
+[[nodiscard]] inline cd::SignatureParser signature_parser() {
+    return [](const std::string&, cd::BinaryFormat format, std::string& blob) {
+        return detail::signed_data_objects(blob, format == cd::BinaryFormat::pe ? "authenticode" : "macho");
     };
 }
 
@@ -714,6 +839,7 @@ struct LocalUsers {
     if (root.key_sibling)
         fr.key_sibling = ssh::ssh_key_sibling;
     fr.sniff_hit = sniff_hit;
+    fr.parse_signature = signature_parser();
     fr.verify_multi_chunk = true;
     cd::Source s;
     s.id = id;

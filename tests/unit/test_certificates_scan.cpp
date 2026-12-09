@@ -939,14 +939,18 @@ TEST_CASE("scan candidates: the name alone decides what is opened", "[certificat
         {"x.der", A::read},           {"x.p7b", A::read},           {"x.p7c", A::read},          {"x.spc", A::read},
         {"x.p12", A::read},           {"x.pfx", A::read},          {"x.jks", A::read},
         {"x.jceks", A::read},         {"x.keystore", A::read},      {"x.truststore", A::read},   {"x.bks", A::read},
-        {"x.ks", A::read},            {"cacerts", A::read},         {"jssecacerts", A::read},    {"cert9.db", A::read},
+        {"x.ks", A::read},            {"x.cat", A::read},           {"X.CAT", A::read},          {"cacerts", A::read},
+        {"jssecacerts", A::read},     {"cert9.db", A::read},
         {"cert8.db", A::unsupported}, {"x.kdb", A::unsupported},    {"x.bcfks", A::unsupported}, {"x.uber", A::unsupported},
         {"x.sst", A::unsupported},    {"X.SST", A::unsupported},
         {"nginx.conf", A::sniff},     {"a.cnf", A::sniff},          {"a.cfg", A::sniff},         {"a.config", A::sniff},
         {"a.ini", A::sniff},          {"a.yaml", A::sniff},         {"a.yml", A::sniff},         {"a.json", A::sniff},
         {"a.xml", A::sniff},          {"a.properties", A::sniff},   {"a.ovpn", A::sniff},        {"notes.txt", A::sniff},
         {"README", A::sniff},         {".profile", A::sniff},       {"server.key", A::skip},     {"server.p8", A::skip},
-        {"a.exe", A::skip},           {"a.tar.gz", A::skip},        {"a.pem.bak", A::skip},      {"a.so", A::skip},
+        {"a.exe", A::sniff},          {"a.dll", A::sniff},          {"a.sys", A::sniff},         {"a.ocx", A::sniff},
+        {"a.cpl", A::sniff},          {"a.efi", A::sniff},          {"a.mui", A::sniff},         {"a.dylib", A::sniff},
+        {"A.EXE", A::sniff},          {"a.msi", A::skip},           {"a.tar.gz", A::skip},       {"a.pem.bak", A::skip},
+        {"a.so", A::skip},
     };
     for (const auto& [name, want] : table)
         CHECK(scan::candidate(name) == want);

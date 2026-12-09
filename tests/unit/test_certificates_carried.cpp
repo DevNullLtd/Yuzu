@@ -13,13 +13,26 @@
  *    read that ignores the sniff's stamp, a region over kMaxObjectBytes that is read, a read the action's stop cut that
  *    becomes a gap instead of `cut(path)` (the file is retried, the third cut at one position is `deadline_exceeded`), or
  *    a root with no signature parser that opens an image fails [ranged].
+ *  - walk: a disk unit that builds its root without the signature parser reads no image, and fails [ranged] (walk disk unit).
+ *  - roles: a certificate given the wrong role, a role matched by position instead of by the certificate's bytes, a
+ *    certificate that only the walker returns (inside a timestamp token or a nested signature) that is used for a label and
+ *    never reported, a walk that stopped at a bound or a malformed part whose gap is dropped, or a signature format that is
+ *    not the container's (`authenticode`, `macho`, `catalogue`) fails [roles].
  */
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
 #include "certificates_discover.hpp"
+#include "certificates_scan.hpp"
 #include "certificates_ssh_openpgp.hpp"
+#include "certificates_walk.hpp"
+
+#include "cert_cms_signers_fixtures.hpp"
+#include "cert_corpus_fixtures.hpp"
+
+#include <openssl/asn1.h>
+#include <openssl/x509.h>
 
 #include <algorithm>
 #include <chrono>
@@ -28,6 +41,7 @@
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -36,7 +50,11 @@
 #include <vector>
 
 namespace cd = yuzu::certificates_discover;
+namespace cw = yuzu::certificates_walk;
+namespace keystore = yuzu::certificates_keystore;
+namespace scan = yuzu::certificates_scan;
 namespace sc = yuzu::shared::cert;
+namespace corpus = yuzu::test::certcorpus;
 
 namespace {
 
@@ -67,13 +85,14 @@ struct Image {
     Bytes bytes;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> code; ///< [begin, end) of each code region
     std::uint64_t blob_off = 0;                                ///< the file offset of the first signature blob
+    std::vector<std::uint64_t> blob_offs;                      ///< the file offset of each signature blob (a PE)
 };
 
 constexpr std::size_t kHeaderZone = 0x200; // a PE's headers end well before this
 
-/// A PE32+ image with no sections: headers, `code_bytes` of code, then a certificate table holding one PKCS#7 entry
-/// (`cms`). With no `cms` the table is absent (an unsigned image).
-Image build_pe(const Bytes& cms, std::size_t code_bytes) {
+/// A PE32+ image with no sections: headers, `code_bytes` of code, then a certificate table holding one PKCS#7 entry per
+/// element of `blobs`. With no blob the table is absent (an unsigned image).
+Image build_pe_blobs(const std::vector<Bytes>& blobs, std::size_t code_bytes) {
     constexpr std::size_t kOptSize = 112 + 16 * 8;
     Image out;
     Bytes img(64, '\0');
@@ -95,13 +114,16 @@ Image build_pe(const Bytes& cms, std::size_t code_bytes) {
     Bytes code(code_bytes, 'C');
     const std::size_t table_off = (kHeaderZone + code_bytes + 7) & ~std::size_t{7};
     Bytes table;
-    if (!cms.empty()) {
+    for (const Bytes& cms : blobs) {
+        out.blob_offs.push_back(table_off + table.size() + 8);
         put(table, 8 + cms.size(), 4, false);
         put(table, 0x0200, 2, false); // WIN_CERT_REVISION_2_0
         put(table, 2, 2, false);      // WIN_CERT_TYPE_PKCS_SIGNED_DATA
         table += cms;
         while (table.size() % 8 != 0)
             table.push_back('\0');
+    }
+    if (!table.empty()) {
         set32(opt, 112 + 4 * 8, static_cast<std::uint32_t>(table_off));
         set32(opt, 112 + 4 * 8 + 4, static_cast<std::uint32_t>(table.size()));
     }
@@ -115,6 +137,11 @@ Image build_pe(const Bytes& cms, std::size_t code_bytes) {
         out.code.push_back({kHeaderZone, table_off});
     out.blob_off = table_off + 8;
     return out;
+}
+
+/// The same with one entry (`cms`), or none when it is empty.
+Image build_pe(const Bytes& cms, std::size_t code_bytes) {
+    return build_pe_blobs(cms.empty() ? std::vector<Bytes>{} : std::vector<Bytes>{cms}, code_bytes);
 }
 
 constexpr std::uint32_t kArm64 = 0x0100000C;
@@ -307,8 +334,8 @@ struct Tree {
 };
 
 
-/// The parser of a signature blob in these cases: one object, the blob's own bytes. What a real signature holds (the
-/// certificates and their roles) is the case of the next commit; here only the reads are under test.
+/// The parser of a signature blob in the ranged cases: one object, the blob's own bytes, so that only the reads are under
+/// test. The cases that read a real signature use scan::signature_parser, through scan::scan_source.
 cd::SignatureParser blob_parser() {
     return [](const std::string&, cd::BinaryFormat, std::string& blob) {
         cd::ParsedFile out;
@@ -445,6 +472,119 @@ struct StopAt {
 };
 
 const Bytes kBlob = "signature-blob-0123456789abcdef-signature-blob-0123456789abcdef";
+
+// ---- the signature: a SignedData over certificates of the corpus
+
+Bytes raw_of(const std::string& hex) {
+    Bytes out;
+    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
+        out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
+    return out;
+}
+
+cmsfx::Der der_of(const Bytes& b) {
+    return cmsfx::Der(b.begin(), b.end());
+}
+
+Bytes text_of(const cmsfx::Der& d) {
+    return Bytes(d.begin(), d.end());
+}
+
+/// The SignerInfo identifier of `der`: its issuer name and serial number as the certificate holds them, so the signer is
+/// matched by the bytes of the certificate.
+cmsfx::Der sid_of(const Bytes& der) {
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(der.data());
+    const std::unique_ptr<X509, decltype(&X509_free)> x(d2i_X509(nullptr, &p, static_cast<long>(der.size())), X509_free);
+    REQUIRE(x != nullptr);
+    unsigned char* buf = nullptr;
+    int n = i2d_X509_NAME(X509_get_issuer_name(x.get()), &buf);
+    REQUIRE(n > 0);
+    const cmsfx::Der issuer(buf, buf + n);
+    OPENSSL_free(buf);
+    buf = nullptr;
+    n = i2d_ASN1_INTEGER(X509_get_serialNumber(x.get()), &buf);
+    REQUIRE(n > 0);
+    const cmsfx::Der serial(buf, buf + n);
+    OPENSSL_free(buf);
+    return cmsfx::seq(cmsfx::cat(issuer, serial));
+}
+
+/// Four certificates of the corpus and the SignedData that carries them: the signer and its chain in the outer set, and a
+/// timestamp token (inside the signer's unsigned attributes) with the timestamp signer and its chain, which the outer set
+/// does not hold.
+struct Pki {
+    Bytes leaf, ca, tsa, tsa_ca;
+    Bytes blob;
+
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> expected() const {
+        return {{id_of(leaf), "signer"}, {id_of(ca), "chain"}, {id_of(tsa), "timestamp_signer"}, {id_of(tsa_ca), "timestamp_chain"}};
+    }
+};
+
+Pki make_pki() {
+    Pki p;
+    p.leaf = raw_of(corpus::kRsaLeafHex);
+    p.ca = raw_of(corpus::kRsaCaHex);
+    p.tsa = raw_of(corpus::kEcCaHex);
+    p.tsa_ca = raw_of(corpus::kEd25519Hex);
+    cmsfx::SdSpec token;
+    token.econtent_type = "1.2.840.113549.1.9.16.1.4"; // id-ct-TSTInfo
+    token.econtent = cmsfx::bytes("tst-info-bytes");
+    token.certs = {der_of(p.tsa), der_of(p.tsa_ca)};
+    token.signers = {cmsfx::signer_info(sid_of(p.tsa))};
+    cmsfx::SdSpec outer;
+    outer.econtent_type = "1.3.6.1.4.1.311.2.1.4"; // SPC indirect data
+    outer.econtent = cmsfx::bytes("indirect-data-content");
+    outer.certs = {der_of(p.leaf), der_of(p.ca)};
+    outer.signers = {cmsfx::signer_info(sid_of(p.leaf), cmsfx::attribute(cmsfx::kOidRfc3161Token, cmsfx::signed_data(token)))};
+    p.blob = text_of(cmsfx::signed_data(outer));
+    return p;
+}
+
+/// `certs[level]` signs a SignedData of its own that holds the next level in a nested-signature attribute; the last level
+/// holds `tail` instead.
+cmsfx::Der nested_chain(const std::vector<Bytes>& certs, std::size_t level, const cmsfx::Der& tail) {
+    cmsfx::SdSpec s;
+    s.certs = {der_of(certs[level])};
+    const cmsfx::Der inner = level + 1 < certs.size() ? nested_chain(certs, level + 1, tail) : tail;
+    s.signers = {cmsfx::signer_info(sid_of(certs[level]), cmsfx::attribute(cmsfx::kOidNestedSignature, inner))};
+    return cmsfx::signed_data(s);
+}
+
+/// What a scan root reports for the files of `tree`: the real source of the shell (candidate rule, sniff, parser and
+/// signature parser), read to its end.
+Walked walk_scan(Tree& tree, const std::string& root = "/r") {
+    const cd::Source source = scan::scan_source({root, 2}, tree.leg(), nullptr);
+    return walk_all(source.read);
+}
+
+std::string prop_of(const cd::Item& item, std::string_view key) {
+    for (const sc::Prop& p : item.occ.props)
+        if (p.key == key)
+            return p.value;
+    return {};
+}
+
+const cd::Item* item_with(const Walked& w, const std::string& id) {
+    for (const cd::Item& i : w.items)
+        if (i.id == id)
+            return &i;
+    return nullptr;
+}
+
+/// The four certificates of `pki`, each once, with its role and the format of the signature, and no gap.
+void require_roles(const Walked& w, const Pki& pki, std::string_view format) {
+    REQUIRE(w.items.size() == 4);
+    CHECK(w.gaps.empty());
+    for (const auto& [id, role] : pki.expected()) {
+        INFO(role);
+        const cd::Item* item = item_with(w, id);
+        REQUIRE(item != nullptr);
+        CHECK(item->kind == sc::Kind::x509);
+        CHECK(prop_of(*item, "sign.role") == role);
+        CHECK(prop_of(*item, "sign.format") == format);
+    }
+}
 
 } // namespace
 
@@ -689,4 +829,199 @@ TEST_CASE("carried ranged: a root with no signature parser opens no image, and a
         CHECK(w.gaps.empty());
         CHECK(w.items.size() == 1); // the control: the image beside it is read
     }
+}
+
+// ---- a walk disk unit reads an image as a scan root does ----
+
+TEST_CASE("carried ranged: a walk disk unit reads a signed image by range as a scan root does",
+          "[certificates_carried][ranged][walk]") {
+    const Pki pki = make_pki();
+    const Image img = build_pe(pki.blob, 200 * 1024);
+    Tree tree;
+    tree.files["/r/app.exe"] = img.bytes;
+    const cd::FileLeg leg = tree.leg();
+    const cd::Source source = cw::disk_source({"/r", "/r", {}}, leg, false);
+    const Walked w = walk_all(source.read);
+    require_roles(w, pki, "authenticode");
+    require_no_code_read(tree, img);
+}
+
+// ---- what an image is, by its first bytes ----
+
+TEST_CASE("carried sniff: a PE and a Mach-O image are images and never a hit for a whole read", "[certificates_carried][sniff]") {
+    const Image pe = build_pe(kBlob, 1024);
+    const Thin thin = build_thin(kArm64, 1024, kBlob);
+    const Image fat = build_fat({{kArm64, thin}}, 0);
+    CHECK(scan::sniff_magic(pe.bytes) == scan::Magic::pe);
+    CHECK(scan::sniff_magic(thin.bytes) == scan::Magic::macho);
+    CHECK(scan::sniff_magic(fat.bytes) == scan::Magic::macho);
+    for (const Bytes* image : {&pe.bytes, &thin.bytes, &fat.bytes})
+        CHECK_FALSE(scan::sniff_hit(*image));
+    // a Java class file shares the first four bytes of a universal image, and its next word (a version) is no count
+    const Bytes java_class = Bytes("\xCA\xFE\xBA\xBE\x00\x00\x00\x34", 8);
+    CHECK(scan::sniff_magic(java_class) == scan::Magic::none);
+    CHECK_FALSE(scan::sniff_hit(java_class));
+}
+
+TEST_CASE("carried sniff: an image under the name of a certificate file is unsupported, and a text file named like an image says nothing",
+          "[certificates_carried][sniff]") {
+    const Image pe = build_pe(kBlob, 1024);
+    Bytes held = pe.bytes;
+    const cd::ParsedFile parsed = scan::parse_scan_file("odd.pem", held);
+    CHECK(parsed.objects.empty());
+    CHECK(has_gap(parsed.gaps, "unsupported", "format_unsupported"));
+    Tree tree;
+    tree.files["/r/notes.exe"] = "just text, no image";
+    const Walked w = walk_scan(tree);
+    CHECK(w.items.empty());
+    CHECK(w.gaps.empty());
+    CHECK(tree.reads_of("/r/notes.exe") == 1); // the sniff, and nothing after it
+}
+
+// ---- the certificates of a signature, with their roles ----
+
+TEST_CASE("carried roles: a signed image gives rows with all four roles and the format of its signature",
+          "[certificates_carried][roles]") {
+    const Pki pki = make_pki();
+    Tree tree;
+    SECTION("a PE") {
+        const Image img = build_pe(pki.blob, 1024);
+        tree.files["/r/app.exe"] = img.bytes;
+        const Walked w = walk_scan(tree);
+        require_roles(w, pki, "authenticode");
+        for (const cd::Item& item : w.items)
+            CHECK(item.occ.offset == img.blob_off); // the blob's place in the file
+    }
+    SECTION("a Mach-O") {
+        const Image img = build_fat({{kArm64, build_thin(kArm64, 1024, pki.blob)}}, 0);
+        tree.files["/r/lib.dylib"] = img.bytes;
+        const Walked w = walk_scan(tree);
+        require_roles(w, pki, "macho");
+        for (const cd::Item& item : w.items)
+            CHECK(item.occ.offset == img.blob_off);
+    }
+}
+
+TEST_CASE("carried roles: timestamp certificates carried only inside the token become objects",
+          "[certificates_carried][roles]") {
+    const Pki pki = make_pki();
+    // the control: the outer set of the fixture holds the signer and its chain and no timestamp certificate
+    const auto outer = keystore::parse_pkcs7_der(pki.blob);
+    REQUIRE(outer.has_value());
+    REQUIRE(outer->objects.size() == 2);
+    CHECK(id_of(Bytes(outer->objects[0].der.begin(), outer->objects[0].der.end())) == id_of(pki.leaf));
+    CHECK(id_of(Bytes(outer->objects[1].der.begin(), outer->objects[1].der.end())) == id_of(pki.ca));
+    Tree tree;
+    tree.files["/r/app.exe"] = build_pe(pki.blob, 1024).bytes;
+    const Walked w = walk_scan(tree);
+    REQUIRE(w.items.size() == 4);
+    // the outer set in its order, then what only the walker found, in its order
+    CHECK(w.items[0].id == id_of(pki.leaf));
+    CHECK(w.items[1].id == id_of(pki.ca));
+    CHECK(w.items[2].id == id_of(pki.tsa));
+    CHECK(w.items[3].id == id_of(pki.tsa_ca));
+    CHECK(prop_of(w.items[2], "sign.role") == "timestamp_signer");
+    CHECK(prop_of(w.items[3], "sign.role") == "timestamp_chain");
+    CHECK(w.items[2].kind == sc::Kind::x509);
+    CHECK(w.items[3].kind == sc::Kind::x509);
+}
+
+TEST_CASE("carried roles: a countersignature marks the outer-set certificate timestamp_signer",
+          "[certificates_carried][roles]") {
+    const Bytes leaf = raw_of(corpus::kRsaLeafHex);
+    const Bytes ca = raw_of(corpus::kRsaCaHex);
+    const Bytes tsa = raw_of(corpus::kEcCaHex);
+    cmsfx::SdSpec spec;
+    spec.econtent_type = "1.3.6.1.4.1.311.2.1.4";
+    spec.econtent = cmsfx::bytes("indirect-data-content");
+    spec.certs = {der_of(leaf), der_of(ca), der_of(tsa)};
+    spec.signers = {cmsfx::signer_info(sid_of(leaf), cmsfx::attribute(cmsfx::kOidCounterSignature, cmsfx::signer_info(sid_of(tsa))))};
+    Tree tree;
+    tree.files["/r/app.exe"] = build_pe(text_of(cmsfx::signed_data(spec)), 1024).bytes;
+    const Walked w = walk_scan(tree);
+    REQUIRE(w.items.size() == 3);
+    CHECK(w.gaps.empty());
+    CHECK(prop_of(*item_with(w, id_of(leaf)), "sign.role") == "signer");
+    CHECK(prop_of(*item_with(w, id_of(ca)), "sign.role") == "chain");
+    CHECK(prop_of(*item_with(w, id_of(tsa)), "sign.role") == "timestamp_signer");
+}
+
+TEST_CASE("carried roles: a catalogue is read whole and given the same roles", "[certificates_carried][roles]") {
+    const Pki pki = make_pki();
+    Tree tree;
+    SECTION("the certificates of a catalogue") {
+        tree.files["/r/x.cat"] = pki.blob;
+        const Walked w = walk_scan(tree);
+        require_roles(w, pki, "catalogue");
+        for (const cd::Item& item : w.items)
+            CHECK(prop_of(item, "container.format") == "pkcs7");
+    }
+    SECTION("a file under the name of a catalogue that is no SignedData is partial with unreadable_file") {
+        tree.files["/r/x.cat"] = "not a catalogue";
+        const Walked w = walk_scan(tree);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "unreadable_file"));
+    }
+}
+
+TEST_CASE("carried roles: a walk that stopped short keeps the certificates it found and says so",
+          "[certificates_carried][roles]") {
+    const Bytes leaf = raw_of(corpus::kRsaLeafHex);
+    const Bytes ca = raw_of(corpus::kRsaCaHex);
+    const Bytes tsa = raw_of(corpus::kEcCaHex);
+    const Bytes tsa_ca = raw_of(corpus::kEd25519Hex);
+    Tree tree;
+    const auto walk_blob = [&](const Bytes& blob) {
+        tree.files["/r/app.exe"] = build_pe(blob, 1024).bytes;
+        return walk_scan(tree);
+    };
+    SECTION("the depth bound: four nested levels are read and a fifth is not") {
+        const Walked w = walk_blob(text_of(nested_chain({leaf, ca, tsa, tsa_ca}, 0, cmsfx::integer(5))));
+        CHECK(w.items.size() == 4);
+        CHECK(has_gap(w, "partial", "walk_budget"));
+    }
+    SECTION("the count bound: more signer infos than a level reads") {
+        cmsfx::SdSpec spec;
+        spec.certs = {der_of(leaf), der_of(ca)};
+        spec.signers = std::vector<cmsfx::Der>(65, cmsfx::signer_info(sid_of(leaf)));
+        const Walked w = walk_blob(text_of(cmsfx::signed_data(spec)));
+        REQUIRE(w.items.size() == 2);
+        CHECK(prop_of(*item_with(w, id_of(leaf)), "sign.role") == "signer");
+        CHECK(has_gap(w, "partial", "walk_budget"));
+    }
+    SECTION("a part that does not read: the outer certificates are kept and the file is format_unsupported") {
+        cmsfx::SdSpec spec;
+        spec.certs = {der_of(leaf), der_of(ca)};
+        spec.signers = {cmsfx::signer_info(sid_of(leaf), cmsfx::attribute(cmsfx::kOidCounterSignature, cmsfx::integer(5)))};
+        const Walked w = walk_blob(text_of(cmsfx::signed_data(spec)));
+        REQUIRE(w.items.size() == 2);
+        CHECK(prop_of(*item_with(w, id_of(leaf)), "sign.role") == "signer");
+        CHECK(prop_of(*item_with(w, id_of(ca)), "sign.role") == "chain");
+        CHECK(has_gap(w, "partial", "format_unsupported"));
+    }
+    SECTION("a blob that neither reader reads is partial with unreadable_file") {
+        const Walked w = walk_blob("these bytes are no signature at all");
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "unreadable_file"));
+    }
+}
+
+TEST_CASE("carried roles: one certificate in both signatures of a file is two occurrences with distinct occurrence ids",
+          "[certificates_carried][roles]") {
+    const Pki pki = make_pki();
+    const Image img = build_pe_blobs({pki.blob, pki.blob}, 1024);
+    REQUIRE(img.blob_offs.size() == 2);
+    Tree tree;
+    tree.files["/r/app.exe"] = img.bytes;
+    const Walked w = walk_scan(tree);
+    REQUIRE(w.items.size() == 8);
+    std::set<std::string> occurrences;
+    std::set<std::uint64_t> leaf_offsets;
+    for (const cd::Item& item : w.items) {
+        occurrences.insert(sc::occ_id(item.id, item.occ));
+        if (item.id == id_of(pki.leaf))
+            leaf_offsets.insert(item.occ.offset.value_or(0));
+    }
+    CHECK(occurrences.size() == 8);
+    CHECK(leaf_offsets == std::set<std::uint64_t>{img.blob_offs[0], img.blob_offs[1]});
 }
