@@ -37,7 +37,10 @@ collapsed, so wrapping and comment text can neither satisfy nor break a check):
     agents/plugins/interaction/src/*.mm) starts its body with contained(...): nothing thrown
     reaches the XPC library or the dispatch queue;
   * the build option macos_session_peer_identity defaults to the empty string (every helper
-    refused), and no workflow, script or packaging file passes the development value `adhoc`.
+    refused), and no workflow, script or packaging file passes the development value `adhoc`;
+  * release.yml verifies the signed helper against the very requirement the agent compiles in (the
+    text of session_bridge_mac_rules.hpp with the Team ID filled), signs it under the identifier
+    the requirement names, and passes the option from the notarization Team ID secret.
 
 A backslash at the end of a line joins it to the next (translation phase 2), so line splices are
 undone before anything is matched: a name split across two lines is one name.
@@ -72,6 +75,7 @@ PIPE_PID = "GetNamedPipeClientProcessId"
 INTERACTION_SRC = "agents/plugins/interaction/src"
 OPTIONS_FILE = "meson.options"
 PEER_OPTION = "macos_session_peer_identity"
+RELEASE_YML = ".github/workflows/release.yml"
 # The one pre-existing reader of an audit token's process id: the echo plugin's Endpoint Security
 # process events (a kernel event's own process, never an XPC peer). Frozen by file.
 AUDIT_PID_FILES = ("agents/plugins/echo/src/echo_proc_es.cpp", "agents/plugins/echo/src/echo_proc_es.hpp")
@@ -339,6 +343,62 @@ def load_adhoc(root: str = REPO_ROOT) -> tuple[str, dict[str, str]]:
     return options_text, others
 
 
+_REQ_HEAD = re.compile(r'kMacPeerRequirementHead\s*=\s*((?:"(?:[^"\\]|\\.)*"\s*)+);')
+_REQ_ASSIGN = re.compile(r'^[ \t]*REQUIREMENT="(.*)"[ \t]*$', re.MULTILINE)
+_SIGN_ID = re.compile(r"--identifier\s+(\S+)")
+_TEAM_OPTION = re.compile(r'-D' + PEER_OPTION + r'="\$\{MACOS_TEAM_ID\}"')
+_TEAM_ENV = re.compile(r"MACOS_TEAM_ID:\s*\$\{\{\s*(\S+?)\s*\}\}")  # every step that reads the Team ID
+
+
+def _cxx_literal(text: str, name: str) -> str | None:
+    """The value of `inline constexpr std::string_view <name> = "a" "b";` (adjacent literals joined)."""
+    m = re.search(name + r'\s*=\s*((?:"(?:[^"\\]|\\.)*"\s*)+);', text)
+    if not m:
+        return None
+    return "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1))).replace('\\"', '"')
+
+
+def release_problems(rules_text: str, release_text: str) -> list[tuple[str, str]]:
+    """release.yml proves the signed helper against the requirement the agent compiles in, signs it under
+    the identifier that requirement names, and builds the agent with the same Team ID secret."""
+    found: list[tuple[str, str]] = []
+    head = _cxx_literal(rules_text, "kMacPeerRequirementHead")
+    signing_id = _cxx_literal(rules_text, "kMacHelperSigningId")
+    if head is None or signing_id is None:
+        return [("release-requirement", f"{MAC_RULES_HPP} does not define kMacPeerRequirementHead and "
+                 f"kMacHelperSigningId as string literals: this pin is stale{HINT}")]
+    assign = _REQ_ASSIGN.search(release_text)
+    if not assign:
+        found.append(("release-requirement", f"{RELEASE_YML} has no REQUIREMENT=\"...\" assignment for the "
+                      f"helper's `codesign -R` check: this pin is stale{HINT}"))
+    elif assign.group(1).replace('\\"', '"') != head + '${MACOS_TEAM_ID}"':
+        found.append(("release-requirement", f"{RELEASE_YML}: the requirement it verifies is not the one "
+                      f"{MAC_RULES_HPP} compiles in (kMacPeerRequirementHead plus the Team ID): the agent "
+                      f"would refuse a helper this step passes{HINT}"))
+    if not re.search(r"codesign\s+--verify\s+-R=\"\$\{REQUIREMENT\}\"", release_text):
+        found.append(("release-requirement", f"{RELEASE_YML} never runs `codesign --verify -R` with that "
+                      f"requirement{HINT}"))
+    ids = _SIGN_ID.findall(release_text)
+    if ids != [signing_id]:
+        found.append(("release-requirement", f"{RELEASE_YML} signs with --identifier {ids!r}; the helper's one "
+                      f"identifier is {signing_id!r} (kMacHelperSigningId){HINT}"))
+    team_env = _TEAM_ENV.findall(release_text)
+    if (not _TEAM_OPTION.search(release_text) or len(team_env) < 2
+            or set(team_env) != {"secrets.MACOS_NOTARIZATION_TEAM_ID"}):
+        found.append(("release-requirement", f"{RELEASE_YML} does not pass -D{PEER_OPTION} from "
+                      f"secrets.MACOS_NOTARIZATION_TEAM_ID in both the configure and the sign step: a release "
+                      f"agent would refuse every helper{HINT}"))
+    return found
+
+
+def load_release(root: str = REPO_ROOT) -> tuple[str, str]:
+    """(session_bridge_mac_rules.hpp text, release.yml text)."""
+    with open(os.path.join(root, MAC_RULES_HPP), encoding="utf-8") as fh:
+        rules_text = fh.read()
+    with open(os.path.join(root, RELEASE_YML), encoding="utf-8") as fh:
+        return rules_text, fh.read()
+
+
 def selftest() -> int:
     """Mutate the real sources in memory (nothing on disk is touched) and require each mutation named."""
     failures: list[str] = []
@@ -524,6 +584,30 @@ def selftest() -> int:
     expect("adhoc-peer-off" not in adhoc_ids(options, dict(others, **{"scripts/x.sh": "# an ad hoc check, adhocracy"})),
            "adhoc-peer-off: 'ad hoc' and a longer word must not count")
 
+    # ── the release requirement ──
+    rules, release = load_release()
+    expect(release_problems(rules, release) == [],
+           "the real tree must pass the release gate: " + "; ".join(m for _, m in release_problems(rules, release)))
+    rel_ids = lambda r, y: {rid for rid, _ in release_problems(r, y)}
+    expect("release-requirement" in rel_ids(rules, release.replace("subject.OU", "subject.CN", 1)),
+           "release-requirement: a changed OU clause in release.yml was NOT detected")
+    expect("release-requirement" in rel_ids(rules.replace("subject.OU", "subject.CN", 1), release),
+           "release-requirement: a changed template in the rules header was NOT detected")
+    expect("release-requirement" in rel_ids(rules, release.replace("and identifier \\\"com.yuzu.session-helper\\\"", "", 1)),
+           "release-requirement: a dropped identifier clause was NOT detected")
+    expect("release-requirement" in rel_ids(rules, release.replace('codesign --verify -R="${REQUIREMENT}"', "true", 1)),
+           "release-requirement: a release that never runs the requirement check was NOT detected")
+    expect("release-requirement" in rel_ids(rules, release.replace("--identifier com.yuzu.session-helper", "--identifier other", 1)),
+           "release-requirement: another signing identifier was NOT detected")
+    expect("release-requirement" in rel_ids(rules, release.replace('-D' + PEER_OPTION + '="${MACOS_TEAM_ID}"', "", 1)),
+           "release-requirement: the option not passed from the Team ID was NOT detected")
+    expect("release-requirement" in rel_ids(rules, release.replace("MACOS_TEAM_ID: ${{ secrets.MACOS_NOTARIZATION_TEAM_ID", "MACOS_TEAM_ID: ${{ secrets.OTHER", 1)),
+           "release-requirement: the Team ID taken from another secret was NOT detected")
+    expect("release-requirement" in rel_ids("", release),
+           "release-requirement: a rules header without the template (stale pin) was NOT detected")
+    expect("release-requirement" in rel_ids(rules, release.replace("REQUIREMENT=", "NEEDED=")),
+           "release-requirement: no REQUIREMENT assignment (stale pin) was NOT detected")
+
     print(f"selftest: {len(failures)} failure(s)")
     return 1 if failures else 0
 
@@ -531,7 +615,7 @@ def selftest() -> int:
 def main() -> int:
     if "--selftest" in sys.argv[1:]:
         return selftest()
-    found = problems(load()) + adhoc_problems(*load_adhoc())
+    found = problems(load()) + adhoc_problems(*load_adhoc()) + release_problems(*load_release())
     for rid, msg in found:
         print(f"FAIL [{rid}]: {msg}", file=sys.stderr)
     if found:
