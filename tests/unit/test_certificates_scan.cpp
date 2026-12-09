@@ -4186,6 +4186,37 @@ TEST_CASE("scan relatives: a request, bare or in a PEM block, has no bytes rows 
     CHECK(any_row_has(slice, "bytes|" + crl_id + "|0|" + std::to_string(crl.size()) + "|" + yuzu::shared::base64_encode(crl)));
 }
 
+TEST_CASE("scan relatives: the decoded body of a PEM relative block is zero at its original length once its guard is gone",
+          "[certificates_scan][relatives][wipe]") {
+    const std::string csr = str_of(rq::from_hex(rq::kRealCsrHex));
+    REQUIRE(csr.find(rq::kChallengeSentinel) != std::string::npos); // the body holds the challenge password in clear
+    // a request block and a block whose body is not base64 (it has no decoded body, and the guard passes it by)
+    const std::string text = pem_labelled("CERTIFICATE REQUEST", csr) + "-----BEGIN X509 CRL-----\n@@@@\n-----END X509 CRL-----\n";
+    const auto all_zero = [](const std::string& s) {
+        return std::ranges::all_of(s, [](char c) { return c == '\0'; });
+    };
+    sc::PemScan normal = sc::scan_pem_relatives(text);
+    REQUIRE(normal.blocks.size() == 2);
+    REQUIRE(normal.blocks[0].der.has_value());
+    REQUIRE_FALSE(normal.blocks[1].der.has_value());
+    CHECK(*normal.blocks[0].der == csr); // the control: until the guard leaves, the body is there
+    {
+        const cd::WipePemBodiesOnExit guard{normal};
+    }
+    CHECK(normal.blocks[0].der->size() == csr.size()); // wiped in place, never released
+    CHECK(all_zero(*normal.blocks[0].der));
+    // a throw leaves the same way
+    sc::PemScan thrown = sc::scan_pem_relatives(text);
+    REQUIRE(thrown.blocks[0].der.has_value());
+    try {
+        const cd::WipePemBodiesOnExit guard{thrown};
+        throw std::runtime_error("x");
+    } catch (const std::runtime_error&) {
+    }
+    CHECK(thrown.blocks[0].der->size() == csr.size());
+    CHECK(all_zero(*thrown.blocks[0].der));
+}
+
 TEST_CASE("scan relatives: a PEM file with a certificate, a CRL block and a request block gives three objects of three kinds; another label is only counted",
           "[certificates_scan][relatives][pem]") {
     const std::string leaf = raw_of(corpus::kRsaLeafHex);

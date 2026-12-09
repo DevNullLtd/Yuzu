@@ -182,6 +182,17 @@ struct PemScan {
 
 namespace detail {
 
+/// Zeroes a text when it goes out of scope, a throw included. No libcrypto here, so the loop writes through a volatile
+/// pointer, which the compiler may not drop.
+struct WipeTextOnExit {
+    std::string& text;
+    ~WipeTextOnExit() {
+        volatile char* p = text.data();
+        for (std::size_t i = 0; i < text.size(); ++i)
+            p[i] = 0;
+    }
+};
+
 inline constexpr std::string_view kPemBegin = "-----BEGIN ";
 inline constexpr std::string_view kPemEnd = "-----END ";
 inline constexpr std::string_view kPemDashes = "-----";
@@ -235,6 +246,7 @@ template <class Accept>
         }
         block.length = end + end_marker.size() - at;
         std::string stripped;
+        const WipeTextOnExit wipe_stripped{stripped}; // the body's base64 text; reserved once, so it never moves
         stripped.reserve(end - body_start);
         for (std::size_t i = body_start; i < end; ++i) {
             const char c = text[i];

@@ -289,9 +289,12 @@ inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,     
 
 /// The objects of the PEM blocks that hold a CRL, a request or an attribute certificate, one per block, in file order,
 /// after the certificate blocks of `out`. A block whose body is not base64, or that its decoder does not accept, is a gap
-/// and no object. Every other label is counted by the framing and never decoded.
+/// and no object. Every other label is counted by the framing and never decoded. The decoded bodies are wiped on every
+/// exit; each object holds its own copy of its body (object_of), which the driver wipes when it is done with the item.
 inline void add_pem_relatives(const std::string& text, cd::ParsedFile& out) {
-    for (const shc::PemBlock& block : shc::scan_pem_relatives(text).blocks) {
+    shc::PemScan scan = shc::scan_pem_relatives(text);
+    const cd::WipePemBodiesOnExit wipe_bodies{scan}; // the decoded bodies: every exit below, a throw included
+    for (const shc::PemBlock& block : scan.blocks) {
         if (out.objects.size() >= cd::kMaxCertsPerContainer) {
             cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
             break;

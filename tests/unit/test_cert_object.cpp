@@ -15,6 +15,7 @@
  *  - relatives: scan_pem_relatives framing a label that relative_pem_kind does not name, missing one it does, or
  *    decoding a body of another label, fails the relatives case; scan_pem framing anything but its three certificate
  *    labels fails the same case's control (and the mixed key and certificate case).
+ *  - the base64 text of a PEM body: dropping the zeroing in WipeTextOnExit fails the guard case.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -23,7 +24,9 @@
 
 #include "cert_corpus_fixtures.hpp"
 
+#include <algorithm>
 #include <array>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -368,4 +371,26 @@ TEST_CASE("cert_object: scan_pem_relatives frames the CRL, request and attribute
     const auto bad = cert::scan_pem_relatives("-----BEGIN X509 CRL-----\n@@@@\n-----END X509 CRL-----\n");
     REQUIRE(bad.blocks.size() == 1);
     CHECK_FALSE(bad.blocks[0].der.has_value());
+}
+
+TEST_CASE("cert_object: the guard of a PEM body's base64 text zeroes it in place on a normal exit and on a throw",
+          "[cert_object][wipe]") {
+    const auto all_zero = [](const std::string& s) {
+        return std::ranges::all_of(s, [](char c) { return c == '\0'; });
+    };
+    const std::string filled(48, 'Q');
+    std::string normal = filled;
+    {
+        const cert::detail::WipeTextOnExit guard{normal};
+    }
+    std::string thrown = filled;
+    try {
+        const cert::detail::WipeTextOnExit guard{thrown};
+        throw std::runtime_error("x");
+    } catch (const std::runtime_error&) {
+    }
+    for (const std::string* text : {&normal, &thrown}) {
+        CHECK(text->size() == filled.size()); // zeroed in place, never released
+        CHECK(all_zero(*text));
+    }
 }

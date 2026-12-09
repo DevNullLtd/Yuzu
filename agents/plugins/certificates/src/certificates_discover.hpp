@@ -620,6 +620,17 @@ struct WipeBytesOnExit {
     ~WipeBytesOnExit() { OPENSSL_cleanse(buffer.data(), buffer.size()); }
 };
 
+/// The same for the decoded body of every block of a PEM scan (a certification request's body can hold a challenge
+/// password): wiped when the scan is done with, whichever way the loop over its blocks leaves it.
+struct WipePemBodiesOnExit {
+    sc::PemScan& scan;
+    ~WipePemBodiesOnExit() {
+        for (sc::PemBlock& block : scan.blocks)
+            if (block.der)
+                OPENSSL_cleanse(block.der->data(), block.der->size());
+    }
+};
+
 /// Parses `bytes` and wipes them, whatever the file held and however the parser ends (a throw included): the buffer a
 /// read returned does not outlive the parse, whether it held a key file, a key block among certificates or only
 /// certificates. Freed and not wiped: the chunk copies the reader makes while it reads, and what it had assembled when

@@ -62,7 +62,13 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      never parsed"): in file_reader's `process` (certificates_discover.hpp) the guard `WipeOnExit wipe_sniff{sniff.bytes}`
      is declared after the sniff read and before the first `stamp_refused(sniff.stamp)` refusal, and `WipeOnExit
      wipe_read{read.bytes}` after the whole read and before `stamp_refused(f.stamp)`. The buffers are locals of
-     `process`, so no behavioural test can read them after the return: the order is pinned on the text.
+     `process`, so no behavioural test can read them after the return: the order is pinned on the text;
+  7b. the decoded body of a PEM relative block (a request's can hold a challenge password) and the base64 text it
+     was decoded from are wiped on every exit (ADR-3010 D10c): in add_pem_relatives (certificates_scan.hpp) the
+     scan `shc::PemScan scan = shc::scan_pem_relatives(...)` is followed, as the next statement, by a
+     cd::WipePemBodiesOnExit bound to it, and in scan_pem_labelled (cert_object.hpp) `std::string stripped;` is
+     followed, as the next statement, by a WipeTextOnExit bound to it. Both are locals no test can read once the
+     function has returned: the order is pinned on the text.
 
   6. the keystore password (ADR-3011): `yuzu_ctx_get_secret(` appears exactly once under the plugin source, in
      certificates_plugin.cpp inside run_slice_action, and the C++ wrapper `get_secret(` nowhere; the identifier
@@ -619,6 +625,32 @@ def read_wipe_guard_findings(name: str, src: str) -> list[str]:
     return out
 
 
+PEM_SCAN_FILE = "certificates_scan.hpp"
+PEM_STRIP_FILE = "cert_object.hpp"
+PEM_SCAN_DECL = re.compile(r"\bshc::PemScan\s+(\w+)\s*=(?=\s*shc::scan_pem_relatives\s*\()")
+PEM_STRIPPED_DECL = re.compile(r"\bstd::string\s+(stripped)(?=\s*;)")
+
+
+def pem_wipe_guard_findings(name: str, src: str) -> list[str]:
+    """ADR-3010 D10c: the decoded body of a PEM relative block and the base64 text it was decoded from are wiped on
+    every exit. add_pem_relatives holds the scan of its blocks and declares its WipePemBodiesOnExit as the very next
+    statement; scan_pem_labelled declares its WipeTextOnExit as the very next statement after `std::string stripped;`.
+    So a return, a cut, a refusal or a throw after the acquire cannot skip the wipe. No test can read a buffer a
+    function frees at its own exit, so the text is the pin."""
+    if name not in (PEM_SCAN_FILE, PEM_STRIP_FILE):
+        return []
+    ident = lexh.lex(src, keep_strings=False)
+    decl, guard = (PEM_SCAN_DECL, "cd::WipePemBodiesOnExit") if name == PEM_SCAN_FILE else (PEM_STRIPPED_DECL, "WipeTextOnExit")
+    decls = list(decl.finditer(ident))
+    if len(decls) != 1:
+        return [f"{name}: expected 1 declaration for the {guard} pin, found {len(decls)} (update this gate)"]
+    rest = ident[_statement_end(ident, decls[0].end()):].lstrip()
+    if not re.match(rf"const\s+{re.escape(guard)}\s+\w+\s*\{{\s*{decls[0].group(1)}\s*\}}\s*;", rest):
+        return [f"{name}: `{decls[0].group(1)}` is not followed, as the next statement, by its {guard} guard (a cut or a "
+                "throw before the guard leaves the decoded PEM body unwiped)"]
+    return []
+
+
 def shell_pace_findings(name: str, src: str) -> list[str]:
     """ADR-3010 D12: the governor paces every listing and read. The six shells that build a file leg for discover or
     scan build it through `paced(..., ctx.pace)`, so a walk's discover and scan stages are paced (no unit test links
@@ -881,6 +913,7 @@ def scan() -> list[str]:
         out.extend(paged_dirs_pin_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(walk_file_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(read_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(pem_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(shell_pace_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(wiring_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(sniff_findings(path.name, path.read_text(encoding="utf-8")))
@@ -1282,6 +1315,43 @@ def self_check() -> list[str]:
     for bad in wipe_bad:
         if not read_wipe_guard_findings(DISCOVER_FILE, bad):
             errs.append(f"self-check: did not flag a mutated wipe-guard shape: {bad!r}")
+    # 4c. the decoded body of a PEM relative block and its base64 text: each is followed, as the next statement, by its guard
+    scan_good = ("inline void add_pem_relatives(const std::string& text, cd::ParsedFile& out) {\n"
+                 "  shc::PemScan scan = shc::scan_pem_relatives(text);\n"
+                 "  const cd::WipePemBodiesOnExit wipe_bodies{scan};\n"
+                 "  for (const shc::PemBlock& block : scan.blocks) { out.objects.push_back(x); }\n"
+                 "}\n")
+    strip_good = ("template <class Accept>\nPemScan scan_pem_labelled(std::string_view text, Accept accept) {\n"
+                  "  std::string stripped;\n"
+                  "  const WipeTextOnExit wipe_stripped{stripped};\n"
+                  "  stripped.reserve(end - body_start);\n"
+                  "}\n")
+    for file, good in ((PEM_SCAN_FILE, scan_good), (PEM_STRIP_FILE, strip_good)):
+        if pem_wipe_guard_findings(file, good):
+            errs.append(f"self-check: flagged the good PEM wipe shape of {file}: {pem_wipe_guard_findings(file, good)}")
+    if pem_wipe_guard_findings("certificates_discover.hpp", "int x;\n"):
+        errs.append("self-check: applied the PEM wipe rule to another file")
+    pem_bad = (
+        (PEM_SCAN_FILE, scan_good.replace("  const cd::WipePemBodiesOnExit wipe_bodies{scan};\n", "")),                 # guard removed
+        (PEM_SCAN_FILE, scan_good.replace("  const cd::WipePemBodiesOnExit wipe_bodies{scan};\n",
+                                          "  // const cd::WipePemBodiesOnExit wipe_bodies{scan};\n")),                   # a comment only
+        (PEM_SCAN_FILE, scan_good.replace("  const cd::WipePemBodiesOnExit wipe_bodies{scan};\n",
+                                          '  auto s = "const cd::WipePemBodiesOnExit wipe_bodies{scan};";\n')),         # a string only
+        (PEM_SCAN_FILE, scan_good.replace("  const cd::WipePemBodiesOnExit wipe_bodies{scan};\n",
+                                          "  if (text.empty()) return;\n  const cd::WipePemBodiesOnExit wipe_bodies{scan};\n")),  # a return first
+        (PEM_SCAN_FILE, scan_good.replace("wipe_bodies{scan}", "wipe_bodies{other}")),                                   # a guard of another scan
+        (PEM_SCAN_FILE, scan_good + "inline void again(const std::string& t) {\n  shc::PemScan second = shc::scan_pem_relatives(t);\n}\n"),  # a second scan, unguarded
+        (PEM_STRIP_FILE, strip_good.replace("  const WipeTextOnExit wipe_stripped{stripped};\n", "")),
+        (PEM_STRIP_FILE, strip_good.replace("  const WipeTextOnExit wipe_stripped{stripped};\n",
+                                            "  // const WipeTextOnExit wipe_stripped{stripped};\n")),
+        (PEM_STRIP_FILE, strip_good.replace("  const WipeTextOnExit wipe_stripped{stripped};\n  stripped.reserve(end - body_start);\n",
+                                            "  stripped.reserve(end - body_start);\n  const WipeTextOnExit wipe_stripped{stripped};\n")),  # after the reserve
+        (PEM_STRIP_FILE, strip_good.replace("wipe_stripped{stripped}", "wipe_stripped{other}")),
+        (PEM_STRIP_FILE, strip_good.replace("std::string stripped;", "std::string text;")),                              # the declaration gone
+    )
+    for file, bad in pem_bad:
+        if not pem_wipe_guard_findings(file, bad):
+            errs.append(f"self-check: did not flag a mutated PEM wipe shape of {file}: {bad!r}")
     # 4c. the shells that build a file leg for discover or scan build it through paced(..., ctx.pace)
     shell_good = {
         "certificates_discover_linux.cpp": "std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {\n"
