@@ -23,10 +23,22 @@
 // COVERAGE. A store root that is absent is complete with no roots; a permission refusal is inaccessible
 // (permission_denied) and carries no root; metadata that does not parse, holds a malformed entry, a member of the
 // wrong type or names an unreadable layer is partial (format_unsupported); a read that failed is partial
-// (read_failed); more than kMaxLayersPerStore roots keeps that many and is partial (walk_budget). When several
-// reasons apply, walk_budget wins (the dropped roots are the larger gap) and otherwise the first one noted stays.
-// Reads and listings are bounded by the wiring, not here: this header reads each of the store's index files once,
-// each image configuration once, each layer directory twice (diff and cache-id) and each container once (mount-id).
+// (read_failed); a refused owner or link count is partial (owner_or_link_refused) when it is metadata and inaccessible
+// when it is the store root or the layer directory; a bound reached is partial (walk_budget). When several reasons
+// apply, walk_budget wins (the dropped roots are the larger gap) and otherwise the first one noted stays.
+//
+// OWNERSHIP. Owned by uid 0, an unknown owner counting as a refusal: the store root, every metadata directory this
+// header lists, every metadata file it reads (which must also have exactly one link) and the directory that holds the
+// layer directories. The owner is what the boundary reports for the path actually read, never a separate lookup.
+// Files inside a layer are image content with any owner and are the scan's concern, not this header's.
+//
+// WORK BOUNDS. Every boundary call is counted and every metadata byte is summed per store: at most kMaxStoreMetaCalls
+// calls and kMaxStoreMetaBytes bytes, each checked before the call it bounds. A read is made only while the store has
+// room for the boundary's largest file (kMaxReadBytes), so the bytes delivered never pass the bound; a file longer
+// than that cap is dropped unread. Every listing is asked for kListCap names; a cut listing is a gap. At most
+// kMaxLayersPerStore roots are kept, the lowest keys of what the bounds let the walk collect. Reaching a bound keeps
+// the roots resolved from complete metadata. `stop` is asked before every call; a true answer ends the resolve with
+// `interrupted` and no root, because a cut resolve is retried whole and never used in part.
 //
 // SECRETS. The metadata buffers are wiped when each read is done (cd::WipeOnExit). The image configuration is read
 // through a SAX handler that keeps `rootfs.diff_ids` only, so no environment value is built into a document;
@@ -41,6 +53,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -54,7 +67,10 @@ namespace yuzu::certificates_layers {
 namespace cd = ::yuzu::certificates_discover;
 
 inline constexpr std::size_t kMaxLayersPerStore = 1'024;
-inline constexpr std::size_t kListCap = 4'096; ///< names every listing is asked for
+inline constexpr std::size_t kMaxStoreMetaCalls = 8'192;                 ///< boundary calls per store
+inline constexpr std::size_t kMaxStoreMetaBytes = std::size_t{64} << 20; ///< metadata bytes per store: 64 MiB
+inline constexpr std::size_t kMaxReadBytes = static_cast<std::size_t>(cd::kFileWindowBytes); ///< most one read delivers
+inline constexpr std::size_t kListCap = 4'096;                           ///< names every listing is asked for
 inline constexpr int kMaxJsonDepth = 16;
 inline constexpr std::size_t kMaxNameBytes = 256;
 
@@ -302,6 +318,8 @@ public:
             return answer("partial", "read_failed");
         if (!root_owned(probe.owner))
             return answer("inaccessible", "owner_or_link_refused");
+        if (probe.truncated)
+            over_ = true;
         if (const auto closed = layer_dir_gate())
             return *closed;
         if (kind == StoreKind::docker_overlay2)
@@ -328,21 +346,33 @@ private:
         }
         if (!root_owned(dir.owner))
             return answer("inaccessible", "owner_or_link_refused");
+        if (dir.truncated)
+            over_ = true;
         return std::nullopt;
     }
 
-    /// Asked before every call to the boundary: false ends the walk, because `stop` is true (the action's stop or the
-    /// resolve's time budget) and the answer is the interrupted one.
-    [[nodiscard]] bool admit() {
-        if (interrupted_)
+    /// Asked before every call to the boundary; false ends the walk. `stop` is true (the action's stop or the
+    /// resolve's time budget): the answer is the interrupted one. Or the store has used its calls, or has no room for
+    /// the `room` bytes the call may deliver: the roots resolved from complete metadata are kept and the store is
+    /// partial (walk_budget).
+    [[nodiscard]] bool admit(std::size_t room = 0) {
+        if (interrupted_ || spent_)
             return false;
-        if (fs_.stop && fs_.stop())
+        if (fs_.stop && fs_.stop()) {
             interrupted_ = true;
-        return !interrupted_;
+            return false;
+        }
+        if (calls_ >= kMaxStoreMetaCalls || bytes_ + room > kMaxStoreMetaBytes) {
+            over_ = true;
+            spent_ = true;
+            return false;
+        }
+        ++calls_;
+        return true;
     }
 
-    /// A refusal or a stop: nothing more is read.
-    [[nodiscard]] bool ended() const noexcept { return denied_ || interrupted_; }
+    /// A refusal, a stop or a spent bound: nothing more is read.
+    [[nodiscard]] bool ended() const noexcept { return denied_ || interrupted_ || spent_; }
 
     /// The first reason noted stays; finish() lets walk_budget outrank it.
     void note(std::string_view reason) {
@@ -357,15 +387,21 @@ private:
     enum class Got { used, absent, unusable };
 
     /// Reads one file and hands its bytes to `use`; the buffer is wiped when this returns. A missing file is a
-    /// gap unless `absent_ok`. A file that is not root-owned or does not have exactly one link is not parsed.
+    /// gap unless `absent_ok`. A file that is not root-owned or does not have exactly one link is not parsed. The
+    /// read is made only while the store has room for a file of the boundary's cap (kMaxReadBytes).
     template <class F>
     Got with_file(std::string_view rel, bool absent_ok, F&& use) {
-        if (!admit())
+        if (!admit(kMaxReadBytes))
             return Got::unusable;
         ReadSmall rs = fs_.read_small(path_of(rel));
         const cd::WipeOnExit wipe{rs.bytes};
         switch (rs.state) {
         case ReadState::ok:
+            bytes_ += rs.bytes.size();
+            if (rs.bytes.size() > kMaxReadBytes) { // a boundary past its own cap: the file is dropped unread
+                over_ = true;
+                return Got::unusable;
+            }
             if (!root_owned(rs.owner) || !single_link(rs.links)) {
                 note("owner_or_link_refused");
                 return Got::unusable;
@@ -418,6 +454,8 @@ private:
                 note("owner_or_link_refused");
                 return std::nullopt;
             }
+            if (ld.truncated) // names beyond the cap are not seen
+                over_ = true;
             std::sort(ld.names.begin(), ld.names.end());
             return std::move(ld.names);
         case ReadState::absent:
@@ -430,18 +468,22 @@ private:
         return std::nullopt;
     }
 
-    /// The accumulator of one layer root; null once the store holds the bound and this root is not among them.
+    /// The accumulator of one layer root. acc_ holds the lowest kMaxLayersPerStore keys met: a key above them is
+    /// dropped (null), a key below the highest kept one takes its place. The store's order of walking decides nothing.
     [[nodiscard]] Acc* slot(const std::string& root_id) {
         if (const auto it = acc_.find(root_id); it != acc_.end())
             return &it->second;
         if (acc_.size() >= kMaxLayersPerStore) {
             over_ = true;
-            return nullptr;
+            const auto highest = std::prev(acc_.end());
+            if (root_id > highest->first)
+                return nullptr;
+            acc_.erase(highest);
         }
         return &acc_[root_id];
     }
 
-    /// Adds the image to the root; a root over the bound is dropped, one already kept still takes the image.
+    /// Adds the image to the root; a root that is not among the lowest keys is dropped, one kept still takes the image.
     void add_image(const std::string& root_id, const std::string& layer, const std::string& image_id,
                    const std::set<std::string>& names) {
         Acc* a = slot(root_id);
@@ -551,7 +593,7 @@ private:
 
         const auto chains = list("image/overlay2/layerdb/sha256", true);
         for (const auto& chain : chains.value_or(std::vector<std::string>{})) {
-            if (over_ || ended())
+            if (ended())
                 break;
             if (!is_id(chain)) {
                 note("format_unsupported");
@@ -578,7 +620,7 @@ private:
 
         const auto mounts = list("image/overlay2/layerdb/mounts", true);
         for (const auto& container : mounts.value_or(std::vector<std::string>{})) {
-            if (over_ || ended())
+            if (ended())
                 break;
             if (!is_id(container)) {
                 note("format_unsupported");
@@ -684,7 +726,10 @@ private:
     std::string layer_dir_;
     std::map<std::string, Acc> acc_;
     std::string reason_;
-    bool over_{};
+    std::size_t calls_{};
+    std::size_t bytes_{};
+    bool over_{};     ///< a bound was reached: calls, bytes, a cut listing, or more roots than kMaxLayersPerStore
+    bool spent_{};    ///< the calls or the bytes are used up: nothing more is read
     bool denied_{};
     bool interrupted_{};
 };

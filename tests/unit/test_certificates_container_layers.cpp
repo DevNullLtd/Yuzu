@@ -8,9 +8,14 @@
  *  - [docker]: a layer that does not join an image through its diff id, a tag count that is not distinct, a
  *    container layer taken from anywhere but mount-id fail the first case.
  *  - [storage]: a parent chain that stops at the top layer, a container layer taken from the image fails.
- *  - [bound]: the kMaxLayersPerStore check in Run::slot fails the 1,025-layer case; a bound off by one fails the
- *    1,024-layer case; leaving the image walk at the first dropped root fails the retained-layer provenance case;
- *    letting an earlier malformed entry's reason stand fails the walk_budget precedence case.
+ *  - [bound]: the kMaxLayersPerStore check in Run::slot fails the 1,025-layer case; keeping the first roots met
+ *    instead of the lowest keys fails the same case (its chain directories sort against its keys); a bound off by one
+ *    fails the 1,024-layer case; leaving the image walk at the first dropped root fails the retained-layer provenance
+ *    case. The call bound is pinned from both sides (a store of exactly 8,192 calls is complete, one of 8,193 stops
+ *    with no further call), the byte bound by a store whose first three 16 MiB configurations leave no room for a
+ *    fourth read (the fake sums the bytes it delivers), a file past the boundary's cap by the case that hands one
+ *    back, and a cut listing by the cap every listing is asked with and by the store root and the layer directory
+ *    each listed past it.
  *  - [path]: deleting is_id from the cache-id, mount-id, layer id or chain name checks yields a root whose path
  *    holds `..` or a non-hex character.
  *  - [secret]: copying any member of the image configuration but rootfs.diff_ids puts the Env sentinel into a
@@ -43,6 +48,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace cl = yuzu::certificates_layers;
@@ -73,6 +79,8 @@ struct FakeFs {
     std::map<std::string, std::optional<std::uint64_t>> links_of; ///< the link count a file reports (default 1)
     std::vector<std::string> reads;
     std::vector<std::string> lists;
+    std::vector<std::size_t> caps; ///< the cap each listing was asked with
+    std::size_t delivered{};       ///< the bytes the reads handed back, summed
     std::size_t stops{};       ///< how many times `stop` was asked
     std::size_t stop_before{}; ///< n > 0: `stop` is true when it is asked before call n (n - 1 calls were made)
     bool throw_on_read{};
@@ -110,11 +118,13 @@ struct FakeFs {
             }
             r.state = cl::ReadState::ok;
             r.bytes = it->second;
+            delivered += r.bytes.size();
             return r;
         };
-        out.list_dir = [this](std::string_view p, std::size_t) {
+        out.list_dir = [this](std::string_view p, std::size_t cap) {
             const std::string path{p};
             lists.push_back(path);
+            caps.push_back(cap);
             cl::ListDir r;
             r.owner = stamp(owner_of, path, 0);
             if (const auto o = list_state.find(path); o != list_state.end()) {
@@ -128,6 +138,10 @@ struct FakeFs {
             }
             r.state = cl::ReadState::ok;
             r.names = it->second;
+            if (r.names.size() > cap) { // the listing the boundary gives is cut at the cap, and says so
+                r.names.resize(cap);
+                r.truncated = true;
+            }
             return r;
         };
         out.stop = [this] {
@@ -400,7 +414,8 @@ TEST_CASE("stop is asked before every call; true ends the resolve with no roots 
 
 namespace {
 
-/// A docker store of `n` joined layers under one tagged image.
+/// A docker store of `n` joined layers under one tagged image. The chain directories sort in the reverse order of the
+/// cache ids, so the order the walk meets the layers in is not the order of their keys.
 FakeFs docker_many(unsigned n) {
     FakeFs f;
     const std::string base = std::string{kDocker} + "/image/overlay2";
@@ -414,7 +429,7 @@ FakeFs docker_many(unsigned n) {
     std::vector<std::string> chains;
     for (unsigned i = 0; i < n; ++i) {
         diffs.push_back(hex64(0x10000 + i));
-        chains.push_back(hex64(0x20000 + i));
+        chains.push_back(hex64(0x20000 + (n - 1 - i)));
         add_docker_chain(f, chains.back(), diffs.back(), hex64(0x30000 + i));
     }
     f.file(base + "/imagedb/content/sha256/" + image, docker_config(diffs));
@@ -424,13 +439,35 @@ FakeFs docker_many(unsigned n) {
 
 } // namespace
 
-TEST_CASE("layer count over the bound is partial|walk_budget [bound]", "[certificates][container_layers]") {
+/// True when the answer carries the reason, as its own or as a further one.
+bool has_reason(const cl::Layers& l, std::string_view reason) {
+    if (l.reason == reason)
+        return true;
+    for (const auto& m : l.more)
+        if (m.second == reason)
+            return true;
+    return false;
+}
+
+TEST_CASE("layer count over the bound is partial|walk_budget with the lowest keys [bound]",
+          "[certificates][container_layers]") {
     static_assert(cl::kMaxLayersPerStore == 1'024);
     FakeFs over = docker_many(1'025);
     const auto out = cl::resolve_layers(over.fs(), kDocker, cl::StoreKind::docker_overlay2);
     CHECK(out.state == "partial");
     CHECK(out.reason == "walk_budget");
-    CHECK(out.roots.size() == 1'024);
+    REQUIRE(out.roots.size() == 1'024);
+
+    // the kept roots are the 1,024 lowest keys of the store, not the first 1,024 the walk met
+    std::vector<std::string> lowest;
+    for (unsigned i = 0; i < 1'024; ++i)
+        lowest.push_back(hex64(0x30000 + i));
+    CHECK(keys_of(out) == lowest);
+    CHECK(by_layer(out, hex64(0x10000)) != nullptr);
+    CHECK(by_layer(out, hex64(0x10000 + 1'024)) == nullptr);
+
+    FakeFs again = docker_many(1'025);
+    CHECK(same_roots(out, cl::resolve_layers(again.fs(), kDocker, cl::StoreKind::docker_overlay2)));
 
     FakeFs exact = docker_many(1'024);
     const auto full = cl::resolve_layers(exact.fs(), kDocker, cl::StoreKind::docker_overlay2);
@@ -440,7 +477,7 @@ TEST_CASE("layer count over the bound is partial|walk_budget [bound]", "[certifi
 
 TEST_CASE("past the bound, a later image still counts its tags on the layers that were kept [bound]",
           "[certificates][container_layers]") {
-    // image one is a 1,030-layer chain, so its last six layers are dropped; image two sits on layer 500 of it
+    // image one is a 1,030-layer chain, so its layers above 1,023 are dropped; image two sits on layer 500 of it
     const auto layer = [](unsigned i) { return hex64(0x40000 + i); };
     std::string layers;
     for (unsigned i = 0; i < 1'030; ++i)
@@ -458,16 +495,189 @@ TEST_CASE("past the bound, a later image still counts its tags on the layers tha
     CHECK(out.state == "partial");
     CHECK(out.reason == "walk_budget");
     REQUIRE(out.roots.size() == 1'024);
-    CHECK(by_layer(out, layer(5)) == nullptr); // dropped
+    CHECK(by_layer(out, layer(0)) != nullptr); // the lowest keys are kept, whichever image reaches them first
+    CHECK(by_layer(out, layer(1'023)) != nullptr);
+    CHECK(by_layer(out, layer(1'024)) == nullptr);
+    CHECK(by_layer(out, layer(1'029)) == nullptr); // the top of image one is above the bound
     const auto* shared = by_layer(out, layer(500));
     REQUIRE(shared != nullptr);
     CHECK(shared->image_refs == 2);
     CHECK(shared->image_name == "aaa/second:1");
     CHECK(shared->image_id == hex64(0x42));
-    const auto* top = by_layer(out, layer(1'029));
-    REQUIRE(top != nullptr);
-    CHECK(top->image_refs == 1);
-    CHECK(top->image_name == "zzz/first:1");
+    const auto* only_first = by_layer(out, layer(700));
+    REQUIRE(only_first != nullptr);
+    CHECK(only_first->image_refs == 1);
+    CHECK(only_first->image_name == "zzz/first:1");
+}
+
+namespace {
+
+constexpr const char* kEmptyImage = "{\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[]}}";
+
+/// A docker store with `images` image configurations and `chains` layer chains, none of them joined: every one costs
+/// exactly one call, and no root results. The walk makes 7 + images + chains calls.
+FakeFs docker_calls(unsigned images, unsigned chains) {
+    FakeFs f;
+    const std::string base = std::string{kDocker} + "/image/overlay2";
+    f.dir(kDocker, {"image", "overlay2"});
+    f.dir(std::string{kDocker} + "/overlay2", {});
+    f.dir(base, {"imagedb", "layerdb"});
+    f.file(base + "/repositories.json", "{\"Repositories\":{}}");
+    std::vector<std::string> configs;
+    for (unsigned i = 0; i < images; ++i) {
+        configs.push_back(hex64(0x50000 + i));
+        f.file(base + "/imagedb/content/sha256/" + configs.back(), kEmptyImage);
+    }
+    f.dir(base + "/imagedb/content/sha256", configs);
+    std::vector<std::string> names;
+    for (unsigned i = 0; i < chains; ++i) {
+        names.push_back(hex64(0x60000 + i));
+        f.file(base + "/layerdb/sha256/" + names.back() + "/diff", "sha256:" + hex64(1));
+    }
+    f.dir(base + "/layerdb/sha256", names);
+    return f;
+}
+
+} // namespace
+
+TEST_CASE("a store whose metadata needs call 8,193 stops there as partial|walk_budget [bound]",
+          "[certificates][container_layers]") {
+    static_assert(cl::kMaxStoreMetaCalls == 8'192);
+    FakeFs exact = docker_calls(4'089, 4'096); // 7 + 4,089 + 4,096 = 8,192 calls: the whole store is read
+    const auto full = cl::resolve_layers(exact.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(exact.calls() == 8'192);
+    CHECK(full.state == "complete");
+    CHECK_FALSE(full.interrupted);
+
+    FakeFs over = docker_calls(4'090, 4'096); // the last listing would be call 8,193
+    const auto out = cl::resolve_layers(over.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(over.calls() == 8'192); // it is not made, and nothing after it
+    CHECK(out.state == "partial");
+    CHECK(out.reason == "walk_budget");
+    CHECK_FALSE(out.interrupted);
+}
+
+TEST_CASE("the roots resolved before the call bound are kept [bound]", "[certificates][container_layers]") {
+    // three layers join and resolve; the 4,093 chains that follow them in the walk cost the rest of the calls, so the
+    // bound is reached inside that walk and the container listing after it is never asked for
+    FakeFs f = docker_fixture();
+    const std::string base = std::string{kDocker} + "/image/overlay2";
+    std::vector<std::string> chains = {kChainA, kChainB, kChainBase};
+    for (unsigned i = 0; i < 4'093; ++i) {
+        chains.push_back(hex64(0x80000 + i));
+        f.file(base + "/layerdb/sha256/" + chains.back() + "/diff", "sha256:" + hex64(1));
+    }
+    f.dir(base + "/layerdb/sha256", chains);
+    std::vector<std::string> configs = {kImgB, kImgA};
+    for (unsigned i = 0; i < 4'090; ++i) {
+        configs.push_back(hex64(0x90000 + i));
+        f.file(base + "/imagedb/content/sha256/" + configs.back(), "{\"rootfs\":{\"diff_ids\":[]}}");
+    }
+    f.dir(base + "/imagedb/content/sha256", configs);
+
+    const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(f.calls() == 8'192);
+    CHECK(out.state == "partial");
+    CHECK(out.reason == "walk_budget");
+    CHECK(out.roots.size() == 3); // the layers of both images, resolved from complete metadata
+    CHECK(by_layer(out, kDiffBase) != nullptr);
+    CHECK(by_layer(out, kMount) == nullptr);
+}
+
+namespace {
+
+/// A valid image configuration of exactly `size` bytes: no layer, and white space that holds the rest.
+std::string padded_config(std::size_t size) {
+    const std::string body = "{\"rootfs\":{\"diff_ids\":[]}}";
+    return body + std::string(size - body.size(), ' ');
+}
+
+} // namespace
+
+TEST_CASE("metadata bytes never pass 64 MiB: a read that could is not made [bound]",
+          "[certificates][container_layers]") {
+    static_assert(cl::kMaxStoreMetaBytes == 64u * 1024 * 1024);
+    static_assert(cl::kMaxReadBytes == 16u * 1024 * 1024);
+    // four image configurations of the boundary's 16 MiB cap: three are read (48 MiB and the repositories file), and
+    // before the fourth the store has no room for a file of that size, so the read is not made
+    FakeFs f = docker_calls(4, 0);
+    const std::string base = std::string{kDocker} + "/image/overlay2";
+    for (unsigned i = 0; i < 4; ++i)
+        f.file(base + "/imagedb/content/sha256/" + hex64(0x50000 + i), padded_config(cl::kMaxReadBytes));
+    const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(out.state == "partial");
+    CHECK(out.reason == "walk_budget");
+    CHECK(out.more.empty());
+    CHECK(f.reads.size() == 4); // repositories.json and three configurations
+    CHECK(f.lists.size() == 4); // root, layer directory, image database, configuration directory
+    CHECK(f.delivered <= cl::kMaxStoreMetaBytes);
+    CHECK(out.roots.empty());
+    for (const auto& p : f.reads)
+        CHECK(p.find("layerdb") == std::string::npos); // nothing after the read that was refused
+}
+
+TEST_CASE("a file longer than the boundary's cap is dropped unread [bound]", "[certificates][container_layers]") {
+    FakeFs f = docker_fixture();
+    f.file(std::string{kDocker} + "/image/overlay2/imagedb/content/sha256/" + kImgA,
+           padded_config(cl::kMaxReadBytes + 1));
+    const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(out.state == "partial");
+    CHECK(out.reason == "walk_budget");
+    CHECK(out.more.empty());
+    CHECK(by_layer(out, kDiffA) == nullptr); // image A's own layer is joined through that file
+    CHECK(by_layer(out, kDiffB) != nullptr); // the other image is read as usual
+}
+
+TEST_CASE("a listing that is cut at the cap is partial|walk_budget [bound]", "[certificates][container_layers]") {
+    FakeFs f = docker_fixture();
+    // 4,097 names in the chain directory; the boundary is asked for 4,096 and says it cut the rest
+    std::vector<std::string> chains = {kChainA, kChainB, kChainBase};
+    for (unsigned i = 0; i < 4'094; ++i)
+        chains.push_back("junk" + std::to_string(i));
+    f.dir(std::string{kDocker} + "/image/overlay2/layerdb/sha256", chains);
+    const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(out.state == "partial");
+    CHECK(has_reason(out, "walk_budget"));
+    CHECK(out.roots.size() == 4); // what was listed is still resolved
+    REQUIRE_FALSE(f.caps.empty());
+    for (const auto cap : f.caps)
+        CHECK(cap == 4'096);
+
+    FakeFs whole = docker_fixture(); // a listing that is not cut is not a gap
+    const auto clean = cl::resolve_layers(whole.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(clean.state == "complete");
+}
+
+TEST_CASE("a store root or layer directory listing cut at the cap is partial|walk_budget [bound]",
+          "[certificates][container_layers]") {
+    const auto junk = [](std::vector<std::string> names, unsigned total) { // pads a listing to `total` names
+        for (unsigned i = static_cast<unsigned>(names.size()); i < total; ++i)
+            names.push_back("junk" + std::to_string(i));
+        return names;
+    };
+    SECTION("the store root") {
+        FakeFs f = docker_fixture();
+        f.dir(kDocker, junk({"image", "overlay2"}, 4'097));
+        const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(out.state == "partial");
+        CHECK(out.reason == "walk_budget");
+        CHECK(out.more.empty());
+        CHECK(out.roots.size() == 4); // what the metadata names is still resolved
+    }
+    SECTION("the directory that holds the layer directories") {
+        FakeFs f = docker_fixture();
+        f.dir(std::string{kDocker} + "/overlay2", junk({kCacheBase, kCacheA, kCacheB, kMount}, 4'097));
+        const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(out.state == "partial");
+        CHECK(out.reason == "walk_budget");
+        CHECK(out.more.empty());
+        CHECK(out.roots.size() == 4);
+    }
+    SECTION("a listing of exactly the cap is not cut") {
+        FakeFs f = docker_fixture();
+        f.dir(kDocker, junk({"image", "overlay2"}, 4'096));
+        CHECK(cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2).state == "complete");
+    }
 }
 
 TEST_CASE("walk_budget outranks a reason noted earlier [bound]", "[certificates][container_layers]") {
