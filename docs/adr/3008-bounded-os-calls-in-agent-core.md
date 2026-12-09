@@ -204,18 +204,20 @@ between answers `Abandoned`.
 `g_efi_slot`) bounds one read of one UEFI firmware variable of a closed set of six (`PK`, `KEK`, `db`, `dbx`,
 `MokListRT` and `MokListXRT`), on Linux only: macOS and Windows answer `unsupported` before any worker starts, with no
 OS call and no privilege change. One deadline covers the wait for the slot, the open of the variable's fixed file
-under `/sys/firmware/efi/efivars` (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC`), the descriptor checks (the filesystem must be
+under `/sys/firmware/efi/efivars` (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC`), the descriptor checks (the filesystem must be
 `efivarfs` and the file a regular file) and one whole-variable read of at most 1 MiB of data after the four attribute
 octets, returned as a copy; a larger variable is `too_large`, never a truncated read. The worker owns the descriptor and
 closes it on its own thread (D3). The call answers two things apart: `status` is the driver's own `BoundedStatus`
 (`TimedOut`, `Busy`, `Abandoned` and `Rejected` stay four causes, D4) and `variable` is the variable's own status
 (`ok`, `absent`, `permission_denied`, `surface_unavailable`, `too_large`, `failed` or `unsupported`), meaningful only
-when `status` is `Completed`. A failed open is classified by one pure function from the open's errno and two probes
-(whether `/sys/firmware/efi` exists, and whether `efivars` is an `efivarfs` mount): `ENOENT` with `efivars` not mounted is
-`surface_unavailable`, never `absent`. A caller names the variable by enum and passes no path and no name. The lexical
+when `status` is `Completed`. A failed open is classified by one pure function from the open's errno and three probes
+(whether `/sys/firmware/efi` exists, whether `efivars` is an `efivarfs` mount, and whether `/sys/firmware` is sysfs):
+`ENOENT` with `efivars` not mounted is `surface_unavailable`, never `absent`, and `ENOENT` with no `efi` directory is
+`absent` only under a sysfs `/sys/firmware` (another filesystem there, or a failed examination, is `surface_unavailable`). A caller names the variable by enum and passes no path and no name. The lexical
 gate refuses any spelling of `read_efi_variable` in a plugin except `certificates_discover_linux.cpp` (the first
-consumer, ADR-3010) and polices its `_for_test` seams. A hang inside an open on a filesystem that is not `efivarfs` abandons
-the worker and holds `g_efi_slot` until the OS returns, and every call in between answers `Abandoned`.
+consumer, ADR-3010) and polices its `_for_test` seams. `O_NONBLOCK` keeps a FIFO at a variable's path from blocking the
+open. A hang inside an open that the filesystem itself blocks abandons the worker and holds `g_efi_slot` until the OS
+returns, and every call in between answers `Abandoned`.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover

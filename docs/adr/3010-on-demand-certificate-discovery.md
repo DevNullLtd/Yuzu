@@ -179,9 +179,9 @@ What a call answered, and the coverage row it gives the variable, token for toke
 | a call that did not complete: timed out, or rejected | `inaccessible` | `deadline_exceeded` |
 | a call that did not complete: busy | `inaccessible` | `call_in_progress` |
 | a call that did not complete: abandoned | `inaccessible` | `abandoned_call_pending` |
-| absent (no firmware interface as this process sees it, or no such variable on a mounted `efivarfs`) | no row, no gap | none |
+| absent (no `efi` directory under a sysfs `/sys/firmware`, or no such variable on a mounted `efivarfs`) | no row, no gap | none |
 | permission denied | `inaccessible` | `permission_denied` |
-| UEFI firmware whose variable filesystem is not mounted (`efivars` is not an `efivarfs`) | `inaccessible` | `not_readable` |
+| a variable filesystem this process cannot read as one (`efivars` is not an `efivarfs`, or `/sys/firmware` is not sysfs or cannot be examined) | `inaccessible` | `not_readable` |
 | any other failure (an open, a read, a descriptor that is not a regular file, a variable shorter than its attribute prefix) | `inaccessible` | `read_failed` |
 | more than 1 MiB of data in the variable | `partial` | `walk_budget` (no row of that variable) |
 | more than 4,096 certificates in the variable | `partial` | `walk_budget` (the first 4,096 are kept) |
@@ -207,8 +207,9 @@ occurrences, as is one certificate under two owners or twice under one owner. Th
 more: no field says that a certificate is trusted or enrolled. Like every certificates row, a firmware row is read at the
 Forensics tier (D2).
 
-**Residual.** A process whose `/sys` has no `firmware/efi` directory at all, such as a container that does not mount it,
-reads both firmware sources as absent on UEFI firmware too, and nothing inside that namespace tells the two apart.
+**Residual.** `absent` takes the kernel's word: a sysfs `/sys/firmware` with no `efi` directory. A `/sys/firmware` that is
+not sysfs (a container runtime that masks it with its own filesystem) or that cannot be examined reads `inaccessible` with
+`not_readable`.
 
 The first build of this decision also read the `My` store of an unloaded profile from its directory on
 disk. The owner ruled on 2026-12-04 that this change does not read an unloaded profile's `My` store from
