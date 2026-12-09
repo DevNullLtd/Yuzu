@@ -259,8 +259,10 @@ struct RouteReply {
 /// One active signed-in session.
 struct SessionTarget {
     std::uint32_t session_id{0};
-    std::string account;  ///< DOMAIN\name, resolved by the daemon
-    std::string user_sid; ///< empty: the account is known but its SID could not be established
+    std::string account; ///< DOMAIN\name, resolved by the daemon
+    /// The account's OS identity: a SID on Windows, `uid:<decimal>` on macOS; empty when it could not be
+    /// established.
+    std::string user_key;
 };
 
 enum class ListingState { usable, unavailable, too_many };
