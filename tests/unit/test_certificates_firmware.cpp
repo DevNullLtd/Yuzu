@@ -23,7 +23,7 @@
  *  - each status's state and reason, and the default read failing closed: "the coverage table".
  *  - one unread variable not hiding the others': "one unread variable makes the source partial and keeps the others'
  *    rows".
- *  - the resume by index and object: "resume".
+ *  - the resume by index and occurrence (the object id alone skips an owner): "resume".
  *  - an over-bound object carrying no bytes: "over object bound".
  *  - the unsupported builders: "the unsupported builders".
  */
@@ -64,6 +64,8 @@ constexpr const char* kOwnerText = "77fa9abd-0359-4d32-bd60-28f4e78f784b";
 // 11223344-5566-7788-99aa-bbccddeeff00
 constexpr Guid kOwnerB = {0x44, 0x33, 0x22, 0x11, 0x66, 0x55, 0x88, 0x77, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00};
 constexpr const char* kOwnerBText = "11223344-5566-7788-99aa-bbccddeeff00";
+// 55667788-99aa-bbcc-ddee-ff0011223344
+constexpr Guid kOwnerC = {0x88, 0x77, 0x66, 0x55, 0xaa, 0x99, 0xcc, 0xbb, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44};
 
 void put32(Bytes& b, std::uint32_t v) {
     for (int i = 0; i < 4; ++i)
@@ -135,6 +137,9 @@ struct Fake {
     return it == item.occ.props.end() ? std::string("<none>") : it->value;
 }
 
+/// The occurrence id of an item, as the driver computes it.
+[[nodiscard]] std::string occ_of(const cd::Item& item) { return sc::occ_id(item.id, item.occ); }
+
 /// Every gap names a state and a reason of the driver's closed vocabularies.
 void check_vocabulary(const cd::Chunk& c) {
     for (const cd::SourceStatus& g : c.gaps) {
@@ -194,15 +199,12 @@ TEST_CASE("firmware sources: rows for each variable carry efi.variable and efi.o
             CHECK(item.occ.discriminator == std::string(kOwnerText) + "#0"); // the two certificates differ: both are the first of theirs
             CHECK(prop(item, "efi.variable") == names[var]);
             CHECK(prop(item, "efi.owner") == kOwnerText);
-            CHECK(item.position_before == cd::indexed_position(n, item.id));
+            CHECK(item.position_before == cd::indexed_position(n, occ_of(item)));
             ++n;
         }
         v += n / 2;
     }
 }
-
-/// The occurrence id of an item, as the driver computes it.
-[[nodiscard]] std::string occ_of(const cd::Item& item) { return sc::occ_id(item.id, item.occ); }
 
 TEST_CASE("firmware sources: the same certificate in PK, KEK, db and dbx is four occurrences with four distinct occ ids",
           "[cert][firmware]") {
@@ -439,20 +441,69 @@ TEST_CASE("firmware sources: resume starts at the recorded index and object, and
     const cd::Chunk whole = read(boot);
     REQUIRE(whole.items.size() == 3);
 
+    CHECK(whole.items[1].position_before == cd::indexed_position(1, occ_of(whole.items[1])));
+
     const cd::Chunk from_second = read(boot, whole.items[1].position_before);
     REQUIRE(from_second.items.size() == 2);
-    CHECK(from_second.items[0].id == whole.items[1].id);
+    CHECK(occ_of(from_second.items[0]) == occ_of(whole.items[1]));
     CHECK(from_second.items[0].position_before == whole.items[1].position_before);
 
-    // the variable lost its first certificate between two slices: the recorded object sits at index 0
+    // the variable lost its first certificate between two slices: the recorded occurrence sits at index 0
     fake.set(EfiVar::pk, ok(x509_variable({2, 3})));
     const cd::Chunk shifted = read(boot, whole.items[1].position_before);
     REQUIRE(shifted.items.size() == 2);
-    CHECK(shifted.items[0].id == whole.items[1].id);
+    CHECK(occ_of(shifted.items[0]) == occ_of(whole.items[1]));
 
     // a recorded object that is gone starts again from the beginning
     fake.set(EfiVar::pk, ok(x509_variable({8, 9})));
     CHECK(read(boot, whole.items[1].position_before).items.size() == 2);
+}
+
+TEST_CASE("firmware sources: a resume keys on the occurrence, so the same certificate under other owners is never skipped",
+          "[cert][firmware]") {
+    // one certificate under three owners X, Y, Z: a slice ended before Y
+    Fake fake;
+    fake.set(EfiVar::db, ok(list(kX509, {entry(cert(7), kOwner), entry(cert(7), kOwnerB), entry(cert(7), kOwnerC)})));
+    const auto sources = fw::firmware_sources(fake.reader());
+    const cd::Source& boot = sources[0];
+    const cd::Chunk whole = read(boot);
+    REQUIRE(whole.items.size() == 3);
+    CHECK(whole.items[0].id == whole.items[2].id); // one object, three occurrences
+    const std::string at_y = whole.items[1].position_before;
+
+    // X is removed between the two slices: the recorded occurrence moved to index 0, and Y and Z are both delivered
+    fake.set(EfiVar::db, ok(list(kX509, {entry(cert(7), kOwnerB), entry(cert(7), kOwnerC)})));
+    const cd::Chunk after_x = read(boot, at_y);
+    REQUIRE(after_x.items.size() == 2); // fails when the position names the object id alone: Y is skipped
+    CHECK(occ_of(after_x.items[0]) == occ_of(whole.items[1]));
+    CHECK(occ_of(after_x.items[1]) == occ_of(whole.items[2]));
+
+    // Y itself is removed: the recorded occurrence is gone, and the read starts again with what the variable holds
+    fake.set(EfiVar::db, ok(list(kX509, {entry(cert(7), kOwner), entry(cert(7), kOwnerC)})));
+    const cd::Chunk after_y = read(boot, at_y);
+    REQUIRE(after_y.items.size() == 2);
+    CHECK(occ_of(after_y.items[0]) == occ_of(whole.items[0]));
+    CHECK(occ_of(after_y.items[1]) == occ_of(whole.items[2]));
+}
+
+TEST_CASE("firmware sources: a repeat under one owner whose first copy is removed delivers every occurrence the variable then holds",
+          "[cert][firmware]") {
+    // A, B, A under one owner: the occurrences are A#0, B#0 and A#1, and a slice ended before the second A
+    Fake fake;
+    fake.set(EfiVar::db, ok(x509_variable({7, 8, 7})));
+    const auto sources = fw::firmware_sources(fake.reader());
+    const cd::Source& boot = sources[0];
+    const cd::Chunk whole = read(boot);
+    REQUIRE(whole.items.size() == 3);
+
+    // the first A is removed: the variable is B, A, and the second A is now A#0, which the position does not name
+    fake.set(EfiVar::db, ok(x509_variable({8, 7})));
+    const cd::Chunk now = read(boot);
+    REQUIRE(now.items.size() == 2);
+    const cd::Chunk resumed = read(boot, whole.items[2].position_before);
+    REQUIRE(resumed.items.size() == 2); // fails when the position names the object id alone: B is skipped
+    CHECK(occ_of(resumed.items[0]) == occ_of(now.items[0]));
+    CHECK(occ_of(resumed.items[1]) == occ_of(now.items[1]));
 }
 
 TEST_CASE("firmware sources: a certificate over the object bound carries no bytes", "[cert][firmware]") {

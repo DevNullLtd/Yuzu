@@ -7,8 +7,9 @@
 //
 // SOURCES. `firmware:secure_boot` reads PK, KEK, db and dbx in that order, `firmware:mok` reads MokListRT then
 // MokListXRT. Each source is a list: it reads its variables whole on every call and positions by
-// `<index>@<object id>` (indexed_position, indexed_resume in certificates_discover.hpp), so a variable that changes
-// between two slices moves the index and not the answer.
+// `<index>@<occurrence id>` (indexed_position, indexed_resume in certificates_discover.hpp), the occurrence id of the
+// entry at the index, so a variable that changes between two slices moves the index and not the answer, and the
+// same certificate under two owners is two places a resume never mixes up.
 //
 // WHAT A ROW SAYS. Every certificate is an x509 item. Its place is the variable: `store_id` and `store_or_path` are
 // `efi:<variable>` (efi:PK, efi:KEK, efi:db, efi:dbx, efi:MokListRT, efi:MokListXRT), and its discriminator is
@@ -203,7 +204,7 @@ struct VariableResult {
             for (cd::SourceStatus& g : v.gaps)
                 cd::detail::push_unique(chunk.gaps, std::move(g));
             for (cd::Item& item : v.items) {
-                ids.push_back(item.id);
+                ids.push_back(sc::occ_id(item.id, item.occ));
                 items.push_back(std::move(item));
             }
         }
@@ -215,9 +216,9 @@ struct VariableResult {
         }
         if (all_absent) // no firmware variable at all: the source is complete, and says why it is empty
             chunk.complete_reason = "absent";
-        // the position names an index and the object there: a list that shifted between two slices is found by id
+        // the position names an index and the occurrence there: a list that shifted between two slices is found by occurrence id
         for (std::size_t index = cd::indexed_resume(position, ids); index < items.size(); ++index) {
-            items[index].position_before = cd::indexed_position(index, items[index].id);
+            items[index].position_before = cd::indexed_position(index, ids[index]);
             chunk.items.push_back(std::move(items[index]));
         }
         return chunk;
