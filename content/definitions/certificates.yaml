@@ -403,7 +403,16 @@ metadata:
     p11-kit source files, /etc/ssh and the system OpenPGP keyring directories; macOS, the System and root keychains, the keychains of the system and common domain
     search lists and of /Library/Keychains, the console user's login keychain, and the trust settings of the
     system and admin domains, and /private/etc/ssh; Windows also reads the SSH directory under
-    ProgramData. Filters run on the device (source_kinds, where and sixteen convenience
+    ProgramData. Linux also reads the UEFI Secure Boot variables (PK, KEK, db and dbx) and the shim's MOK
+    lists (MokListRT and MokListXRT), each by one bounded read of the variable, as sources of the kind
+    firmware: every certificate in a signature list is a cert row whose occurrence is the variable and whose
+    properties are efi.variable and efi.owner, and a hash in a list gives no row. The TPM endorsement
+    certificate is a source of the kind firmware that is unsupported on every OS, and macOS and Windows
+    report the two variable sources unsupported, each with the reason not_supported_here; a variable that
+    cannot be read says why in its coverage row (absent, permission_denied, deadline_exceeded and the other
+    closed reasons), and no answer reports an unread variable as empty. Because the TPM source is never
+    read, the coverage field of an answer that reads the firmware kind is partial on every OS; the
+    coverage rows say what was left out. Filters run on the device (source_kinds, where and sixteen convenience
     parameters, all of which must hold); a filter only narrows what is reported and never what is
     read. One call is one slice of the discovery: repeat the call with the token of the cursor row
     of the previous slice until a slice answers without one. Every answer ends with one discover
@@ -914,7 +923,16 @@ metadata:
     DER certificates, PKCS#7, PKCS#12, JKS, JCEKS, BKS and NSS cert9, SSH public keys and SSH
     certificates (authorized_keys, known_hosts and public key lines), OpenPGP public keyrings (binary
     or armored) and the OpenPGP keys of GnuPG keyboxes (a .kbx keybox is read, its X.509 blobs are
-    format_unsupported). A key comment, an option value and a known_hosts host name are never
+    format_unsupported), and the relatives of a certificate, each an object of its own kind: revocation lists
+    (crl), certificate requests (csr) and attribute certificates (attr_cert) in PEM or DER, and certificate
+    trust lists (ctl), OCSP responses (ocsp_response), timestamp tokens (timestamp_token) and
+    card-verifiable certificates (cvc) in DER; a trust list or timestamp token that carries certificates
+    yields them as x509 objects too. A file under a relatives' extension (crl, csr, req, p10, stl, tsr, tst, ocsp, cvcert, cvc)
+    that holds none of these is partial with unreadable_file (over_object_bound when it is over 4 MiB). A
+    certificate request is reported with its decoded data points and without bytes rows, because its
+    attributes can hold a challenge password in clear text; its object id is the SHA-256 of the whole
+    request, attributes included, and a value of it over 4,096 bytes is written as a dash with the note
+    value_unlocated. A key comment, an option value and a known_hosts host name are never
     reported, and a secret key packet in a public key block or a binary keyring means no object from that
     file. A file of a key directory, opened by its name, that holds no key is reported unsupported with
     format_unsupported, except a GnuPG keybox that frames whole with no key blob (the file gpg writes on its
@@ -1243,8 +1261,10 @@ metadata:
     are none, the empty password and the Java default, each against the integrity value or MAC (a PKCS#12
     with no MAC: its first encrypted safe), and the row says which opened the file (ks.opened_with), never
     the password. Read-only: nothing is changed. Where it looks, in this order and under one cursor: the
-    operating system stores of the discover action, then the fixed locations of the scan action, then the
-    disks. The disks are every local mount that the file search's volume plan keeps on Linux and macOS (the
+    operating system stores and the firmware sources of the discover action (Linux reads the Secure Boot
+    variables and the shim's MOK lists; macOS and Windows report those two sources, and every OS the TPM
+    source, unsupported with the reason not_supported_here), then the fixed locations of the scan action,
+    then the disks. The disks are every local mount that the file search's volume plan keeps on Linux and macOS (the
     local filesystems on its allow-list) and every fixed drive on Windows, each walked to 45 directory
     levels below its root, so a directory deeper than that is partial with walk_budget. A directory over
     50,000 entries is read in pages when its listing reports the identity of the directory; a listing that
@@ -1276,7 +1296,14 @@ metadata:
     is not opened. Formats read: PEM and DER certificates, PKCS#7, PKCS#12, JKS, JCEKS, BKS and NSS cert9,
     SSH public keys and SSH certificates (authorized_keys, known_hosts and public key lines), OpenPGP public
     keyrings (binary or armored) and the OpenPGP keys of GnuPG keyboxes (a .kbx keybox is read, its X.509
-    blobs are format_unsupported); at most 4096 certificates are read from one file. A key comment, an
+    blobs are format_unsupported); at most 4096 certificates are read from one file. The relatives of a
+    certificate are read as the scan action reads them, each as an object of its own kind (revocation lists,
+    certificate requests and attribute certificates in PEM or DER; certificate trust lists, OCSP responses,
+    timestamp tokens and card-verifiable certificates in DER), and a file under a relatives' extension that holds none of these is partial with unreadable_file
+    (over_object_bound when it is over 4 MiB). A certificate request is reported with its decoded data
+    points and without bytes rows, because its attributes can hold a challenge password in clear text; its
+    object id is the SHA-256 of the whole request, attributes included, and a value of it over 4,096 bytes is
+    written as a dash and the notes column of its cert row says so. A key comment, an
     option value and a known_hosts host name are never reported, and a secret key packet in a public key
     block or a binary keyring means no object from that file. Reported unsupported with the reason
     format_unsupported and never parsed: NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and the Windows

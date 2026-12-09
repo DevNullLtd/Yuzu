@@ -7,10 +7,13 @@
  *   "list"    — List certificates in system stores (pipe-delimited).
  *   "details" — Get details for a specific certificate by thumbprint.
  *   "delete"  — Delete a certificate by thumbprint from a given store.
- *   "discover" — Every certificate in the OS stores of the device, with every decoded data point, as typed
- *               pipe-delimited rows (certificates_discover.hpp; ADR-3010).
- *   "scan"    — The certificate files and keystores at the places a certificate is likely to be left (certificates_scan.hpp;
- *               ADR-3010): the same rows, filters, cursor and coverage as `discover`, over a different plan.
+ *   "discover" — Every certificate in the OS stores of the device and, on Linux, in the UEFI Secure Boot and MOK
+ *               variables, with every decoded data point, as typed pipe-delimited rows (certificates_discover.hpp,
+ *               certificates_firmware.hpp; ADR-3010).
+ *   "scan"    — The certificate files, keystores and certificate relatives (revocation lists, requests, attribute
+ *               certificates, OCSP responses, trust lists, timestamp tokens, card-verifiable certificates) at the
+ *               places a certificate is likely to be left (certificates_scan.hpp; ADR-3010): the same rows, filters,
+ *               cursor and coverage as `discover`, over a different plan.
  *   "protocols" — Which certificate each configured service on the device binds to (protocols_action.hpp; ADR-3010
  *               D11): one row per binding, with the source it was read from.
  *   "walk"    — `discover`'s stores and `scan`'s places first, then every local disk (certificates_walk.hpp; ADR-3010 D12),
@@ -2543,23 +2546,28 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "discover",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1,
+        {YUZU_SUPPORT_CONSTRAINED, 1,
          "bounded content read + ordered walker over the fixed trust roots, the machine's SSH directory and the "
-         "system OpenPGP keyrings, libcrypto + the in-tree DER walk and the in-tree SSH and OpenPGP decoders",
-         nullptr},
+         "system OpenPGP keyrings, libcrypto + the in-tree DER walk and the in-tree SSH and OpenPGP decoders, and the "
+         "UEFI Secure Boot variables and the shim's MOK lists through agent core's bounded read of one variable",
+         "the TPM endorsement certificate is reported unsupported (not_supported_here), so an answer that reads the "
+         "firmware kind is coverage=partial; a firmware variable that cannot be read is named in its coverage row and "
+         "is never reported as empty"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 2,
          "SecItem keychain pages + trust settings (in-process, bounded) + security find-certificate argv "
          "via subprocess runner (login) + bounded content read of the machine's SSH directory with the in-tree "
          "SSH decoder",
          "other users' login keychains and the user trust domain need a user session and are reported "
-         "not_attempted; no system OpenPGP keyring location is read"},
+         "not_attempted; no system OpenPGP keyring location is read; the Secure Boot and MOK firmware sources "
+         "and the TPM source are reported unsupported (not_supported_here)"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded) + bounded content read of the "
          "machine's SSH directory under ProgramData with the in-tree SSH decoder",
          "the stores of a profile whose hive is not loaded are not read and are reported not_attempted; no "
-         "system OpenPGP keyring location is read"},
+         "system OpenPGP keyring location is read; the Secure Boot and MOK firmware sources and the TPM "
+         "source are reported unsupported (not_supported_here)"},
     },
     {
         /* .action      = */ "protocols",
@@ -2592,8 +2600,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "bounded content read + ordered walker over fixed locations and the local users' profiles, libcrypto, "
-         "the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image",
-         "reads files named like a certificate, keystore or SSH key file (authorized_keys, known_hosts; 16 MiB each; a name with no such "
+         "the in-tree DER walk, the in-tree SSH, OpenPGP and certificate-relative decoders and an in-memory SQLite image",
+         "reads files named like a certificate, keystore, SSH key file or relative of a certificate (the extensions crl, "
+         "csr, req, p10, stl, tsr, tst, ocsp, cvcert and cvc; authorized_keys, known_hosts; 16 MiB each; a name with no such "
          "extension, or a .pub, .gpg, .pgp, .asc or .kbx name, is read only when its first 64 KiB hold a "
          "certificate, PKCS#7 or OpenPGP public key PEM block or an SSH public key line at the start of a line, a "
          "binary OpenPGP public keyring or GnuPG keybox header, a DER sequence or a keystore magic); each user's "
@@ -2603,51 +2612,68 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "keystore passwords tried on a machine root: the secret the dispatch names by "
          "reference (keystore_secret_ref) when one is delivered, then none, empty and the Java default, and on a "
          "per-user profile root only none, empty and the Java default; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported "
-         "unsupported, never parsed"},
+         "unsupported, never parsed; a revocation list, certificate request and attribute certificate are read in PEM "
+         "or DER and a certificate trust list, OCSP response, timestamp token and card-verifiable certificate in DER, "
+         "and a file under a relative's extension that holds none of them is partial with unreadable_file "
+         "(over_object_bound over 4 MiB); a certificate request is reported with its decoded data points and without "
+         "bytes rows (its attributes can hold a challenge password in clear text), and its object id is the SHA-256 of "
+         "the whole request, attributes included; the firmware source kind is refused with bad_source_kinds"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "bounded content read + ordered walker over fixed locations, libcrypto, the in-tree DER walk, the in-tree "
-         "SSH and OpenPGP decoders and an in-memory SQLite image",
+         "SSH, OpenPGP and certificate-relative decoders and an in-memory SQLite image",
          "per-user profile directories are not read (not_attempted, user_dir_unmeasured); files, keystore "
-         "passwords and unsupported formats as on Linux, and a directory named .ssh or .gnupg under a root is read "
-         "by file name under the owner rule of its own directory"},
+         "passwords, relatives of a certificate and unsupported formats as on Linux, and a directory named .ssh or "
+         ".gnupg under a root is read by file name under the owner rule of its own directory"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "bounded content read + ordered walker over fixed locations resolved through known folders, libcrypto, "
-         "the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image",
+         "the in-tree DER walk, the in-tree SSH, OpenPGP and certificate-relative decoders and an in-memory SQLite image",
          "per-user profile directories are not read (not_attempted, user_dir_unmeasured); files, keystore "
-         "passwords and unsupported formats as on Linux, and a file in a directory named .ssh or .gnupg under a "
-         "root is refused with owner_or_link_refused, as no directory owner is known there"},
+         "passwords, relatives of a certificate and unsupported formats as on Linux, and a file in a directory named "
+         ".ssh or .gnupg under a root is refused with owner_or_link_refused, as no directory owner is known there"},
     },
     {
         /* .action      = */ "walk",
         /* .linux_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "bounded content read + ordered walker over every local mount after discover's and scan's places, "
-         "libcrypto, the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image",
+         "libcrypto, the in-tree DER walk, the in-tree SSH, OpenPGP and certificate-relative decoders and an "
+         "in-memory SQLite image, and the UEFI Secure Boot variables and the shim's MOK lists through agent core's "
+         "bounded read of one variable (discover's firmware sources)",
          "network and pseudo filesystems and mounts the plan refuses are not walked (reported not_attempted), so a "
-         "walk from / reads partial; files and key directories as for scan; keystore passwords none, empty and the "
-         "Java default (walk takes no keystore_secret_ref); a directory over 50,000 entries is read in pages; one "
-         "walk at a time per device"},
+         "walk from / reads partial; files, relatives of a certificate and key directories as for scan (a certificate "
+         "request is reported with its decoded data points and without bytes rows, and its object id is the SHA-256 "
+         "of the whole request, attributes included); the TPM source is reported unsupported (not_supported_here); "
+         "keystore passwords none, empty and the Java default (walk takes no keystore_secret_ref); a directory over "
+         "50,000 entries is read in pages; one walk at a time per device"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 2,
          "discover's stores (SecItem keychain pages and trust settings in process, the login keychain through a "
          "security find-certificate argv via the subprocess runner), then bounded content read + ordered walker "
-         "over scan's places and every local mount, libcrypto, the in-tree DER walk, the in-tree SSH and OpenPGP "
-         "decoders and an in-memory SQLite image",
+         "over scan's places and every local mount, libcrypto, the in-tree DER walk, the in-tree SSH, OpenPGP and "
+         "certificate-relative decoders and an in-memory SQLite image",
          "a profile directory under /Users/<name> (not /Users/Shared), /private/var/root or the same paths below "
          "/Volumes/<volume> is not read (not_attempted, user_dir_unmeasured) and a home kept elsewhere is read; "
          "network and pseudo filesystems and mounts the plan refuses are not walked (reported not_attempted); "
-         "files and key directories as for scan; keystore passwords none, empty and the Java default (walk takes "
-         "no keystore_secret_ref)"},
+         "files, relatives of a certificate and key directories as for scan (a certificate request is reported with "
+         "its decoded data points and without bytes rows, and its object id is the SHA-256 of the whole request, "
+         "attributes included); the Secure Boot and MOK firmware sources and the TPM source are reported "
+         "unsupported (not_supported_here); keystore passwords none, empty and the Java default (walk takes no "
+         "keystore_secret_ref)"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "bounded content read + ordered walker over every fixed drive after discover's and scan's places, "
-         "libcrypto, the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image",
+         "libcrypto, the in-tree DER walk, the in-tree SSH, OpenPGP and certificate-relative decoders and an "
+         "in-memory SQLite image",
          "user profile directories are not read (not_attempted, user_dir_unmeasured); a drive that is not fixed "
-         "is not walked (reported not_attempted); a reparse point is skipped and reported; files as for scan, and "
-         "a file in a directory named .ssh or .gnupg is refused with owner_or_link_refused, as no directory owner "
-         "is known there; keystore passwords none, empty and the Java default (walk takes no keystore_secret_ref)"},
+         "is not walked (reported not_attempted); a reparse point is skipped and reported; files and relatives of a "
+         "certificate as for scan (a certificate request is reported with its decoded data points and without bytes "
+         "rows, and its object id is the SHA-256 of the whole request, attributes included), and a file in a "
+         "directory named .ssh or .gnupg is refused with owner_or_link_refused, as no directory owner is known "
+         "there; the Secure Boot and MOK firmware sources and the TPM source are reported unsupported "
+         "(not_supported_here); keystore passwords none, empty and the Java default (walk takes no "
+         "keystore_secret_ref)"},
     },
     {
         /* .action      = */ "delete",
