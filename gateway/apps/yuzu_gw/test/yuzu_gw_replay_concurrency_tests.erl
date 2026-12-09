@@ -36,8 +36,8 @@ replay_concurrency_test_() ->
     {foreach,
      fun setup/0,
      fun cleanup/1,
-     [{timeout, 120, {"2,000 agents at 10 ms per call: replayed in parallel, at most 24 in "
-                      "flight, in under 6 s", fun replay_is_parallel_and_capped/0}},
+     [{timeout, 180, {"2,000 agents at 10 ms per call: replayed with 24 in flight at once, "
+                      "and never more", fun replay_is_parallel_and_capped/0}},
       {timeout, 120, {"a live Register during a replay is answered within a few calls' time",
                       fun live_register_is_not_starved/0}},
       {timeout, 240, {"the upstream never holds a copy of the fleet's stored requests",
@@ -75,22 +75,70 @@ cleanup({Prev, Dummy}) ->
 
 %%--------------------------------------------------------------------
 
+%% The replay's parallelism is measured as the calls in flight at once, not as
+%% the time the replay takes: the first calls are held at a gate until the cap
+%% of them are in flight together (a replay that ran fewer at once never gets
+%% there, and the wait fails), then all 2,000 run at 10 ms each and the peak
+%% must never pass the cap. An earlier version asserted the whole replay took
+%% under 6 s (about 940 ms unloaded): on an oversubscribed host it took 25 to
+%% 56 s with the peak still 24. On average fewer than one call was in flight;
+%% the time went to starting and finishing calls, with the upstream and the
+%% processes it asks waiting for a CPU, not to the calls themselves. The time
+%% is printed, not asserted.
 replay_is_parallel_and_capped() ->
     N = 2000,
+    Cap = 24,
     register_agents(N),
-    mock_latency(10),
+    true = ets:insert(?TAB, {gate, closed}),
+    mock_gated_latency(10),
     _ = yuzu_gw_test_upstream:start_upstream(),
     T0 = erlang:monotonic_time(millisecond),
     trigger_recovery(),
-    Done = wait_until(fun() -> replays() >= N end, 60000),
+    Full = wait_until(fun() -> ets:lookup_element(?TAB, inflight, 2) >= Cap end, 60000),
+    InFlightAtGate = ets:lookup_element(?TAB, inflight, 2),
+    true = ets:insert(?TAB, {gate, open}),
+    %% Full is asserted after the replay has drained (below), so a replay that
+    %% never reached the cap still finishes here instead of leaving its queued
+    %% calls running into the next test, and the failure shows how many were
+    %% in flight when the gate opened.
+    %% Only a bound on a replay that has stopped: on an oversubscribed host the
+    %% whole replay took up to 56 s (about 1 s unloaded), too close to the 60 s
+    %% this wait was.
+    Done = wait_until(fun() -> replays() >= N end, 100000),
     Elapsed = erlang:monotonic_time(millisecond) - T0,
     Peak = ets:lookup_element(?TAB, peak, 2),
     ?debugFmt("replay: ~b agents, ~b replayed, peak ~b in flight, ~b ms",
               [N, replays(), Peak, Elapsed]),
+    ?assertEqual({ok, Cap}, {Full, InFlightAtGate}),
     ?assertEqual(ok, Done),
-    ?assert(Peak > 1),
-    ?assert(Peak =< 24),
-    ?assert(Elapsed < 6000).
+    ?assertEqual(Cap, Peak).
+
+%% Replay calls are counted with their in-flight count and its peak as in
+%% mock_latency/1, and one that finds the gate (the `gate' row) closed waits,
+%% in flight, for it to open before it takes its Ms; other calls answer at once.
+mock_gated_latency(Ms) ->
+    ok = meck:expect(
+           yuzu_grpc_client, unary,
+           fun(Meta, _Path, _Req, _Def, _Opts) ->
+               case maps:get(<<"x-yuzu-session-id">>, Meta, undefined) of
+                   undefined ->
+                       {ok, #{session_id => <<"live">>}, #{}};
+                   Sid ->
+                       In = ets:update_counter(?TAB, inflight, 1),
+                       bump_peak(In),
+                       wait_for_gate(),
+                       timer:sleep(Ms),
+                       ets:update_counter(?TAB, inflight, -1),
+                       ets:update_counter(?TAB, replays, 1),
+                       {ok, #{session_id => Sid, accepted => true}, #{}}
+               end
+           end).
+
+wait_for_gate() ->
+    case ets:lookup_element(?TAB, gate, 2) of
+        open   -> ok;
+        closed -> timer:sleep(1), wait_for_gate()
+    end.
 
 live_register_is_not_starved() ->
     register_agents(2000),
@@ -247,11 +295,13 @@ mock_latency(Ms) ->
                end
            end).
 
+%% An atomic max: select_replace rewrites the row only while it still holds a
+%% smaller peak, so a worker preempted between reading and writing cannot
+%% overwrite a higher peak another worker stored meanwhile
+%% (replay_is_parallel_and_capped asserts the peak is exactly the cap).
 bump_peak(In) ->
-    case In > ets:lookup_element(?TAB, peak, 2) of
-        true -> ets:insert(?TAB, {peak, In});
-        false -> ok
-    end.
+    _ = ets:select_replace(?TAB, [{{peak, '$1'}, [{'<', '$1', In}], [{{peak, In}}]}]),
+    ok.
 
 wait_until(Pred, Timeout) ->
     Deadline = erlang:monotonic_time(millisecond) + Timeout,

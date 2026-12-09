@@ -23,6 +23,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -78,6 +79,9 @@ public:
     ChannelStatus send(std::span<const std::byte> data,
                        std::chrono::steady_clock::time_point) override {
         const auto frame = wire::decode_frame(data);
+        if (frame)
+            if (const auto* row = std::get_if<wire::Row>(&frame->body); row && row->text == "send|throws")
+                throw std::runtime_error{"send failed"};
         const std::lock_guard lock(wire_->mu);
         if (wire_->closed || !frame)
             return ChannelStatus::closed;
@@ -404,6 +408,27 @@ TEST_CASE("session helper: a collector's rows, budgets and cancellation", "[sess
 
         run.start(3, "bigrow");
         CHECK(run.rows_until_end(3).first == std::vector<std::string>{"refused|1"});
+    }
+    SECTION("a row the host could not send is refused and not counted") {
+        run.start(1, "send_throws");
+        const auto [rows, rc] = run.rows_until_end(1);
+        CHECK(rc == YUZU_COLLECT_DONE);
+        CHECK(rows.size() == YUZU_STREAM_MAX_ROWS);
+        REQUIRE_FALSE(rows.empty());
+        CHECK(rows.front() == "r|0");
+
+        run.start(2, "answer"); // the channel still sends after the thrown send
+        CHECK(run.rows_until_end(2).first == std::vector<std::string>{"answer|yes"});
+    }
+    SECTION("a callback that throws when called at once is refused") {
+        run.start(1, "cb_throws");
+        REQUIRE(run.take<wire::Row>([](std::uint32_t id, const wire::Row& r) {
+            return id == 1 && r.text == "ready|1";
+        }));
+        run.send(1, wire::Cancel{});
+        CHECK(run.call(2, "ask", {{"mode", "release"}}).rc == 0);
+        CHECK(run.rows_until_end(1).second == YUZU_COLLECT_DONE);
+        CHECK(run.call(3, "ask").rc == 0); // the helper still serves
     }
     SECTION("a Cancel fires the registered callback once, and the collector then ends in RETRY") {
         run.start(1, "cancel");

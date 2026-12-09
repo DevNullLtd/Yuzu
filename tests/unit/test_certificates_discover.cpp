@@ -1187,6 +1187,374 @@ TEST_CASE("discover slices: coverage reasons are the closed table, and a reader 
     CHECK(a.result.exit_code == 0);
 }
 
+// ---- stages, the cursor shape and the busy hook ----
+
+namespace {
+
+std::vector<cd::Source> one_source(const std::string& id, const std::string& kind, FakeStore& store) {
+    return {keyed(id, kind, store)};
+}
+
+FakeStore store_of(const std::string& tag, int n) {
+    FakeStore s;
+    for (int i = 0; i < n; ++i)
+        s.certs.push_back(tag + "-cert-" + std::to_string(i));
+    return s;
+}
+
+std::vector<std::string> coverage_ids(const Answer& a) {
+    std::vector<std::string> ids;
+    for (const auto& r : a.rows)
+        if (r.starts_with("coverage|"))
+            ids.push_back(col(r)[1]);
+    return ids;
+}
+
+} // namespace
+
+TEST_CASE("discover stages: they run in order and a stage's plan is built only when a slice reaches it",
+          "[certificates_discover][stages]") {
+    const auto req = request_of();
+    std::vector<cd::Source> unused;
+    // a short first stage and a stage long enough to end a slice inside it
+    FakeStore a = store_of("a", 3), b = store_of("b", 200);
+    int built[2] = {0, 0};
+    auto env = env_for(req, &unused, 64u << 10, 8u << 10);
+    env.stages = {{[&] { ++built[0]; return one_source("win:A", "machine", a); }, true},
+                  {[&] { ++built[1]; return one_source("win:B", "user", b); }, true}};
+
+    const Answer first = run(env, req);
+    CHECK(coverage_ids(first) == std::vector<std::string>{"win:A", "win:B"});
+    REQUIRE_FALSE(first.cursor().empty());
+    CHECK(built[0] == 1);
+    CHECK(built[1] == 1);
+    const auto at = cd::decode_cursor(first.cursor(), test_key());
+    REQUIRE(at.has_value());
+    CHECK(at->stage == 1);
+    CHECK(at->plan_set);
+
+    // a slice that ends inside the first stage builds no later plan
+    FakeStore big = store_of("big", 200);
+    built[0] = built[1] = 0;
+    env.stages[0].make_plan = [&] { ++built[0]; return one_source("win:A", "machine", big); };
+    const Answer inside = run(env, req);
+    REQUIRE_FALSE(inside.cursor().empty());
+    CHECK(built[0] == 1);
+    CHECK(built[1] == 0);
+    CHECK(cd::decode_cursor(inside.cursor(), test_key())->stage == 0);
+
+    // with no stages, the plan list is one bound stage: its answer is the plain one
+    auto plain = env_for(req, &unused);
+    std::vector<cd::Source> plan = one_source("win:A", "machine", a);
+    plain = env_for(req, &plan);
+    const Answer whole = run(plain, req);
+    CHECK(whole.count("cert") == 3);
+    CHECK(whole.cursor().empty());
+}
+
+TEST_CASE("discover stages: a finished stage's plan may change, the current bound stage's may not, an unbound stage restarts",
+          "[certificates_discover][stages]") {
+    const auto req = request_of();
+    std::vector<cd::Source> unused;
+    FakeStore a = store_of("a", 3), b = store_of("b", 200), extra = store_of("x", 1);
+    int built[2] = {0, 0};
+    auto env = env_for(req, &unused, 64u << 10, 8u << 10);
+    env.stages = {{[&] { ++built[0]; return one_source("win:A", "machine", a); }, true},
+                  {[&] { ++built[1]; return one_source("win:B", "user", b); }, true}};
+    const Answer first = run(env, req);
+    REQUIRE_FALSE(first.cursor().empty());
+    const auto cursor_req = request_of({{"cursor", first.cursor()}});
+
+    // the finished stage is not built again, so its plan changing is never seen
+    built[0] = 0;
+    auto changed_first = env;
+    changed_first.stages[0].make_plan = [&] { ++built[0]; return one_source("win:A-other", "machine", extra); };
+    const Answer resumed = run(changed_first, cursor_req);
+    CHECK(resumed.result.exit_code == 0);
+    CHECK(built[0] == 0);
+    CHECK(resumed.trailer().starts_with("discover|ok|"));
+
+    // the current bound stage's plan changed: refused before any read (control: unchanged resumes, above)
+    auto changed_current = env;
+    changed_current.stages[1].make_plan = [&] { return one_source("win:B-other", "user", b); };
+    b.page_calls = 0;
+    const Answer refused = run(changed_current, cursor_req);
+    CHECK(refused.trailer().starts_with("discover|invalid|bad_cursor|"));
+    CHECK(refused.result.exit_code == 1);
+    CHECK(b.page_calls == 0);
+
+    // an unbound stage resumed mid-list restarts at its first source and never answers bad_cursor
+    FakeStore u1 = store_of("u1", 2), u2 = store_of("u2", 200), u3 = store_of("u3", 1);
+    std::vector<cd::Source> two_sources = {keyed("note:1", "machine", u1), keyed("note:2", "machine", u2)};
+    auto unbound = env_for(req, &unused, 64u << 10, 8u << 10);
+    unbound.stages = {{[&] { return two_sources; }, false}};
+    const Answer mid = run(unbound, req);
+    REQUIRE_FALSE(mid.cursor().empty());
+    CHECK(cd::decode_cursor(mid.cursor(), test_key())->source_index == 1);
+    two_sources.push_back(keyed("note:3", "machine", u3)); // the unbound list changed under the cursor
+    const Answer again = run(unbound, request_of({{"cursor", mid.cursor()}}));
+    CHECK(again.result.exit_code == 0);
+    CHECK(coverage_ids(again).front() == "note:1");
+
+    // a cursor naming a stage past the list is refused before any plan is built
+    cd::CursorState past;
+    past.query = req.query_hash;
+    past.stage = 2;
+    built[0] = built[1] = 0;
+    const Answer beyond = run(env, request_of({{"cursor", cd::encode_cursor(past, test_key())}}));
+    CHECK(beyond.trailer().starts_with("discover|invalid|bad_cursor|"));
+    CHECK(built[0] == 0);
+    CHECK(built[1] == 0);
+}
+
+TEST_CASE("discover stages: a later plan that throws, or a stop between stages, leaves a cursor with no plan set",
+          "[certificates_discover][stages]") {
+    const auto req = request_of();
+    std::vector<cd::Source> unused;
+    FakeStore a = store_of("a", 3), b = store_of("b", 2);
+    bool b_throws = true;
+    int b_built = 0;
+    bool a_done = false; // set by the empty A below when its one read finishes: the next stop() is between the stages
+    bool park = true;
+    auto env = env_for(req, &unused);
+    env.stages = {{[&] { return one_source("win:A", "machine", a); }, true},
+                  {[&] {
+                       ++b_built;
+                       if (b_throws)
+                           throw std::runtime_error("plan");
+                       return one_source("win:B", "user", b);
+                   },
+                   true}};
+
+    // the plan of stage 2 throws: A's rows are delivered, the cursor stands at stage 2 with no plan set
+    const Answer one = run(env, req);
+    CHECK(one.count("cert") == 3);
+    CHECK(coverage_ids(one) == std::vector<std::string>{"win:A"});
+    REQUIRE_FALSE(one.cursor().empty());
+    const auto at = cd::decode_cursor(one.cursor(), test_key());
+    REQUIRE(at.has_value());
+    CHECK(at->stage == 1);
+    CHECK_FALSE(at->plan_set);
+    CHECK(at->source_index == 0);
+    CHECK(at->position.empty());
+
+    // the same cursor, the plan throws again: the trailer alone, the cursor that was sent is still the one to send
+    const auto resume = request_of({{"cursor", one.cursor()}});
+    const int a_pages = a.page_calls;
+    const Answer two = run(env, resume);
+    CHECK(two.trailer().starts_with("discover|internal_error|plan_failed|"));
+    CHECK(two.cursor().empty());
+    CHECK(two.result.exit_code == 0);
+
+    // the plan builds: the stage runs from its first source, never bad_cursor, and A is not read again
+    b_throws = false;
+    const Answer three = run(env, resume);
+    CHECK(three.result.exit_code == 0);
+    CHECK(three.count("cert") == 2);
+    CHECK(three.cursor().empty());
+    CHECK(a.page_calls == a_pages);
+
+    // a stop between two stages: the cursor stands at the next stage with no plan set, and the next slice resumes it
+    env.stages[0].make_plan = [&] {
+        cd::Source empty;
+        empty.id = "win:A";
+        empty.kind = "machine";
+        empty.read = [&](const std::string&, std::size_t, std::size_t) {
+            a_done = true;
+            return cd::Chunk{};
+        };
+        return std::vector<cd::Source>{empty};
+    };
+    env.stop = [&] { return park && a_done; };
+    b_built = 0;
+    const Answer four = run(env, req);
+    CHECK(coverage_ids(four) == std::vector<std::string>{"win:A"});
+    CHECK(b_built == 0);
+    REQUIRE_FALSE(four.cursor().empty());
+    CHECK_FALSE(cd::decode_cursor(four.cursor(), test_key())->plan_set);
+    park = false;
+    const Answer five = run(env, request_of({{"cursor", four.cursor()}}));
+    CHECK(five.count("cert") == 2);
+    CHECK(five.cursor().empty());
+}
+
+TEST_CASE("discover cursor: a stage with no plan set carries no hash, index, position or pending row",
+          "[certificates_discover][cursor]") {
+    cd::CursorState c;
+    c.query = request_of().query_hash;
+    c.stage = 3;
+    c.plan_set = false;
+    c.sequence = 4;
+    const auto back = cd::decode_cursor(cd::encode_cursor(c, test_key()), test_key());
+    REQUIRE(back.has_value()); // the control: the zero state is accepted
+    CHECK(back->stage == 3);
+    CHECK_FALSE(back->plan_set);
+
+    const auto refused = [&](auto edit) {
+        cd::CursorState bad = c;
+        edit(bad);
+        CHECK_FALSE(cd::decode_cursor(cd::encode_cursor(bad, test_key()), test_key()).has_value());
+    };
+    refused([](cd::CursorState& s) { s.plan = {1, 0, 0, 0, 0, 0, 0, 0}; });
+    refused([](cd::CursorState& s) { s.source_index = 1; });
+    refused([](cd::CursorState& s) { s.position = "p"; });
+    refused([](cd::CursorState& s) { s.pending_occ[3] = 9; });
+    refused([](cd::CursorState& s) { s.pending_row = 1; });
+    c.plan_set = true; // the same fields are fine for a stage whose plan was set
+    c.source_index = 1;
+    CHECK(cd::decode_cursor(cd::encode_cursor(c, test_key()), test_key()).has_value());
+}
+
+TEST_CASE("discover cursor: a token opens only under the shape that sealed it, and each shape has its own bounds",
+          "[certificates_discover][cursor]") {
+    const cd::CursorShape other{"yuzu.certificates.other.cursor", 100, 1024};
+    cd::CursorState c;
+    c.query = request_of().query_hash;
+    c.position = std::string(100, 'p');
+    const std::string own = cd::encode_cursor(c, test_key(), other);
+    REQUIRE_FALSE(own.empty());
+    CHECK(cd::decode_cursor(own, test_key(), other).has_value());
+    CHECK_FALSE(cd::decode_cursor(own, test_key()).has_value()); // the issuing action is the control, both ways
+    const std::string plain = cd::encode_cursor(c, test_key());
+    REQUIRE_FALSE(plain.empty());
+    CHECK(cd::decode_cursor(plain, test_key()).has_value());
+    CHECK_FALSE(cd::decode_cursor(plain, test_key(), other).has_value());
+
+    c.position = std::string(101, 'p'); // one byte over the shape's position bound
+    CHECK(cd::encode_cursor(c, test_key(), other).empty());
+    CHECK_FALSE(cd::encode_cursor(c, test_key()).empty());
+    c.position = std::string(100, 'p');
+    CHECK(cd::encode_cursor(c, test_key(), {other.label, 100, own.size() - 1}).empty()); // a token open() would refuse
+    CHECK_FALSE(cd::encode_cursor(c, test_key(), {other.label, 100, own.size()}).empty());
+
+    // through the driver: a position over the bound ends the slice as cursor_unavailable, at the bound it is sealed
+    for (const std::size_t length : {std::size_t{100}, std::size_t{101}}) {
+        cd::Source s;
+        s.id = "fake:long";
+        s.kind = "machine";
+        s.read = [length](const std::string&, std::size_t, std::size_t) {
+            cd::Chunk chunk;
+            chunk.finished = false;
+            chunk.end_position = std::string(length, 'x');
+            return chunk;
+        };
+        std::vector<cd::Source> plan = {s};
+        const auto req = request_of();
+        auto env = env_for(req, &plan);
+        env.cursor = other;
+        int calls = 0;
+        env.stop = [&calls] { return ++calls > 1; };
+        const Answer ans = run(env, req);
+        if (length == 100) {
+            CHECK_FALSE(ans.cursor().empty());
+            INFO(ans.cursor().size() << " " << ans.trailer());
+            const auto sealed = cd::decode_cursor(ans.cursor(), test_key(), other);
+            REQUIRE(sealed.has_value());
+            CHECK(sealed->position == std::string(100, 'x'));
+        } else {
+            CHECK(ans.cursor().empty());
+            CHECK(ans.trailer().starts_with("discover|internal_error|cursor_unavailable|"));
+        }
+    }
+}
+
+TEST_CASE("discover busy hook: asked after the cursor checks and before any plan; discover's own check still follows its plan",
+          "[certificates_discover][busy]") {
+    const auto req = request_of();
+    std::vector<cd::Source> unused;
+    FakeStore a = store_of("a", 3);
+    int built = 0;
+    int asked = 0;
+    std::string_view reason = "walk_in_progress";
+    auto env = env_for(req, &unused);
+    env.stages = {{[&] { ++built; return one_source("win:A", "machine", a); }, true}};
+    env.busy_reason = [&] {
+        ++asked;
+        return reason;
+    };
+
+    const Answer none = run(env, req);
+    CHECK(none.trailer().starts_with("discover|busy|walk_in_progress|"));
+    CHECK(built == 0);
+    CHECK(a.page_calls == 0);
+    CHECK(none.cursor().empty());
+
+    // with a cursor the busy answer carries the cursor it was given
+    cd::CursorState good;
+    good.query = req.query_hash;
+    const std::string token = cd::encode_cursor(good, test_key());
+    const Answer held = run(env, request_of({{"cursor", token}}));
+    CHECK(held.trailer().starts_with("discover|busy|walk_in_progress|"));
+    CHECK(held.cursor() == token);
+    CHECK(built == 0);
+
+    // a refused cursor answers bad_cursor and the hook is never asked
+    asked = 0;
+    const Answer bad = run(env, request_of({{"cursor", "cd1.garbage.00000000000000000000000000000000"}}));
+    CHECK(bad.trailer().starts_with("discover|invalid|bad_cursor|"));
+    CHECK(asked == 0);
+
+    // an empty answer (and an empty function) runs the slice
+    reason = {};
+    const Answer ran = run(env, req);
+    CHECK(ran.count("cert") == 3);
+    CHECK(built == 1);
+
+    // discover's own device check is asked after its plan, and an empty busy_reason does not replace it
+    env.busy_reason = {};
+    env.device_busy = [] { return true; };
+    built = 0;
+    const Answer device = run(env, req);
+    CHECK(device.trailer().starts_with("discover|busy|device_busy|"));
+    CHECK(built == 1);
+}
+
+TEST_CASE("discover slices: an interrupted chunk ends the slice where it says, and a read that moves nowhere is no_progress",
+          "[certificates_discover][interrupted]") {
+    int reads = 0;
+    cd::Source cut;
+    cut.id = "fake:cut";
+    cut.kind = "machine";
+    cut.read = [&reads](const std::string& position, std::size_t, std::size_t) {
+        ++reads;
+        cd::Chunk c;
+        if (position.empty()) {
+            c.finished = false;
+            c.interrupted = true; // the action's stop cut the read: the next slice starts at p1
+            c.end_position = "p1";
+        }
+        return c;
+    };
+    std::vector<cd::Source> plan = {cut};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    const Answer one = run(env, req);
+    REQUIRE_FALSE(one.cursor().empty());
+    CHECK(reads == 1); // the slice ended at the interrupted chunk: no second read
+    CHECK(cd::decode_cursor(one.cursor(), test_key())->position == "p1");
+    REQUIRE(one.count("coverage") == 1);
+    CHECK(col(one.rows[0])[3] == "partial");
+    CHECK(col(one.rows[0])[4] == "slice_continues");
+    const Answer two = run(env, request_of({{"cursor", one.cursor()}}));
+    CHECK(two.cursor().empty());
+    CHECK(col(two.rows[0])[3] == "complete");
+
+    // the control: a read that gives nothing and moves nowhere, with no interrupted flag, is partial|no_progress
+    cd::Source stuck;
+    stuck.id = "fake:stuck";
+    stuck.kind = "machine";
+    stuck.read = [](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        c.finished = false;
+        c.end_position = position;
+        return c;
+    };
+    std::vector<cd::Source> stuck_plan = {stuck};
+    const Answer none = run(env_for(req, &stuck_plan), req);
+    CHECK(col(none.rows[0])[3] == "partial");
+    CHECK(col(none.rows[0])[4] == "no_progress");
+}
+
 TEST_CASE("run_contained: a throwing run writes one trailer, sets the status and returns 1; a throwing trailer or status step changes neither",
           "[certificates_discover]") {
     int trailers = 0, statuses = 0;

@@ -13632,3 +13632,87 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing", instance="s1", severity="warning"}'
             value: 1
+
+  # ── yuzu-auth-sessions: an OIDC sign-in refused on the auth store write (#5182) ────────
+  #
+  # Which case is meant to catch which change to YuzuOidcSignInAuthStoreWriteFailed:
+  #   * the metric name changed                              -> OS case A (nothing fires)
+  #   * the `result="failed"` selector dropped or widened    -> OS case C (asserted and cleared
+  #                                                             alone fire it)
+  #   * `> 0` weakened to `>= 0`                             -> OS case B (a flat series fires)
+  #   * `for: 2m` shortened to 1m or below                   -> OS case A at 4m (must be quiet)
+  #   * `for: 2m` lengthened to 3m or more                   -> OS case A at 5m (must be firing)
+  #   * `[10m]` shortened to 9m or below                     -> OS case A at 11m (must be firing)
+  #   * `[10m]` lengthened to 11m or more                    -> OS case A at 12m (must be quiet)
+  #   * `sum by (instance)` replaced by a fleet sum          -> OS case D (the sample loses its
+  #                                                             instance label)
+
+  # OS CASE A -- one refusal at 3m. The increase is first above zero at 3m, so the 2 minute hold is
+  # met at 5m exactly: quiet at 4m, firing at 5m. The 10 minute window still holds the 2m sample
+  # at 11m (firing) and has lost it at 12m (quiet), which pins the window to the minute.
+  - interval: 1m
+    name: oidc sign-in auth store write - one refusal fires after the hold, clears with window
+    input_series:
+      - series: 'yuzu_auth_sso_admin_fact_write_total{job="yuzu",instance="s1",result="failed"}'
+        values: "0 0 0 1x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOidcSignInAuthStoreWriteFailed", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOidcSignInAuthStoreWriteFailed", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOidcSignInAuthStoreWriteFailed", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOidcSignInAuthStoreWriteFailed", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOidcSignInAuthStoreWriteFailed", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOidcSignInAuthStoreWriteFailed", alertstate=~"firing|pending"}'
+        eval_time: 12m
+        exp_samples: []
+
+  # OS CASE B -- a failed series flat at 0, and one flat at an old non-zero total, are quiet.
+  - interval: 1m
+    name: oidc sign-in auth store write - a flat failed counter is quiet
+    input_series:
+      - series: 'yuzu_auth_sso_admin_fact_write_total{job="yuzu",instance="s1",result="failed"}'
+        values: "0x40"
+      - series: 'yuzu_auth_sso_admin_fact_write_total{job="yuzu",instance="s2",result="failed"}'
+        values: "7x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOidcSignInAuthStoreWriteFailed", alertstate=~"firing|pending"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # OS CASE C -- asserted and cleared sign-ins are healthy traffic: they rise every minute while
+  # failed stays at 0, and nothing fires.
+  - interval: 1m
+    name: oidc sign-in auth store write - asserted and cleared sign-ins are quiet
+    input_series:
+      - series: 'yuzu_auth_sso_admin_fact_write_total{job="yuzu",instance="s1",result="asserted"}'
+        values: "0+1x40"
+      - series: 'yuzu_auth_sso_admin_fact_write_total{job="yuzu",instance="s1",result="cleared"}'
+        values: "0+3x40"
+      - series: 'yuzu_auth_sso_admin_fact_write_total{job="yuzu",instance="s1",result="failed"}'
+        values: "0x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOidcSignInAuthStoreWriteFailed", alertstate=~"firing|pending"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # OS CASE D -- two replicas: only the one refusing sign-ins alerts, under its own instance label.
+  - interval: 1m
+    name: oidc sign-in auth store write - only the replica that is refusing alerts
+    input_series:
+      - series: 'yuzu_auth_sso_admin_fact_write_total{job="yuzu",instance="s1",result="failed"}'
+        values: "0 0 0 1x30"
+      - series: 'yuzu_auth_sso_admin_fact_write_total{job="yuzu",instance="s2",result="failed"}'
+        values: "0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOidcSignInAuthStoreWriteFailed", alertstate="firing"}'
+        eval_time: 6m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOidcSignInAuthStoreWriteFailed", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
