@@ -156,6 +156,45 @@ NSString* button_title(int id) {
 }
 @end
 
+/// Holds an edit control to a number of UTF-16 units as the user types or pastes, as EM_SETLIMITTEXT
+/// does on Windows: what does not fit is cut off at once (on a character boundary, by the shared model's
+/// cut), so nothing the user typed is dropped later without their seeing it.
+@interface YuzuInteractionLimitFormatter : NSFormatter
+- (instancetype)initWithLimit:(std::size_t)limit;
+@end
+@implementation YuzuInteractionLimitFormatter {
+    std::size_t _limit;
+}
+- (instancetype)initWithLimit:(std::size_t)limit {
+    if ((self = [super init]))
+        _limit = limit;
+    return self;
+}
+- (NSString*)stringForObjectValue:(id)object {
+    return [object isKindOfClass:NSString.class] ? object : nil;
+}
+- (BOOL)getObjectValue:(id*)object forString:(NSString*)string errorDescription:(NSString**)error {
+    *object = string;
+    return YES;
+}
+- (BOOL)isPartialStringValid:(NSString*)partial
+            newEditingString:(NSString**)replacement
+            errorDescription:(NSString**)error {
+    BOOL fits = YES;
+    contained(
+        [&] {
+            const std::string text = utf8(partial);
+            const std::string_view kept = cut_to_utf16_units(text, _limit);
+            if (kept.size() != text.size()) {
+                *replacement = ns(kept);
+                fits = NO;
+            }
+        },
+        [&] {});
+    return fits;
+}
+@end
+
 /// What an open panel offers its owner: the one teardown, called only by OpenPanel's destructor.
 @protocol YuzuInteractionOpen <NSObject>
 - (void)teardown;
@@ -231,6 +270,8 @@ void remember(const void* run, id<YuzuInteractionOpen> panel) {
     }
     case ItemKind::edit: {
         NSTextField* field = [[NSTextField alloc] initWithFrame:frame];
+        field.formatter = [[YuzuInteractionLimitFormatter alloc]
+            initWithLimit:spec.kind == FormKind::input ? kMaxInputUnits : kMaxAnswerUnits];
         field.stringValue = ns(spec.kind == FormKind::input ? std::string_view{spec.default_value}
                                                             : std::string_view{});
         if (spec.kind == FormKind::survey) { // a text answer wraps: three lines, no Return in it
@@ -348,14 +389,18 @@ void remember(const void* run, id<YuzuInteractionOpen> panel) {
     };
     std::vector<std::string> answers;
     if (spec.kind == FormKind::input) {
-        answers.push_back(clean_answer(utf8(((NSTextField*)control_of(0)).stringValue), kMaxInputBytes));
+        answers.push_back(clean_answer(
+            cut_to_utf16_units(utf8(((NSTextField*)control_of(0)).stringValue), kMaxInputUnits),
+            kMaxInputBytes));
         return answers;
     }
     for (std::size_t i = 0; i < spec.questions.size(); ++i) {
         NSView* control = control_of(static_cast<int>(i));
         switch (drawn_type(spec.questions[i])) {
         case QuestionType::text:
-            answers.push_back(clean_answer(utf8(((NSTextField*)control).stringValue), kMaxAnswerBytes));
+            answers.push_back(clean_answer(
+                cut_to_utf16_units(utf8(((NSTextField*)control).stringValue), kMaxAnswerUnits),
+                kMaxAnswerBytes));
             break;
         case QuestionType::yesno:
             answers.push_back(((NSButton*)control).state == NSControlStateValueOn ? "yes" : "no");
