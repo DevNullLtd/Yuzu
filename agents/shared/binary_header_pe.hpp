@@ -9,6 +9,10 @@
  *   - the resource directory is walked as exactly three fixed levels (no recursion, so no cycle),
  *     every header and entry wholly inside the directory's declared size;
  *   - the version data is read once into one buffer and the node tree is parsed inside it.
+ *
+ * locate_pe_signatures reads no resource: it walks the optional header to data directory 4 (the
+ * certificate table) and returns the file range of each PKCS#7 SignedData entry. Nothing is verified
+ * and no digest is computed; the range is the bytes of the entry.
  */
 
 #pragma once
@@ -38,6 +42,7 @@ struct PeLimits {
     std::size_t max_key_units{128};
     std::size_t max_value_units{4096};
     std::size_t max_translations{64}; // over every VarFileInfo Translation value, in all
+    std::size_t max_signatures{16};   // PKCS#7 entries locate_pe_signatures reports; one more is limit_exceeded
 };
 
 struct PeStringTable {
@@ -56,6 +61,12 @@ struct PeVersionInfo {
     std::array<std::uint16_t, 4> product_version{};
     std::vector<PeStringTable> string_tables;
     std::vector<std::pair<std::uint16_t, std::uint16_t>> translations;
+};
+
+// One WIN_CERTIFICATE entry of type WIN_CERT_TYPE_PKCS_SIGNED_DATA in the certificate table.
+struct PeSignature {
+    std::uint64_t offset{0}; // file offset of the entry's bCertificate bytes (past its 8-byte header)
+    std::uint64_t size{0};   // dwLength minus that header
 };
 
 // Portable UTF-16 -> UTF-8. An unpaired surrogate becomes U+FFFD.
@@ -561,6 +572,73 @@ read_pe_version(const Source& src, const PeLimits& lim = {}, ReadBudget budget =
     if (auto r = VersionParser(*blob, lim, info).run(); !r)
         return fail(r.error());
     return info;
+}
+
+// The PKCS#7 SignedData entries of the certificate table (data directory 4), in file order, as file
+// ranges. An image with no such directory yields an empty list: NumberOfRvaAndSizes of 4 or less, a
+// SizeOfOptionalHeader that ends before the directory's 8-byte entry, or an entry of zero offset or
+// size. Unlike the other directories, this entry's address is a FILE offset. Entries of any other
+// type are skipped. Errors are those of read_pe_version for the headers, plus: truncated for a
+// table that ends past the file, malformed for a table with fewer than 8 bytes left where an entry
+// header should start (a table under 8 bytes, or bytes left after the last padded entry), an entry
+// shorter than its 8-byte header or running past the table, limit_exceeded for more than
+// lim.max_signatures entries. A Source that throws, or an allocation that fails, reads as io: nothing
+// escapes. The walk reads only the headers and one 8-byte entry header per entry, all on the one
+// Reader, so the budget bounds the entries examined (each step advances at least eight bytes).
+[[nodiscard]] inline std::expected<std::vector<PeSignature>, ParseError>
+locate_pe_signatures(const Source& src, const PeLimits& lim = {}, ReadBudget budget = {}) try {
+    using namespace pe_detail;
+    Reader rd(src, budget);
+    const auto hdr = read_headers(rd, lim, nullptr);
+    if (!hdr)
+        return std::unexpected(hdr.error());
+    std::vector<PeSignature> out;
+    constexpr std::size_t kSecurityDir = 4;                // IMAGE_DIRECTORY_ENTRY_SECURITY
+    constexpr std::size_t kDirEntry = 8;                   // IMAGE_DATA_DIRECTORY
+    constexpr std::uint16_t kWinCertTypePkcsSignedData = 2; // WIN_CERT_TYPE_PKCS_SIGNED_DATA
+    const std::size_t entry_off = hdr->dirs_off + kSecurityDir * kDirEntry;
+    if (hdr->nrva <= kSecurityDir || hdr->opt_size < entry_off + kDirEntry)
+        return out;
+    const auto table_off = load<std::uint32_t>(hdr->opt, entry_off, kLE);
+    const auto table_size = load<std::uint32_t>(hdr->opt, entry_off + 4, kLE);
+    if (!table_off || !table_size)
+        return std::unexpected(ParseError::truncated);
+    if (*table_off == 0 || *table_size == 0)
+        return out;
+    const auto table_end = checked_add(*table_off, *table_size);
+    if (!table_end || *table_end > rd.size())
+        return std::unexpected(ParseError::truncated);
+
+    // WIN_CERTIFICATE: dwLength u32, wRevision u16, wCertificateType u16, then the certificate.
+    // Each entry starts on an 8-byte boundary.
+    constexpr std::uint64_t kEntryHeader = 8;
+    std::uint64_t pos = *table_off;
+    while (pos < *table_end) {
+        if (*table_end - pos < kEntryHeader)
+            return std::unexpected(ParseError::malformed); // a partial entry header: the table is not whole
+        const auto head = rd.read(pos, kEntryHeader);
+        if (!head)
+            return std::unexpected(head.error());
+        const std::uint64_t length = *load<std::uint32_t>(*head, 0, kLE);
+        const std::uint16_t type = *load<std::uint16_t>(*head, 6, kLE);
+        if (length < kEntryHeader)
+            return std::unexpected(ParseError::malformed);
+        const auto entry_end = checked_add(pos, length);
+        if (!entry_end || *entry_end > *table_end)
+            return std::unexpected(ParseError::malformed);
+        if (type == kWinCertTypePkcsSignedData) {
+            if (out.size() >= lim.max_signatures)
+                return std::unexpected(ParseError::limit_exceeded);
+            out.push_back({pos + kEntryHeader, length - kEntryHeader});
+        }
+        const auto padded = checked_add(*entry_end, 7);
+        if (!padded)
+            return std::unexpected(ParseError::malformed);
+        pos = *padded & ~std::uint64_t{7};
+    }
+    return out;
+} catch (...) {
+    return std::unexpected(ParseError::io); // a throwing Source, or an allocation failure
 }
 
 } // namespace yuzu::shared::binary_header
