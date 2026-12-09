@@ -22,6 +22,12 @@
  *    occurrence property, or two keys with one thumbprint that are one occurrence fails [jwk].
  *  - profile: a payload that is not a certificate, a profile password that opens a pkcs12 payload, a signed profile that is
  *    not unwrapped, a SignedData that does not read and is no gap, or a binary property list that is read fails [profile].
+ *  - layers: a layer source that takes the delivered password, a plan whose source ids follow what a store holds, a position
+ *    that does not name the layer (a resume that starts a removed layer's successor in the middle, or reads a layer that
+ *    appeared below the position), a cut resolve that is delivered in part or retried as a finished read, an owner or link
+ *    count taken from anywhere but the delivering read or listing, a store's state that is lost or lands on another store's
+ *    row, a layer with a missing or wrong image property, a key directory read by the candidate rule, or a composed position
+ *    that does not fit kMaxPositionBytes fails [layers].
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -42,11 +48,14 @@
 #include <openssl/x509.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -263,6 +272,19 @@ struct Tree {
     std::function<std::optional<cd::rd::ReadStatus>(std::uint64_t offset, std::size_t before)> fail;
     /// Added to the leg's clock: a test moves time on by setting it, so no case sleeps or reads a real deadline.
     std::chrono::steady_clock::duration skew{};
+    /// What a read's stamp and a listing report as the owner and (for a read) the link count; none: not reported. `owner_at` and
+    /// `nlink_at` give one path its own value. Nothing but the delivering read or listing carries them: `opens` counts the
+    /// other way a leg could be asked about a path, which no reader of a store may use.
+    std::optional<std::uint64_t> owner;
+    std::optional<std::uint64_t> nlink;
+    std::map<std::string, std::uint64_t> owner_at;
+    std::map<std::string, std::uint64_t> nlink_at;
+    std::size_t listings = 0;
+    std::size_t opens = 0;
+    std::function<void()> on_list;                       ///< called at the start of every listing
+    std::set<std::string> deny_dirs;                     ///< directories whose listing is refused for permission
+    std::map<std::string, cd::fsw::RootState> root_at;   ///< a root check that answers other than the files say
+    bool missing_is_error = false;                       ///< a directory with nothing below it fails its listing
 
     [[nodiscard]] std::size_t reads_at(std::uint64_t offset) const {
         const auto it = per_offset.find(offset);
@@ -274,10 +296,24 @@ struct Tree {
         return it == per_path.end() ? 0 : it->second;
     }
 
+    [[nodiscard]] static std::optional<std::uint64_t> pick(const std::map<std::string, std::uint64_t>& own, const std::string& path,
+                                                           const std::optional<std::uint64_t>& otherwise) {
+        const auto it = own.find(path);
+        return it == own.end() ? otherwise : std::optional<std::uint64_t>{it->second};
+    }
+
     [[nodiscard]] cd::FileLeg leg() {
         cd::FileLeg l;
         l.fs.list = [this](const std::string& dir, std::size_t) {
+            ++listings;
+            if (on_list)
+                on_list();
             cd::fsw::ListResult r;
+            if (deny_dirs.contains(dir)) {
+                r.error = true;
+                r.cause = cd::fsw::ListError::permission_denied;
+                return r;
+            }
             std::vector<std::string> dirs;
             for (const auto& [path, bytes] : files) {
                 if (!path.starts_with(dir + "/"))
@@ -297,9 +333,18 @@ struct Tree {
                 }
                 r.entries.push_back(std::move(e));
             }
+            if (r.entries.empty() && missing_is_error)
+                r.error = true; // nothing lies below it: the directory is not there
+            r.owner = pick(owner_at, dir, owner);
             return r;
         };
+        l.fs.open_file = [this](const std::string&) {
+            ++opens;
+            return std::optional<cd::fsw::FileView>{};
+        };
         l.root_state = [this](const std::string& dir) { // a directory is there when a file lies below it
+            if (const auto at = root_at.find(dir); at != root_at.end())
+                return at->second;
             const bool present = std::ranges::any_of(files, [&](const auto& f) { return f.first.starts_with(dir + "/"); });
             return present ? cd::fsw::RootState::ok : cd::fsw::RootState::not_found;
         };
@@ -329,6 +374,8 @@ struct Tree {
             c.eof = n < max_bytes; // a short read: fewer bytes than asked
             c.stamp.size = whole.size();
             c.stamp.mtime_s = 1;
+            c.stamp.owner = pick(owner_at, path, owner);
+            c.stamp.links = pick(nlink_at, path, nlink);
             ++per_path[path];
             if (change)
                 change(offset, before, c.bytes, c.stamp);
@@ -1387,4 +1434,591 @@ TEST_CASE("carried profile: a delivered password is not tried on a pkcs12 payloa
     CHECK(any_row_has(rows, "keystore_locked"));
     CHECK_FALSE(any_row_has(rows, "operator_password"));
     CHECK_FALSE(any_row_has(rows, op::kPassword));
+}
+
+// ---- container layers ----
+
+namespace {
+
+const std::string kDockerRoot = "/var/lib/docker";
+const std::string kStorageRoot = "/var/lib/containers/storage";
+const std::string kDockerId(scan::kLayerStores[0].id);
+const std::string kStorageId(scan::kLayerStores[1].id);
+
+/// 64 lowercase hex digits holding `n`: the form of every id a store's metadata holds.
+std::string hex64(std::uint64_t n) {
+    char tail[17];
+    std::snprintf(tail, sizeof tail, "%016llx", static_cast<unsigned long long>(n));
+    return std::string(48, '0') + tail;
+}
+
+std::string d_diff(std::uint64_t n) {
+    return hex64(0x10000 + n);
+}
+std::string d_chain(std::uint64_t n) {
+    return hex64(0x20000 + n);
+}
+std::string d_image(std::uint64_t n) {
+    return hex64(0x30000 + n);
+}
+std::string d_container(std::uint64_t n) {
+    return hex64(0x40000 + n);
+}
+
+/// The root of Docker layer `n`: overlay2/<cache id>/diff.
+std::string docker_root(std::uint64_t n) {
+    return kDockerRoot + "/overlay2/" + hex64(n) + "/diff";
+}
+
+const std::string& layer_pem() {
+    static const std::string pem = pem_of(raw_of(corpus::kRsaLeafHex));
+    return pem;
+}
+
+using Files = std::map<std::string, std::string>;
+
+/// A tree whose stamps and listings say root, one link: what a store that is owned as its metadata must be is reported.
+void as_root(Tree& t) {
+    t.owner = 0;
+    t.nlink = 1;
+    t.missing_is_error = true;
+}
+
+/// One Docker image whose only layer has cache id `n`, with the files of that layer (path below the layer root -> bytes).
+void docker_image(Tree& t, std::uint64_t n, const Files& files) {
+    const std::string meta = kDockerRoot + "/image/overlay2/";
+    t.files[meta + "imagedb/content/sha256/" + d_image(n)] =
+        "{\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:" + d_diff(n) + "\"]}}";
+    t.files[meta + "layerdb/sha256/" + d_chain(n) + "/diff"] = "sha256:" + d_diff(n);
+    t.files[meta + "layerdb/sha256/" + d_chain(n) + "/cache-id"] = hex64(n);
+    for (const auto& [below, bytes] : files)
+        t.files[docker_root(n) + "/" + below] = bytes;
+}
+
+/// The tags of Docker images: (image n, tag).
+void docker_tags(Tree& t, const std::vector<std::pair<std::uint64_t, std::string>>& tags) {
+    std::string refs;
+    for (const auto& [n, tag] : tags)
+        refs += (refs.empty() ? "" : ",") + q(tag) + ":" + q("sha256:" + d_image(n));
+    t.files[kDockerRoot + "/image/overlay2/repositories.json"] = "{\"Repositories\":{\"app\":{" + refs + "}}}";
+}
+
+/// A Docker container `c` whose writable layer has mount id `n`.
+void docker_container(Tree& t, std::uint64_t c, std::uint64_t n, const Files& files) {
+    t.files[kDockerRoot + "/image/overlay2/layerdb/mounts/" + d_container(c) + "/mount-id"] = hex64(n);
+    for (const auto& [below, bytes] : files)
+        t.files[docker_root(n) + "/" + below] = bytes;
+}
+
+void docker_remove(Tree& t, std::uint64_t n) {
+    std::erase_if(t.files, [&](const auto& f) {
+        return f.first.find(hex64(n)) != std::string::npos || f.first.find(d_chain(n)) != std::string::npos ||
+               f.first.find(d_image(n)) != std::string::npos;
+    });
+}
+
+/// A containers storage store: the image d_image(1) tagged `localhost/app:1` with layers 2 (top) over 1, and a container
+/// whose writable layer 3 sits over 2. One certificate file in each layer.
+void storage_store(Tree& t) {
+    const std::string l1 = hex64(1);
+    const std::string l2 = hex64(2);
+    const std::string l3 = hex64(3);
+    t.files[kStorageRoot + "/overlay-layers/layers.json"] = "[{\"id\":\"" + l1 + "\",\"parent\":\"\"},{\"id\":\"" + l2 +
+                                                            "\",\"parent\":\"" + l1 + "\"},{\"id\":\"" + l3 +
+                                                            "\",\"parent\":\"" + l2 + "\"}]";
+    t.files[kStorageRoot + "/overlay-images/images.json"] =
+        "[{\"id\":\"" + d_image(1) + "\",\"names\":[\"localhost/app:1\"],\"layer\":\"" + l2 + "\"}]";
+    t.files[kStorageRoot + "/overlay-containers/containers.json"] =
+        "[{\"id\":\"" + d_container(1) + "\",\"layer\":\"" + l3 + "\"}]";
+    t.files[kStorageRoot + "/overlay/" + l1 + "/diff/usr/share/c.pem"] = layer_pem();
+    t.files[kStorageRoot + "/overlay/" + l2 + "/diff/etc/ssl/c.pem"] = layer_pem();
+    t.files[kStorageRoot + "/overlay/" + l3 + "/diff/root/c.pem"] = layer_pem();
+}
+
+/// The two store sources of a Linux plan, over `tree`.
+std::vector<cd::Source> layer_plan(Tree& tree) {
+    std::vector<cd::Source> plan;
+    for (const scan::LayerStore& store : scan::kLayerStores)
+        plan.push_back(scan::container_layer_source(store, tree.leg()));
+    return plan;
+}
+
+Walked walk_store(Tree& tree, std::size_t store = 0) {
+    const cd::Source source = scan::container_layer_source(scan::kLayerStores[store], tree.leg());
+    return walk_all(source.read);
+}
+
+/// One slice, as the action writes it, resumed from `cursor` when it is not empty.
+struct Paged {
+    std::vector<std::string> rows;
+    std::string trailer;
+    std::string cursor; ///< the cursor the slice wrote, empty when it finished
+    int exit_code = 0;
+};
+
+Paged run_plan(std::vector<cd::Source> plan, const std::string& cursor = {}, std::size_t slice_bytes = sc::kSliceBytes,
+               std::size_t tail_reserve = sc::kTailReserve) {
+    const cd::Request req = cd::parse_request(
+        [&](std::string_view name) { return name == "cursor" ? cursor : std::string{}; }, cd::kScanSourceKinds);
+    cd::SliceEnv env;
+    env.request = &req;
+    env.make_plan = [&plan] { return std::move(plan); };
+    env.key.fill(0x42);
+    env.slice_bytes = slice_bytes;
+    env.tail_reserve = tail_reserve;
+    env.decode = yuzu::certificates_ssh_openpgp::decode_object;
+    Paged out;
+    const auto result = cd::run_slice(env, [&](std::string_view row) { out.rows.emplace_back(row); });
+    out.exit_code = result.exit_code;
+    if (!out.rows.empty())
+        out.trailer = out.rows.back();
+    for (const std::string& row : out.rows)
+        if (row.starts_with("cursor|"))
+            out.cursor = row.substr(7, row.find('|', 7) - 7);
+    return out;
+}
+
+std::size_t image_props(const cd::Item& item) {
+    return static_cast<std::size_t>(
+        std::ranges::count_if(item.occ.props, [](const sc::Prop& p) { return p.key.starts_with("image."); }));
+}
+
+const cd::Item* item_at(const Walked& w, const std::string& path) {
+    for (const cd::Item& i : w.items)
+        if (i.occ.store_or_path == path)
+            return &i;
+    return nullptr;
+}
+
+std::set<std::string> paths_of(const Walked& w) {
+    std::set<std::string> out;
+    for (const cd::Item& i : w.items)
+        out.insert(i.occ.store_or_path);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("carried layers: a layer root never receives the delivered secret", "[certificates_carried][layers]") {
+    const Bytes sealed = op::build_p12(op::kPassword, 2048, {{raw_of(corpus::kRsaLeafHex), NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    Tree tree;
+    as_root(tree);
+    tree.files["/r/k.p12"] = sealed;
+    docker_image(tree, 1, {{"opt/k.p12", sealed}});
+    // the control: a machine root opens the keystore with the delivered password
+    std::vector<cd::Source> machine;
+    machine.push_back(scan::scan_source({"/r", 2}, tree.leg(), op::kPassword));
+    CHECK(any_row_has(run_plan(std::move(machine)).rows, "operator_password"));
+    // the same keystore in a layer stays locked: the store source is built with no password to hold
+    const Paged layered = run_plan(layer_plan(tree));
+    REQUIRE(layered.trailer.starts_with("discover|ok|"));
+    CHECK(tree.reads_of(docker_root(1) + "/opt/k.p12") > 0); // it was read: the negative below is not a run that read nothing
+    CHECK(coverage_row_has(layered.rows, "|" + kDockerId + "|file|partial|keystore_locked|"));
+    CHECK_FALSE(any_row_has(layered.rows, "operator_password"));
+    CHECK_FALSE(any_row_has(layered.rows, op::kPassword));
+}
+
+TEST_CASE("carried layers: the plan's source ids do not depend on what a store holds", "[certificates_carried][layers]") {
+    Tree empty;
+    as_root(empty);
+    Tree one;
+    as_root(one);
+    docker_image(one, 1, {{"etc/ssl/c.pem", layer_pem()}});
+    Tree many;
+    as_root(many);
+    for (std::uint64_t n = 1; n <= 1024; ++n)
+        docker_image(many, n, {{"etc/ssl/c.pem", layer_pem()}});
+    const std::vector<std::string> want = {kDockerId, kStorageId};
+    std::array<unsigned char, 8> hash{};
+    bool first = true;
+    for (Tree* tree : {&empty, &one, &many}) {
+        std::vector<cd::Source> plan = layer_plan(*tree);
+        std::vector<std::string> ids;
+        for (const cd::Source& s : plan) {
+            ids.push_back(s.id);
+            CHECK(s.kind == "file");
+        }
+        CHECK(ids == want);
+        if (first)
+            hash = cd::plan_hash(plan);
+        CHECK(cd::plan_hash(plan) == hash);
+        first = false;
+    }
+    // the control: the store of 1,024 layers is resolved whole, with no gap, and its first layer is read
+    const cd::Chunk chunk = layer_plan(many)[0].read("", 256, 1u << 24);
+    CHECK(chunk.ok);
+    CHECK(chunk.gaps.empty());
+    CHECK(chunk.items.size() == 1);
+    CHECK_FALSE(chunk.finished);
+    CHECK(chunk.end_position.starts_with(hex64(1) + "|")); // inside the first layer: its key, then its own position
+}
+
+TEST_CASE("carried layers: a layer added or removed between two slices does not end the run",
+          "[certificates_carried][layers]") {
+    const auto tree_of_three = [](Tree& t) {
+        as_root(t);
+        for (const std::uint64_t n : {2, 3, 4})
+            docker_image(t, n, {{"etc/ssl/c.pem", layer_pem()}});
+    };
+    // the positions of the source: inside a layer its key and its own position, and the key alone once the layer is done
+    Tree tree;
+    tree_of_three(tree);
+    const cd::Source first = scan::container_layer_source(scan::kLayerStores[0], tree.leg());
+    const cd::Chunk a = first.read("", 256, 1u << 24);
+    REQUIRE(a.ok);
+    REQUIRE(a.items.size() == 1);
+    CHECK(a.items[0].occ.store_or_path == docker_root(2) + "/etc/ssl/c.pem");
+    CHECK_FALSE(a.finished);
+    CHECK(a.end_position.starts_with(hex64(2) + "|"));
+    const cd::Chunk b = first.read(a.end_position, 256, 1u << 24);
+    REQUIRE(b.ok);
+    CHECK(b.items.empty());
+    CHECK_FALSE(b.finished);
+    CHECK(b.end_position == hex64(3));
+    // between two slices the layer at the position is removed, one appears below it and one above
+    docker_remove(tree, 3);
+    docker_image(tree, 1, {{"etc/ssl/c.pem", layer_pem()}});
+    docker_image(tree, 5, {{"etc/ssl/c.pem", layer_pem()}});
+    const cd::Source later = scan::container_layer_source(scan::kLayerStores[0], tree.leg());
+    // the position names the removed layer with a position inside it: the successor starts from its own beginning
+    const Walked rest = walk_from(later.read, b.end_position + "|not-a-position-of-the-successor");
+    CHECK(rest.gaps.empty());
+    CHECK(paths_of(rest) == std::set<std::string>{docker_root(4) + "/etc/ssl/c.pem", docker_root(5) + "/etc/ssl/c.pem"});
+
+    // the same through the engine: a paged run whose store changes under its cursor is not a bad cursor
+    Tree paged;
+    tree_of_three(paged);
+    const Paged one = run_plan(layer_plan(paged), {}, 24u << 10, 8u << 10);
+    REQUIRE(one.trailer.starts_with("discover|ok|"));
+    REQUIRE_FALSE(one.cursor.empty());
+    docker_remove(paged, 3);
+    docker_image(paged, 1, {{"etc/ssl/c.pem", layer_pem()}});
+    docker_image(paged, 5, {{"etc/ssl/c.pem", layer_pem()}});
+    std::string cursor = one.cursor;
+    std::vector<std::string> later_rows;
+    for (int slice = 0; slice < 40 && !cursor.empty(); ++slice) {
+        const Paged next = run_plan(layer_plan(paged), cursor, 24u << 10, 8u << 10);
+        REQUIRE(next.exit_code == 0);
+        REQUIRE(next.trailer.starts_with("discover|ok|"));
+        later_rows.insert(later_rows.end(), next.rows.begin(), next.rows.end());
+        cursor = next.cursor;
+    }
+    CHECK(cursor.empty());
+    CHECK(any_row_has(later_rows, docker_root(5) + "/etc/ssl/c.pem"));
+    CHECK_FALSE(any_row_has(later_rows, docker_root(1) + "/etc/ssl/c.pem")); // below the position: not read by this run
+    CHECK_FALSE(any_row_has(later_rows, docker_root(3) + "/etc/ssl/c.pem")); // gone
+}
+
+TEST_CASE("carried layers: a cut resolve is an interrupted chunk at the same position, and the next read resolves again",
+          "[certificates_carried][layers]") {
+    Tree tree;
+    as_root(tree);
+    docker_image(tree, 1, {{"etc/ssl/c.pem", layer_pem()}});
+    std::size_t polls = 0;
+    std::size_t true_at = 1;
+    cd::FileLeg leg = tree.leg();
+    leg.stop = [&polls, &true_at] { return ++polls == true_at; }; // answers true at one poll only
+    const std::string position = hex64(1) + "|any";
+    // the stop is asked before the first call: nothing is listed or read, and the position is handed back
+    const cd::Source source = scan::container_layer_source(scan::kLayerStores[0], leg);
+    const cd::Chunk cut = source.read(position, 256, 1u << 24);
+    CHECK(cut.ok);
+    CHECK(cut.interrupted);
+    CHECK_FALSE(cut.finished);
+    CHECK(cut.end_position == position);
+    CHECK(cut.items.empty());
+    CHECK(tree.listings == 0);
+    CHECK(tree.reads.empty());
+    // the next read of the same source resolves again, whole: the cut resolve left nothing behind
+    const cd::Chunk again = source.read("", 256, 1u << 24);
+    REQUIRE(again.ok);
+    CHECK_FALSE(again.interrupted);
+    CHECK(again.items.size() == 1);
+    // asked before every call: a stop that answers at the second poll lets the first listing happen and no other call
+    polls = 0;
+    true_at = 2;
+    tree.listings = 0;
+    const cd::Source second = scan::container_layer_source(scan::kLayerStores[0], leg);
+    const cd::Chunk cut_again = second.read(position, 256, 1u << 24);
+    CHECK(cut_again.interrupted);
+    CHECK(cut_again.end_position == position);
+    CHECK(cut_again.items.empty());
+    CHECK(tree.listings == 1);
+}
+
+TEST_CASE("carried layers: a resolve that spends its time budget moves nowhere, and the engine says so",
+          "[certificates_carried][layers]") {
+    Tree tree;
+    as_root(tree);
+    docker_image(tree, 1, {{"etc/ssl/c.pem", layer_pem()}});
+    tree.on_list = [&tree] { tree.skew = std::chrono::seconds(11); }; // the first listing takes longer than the budget
+    // the action's stop is not set, so the read is no interrupted chunk: it gives nothing and stays where it was
+    const cd::Source source = scan::container_layer_source(scan::kLayerStores[0], tree.leg());
+    const cd::Chunk chunk = source.read("", 256, 1u << 24);
+    CHECK(chunk.ok);
+    CHECK_FALSE(chunk.interrupted);
+    CHECK_FALSE(chunk.finished);
+    CHECK(chunk.end_position.empty());
+    CHECK(chunk.items.empty());
+    // and the engine's own rule for a read that moves nowhere ends that store, partial, never a loop of slices
+    tree.skew = {};
+    std::vector<cd::Source> plan;
+    plan.push_back(scan::container_layer_source(scan::kLayerStores[0], tree.leg()));
+    const Paged slice = run_plan(std::move(plan));
+    CHECK(slice.exit_code == 0);
+    CHECK(coverage_row_has(slice.rows, "|" + kDockerId + "|file|partial|no_progress|"));
+    CHECK(slice.cursor.empty());
+}
+
+TEST_CASE("carried layers: the owner and link count are those of the read or listing that delivered the metadata",
+          "[certificates_carried][layers]") {
+    const std::string meta = kDockerRoot + "/image/overlay2/layerdb/sha256/" + d_chain(1);
+    const auto run = [](Tree& tree) { return run_plan(layer_plan(tree)); };
+    {
+        // the control: every stamp and listing says root with one link, and the layer is read; no path is asked about on the side
+        Tree tree;
+        as_root(tree);
+        docker_image(tree, 1, {{"etc/ssl/c.pem", layer_pem()}});
+        const Paged slice = run(tree);
+        CHECK(coverage_row_has(slice.rows, "|" + kDockerId + "|file|complete|"));
+        CHECK(any_row_has(slice.rows, docker_root(1) + "/etc/ssl/c.pem"));
+        CHECK(tree.opens == 0);
+    }
+    {
+        // a metadata file whose own stamp says another owner is not used, though its directory's listing says root
+        Tree tree;
+        as_root(tree);
+        docker_image(tree, 1, {{"etc/ssl/c.pem", layer_pem()}});
+        tree.owner_at[meta + "/cache-id"] = 1000;
+        const Paged slice = run(tree);
+        CHECK(coverage_row_has(slice.rows, "|" + kDockerId + "|file|partial|owner_or_link_refused|"));
+        CHECK_FALSE(any_row_has(slice.rows, docker_root(1) + "/etc/ssl/c.pem")); // no root came of it
+        CHECK(tree.opens == 0);
+    }
+    {
+        // and one whose stamp says two links
+        Tree tree;
+        as_root(tree);
+        docker_image(tree, 1, {{"etc/ssl/c.pem", layer_pem()}});
+        tree.nlink_at[meta + "/diff"] = 2;
+        const Paged slice = run(tree);
+        CHECK(coverage_row_has(slice.rows, "|" + kDockerId + "|file|partial|owner_or_link_refused|"));
+        CHECK_FALSE(any_row_has(slice.rows, docker_root(1) + "/etc/ssl/c.pem"));
+    }
+    for (const std::string& dir : {kDockerRoot, kDockerRoot + "/overlay2"}) {
+        // a directory whose own listing says another owner: the store is inaccessible and nothing of it is read
+        Tree tree;
+        as_root(tree);
+        docker_image(tree, 1, {{"etc/ssl/c.pem", layer_pem()}});
+        tree.owner_at[dir] = 1000;
+        const Paged slice = run(tree);
+        INFO(dir);
+        CHECK(coverage_row_has(slice.rows, "|" + kDockerId + "|file|inaccessible|owner_or_link_refused|"));
+        CHECK_FALSE(any_row_has(slice.rows, docker_root(1) + "/etc/ssl/c.pem"));
+        CHECK(tree.reads.empty());
+    }
+    {
+        // an owner the leg does not report is a refusal
+        Tree tree;
+        as_root(tree);
+        docker_image(tree, 1, {{"etc/ssl/c.pem", layer_pem()}});
+        tree.owner.reset();
+        const Paged slice = run(tree);
+        CHECK(coverage_row_has(slice.rows, "|" + kDockerId + "|file|inaccessible|owner_or_link_refused|"));
+        CHECK(tree.reads.empty());
+    }
+}
+
+TEST_CASE("carried layers: a store's state is on its own coverage row, and an absent store is complete with absent",
+          "[certificates_carried][layers]") {
+    {
+        Tree tree;
+        as_root(tree);
+        const Paged slice = run_plan(layer_plan(tree));
+        CHECK(coverage_row_has(slice.rows, "|" + kDockerId + "|file|complete|absent|"));
+        CHECK(coverage_row_has(slice.rows, "|" + kStorageId + "|file|complete|absent|"));
+    }
+    {
+        // a store root that cannot be listed is inaccessible; the other store is not touched by it
+        Tree tree;
+        as_root(tree);
+        storage_store(tree);
+        tree.deny_dirs.insert(kDockerRoot);
+        const Paged slice = run_plan(layer_plan(tree));
+        CHECK(coverage_row_has(slice.rows, "|" + kDockerId + "|file|inaccessible|permission_denied|"));
+        CHECK(coverage_row_has(slice.rows, "|" + kStorageId + "|file|complete|"));
+        CHECK(any_row_has(slice.rows, kStorageRoot + "/overlay/" + hex64(2) + "/diff/etc/ssl/c.pem"));
+    }
+    {
+        // metadata that does not parse is partial, and the layers resolved from the rest are still read
+        Tree tree;
+        as_root(tree);
+        docker_image(tree, 1, {{"etc/ssl/c.pem", layer_pem()}});
+        tree.files[kDockerRoot + "/image/overlay2/repositories.json"] = "{not json";
+        const Paged slice = run_plan(layer_plan(tree));
+        CHECK(coverage_row_has(slice.rows, "|" + kDockerId + "|file|partial|format_unsupported|"));
+        CHECK(coverage_row_has(slice.rows, "|" + kStorageId + "|file|complete|absent|"));
+        CHECK(any_row_has(slice.rows, docker_root(1) + "/etc/ssl/c.pem"));
+    }
+}
+
+TEST_CASE("carried layers: a layer whose root gives no answer is a gap on the store, and the read goes on",
+          "[certificates_carried][layers]") {
+    Tree tree;
+    as_root(tree);
+    for (const std::uint64_t n : {2, 3})
+        docker_image(tree, n, {{"etc/ssl/c.pem", layer_pem()}});
+    tree.root_at[docker_root(2)] = cd::fsw::RootState::is_link;
+    const Walked w = walk_store(tree);
+    CHECK(has_gap(w, "partial", "root_is_link"));
+    CHECK(paths_of(w) == std::set<std::string>{docker_root(3) + "/etc/ssl/c.pem"});
+}
+
+TEST_CASE("carried layers: every occurrence carries the image properties of its layer, under the store's source id",
+          "[certificates_carried][layers]") {
+    Tree tree;
+    as_root(tree);
+    docker_image(tree, 1, {{"etc/ssl/c.pem", layer_pem()}});
+    docker_tags(tree, {{1, "app:latest"}, {1, "app:v2"}});
+    docker_container(tree, 1, 7, {{"etc/ssl/c.pem", layer_pem()}});
+    storage_store(tree);
+    // Docker: an image layer with two tags, and a container's writable layer
+    const Walked docker = walk_store(tree, 0);
+    REQUIRE(docker.items.size() == 2);
+    const cd::Item* layer = item_at(docker, docker_root(1) + "/etc/ssl/c.pem");
+    REQUIRE(layer != nullptr);
+    CHECK(layer->occ.source_id == kDockerId);
+    CHECK(layer->occ.source_kind == "file");
+    CHECK(layer->occ.store_id == docker_root(1));
+    CHECK(prop_of(*layer, "image.store") == "docker_overlay2");
+    CHECK(prop_of(*layer, "image.id") == d_image(1));
+    CHECK(prop_of(*layer, "image.name") == "app:latest");
+    CHECK(prop_of(*layer, "image.refs") == "2");
+    CHECK(prop_of(*layer, "image.layer") == d_diff(1));
+    CHECK(prop_of(*layer, "image.path") == "/etc/ssl/c.pem");
+    CHECK(image_props(*layer) == 6); // and no container
+    const cd::Item* writable = item_at(docker, docker_root(7) + "/etc/ssl/c.pem");
+    REQUIRE(writable != nullptr);
+    CHECK(prop_of(*writable, "image.store") == "docker_overlay2");
+    CHECK(prop_of(*writable, "image.container") == d_container(1));
+    CHECK(prop_of(*writable, "image.layer") == hex64(7));
+    CHECK(prop_of(*writable, "image.path") == "/etc/ssl/c.pem");
+    CHECK(image_props(*writable) == 4); // no image: an empty value is no property
+    // containers storage: the two layers of an image, and a container's layer over them
+    const Walked storage = walk_store(tree, 1);
+    REQUIRE(storage.items.size() == 3);
+    const std::string overlay = kStorageRoot + "/overlay/";
+    const cd::Item* top = item_at(storage, overlay + hex64(2) + "/diff/etc/ssl/c.pem");
+    REQUIRE(top != nullptr);
+    CHECK(top->occ.source_id == kStorageId);
+    CHECK(prop_of(*top, "image.store") == "containers_storage");
+    CHECK(prop_of(*top, "image.id") == d_image(1));
+    CHECK(prop_of(*top, "image.name") == "localhost/app:1");
+    CHECK(prop_of(*top, "image.refs") == "1");
+    CHECK(prop_of(*top, "image.layer") == hex64(2));
+    CHECK(prop_of(*top, "image.path") == "/etc/ssl/c.pem");
+    CHECK(image_props(*top) == 6);
+    const cd::Item* bottom = item_at(storage, overlay + hex64(1) + "/diff/usr/share/c.pem");
+    REQUIRE(bottom != nullptr);
+    CHECK(prop_of(*bottom, "image.id") == d_image(1)); // the parent chain below the top layer reaches the image too
+    CHECK(prop_of(*bottom, "image.path") == "/usr/share/c.pem");
+    const cd::Item* over = item_at(storage, overlay + hex64(3) + "/diff/root/c.pem");
+    REQUIRE(over != nullptr);
+    CHECK(prop_of(*over, "image.container") == d_container(1));
+    CHECK(prop_of(*over, "image.id").empty());
+    CHECK(image_props(*over) == 4);
+    // as rows: the occurrence names the store's source and the layer's root, and the integer is an integer
+    const Paged slice = run_plan(layer_plan(tree));
+    CHECK(any_row_has(slice.rows, "|file|" + kDockerId + "|" + docker_root(1) + "|" + docker_root(1) + "/etc/ssl/c.pem|"));
+    CHECK(any_row_has(slice.rows, "|image.refs|integer|2|"));
+    CHECK(any_row_has(slice.rows, "|image.path|text|/etc/ssl/c.pem|"));
+    CHECK(any_row_has(slice.rows, "|image.store|text|containers_storage|"));
+}
+
+TEST_CASE("carried layers: a candidate inside .ssh in a layer is not opened, and only regular files are read",
+          "[certificates_carried][layers]") {
+    Tree tree;
+    as_root(tree);
+    const std::string root = docker_root(1);
+    docker_image(tree, 1, {{"etc/ssl/c.pem", layer_pem()}, {"root/.ssh/ca.pem", layer_pem()}, {"etc/ssl/link.pem", layer_pem()}});
+    tree.links.insert(root + "/etc/ssl/link.pem");
+    // the control that a candidate outside a key directory is read
+    const Walked w = walk_store(tree);
+    CHECK(paths_of(w) == std::set<std::string>{root + "/etc/ssl/c.pem"});
+    CHECK(tree.reads_of(root + "/etc/ssl/c.pem") > 0);
+    // a name the key directory's own list does not allow is never opened; a link is never read
+    CHECK(tree.reads_of(root + "/root/.ssh/ca.pem") == 0);
+    CHECK(tree.reads_of(root + "/etc/ssl/link.pem") == 0);
+    // and the link it skipped is a gap on the store, so the layer does not read complete; the control is a layer with no link
+    CHECK(has_gap(w, "partial", "reparse_point_not_read"));
+    Tree clean;
+    as_root(clean);
+    docker_image(clean, 1, {{"etc/ssl/c.pem", layer_pem()}});
+    CHECK_FALSE(has_gap(walk_store(clean), "partial", "reparse_point_not_read"));
+}
+
+TEST_CASE("carried layers: the composed position of the deepest layer path fits kMaxPositionBytes",
+          "[certificates_carried][layers]") {
+    Tree tree;
+    as_root(tree);
+    // six directories of the longest name a file system allows, then two files with names of the longest too: the second
+    // is read from a position that holds all seven names, and gives two certificates, so its item's position adds a stamp
+    std::string below;
+    for (const char c : std::string("abcdef"))
+        below += std::string(255, c) + "/";
+    const std::string first_name = std::string(251, 'a') + ".pem";
+    const std::string second_name = std::string(251, 'b') + ".pem";
+    docker_image(tree, 1, {{below + first_name, layer_pem()}, {below + second_name, layer_pem() + pem_of(raw_of(corpus::kRsaCaHex))}});
+    // every stamp as long as the position's text lets it be
+    tree.change = [](std::uint64_t, std::size_t, std::string&, cd::rd::FileStamp& stamp) {
+        stamp.dev = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        stamp.id = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        stamp.mtime_s = 9'999'999'999;
+        stamp.mtime_ns = 999'999'999;
+        stamp.ctime_s = 9'999'999'999;
+        stamp.ctime_ns = 999'999'999;
+    };
+    const cd::Source source = scan::container_layer_source(scan::kLayerStores[0], tree.leg());
+    std::size_t longest = 0;
+    std::size_t objects = 0;
+    std::string position;
+    for (int guard = 0; guard < 100; ++guard) {
+        const cd::Chunk chunk = source.read(position, 256, 1u << 24);
+        REQUIRE(chunk.ok);
+        longest = std::max(longest, chunk.end_position.size());
+        for (const cd::Item& item : chunk.items)
+            longest = std::max(longest, item.position_before.size());
+        objects += chunk.items.size();
+        if (chunk.finished)
+            break;
+        position = chunk.end_position;
+    }
+    INFO("longest composed position: " << longest);
+    CHECK(objects == 3);
+    CHECK(longest > 7 * 255); // the control: the seven names are in it
+    CHECK(longest <= cd::kMaxPositionBytes);
+    // and the slices of a run that ends inside the files seal such positions into their cursors
+    std::string cursor;
+    int slices = 0;
+    do {
+        const Paged paged = run_plan(layer_plan(tree), cursor, 24u << 10, 8u << 10);
+        REQUIRE(paged.exit_code == 0);
+        REQUIRE(paged.trailer.starts_with("discover|ok|"));
+        cursor = paged.cursor;
+    } while (!cursor.empty() && ++slices < 20);
+    CHECK(cursor.empty());
+}
+
+TEST_CASE("carried layers: the container stores are one row of their own on macOS and Windows", "[certificates_carried][layers]") {
+    const cd::Source source = scan::container_layers_unsupported_source();
+    CHECK(source.id == "scan:container_layers");
+    CHECK(source.kind == "file");
+    const cd::Chunk chunk = source.read("", 256, 1u << 20);
+    CHECK_FALSE(chunk.ok);
+    CHECK(chunk.failure.state == "unsupported");
+    CHECK(chunk.failure.reason == "not_supported_here");
+    CHECK(cd::known_reason(chunk.failure.reason));
+    std::vector<cd::Source> plan;
+    plan.push_back(source);
+    CHECK(coverage_row_has(rows_of(std::move(plan)), "|scan:container_layers|file|unsupported|not_supported_here|"));
 }

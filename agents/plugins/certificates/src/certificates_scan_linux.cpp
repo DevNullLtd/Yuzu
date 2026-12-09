@@ -1,7 +1,8 @@
 // certificates_scan_linux.cpp -- the Linux shell of the certificates `scan` action (ADR-3010): the roots of
 // certificates_scan.hpp's tables, the local users' browser and NSS profile directories, each a walk source over the
-// shared file source. The mount table is read once; a table that cannot be had in full refuses every root rather
-// than read as "no network mounts". The candidate rule, the readers and the budget are in certificates_scan.hpp.
+// shared file source, and the two container stores (certificates_scan.hpp, container layers). The mount table is read
+// once; a table that cannot be had in full refuses every root rather than read as "no network mounts". The candidate
+// rule, the readers and the budget are in certificates_scan.hpp.
 
 #include "certificates_scan.hpp"
 
@@ -46,6 +47,11 @@ std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* 
 
     for (const ScanRoot& root : linux_roots(users.users))
         plan.push_back(table_ok ? scan_source(root, leg, operator_password) : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
+    // The two container stores, always: their ids do not depend on what a store holds (a cursor names the plan), and the
+    // stores' own metadata is read under the leg's mount rule like every other root.
+    for (const LayerStore& store : kLayerStores)
+        plan.push_back(table_ok ? container_layer_source(store, leg)
+                                : status_source(std::string(store.id), {"inaccessible", "read_failed"}));
     if (users_gap)
         plan.push_back(std::move(*users_gap));
     return plan;

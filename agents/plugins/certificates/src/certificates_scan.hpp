@@ -37,6 +37,7 @@
 // limit, could hold a worker far past the action's deadline.
 #pragma once
 
+#include "certificates_container_layers.hpp"
 #include "certificates_discover.hpp"
 #include "certificates_keystore_bks.hpp"
 #include "certificates_keystore_java.hpp"
@@ -52,9 +53,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -73,6 +77,7 @@ namespace shc = ::yuzu::shared::cert;
 namespace cms = ::yuzu::shared::cert::cms;
 namespace jwk = ::yuzu::shared::cert::jwk;
 namespace profiles = ::yuzu::certificates_profiles;
+namespace layers = ::yuzu::certificates_layers;
 
 // ---- candidates ----
 
@@ -978,17 +983,13 @@ struct LocalUsers {
     };
 }
 
-/// The source of one root: a walk over the shared file source with the scan's candidate rule, sniff, parser and the
-/// #9364 control. A root that is not a valid root (a `..` component, a relative path) opens nothing: it is a
-/// failed source, never a walk of wherever it resolves. A root with no `admit` rule reads a per-user key directory below
-/// it by file name only and under the owner and one-link rule (FileRoot::key_dir), and leaves to a dedicated root of the
-/// plan the key directory that root reads (ScanRoot::left_to).
-[[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password) {
-    const std::string id = "scan:" + root.path;
-    if (!valid_root(root.path))
-        return status_source(id, {"inaccessible", "read_failed"});
+/// The file source of one root: the shared file source with the scan's candidate rule, sniff, parser and the #9364
+/// control, under the id `scan:<path>`. A root with no `admit` rule reads a per-user key directory below it by file name
+/// only and under the owner and one-link rule (FileRoot::key_dir), and leaves to a dedicated root of the plan the key
+/// directory that root reads (ScanRoot::left_to). The root's path must be valid (valid_root): the callers check it.
+[[nodiscard]] inline cd::FileRoot scan_file_root(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password) {
     cd::FileRoot fr;
-    fr.id = id;
+    fr.id = "scan:" + root.path;
     fr.kind = std::string(cd::kScanSourceKinds[0]);
     fr.root = root.path;
     fr.store_id = root.path;
@@ -1015,10 +1016,239 @@ struct LocalUsers {
     fr.sniff_hit = sniff_hit;
     fr.parse_signature = signature_parser();
     fr.verify_multi_chunk = true;
+    return fr;
+}
+
+/// The source of one root: a walk over scan_file_root. A root that is not a valid root (a `..` component, a relative
+/// path) opens nothing: it is a failed source, never a walk of wherever it resolves.
+[[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password) {
+    const std::string id = "scan:" + root.path;
+    if (!valid_root(root.path))
+        return status_source(id, {"inaccessible", "read_failed"});
+    cd::FileRoot fr = scan_file_root(root, leg, operator_password);
     cd::Source s;
     s.id = id;
     s.kind = fr.kind;
     s.read = cd::file_reader(std::move(fr), leg);
+    return s;
+}
+
+// ---- container layers (ADR-3010 container source) ----
+//
+// The plan holds exactly two sources for the container stores of a Linux host, whatever the stores hold: a source id is
+// part of the plan hash a cursor carries, so a source per layer would end a paged run with `bad_cursor` whenever a
+// container started or stopped between two slices. Each source resolves its store (resolve_layers, which uses only the
+// store's own metadata files, never a runtime socket) once per slice and then reads the layers it names, in key order,
+// each as a walk of its root under the machine roots' candidate, sniff and key-directory rules and a parser with NO
+// delivered secret: a layer's files belong to whoever built the image, so a keystore password the operator delivered for
+// the host is never tried on one.
+
+/// The walk depth below a layer's root.
+inline constexpr std::size_t kLayerDepth = 6;
+/// The time one resolve of a store may take on the leg's clock. A resolve cut by it delivers nothing and moves nowhere,
+/// so the engine ends the source `partial` with `no_progress`; one cut by the action's stop is retried by the next slice.
+inline constexpr std::chrono::seconds kLayerResolveBudget{10};
+
+struct LayerStore {
+    std::string_view id; ///< the source id: fixed, never derived from what the store holds
+    std::string_view root;
+    layers::StoreKind kind;
+};
+
+inline constexpr std::array<LayerStore, 2> kLayerStores = {{
+    {"scan:container_layers:docker_overlay2", "/var/lib/docker", layers::StoreKind::docker_overlay2},
+    {"scan:container_layers:containers_storage", "/var/lib/containers/storage", layers::StoreKind::containers_storage},
+}};
+
+/// The one row that says the container stores of Windows and macOS are not read.
+[[nodiscard]] inline cd::Source container_layers_unsupported_source() {
+    return status_source("scan:container_layers", {"unsupported", "not_supported_here"});
+}
+
+/// The boundary of resolve_layers over the leg: every byte comes from the leg's bounded content read and every listing
+/// from its listing, and the owner and link count handed back are those of the read or listing that delivered the data,
+/// never of a separate lookup by path. `stop` is asked before every call by the header and between the chunks of a read.
+[[nodiscard]] inline layers::StoreFs layer_store_fs(const cd::FileLeg& leg, std::function<bool()> stop) {
+    layers::StoreFs fs;
+    fs.stop = stop;
+    fs.read_small = [leg, stop = std::move(stop)](std::string_view path) {
+        layers::ReadSmall out;
+        const std::string file(path);
+        cd::rd::ReadBudget budget;
+        budget.max_bytes = layers::kMaxReadBytes + 1; // one byte past the cap says the file is over it
+        budget.chunk_bytes = cd::kFileChunkBytes;
+        budget.deadline = leg.now() + cd::kFileReadDeadline;
+        cd::rd::ReadResult read = cd::rd::read_bounded(
+            [&](std::uint64_t offset, std::size_t n) { return leg.read_chunk(file, offset, n); }, 0, budget, leg.now, stop);
+        const cd::WipeOnExit wipe{read.bytes};
+        switch (read.stop) {
+        case cd::rd::ReadStop::complete:
+        case cd::rd::ReadStop::budget_bytes:
+            out.state = layers::ReadState::ok;
+            out.bytes = std::move(read.bytes);
+            if (read.stamp) {
+                out.owner = read.stamp->owner;
+                out.links = read.stamp->links;
+            }
+            break;
+        case cd::rd::ReadStop::failed:
+            out.state = read.status == cd::rd::ReadStatus::not_found           ? layers::ReadState::absent
+                        : read.status == cd::rd::ReadStatus::permission_denied ? layers::ReadState::permission_denied
+                                                                                : layers::ReadState::failed;
+            break;
+        default: break; // a stop or the deadline: the header reads it as a failed read, or as its own stop
+        }
+        return out;
+    };
+    fs.list_dir = [leg](std::string_view path, std::size_t cap) {
+        layers::ListDir out;
+        const std::string dir(path);
+        const cd::fsw::ListResult listed = leg.fs.list(dir, cap);
+        if (listed.error) {
+            // a missing directory is `absent`: the listing has no cause for it, so the root check says what it is
+            out.state = listed.cause == cd::fsw::ListError::permission_denied              ? layers::ReadState::permission_denied
+                        : leg.root_state(dir) == cd::fsw::RootState::not_found ? layers::ReadState::absent
+                                                                                : layers::ReadState::failed;
+            return out;
+        }
+        out.state = layers::ReadState::ok;
+        out.names.reserve(listed.entries.size());
+        for (const cd::fsw::DirEntry& entry : listed.entries)
+            out.names.push_back(entry.name);
+        out.owner = listed.owner;
+        out.truncated = listed.truncated;
+        return out;
+    };
+    return fs;
+}
+
+namespace detail {
+
+/// What one store source holds between its reads within one slice.
+struct LayerRun {
+    std::optional<layers::Layers> answer; ///< resolved on the first read that was not cut
+    bool gaps_given = false;
+};
+
+/// A position inside a store source: the layer's key and, after a `|`, the position inside that layer's own walk.
+[[nodiscard]] inline std::string layer_position(std::string_view key, std::string_view inner) {
+    std::string out(key);
+    if (!inner.empty()) {
+        out += '|';
+        out += inner;
+    }
+    return out;
+}
+
+inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
+    const auto add = [&](std::string_view key, std::string_view value, shc::FieldType type = shc::FieldType::text) {
+        if (!value.empty())
+            item.occ.props.push_back({std::string(key), type, std::string(value), value.size(), false});
+    };
+    add("image.store", layer.store);
+    add("image.id", layer.image_id);
+    add("image.name", layer.image_name);
+    if (layer.image_refs != 0)
+        add("image.refs", std::to_string(layer.image_refs), shc::FieldType::integer);
+    add("image.layer", layer.layer);
+    add("image.container", layer.container);
+    const std::string_view path = item.occ.store_or_path;
+    if (path.size() > layer.path.size() && path.starts_with(layer.path) && path[layer.path.size()] == '/')
+        add("image.path", path.substr(layer.path.size()));
+}
+
+/// One read of a store source. `position` is empty at the start of the store, else a layer's key and the position
+/// inside that layer (layer_position).
+[[nodiscard]] inline cd::Chunk read_layer_store(LayerRun& run, const LayerStore& store, const cd::FileLeg& leg,
+                                                const std::string& position, std::size_t max_items, std::size_t max_bytes) {
+    cd::Chunk chunk;
+    if (!run.answer) {
+        // the resolve's stop: the action's own, or the resolve's time budget on the leg's clock; `stopped` says which
+        const auto cut_at = leg.now() + kLayerResolveBudget;
+        const auto stopped = std::make_shared<bool>(false);
+        layers::Layers resolved = layers::resolve_layers(
+            layer_store_fs(leg,
+                           [leg, cut_at, stopped] {
+                               if (leg.stop && leg.stop())
+                                   *stopped = true;
+                               return *stopped || leg.now() >= cut_at;
+                           }),
+            store.root, store.kind);
+        if (resolved.interrupted || *stopped) { // a cut resolve is never used in part: the next read resolves again
+            chunk.finished = false;
+            chunk.end_position = position;
+            chunk.interrupted = *stopped; // the budget alone is a read that moves nowhere, which the engine bounds
+            return chunk;
+        }
+        run.answer = std::move(resolved);
+    }
+    const layers::Layers& answer = *run.answer;
+    if (answer.state == "inaccessible") {
+        chunk.ok = false;
+        chunk.failure = {answer.state, answer.reason};
+        return chunk;
+    }
+    if (answer.state == "complete" && answer.reason == "absent") {
+        chunk.complete_reason = "absent";
+        return chunk;
+    }
+    if (!run.gaps_given) { // the store's own gaps, once per slice
+        run.gaps_given = true;
+        if (answer.state == "partial") {
+            chunk.gaps.push_back({answer.state, answer.reason});
+            for (const auto& [state, reason] : answer.more)
+                chunk.gaps.push_back({state, reason});
+        }
+    }
+    // the first layer whose key is not below the position: a layer that is gone starts the next one from its beginning,
+    // and a layer that appeared below the position is not read by this run
+    const std::string key = position.substr(0, position.find('|'));
+    const auto at = position.empty() ? answer.roots.begin()
+                                     : std::ranges::lower_bound(answer.roots, key, {}, &layers::LayerRoot::key);
+    if (at == answer.roots.end())
+        return chunk;
+    const layers::LayerRoot& layer = *at;
+    const std::string inner = at->key == key && position.size() > key.size() ? position.substr(key.size() + 1) : std::string{};
+    cd::FileRoot fr = scan_file_root({layer.path, kLayerDepth}, leg, nullptr);
+    fr.id = std::string(store.id);
+    fr.links_are_gaps = true; // a link in a layer is never read: it is a gap, so a layer with one does not read complete
+    cd::Chunk read = cd::file_reader(std::move(fr), leg)(inner, max_items, max_bytes);
+    if (!read.ok) { // that layer gave no answer: a gap on the store, and the read goes on with the next layer
+        chunk.gaps.push_back({"partial", read.failure.reason});
+    } else {
+        for (cd::SourceStatus& gap : read.gaps)
+            chunk.gaps.push_back(std::move(gap));
+        chunk.restarted = read.restarted;
+        for (cd::Item& item : read.items) {
+            add_layer_props(item, layer);
+            item.position_before = layer_position(layer.key, item.position_before);
+            chunk.items.push_back(std::move(item));
+        }
+        if (read.interrupted || !read.finished) {
+            chunk.interrupted = read.interrupted;
+            chunk.finished = false;
+            chunk.end_position = layer_position(layer.key, read.end_position);
+            return chunk;
+        }
+    }
+    const auto next = std::next(at);
+    chunk.finished = next == answer.roots.end();
+    if (!chunk.finished)
+        chunk.end_position = next->key;
+    return chunk;
+}
+
+} // namespace detail
+
+/// The source of one container store. The store is resolved on the first read of a slice and held for the rest of it.
+[[nodiscard]] inline cd::Source container_layer_source(const LayerStore& store, const cd::FileLeg& leg) {
+    cd::Source s;
+    s.id = std::string(store.id);
+    s.kind = std::string(cd::kScanSourceKinds[0]);
+    s.read = [store, leg, run = std::make_shared<detail::LayerRun>()](const std::string& position, std::size_t max_items,
+                                                                        std::size_t max_bytes) {
+        return detail::read_layer_store(*run, store, leg, position, max_items, max_bytes);
+    };
     return s;
 }
 
