@@ -261,6 +261,34 @@ TEST_CASE("survey state: the audience is fixed when the survey is sent",
     }
 }
 
+TEST_CASE("plan_audience: two audit sessions of one uid key give one member",
+          "[session_bridge][stream_state]") {
+    // macOS: the session id is the audit session id and the account key is uid:<n>. A user id seen in
+    // two audit sessions is one member (delete the one-member-per-key rule and the survey is asked twice).
+    const std::vector<SessionTarget> active{{100015, "alex", "uid:501"}, {100022, "alex", "uid:501"},
+                                            {100031, "sam", "uid:502"}};
+    const auto members = stream::plan_audience(active, "");
+    REQUIRE(members);
+    REQUIRE(members->size() == 2);
+    CHECK((*members)[0].user_key == "uid:501");
+    CHECK((*members)[0].account == "alex");
+    CHECK((*members)[1].user_key == "uid:502");
+}
+
+TEST_CASE("reconcile: a member bound to uid:501 starts only in a session with that key",
+          "[session_bridge][stream_state][reconcile]") {
+    auto rec = survey({pending("alex", "uid:501")});
+    // Another uid under the same short name is no one: the key decides, never the name.
+    const auto other = sessions_of({{100031, "alex", "uid:502"}});
+    CHECK(stream::reconcile(rec, idle(rec), &other, kNow + 1).empty());
+    // The lowest audit session id of the bound uid is the one that starts.
+    const auto in = sessions_of({{100022, "alex", "uid:501"}, {100015, "alex", "uid:501"}});
+    const auto actions = stream::reconcile(rec, idle(rec), &in, kNow + 1);
+    REQUIRE(actions.size() == 1);
+    CHECK(actions[0].session_id == 100015);
+    CHECK(actions[0].bind_key.empty()); // already bound
+}
+
 TEST_CASE("survey state: a user whose SID could not be found is asked as soon as it is",
           "[session_bridge][stream_state]") {
     // Two sessions of one account, SID unknown: ONE member, by account.
