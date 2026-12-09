@@ -1579,21 +1579,24 @@ endif
 # cases do not exist elsewhere (the Registry mechanism is Windows-only). No --allow-running-no-tests,
 # so a renamed tag fails loudly.
 #
-# Measured: about 5 s for all three cases together on one Windows rig (author-reported, 3 of 3 runs).
-# timeout is 30 s, about six times that and deliberately not tighter: on a slow shared runner the
-# cases' own CHECKs (the quiet-window pass counts) should be what fails, not the timeout.
-# is_parallel is false because each case counts sweeper passes over quiet windows of a second, and
-# sibling entries that churn registry keys under HKCU\Software\Yuzu could wake the sweeper during
-# them; the entry therefore never overlaps another test, as 'agent tsan-heavy checkpoints' does on
-# Windows (the comment above it gives the contention reasoning).
+# Measured: about 5 s for all three cases together on one Windows rig (author-reported, 3 of 3 runs),
+# on the test code of 505a539b90, BEFORE the RAII ScratchRegTree and the `passes > pre` guard were
+# added. timeout is 60 s, about twelve times that: the measured figure is under 10 percent of it, well
+# inside the 50 percent budget rule (docs/testing/unit-test-conventions.md). It is not tighter on
+# purpose, and it is not a guarantee: the cases' own deadlines add up to more than 60 s in the worst case (30 s to arm, then up
+# to 10 s of settling in each of the 257 and 256 cases), so on a pathologically slow runner meson can
+# kill the process before a named CHECK fails, and the scratch tree of a killed process is leaked
+# (no janitor covers the `SparkB1_*` keys under HKCU\Software\Yuzu). The entry stays parallel: the
+# cases run with the periodic path verification off (make_registry_mechanism() seeds it to 0), so the
+# ancestor event chain is off too (chain_enabled() requires an interval above 0) and key churn
+# elsewhere under HKCU\Software cannot wake these watches during the quiet windows.
 if host_machine.system() == 'windows'
   test(
     'agent spark registry sweeper scale (#10013)',
     agent_test_exe,
     args: ['[10013]', '--durations=yes'],
     suite: 'agent',
-    timeout: 30,
-    is_parallel: false,
+    timeout: 60,
     depends: agent_shard_deps,
   )
 endif

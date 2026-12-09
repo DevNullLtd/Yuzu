@@ -1889,7 +1889,8 @@ flip, with a red-first test each:
       cost and audit statement of item (2) of the File list below applies to the Registry verification of #7836
       by reference, but the Registry verification is OFF by default with a boot-time opt-in, see the REG-15-I2
       paragraph below, and #7876 still owes the runtime switch for it and the File half). The Registry re-open cost is
-      unmeasured at 50, 200 and 500 watched keys.
+      unmeasured at 50, 200 and 500 watched keys (the sweeper's own CPU, a different quantity, is recorded in the
+      #10013 record).
     - REG-15-I2: decide the Registry path verification interval per estate (`--spark-registry-path-verify-interval`,
       0 where the watched keys carry auditing SACLs; the default is 0, off) before enabling it anywhere. With the
       default, flipping leaves the Registry parent-rename deaf watch (#7836 loss 6) open; enabling it is an estate
@@ -2152,7 +2153,7 @@ flip, with a red-first test each:
     verification opens; the failure-driven retry opens (30 s doubling to a 300 s cap, after a failed establishment or a
     verdict) are unchanged by it and can write failure-audit events on an audited key; an estate that opts in carries the
     full hazard, which is unmeasured; the File twin is unmitigated (ON by default, see the File default item above);
-    the cost at 50, 200 and 500 keys is unmeasured; the runtime off switch is still owed (#7876); and the persistence of
+    the cost at 50, 200 and 500 keys is unmeasured (the sweeper's own CPU, a different quantity, is in the #10013 record); the runtime off switch is still owed (#7876); and the persistence of
     the value across a Windows service restart is not verified. **A bad value is fatal at boot, on every OS** (tracked as
     #7877 item 47): a malformed or out-of-range `--spark-registry-path-verify-interval` or
     `YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL` refuses to start even where the flag is ignored, and `--spark-disable`
@@ -4738,12 +4739,19 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
 - Detection signal: none dedicated. With 257 or more armed Registry watches the sweeper thread ran about 56,000
   passes a second, about 99.6 percent of one core, on an otherwise idle agent (author-reported, one Windows rig,
   build `b6c1622572`, N=500 idle at both the 5 s and 60 s verification intervals; the bisect put the edge between
-  256 watches, normal, and 257, spinning). The sweeper's CPU is not exported on the heartbeat (#7658), so the only
-  signal was the process CPU of the agent.
-- Operator action: none specific to Yuzu; not reachable while `prefer_spark_` is false. Restarting the agent or
-  `--spark-disable` ends it.
+  256 watches, normal, and 257, spinning). The sweeper's CPU is not exported on the heartbeat, and the Registry
+  mechanism has no sweeper pass counter at all (its only pass debug counter is `sweep_pass_failed`; `sweep_passes`
+  belongs to the File mechanism and is test-only, #7658), so the only signal was the process CPU of the agent.
+- Operator action: none specific to Yuzu; not reachable while `prefer_spark_` is false. Only `--spark-disable` ends
+  it, and that is a boot-time flag, so it also needs an agent restart. A restart alone does not end it on the
+  unfixed code: the same configuration arms the same watches and the sweeper spins again. Bringing the armed
+  Registry watches down to 256 or fewer also ends it. Rolling back this fix itself is a binary revert: nothing is
+  persisted.
 - Compensating control: `prefer_spark_` is false in production, so no rule is armed through Spark and no Registry
   watch exists for the sweeper to serve; only a rig-flipped agent with more than 256 Registry watches could meet it.
+- Owner rulings recorded nowhere else in the repository (no dated record exists, so no date is given): the Spark
+  freeze scope (narrowed on 2026-11-18 to Spark and Guardian files) does not block this change, and the two residual
+  spins below are held, not filed, until push time.
 - **CONFIRMED and FIXED in this change (option B, ruled by Dave).** Cause: `sweep_locked()` stopped a pass
   after `kSweepMaxItems` (256) watches and set `nudged_` unconditionally, so the sweeper's next wait returned at once
   whether or not any watch was due. Fix: one wake earns one rotation. A truncated pass that made progress re-nudges
@@ -4762,6 +4770,9 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   probe or an owed fault edge on an unvisited watch wait up to `ceil(N/256)` sweep cadences.
 - Measurement status (author-reported, one Windows rig, `weecolin`; the library was built at `b6c1622572` with only
   the `spark_registry.cpp` hunk of this change applied; the evidence files are local to the author, not committed).
+  Provenance (SHA-256 prefixes): the option B library `adb39022`, built from the unpatched rebuild `54f2946b` plus
+  the one hunk, both at `b6c1622572`; the cells ran on 2026-12-08, 15:20 to 18:08 UTC, on the rig `weecolin`
+  (a release build).
   Sweeper-thread CPU, percent of one core, mean of 3 runs of 120 s each:
   N=500, 5 s verification interval, idle: 0.60 (range 0.58 to 0.63; unpatched 99.6);
   N=500, 60 s, idle: 0.06 (unpatched 99.6);
@@ -4774,24 +4785,46 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   was not measured as such, so the "`mu_` held below 5 ms at p99" clause of the #9603 acceptance is not claimed met.
   Two 600 s cells (N=200 and N=500) are single runs. Under 1 percent of a core at 500 idle watches at both
   intervals is met on this evidence. The three new cases (`[10013]`, `agent spark registry sweeper scale (#10013)`)
-  passed in 3 of 3 runs on the same rig, about 1.6 s each and about 5 s together. That run predates the RAII change
-  to the test's scratch-key owner and the zero-progress guard added in the governance round (authored on Linux,
-  not compiled or run).
+  passed in 3 of 3 runs on the same rig on 2026-12-09 (01:19 UTC), about 1.6 s each (1.62 to 1.68 s) and about 5 s
+  together (4.95 to 4.97 s wall), against the library and test executable built from `505a539b90` (library
+  `ac606e95`, executable `c3cfdf39`; not the `adb39022` library above). That run used the test code of
+  `505a539b90`, BEFORE the RAII change to the test's scratch-key owner and the `passes > pre` guard in the
+  zero-progress case, and before the quiet-window bound was raised from 2 to 10 passes; those edits were authored on
+  Linux and are not compiled or run on Windows. The run left no new scratch key behind (4 `SparkB1_` keys before and
+  4 after).
 - Accepted gaps, recorded and not fixed here:
   (a) No test proves that a watch beyond position 256 is still served, or measures its harvest latency (the plan's
   tests 2 and 3; the owner ruled to skip them, and they pass on the unfixed code as well). The pacing claim above is
   therefore backed only by the 256-watch equivalence argument and the rig CPU and verification figures.
   (b) The "fails on unfixed code" property of the 257-watch case and the zero-progress case is reasoned from the
   code, not run: the unpatched library would not load against the test executable on the rig (0xC0000139).
-  (c) The two residual spins named below are not yet filed as issues.
+  (c) The two residual spins named below are not yet filed as issues; the owner ruled they are held until push time.
+  (d) The three cases cannot tell a rotation that completes from a single pass only: a mutant that never continues
+  a rotation passes all three. Case 3 does kill the two guard mutants (`processed > 0` removed, and the visited
+  check removed).
 - Residuals, not fixed here: a pass whose budget is spent before its first visit while a watch is due still retries
   at once (a spin with starvation while the cause lasts, N-independent); a Pending watch with no call past its
   health grace keeps the wake in the past (whether a durable instance is reachable is not established); the
   verification start-up ramp (#8847); the Deferred wake rate and the churn cell over 1 percent (#9651).
-- Owner: Dave (repository owner), who ruled option B; no independent adjudicator reviewed the ruling.
+  Known and not fixed here, found in governance (each is an option for a later change, not a decision; the owner has
+  not ruled on any code cap):
+  (UP-6) Wake-rate multiplier: `on_fire` and the launch step of `publish_locked` call `nudge_locked()`
+  unconditionally, and each nudge on an idle sweeper starts a full rotation. A hot watched key firing about 500
+  times a second with N=500 is about 250,000 visits a second, about 50 percent of one core at the measured p99 of
+  0.51 ms per 256 visits (derived, not measured). Same family as the churn cell (#9651); dormant while
+  `prefer_spark_` is false. Below 257 watches one wake already visited every watch once, so this fix does not add it.
+  (UP-7) Wrap revisit waste: above 256 watches the pass loop wraps and repeats watches already visited in the wake
+  (212 repeats at N=300); the second pass could be bounded by `N - sweep_rotation_visited_`.
+  (UP-5) Per-pass reserve cost: every pass reserves its containers for `min(N, 256) + 1` visits whatever the
+  rotation has left, which costs most when passes are slow; the reserves could be sized from the remaining rotation.
+  (UP-8) Inherited: `sweep_cursor_` is assigned before the visit body, so a watch whose visit threw (the pass is
+  retried) waits until the next rotation reaches it.
+- Owner: Dave (repository owner), who ruled option B and is also the approver of this change. The commits were
+  authored by Claude under the owner's git identity, and no independent adjudicator reviewed the ruling.
 - Milestone: #10013; the measurement belongs to #9603.
 - Revisit trigger: before any `prefer_spark` flip (the #9603 Registry-half re-run on the fixed build is done, see
-  the measurement status above).
+  the measurement status above); and when exporting sweeper passes per second, or its CPU, is wanted so that a spin
+  can be detected fleet-side (no reference to #7658 in this document names a Registry sweeper counter).
 
 ## 6. `--spark-disable` rollback drill procedure
 

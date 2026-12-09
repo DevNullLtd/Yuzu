@@ -4421,8 +4421,9 @@ private:
                 // new rotation on any wake that is not a continuation, and this site continues
                 // it until the visits counted since the wake began reach the watches present,
                 // so every watch is visited at least once per wake (a single pass does exactly
-                // that at 256 watches or fewer). The loop above wraps, so above 256 watches a
-                // watch can be visited twice in one wake (at N=300 the second pass runs 256
+                // that at 256 watches or fewer, unless the 5 ms budget truncates it). The loop
+                // above wraps, so above 256 watches a watch can be visited twice in one wake (at
+                // N=300 the second pass runs 256
                 // visits, 212 of them repeats), and a wake takes at least ceil(N/256) back-to-back
                 // passes. NOTE (#8848, plan D12): nothing here
                 // or in the wait below rate-limits commits or re-arms; the only enforced bounds

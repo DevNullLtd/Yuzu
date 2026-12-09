@@ -37606,7 +37606,16 @@ TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this p
 // for most of every pass); in the zero-progress case the unfixed truncation site nudges
 // unconditionally, so a pass that spent its 5 ms budget before its first visit repeats at once.
 // The N=256 case is a CONTROL: it passes on the unfixed code, because the cap is never reached.
+// The quiet-window bound is kQuietWindowSlackPasses (10 passes in one second), not 2: at N=257 one
+// stray wake is already two passes. The unfixed sweeper exceeds it by at least 6 times in
+// every case that discriminates (the derivation is at each use).
 namespace {
+
+/// Passes tolerated in a one second quiet window. Nothing is due, so the fixed sweeper adds none;
+/// the slack absorbs stray wakes (one wake is two passes at N=257, one pass otherwise). Each use
+/// documents why 10 still discriminates: the unfixed sweeper adds tens of thousands of passes
+/// (N=257) or about 64 to 83 (the zero-progress case) in the same window.
+constexpr std::size_t kQuietWindowSlackPasses = 10;
 
 /// A scratch parent key with zero-padded children `k0000`, `k0001`, ... under HKCU. The name salt
 /// is ScratchRegKey's (pid plus a process salt). Declare it BEFORE the engine so a fatal REQUIRE
@@ -37640,7 +37649,8 @@ struct ScratchRegTree {
 
 /// Arms `n` registry watches through one consumer, waits until every one reports Notification,
 /// then requires the sweeper to go quiet: the pass counter settles, and a further one second
-/// window adds at most two passes (nothing is due: verification is off, nothing fired).
+/// window adds at most kQuietWindowSlackPasses passes (nothing is due: verification is off,
+/// nothing fired).
 void require_idle_sweeper_sleeps(const char* tag, std::size_t n) {
     ScratchRegTree tree(tag, n);
     REQUIRE(tree.children.size() == n);
@@ -37681,13 +37691,17 @@ void require_idle_sweeper_sleeps(const char* tag, std::size_t n) {
 
     // The pass counter settles: a sweeper that never sleeps fails HERE (unfixed, N > 256).
     REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 500ms, 10000ms));
-    // And stays quiet: nothing is due, so the expected delta over the window is 0; two passes of
-    // slack cover a stray nudge from a late bookkeeping edge.
+    // And stays quiet: nothing is due, so the expected delta over the window is 0. The slack
+    // covers stray wakes: at N=257 one wake is two passes (256 visits, then the rest), so a bound
+    // of two would fail on a single stray wake. Discrimination: the unfixed sweeper made 61,000 to
+    // 66,000 passes a second at N=257 and 300 (author-reported bisect, one Windows rig, no test
+    // hook installed), so the window sees tens of thousands of passes against a bound of 10, a
+    // margin of more than 5,000 times (and the stable_for above fails first on unfixed code).
     const auto before = passes.load(std::memory_order_relaxed);
     std::this_thread::sleep_for(1000ms);
     const auto after = passes.load(std::memory_order_relaxed);
     INFO("watches: " << n << ", passes in the 1 s idle window: " << (after - before));
-    CHECK(after - before <= 2);
+    CHECK(after - before <= kQuietWindowSlackPasses);
 
     for (const auto& id : subs)
         engine.disarm(id);
@@ -37783,7 +37797,11 @@ TEST_CASE("Registry sweeper (real mechanism): a pass that spends its 5 ms budget
     std::this_thread::sleep_for(1000ms);
     const auto after = passes.load(std::memory_order_relaxed);
     INFO("passes in the 1 s window with a 12 ms sweep_hook: " << (after - before));
-    CHECK(after - before <= 2);
+    // Slack as above (a stray wake here is one pass, since a zero-progress pass never continues).
+    // Discrimination, reasoned from the code and not measured: each unfixed pass sleeps 12 ms in
+    // the hook and then re-nudges at once, so a 1 s window holds about 64 passes (a 15.6 ms
+    // timer tick) to 83 passes (an exact 12 ms): at least 6 times the bound of 10.
+    CHECK(after - before <= kQuietWindowSlackPasses);
 
     slow.store(false, std::memory_order_relaxed);
     for (const auto& id : subs)
