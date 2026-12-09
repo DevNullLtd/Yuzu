@@ -1578,13 +1578,22 @@ endif
 # tag and run here alone, the same pattern as the component_inventory entry above. Windows only: the
 # cases do not exist elsewhere (the Registry mechanism is Windows-only). No --allow-running-no-tests,
 # so a renamed tag fails loudly.
+#
+# Measured: about 5 s for all three cases together on one Windows rig (author-reported, 3 of 3 runs).
+# timeout is 30 s, about six times that and deliberately not tighter: on a slow shared runner the
+# cases' own CHECKs (the quiet-window pass counts) should be what fails, not the timeout.
+# is_parallel is false because each case counts sweeper passes over quiet windows of a second, and
+# sibling entries that churn registry keys under HKCU\Software\Yuzu could wake the sweeper during
+# them; the entry therefore never overlaps another test, as 'agent tsan-heavy checkpoints' does on
+# Windows (the comment above it gives the contention reasoning).
 if host_machine.system() == 'windows'
   test(
     'agent spark registry sweeper scale (#10013)',
     agent_test_exe,
     args: ['[10013]', '--durations=yes'],
     suite: 'agent',
-    timeout: 120,
+    timeout: 30,
+    is_parallel: false,
     depends: agent_shard_deps,
   )
 endif

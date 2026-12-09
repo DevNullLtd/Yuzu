@@ -37585,16 +37585,20 @@ TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this p
 // Before the fix a pass that stopped at kSweepMaxItems (256) watches re-nudged itself whether or
 // not any watch was due, so with 257 or more watches the sweeper never slept (about 56,000 passes
 // a second on an idle agent). The fix: one wake earns one rotation (every watch present is
-// processed once), then the sweeper sleeps on next_wake_locked(); a pass that made no progress
-// does not continue.
+// visited at least once per wake; the pass loop wraps, so above 256 watches a watch can be
+// visited twice in one wake), then the sweeper sleeps on next_wake_locked(); a pass that made no
+// progress does not continue.
 //
 // These cases are hidden (`[.]`) and run only through the dedicated Windows-only entry
 // 'agent spark registry sweeper scale (#10013)' in tests/meson.build, selected by [10013]: arming
 // 257 real keys costs seconds, and the agent shards B and D have almost no headroom.
 //
-// NOT COMPILED OR RUN where this change was authored: spark_registry.cpp and these cases are
-// Windows-only and the author's host was Linux. Every Win32 and test-seam call below copies a
-// shape already used in this file (ScratchRegKey, RF-9's passes counter and stable_for).
+// Status (author-reported, one Windows rig, 2026-12-09): the cases were built under MSVC and run
+// against the fixed Registry mechanism, and all three passed in 3 of 3 runs (about 1.6 s each and
+// about 5 s together). That run predates the RAII change to ScratchRegTree and the zero-progress
+// guard below, which were authored on Linux and are NOT compiled or run. The fails-on-unfixed
+// property was never run: the unfixed library would not load against the test executable on the
+// rig (0xC0000139), so it is reasoned from the code, not measured.
 //
 // Why each fails on the unfixed code (reasoned, not run): the unfixed sweeper re-nudges on every
 // pass that reaches the 256-item cap, so at N=257 the pass counter never stops moving and the
@@ -37604,30 +37608,31 @@ TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this p
 // The N=256 case is a CONTROL: it passes on the unfixed code, because the cap is never reached.
 namespace {
 
-/// A scratch parent key with zero-padded children `k000`, `k001`, ... under HKCU. The name salt is
-/// ScratchRegKey's (pid plus a process salt). Declare it BEFORE the engine so a fatal REQUIRE
-/// destroys the engine (joining its threads) before the keys go away. The destructor deletes the
-/// whole subtree: ScratchRegKey's own destructor deletes the parent by name and fails on a key that
-/// still has children.
+/// A scratch parent key with zero-padded children `k0000`, `k0001`, ... under HKCU. The name salt
+/// is ScratchRegKey's (pid plus a process salt). Declare it BEFORE the engine so a fatal REQUIRE
+/// destroys the engine (joining its threads) before the keys go away. Every key has an RAII
+/// owner: each child is an OwnedRegKey (closes its handle, then deletes the key by name), and the
+/// owners are declared AFTER `base`, so they are destroyed first and the parent is deleted
+/// (ScratchRegKey's destructor, by name) only once it has no children. There is no explicit
+/// destructor and no manual close. Both vectors are reserved before the first key is created, and
+/// each owner is recorded in `children` (the one step that can allocate) before it is moved into
+/// the reserved `owners`, so nothing throws between a create and its owner.
 struct ScratchRegTree {
     ScratchRegKey base;
+    std::vector<std::unique_ptr<OwnedRegKey>> owners; ///< declared after `base`: destroyed first
     std::vector<std::string> children; ///< full subkey paths under HKCU, in map (lexical) order
     ScratchRegTree(const char* tag, std::size_t n) : base(tag) {
+        owners.reserve(n);
+        children.reserve(n);
         for (std::size_t i = 0; i < n; ++i) {
             std::string idx = std::to_string(i);
             idx.insert(0, idx.size() < 4 ? 4 - idx.size() : 0, '0');
-            std::string sub = base.sub + "\\k" + idx;
-            HKEY h = nullptr;
-            if (::RegCreateKeyExA(HKEY_CURRENT_USER, sub.c_str(), 0, nullptr, 0, KEY_SET_VALUE,
-                                  nullptr, &h, nullptr) != ERROR_SUCCESS)
+            auto key = std::make_unique<OwnedRegKey>(base.sub + "\\k" + idx, KEY_SET_VALUE);
+            if (key->h == nullptr)
                 break; // children.size() != n: the case REQUIREs the count
-            ::RegCloseKey(h);
-            children.push_back(std::move(sub));
+            children.push_back(key->sub);
+            owners.push_back(std::move(key)); // within the reserved capacity: cannot throw
         }
-    }
-    ~ScratchRegTree() {
-        base.close();
-        ::RegDeleteTreeA(HKEY_CURRENT_USER, base.sub.c_str());
     }
     ScratchRegTree(const ScratchRegTree&) = delete;
     ScratchRegTree& operator=(const ScratchRegTree&) = delete;
@@ -37691,13 +37696,13 @@ void require_idle_sweeper_sleeps(const char* tag, std::size_t n) {
 
 } // namespace
 
-TEST_CASE("Registry sweeper (real mechanism): 257 idle watches let the sweeper sleep, it does "
+TEST_CASE("Registry sweeper (real mechanism): 257 idle watches let the sweeper sleep and it does "
           "not spin on the item cap (#10013)",
           "[spark][mechanism][windows][.][10013]") {
     require_idle_sweeper_sleeps("s10013_257", 257);
 }
 
-TEST_CASE("Registry sweeper (real mechanism): CONTROL, 256 idle watches stay quiet as before "
+TEST_CASE("Registry sweeper (real mechanism): CONTROL: 256 idle watches stay quiet as before "
           "(#10013; passes on the unfixed code too)",
           "[spark][mechanism][windows][.][10013]") {
     require_idle_sweeper_sleeps("s10013_256", 256);
@@ -37758,6 +37763,7 @@ TEST_CASE("Registry sweeper (real mechanism): a pass that spends its 5 ms budget
     // still run for a nudge already in flight; then the sweeper must sleep (fixed) rather than
     // repeat about 80 times a second (unfixed: zero progress still set nudged_).
     slow.store(true, std::memory_order_relaxed);
+    const auto pre = passes.load(std::memory_order_relaxed);
     {
         // Wake the sweeper once so a slow pass actually runs; the control call nudges it. The
         // re-applied hook is the same one (a control call replaces every hook).
@@ -37769,6 +37775,9 @@ TEST_CASE("Registry sweeper (real mechanism): a pass that spends its 5 ms budget
         };
         REQUIRE(set_registry_test_controls_for_test(*raw, std::move(ctl)));
     }
+    // The slow pass must have run: without this, a dropped nudge in the control call would leave
+    // the counter flat and the quiet-window checks below would pass without exercising anything.
+    REQUIRE(eventually([&] { return passes.load(std::memory_order_relaxed) > pre; }, 5000ms));
     REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 300ms, 5000ms));
     const auto before = passes.load(std::memory_order_relaxed);
     std::this_thread::sleep_for(1000ms);

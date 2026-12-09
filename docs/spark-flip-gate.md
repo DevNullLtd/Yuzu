@@ -1908,7 +1908,7 @@ flip, with a red-first test each:
       relied on the following are owed and unmeasured or unbuilt: the handle, thread and pool cost of many watches at
       depth; the sibling-churn wake rate under a shared writable ancestor; the Security-log events per chain open on an
       audited subtree; the end-to-end latency and the rename-loop throughput; the sweeper cost at 50, 200 and 500
-      watches; an export of the chain counters (partial, starved, install failed, lines held off), which is #7658;
+      watches (the CPU figure is partly measured, see the #10013 record in section 5); an export of the chain counters (partial, starved, install failed, lines held off), which is #7658;
       the runtime off switch (#7876), since the chain has no switch of its own and interval 0 plus a restart also
       removes the sampled check; the `docs/user-manual/server-admin.md` paragraph for `YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL` (find it by the variable
       name), which PR-B updates: it must carry the chain cost sentence, and its statement that enabling the check re-opens every
@@ -1959,7 +1959,8 @@ flip, with a red-first test each:
       have no bound in this tree: the Security-log events per chain open and per event verification (no bound recorded: owner decision);
       the end-to-end latency and the rename-loop throughput (no bound recorded: owner decision; the throughput is recorded and never
       enforced); the `stop()` duration at scale (#9603 probe UP-13; no bound recorded: owner decision); the sweeper cost at 50, 200 and 500 watches (the delivery plan's acceptance as #9603 quotes it: CPU below 1 percent of one
-      core at 500 idle watches, `mu_` held below 5 ms per pass at p99); and the lane-pinned scenario, a verification lane full of chain
+      core at 500 idle watches, `mu_` held below 5 ms per pass at p99; the CPU figure was measured at 200, 257, 300 and 500 watches on one rig
+      for the #10013 fix, author-reported, see that record in section 5; 50 watches and the `mu_` hold per pass are not measured); and the lane-pinned scenario, a verification lane full of chain
       verifications with the sweeper waking at 20 Hz (#9651, outcome 3: no bound recorded: owner decision). (j) Residuals (1) to (5) of the
       register below are carried while dormant on the author's judgment alone: each must be fixed, or accepted by the owner on record,
       before PR-B. (k) Two further trackers: #9023 (applying the held R2 closure edits to this document; acceptance criterion 5 of #9604, which blocks
@@ -2224,7 +2225,7 @@ flip, with a red-first test each:
     ordinary re-arm (a commit with the confirming read, no duplicate). Fire-rate worst case (DERIVED from the code, not
     measured): with the check on, the confirming open runs on every fire-driven re-arm, so the audit cost on a key that
     fires scales with how often the key fires, not with the interval; no rate bound is enforced on re-arms,
-    commits or confirming opens (the sweeper resumes without sleeping and the admission backoff applies only to a
+    commits or confirming opens (the sweeper resumes without sleeping within a wake's rotation, #10013, and the admission backoff applies only to a
     refused launch or an unconfirmed commit, never to an accepted one), so the rate is a throughput limited by the time one establishment takes, not a bound, and no measurement of it exists yet;
     an earlier derivation of about 20 commits a second per watch from the 50 ms sweep cadence is withdrawn. Each commit
     still costs one by-path open and one for the confirming read (each is one event with Registry auditing alone, four
@@ -4735,7 +4736,7 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
 
 **#10013** (Registry sweeper never sleeps above 256 watches; found by the #9603 Registry-half measurement)
 - Detection signal: none dedicated. With 257 or more armed Registry watches the sweeper thread ran about 56,000
-  passes a second, about 99.6 percent of one core, on an otherwise idle agent (author-reported, one Windows box,
+  passes a second, about 99.6 percent of one core, on an otherwise idle agent (author-reported, one Windows rig,
   build `b6c1622572`, N=500 idle at both the 5 s and 60 s verification intervals; the bisect put the edge between
   256 watches, normal, and 257, spinning). The sweeper's CPU is not exported on the heartbeat (#7658), so the only
   signal was the process CPU of the agent.
@@ -4746,27 +4747,51 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
 - **CONFIRMED and FIXED in this change (option B, ruled by Dave).** Cause: `sweep_locked()` stopped a pass
   after `kSweepMaxItems` (256) watches and set `nudged_` unconditionally, so the sweeper's next wait returned at once
   whether or not any watch was due. Fix: one wake earns one rotation. A truncated pass that made progress re-nudges
-  only while the watches processed since the wake's first pass are fewer than the watches present; any other wake
+  only while the watch visits counted since the wake's first pass are fewer than the watches present; any other wake
   starts a new rotation, and a pass that processed no watch (its 5 ms budget was spent before the first visit) does
-  not re-nudge. Above 256 watches the sweeper therefore behaves as at 256 or fewer, in `ceil(N/256)` back-to-back
-  passes per wake, then sleeps on `next_wake_locked()`. The harvest and re-arm pacing of a watch on the far side of
-  the cap is unchanged from the 256-watch case, so the D12 row in `docs/spark-legacy-delta-registry.md` and the
-  re-arm rate sentence in section 3a stay true. Alternative considered and not taken: deleting the nudge, which
-  measured 0.58 percent (5 s) and 0.06 percent (60 s) of a core at N=500 idle, 1.21 percent at N=500, 5 s, 10 changes
-  a second, and 0.26 percent at N=257, but lets a finished probe or an owed fault edge on an unvisited watch wait up
-  to `ceil(N/256)` sweep cadences.
-- Measurement status: **option B is NOT measured on a rig.** The #9603 acceptance (under 1 percent of one core at 500
-  idle watches at both intervals, `mu_` held under 5 ms per pass at p99) is not claimed met by this fix. It is
-  checked by re-running the #9603 Registry-half matrix on the fixed build; until then the bar stays open. The new
-  cases (`[10013]`, `agent spark registry sweeper scale (#10013)`) were not run on Windows when written.
+  not re-nudge. Above 256 watches every watch is therefore visited at least once per wake, in at least `ceil(N/256)`
+  back-to-back passes, and the sweeper then sleeps on `next_wake_locked()`. The pass loop wraps and the counter
+  counts visits, not distinct watches, so a watch can be visited twice in one wake (at N=300 the second pass runs
+  256 visits, 212 of them repeats). Below the cap each wake visits each watch once, so the per-watch visit rate above
+  256 watches is not identical to the 256-watch case. No rate bound exists in either case (D12 row in
+  `docs/spark-legacy-delta-registry.md`; the re-arm rate sentence in section 3a, which says the rate is a throughput
+  limited by one establishment); that both stay true here is an argument from the 256-watch case plus the rig CPU
+  and verification figures below, not a test (accepted gap (a)). Alternative considered and not taken: deleting the
+  nudge, which measured 0.58 percent (5 s) and 0.06 percent (60 s) of a core at N=500 idle, 1.21 percent at N=500, 5 s,
+  10 changes a second, and 0.26 percent at N=257 (author-reported, same rig and build as below), but lets a finished
+  probe or an owed fault edge on an unvisited watch wait up to `ceil(N/256)` sweep cadences.
+- Measurement status (author-reported, one Windows rig, `weecolin`; the library was built at `b6c1622572` with only
+  the `spark_registry.cpp` hunk of this change applied; the evidence files are local to the author, not committed).
+  Sweeper-thread CPU, percent of one core, mean of 3 runs of 120 s each:
+  N=500, 5 s verification interval, idle: 0.60 (range 0.58 to 0.63; unpatched 99.6);
+  N=500, 60 s, idle: 0.06 (unpatched 99.6);
+  N=200, 5 s, idle: 0.167 (a same-build unpatched control 0.178, an earlier unpatched run 0.175), so N at or below
+  256 is unchanged;
+  N=300, 5 s, idle: 0.37; N=257, 5 s, idle: 0.29;
+  N=500, 5 s, 10 changes a second: 1.44 (range 1.38 to 1.52), the only cell over the 1 percent bar. The owner ruled
+  it not a blocker; it is tracked in #9651.
+  Zero lost verifications in every cell. Per-pass CPU p99 was at most 0.51 ms in every cell; the `mu_` hold per pass
+  was not measured as such, so the "`mu_` held below 5 ms at p99" clause of the #9603 acceptance is not claimed met.
+  Two 600 s cells (N=200 and N=500) are single runs. Under 1 percent of a core at 500 idle watches at both
+  intervals is met on this evidence. The three new cases (`[10013]`, `agent spark registry sweeper scale (#10013)`)
+  passed in 3 of 3 runs on the same rig, about 1.6 s each and about 5 s together. That run predates the RAII change
+  to the test's scratch-key owner and the zero-progress guard added in the governance round (authored on Linux,
+  not compiled or run).
+- Accepted gaps, recorded and not fixed here:
+  (a) No test proves that a watch beyond position 256 is still served, or measures its harvest latency (the plan's
+  tests 2 and 3; the owner ruled to skip them, and they pass on the unfixed code as well). The pacing claim above is
+  therefore backed only by the 256-watch equivalence argument and the rig CPU and verification figures.
+  (b) The "fails on unfixed code" property of the 257-watch case and the zero-progress case is reasoned from the
+  code, not run: the unpatched library would not load against the test executable on the rig (0xC0000139).
+  (c) The two residual spins named below are not yet filed as issues.
 - Residuals, not fixed here: a pass whose budget is spent before its first visit while a watch is due still retries
   at once (a spin with starvation while the cause lasts, N-independent); a Pending watch with no call past its
   health grace keeps the wake in the past (whether a durable instance is reachable is not established); the
-  verification start-up ramp (#8847); the Deferred wake rate and the churn cell over 1 percent (#9651). The first two
-  are not yet filed as issues.
+  verification start-up ramp (#8847); the Deferred wake rate and the churn cell over 1 percent (#9651).
 - Owner: Dave (repository owner), who ruled option B; no independent adjudicator reviewed the ruling.
 - Milestone: #10013; the measurement belongs to #9603.
-- Revisit trigger: the #9603 Registry-half re-run on the fixed build, and before any `prefer_spark` flip.
+- Revisit trigger: before any `prefer_spark` flip (the #9603 Registry-half re-run on the fixed build is done, see
+  the measurement status above).
 
 ## 6. `--spark-disable` rollback drill procedure
 

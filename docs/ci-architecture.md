@@ -5418,10 +5418,14 @@ sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`
 is unsharded and unchanged. `component_inventory windows host walk` (Windows only, suite `agent`,
 300 s) is a separate entry too: it runs the one hidden `[.][component_inventory_host_walk]` case, which
 walks the host's real Program Files three times (`scan`, `native` and `sweep`, 45 s each at most) and has no room in a shard.
-`agent spark registry sweeper scale (#10013)` (Windows only, suite `agent`, 120 s) is a separate entry too: it runs the
-three hidden `[10013]` Registry sweeper cases (257 and 256 idle watches, and the zero-progress pass), which arm
-real registry keys and have no room in a shard. Its standalone time is not yet measured, so the 120 s timeout is
-a placeholder until the first Windows run sets the figure.
+`agent spark registry sweeper scale (#10013)` (Windows only, suite `agent`, 30 s, `is_parallel: false`) is a separate
+entry too: it runs the three hidden `[10013]` Registry sweeper cases (257 and 256 idle watches, and the zero-progress
+pass), which arm real registry keys. The `[.]` tag hides them from every shard, and agent shards B and D have little
+headroom for the seconds they cost, so they run here alone (the same reasoning as the comment above the entry in
+`tests/meson.build`). The three cases took about 5 s together on one Windows rig (author-reported, 3 of 3 runs), so
+the 30 s timeout is about six times the measurement: a slow shared runner then shows as a failed check, not a timeout.
+`is_parallel: false` keeps the sibling entries' Registry key churn under `HKCU\Software\Yuzu` from waking the
+sweeper during the cases' quiet windows.
 
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
