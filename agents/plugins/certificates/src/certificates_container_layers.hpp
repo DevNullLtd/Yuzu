@@ -36,9 +36,10 @@
 // Files inside a layer are image content with any owner and are the scan's concern, not this header's.
 //
 // WORK BOUNDS. Every boundary call is counted and every metadata byte is summed per store: at most kMaxStoreMetaCalls
-// calls and kMaxStoreMetaBytes bytes, each checked before the call it bounds. A read is made only while the store has
-// room for the boundary's largest file (kMaxReadBytes), so the bytes delivered never pass the bound; a file longer
-// than that cap is dropped unread. Every listing is asked for kListCap names; a cut listing is a gap. At most
+// calls and kMaxStoreMetaBytes bytes, each checked before the call it bounds. A read is asked for at most
+// kMaxReadBytes, the boundary's largest file, or for the room the store has left under kMaxStoreMetaBytes when that is
+// less, so the bytes delivered never pass the bound; a file longer than its cap is dropped unread and charged that cap.
+// Every listing is asked for kListCap names; a cut listing is a gap. At most
 // kMaxLayersPerStore roots are kept, the lowest keys of what the bounds let the walk collect. Reaching a bound keeps
 // the roots resolved from complete metadata. `stop` is asked before every call; a true answer ends the resolve with
 // `interrupted` and no root, because a cut resolve is retried whole and never used in part.
@@ -80,9 +81,10 @@ inline constexpr std::size_t kMaxNameBytes = 256;
 enum class ReadState { ok, absent, permission_denied, failed };
 
 /// A whole small regular file. `owner` and `links` are the stamp of the read that delivered `bytes`; an unknown value
-/// is nullopt.
+/// is nullopt. `over`: the file is longer than the cap it was asked for, and no byte of it is delivered.
 struct ReadSmall {
     ReadState state{ReadState::failed};
+    bool over{};
     std::string bytes;
     std::optional<std::uint64_t> owner;
     std::optional<std::uint64_t> links;
@@ -97,9 +99,10 @@ struct ListDir {
     bool truncated{};
 };
 
-/// The boundary. `stop` is asked before every call to the other two; true ends the resolve.
+/// The boundary. `stop` is asked before every call to the other two; true ends the resolve. `read_small` delivers a
+/// file of at most `cap` bytes; a longer one is `over`.
 struct StoreFs {
-    std::function<ReadSmall(std::string_view path)> read_small;
+    std::function<ReadSmall(std::string_view path, std::size_t cap)> read_small;
     std::function<ListDir(std::string_view path, std::size_t cap)> list_dir;
     std::function<bool()> stop;
 };
@@ -353,17 +356,16 @@ private:
     }
 
     /// Asked before every call to the boundary; false ends the walk. `stop` is true (the action's stop or the
-    /// resolve's time budget): the answer is the interrupted one. Or the store has used its calls, or has no room for
-    /// the `room` bytes the call may deliver: the roots resolved from complete metadata are kept and the store is
-    /// partial (walk_budget).
-    [[nodiscard]] bool admit(std::size_t room = 0) {
+    /// resolve's time budget): the answer is the interrupted one. Or the store has used its calls: the roots resolved
+    /// from complete metadata are kept and the store is partial (walk_budget).
+    [[nodiscard]] bool admit() {
         if (interrupted_ || spent_)
             return false;
         if (fs_.stop && fs_.stop()) {
             interrupted_ = true;
             return false;
         }
-        if (calls_ >= kMaxStoreMetaCalls || bytes_ + room > kMaxStoreMetaBytes) {
+        if (calls_ >= kMaxStoreMetaCalls) {
             note("walk_budget");
             spent_ = true;
             return false;
@@ -389,20 +391,29 @@ private:
 
     /// Reads one file and hands its bytes to `use`; the buffer is wiped when this returns. A missing file is a
     /// gap unless `absent_ok`. A file that is not root-owned or does not have exactly one link is not parsed. The
-    /// read is made only while the store has room for a file of the boundary's cap (kMaxReadBytes).
+    /// read is asked for kMaxReadBytes, or for the room the store has left when that is less; a file longer than that
+    /// is dropped unread (walk_budget) and charged the cap, so the store's bytes never pass kMaxStoreMetaBytes.
     template <class F>
     Got with_file(std::string_view rel, bool absent_ok, F&& use) {
-        if (!admit(kMaxReadBytes))
+        if (bytes_ >= kMaxStoreMetaBytes) { // no room for a byte more: no call is made
+            note("walk_budget");
+            spent_ = true;
             return Got::unusable;
-        ReadSmall rs = fs_.read_small(path_of(rel));
+        }
+        if (!admit())
+            return Got::unusable;
+        const std::size_t cap = (std::min)(kMaxReadBytes, kMaxStoreMetaBytes - bytes_);
+        ReadSmall rs = fs_.read_small(path_of(rel), cap);
         const cd::WipeOnExit wipe{rs.bytes};
         switch (rs.state) {
         case ReadState::ok:
-            bytes_ += rs.bytes.size();
-            if (rs.bytes.size() > kMaxReadBytes) { // a boundary past its own cap: the file is dropped unread
+            if (rs.over || rs.bytes.size() > cap) { // longer than its cap (or a boundary past it): dropped unread
+                bytes_ += cap;
                 note("walk_budget");
+                spent_ = spent_ || bytes_ >= kMaxStoreMetaBytes; // the cap was the room left: no more is read
                 return Got::unusable;
             }
+            bytes_ += rs.bytes.size();
             if (!root_owned(rs.owner) || !single_link(rs.links)) {
                 note("owner_or_link_refused");
                 return Got::unusable;

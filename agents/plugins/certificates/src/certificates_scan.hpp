@@ -1095,14 +1095,15 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
 /// The boundary of resolve_layers over the leg: every byte comes from the leg's bounded content read and every listing
 /// from its listing, and the owner and link count handed back are those of the read or listing that delivered the data,
 /// never of a separate lookup by path. `stop` is asked before every call by the header and between the chunks of a read.
+/// A read of `cap` bytes asks for one more: a file longer than its cap is delivered as `over` with no byte of it.
 [[nodiscard]] inline layers::StoreFs layer_store_fs(const cd::FileLeg& leg, std::function<bool()> stop) {
     layers::StoreFs fs;
     fs.stop = stop;
-    fs.read_small = [leg, stop = std::move(stop)](std::string_view path) {
+    fs.read_small = [leg, stop = std::move(stop)](std::string_view path, std::size_t cap) {
         layers::ReadSmall out;
         const std::string file(path);
         cd::rd::ReadBudget budget;
-        budget.max_bytes = layers::kMaxReadBytes + 1; // one byte past the cap says the file is over it
+        budget.max_bytes = cap + 1; // one byte past the cap says the file is over it
         budget.chunk_bytes = cd::kFileChunkBytes;
         budget.deadline = leg.now() + cd::kFileReadDeadline;
         cd::rd::ReadResult read = cd::rd::read_bounded(
@@ -1112,6 +1113,10 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
         case cd::rd::ReadStop::complete:
         case cd::rd::ReadStop::budget_bytes:
             out.state = layers::ReadState::ok;
+            if (read.bytes.size() > cap) { // over: the bytes stay in `read`, which the guard wipes
+                out.over = true;
+                break;
+            }
             out.bytes = std::move(read.bytes);
             if (read.stamp) {
                 out.owner = read.stamp->owner;

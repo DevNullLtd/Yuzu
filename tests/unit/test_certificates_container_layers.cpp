@@ -81,8 +81,10 @@ struct FakeFs {
     std::map<std::string, std::optional<std::uint64_t>> owner_of; ///< the owner a path reports (default 0)
     std::map<std::string, std::optional<std::uint64_t>> links_of; ///< the link count a file reports (default 1)
     std::vector<std::string> reads;
+    std::vector<std::size_t> read_caps; ///< the cap each read was asked with
     std::vector<std::string> lists;
     std::vector<std::size_t> caps; ///< the cap each listing was asked with
+    bool ignore_read_cap{};        ///< a boundary that hands back a file whole, whatever cap it was asked with
     std::size_t delivered{};       ///< the bytes the reads handed back, summed
     std::size_t stops{};       ///< how many times `stop` was asked
     std::size_t stop_before{}; ///< n > 0: `stop` is true when it is asked before call n (n - 1 calls were made)
@@ -102,9 +104,10 @@ struct FakeFs {
 
     cl::StoreFs fs() {
         cl::StoreFs out;
-        out.read_small = [this](std::string_view p) {
+        out.read_small = [this](std::string_view p, std::size_t cap) {
             const std::string path{p};
             reads.push_back(path);
+            read_caps.push_back(cap);
             if (throw_on_read)
                 throw std::runtime_error("boundary failure");
             cl::ReadSmall r;
@@ -120,6 +123,10 @@ struct FakeFs {
                 return r;
             }
             r.state = cl::ReadState::ok;
+            if (it->second.size() > cap && !ignore_read_cap) { // longer than its cap: no byte of it is delivered
+                r.over = true;
+                return r;
+            }
             r.bytes = it->second;
             delivered += r.bytes.size();
             return r;
@@ -630,12 +637,13 @@ std::string padded_config(std::size_t size) {
 
 } // namespace
 
-TEST_CASE("metadata bytes never pass 64 MiB: a read that could is not made [bound]",
+TEST_CASE("metadata bytes never pass 64 MiB: a read is capped at the room the store has left [bound]",
           "[certificates][container_layers]") {
     static_assert(cl::kMaxStoreMetaBytes == 64u * 1024 * 1024);
     static_assert(cl::kMaxReadBytes == 16u * 1024 * 1024);
-    // four image configurations of the boundary's 16 MiB cap: three are read (48 MiB and the repositories file), and
-    // before the fourth the store has no room for a file of that size, so the read is not made
+    // four image configurations of the boundary's 16 MiB cap: three are read (48 MiB and the repositories file); the
+    // fourth is asked for the room that is left, which is less than 16 MiB, so it is over its cap, is dropped unread and
+    // is charged that cap, which leaves the store no room: nothing is read after it
     FakeFs f = docker_calls(4, 0);
     const std::string base = std::string{kDocker} + "/image/overlay2";
     for (unsigned i = 0; i < 4; ++i)
@@ -644,12 +652,52 @@ TEST_CASE("metadata bytes never pass 64 MiB: a read that could is not made [boun
     CHECK(out.state == "partial");
     CHECK(out.reason == "walk_budget");
     CHECK(out.more.empty());
-    CHECK(f.reads.size() == 4); // repositories.json and three configurations
+    CHECK(f.reads.size() == 5); // repositories.json, three configurations and the fourth, which is over the room left
     CHECK(f.lists.size() == 4); // root, layer directory, image database, configuration directory
+    REQUIRE(f.read_caps.size() == 5);
+    CHECK(f.read_caps[1] == cl::kMaxReadBytes);
+    CHECK(f.read_caps[4] < cl::kMaxReadBytes); // what was left under the bound
     CHECK(f.delivered <= cl::kMaxStoreMetaBytes);
     CHECK(out.roots.empty());
     for (const auto& p : f.reads)
-        CHECK(p.find("layerdb") == std::string::npos); // nothing after the read that was refused
+        CHECK(p.find("layerdb") == std::string::npos); // nothing after the read that spent the store's bytes
+}
+
+TEST_CASE("a store of small files is read up to 64 MiB, not 48 MiB [bound]", "[certificates][container_layers]") {
+    // five image configurations of 12 MiB are 60 MiB with the repositories file: each is asked for 16 MiB or for what is
+    // left, and all five fit, so the store is complete; a sixth does not fit in the room that is left
+    FakeFs f = docker_calls(5, 0);
+    const std::string base = std::string{kDocker} + "/image/overlay2";
+    const std::size_t twelve_mib = std::size_t{12} << 20;
+    for (unsigned i = 0; i < 5; ++i)
+        f.file(base + "/imagedb/content/sha256/" + hex64(0x50000 + i), padded_config(twelve_mib));
+    const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(out.state == "complete");
+    CHECK(f.reads.size() == 6); // repositories.json and the five configurations
+    CHECK(f.delivered > std::size_t{48} << 20);
+    CHECK(f.delivered <= cl::kMaxStoreMetaBytes);
+    REQUIRE(f.read_caps.size() == 6);
+    CHECK(f.read_caps[5] < cl::kMaxReadBytes); // the fifth was asked for what was left: 64 MiB less the 48 MiB read before it
+
+    FakeFs six = docker_calls(6, 0);
+    for (unsigned i = 0; i < 6; ++i)
+        six.file(base + "/imagedb/content/sha256/" + hex64(0x50000 + i), padded_config(twelve_mib));
+    const auto cut = cl::resolve_layers(six.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(cut.state == "partial");
+    CHECK(cut.reason == "walk_budget");
+    CHECK(six.delivered <= cl::kMaxStoreMetaBytes);
+}
+
+TEST_CASE("a boundary that hands back a file past the cap it was asked for has it dropped unread [bound]",
+          "[certificates][container_layers]") {
+    FakeFs f = docker_fixture();
+    f.ignore_read_cap = true;
+    f.file(std::string{kDocker} + "/image/overlay2/imagedb/content/sha256/" + kImgA, padded_config(cl::kMaxReadBytes + 1));
+    const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+    CHECK(out.state == "partial");
+    CHECK(out.reason == "walk_budget");
+    CHECK(by_layer(out, kDiffA) == nullptr);
+    CHECK(by_layer(out, kDiffB) != nullptr);
 }
 
 TEST_CASE("a file longer than the boundary's cap is dropped unread [bound]", "[certificates][container_layers]") {
