@@ -662,6 +662,7 @@ agent_test_exe = executable(
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_account_sid.cpp',            # agent-core bounded account-name to SID lookup (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_session_task.cpp',           # agent-core bounded Task Scheduler calls for the session helper (injected runner on every OS; one real-API case on a task nobody registered)
+    'unit/test_mac_gui_sessions.cpp',           # agent-core bounded macOS graphical-session read for the session bridge (injected reader on every OS; the real read answers Rejected off macOS)
     'unit/test_win_share_enum.cpp',             # agent-core bounded share enumeration
     'unit/test_win_ntfs_enum.cpp',              # agent-core bounded NTFS enumeration (injected readers and the names loop on every OS; real-API cases on Windows)
     'unit/test_ntfs_usn_parsers.cpp',           # NTFS USN record and hard-link decoders, volume-name grammar (agents/shared/ntfs_usn_parsers.hpp, [ntfs_usn], portable)

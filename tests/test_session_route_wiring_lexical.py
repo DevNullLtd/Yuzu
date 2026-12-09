@@ -20,8 +20,11 @@ collapsed, so wrapping and comment text can neither satisfy nor break a check):
     stop), and there are exactly two such loops: a third is a new shutdown path that needs a stop;
   * the Task Scheduler's RunEx appears only in win_session_task.cpp, and LookupAccountName only in
     win_account_sid.cpp and process_enum.cpp (each on its own bounded driver, ADR-3008);
-  * no session_* or win_* file in agents/core/src calls bounded_call directly (they go through
-    the shared bounded driver);
+  * no session_*, win_* or mac_* file in agents/core/src calls bounded_call directly (they go
+    through the shared bounded driver);
+  * the macOS helper's launchctl start, kick_session_helper, is spelled only in
+    mac_session_trigger.{hpp,cpp} and its one caller, session_bridge_mac.mm, and the launchctl verb
+    `kickstart` only in session_bridge_mac_rules.hpp (the command line it builds);
   * GetNamedPipeClientProcessId appears nowhere under agents/ (R4: the pipe client is identified
     by its session id and the pipe's access list, never by a process id, which can be reused).
 
@@ -50,6 +53,10 @@ SESSION_HELPER_CPP = f"{CORE_SRC}/session_helper.cpp"
 WIN_SESSION_TASK_CPP = f"{CORE_SRC}/win_session_task.cpp"
 WIN_ACCOUNT_SID_CPP = f"{CORE_SRC}/win_account_sid.cpp"
 PROCESS_ENUM_CPP = f"{CORE_SRC}/process_enum.cpp"
+MAC_TRIGGER_CPP = f"{CORE_SRC}/mac_session_trigger.cpp"
+MAC_TRIGGER_HPP = f"{CORE_SRC}/mac_session_trigger.hpp"
+MAC_BACKEND_MM = f"{CORE_SRC}/session_bridge_mac.mm"
+MAC_RULES_HPP = f"{CORE_SRC}/session_bridge_mac_rules.hpp"
 PIPE_PID = "GetNamedPipeClientProcessId"
 HINT = (" (this gate pins the user-session bridge's single route and bounded OS calls; if the code "
         "was legitimately restructured, update tests/test_session_route_wiring_lexical.py and "
@@ -70,6 +77,8 @@ _ROUTE_FN = re.compile(r"int route_execute\(")
 _RUNEX = re.compile(_NOT_ID + r"RunEx(?![A-Za-z0-9_])")
 _LOOKUP = re.compile(_NOT_ID + r"LookupAccountName[A-Za-z0-9_]*")
 _BOUNDED_CALL = re.compile(_NOT_ID + r"bounded_call(?:_ex)?(?:<[^>]*>)?\(")
+_KICK = re.compile(_NOT_ID + r"kick_session_helper(?![A-Za-z0-9_])")
+_KICKSTART_WORD = re.compile(_NOT_ID + r"kickstart(?![A-Za-z0-9_])")
 _PIPE_PID = re.compile(_NOT_ID + PIPE_PID + r"(?![A-Za-z0-9_])")
 _SHUTDOWN_LOOP = r"for\(auto&handle:plugins_\)\{if\(handle\.descriptor\(\)->shutdown\)"
 # `(?:(?!X).)*?`: any text up to, but never across, X.
@@ -188,9 +197,20 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
             found.append(("lookup-only", f"{path} spells LookupAccountName; only win_account_sid.cpp "
                           f"and process_enum.cpp may{HINT}"))
         base = path.rsplit("/", 1)[-1]
-        if base.startswith(("session_", "win_")) and _BOUNDED_CALL.search(text):
-            found.append(("no-bounded-call", f"{path} calls bounded_call directly; the session and "
-                          f"win_ files use the shared bounded driver (ADR-3008){HINT}"))
+        if base.startswith(("session_", "win_", "mac_")) and _BOUNDED_CALL.search(text):
+            found.append(("no-bounded-call", f"{path} calls bounded_call directly; the session, "
+                          f"win_ and mac_ files use the shared bounded driver (ADR-3008){HINT}"))
+        if _KICK.search(text) and path not in (MAC_TRIGGER_CPP, MAC_TRIGGER_HPP, MAC_BACKEND_MM):
+            found.append(("kick-only", f"{path} spells kick_session_helper; only mac_session_trigger.* "
+                          f"and session_bridge_mac.mm may{HINT}"))
+        if _KICKSTART_WORD.search(text) and path != MAC_RULES_HPP:
+            found.append(("kick-only", f"{path} spells the launchctl verb kickstart; only "
+                          f"session_bridge_mac_rules.hpp (the command line it builds) may{HINT}"))
+    if not _KICK.search(core.get(MAC_TRIGGER_CPP, "")):
+        found.append(("kick-only", f"{MAC_TRIGGER_CPP} does not spell kick_session_helper: this pin is "
+                      f"stale{HINT}"))
+    if not _KICKSTART_WORD.search(core.get(MAC_RULES_HPP, "")):
+        found.append(("kick-only", f"{MAC_RULES_HPP} does not spell kickstart: this pin is stale{HINT}"))
     if not _RUNEX.search(core.get(WIN_SESSION_TASK_CPP, "")):
         found.append(("runex-only", f"{WIN_SESSION_TASK_CPP} does not spell RunEx: this pin is stale{HINT}"))
     if not _LOOKUP.search(core.get(WIN_ACCOUNT_SID_CPP, "")):
@@ -283,6 +303,23 @@ def selftest() -> int:
            "no-bounded-call: a direct bounded_call_ex in an existing win_ file was NOT detected")
     expect("no-bounded-call" not in ids(mutated(base, f"{CORE_SRC}/passwd_lookup.cpp", lambda t: t + canonical("void b(){bounded_call(1,f);}"))),
            "no-bounded-call: a file outside session_ and win_ must not be flagged")
+
+    expect("no-bounded-call" in ids(mutated(base, f"{CORE_SRC}/mac_gui_sessions.cpp", lambda t: t + canonical("void b(){bounded_call(1,f);}"))),
+           "no-bounded-call: a direct bounded_call in a mac_ file was NOT detected")
+
+    expect("kick-only" in ids(mutated(base, core_other, lambda t: t + canonical("void k(){kick_session_helper(1,d);}"))),
+           "kick-only: kick_session_helper in another file was NOT detected")
+    expect("kick-only" in ids(mutated(base, core_other, lambda t: t + canonical('const char*k="kickstart";'))),
+           "kick-only: the launchctl verb in another file was NOT detected")
+    expect("kick-only" in ids(mutated(base, MAC_TRIGGER_CPP, lambda t: t.replace("kick_session_helper", "start_helper"))),
+           "kick-only: kick_session_helper gone from its file (stale pin) was NOT detected")
+    expect("kick-only" in ids(mutated(base, MAC_RULES_HPP, lambda t: t.replace('"kickstart"', '"kick"'))),
+           "kick-only: the verb gone from the rules header (stale pin) was NOT detected")
+    expect("kick-only" not in ids(mutated(base, core_other, lambda t: t + canonical("void k(){kick_session_helper_x(1);}"))),
+           "kick-only: a longer identifier must not count")
+    split_kick = scan_text(core_other, "void k(){kick_session_hel\\\nper(1,d);}")
+    expect(split_kick is not None and "kick-only" in ids(dict(base, **{core_other: base[core_other] + split_kick})),
+           "kick-only: kick_session_helper split by a backslash-newline was NOT detected")
 
     plugin = "agents/plugins/fixture/src/fixture.cpp"
     expect("no-pipe-pid" in ids(dict(base, **{plugin: canonical("void p(){GetNamedPipeClientProcessId(h,&pid);}")})),

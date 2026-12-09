@@ -252,27 +252,29 @@ namespace mac_detail {
 
 } // namespace mac_detail
 
-/// The commands that start the helper for `uid`, in order, through `run` (which owns the time left):
-/// kickstart -k; when the job is not loaded, one bootstrap and then the kickstart again. Nothing is
-/// remembered between calls. Empty result: the job was started. Otherwise the provenance token. A
-/// bootstrap that failed is not the end: the job may be loaded already (another start got there
-/// first), so the kickstart still runs, and the bootstrap's failure is named only when that fails too.
-[[nodiscard]] inline std::string trigger_plan(std::uint32_t uid, const KickRunner& run) {
-    const auto outcome_of = [&run](const std::vector<std::string>& argv) {
+/// The commands that start the helper for `uid`, in order: `kick`, which runs the kickstart; when the
+/// job is not loaded, `bootstrap`, which runs the one bootstrap; and `kick` again. Each runner owns the
+/// time left for its command. Nothing is remembered between calls. Empty result: the job was started.
+/// Otherwise the provenance token. A bootstrap that failed is not the end: the job may be loaded
+/// already (another start got there first), so the kickstart still runs, and the bootstrap's failure
+/// is named only when that fails too.
+[[nodiscard]] inline std::string trigger_plan(std::uint32_t uid, const KickRunner& kick,
+                                              const KickRunner& bootstrap) {
+    const auto outcome_of = [](const KickRunner& run, const std::vector<std::string>& argv) {
         const KickRun r = run(argv);
         return classify_kick(r.termination, r.exit_code);
     };
-    const KickOutcome first = outcome_of(kick_argv(uid));
+    const KickOutcome first = outcome_of(kick, kick_argv(uid));
     if (first == KickOutcome::started)
         return {};
     if (first != KickOutcome::not_loaded)
         return std::string{mac_detail::refused_token(first)};
 
-    const KickOutcome boot = outcome_of(bootstrap_argv(uid));
+    const KickOutcome boot = outcome_of(bootstrap, bootstrap_argv(uid));
     if (boot == KickOutcome::no_gui_domain || boot == KickOutcome::deadline)
         return std::string{mac_detail::refused_token(boot)};
 
-    const KickOutcome second = outcome_of(kick_argv(uid));
+    const KickOutcome second = outcome_of(kick, kick_argv(uid));
     if (second == KickOutcome::started)
         return {};
     if (second == KickOutcome::not_loaded || second == KickOutcome::failed)

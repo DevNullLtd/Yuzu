@@ -102,8 +102,8 @@ TEST_CASE("mac rules: an unknown list is unavailable, never an empty usable one"
         CHECK(r.targets.empty());
     }
     SECTION("an account name that is empty, too long or not printable") {
-        for (const std::string name : {std::string{}, std::string(257, 'a'), std::string{"a\nb"},
-                                       std::string{"a\x01"}}) {
+        for (const auto& name : {std::string{}, std::string(257, 'a'), std::string{"a\nb"},
+                                 std::string{"a\x01"}}) {
             const auto r = resolve_mac_sessions(read_of({session(501, 100015, name)}));
             CHECK(r.state == ListingState::unavailable);
             CHECK(r.targets.empty());
@@ -253,51 +253,51 @@ TEST_CASE("mac rules: classify_kick and trigger_plan", "[session_bridge][mac_rul
 
     SECTION("started at once") {
         Script s{{ok}, {}};
-        CHECK(trigger_plan(501, s.runner()).empty());
+        CHECK(trigger_plan(501, s.runner(), s.runner()).empty());
         REQUIRE(s.seen.size() == 1);
         CHECK(s.seen[0] == kick_argv(501));
     }
     SECTION("not_loaded leads to bootstrap then kickstart, and nothing is remembered") {
         Script s{{not_loaded, ok, ok, ok}, {}};
-        CHECK(trigger_plan(501, s.runner()).empty());
+        CHECK(trigger_plan(501, s.runner(), s.runner()).empty());
         REQUIRE(s.seen.size() == 3);
         CHECK(s.seen[0] == kick_argv(501));
         CHECK(s.seen[1] == bootstrap_argv(501));
         CHECK(s.seen[2] == kick_argv(501));
         // The next start begins again at the kickstart.
-        CHECK(trigger_plan(501, s.runner()).empty());
+        CHECK(trigger_plan(501, s.runner(), s.runner()).empty());
         REQUIRE(s.seen.size() == 4);
         CHECK(s.seen[3] == kick_argv(501));
     }
     SECTION("no gui domain, at either step") {
         Script a{{no_domain}, {}};
-        CHECK(trigger_plan(501, a.runner()) == kMacNoGuiSession);
+        CHECK(trigger_plan(501, a.runner(), a.runner()) == kMacNoGuiSession);
         Script b{{not_loaded, no_domain}, {}};
-        CHECK(trigger_plan(501, b.runner()) == kMacNoGuiSession);
+        CHECK(trigger_plan(501, b.runner(), b.runner()) == kMacNoGuiSession);
         CHECK(b.seen.size() == 2);
     }
     SECTION("the runner's deadline, at any step") {
         Script a{{late}, {}};
-        CHECK(trigger_plan(501, a.runner()) == kMacTriggerDeadline);
+        CHECK(trigger_plan(501, a.runner(), a.runner()) == kMacTriggerDeadline);
         Script b{{not_loaded, late}, {}};
-        CHECK(trigger_plan(501, b.runner()) == kMacTriggerDeadline);
+        CHECK(trigger_plan(501, b.runner(), b.runner()) == kMacTriggerDeadline);
         Script c{{not_loaded, ok, late}, {}};
-        CHECK(trigger_plan(501, c.runner()) == kMacTriggerDeadline);
+        CHECK(trigger_plan(501, c.runner(), c.runner()) == kMacTriggerDeadline);
     }
     SECTION("an unknown exit") {
         Script a{{other}, {}};
-        CHECK(trigger_plan(501, a.runner()) == kMacTriggerFailed);
+        CHECK(trigger_plan(501, a.runner(), a.runner()) == kMacTriggerFailed);
         Script b{{not_loaded, ok, other}, {}};
-        CHECK(trigger_plan(501, b.runner()) == kMacTriggerFailed);
+        CHECK(trigger_plan(501, b.runner(), b.runner()) == kMacTriggerFailed);
         Script c{{not_loaded, ok, not_loaded}, {}};
-        CHECK(trigger_plan(501, c.runner()) == kMacTriggerFailed);
+        CHECK(trigger_plan(501, c.runner(), c.runner()) == kMacTriggerFailed);
     }
     SECTION("a failed bootstrap still gets the kickstart: the job may be loaded already") {
         Script started{{not_loaded, other, ok}, {}};
-        CHECK(trigger_plan(501, started.runner()).empty());
+        CHECK(trigger_plan(501, started.runner(), started.runner()).empty());
         CHECK(started.seen.size() == 3);
         Script still_not{{not_loaded, other, not_loaded}, {}};
-        CHECK(trigger_plan(501, still_not.runner()) == kMacBootstrapFailed);
+        CHECK(trigger_plan(501, still_not.runner(), still_not.runner()) == kMacBootstrapFailed);
     }
 }
 
@@ -321,8 +321,8 @@ TEST_CASE("mac rules: macOS provenance tokens are the closed set", "[session_bri
             for (const auto& c : all) {
                 std::size_t n = 0;
                 const std::array<KickRun, 3> script{a, b, c};
-                const auto token =
-                    trigger_plan(501, [&](const std::vector<std::string>&) { return script[n++ % 3]; });
+                const KickRunner runner = [&](const std::vector<std::string>&) { return script[n++ % 3]; };
+                const auto token = trigger_plan(501, runner, runner);
                 CHECK((token.empty() || is_mac_provenance(token)));
             }
 }
