@@ -1681,7 +1681,11 @@ groups:
             own alerts cover it. A server that is up but hung (a frozen process, a
             stuck database) shows as yuzu_gw_upstream_rpc_errors_total rising with
             code 4 (deadline) while yuzu_gw_upstream_endpoint_connection_up for it
-            is 1. If it is up, read
+            is 1. A half-open endpoint beside a closed one is probed only by proxied
+            traffic, so on a quiet fleet its state can sit at 2 with connection_up 1
+            until a call reaches it. A dead endpoint beside a healthy one is never
+            charged, so its breaker stays closed and only connection_up 0 shows it. For
+            a server that is reachable but failing, read
             yuzu_gw_upstream_rpc_errors_total by code (16 = the server refuses
             this gateway's certificate, 14 = unavailable, 4 = deadline) and
             yuzu_gw_upstream_tls_handshake_failures_total by kind, and on the
@@ -1694,39 +1698,55 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/gateway.md"
 
       - alert: YuzuGatewayNoUsableUpstream
-        # yuzu_gw_upstream_usable_endpoints is the number of upstream endpoints
-        # this gateway can use now: its breaker is not open and, with more than
-        # one endpoint, one of its connections is up (#5648). 0 is exactly what
-        # makes /readyz answer 503 for the upstream, so this is the gateway-wide
-        # "cannot reach any working server" signal, whatever the cause and
-        # however many endpoints are configured: it covers one dead endpoint
-        # beside one hung one, which neither endpoint's CircuitOpened rule
-        # distinguishes from a pair with one healthy replica. The gauge is
-        # sampled every telemetry_gauge_interval_ms (10 s by default) and starts
-        # at 0 until the first sample, which is why `for: 3m` rather than a
-        # shorter hold. A gateway with no series (down, or a build before #5648)
-        # is YuzuGatewayDown's.
+        # No upstream endpoint of this gateway is BOTH closed AND connected: every
+        # endpoint's breaker is open or half_open, or the closed ones have no
+        # connection up (#5648). Built from yuzu_gw_upstream_endpoint_state (0 =
+        # closed, set on every transition) and yuzu_gw_upstream_endpoint_connection_up
+        # (sampled every telemetry_gauge_interval_ms, 10 s by default). It is NOT built
+        # from yuzu_gw_upstream_usable_endpoints, deliberately: that gauge is what
+        # /readyz calls usable, which counts a half_open endpoint (it is about to be
+        # probed), so a hung pair cycling open (10-30 s) and half_open (one RPC timeout)
+        # reads 1 for part of every cycle and would reset this rule's 3-minute hold
+        # for ever; and a half_open endpoint nothing probes (a quiet fleet) stays
+        # half_open and reads usable for ever. Here a half_open endpoint is not
+        # closed, so those cases fire. The converse is accepted: /readyz can answer
+        # 200 (a half_open endpoint, about to be probed) while this fires, and a
+        # half_open endpoint beside a closed one never fires it.
+        #
+        # With ONE endpoint it fires on the same outage as YuzuGatewayUpstreamCircuitOpened;
+        # route it with an Alertmanager inhibit rule (source YuzuGatewayNoUsableUpstream,
+        # target YuzuGatewayUpstreamCircuitOpened, equal [instance]), see "Per-endpoint
+        # circuit breakers" in docs/user-manual/gateway.md. A gateway with no series
+        # (down) is YuzuGatewayDown's.
         # INITIAL threshold, to be tuned on a real deployment.
         expr: |
-          yuzu_gw_upstream_usable_endpoints == 0
+          sum by (instance) (
+            (yuzu_gw_upstream_endpoint_state == bool 0)
+            * on (instance, endpoint) yuzu_gw_upstream_endpoint_connection_up
+          ) == 0
         for: 3m
         labels:
           severity: critical
         annotations:
           summary: "Gateway {{ $labels.instance }} has no usable upstream server"
           description: >-
-            No upstream endpoint of {{ $labels.instance }} has been usable for 3
-            minutes: every endpoint's circuit breaker is open, or the endpoints
-            that are not open have no connection up. The gateway answers /readyz
-            503, refuses registrations (agents retry on another gateway) and
-            holds stream-status notices. Read yuzu_gw_upstream_endpoint_state and
-            yuzu_gw_upstream_endpoint_connection_up per endpoint, and the
-            per-endpoint detail in the /readyz body (upstream_endpoints), to see
-            which servers are open (state 1) and which are simply not connected.
-            If every gateway reports it, the servers (or their database) are
-            down or hung: their own alerts cover it. If one gateway does, check its
-            network path and certificates first. See "Per-endpoint circuit
-            breakers" in docs/user-manual/gateway.md.
+            For 3 minutes no upstream endpoint of {{ $labels.instance }} has been both
+            closed and connected: every endpoint's circuit breaker is open or half
+            open, or the closed ones have no connection up. With none usable the
+            gateway refuses registrations (agents retry on another gateway) and holds
+            stream-status notices; /readyz answers 503 unless an endpoint is half open
+            (it counts as usable there, about to be probed). Read
+            yuzu_gw_upstream_endpoint_state (1 open, 2 half open) and
+            yuzu_gw_upstream_endpoint_connection_up per endpoint, and the per-endpoint
+            detail in the /readyz body (upstream_endpoints), to see which servers are
+            open and which are simply not connected. If every gateway reports it, the
+            servers (or their database) are down or hung: their own alerts cover it. If
+            one gateway does, check its network path and certificates first. With a
+            single endpoint this fires together with YuzuGatewayUpstreamCircuitOpened
+            (inhibit the latter in Alertmanager, see the manual). A closed endpoint with
+            no connection and no failed calls (an endpoint nothing is sent to because it
+            is down while another is up) is visible only as connection_up 0 beside state
+            0. See "Per-endpoint circuit breakers" in docs/user-manual/gateway.md.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/gateway.md"
 
       # yuzu_gw_upstream_slow is 1 while the gateway's backpressure duty cycle over
