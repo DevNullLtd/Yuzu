@@ -5622,6 +5622,21 @@ test('file mechanism verification stats surface drift gate (#7658)',
   timeout: 30,
 )
 
+# Registry mechanism verification stats surface and fleet export (#7658 PR 3): the same kind of
+# lexical pins for spark_registry.cpp (Windows-only): the stats() fill (seven counts from their own
+# atomics plus the lane read, behind the interval AND the engagement latch, no lock), the latch store
+# (once, in commit_locked after the no-wait return, never reset), the heartbeat emitter (its own
+# contained call after File's, the presence row last, the frozen value domains), the server table,
+# accumulate step and ordered publisher, and the HELP ASCII list. Carries its own in-memory mutation
+# self-tests (about 70, a few seconds in total). No build required. Suite 'docs', for the same reason
+# as the File gate above.
+test('registry mechanism verification export drift gate (#7658)',
+  _python3_test,
+  args: [files('test_spark_registry_export_lexical.py')],
+  suite: 'docs',
+  timeout: 120,
+)
+
 # guardian_backend reader wiring (#2240): lexical pins for what no unit test can see. Every
 # health-store freshness read (sweep, perf/net snapshot, both device accessors) passes the ONE
 # kAgentHealthStaleness constant (the tests only ever use windows of 0 and 300 s); the field is

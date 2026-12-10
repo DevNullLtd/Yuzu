@@ -253,6 +253,9 @@ jobs:
       - name: Spark File verification surface drift gate (#7658)
         run: python3 -I tests/test_spark_file_verify_lexical.py
 
+      - name: Spark Registry verification export drift gate (#7658)
+        run: python3 -I tests/test_spark_registry_export_lexical.py
+
       - name: Spark Guardian fault-counter drift gate (#7658)
         run: python3 -I tests/test_guardian_spark_fault_fleet_tags_lexical.py
 
