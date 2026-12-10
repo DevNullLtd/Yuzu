@@ -783,7 +783,7 @@ record is the same clamp-join over 33 fields, and its first 22 fields equal the 
 
 **Independent optional sections.** The 15 original actions keep abort-on-failure (a failed
 required action skips the cycle). The seven added with v2 (`chassis`, `baseboard`, `swap`,
-`machine_id`, and `disk_actions` `volumes`, `partitions`, `topology`) never abort it on a typed section status; a section action that does not answer on its worker skips the whole cycle (2026-12-08 entry). All ten
+`machine_id`, and `disk_actions` `volumes`, `partitions`, `topology`) never abort it on a typed section status; a section action that does not answer on its worker, or whose answer's provenance ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending`, skips the whole cycle (2026-12-08 and 2026-12-10 entries). All ten
 section-bearing actions, including the three that already existed (`processors`, `memory`,
 `disks`), map to a section status from the ABI4 typed result:
 
