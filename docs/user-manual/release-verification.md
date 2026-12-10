@@ -371,7 +371,9 @@ later attempt ends `tagged`. When no attempt ends `publish: tagged`, the record 
 tag names: an attempt ending `tagging` may have moved it, and so may an attempt whose record was
 never uploaded. Deploy the bundle only if the digest the last command prints is on some attempt's
 `tagging` or `tagged` line (that digest was checked and signed before any tag moved) and passes
-`cosign verify` for the release's tag; otherwise do not deploy it, and ask the project. A re-run
+`cosign verify` for the release's tag; otherwise do not deploy it, and ask the project. A release
+that ships without a verified bundle image says so in its release notes or announcement, and the
+next patch release delivers the bundle. A re-run
 adds new report assets and never replaces a completed one (an upload that was interrupted, which
 GitHub never served, is replaced). The reports are a point-in-time record:
 a vulnerability disclosed after the release is not in them.

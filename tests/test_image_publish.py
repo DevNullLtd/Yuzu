@@ -800,11 +800,12 @@ class CrossAttempt(unittest.TestCase):
                         self.assertEqual(reg["tags"][tag], digest_of("buildx", int(want_pub)), tag)
 
 
-def skip_bundle_tag(text):
-    """release.yml text with the bundle job's Tag step skipped by a false `if:`."""
+def skip_bundle_tag(text, key="if: steps.gate.outcome == 'failure'"):
+    """release.yml text with the bundle job's Tag step skipped by a false `if:`
+    (or given another step key, e.g. `continue-on-error: true`)."""
     lines, blocks, roles = _job_blocks(text, "docker-publish-agent-bundle")
     s, _e = blocks[roles.index("tag", roles.index("gate"))]
-    return "\n".join(lines[:s + 1] + ["        if: steps.gate.outcome == 'failure'"] + lines[s + 1:])
+    return "\n".join(lines[:s + 1] + [f"        {key}"] + lines[s + 1:])
 
 
 @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "needs a POSIX bash")
@@ -831,7 +832,7 @@ class GreenBundleWithoutATag(unittest.TestCase):
             self.assertEqual(rig.state("bundle", 1)[1].get("state"), "signed-attested")
             r = run_attach(rig)
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-            self.assertIn("latest attempt (1) did not end 'tagged' (no attempt published", r.stdout)
+            self.assertIn("latest attempt (1) did not end 'tagged': no attempt published", r.stdout)
             self.assertIn("publish-yuzu-agent-bundle-chisel.attempt-1.txt", self.attached(rig),
                           "the record is attached before the job fails")
 
@@ -845,6 +846,53 @@ class GreenBundleWithoutATag(unittest.TestCase):
             r = run_attach(rig)
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("latest attempt (2) did not end 'tagged'", r.stdout)
+
+    def test_a_hidden_tag_failure_at_tagging_gets_the_green_refusal(self):
+        # CH-1(c), sg-1: the Tag step's failure is hidden (continue-on-error) after
+        # `tag` wrote `tagging`; the job is green. The refusal is #9727's, never
+        # the exit-3 remedy of re-running the bundle job.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_publish_g_") as t:
+            rig = self.rig(t)
+            rig.release_text = skip_bundle_tag(rig.release_text, "continue-on-error: true")
+            rig.run_job("bundle", 1, "pass", "tag raced")
+            self.assertEqual(rig.results[1], "success")
+            self.assertEqual(rig.state("bundle", 1)[1].get("state"), "tagging")
+            r = run_attach(rig)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("latest attempt (1) did not end 'tagged': an attempt above the published one stopped "
+                          "while moving the bundle's tag", r.stdout)
+            self.assertNotIn("re-run docker-publish-agent-bundle", r.stdout)
+
+    def test_an_interrupted_attach_of_a_green_untagged_job_converges(self):
+        # CH-3/CH-4 (UP-4, UP-5): the upload is interrupted, a re-run replaces the
+        # incomplete asset and reaches the #9727 refusal, and later re-runs refuse
+        # the same way without touching the release.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_publish_g_") as t:
+            rig = self.rig(t)
+            rig.release_text = skip_bundle_tag(rig.release_text)
+            rig.run_job("bundle", 1)
+            r = run_attach(rig, interrupt=sorted(rig.artifacts[1])[0])
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertNotIn("did not end 'tagged'", r.stdout)
+            log = rig.tmp / "gh.log"
+            errors = set()
+            for n in range(5):
+                before = log.read_text() if log.exists() else ""
+                r = run_attach(rig)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                errors.add(next(ln for ln in r.stdout.splitlines() if "did not end 'tagged'" in ln))
+                new = log.read_text()[len(before):]
+                calls = [json.loads(ln) for ln in new.splitlines()]
+                writes = [c for c in calls if c[:2] == ["release", "upload"] or "DELETE" in c]
+                if n == 0:
+                    self.assertEqual(sum("DELETE" in c for c in writes), 1, writes)
+                else:
+                    self.assertEqual(writes, [], f"re-run {n + 1} changed the release")
+            self.assertEqual(len(errors), 1, errors)
+            on_release = {a["name"]: a for a in json.loads((rig.tmp / "gh.json").read_text())["assets"]}
+            self.assertTrue(all(a["state"] == "uploaded" for a in on_release.values()))
+            for f, data in rig.artifacts[1].items():
+                self.assertEqual(bytes.fromhex(on_release[f]["data"]), data, f)
 
     def test_a_green_bundle_job_that_tagged_passes(self):
         with tempfile.TemporaryDirectory(prefix="yuzu_test_publish_g_") as t:
@@ -861,21 +909,39 @@ def tag_step_errors(text):
     backstops the bundle at run time and check-release-artifacts.sh the jobs
     before the release; this refuses the shape before it ships."""
     errs = []
-    jobs = yaml.safe_load(text)["jobs"]
-    for job in sorted(j for wf, j in tivg.GATED_PUSH_JOBS if wf == "release.yml"):
+    wf = yaml.safe_load(text)
+    jobs = wf["jobs"]
+    if "defaults" in wf:
+        errs.append("the workflow sets `defaults` (a `run.shell` there reaches every Tag step)")
+    for job in sorted(j for w, j in tivg.GATED_PUSH_JOBS if w == "release.yml"):
         spec = jobs[job]
-        errs += [f"{job}: the job carries `{k}`" for k in ("if", "continue-on-error") if k in spec]
+        errs += [f"{job}: the job carries `{k}`" for k in ("if", "continue-on-error", "defaults") if k in spec]
         tags = [st for st in spec.get("steps") or [] if isinstance(st, dict) and TAG_MOVER.search(str(st.get("run", "")))]
         if len(tags) != 1:
             errs.append(f"{job}: {len(tags)} steps run image-publish.sh tag, not one")
         for st in tags:
-            errs += [f"{job}: its Tag step carries `{k}`" for k in ("if", "continue-on-error") if k in st]
+            # An allowlist, so a `shell:` that never runs the script, a
+            # `working-directory:` without it, or a new key is refused too (sg-3).
+            errs += [f"{job}: its Tag step carries `{k}`" for k in sorted(set(st) - TAG_STEP_KEYS)]
             run = str(st["run"])
-            if re.search(r"\|\||\bset\s+\+[a-z]*e|\btrap\b", run):
-                errs.append(f"{job}: its Tag step's run can excuse a failure (`||`, `set +e` or `trap`)")
-            if not any(TAG_MOVER.search(ln) and re.match(r"\s*exec\s", ln) for ln in run.splitlines()):
-                errs.append(f"{job}: its Tag step does not `exec` image-publish.sh tag")
+            if TAG_EXCUSE.search(run):
+                errs.append(f"{job}: its Tag step's run can excuse a failure (`||`, `set +e`, `set +o` or `trap`)")
+            body = [ln for ln in run.splitlines() if ln.strip()]
+            if not body or not TAG_LAST.fullmatch(body[-1]):
+                errs.append(f"{job}: its Tag step's run does not end with an unindented "
+                            "`exec scripts/ci/image-publish.sh tag ...` line")
+            elif TAG_FLOW.search("\n".join(body[:-1])):
+                errs.append(f"{job}: its Tag step's run has control flow before the tag call")
     return errs
+
+
+# The keys a Tag step may carry, what in its run can excuse a failure, its
+# last line, and control flow that could skip that line (#9727 governance, sg-3).
+TAG_STEP_KEYS = {"name", "id", "env", "run", "timeout-minutes"}
+TAG_EXCUSE = re.compile(r"\|\||\bset\s+\+[a-z]*e|\bset\s+\+o\b|\btrap\b")
+TAG_LAST = re.compile(r"exec scripts/ci/image-publish\.sh tag [^;&|#]*")
+TAG_FLOW = re.compile(r"^\s*(?:if|then|elif|else|fi|case|esac|while|until|for|do|done|exit|return|exec)\b|&&|;",
+                      re.M)
 
 
 class TagStepCannotBeSkipped(unittest.TestCase):
@@ -893,22 +959,62 @@ class TagStepCannotBeSkipped(unittest.TestCase):
             exec_at = next(i for i in range(s, e) if re.match(r"\s*(?:run:\s*)?exec scripts/ci/image-publish\.sh tag ",
                                                               lines[i]))
             head = next(i for i in range(len(lines)) if lines[i] == f"  {job}:")
+            wrapped = lines[exec_at].replace("exec scripts/", "if false; then exec scripts/", 1) + "; fi"
+            # label: (mutant lines, the refusal it must get)
             mutants = {
-                "if: always()": lines[:s + 1] + ["        if: always()"] + lines[s + 1:],
-                "a false if:": lines[:s + 1] + ["        if: steps.gate.outcome == 'failure'"] + lines[s + 1:],
-                "continue-on-error": lines[:s + 1] + ["        continue-on-error: true"] + lines[s + 1:],
-                "|| true": lines[:exec_at] + [lines[exec_at] + " || true"] + lines[exec_at + 1:],
-                "no exec": lines[:exec_at] + [lines[exec_at].replace("exec scripts/", "scripts/", 1)]
-                + lines[exec_at + 1:],
-                "job-level continue-on-error": lines[:head + 1] + ["    continue-on-error: true"] + lines[head + 1:],
-                "job-level if:": lines[:head + 1] + ["    if: false"] + lines[head + 1:],
+                "if: always()": (lines[:s + 1] + ["        if: always()"] + lines[s + 1:], "Tag step carries `if`"),
+                "a false if:": (lines[:s + 1] + ["        if: steps.gate.outcome == 'failure'"] + lines[s + 1:],
+                                "Tag step carries `if`"),
+                "continue-on-error": (lines[:s + 1] + ["        continue-on-error: true"] + lines[s + 1:],
+                                      "Tag step carries `continue-on-error`"),
+                "shell that never runs it": (lines[:s + 1] + ["        shell: bash -c 'exit 0' {0}"] + lines[s + 1:],
+                                             "Tag step carries `shell`"),
+                "working-directory": (lines[:s + 1] + ["        working-directory: /tmp"] + lines[s + 1:],
+                                      "Tag step carries `working-directory`"),
+                "|| true": (lines[:exec_at] + [lines[exec_at] + " || true"] + lines[exec_at + 1:],
+                            "can excuse a failure"),
+                "set +o errexit": (lines[:exec_at] + [lines[exec_at].replace("exec scripts/",
+                                                                             "set +o errexit; exec scripts/", 1)]
+                                   + lines[exec_at + 1:], "can excuse a failure"),
+                "no exec": (lines[:exec_at] + [lines[exec_at].replace("exec scripts/", "scripts/", 1)]
+                            + lines[exec_at + 1:], "does not end with an unindented `exec"),
+                "exec inside an if": (lines[:exec_at] + [wrapped] + lines[exec_at + 1:],
+                                      "does not end with an unindented `exec"),
+                "job-level continue-on-error": (lines[:head + 1] + ["    continue-on-error: true"] + lines[head + 1:],
+                                                "the job carries `continue-on-error`"),
+                "job-level if:": (lines[:head + 1] + ["    if: false"] + lines[head + 1:], "the job carries `if`"),
+                "job-level defaults": (lines[:head + 1] + ["    defaults:", "      run:",
+                                                           "        shell: bash -c 'exit 0' {0}"] + lines[head + 1:],
+                                       "the job carries `defaults`"),
             }
-            for label, ml in mutants.items():
+            for label, (ml, want) in mutants.items():
                 with self.subTest(job=job, mutant=label):
                     mutant = "\n".join(ml)
                     self.assertNotEqual(mutant, text)
                     yaml.safe_load(mutant)   # still a workflow
-                    self.assertTrue(tag_step_errors(mutant), f"{job}: {label} survived")
+                    errs = tag_step_errors(mutant)
+                    self.assertTrue(any(job in e and want in e for e in errs), f"{job}: {label}: {errs}")
+
+    def test_control_flow_before_the_tag_call_is_refused(self):
+        # docker-publish's Tag run has a mapfile line before its exec.
+        text = RELEASE.read_text(encoding="utf-8")
+        lines, blocks, roles = _job_blocks(text, "docker-publish")
+        s, e = blocks[roles.index("tag", roles.index("gate"))]
+        exec_at = next(i for i in range(s, e) if re.match(r"\s*exec scripts/ci/image-publish\.sh tag ", lines[i]))
+        self.assertGreater(exec_at, s + 1)
+        for label, extra in (("exit 0", "exit 0"), ("an early exec", "exec true"), ("&&", "true && false")):
+            with self.subTest(mutant=label):
+                indent = lines[exec_at][:len(lines[exec_at]) - len(lines[exec_at].lstrip())]
+                mutant = "\n".join(lines[:exec_at] + [indent + extra] + lines[exec_at:])
+                self.assertIn("docker-publish: its Tag step's run has control flow before the tag call",
+                              tag_step_errors(mutant))
+
+    def test_workflow_level_defaults_are_refused(self):
+        text = RELEASE.read_text(encoding="utf-8")
+        self.assertEqual(text.count("\njobs:\n"), 1)
+        mutant = text.replace("\njobs:\n", "\ndefaults:\n  run:\n    shell: bash -c 'exit 0' {0}\njobs:\n", 1)
+        self.assertIn("the workflow sets `defaults` (a `run.shell` there reaches every Tag step)",
+                      tag_step_errors(mutant))
 
 
 def cross_run_violations(release_text=None, scripts=None):

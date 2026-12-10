@@ -4015,9 +4015,18 @@ class AttachBundleReport(unittest.TestCase):
             # #9727: a GREEN bundle job whose attempt did not end `tagged` (its Tag
             # step skipped or its failure hidden) is attached, then refused.
             ("pass", None, "success", 1),
+            ("pass", "none", "success", 1),
             ("pass", "push-started", "success", 1),
+            ("pass", "verified", "success", 1),
             ("pass", "signed-attested", "success", 1),
             ("FAIL: fixable CRITICAL", None, "success", 1),
+            # A green job's hidden tag failure that stopped at `tagging` gets the
+            # #9727 refusal, never the exit-3 remedy of re-running the bundle job,
+            # which is forbidden once it succeeded (sg-1, #9727 governance).
+            ("pass", "tagging", "success", 1),
+            ("pass", "tagging", "cancelled", 1),
+            ("pass", "tagged", "failure", 0),
+            ("pass", "tagged", "cancelled", 0),
         )
         for result, upto, bundle, rc in cases:
             with self.subTest(result=result, upto=upto, bundle=bundle):
@@ -4028,7 +4037,13 @@ class AttachBundleReport(unittest.TestCase):
                 self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
                 if bundle == "success" and upto != "tagged":
                     self.assertIn("docker-publish-agent-bundle succeeded while its latest attempt (2) did not "
-                                  "end 'tagged' (no attempt published", r.stdout)
+                                  "end 'tagged': ", r.stdout)
+                    self.assertIn("stopped while moving the bundle's tag (above), so the tag may name either digest"
+                                  if upto == "tagging" else "no attempt published", r.stdout)
+                    self.assertNotIn("re-run docker-publish-agent-bundle", r.stdout)
+                elif upto == "tagging":
+                    self.assertIn("re-run docker-publish-agent-bundle so a new attempt completes 'tagged'", r.stdout)
+                    self.assertNotIn("did not end 'tagged'", r.stdout)
                 legal = not (result != "pass" and upto is not None)
                 if legal:
                     names = set(self.assets())
@@ -4084,10 +4099,29 @@ class AttachBundleReport(unittest.TestCase):
         self.write_report(upto="signed-attested", attempt=3)
         r = self.run_attach(bundle="success")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("latest attempt (3) did not end 'tagged' (the bundle's tag still names attempt 2's image)",
+        self.assertIn("latest attempt (3) did not end 'tagged': the bundle's tag still names attempt 2's image",
                       r.stdout)
         self.assertIn("publish-yuzu-agent-bundle-chisel.attempt-3.txt", self.assets())
         self.assertEqual(self.run_attach(bundle="failure").returncode, 0)
+
+    def test_a_green_attempt_above_one_stopped_while_tagging_gets_the_green_refusal(self):
+        # UP-3/ca-3 (#9727 governance): attempt 3 stopped at `tagging`, the
+        # bundle job was re-run, and attempt 4 went green without tagging. The
+        # exit-3 remedy (re-run the bundle job) is forbidden for a green job.
+        self.write_report(upto="tagging", attempt=3, digest="sha256:" + "f" * 64)
+        self.write_report(upto="signed-attested", attempt=4, digest="sha256:" + "a" * 64)
+        r = self.run_attach(bundle="success")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("latest attempt (4) did not end 'tagged': an attempt above the published one stopped while "
+                      "moving the bundle's tag (above), so the tag may name either digest", r.stdout)
+        self.assertNotIn("re-run docker-publish-agent-bundle", r.stdout)
+        names = set(self.assets())
+        for n in (2, 3, 4):
+            self.assertIn(f"publish-yuzu-agent-bundle-chisel.attempt-{n}.txt", names)
+        # The same journals behind a red bundle job keep the exit-3 remedy.
+        r = self.run_attach(bundle="failure")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("re-run docker-publish-agent-bundle so a new attempt completes 'tagged'", r.stdout)
 
     def test_an_unknown_bundle_result_attaches_nothing(self):
         # Fail closed on anything but the three results the job-level `if:` admits.

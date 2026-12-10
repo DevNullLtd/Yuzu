@@ -3371,22 +3371,27 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" "${upload[@]}"
           fi
           echo "Attached ${#upload[@]} file(s) for attempt(s) ${attempts[*]} to ${GITHUB_REF_NAME} (${#replace[@]} incomplete upload(s) replaced; no completed asset replaced)"
-          if [ "$prc" = 3 ]; then
-            err "the record is attached, but a higher attempt stopped while moving the bundle's tag (above): re-run docker-publish-agent-bundle so a new attempt completes 'tagged', then this job"
-            exit 1
-          fi
-          # A green bundle job wrote the highest attempt here (a later attempt
-          # of it would be its own). That attempt not ending `tagged` means its
-          # Tag step was skipped or its failure hidden: the release would go
-          # green without the bundle image of that attempt (#9727).
+          # A green bundle job's attempt is the highest one here: its gate
+          # report upload has no continue-on-error, so a green attempt always
+          # uploaded one. That attempt not ending `tagged` means its Tag step
+          # was skipped or its failure hidden, and the release would go green
+          # without the bundle image of that attempt (#9727). Decided before
+          # the exit-3 branch below: its remedy, re-running the bundle job, is
+          # forbidden once that job has succeeded.
           latest="${attempts[${#attempts[@]}-1]}"
           if [ "$BUNDLE_RESULT" = success ] && [ "$published" != "$latest" ]; then
-            if [ "$published" = none ]; then
+            if [ "$prc" = 3 ]; then
+              now="an attempt above the published one stopped while moving the bundle's tag (above), so the tag may name either digest"
+            elif [ "$published" = none ]; then
               now="no attempt published $name, so $GITHUB_REF_NAME has no bundle image"
             else
               now="the bundle's tag still names attempt $published's image"
             fi
-            err "the record is attached, but docker-publish-agent-bundle succeeded while its latest attempt ($latest) did not end 'tagged' ($now): its Tag step did not run, or its failure was hidden. That is a workflow defect, not a transient failure; do not re-run the bundle job (see the release skill: the bundle's record and :X.Y.Z cannot be reconciled by a re-run)"
+            err "the record is attached, but docker-publish-agent-bundle succeeded while its latest attempt ($latest) did not end 'tagged': $now. Its Tag step did not run, or its failure was hidden: a workflow defect that a re-run repeats. Do not re-run the bundle job; this is terminal for the release (.claude/skills/release/SKILL.md, the row \"The agent bundle's record and :X.Y.Z cannot be reconciled by a re-run\")"
+            exit 1
+          fi
+          if [ "$prc" = 3 ]; then
+            err "the record is attached, but a higher attempt stopped while moving the bundle's tag (above): re-run docker-publish-agent-bundle so a new attempt completes 'tagged', then this job"
             exit 1
           fi
 

@@ -1210,7 +1210,8 @@ acceptance records; WP15/S9).** What exists, for a questionnaire or an auditor's
   its gate passed, uploaded as a 90-day workflow artifact; for a release that was created, every
   attempt's files of the six release images as release assets inside `SHA256SUMS`, and the agent
   bundle's, every attempt's, with a signed checksum list per attempt once the attach job attaches
-  them (it does so before failing on a higher attempt stopped while tagging).
+  them (it does so before failing on a higher attempt stopped while tagging, or on a green bundle job
+  whose latest attempt did not end `tagged`).
   Not kept: anything from an attempt whose runner was killed (SIGKILL, a lost runner) before the
   upload, or whose report upload and its one retry both failed, which leaves no record at all; and a refusal never followed by a release, which exists only
   as the 90-day artifact, shorter than a Type II window: export it if the period needs it.
