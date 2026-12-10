@@ -241,13 +241,13 @@ What is proven, and what is not yet:
 
 | **Linux:** a dialog is shown on a real X11 or Wayland desktop, takes input, and the helper sees the person's display variables | The tool's argument lists, the display check and the classification of its endings are unit-tested on every OS; no test starts a tool | Not run on a real desktop |
 | **Linux:** the helper's private memory is at or under 10 MB, idle and with a dialog on screen, with no periodic wake-ups | It is the target | Not measured |
-| **Linux:** the person's systemd manager starts the helper and the helper connects | Unit tests of the rules and of the socket on a Linux build; the unit files are checked key by key | Stand-in programs for the agent and the helper, with the real path unit, user managers and logind, in a container on a 7.0 kernel with systemd 255: the helper connected 20 to 35 ms after the socket appeared (median 29 ms, 20 runs). Not measured on systemd 239, on a kernel below 6.5, or on a real desktop |
+| **Linux:** the person's systemd manager starts the helper and the helper connects | Unit tests of the rules and of the socket on a Linux build; the unit files are checked key by key | Stand-in programs for the agent and the helper, with the real unit files, user managers and logind, in containers on a 7.0 kernel: an idle start connected in a median 25 to 29 ms on systemd 255.4, 249.11, 247.3 and 239 (the floor) and 280 ms on 245.4 (20 runs each). With the real helper and the agent library's wait on systemd 259, 80 of 80 starts were served. Not measured on a kernel below 6.5 or on a real desktop |
 
 The Windows readings above come from one Windows 11 ARM64 virtual machine running the x64 debug build under
 emulation, so memory, wake-up and timing figures are not native readings. The pull request that
 introduced the bridge records the whole run. When a native reading exists, copy it into this table and
 change its row. The macOS figures come from one Mac with one signed-in account, measured with stand-in
-programs and not with the shipped helper. The Linux figures are stand-ins too, from one container.
+programs and not with the shipped helper. The Linux figures come from containers, mostly with stand-in programs.
 
 ## 7. What is stored, where, and who may read it
 
@@ -420,10 +420,10 @@ Who may do what through Yuzu:
   kernel below 6.5. The packages suggest `zenity` and `notify-send`; without a tool a dialog answers
   `status|unavailable`.
 - **Not checked on a real Linux desktop by the author of this change:** X11 and Wayland sessions (whether
-  the person's manager holds the display variables), systemd 239 (the floor) with the units and the
-  package steps, a kernel below 6.5, SELinux enforcing, `/proc` with `hidepid` and no
-  `CAP_SYS_PTRACE`, the one second hold under repeated failed starts, the helper's memory and wake-ups,
-  and the start time of the real units (stand-in measurements and unit tests only).
+  the person's manager holds the display variables), a kernel below 6.5, SELinux enforcing, a cgroup v1 or
+  hybrid host, the shipped daemon with the shipped helper on a real host, and the helper's memory and
+  wake-ups. The unit files, the one second hold between starts and the package scripts' steps were run on
+  systemd 239 to 255 in containers with stand-in programs.
 - **Plugins using the bridge:** `interaction`. Other plugins are not built. ADR-3003 names the
   macOS Wi-Fi scan and macOS location as possible users. The foreground-application usage plugin
   needs a helper that stays running, which this on-demand design does not give, and needs its own
