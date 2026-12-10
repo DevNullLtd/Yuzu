@@ -967,7 +967,7 @@ TEST_CASE("cert_cms: every proper prefix of a signed fixture reads as nothing", 
     CHECK(roled == 0);
 }
 
-TEST_CASE("cert_cms: single-byte mutations never read outside the input or past the bounds", "[cert_cms]") {
+TEST_CASE("cert_cms: single-byte mutations never read outside the input or past the bounds", "[cert_cms][cert_bounds]") {
     const Der der = signed_with_timestamp();
     std::size_t outside = 0, over_cap = 0;
     for (std::size_t i = 0; i < der.size(); ++i) {

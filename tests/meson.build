@@ -1437,6 +1437,10 @@ endif
 # rots; it is re-measured whenever a case is added to E. Budget: at most 100s standalone on the
 # rig; past that, split E, never raise its timeout.
 #
+# [cert_bounds]: the certificates plugin's costliest bound and hostile-input cases (large store
+# reads and joins, mutation and prefix sweeps), about 20 s on the Windows MSVC debug leg. They run
+# in E, the lightest shard there, to keep them out of C, and count toward E's 100 s budget.
+#
 # The real-DISM cases ([actions][windows_optional_features] in
 # test_windows_optional_features_local_dispatcher.cpp ~157-237) stay in ONE shard
 # (A, via [actions]): they share a process-wide DISM slot. The
@@ -1457,7 +1461,7 @@ endif
 # 437 (B's count and last OR term changed in the 2026-10-04 re-balance; A's did
 # not), C 0; appending '[spark]' to A still lists all 539 of A's cases (the
 # reference set has 704 [spark] cases). So `--test-args '[tag]'` is exact
-# only for the comma-free shards, C and (a single tag each) D, E and F. For a targeted run call the binary directly,
+# only for the comma-free shards, C and (a single tag each) D and F. For a targeted run call the binary directly,
 # `build-*/tests/yuzu_agent_tests '[tag]'` (docs/build-guide.md, "Direct binary
 # invocation"). A genuinely empty shard is still caught loudly by the checker's
 # 'matched ZERO cases' failure. flake-retry.py strips both the spec and this flag
@@ -1490,7 +1494,7 @@ agent_shard_suffix = '~[.]~[tsan-heavy]~[flaky-4086]'
 agent_shard_a_tags = ['ack', 'actions', 'browser_policy', 'drain', 'execution_artifacts', 'guard', 'runtime']
 agent_shard_b_tags = ['agent', 'liveness', 'mechanism', 'trigger_engine', 'log_handoff', 'posix_actions']
 agent_shard_d_tags = ['7877']
-agent_shard_e_tags = ['f2sentinel']
+agent_shard_e_tags = ['f2sentinel', 'cert_bounds']
 agent_shard_f_tags = ['r3chain']
 _agent_e_terms = []
 _agent_e_excl = ''

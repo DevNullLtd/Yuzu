@@ -435,7 +435,7 @@ TEST_CASE("profiles: a data element holding anything but text is not taken and t
 }
 
 TEST_CASE("profiles: a data element past the base64 bound is never admitted to the decoder",
-          "[certificates][profiles]") {
+          "[certificates][profiles][cert_bounds]") {
     const std::size_t at = detail::kMaxBase64Chars;
     {
         // Exactly at the bound it is decoded, and the decoder's reserve (a quarter of the length, times three)
@@ -549,7 +549,7 @@ TEST_CASE("profiles: node text is read on two lines only, so a skipped value is 
 }
 
 TEST_CASE("profiles: every prefix of a profile and every changed byte is read with no sentinel in the result",
-          "[certificates][profiles]") {
+          "[certificates][profiles][cert_bounds]") {
     // The unit-suite stand-in for a fuzz target: its teeth are the sanitizer legs (no crash, no out-of-range read
     // on truncated or corrupted input) and the sentinel rule. A byte changed by 0xFF is one libxml2 refuses at the
     // encoding layer; one changed by 0x01 stays ASCII, so the document often stays well formed and the walk sees a

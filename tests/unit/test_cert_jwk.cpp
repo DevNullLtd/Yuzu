@@ -562,7 +562,7 @@ TEST_CASE("jwk occurrence identifiers", "[cert][jwk]") {
     }
 }
 
-TEST_CASE("jwk hostile input", "[cert][jwk]") {
+TEST_CASE("jwk hostile input", "[cert][jwk][cert_bounds]") {
     SECTION("empty, truncated and not JSON text is not ok") {
         for (const std::string& text : {std::string(), std::string("{"), std::string("not json"), std::string("[]"),
                                         std::string("42"), std::string("null"), ed_key().substr(0, 40),
@@ -796,7 +796,7 @@ TEST_CASE("jwk counts the keys as they are read", "[cert][jwk]") {
     }
 }
 
-TEST_CASE("jwk counts every value as it is read", "[cert][jwk]") {
+TEST_CASE("jwk counts every value as it is read", "[cert][jwk][cert_bounds]") {
     using jwk::detail::Refusal;
     // {"keys":[<ed key>],"pad":[0,0,...]} holds seven values before the zeros: the file's own object, the keys array,
     // the key object with its three members, and the pad array

@@ -897,7 +897,7 @@ TEST_CASE("carried ranged: a certificate table of 17 PKCS#7 entries yields the f
 }
 
 TEST_CASE("carried ranged: the objects of every signature region together are at most kMaxCertsPerContainer",
-          "[certificates_carried][ranged]") {
+          "[certificates_carried][ranged][cert_bounds]") {
     constexpr std::size_t kCap = cd::kMaxCertsPerContainer;
     const auto blob = [](std::size_t i) { return kBlob + std::to_string(i); };
     Tree tree;

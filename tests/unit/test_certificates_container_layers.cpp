@@ -601,7 +601,7 @@ TEST_CASE("the stop is asked in the join, once per image and per chain step, and
 }
 
 TEST_CASE("a join of more than 1,048,576 steps ends as partial|walk_budget and keeps the roots met [join]",
-          "[certificates][container_layers]") {
+          "[certificates][container_layers][cert_bounds]") {
     static_assert(cl::kMaxStoreJoinSteps == 1'048'576);
     static_assert(cl::kMaxLayersPerStore == 1'024);
     // 1,024 layers in one chain, every image visiting all of them with no tag: an image costs 1,024 steps, so 1,024
@@ -629,7 +629,7 @@ TEST_CASE("a join of more than 1,048,576 steps ends as partial|walk_budget and k
     CHECK(over.calls() == 4); // and no document after the join is read
 }
 
-TEST_CASE("each tag a join inserts counts a step, so tags reach the bound sooner [join]", "[certificates][container_layers]") {
+TEST_CASE("each tag a join inserts counts a step, so tags reach the bound sooner [join]", "[certificates][container_layers][cert_bounds]") {
     // 1,024 layers, images with 3 names each: an image costs 1,024 x (1 + 3) steps, so 256 images are the bound
     const auto id_of = [](unsigned i) { return hex64(0x4100 + i); };
     const auto names = [](unsigned i) {
@@ -818,7 +818,7 @@ std::string padded_config(std::size_t size) {
 } // namespace
 
 TEST_CASE("metadata bytes never pass 64 MiB: a read is capped at the room the store has left [bound]",
-          "[certificates][container_layers]") {
+          "[certificates][container_layers][cert_bounds]") {
     static_assert(cl::kMaxStoreMetaBytes == 64u * 1024 * 1024);
     static_assert(cl::kMaxReadBytes == 16u * 1024 * 1024);
     // four image configurations of the boundary's 16 MiB cap: three are read (48 MiB and the repositories file); the
@@ -843,7 +843,7 @@ TEST_CASE("metadata bytes never pass 64 MiB: a read is capped at the room the st
         CHECK(p.find("layerdb") == std::string::npos); // nothing after the read that spent the store's bytes
 }
 
-TEST_CASE("a store of small files is read up to 64 MiB, not 48 MiB [bound]", "[certificates][container_layers]") {
+TEST_CASE("a store of small files is read up to 64 MiB, not 48 MiB [bound]", "[certificates][container_layers][cert_bounds]") {
     // five image configurations of 12 MiB are 60 MiB with the repositories file: each is asked for 16 MiB or for what is
     // left, and all five fit, so the store is complete; a sixth does not fit in the room that is left
     FakeFs f = docker_calls(5, 0);
@@ -869,7 +869,7 @@ TEST_CASE("a store of small files is read up to 64 MiB, not 48 MiB [bound]", "[c
 }
 
 TEST_CASE("a file read twice is charged for both reads, so the store stops sooner [bound]",
-          "[certificates][container_layers]") {
+          "[certificates][container_layers][cert_bounds]") {
     // five image configurations of 12 MiB all fit when each is read once (the test above); read twice, each is charged
     // 24 MiB. The third is handed the room left (under 16 MiB), so its second read does not fit and it is not used; the
     // fourth is over the room that is then left, which spends the store, and the fifth is never read. Every byte the
