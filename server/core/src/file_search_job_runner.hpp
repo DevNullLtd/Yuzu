@@ -79,6 +79,7 @@
 #include <expected>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -96,6 +97,7 @@ namespace yuzu::server {
 class ApprovalManager; // approval_manager.hpp
 class ResponseStore;
 struct AuditEvent; // audit_store.hpp
+enum class ForensicsSurface : std::uint8_t; // forensics_read_audit.hpp
 
 /// One stored response row of a slice: the only three columns that are copied.
 struct SliceChunk {
@@ -122,6 +124,22 @@ struct ChunkRead {
 [[nodiscard]] std::expected<bool, std::string>
 file_search_job_approval_covers(const ApprovalManager* approvals, const std::string& approval_id,
                                 const std::string& creator, const std::string& subject);
+
+/// What a results read asks: where it resumes and how many entries at most (the surface has
+/// bounded `limit` to 1..`file_search_job::kResultsMaxRows`).
+struct ResultsRequest {
+    std::optional<FileSearchJobStore::ResultsCursor> after;
+    int limit{file_search_job::kResultsDefaultRows};
+};
+
+/// How many leading entries of a results page one response body holds within
+/// `file_search_job::kResultsPageBytes`, the first always kept and no entry cut. An entry weighs
+/// what it adds to the body: its row text as the route dumps it (compact, invalid UTF-8
+/// replaced) and its comma, and for the first entry of a device on the page that device's agent id,
+/// state, reason and coverage the same way plus `kResultsDeviceFixedBytes`. The budget is the page
+/// less `kResultsEnvelopeBytes` and the job id's own text. Pure.
+[[nodiscard]] std::size_t results_fit(std::span<const FileSearchJobStore::ResultsEntry> entries,
+                                      std::string_view job_id);
 
 /// The production read of one slice's stored answer, newest page first, through
 /// the Forensics tier: `visible` is what the visibility resolver answered for the
@@ -354,6 +372,30 @@ public:
     /// answer) or cut by the tick budget leaves the job so for longer.
     [[nodiscard]] std::expected<FileSearchJobStore::JobView, std::string>
     view(const std::string& job_id, const std::string& actor) const;
+
+    /// One page of a job's stored match rows, read as `reader`, the caller's Forensics visibility
+    /// for THIS request (`ForensicsVisibilityFn`: the server's one resolver), and as `actor`, who
+    /// may read a job it created, and an administrator any job. This is the ONE reader of
+    /// `job_match`; the route decides no authority and carries the resolver's tri-state here. The
+    /// checks run in this order, and each refusal asks nothing after it: the audit sink (not wired:
+    /// `unavailable`); the reader (Unknown: a `failure` row and `unavailable`; a present set, which
+    /// is Denied: a `denied` row `reason=forensics_read_required` and `forensics_read_required`,
+    /// before any store is read, so an unentitled caller learns nothing about a job id);
+    /// `find_for` (`unavailable`: a `failure` row; `hidden`, a caller who is not an administrator
+    /// and does not own the id, whether it is another creator's or does not exist: a `denied` row
+    /// `reason=not_administrator` and `not_found`; `absent`, an administrator's unknown id:
+    /// `not_found` and no row); the page read (a store that cannot answer: a `failure` row and
+    /// `unavailable`, never an empty page). The page is then cut with `results_fit` so the whole
+    /// response body stays within `kResultsPageBytes`; a cut page has `more` set. One
+    /// `response.forensics.read` row (target type `FileSearchJob`, target id the job id, detail
+    /// `forensics_rows=<match rows served> plugins=file_search surface=<surface> devices=<n>`) is
+    /// written for EVERY served page, a page with no row included, and a row that does not persist
+    /// is `audit_unavailable` and the page is dropped. Refusal rows use the verb
+    /// `file_search_job.results`; the served read keeps the one read-audit verb. Every
+    /// caller-supplied text a row carries is cut to 256 bytes and neutralised.
+    [[nodiscard]] std::expected<FileSearchJobStore::ResultsPage, std::string>
+    results(const std::string& job_id, const std::string& actor, const ForensicsVisibility& reader,
+            const ResultsRequest& request, ForensicsSurface surface, const Origin& origin);
 
     /// One scheduler cycle: a page of the active jobs from the resume point, one turn each,
     /// within the budget.
