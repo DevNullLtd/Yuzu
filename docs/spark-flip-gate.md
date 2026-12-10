@@ -4820,12 +4820,12 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   mutant that never continues a rotation (the body of the `processed > 0 && sweep_rotation_visited_ < watches_.size()`
   branch deleted) passes all three. The fourth case arms 500 watches, nudges the settled sweeper once through the
   test-control call and requires the passes it earns to be 2 to 4 (expected exactly 2: 256 visits, then 256 more, 512
-  >= 500; a delta of exactly 1 is repeated once, see the retry sentence below), then repeats with a second nudge.
+  >= 500), then repeats with a second nudge; each nudge is measured once.
   Reasoned from the code, NOT run, it kills: the never-continues mutant
   (one pass per nudge, delta 1) and a continuation that sets `sweep_rotation_pending_` but not `nudged_` (the sweeper
   sleeps after pass 1, delta 1); the mutant that never zeroes `sweep_rotation_visited_` in `sweeper_main()` (the count
   only grows at truncation sites and arming past 256 watches has already raised it, so the FIRST nudge is a single
-  pass, and the retry repeats it with the same delta of 1); and the removal of the `!sweep_rotation_pending_` guard in
+  pass, delta 1); and the removal of the `!sweep_rotation_pending_` guard in
   `sweeper_main()` (the count is zeroed on every
   wake, so the rotation never ends and the settle fails; the 257 case fails the same way). The `< watches_.size()`
   test removed (the sweeper never sleeps above 256 watches) is killed by the 257 case and by this case's first settle;
@@ -4836,21 +4836,17 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   near-equivalent mutant, one wasted pass and no wrong result; killing it would need N=512 and an exact count that a
   stray wake defeats); a continuation threshold of `2 * watches_.size()` is not killed (four passes at N=500, which is
   the upper bound of the 2 to 4 range: an over-rotation, wasteful and not wrong); and the never-continues mutant plus
-  one stray single-pass wake would pass (unlikely). A bounded single retry was added after the adversarial review (the
-  review is in the churn residual below): a nudge whose measured delta is exactly 1 is repeated once and the retry's
-  delta is the one checked, because a scheduler stall of more than 5 ms before the first visit of the first pass makes
-  correct code run one zero-progress pass (no continuation, delta 1). The retry budget is ONE USE in total across both
-  nudges (the second nudge may retry only if the first did not), and the retried attempt must earn exactly 2 passes,
-  not the 2 to 4 band: the stall that caused the delta of 1 leaves the next attempt clean, so a retried delta of 3 or
-  4 is not explained by a stall and fails. The never-continues mutant still fails (delta 1 on BOTH attempts) and no
-  other mutant above is affected, but the retry has two costs. It widens the never-continues-plus-stray-wake residual
-  slightly: a stray wake in either attempt's window of a nudge now suffices, one extra chance per nudge, and it must
-  then give exactly 2. And it opens a one-shot-suppression residual: a defect that suppresses exactly ONE nudge in the
-  whole case, its suppressed pass clearing the state (a hysteresis reset such as `visited_ > 2 * size`, or an
-  alternating flag), gives delta 1 and then 2 on the retry and PASSES, where without the retry it would fail. The
-  second nudge's reset check is therefore only partly independent of the first: it still catches a defect that
-  suppresses every nudge after the first, not one that suppresses a single nudge. The owner has not yet decided
-  between accepting this residual and removing the retry. No mutant was run: no Windows rig was available.
+  one stray single-pass wake would pass (unlikely; it needs a stray wake in the window of each of the two nudges).
+  A defect that suppresses exactly ONE nudge in the whole case (a hysteresis reset such as `visited_ > 2 * size`, or an
+  alternating flag) gives delta 1 on that nudge and fails the case, because each nudge is measured once: the second
+  nudge guards the shape where state sticks after one rotation. Known flake, LOW (adversarial review 2026-12-09,
+  ledger row AR-2): a scheduler stall of more than 5 ms between the pass's `t_start` (`spark_registry.cpp`, about line
+  4347) and its first visit makes correct code run one zero-progress pass (no continuation), so a nudge earns one
+  pass, delta 1, and the case can false-red. A rerun clears it. A bounded retry was tried and REMOVED by owner decision
+  (Dave, repository owner, this session): a retry lets a defect that suppresses exactly one nudge pass, which the
+  quality review rated BLOCKING (ledger row QE-AR2-1), and the owner judged a rare rerun the lesser cost. The
+  never-continues-plus-stray-wake residual is back to its original single-chance form. No mutant was run: no Windows
+  rig was available.
 - Residuals, not fixed here: a pass whose budget is spent before its first visit while a watch is due still retries
   at once (a spin with starvation while the cause lasts, N-independent); a Pending watch with no call past its
   health grace keeps the wake in the past (whether a durable instance is reachable is not established); the
