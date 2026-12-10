@@ -153,9 +153,8 @@ ProcSnapshot read_proc_counters() {
     for (const auto& row : walk.rows) {
         if (row.pid == 0)
             continue; // Idle — its "CPU" is the absence of work
-        snap.procs.push_back(counter_from_sysproc(
-            row, yuzu::win::from_wide(reinterpret_cast<const wchar_t*>(row.name.data()),
-                                      static_cast<int>(row.name.size()))));
+        snap.procs.push_back(
+            counter_from_sysproc(row, yuzu::shared::binary_header::utf16_to_utf8(row.name)));
     }
     snap.valid = true;
     return snap;
