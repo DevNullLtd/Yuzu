@@ -1750,8 +1750,10 @@ files are attached first and then the job fails):
   `tagging` gets this refusal, never the advice to re-run the bundle job. It is a workflow defect,
   not a transient failure: a re-run runs the same workflow, so the defect that skipped or hid the
   tag move repeats, and re-running a bundle job that succeeded is forbidden (the re-run table
-  above). Treat it as terminal for the release and resolve `:X.Y.Z` as in the previous bullet; fix
-  the workflow on `dev`. With `published=none` and no tag, this version ships without the
+  above). The same message also appears when this job's download missed the green attempt's record
+  (the residual at the end of this bullet), so re-run this job once first: it adds only missing
+  assets. If it refuses the same way, treat it as terminal for the release and resolve `:X.Y.Z` as
+  in the previous bullet; fix the workflow on `dev`. With `published=none` and no tag, this version ships without the
   agent-bundle image: follow "When the agent bundle's gate fails, never re-tag" below (say so in the
   release notes or announcement, cut the next patch release to deliver it). The Release run stays
   red, so Pre-release QA does not start, and a hand dispatch of `pre-release.yml` stops at the

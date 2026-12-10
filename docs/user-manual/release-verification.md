@@ -368,12 +368,14 @@ what the last command prints (if they differ, do not deploy the bundle, and ask 
 that attempt's `gate:` line must be `gate: pass` (a grype
 `gate: pass` beside a `DEGRADED:` line is a degraded pass: see "A degraded pass" above). If an attempt
 above it ends `publish: tagging`, the tag may name either digest: do not deploy the bundle until a
-later attempt ends `tagged`. When no attempt ends `publish: tagged`, the record cannot say what the
+later attempt ends `tagged`, or until the release notes or announcement name the bundle's digest
+(it must equal what the last command prints and pass `cosign verify` for the release's tag). When no attempt ends `publish: tagged`, the record cannot say what the
 tag names: an attempt ending `tagging` may have moved it, and so may an attempt whose record was
 never uploaded. Deploy the bundle only if the digest the last command prints is on some attempt's
 `tagging` or `tagged` line (that digest was checked and signed before any tag moved) and passes
 `cosign verify` for the release's tag; otherwise do not deploy it, and ask the project. A release
-that ships without a verified bundle image says so in its release notes or announcement, and the
+that ships without a verified bundle image says so in its release notes or announcement (the
+release procedure requires it), and the
 project intends to deliver the bundle in the next patch release. A re-run
 adds new report assets and never replaces a completed one (an upload that was interrupted, which
 GitHub never served, is replaced). The reports are a point-in-time record:

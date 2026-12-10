@@ -3391,7 +3391,7 @@ jobs:
             else
               now="the bundle's tag still names attempt $published's image"
             fi
-            err "the record is attached, but docker-publish-agent-bundle succeeded while its latest attempt ($latest) did not end 'tagged': $now. Its Tag step did not run, or its failure was hidden: a workflow defect that a re-run repeats. Do not re-run the bundle job; this is terminal for the release (.claude/skills/release/SKILL.md, the row \"The agent bundle's record and :X.Y.Z cannot be reconciled by a re-run\")"
+            err "the record is attached, but docker-publish-agent-bundle succeeded while its latest attempt ($latest) did not end 'tagged': $now. Either its Tag step did not run or its failure was hidden (a workflow defect that a re-run repeats), or this job's download missed the green attempt's record. Do not re-run the bundle job. Re-run this job once (it adds only missing assets); if it refuses the same way, this is terminal for the release (.claude/skills/release/SKILL.md, the row \"The agent bundle's record and :X.Y.Z cannot be reconciled by a re-run\")"
             exit 1
           fi
           if [ "$prc" = 3 ]; then
