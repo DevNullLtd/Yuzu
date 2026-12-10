@@ -468,7 +468,8 @@ reaches nobody (`not_reachable`, fail closed). From a usable list:
    2^31 plus the number; any other text has no encoding. The `session|` row is that number, so its column is
    64-bit;
 2. the account's identity in portable code is the account key `uid:<decimal>`. `session_user` is the login
-   name, compared without regard to ASCII case, and reaches no other key; the `user|` row is the login name;
+   name, never the key, compared without regard to ASCII case. Linux names are case-sensitive, so `alice`
+   also reaches a signed-in `Alice`; the `user|` row is the login name of each;
 3. at connect, the session the channel is bound to is the user's display session read again through the same
    filter, so a user who signed out and in between the list and the connect is refused by the portable check
    (`bridge:wrong_session`);

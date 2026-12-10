@@ -298,8 +298,9 @@ struct SessionListing {
     return uid;
 }
 
-/// ASCII case folding only: names that differ in the case of a non-ASCII letter do not match, so a
-/// named user is then reported not reachable, never someone else.
+/// ASCII case folding only. Where account names are case-insensitive (Windows), a name that differs only in the
+/// case of a non-ASCII letter does not match, so that user is reported not reachable. Where they are
+/// case-sensitive (Linux), `alice` also reaches `Alice`.
 [[nodiscard]] inline bool same_account(std::string_view a, std::string_view b) {
     const auto fold = [](char c) {
         return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
