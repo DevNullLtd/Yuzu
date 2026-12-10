@@ -4821,7 +4821,8 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
 - Accepted gaps, recorded and not fixed here:
   (a) No test proves that a watch beyond position 256 is still served, or measures its harvest latency (the plan's
   tests 2 and 3; the owner ruled to skip them, and they pass on the unfixed code as well). The pacing claim above is
-  therefore backed only by the 256-watch equivalence argument and the rig CPU and verification figures.
+  therefore backed only by the 256-watch equivalence argument and the rig CPU and verification figures. The test
+  is tracked as outcome 5 of #10096.
   (b) The "fails on unfixed code" property was OBSERVED on the rig on 2026-12-10 (author-reported, one rig, evidence
   local to the author and uncommitted) for the 257-watch case, the zero-progress case and the rotation-at-500 case:
   rebuilding the tip with the unfixed `spark_registry.cpp` (the `b6c1622572` file, identical to `origin/dev`'s), all
@@ -4832,7 +4833,7 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   (c) The residual spins and the other follow-ups named below are filed as issues (the owner had held them until
   push time): #10094 (the wake cost above 256 watches: UP-5, UP-6, UP-7, and the churn early end of AR-1 and
   UP-4), #10095 (the three older sweeper edge cases: UP-8, UP-10 and the Pending watch with no call past its health
-  grace) and #10096 (test hygiene: UP-1, UP-2, UP-3, UP-11, AR-2, AR-5, AR-6, the surviving mutants and the
+  grace) and #10096 (test hygiene: UP-1, UP-2, UP-3, UP-11, AR-2, AR-5, AR-6, QE-GAP-A (the position-256 test of gap (a)), the surviving mutants and the
   meson timeout of BUILDCI-P4-1, whose timeout choice stays the owner's decision). Related, already filed: #9651
   (the Deferred wake rate and the churn cell) and #4229 (Registry exception-safety follow-ups).
   (d) Narrowed by a fourth case, added after the governance runs (re-reviewed once by governance agents; compiled and
