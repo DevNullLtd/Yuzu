@@ -21,18 +21,27 @@ a later closed set that adds its own functions to the same headers cannot trip i
   R2   The Registry `stats()` body fills the seven counts as `.X_total = X_.load(` with the SAME
        name on both sides (a swapped pair is caught), reads the lane as
        `verify_lane_.active_workers()`, and the returned struct ends with `.registry_verify = rv`.
-       The `SparkRegistryVerifyStats` struct keeps its eight fields in wire order.
+       Every initialiser is EXACTLY `.name = atomic_.load(std::memory_order_relaxed)` (the lane: the
+       one cast form), so no trailing arithmetic or wrapper survives; the engaged block holds only
+       the one `rv = SparkRegistryVerifyStats{...};` assignment, with nothing between the `rv`
+       declaration, that block and the `return`. The `SparkRegistryVerifyStats` struct keeps its
+       eight fields in wire order.
   R3   That body takes no lock and never calls `debug_counters()`, a `*_for_test` export or reads
        `watches_`: SparkEngine::stats_by_type() holds the engine's mu_ across this call.
   R4   The fill sits behind `path_verify_ms_.load(...) > 0 && registry_engaged_.load(`.
   R5   `registry_engaged_.store(true` appears once, inside `commit_locked`, directly after the
        `!w.wait` return; the latch is never reset (no store(false), exchange, compare_exchange or
-       assignment).
+       assignment). Every use of `registry_engaged_` is enumerated: its declaration (initialiser
+       false or absent), `.load(` and the one `.store(true, std::memory_order_relaxed);`; a store of
+       anything else, another member call or a `{true}` initialiser is a problem.
   R7   agent_registry.cpp builds its keys from the two tables, accumulates through
        `accumulate_spark_count_max_set` (measured and rejected over N + M, the bounded parse on the
        row's own ceiling) and publishes through `publish_spark_count_max_set`, whose body clears
        `_reporting` first and sets it LAST, with the MAX set between the counts and `_rejected`;
-       server.cpp describes both tables and both meta gauges with their own HELP.
+       server.cpp describes both tables and both meta gauges with their own HELP and as type
+       "gauge". The accumulate step's MAX comparison (`>`), `reporting` / `rejected` increments and
+       count loop are pinned as text, and the accumulate call is an unconditional statement of the
+       per-snapshot loop (no `if`/`else`/`while` around it).
   R8   docs/user-manual/metrics.md carries a table row for every tag of the closed set and for every
        gauge (seven count gauges, the lane MAX gauge, both meta gauges), and the heading the lane
        alert's `runbook_url` anchors to ("### Spark Registry verification fleet gauges (#7658)"
@@ -44,7 +53,9 @@ a later closed set that adds its own functions to the same headers cannot trip i
        entry: YuzuSparkRegistryVerifyLaneSaturated, which reads only the lane MAX gauge. Comments and
        annotations do not count as reads (the check reads each rule's `expr` only); a second rule, a
        count gauge in the allowlisted expression, a missing allowlisted rule and any read in the
-       Grafana copy are each a problem.
+       Grafana copy are each a problem. The recogniser is stdlib-only and reads each rule item's
+       keys in ANY order; an item it cannot classify (no alert/record, no expr, a flow mapping) and
+       any `expr:` key it did not reach are problems, never skipped.
   R10  Vacuity: 7 + 1 table rows and 8 constants are found.
   R11  Two contained calls after the legacy per-mechanism loop in the order File, Registry, each in
        its OWN `spark_emit_set_contained` wrapper with its own `by_type.find`; in the Registry
@@ -53,7 +64,17 @@ a later closed set that adds its own functions to the same headers cannot trip i
        ASCII gate's `help_tables` list.
   R13  spark_heartbeat.hpp has no bare `std::min(` / `std::max(` (windows.h without NOMINMAX).
   R14  Frozen value domains: the lane row is (16, 2) in the table; the agent sends the lane as a
-       plain decimal (not saturated), the six counts saturated, and the witness as "1" or "0".
+       plain decimal (not saturated), the six counts saturated, and the witness as "1" or "0";
+       kSparkRegistryVerifyPresenceIndex is 0 (and its static_assert stands); each count local is
+       built from its own field and each row is assigned from its own local (R11).
+
+Not covered lexically (covered by the C++ tests, which this gate does not replace): which os bucket
+an agent lands in (`srv_os[net_os]`) and the roll-up's behaviour end to end, in
+tests/unit/server/test_agent_health_store.cpp ("REAL AgentHealthStore: registry verify lane MAX
+keeps the largest valid value; ..." and "... registry verify version skew ..."); the accumulate and
+publish semantics beyond the statements pinned here (`tally` rules, the throw-at-every-operation
+order), in tests/unit/server/test_spark_fleet_tags.cpp ("count set MAX: the accumulate step", "...
+the ordered publisher, happy path", "... a throw at every operation ...").
 
 Not here, on purpose: R6 (the chain gauge mirror) and the chain set arrive with their own commits.
 
@@ -132,6 +153,27 @@ FORBIDDEN_IN_STATS = (
     (r"_for_test\b", "a *_for_test export"),
     (r"\bwatches_\b", "watches_"),
 )
+# The emitter's row -> local-variable pairing and each local's source field (R11 / R14): a row
+# assigned from the wrong local is a silent cross-wiring that compiles.
+EMIT_ROW_LOCALS = {
+    "kSparkRegistryVerifyAdmissionRejectedTag": "admission_rejected",
+    "kSparkRegistryVerifyLostTag": "lost",
+    "kSparkRegistryVerifyUndecidedTag": "undecided",
+    "kSparkRegistryVerifyNameUndecidedTag": "name_undecided",
+    "kSparkRegistryCommitNameMissingTag": "name_missing",
+    "kSparkRegistryVerifyStrikeFaultsTag": "strike_faults",
+    "kSparkRegistryVerifyWorkersActiveTag": "workers_active",
+    "kSparkRegistryVerifyLaunchedTag": "launched",
+}
+EMIT_LOCAL_FIELDS = {
+    "admission_rejected": "verify_admission_rejected_total",
+    "lost": "verify_lost_total",
+    "undecided": "verify_undecided_total",
+    "name_undecided": "verify_name_undecided_total",
+    "name_missing": "commit_name_missing_total",
+    "strike_faults": "verify_strike_faults_total",
+}
+LANE_FILL = "static_cast<std::uint64_t>(verify_lane_.active_workers())"
 STATS_MARKER = r"SparkMechanismStats\s+stats\(\)\s+const\s+override\s*\{"
 
 # R9. Both alert files, and the ONE rule allowed to read a Registry export gauge. The allowlist has
@@ -199,6 +241,37 @@ def fn_body(src: str, marker_re: str, tag: str, what: str, out: list) -> str:
     return src[span[0] : span[1]]
 
 
+def split_top_level(s: str) -> list:
+    """Split s on commas that sit at bracket depth 0 ((), {}, [] and <>; none of the initialisers
+    pinned below has a comma inside a template argument list)."""
+    parts, depth, cur = [], 0, []
+    for ch in s:
+        if ch in "({[<":
+            depth += 1
+        elif ch in ")}]>":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+def enclosing_header(code: str, idx: int) -> str:
+    """The text just before the unmatched `{` that encloses code[idx] (the header of its block)."""
+    depth = 0
+    for j in range(idx - 1, -1, -1):
+        if code[j] == "}":
+            depth += 1
+        elif code[j] == "{":
+            if depth == 0:
+                return code[max(0, j - 160):j].rstrip()
+            depth -= 1
+    return ""
+
+
 def table_rows(src: str):
     """((tag, gauge) per count row, (tag, gauge, ceiling, digits) per MAX row), from live text."""
     live = lexh.live_text(src)
@@ -253,6 +326,58 @@ def agent_stats_problems(out: list) -> None:
     if fill and not re.search(r"\.verify_workers_active\s*=\s*static_cast<std::uint64_t>\(\s*"
                               r"verify_lane_\.active_workers\(\)\s*\)", fill):
         out.append("R2: the lane value is not read as `verify_lane_.active_workers()` in the fill")
+    # Every initialiser is EXACTLY `.name = atomic_.load(std::memory_order_relaxed)` (the lane: the
+    # one cast form): no arithmetic, cast, wrapper or other trailing expression survives.
+    entries = [e.strip() for e in split_top_level(fill[1:-1]) if e.strip()] if fill else []
+    want_names = [f + "_total" for f in COUNT_FIELDS] + ["verify_workers_active"]
+    got_names = []
+    for e in entries:
+        em_ = re.fullmatch(r"\.(\w+)\s*=\s*(.+)", e, re.S)
+        if not em_:
+            out.append(f"R2: the stats() fill has an entry that is not a designated initialiser: {e!r}")
+            continue
+        name, val = em_.group(1), re.sub(r"\s+", "", em_.group(2))
+        got_names.append(name)
+        if name == "verify_workers_active":
+            want = re.sub(r"\s+", "", LANE_FILL)
+        elif name.endswith("_total"):
+            want = f"{name[:-len('_total')]}_.load(std::memory_order_relaxed)"
+        else:
+            want = None
+        if want is not None and val != want:
+            out.append(f"R2: the stats() fill initialiser `.{name}` is `{val}`, expected exactly "
+                       f"`{want}` (no arithmetic, cast or wrapper: a count is surfaced as the atomic "
+                       "holds it)")
+    if fill and got_names != want_names:
+        out.append(f"R2: the stats() fill initialisers are {got_names}, expected exactly {want_names}")
+    # The engaged block holds exactly one statement (the rv assignment), directly between the
+    # `rv` declaration and the `return`: nothing may reset or alter rv on the way out.
+    rv_decls = [m.end() for m in re.finditer(r"std::optional<SparkRegistryVerifyStats>\s+rv\s*;", body)]
+    if body and len(rv_decls) != 1:
+        out.append(f"R2: stats() declares `std::optional<SparkRegistryVerifyStats> rv;` {len(rv_decls)} "
+                   "times (exactly one expected)")
+    gm = re.search(r"if\s*\(\s*path_verify_ms_\s*\.\s*load\([^)]*\)\s*>\s*0\s*&&\s*"
+                   r"registry_engaged_\s*\.\s*load\([^)]*\)\s*\)\s*\{", body)
+    if gm and len(rv_decls) == 1:
+        gb_start = gm.end() - 1
+        gb = block_after(body, gb_start)
+        gb_end = gb_start + len(gb)
+        fi = gb.find("SparkRegistryVerifyStats{")
+        stripped = gb
+        if fi >= 0:
+            br = fi + len("SparkRegistryVerifyStats")
+            stripped = gb[:br] + gb[br + len(block_after(gb, fi)):]
+        if re.sub(r"\s+", "", stripped) != "{rv=SparkRegistryVerifyStats;}":
+            out.append("R2: the engagement block must contain exactly the one `rv = "
+                       "SparkRegistryVerifyStats{...};` assignment (an extra statement, such as a "
+                       f"reset, is in it: {re.sub(r'  +', ' ', stripped.strip())[:120]!r})")
+        if body[rv_decls[0]:gm.start()].strip():
+            out.append("R2: a statement sits between the `rv` declaration and the engagement block: "
+                       f"{body[rv_decls[0]:gm.start()].strip()[:100]!r}")
+        rj = body.find("return {", gb_end)
+        if rj < 0 or body[gb_end:rj].strip():
+            out.append("R2: a statement sits between the engagement block and the `return` "
+                       f"(rv must reach the returned struct untouched): {body[gb_end:rj if rj >= 0 else gb_end + 100].strip()[:100]!r}")
     j = body.find("return {")
     ret = block_after(body, j) if j >= 0 else ""
     designators = re.findall(r"[{,]\s*\.(\w+)\s*=\s*([^,}]+)", ret)
@@ -292,6 +417,24 @@ def agent_stats_problems(out: list) -> None:
             re.search(r"\bregistry_engaged_\s*=[^=]", code):
         out.append("R5: `registry_engaged_` is reset or reassigned somewhere (it must never be "
                    "cleared: not by the last unwatch, not by stop())")
+    # Enumerate EVERY use of the latch: its declaration (initialiser false or absent), `.load(`, and
+    # the one `.store(true, std::memory_order_relaxed);`. Any other store (a `0`, a variable), any other
+    # member call and a `{true}` initialiser are each a use the latch contract does not permit.
+    for m in re.finditer(r"\bregistry_engaged_\b", code):
+        head, tail = code[max(0, m.start() - 40):m.start()], code[m.end():m.end() + 80]
+        if re.search(r"std::atomic<bool>\s*$", head):
+            init = tail.split(";", 1)[0].strip()
+            if not re.fullmatch(r"(?:\{\s*(?:false)?\s*\})?", init):
+                out.append(f"R5: `registry_engaged_` is declared with the initialiser {init!r} (it must "
+                           "start false: the fill reads it as 'a registration has committed')")
+        elif re.match(r"\s*\.\s*load\s*\(", tail):
+            continue
+        elif re.match(r"\s*\.\s*store\s*\(\s*true\s*,\s*std::memory_order_relaxed\s*\)\s*;", tail):
+            continue
+        else:
+            out.append(f"R5: unpermitted use of `registry_engaged_`: `{tail[:50].strip()}` (the only "
+                       "permitted uses are its declaration, `.load(` and the one "
+                       "`.store(true, std::memory_order_relaxed);`)")
 
     # ---- the struct (spark_mechanism.hpp) --------------------------------------------------
     hpp = lexh.code_only(read(MECH_HPP))
@@ -350,6 +493,15 @@ def heartbeat_problems(out: list) -> None:
     if em and sorted(assigns) != sorted(CONSTANTS):
         out.append(f"R11: the Registry emitter assigns {sorted(assigns)}, but the closed set is "
                    f"{sorted(CONSTANTS)} (each tag exactly once)")
+    pairs = re.findall(r"tags\[(\w+)\]\s*=\s*std::move\(\s*(\w+)\s*\)\s*;", em)
+    if em:
+        for const, local in pairs:
+            if EMIT_ROW_LOCALS.get(const) != local:
+                out.append(f"R11: the Registry emitter assigns row {const} from `{local}`, expected "
+                           f"`{EMIT_ROW_LOCALS.get(const)}` (a row cross-wired to another row's value)")
+        if len(pairs) != len(CONSTANTS):
+            out.append(f"R11: the Registry emitter has {len(pairs)} `tags[K] = std::move(local);` rows, "
+                       f"expected {len(CONSTANTS)}")
 
     # R13: windows.h without NOMINMAX makes a bare min/max a macro.
     if re.search(r"\bstd::(min|max)\s*\(", hb):
@@ -365,6 +517,10 @@ def heartbeat_problems(out: list) -> None:
             out.append("R14: the lane value (`workers_active`) is not a plain std::to_string of "
                        "`verify_workers_active` (the MAX row is NOT saturated by the agent)")
         sats = re.findall(r"std::string\s+(\w+)\s*=\s*sat\(\s*s->(\w+)\s*\)", live_em)
+        for local, field in sats:
+            if EMIT_LOCAL_FIELDS.get(local) != field:
+                out.append(f"R14: the emitter builds `{local}` from `s->{field}`, expected "
+                           f"`s->{EMIT_LOCAL_FIELDS.get(local)}` (a count built from the wrong field)")
         if len(sats) != 6:
             out.append(f"R14: {len(sats)} count rows are built through `sat(` in the emitter "
                        "(the six counts are saturated at kSparkVerifyWireCeiling)")
@@ -402,6 +558,15 @@ def server_problems(out: list) -> None:
         got = meta_gauge_names(table_src)[name]
         if got != want:
             out.append(f"R1: meta gauge {name} is {got!r}, expected {want!r}")
+    # R14: the presence row is row 0 (the witness the agent writes last), and the table says so twice
+    live_table = lexh.live_text(table_src)
+    if not re.search(r"\bkSparkRegistryVerifyPresenceIndex\s*=\s*0\s*;", live_table):
+        out.append("R14: kSparkRegistryVerifyPresenceIndex is not 0 (the presence witness is row 0 of "
+                   "the count table, frozen)")
+    if not re.search(r"static_assert\(\s*kSparkRegistryVerifyPresenceIndex\s*<\s*kNSparkRegistryVerifyRows\b",
+                     live_table):
+        out.append("R14: the table's `static_assert(kSparkRegistryVerifyPresenceIndex < "
+                   "kNSparkRegistryVerifyRows` is missing")
     # R14: the lane domain
     if maxes and (maxes[0][2], maxes[0][3]) != LANE_DOMAIN:
         out.append(f"R14: the lane row's domain is (ceiling, digits) = {(maxes[0][2], maxes[0][3])}, "
@@ -422,6 +587,17 @@ def server_problems(out: list) -> None:
             out.append("R7: agent_registry.cpp does not accumulate the set through "
                        "accumulate_spark_count_max_set with both key arrays, the presence index "
                        "and the os bucket")
+        calls = [m.start() for m in re.finditer(r"\baccumulate_spark_count_max_set\(", rm)]
+        if len(calls) != 1:
+            out.append(f"R7: recompute_metrics calls accumulate_spark_count_max_set {len(calls)} times "
+                       "(exactly once, per snapshot, expected)")
+        else:
+            prev = rm[:calls[0]].rstrip()[-1:]
+            header = enclosing_header(rm, calls[0])
+            if prev not in (";", "{", "}") or not re.search(r"\bfor\s*\([^)]*:\s*snapshots_\s*\)$", header):
+                out.append("R7: the accumulate call is not an unconditional statement of the "
+                           "per-snapshot loop (a braceless or braced `if`/`else`/`while` around it "
+                           f"skips agents; preceded by {prev!r} inside `{header[-60:]}`)")
         if not re.search(r"publish_spark_count_max_set\(\s*metrics\s*,\s*kSparkRegistryVerifyRows\s*,\s*"
                          r"kSparkRegistryVerifyMaxRows\s*,\s*kSparkRegistryVerifyReportingGauge\s*,\s*"
                          r"kSparkRegistryVerifyTagRejectedGauge\s*,\s*srv_os\s*\)", rm):
@@ -435,6 +611,22 @@ def server_problems(out: list) -> None:
                 not re.search(r"tally\.rejected\(\s*N\s*\+\s*M\s*\)", acc):
             out.append("R7: the accumulate step must judge measured AND rejected over N + M "
                        "(count rows plus MAX rows), not N")
+        if not re.search(r"if\s*\(\s*!tally\.measured\(\s*N\s*\+\s*M\s*\)\s*\)\s*return\s*;\s*"
+                         r"\+\+bucket\.counts\.reporting\s*;", acc):
+            out.append("R7: the accumulate step must return when not measured and then "
+                       "`++bucket.counts.reporting` (the reporting increment is missing or moved)")
+        if not re.search(r"if\s*\(\s*tally\.rejected\(\s*N\s*\+\s*M\s*\)\s*\)\s*\+\+bucket\.counts\.rejected\s*;", acc):
+            out.append("R7: the accumulate step must `++bucket.counts.rejected` when the tally is rejected")
+        if not re.search(r"for\s*\(std::size_t i = 0; i < N; \+\+i\)\s*if\s*\(\s*counted\[i\]\s*\)\s*"
+                         r"\+\+bucket\.counts\.counts\[i\]\s*;", acc):
+            out.append("R7: the accumulate step must count each `counted[i]` row into "
+                       "`bucket.counts.counts[i]`")
+        if not re.search(r"if\s*\(\s*!valid\[k\]\s*\)\s*continue\s*;\s*"
+                         r"if\s*\(\s*!bucket\.max_seen\[k\]\s*\|\|\s*values\[k\]\s*>\s*bucket\.max\[k\]\s*\)\s*"
+                         r"bucket\.max\[k\]\s*=\s*values\[k\]\s*;\s*bucket\.max_seen\[k\]\s*=\s*true\s*;", acc):
+            out.append("R7: the MAX update must be exactly `if (!valid[k]) continue; if (!max_seen[k] || "
+                       "values[k] > max[k]) max[k] = values[k]; max_seen[k] = true;` (the comparison "
+                       "direction decides MAX versus MIN)")
         if not re.search(r"parse_spark_bounded_gauge\(\s*it->second\s*,\s*max_rows\[k\]\.ceiling\s*,\s*"
                          r"max_rows\[k\]\.max_digits\s*\)", acc):
             out.append("R7: the MAX value is not parsed with its own row's ceiling and digit gate")
@@ -470,6 +662,15 @@ def server_problems(out: list) -> None:
         if not re.search(r"for\s*\(const auto&\s*m\s*:\s*detail::" + table + r"\)\s*"
                          r"metrics_\.describe\(m\.gauge,\s*m\.help,", srv):
             out.append(f"R7: server.cpp does not describe by looping {table}")
+    srv_live = lexh.live_text(read(SERVER_CPP))
+    for table in ("kSparkRegistryVerifyRows", "kSparkRegistryVerifyMaxRows"):
+        if not re.search(r"for\s*\(const auto&\s*m\s*:\s*detail::" + table + r"\)\s*"
+                         r'metrics_\.describe\(\s*m\.gauge\s*,\s*m\.help\s*,\s*"gauge"\s*\)', srv_live):
+            out.append(f'R7: server.cpp describes the {table} gauges with a type other than "gauge" '
+                       "(every one of them is a gauge, MAX included)")
+    for g in ("kSparkRegistryVerifyReportingGauge", "kSparkRegistryVerifyTagRejectedGauge"):
+        if not re.search(r"metrics_\.describe\(\s*detail::" + g + r'\s*,\s*detail::\w+\s*,\s*"gauge"\s*\)', srv_live):
+            out.append(f'R7: server.cpp describes {g} with a type other than "gauge"')
     for g, h in (("kSparkRegistryVerifyReportingGauge", "kSparkRegistryVerifyReportingHelp"),
                  ("kSparkRegistryVerifyTagRejectedGauge", "kSparkRegistryVerifyTagRejectedHelp")):
         if not re.search(r"metrics_\.describe\(\s*detail::" + g + r"\s*,\s*detail::" + h + r"\b", srv):
@@ -483,42 +684,103 @@ def server_problems(out: list) -> None:
         out.append("R12: the table header is not in check-metrics-help-ascii.sh's help_tables list")
 
 
-def alert_rules(text: str):
-    """[(name, expr)] for every `- alert:` / `- record:` entry in an alert rules file.
+def _indent(ln: str) -> int:
+    return len(ln) - len(ln.lstrip())
+
+
+def alert_rules(text: str, defects: list = None):
+    """[(name, expr)] for every rule item under a `rules:` key of an alert rules file.
 
     Comment lines are dropped first (a commented-out rule is not a rule, and the group comment
-    blocks name gauges on purpose). The expr is the `expr:` value only: annotations are text, not
-    reads. An `expr:` is a one-line scalar or a `|` / `>` block scalar."""
-    lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
-    rules, i = [], 0
-    while i < len(lines):
-        m = re.match(r"^(\s*)-\s+(?:alert|record):\s*(\S+)\s*$", lines[i])
-        if not m:
-            i += 1
-            continue
-        indent, name, expr = len(m.group(1)), m.group(2), ""
-        i += 1
-        while i < len(lines):
-            ln = lines[i]
-            if re.match(r"^\s*-\s+(?:alert|record|name):", ln) or (
-                    ln.strip() and len(ln) - len(ln.lstrip()) <= indent):
-                break
-            em = re.match(r"^(\s*)expr:\s*(.*)$", ln)
-            if em:
-                rest = em.group(2).strip()
-                if rest[:1] in ("|", ">"):
-                    key_indent = len(em.group(1))
-                    body = []
-                    i += 1
-                    while i < len(lines) and (not lines[i].strip() or
-                                              len(lines[i]) - len(lines[i].lstrip()) > key_indent):
-                        body.append(lines[i].strip())
-                        i += 1
-                    expr = " ".join(b for b in body if b)
+    blocks name gauges on purpose). A rule is a list item; its keys are read in ANY order (`- expr:`
+    before `alert:` is a rule like any other), and its expr is the `expr:` value only, scalar or
+    block scalar, with any deeper-indented continuation lines: annotations are text, not reads.
+    Stdlib only (PyYAML is not in every runner's `python3 -I` path), so the recogniser REJECTS what
+    it cannot classify: an item with neither or both of `alert`/`record`, with no `expr`, written as
+    a flow mapping or with a stray line at key indent is a DEFECT appended to `defects` (and still
+    returned, named `<unclassified ...>`, so its expr is read); and a final count of `expr:` /
+    `alert:` / `record:` keys in the whole file must equal the keys found inside recognised rule
+    items, so a rule the walk never reached (a flow-style `rules: [...]`, say) is a defect too."""
+    defects = [] if defects is None else defects
+    lines = [ln.rstrip() for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+    rules, seen_keys = [], {"expr": 0, "alert": 0, "record": 0}
+
+    def parse_item(item):
+        dash = re.match(r"^(\s*)-(\s+)(.*)$", item[0])
+        if not dash:
+            defects.append(f"a bare `-` list item under `rules:` ({item[0].strip()!r}) cannot be classified")
+            return
+        key_indent = len(dash.group(1)) + 1 + len(dash.group(2))
+        body = [" " * key_indent + dash.group(3)] + item[1:]
+        keys, cur = {}, None
+        for ln in body:
+            if not ln.strip():
+                continue
+            ind = _indent(ln)
+            if ind == key_indent:
+                km = re.match(r"^([A-Za-z_][\w-]*):(?:\s+(.*))?$", ln.strip())
+                if not km:
+                    defects.append(f"rule item line {ln.strip()!r} is not a `key: value` pair (flow "
+                                   "mapping or stray line): the item cannot be classified")
+                    cur = None
                     continue
-                expr = rest.strip("\"'")
+                if km.group(1) in keys:
+                    defects.append(f"rule item repeats the key {km.group(1)!r}")
+                cur = keys.setdefault(km.group(1), [km.group(2) or "", []])
+            elif ind > key_indent and cur is not None:
+                cur[1].append(ln.strip())
+            else:
+                defects.append(f"rule item line {ln.strip()!r} is outside the item's key column")
+        for k in seen_keys:
+            if k in keys:
+                seen_keys[k] += 1
+        names = [k for k in ("alert", "record") if k in keys]
+        expr = ""
+        if "expr" in keys:
+            rest, cont = keys["expr"]
+            rest = "" if rest[:1] in ("|", ">") else rest.strip().strip("\"'")
+            expr = " ".join(x for x in [rest] + cont if x)
+        label = None
+        if len(names) == 1:
+            label = keys[names[0]][0].strip().strip("\"'")
+        if label is None or "expr" not in keys:
+            label = label or f"<unclassified item: {body[0].strip()[:40]}>"
+            defects.append(f"rule {label!r} has " + ("neither or both of `alert`/`record`"
+                                                     if len(names) != 1 else "no `expr`")
+                           + " (the allowlist cannot judge it)")
+        rules.append((label, expr))
+
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^(\s*)rules:\s*$", lines[i])
+        i += 1
+        if not m:
+            continue
+        while i < len(lines) and not lines[i].strip():
             i += 1
-        rules.append((name, expr))
+        if i >= len(lines) or not re.match(r"^\s*-(\s|$)", lines[i]) or _indent(lines[i]) < len(m.group(1)):
+            continue
+        item_indent = _indent(lines[i])
+        while i < len(lines):
+            if not lines[i].strip():
+                i += 1
+                continue
+            if _indent(lines[i]) != item_indent or not re.match(r"^\s*-(\s|$)", lines[i]):
+                break
+            start = i
+            i += 1
+            while i < len(lines) and (not lines[i].strip() or _indent(lines[i]) > item_indent):
+                i += 1
+            parse_item(lines[start:i])
+    for k, n in seen_keys.items():
+        # `expr:` (the key the allowlist reads) is counted ANYWHERE in a line, so a flow mapping
+        # (`{alert: X, expr: ...}`) cannot hide one; alert/record only at the start of an item or
+        # line, since prose in an annotation can say "alert: ".
+        rx = (r"(?:^|[\s{,\[])expr:(?:\s|$)" if k == "expr" else r"^\s*(?:-\s+)?" + k + r":(?:\s|$)")
+        total = sum(len(re.findall(rx, ln)) if k == "expr" else int(bool(re.match(rx, ln))) for ln in lines)
+        if total != n:
+            defects.append(f"the file has {total} `{k}:` keys but {n} sit inside a recognised rule item "
+                           "(a rule the walk did not reach: a flow-style or oddly nested rules list)")
     return rules
 
 
@@ -531,7 +793,11 @@ def alert_problems(out: list) -> None:
                    "rule parser found almost nothing to check)")
     found = {}
     for path in (ALERTS_YML, GRAFANA_ALERTS_YML):
-        for name, expr in alert_rules(read(path)):
+        defects = []
+        rules = alert_rules(read(path), defects)
+        for d in defects:
+            out.append(f"R9: {path.relative_to(ROOT)}: {d}")
+        for name, expr in rules:
             reads = sorted(set(REGISTRY_EXPORT_GAUGE_RE.findall(expr)))
             if not reads:
                 continue
@@ -1198,6 +1464,234 @@ class SparkRegistryExportLexical(unittest.TestCase):
         finally:
             ALERT_ALLOWLIST = saved
         self.assertTrue(any(p.startswith("R9") and "expected exactly 1" in p for p in found), found)
+
+
+    # ---- R9 recogniser hardening: key order and unclassifiable items ----
+    _LANE_READ = "yuzu_fleet_agents_spark_registry_verify_lost > 0"
+
+    def test_mutation_a_rule_with_expr_before_alert_is_still_read(self):
+        extra = ("\n      - expr: " + self._LANE_READ + "\n        alert: ZZCountReader\n        for: 5m\n")
+        self._expect({ALERTS_YML: lambda s: s + extra}, "R9", "ZZCountReader")
+
+    def test_mutation_a_block_expr_before_alert_is_still_read(self):
+        extra = ("\n      - expr: |\n          sum(yuzu_fleet_agents_spark_registry_verify_lost) > 0\n"
+                 "        for: 5m\n        alert: ZZBlockFirst\n")
+        self._expect({ALERTS_YML: lambda s: s + extra}, "R9", "ZZBlockFirst")
+
+    def test_mutation_a_rule_after_labels_and_annotations_is_still_read(self):
+        extra = ("\n      - labels:\n          severity: warning\n        annotations:\n"
+                 "          summary: x\n        alert: ZZLabelsFirst\n        expr: " + self._LANE_READ + "\n")
+        self._expect({ALERTS_YML: lambda s: s + extra}, "R9", "ZZLabelsFirst")
+
+    def test_mutation_a_continued_plain_expr_is_still_read(self):
+        extra = ("\n      - alert: ZZContinued\n        expr: up == 0 or\n          "
+                 "yuzu_fleet_agents_spark_registry_verify_lost > 0\n")
+        self._expect({ALERTS_YML: lambda s: s + extra}, "R9", "ZZContinued")
+
+    def test_mutation_an_item_with_no_alert_or_record_is_refused(self):
+        extra = "\n      - expr: " + self._LANE_READ + "\n        for: 5m\n"
+        self._expect({ALERTS_YML: lambda s: s + extra}, "R9", "neither or both")
+
+    def test_mutation_an_item_with_no_expr_is_refused(self):
+        self._expect({ALERTS_YML: lambda s: s + "\n      - alert: ZZNoExpr\n        for: 5m\n"},
+                     "R9", "no `expr`")
+
+    def test_mutation_a_flow_mapping_rule_is_refused(self):
+        extra = "\n      - {alert: ZZFlow, expr: " + self._LANE_READ + "}\n"
+        self._expect({ALERTS_YML: lambda s: s + extra}, "R9", "cannot be classified")
+
+    def test_mutation_a_flow_style_rules_list_is_refused(self):
+        extra = ("\n  - name: zz-flow\n    rules: [{alert: ZZFlowList, expr: " + self._LANE_READ + "}]\n")
+        self._expect({ALERTS_YML: lambda s: s + extra}, "R9", "did not reach")
+
+    def test_alert_recogniser_agrees_with_pyyaml_when_available(self):
+        try:
+            import yaml  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("PyYAML is not importable here; the recogniser is stdlib-only by design")
+        for path in (ALERTS_YML, GRAFANA_ALERTS_YML):
+            want = [(r.get("alert") or r.get("record"), " ".join(str(r["expr"]).split()))
+                    for g in yaml.safe_load(read(path))["groups"] for r in g["rules"]]
+            got = [(n, " ".join(e.split())) for n, e in alert_rules(read(path))]
+            self.assertEqual(got, want, path.name)
+
+    # ---- R2: the stats() fill, field by field, and the engaged block ----
+    def test_mutation_a_count_initialiser_gets_trailing_arithmetic(self):
+        self._expect(self._stats_edit(".verify_lost_total = verify_lost_.load(std::memory_order_relaxed),",
+                                      ".verify_lost_total = verify_lost_.load(std::memory_order_relaxed) * 0,"),
+                     "R2", "expected exactly")
+
+    def test_mutation_a_count_initialiser_is_cast(self):
+        self._expect(self._stats_edit(".commit_name_missing_total = commit_name_missing_.load(std::memory_order_relaxed),",
+                                      ".commit_name_missing_total = static_cast<std::uint64_t>("
+                                      "commit_name_missing_.load(std::memory_order_relaxed)),"),
+                     "R2", "expected exactly")
+
+    def test_mutation_a_count_initialiser_loads_with_another_order(self):
+        self._expect(self._stats_edit(".verify_lost_total = verify_lost_.load(std::memory_order_relaxed),",
+                                      ".verify_lost_total = verify_lost_.load(),"), "R2", "expected exactly")
+
+    def test_mutation_the_lane_initialiser_gets_an_addend(self):
+        self._expect(self._stats_edit("static_cast<std::uint64_t>(verify_lane_.active_workers()),",
+                                      "static_cast<std::uint64_t>(verify_lane_.active_workers()) + 1,"),
+                     "R2", "verify_workers_active")
+
+    def test_mutation_rv_is_reset_inside_the_engaged_block(self):
+        self._expect(self._stats_edit("            };\n        }\n        return {",
+                                      "            };\n            rv.reset();\n        }\n        return {"),
+                     "R2", "exactly the one")
+
+    def test_mutation_rv_is_reset_after_the_engaged_block(self):
+        self._expect(self._stats_edit("        }\n        return {",
+                                      "        }\n        rv.reset();\n        return {"),
+                     "R2", "between the engagement block and the `return`")
+
+    def test_mutation_a_statement_sits_between_rv_and_the_engaged_block(self):
+        self._expect(self._stats_edit("        std::optional<SparkRegistryVerifyStats> rv;\n",
+                                      "        std::optional<SparkRegistryVerifyStats> rv;\n"
+                                      "        rv = SparkRegistryVerifyStats{};\n"),
+                     "R2", "between the `rv` declaration")
+
+    def test_mutation_rv_declared_twice(self):
+        self._expect(self._stats_edit("        std::optional<SparkRegistryVerifyStats> rv;\n",
+                                      "        std::optional<SparkRegistryVerifyStats> rv;\n"
+                                      "        std::optional<SparkRegistryVerifyStats> rv;\n"),
+                     "R2", "declares")
+
+    # ---- R5: every use of the latch ----
+    def test_mutation_the_latch_starts_true(self):
+        self._expect(self._mutate("std::atomic<bool> registry_engaged_{false};",
+                                  "std::atomic<bool> registry_engaged_{true};"), "R5", "declared with the initialiser")
+
+    def test_mutation_the_latch_starts_true_by_assignment(self):
+        self._expect(self._mutate("std::atomic<bool> registry_engaged_{false};",
+                                  "std::atomic<bool> registry_engaged_ = true;"), "R5", "declared with the initialiser")
+
+    def test_mutation_the_latch_store_writes_zero(self):
+        self._expect(self._mutate("        registry_engaged_.store(true, std::memory_order_relaxed);\n",
+                                  "        registry_engaged_.store(0, std::memory_order_relaxed);\n"),
+                     "R5", "unpermitted use")
+
+    def test_mutation_a_second_store_writes_zero(self):
+        self._expect(self._mutate("        retiring_count_ = 0;\n        retiring_gauge_.store(0, std::memory_order_relaxed);\n",
+                                  "        retiring_count_ = 0;\n        retiring_gauge_.store(0, std::memory_order_relaxed);\n"
+                                  "        registry_engaged_.store(0, std::memory_order_relaxed);\n"),
+                     "R5", "unpermitted use")
+
+    def test_mutation_a_second_store_writes_a_variable(self):
+        self._expect(self._mutate("        retiring_count_ = 0;\n        retiring_gauge_.store(0, std::memory_order_relaxed);\n",
+                                  "        retiring_count_ = 0;\n        retiring_gauge_.store(0, std::memory_order_relaxed);\n"
+                                  "        registry_engaged_.store(retiring_count_ == 0, std::memory_order_relaxed);\n"),
+                     "R5", "unpermitted use")
+
+    def test_mutation_the_latch_store_uses_a_stronger_order(self):
+        self._expect(self._mutate("        registry_engaged_.store(true, std::memory_order_relaxed);\n",
+                                  "        registry_engaged_.store(true, std::memory_order_seq_cst);\n"),
+                     "R5", "unpermitted use")
+
+    # ---- R11 / R14: the emitter's row wiring ----
+    def test_mutation_a_row_is_assigned_from_the_wrong_local(self):
+        self._expect(self._mutate("    tags[kSparkRegistryVerifyLostTag] = std::move(lost);\n",
+                                  "    tags[kSparkRegistryVerifyLostTag] = std::move(undecided);\n", path=HB_HPP),
+                     "R11", "cross-wired")
+
+    def test_mutation_two_rows_exchange_their_locals(self):
+        def edit(b):
+            b = self._swap(b, "tags[kSparkRegistryVerifyNameUndecidedTag] = std::move(name_undecided);",
+                           "tags[kSparkRegistryVerifyNameUndecidedTag] = std::move(name_missing);")
+            return self._swap(b, "tags[kSparkRegistryCommitNameMissingTag] = std::move(name_missing);",
+                              "tags[kSparkRegistryCommitNameMissingTag] = std::move(name_undecided);")
+        self._expect(self._mutate_in_fn(HB_HPP, r"void\s+emit_spark_registry_verify_tags\(", edit),
+                     "R11", "cross-wired")
+
+    def test_mutation_the_lane_row_carries_a_count_local(self):
+        self._expect(self._mutate("    tags[kSparkRegistryVerifyWorkersActiveTag] = std::move(workers_active);\n",
+                                  "    tags[kSparkRegistryVerifyWorkersActiveTag] = std::move(strike_faults);\n",
+                                  path=HB_HPP), "R11", "cross-wired")
+
+    def test_mutation_a_local_is_built_from_the_wrong_field(self):
+        self._expect(self._mutate_in_fn(
+            HB_HPP, r"void\s+emit_spark_registry_verify_tags\(",
+            lambda b: self._swap(b, "std::string lost = sat(s->verify_lost_total);",
+                                 "std::string lost = sat(s->verify_undecided_total);")),
+            "R14", "wrong field")
+
+    # ---- server: presence index, accumulate and the call site ----
+    def test_mutation_the_presence_index_moves_to_one(self):
+        self._expect(self._mutate("kSparkRegistryVerifyPresenceIndex = 0;", "kSparkRegistryVerifyPresenceIndex = 1;",
+                                  path=TABLE_HPP), "R14", "is not 0")
+
+    def test_mutation_the_presence_index_assert_is_dropped(self):
+        self._expect(self._mutate("static_assert(kSparkRegistryVerifyPresenceIndex < kNSparkRegistryVerifyRows,",
+                                  "static_assert(true || kSparkRegistryVerifyPresenceIndex < kNSparkRegistryVerifyRows,",
+                                  path=TABLE_HPP), "R14", "static_assert")
+
+    def test_mutation_the_max_comparison_is_flipped(self):
+        self._expect(self._mutate_in_fn(
+            HELPER_HPP, r"void\s+accumulate_spark_count_max_set\(",
+            lambda b: self._swap(b, "values[k] > bucket.max[k]", "values[k] < bucket.max[k]")),
+            "R7", "comparison direction")
+
+    def test_mutation_the_valid_guard_is_removed_from_the_max_update(self):
+        self._expect(self._mutate_in_fn(
+            HELPER_HPP, r"void\s+accumulate_spark_count_max_set\(",
+            lambda b: self._swap(b, "        if (!valid[k])\n            continue;\n", "")),
+            "R7", "comparison direction")
+
+    def test_mutation_the_reporting_increment_is_removed(self):
+        self._expect(self._mutate_in_fn(
+            HELPER_HPP, r"void\s+accumulate_spark_count_max_set\(",
+            lambda b: self._swap(b, "    ++bucket.counts.reporting;\n", "")), "R7", "reporting increment")
+
+    def test_mutation_the_rejected_increment_is_removed(self):
+        self._expect(self._mutate_in_fn(
+            HELPER_HPP, r"void\s+accumulate_spark_count_max_set\(",
+            lambda b: self._swap(b, "        ++bucket.counts.rejected;\n", "        (void)0;\n")),
+            "R7", "rejected")
+
+    def test_mutation_the_count_rows_are_no_longer_counted(self):
+        self._expect(self._mutate_in_fn(
+            HELPER_HPP, r"void\s+accumulate_spark_count_max_set\(",
+            lambda b: self._swap(b, "            ++bucket.counts.counts[i];\n", "            (void)i;\n")),
+            "R7", "counted[i]")
+
+    _ACC_CALL = ("        accumulate_spark_count_max_set(snap.status_tags, srv_keys, kSparkRegistryVerifyPresenceIndex,\n"
+                 "                                       srv_max_keys, kSparkRegistryVerifyMaxRows, srv_os[net_os]);\n")
+
+    def test_mutation_the_accumulate_call_is_wrapped_in_a_braceless_if_false(self):
+        self._expect(self._mutate(self._ACC_CALL, "        if (false)\n" + self._ACC_CALL, path=REGISTRY_CPP),
+                     "R7", "unconditional statement")
+
+    def test_mutation_the_accumulate_call_is_wrapped_in_a_braced_condition(self):
+        self._expect(self._mutate(self._ACC_CALL, "        if (net_os.empty()) {\n" + self._ACC_CALL + "        }\n",
+                                  path=REGISTRY_CPP), "R7", "unconditional statement")
+
+    def test_mutation_the_accumulate_call_follows_an_else(self):
+        self._expect(self._mutate(self._ACC_CALL, "        if (false) {\n        } else\n" + self._ACC_CALL,
+                                  path=REGISTRY_CPP), "R7", "unconditional statement")
+
+    def test_mutation_the_accumulate_call_is_duplicated(self):
+        self._expect(self._mutate(self._ACC_CALL, self._ACC_CALL + self._ACC_CALL, path=REGISTRY_CPP),
+                     "R7", "times")
+
+    def test_mutation_the_max_gauge_is_described_as_a_counter(self):
+        self._expect(self._mutate("for (const auto& m : detail::kSparkRegistryVerifyMaxRows)\n"
+                                  "            metrics_.describe(m.gauge, m.help, \"gauge\");",
+                                  "for (const auto& m : detail::kSparkRegistryVerifyMaxRows)\n"
+                                  "            metrics_.describe(m.gauge, m.help, \"counter\");", path=SERVER_CPP),
+                     "R7", "type other than")
+
+    def test_mutation_a_count_gauge_is_described_as_a_counter(self):
+        self._expect(self._mutate("for (const auto& m : detail::kSparkRegistryVerifyRows)\n"
+                                  "            metrics_.describe(m.gauge, m.help, \"gauge\");",
+                                  "for (const auto& m : detail::kSparkRegistryVerifyRows)\n"
+                                  "            metrics_.describe(m.gauge, m.help, \"counter\");", path=SERVER_CPP),
+                     "R7", "type other than")
+
+    def test_mutation_a_meta_gauge_is_described_as_a_counter(self):
+        self._expect(self._mutate("detail::kSparkRegistryVerifyReportingHelp, \"gauge\");",
+                                  "detail::kSparkRegistryVerifyReportingHelp, \"counter\");", path=SERVER_CPP),
+                     "R7", "type other than")
 
 
 if __name__ == "__main__":
