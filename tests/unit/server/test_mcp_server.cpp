@@ -35941,6 +35941,44 @@ std::string mg_seed_group(yuzu::server::ManagementGroupStore& store, const std::
 
 } // namespace
 
+TEST_CASE(
+    "MCP update_management_group: a group read that cannot answer is a retryable store fault, "
+    "not \"group not found\"",
+    "[mcp][pg][management_group][degrade]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto gid = mg_seed_group(store, "mcp-read-degraded");
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.start();
+    {
+        auto held = hold_all_leases(pool); // the store's own read cannot get a connection
+        auto res = ts.call(mg_update_body({{"group_id", gid}, {"name", "renamed"}}));
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInternalError);
+        CHECK(body["error"]["message"] == "management group store unavailable");
+        REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+        CHECK(body["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
+        CHECK_FALSE(body.contains("result"));
+    }
+    // With the pool back, the group is unchanged and a real absence is still "group not found".
+    const auto g = store.get_group(gid);
+    REQUIRE(g.has_value());
+    CHECK(g->name == "mcp-read-degraded");
+    auto absent = ts.call(mg_update_body({{"group_id", "no-such-group"}, {"name", "x"}}));
+    REQUIRE(absent);
+    auto abody = nlohmann::json::parse(absent->body);
+    REQUIRE(abody.contains("error"));
+    CHECK(abody["error"]["code"] == kInvalidParams);
+    CHECK(abody["error"]["message"] == "group not found");
+}
+
 TEST_CASE("MCP update_management_group: an unstorable attempted row refuses the update, retryable, "
           "and the group is unchanged",
           "[mcp][pg][management_group][mgmt-audit-first]") {

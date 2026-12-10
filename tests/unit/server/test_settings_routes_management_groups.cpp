@@ -303,6 +303,35 @@ void exec_sql_in_hook(const std::string& dsn, const char* sql) {
 
 } // namespace
 
+TEST_CASE(
+    "management-groups fragment: a group list that cannot be read is not shown as zero groups",
+    "[pg][settings][management-groups][degrade]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    ManagementGroup g;
+    g.name = "still-here";
+    g.membership_type = "static";
+    REQUIRE(h.mgmt_group_store.create_group(g).has_value());
+
+    {
+        std::vector<decltype(h.pool.acquire())> held; // every connection of the store's own pool
+        for (std::size_t i = 0; i < h.pool.size(); ++i) {
+            held.push_back(h.pool.acquire());
+            REQUIRE(held.back());
+        }
+        auto res = h.sink.Get("/fragments/settings/management-groups");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->body.find("could not be read") != std::string::npos);
+        CHECK(res->body.find("Total groups") == std::string::npos);
+    }
+    // With the pool back, the same page lists the group.
+    auto res = h.sink.Get("/fragments/settings/management-groups");
+    REQUIRE(res);
+    CHECK(res->body.find("still-here") != std::string::npos);
+    CHECK(res->body.find("could not be read") == std::string::npos);
+}
+
 TEST_CASE("management-groups fragment escapes a name containing markup",
           "[pg][settings][management-groups][security]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);

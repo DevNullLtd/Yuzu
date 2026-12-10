@@ -2155,7 +2155,14 @@ std::string SettingsRoutes::render_management_groups_fragment() {
     if (!mgmt_group_store_ || !mgmt_group_store_->is_open())
         return "<span class=\"muted\">Management group store not available</span>";
 
-    auto groups = mgmt_group_store_->list_groups();
+    // list_groups_checked (not the fail-soft list_groups()): a degraded read must not render as
+    // "Total groups: 0" and an empty table, which an operator reads as "no groups" (and, after a
+    // create or delete re-renders this fragment, as "the group I just made is gone").
+    auto groups_read = mgmt_group_store_->list_groups_checked();
+    if (!groups_read)
+        return "<span class=\"muted\">Management groups could not be read just now (the store "
+               "is degraded). Reload to try again.</span>";
+    auto groups = std::move(*groups_read);
 
     std::unordered_map<std::string, std::vector<const ManagementGroup*>> children_map;
     std::vector<const ManagementGroup*> roots;

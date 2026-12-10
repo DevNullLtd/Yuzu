@@ -16634,16 +16634,24 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "application/json");
                     return;
                 }
-                auto existing = mgmt_store->get_group(group_id);
+                // get_group_checked (not the fail-soft get_group()): a store-not-open,
+                // pool-timeout or query-error degrade is a retryable store fault, never a flat
+                // "group not found" (the REST twin's PUT route does the same, and so do
+                // get_management_group and add_management_group_member). Only an authoritative
+                // absence is "group not found".
+                const auto existing_read = mgmt_store->get_group_checked(group_id);
+                if (!existing_read) {
+                    spdlog::warn("update_management_group group read failure: {}",
+                                 ::yuzu::log_key_token(existing_read.error()));
+                    mcp_audit("failure", "store_error");
+                    res.set_content(a4_error(kInternalError, "management group store unavailable",
+                                             "retry shortly",
+                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
+                    return;
+                }
+                const auto& existing = *existing_read; // std::optional<ManagementGroup>
                 if (!existing) {
-                    // retry-hint-exempt: this write path stays on the fail-soft
-                    // get_group() (unlike get_management_group above, which
-                    // moved to get_group_checked for #1762) — a collapsed
-                    // not-found/degrade nullopt answered as a flat
-                    // "group not found". REST's PUT route differs: it reads
-                    // through get_group_checked and answers a failed read as
-                    // a store fault (503), only an authoritative absence as
-                    // 404.
                     mcp_audit("denied", "group not found");
                     res.set_content(a4_error(kInvalidParams, "group not found"), "application/json");
                     return;
