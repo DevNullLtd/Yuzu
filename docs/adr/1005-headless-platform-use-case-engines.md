@@ -2780,12 +2780,17 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      - **Audit.** Opening one Baseline's detail is audited as
        `guaranteed_state.baseline.view` before any not-found answer, fail-closed
        on REST (`503` with `Sec-Audit-Failed: true`) and set-and-proceed on MCP
-       (`audit_persisted:false`). The list is not audited. A service-scoped
-       denial writes `guaranteed_state.baseline.read`.
+       (`audit_persisted:false`). The list is not audited (on MCP it writes only the
+       generic `mcp.list_guardian_baselines` row), and the dashboard Baseline
+       fragments are unaudited by design. A service-scoped denial writes
+       `guaranteed_state.baseline.read` on REST only; on MCP the refusal is the
+       generic `mcp.<tool>` row with result `denied`.
      - **The census is raw.** The detail reports each member's stored per-device
        verdicts as they are (`census_basis` is `raw`) with no offline folding and
        no not-implemented accounting, so it can differ from the dashboard
-       percentage; the three dashboard renderers share one model but keep their
+       percentage, and it is a per-Guard census across every device that has
+       reported (not limited to the Baseline's assigned groups) over the LIVE
+       members (`census_member_set` is `live`); the three dashboard renderers share one model but keep their
        own percentage rule. Wire reference: `docs/user-manual/rest-api.md`,
        `docs/user-manual/mcp.md`, `docs/user-manual/guaranteed-state.md`; audit
        rows: `docs/user-manual/audit-log.md`.
