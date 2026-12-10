@@ -5329,7 +5329,7 @@ also take
 failing when `meson test --suite agent --test-args '[tag]'` appends a second
 positional spec. It does not make that a targeted run: Catch2 binds the extra
 spec to the LAST comma-separated OR term only, so it is exact only for the
-comma-free shards C, D and F, it widens shards A, B and E, and a mistyped tag is no longer loud. Run the binary
+comma-free shards C, D and F, it widens shards A, B and E, and a mistyped tag is not loud. Run the binary
 directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 `docs/build-guide.md` "Direct binary invocation"). Repro (2026-10-01, Linux
 `build-linux/tests/yuzu_agent_tests`, `<shard spec> '[nonexistent_zzz]'
