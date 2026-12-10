@@ -97,15 +97,17 @@ inline constexpr SparkCountRow kSparkRegistryVerifyRows[] = {
      "yuzu_fleet_agents_spark_registry_verify_undecided",
      "Agents that had a Registry verification (periodic or chain event) whose probe could not "
      "decide at least once (heartbeat tag yuzu.spark_registry_verify_undecided). A diagnostic "
-     "that can precede a fault: three undecided results in a row on one watch fault it. "
+     "that can precede a fault: a watch faults on its third strike in a row, and an "
+     "undecided result is a strike (the exceptions are under the strike_faults gauge). "
      "Counts only agents in yuzu_fleet_agents_spark_registry_verify_reporting for the same "
      "os. Since that agent process started, not currently. Per core replica (sum across "
      "replicas): an agent with no heartbeat for more than 90 s leaves the count. Names no "
      "agent, agent-reported, no alert reads it. Diagnostic only, not control evidence."},
     {"yuzu.spark_registry_verify_name_undecided",
      "yuzu_fleet_agents_spark_registry_verify_name_undecided",
-     "Agents that had a Registry verification attempt a key-name query and obtain no "
-     "comparable pair at least once (heartbeat tag "
+     "Agents that had a Registry verification fail to reach or compare a name verdict at "
+     "least once (a key-name read that could not be completed or was never made, a held "
+     "key deleted, or an ancestor-mode probe that returned no result; heartbeat tag "
      "yuzu.spark_registry_verify_name_undecided). Counts only agents in "
      "yuzu_fleet_agents_spark_registry_verify_reporting for the same os. Since that agent "
      "process started, not currently. Per core replica (sum across replicas): an agent with "
@@ -114,17 +116,20 @@ inline constexpr SparkCountRow kSparkRegistryVerifyRows[] = {
     {"yuzu.spark_registry_commit_name_missing",
      "yuzu_fleet_agents_spark_registry_commit_name_missing",
      "Agents that committed a non-root Registry watch that recorded no canonical key name at "
-     "least once (heartbeat tag yuzu.spark_registry_commit_name_missing). Such a watch cannot "
-     "be name-checked. Counts only agents in "
+     "least once (heartbeat tag yuzu.spark_registry_commit_name_missing). Such a watch has no "
+     "recorded name to compare a held name against. Counts only agents in "
      "yuzu_fleet_agents_spark_registry_verify_reporting for the same os. Since that agent "
      "process started, not currently. Per core replica (sum across replicas): an agent with "
      "no heartbeat for more than 90 s leaves the count. Names no agent, agent-reported, no "
      "alert reads it. Diagnostic only, not control evidence."},
     {"yuzu.spark_registry_verify_strike_faults",
      "yuzu_fleet_agents_spark_registry_verify_strike_faults",
-     "Agents that had a Registry watch faulted by the strike threshold (the third consecutive "
-     "undecided verification result) at least once (heartbeat tag "
-     "yuzu.spark_registry_verify_strike_faults). Counts only agents in "
+     "Agents that had a Registry watch faulted by the strike threshold at least once "
+     "(heartbeat tag yuzu.spark_registry_verify_strike_faults). The threshold is 3 strikes "
+     "in a row. A strike is an undecided verification result, except that a deleted held key "
+     "that is the only indecision is excused once per handle. A decided chain event result "
+     "on a non-root watch with no recorded name also strikes, and the third such strike "
+     "faults the watch even when decided results fall between them. Counts only agents in "
      "yuzu_fleet_agents_spark_registry_verify_reporting for the same os. Since that agent "
      "process started, not currently. Per core replica (sum across replicas): an agent with "
      "no heartbeat for more than 90 s leaves the count. Names no agent, agent-reported, no "

@@ -3623,8 +3623,8 @@ until the agent restarts, so claim no fleet evidence from a rig run.
 Eight heartbeat tags export the path-verification values of the Windows registry-watching part of the
 Guardian Spark detection engine (the "Registry mechanism", see `guaranteed-state.md`): whether the
 agent has ever launched a periodic path check, whether a verification launch was refused, found a
-lost path, could not decide, faulted a watch on its third undecided result, or met a watch that
-recorded no key name, and how many verification workers the agent's lane holds now. The server
+lost path, could not decide, could not reach or compare a name verdict, faulted a watch at the strike
+threshold, or met a watch that recorded no key name, and how many verification workers the agent's lane holds now. The server
 publishes the seven counts as a **count of agents** (those with a value above 0), not a fleet sum, in
 the same shape as the File gauges above, and the eighth, the lane occupancy, as a **fleet maximum**
 (`_max`, per `os`).
@@ -3673,18 +3673,27 @@ not a fault, for example because the first interval has not elapsed or every wat
 key itself (a watch with an empty subkey), which the periodic check never verifies. Chain event checks are not counted in it. So the witness is at
 most `_reporting`, equality is not expected, and a gap between them is not a finding by itself.
 
-**What the counts say.** `..._verify_lost` and `..._verify_undecided` count verifications of either
-kind, periodic or chain event, so they also move on an agent that has never launched a periodic check.
-`..._verify_lost` is path level only: it counts a watched key whose path now names only an ancestor
-key. A key that was renamed or re-pointed, or a hive that was unloaded, is judged by a name check
-whose lost verdict is not exported.
-`..._verify_name_undecided` counts a key-name query that was attempted and produced no comparable pair.
-`..._commit_name_missing` counts a committed non-root watch that recorded no canonical key name (the
-watch cannot be name-checked); it moves whether or not the path check is on. `..._verify_strike_faults`
-counts a watch faulted by its third consecutive undecided result. `..._verify_undecided` counts
-path-level undecided results and can precede a fault; a name-level undecided result strikes the same
-three-in-a-row rule but is counted in `..._verify_name_undecided`, so a watch can fault while
-`..._verify_undecided` stays `0`, and `..._verify_strike_faults` is the row that shows the fault.
+**What the counts say.** Each gauge counts agents whose matching counter is above 0. `..._verify_lost`
+and `..._verify_undecided` follow verifications of either kind, periodic or chain event, so they also
+move on an agent that has never launched a periodic check. `..._verify_lost` is path level only: an
+agent counts when a watched key's path now names only an ancestor key. A key that was renamed or
+re-pointed, or a hive that was unloaded, is judged by a name check whose lost verdict is not exported.
+`..._verify_name_undecided` counts agents that had a verification fail to reach or compare a name
+verdict: a key-name read that could not be completed or was never made (no handle duplicate was taken),
+a held key that was deleted, or an Ancestor-mode probe that returned no result (the probe can expire
+before it reaches a name query). `..._commit_name_missing` counts agents that committed a non-root
+watch which recorded no canonical key name: for such a watch the comparison of the held name against a
+recorded name is unavailable; it moves whether or not the path check is on.
+`..._verify_strike_faults` counts agents that had a watch faulted at the strike threshold, which is
+3 strikes in a row (`kRegVerifyUnverifiableFaultStreak`). A strike is an undecided result, except that
+a deleted held key that is the only indecision is excused once per handle (it neither counts nor
+resets the run). One exception goes the other way: a decided chain event result on a non-root watch
+with no recorded name is taken as a strike too, and the third such strike faults the watch even when
+decided results fall between them (one such run per episode, until a name is recorded).
+`..._verify_undecided` follows path-level undecided results and can precede a fault; a name-level
+undecided result strikes under the same rule but is counted in `..._verify_name_undecided`, so a watch
+can fault while `..._verify_undecided` stays `0`, and `..._verify_strike_faults` is the row that shows
+the fault.
 
 **The refusal row is endpoint incidence, not volume.** `..._verify_admission_rejected` counts agents
 that had a verification launch refused at least once since they started (the lane was at its cap, or a
@@ -3710,10 +3719,10 @@ per core replica (take the maximum across replicas, not the sum).
 | `yuzu_fleet_agents_spark_registry_verify_launched{os}` | gauge | Agents that have launched at least one periodic Registry path check since the agent process started (`yuzu.spark_registry_verify_launched` is `1`). A historical latch: not a health state, and `0` is not a fault. Chain event checks are not counted. Counts only agents in `..._spark_registry_verify_reporting` for the same `os`. Published every sweep, `0` included, for an `os` whose `_reporting` is above 0, and **absent** elsewhere. Per core replica (sum across replicas for a fleet total, never for an alert). No per-agent axis. No alert |
 | `yuzu_fleet_agents_spark_registry_verify_admission_rejected{os}` | gauge | Agents that had a Registry verification launch refused at least once, since that agent's last restart, not currently. Endpoint incidence of a routine event: above `0` is not a fault, `0` is not required, and it shows neither magnitude nor current pressure. Same population, publication and caveats as the row above. No alert |
 | `yuzu_fleet_agents_spark_registry_verify_lost{os}` | gauge | Agents that had a Registry verification (periodic or chain event) find a watched key's path lost at least once, since that agent's last restart. Path level only: the path now names only an ancestor key; a renamed or re-pointed key or an unloaded hive is judged by a name check whose lost verdict is not exported. Same population and publication. No alert |
-| `yuzu_fleet_agents_spark_registry_verify_undecided{os}` | gauge | Agents that had a Registry verification (periodic or chain event) whose probe could not decide at least once, since that agent's last restart. Can precede a fault: three undecided results in a row on one watch fault it. Same population and publication. No alert |
-| `yuzu_fleet_agents_spark_registry_verify_name_undecided{os}` | gauge | Agents that had a Registry verification attempt a key-name query and obtain no comparable pair at least once, since that agent's last restart. Same population and publication. No alert |
-| `yuzu_fleet_agents_spark_registry_commit_name_missing{os}` | gauge | Agents that committed a non-root Registry watch that recorded no canonical key name at least once, since that agent's last restart. Such a watch cannot be name-checked. Same population and publication. No alert |
-| `yuzu_fleet_agents_spark_registry_verify_strike_faults{os}` | gauge | Agents that had a Registry watch faulted by the strike threshold (the third consecutive undecided result) at least once, since that agent's last restart. Same population and publication. No alert |
+| `yuzu_fleet_agents_spark_registry_verify_undecided{os}` | gauge | Agents that had a Registry verification (periodic or chain event) whose probe could not decide at least once, since that agent's last restart. Can precede a fault: a watch faults on its third strike in a row, and an undecided result is a strike (exceptions in the next rows). Same population and publication. No alert |
+| `yuzu_fleet_agents_spark_registry_verify_name_undecided{os}` | gauge | Agents that had a Registry verification fail to reach or compare a name verdict at least once, since that agent's last restart: a key-name read that could not be completed or was never made, a held key that was deleted, or an Ancestor-mode probe that returned no result. Same population and publication. No alert |
+| `yuzu_fleet_agents_spark_registry_commit_name_missing{os}` | gauge | Agents that committed a non-root Registry watch that recorded no canonical key name at least once, since that agent's last restart. Such a watch has no recorded name to compare a held name against. Same population and publication. No alert |
+| `yuzu_fleet_agents_spark_registry_verify_strike_faults{os}` | gauge | Agents that had a Registry watch faulted by the strike threshold at least once, since that agent's last restart. The threshold is 3 strikes in a row. A strike is an undecided result, except that a deleted held key that is the only indecision is excused once per handle. A decided chain event result on a non-root watch with no recorded name also strikes, and the third such strike faults the watch even when decided results fall between them. Same population and publication. No alert |
 | `yuzu_fleet_spark_registry_verify_workers_active_max{os}` | gauge | Largest number of Registry verification workers outstanding on one agent's lane at its latest heartbeat, over the measured agents of that `os`. Live, not cumulative and not a sum; the production lane cap is 4 per agent. Values above 16 are rejected, never clamped. Published every sweep while `_reporting` is above 0 AND a measured agent sent a valid value, and **absent** otherwise. Per core replica (take the maximum across replicas). Read by one alert, `YuzuSparkRegistryVerifyLaneSaturated` (below) |
 | `yuzu_fleet_agents_spark_registry_verify_reporting{os}` | gauge | Agents **of that OS** with a heartbeat in the last 90 s whose latest heartbeat carried a valid `yuzu.spark_registry_verify_launched` tag (`0` or `1`) and the seven other verification tags: agents with the Registry path check configured (interval above 0) that have committed at least one Registry watch since the agent process started, including agents whose Registry watches have since all been removed. An agent reporting `0` in the marker tag is counted. Not the agents watching now and not the agents being checked. Published every sweep, `0` included, for each `os` with at least one agent heard from in the last 90 s, and absent for an `os` with none |
 | `yuzu_fleet_agents_spark_registry_verify_tag_rejected{os}` | gauge | Agents **of that OS** whose latest heartbeat carried at least one of the eight tags but not a valid complete set, or a value the server refused. Invalid, incomplete or out-of-contract telemetry, not proof of forgery. An agent whose whole tag map was removed in transit (see "Heartbeat tag limit" below) is NOT counted here; it leaves `_reporting`. Zeros in the counts are a clean reading only where this is `0`, and `0` does not show that every expected agent reported. Published every sweep, `0` included, for each `os` seen |
@@ -3727,7 +3736,7 @@ trailing `0`. The `os` label is normalised from an agent-controlled tag and boun
 is not an authenticated OS identity. A sweep that throws part-way can leave these families
 half-published, which is why `yuzu_fleet_health_sweep_last_success_timestamp_seconds` is the "rollup is
 current" signal. The publisher clears `_reporting` first and sets it last, so a visible positive
-`_reporting` is never beside this sweep's missing counts or maximum, but it is not atomic for a scrape
+`_reporting` is never beside a count or a maximum that this sweep computed but is missing, but it is not atomic for a scrape
 (the batch write is #10041).
 
 **Versions.** The tags travel in the whole-tag-map heartbeat. The agent writes the eight together with
@@ -3789,8 +3798,9 @@ repair.
 **When `..._tag_rejected` stays above 0.** The gauge counts agents per `os` and cannot name one; the
 server logs nothing per rejected agent. First compare `..._verify_reporting{os}` with
 `yuzu_fleet_agents_by_os{os}`, and check `yuzu_fleet_agents_by_version` for a mixed fleet: a partial
-set comes from an agent build that disagrees with the closed set, so roll the agents to one build and
-never relax the server. Second, an agent over the heartbeat tag limit leaves `_reporting` without
+set can come from an agent build that disagrees with the closed set (roll the agents to one build and
+never relax the server) or from an out-of-memory failure part-way through the agent's write (see
+"Versions" above). Second, an agent over the heartbeat tag limit leaves `_reporting` without
 moving `_tag_rejected` (above). Third, one agent can forge the value, so treat a steady non-zero as
 telemetry hygiene, not an incident, and never page on it. If the counts are frozen while
 `yuzu_fleet_health_sweep_last_success_timestamp_seconds` stops advancing, the sweep is failing (check
@@ -3979,10 +3989,10 @@ two rows are new in rung 9c PR-3, and the rows after them were added by #5403, #
 | `yuzu.spark_registry_verify_launched` | A **latched witness**, exactly `0` or `1` (#7658): `1` once the agent has launched at least one periodic Registry path check since the process started (chain event checks are not counted). **Presence-gated**: all eight `yuzu.spark_registry_*` verification tags ship together, **including `0`**, only when the Registry path check is configured (interval above 0) AND the Registry mechanism has committed at least one watch since the agent started, and none ship before. This is the **presence tag**: the agent writes it last, and the server counts an agent only if all eight are present and this one is exactly `0` or `1`. | The server counts agents with `1` (`yuzu_fleet_agents_spark_registry_verify_launched{os}`, see "Spark Registry verification fleet gauges"). `0` is not a fault and can last indefinitely on a healthy agent. A diagnostic, not control evidence. |
 | `yuzu.spark_registry_verify_admission_rejected` | Registry verification launches refused (the lane was at its cap, or a worker thread could not be started), periodic and chain event. Cumulative for the agent process, saturated at 1,000,000,000, shipped with the set above. | Counted as agents above 0. Routine on a loaded agent: above 0 is not a fault and 0 is not required; endpoint incidence only. |
 | `yuzu.spark_registry_verify_lost` | Registry verifications (periodic or chain event) that found a watched key's path lost (path level only: the path now names only an ancestor key; the name-check lost verdict is not exported). Cumulative, saturated, shipped with the set. | Counted as agents above 0. |
-| `yuzu.spark_registry_verify_undecided` | Registry verifications (periodic or chain event) whose probe could not decide. Cumulative, saturated, shipped with the set. | Counted as agents above 0. Three undecided results in a row on one watch fault it. |
-| `yuzu.spark_registry_verify_name_undecided` | Registry verifications that attempted a key-name query and obtained no comparable pair. Cumulative, saturated, shipped with the set. | Counted as agents above 0. |
-| `yuzu.spark_registry_commit_name_missing` | Commits of a non-root Registry watch that recorded no canonical key name. Cumulative, saturated, shipped with the set. | Counted as agents above 0. Such a watch cannot be name-checked. |
-| `yuzu.spark_registry_verify_strike_faults` | Registry watches faulted by the strike threshold (the third consecutive undecided result). Cumulative, saturated, shipped with the set. | Counted as agents above 0. |
+| `yuzu.spark_registry_verify_undecided` | Registry verifications (periodic or chain event) whose probe could not decide. Cumulative, saturated, shipped with the set. | Counted as agents above 0. A watch faults on its third strike in a row, and an undecided result is a strike (exceptions under `verify_strike_faults`). |
+| `yuzu.spark_registry_verify_name_undecided` | Registry verifications that failed to reach or compare a name verdict: a key-name read that could not be completed or was never made, a held key deleted, or an Ancestor-mode probe that returned no result. Cumulative, saturated, shipped with the set. | Counted as agents above 0. |
+| `yuzu.spark_registry_commit_name_missing` | Commits of a non-root Registry watch that recorded no canonical key name. Cumulative, saturated, shipped with the set. | Counted as agents above 0. Such a watch has no recorded name to compare a held name against. |
+| `yuzu.spark_registry_verify_strike_faults` | Registry watches faulted by the strike threshold: 3 strikes in a row, where a strike is an undecided result (a deleted held key that is the only indecision is excused once per handle), or a decided chain event result on a non-root watch with no recorded name, whose third such strike faults the watch even with decided results between. Cumulative, saturated, shipped with the set. | Counted as agents above 0. |
 | `yuzu.spark_registry_verify_workers_active` | The Registry verification lane's outstanding-worker count (parked or running) at the heartbeat: a **live reading**, not cumulative, sent as a plain decimal and **not** saturated. Shipped with the set. | The server publishes the largest valid value per `os` (`yuzu_fleet_spark_registry_verify_workers_active_max{os}`); above 16 is rejected, never clamped. Read by one alert, `YuzuSparkRegistryVerifyLaneSaturated`. |
 | `yuzu.guardian_retained_tombstones` | Dead Queued Arm claims that still hold their rule-to-key index entry, a **current** count (#5404). **Sparse**: omitted at 0. | Expected permanently 0 in production (it needs a failed index release, which cannot happen outside a test seam). Computed by an O(claims) scan once per heartbeat. |
 | `yuzu.guardian_detach_sweep_left_residue` | Detaches whose last-on-key sweep left the claim queue non-empty and took the synchronous residue fallback (#5404). **Sparse**; cumulative. | An accepted, counted outcome that runs the backend disarm under the runtime's registry lock (a hang there also stalls the heartbeat thread, so the agent goes stale); also counted in `yuzu.guardian_detach_claim_failures`. |
