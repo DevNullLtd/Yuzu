@@ -14,6 +14,7 @@
 #include "session_bridge_linux_rules.hpp"
 
 #include <yuzu/agent/scoped_fd.hpp>
+#include <yuzu/plugin.h> // YUZU_EXPORT
 
 #include <chrono>
 #include <cstdint>
@@ -35,13 +36,13 @@ using SessionReader = std::function<LoginSessionsRead(std::chrono::milliseconds)
 
 /// The kernel gate: `getsockopt(SO_PEERPIDFD)` on a socket pair, classified by classify_pidfd_probe. A
 /// feature probe, never a version text: it answers false below Linux 6.5.
-[[nodiscard]] bool peer_pidfd_supported();
+[[nodiscard]] YUZU_EXPORT bool peer_pidfd_supported();
 
 /// What the kernel says of the peer of the connected socket `fd`, in the order the route gate pins:
 /// SO_PEERCRED, SO_PEERPIDFD into an owned descriptor, the peer's /proc/<pid>/cgroup, then a zero-timeout
 /// poll of the pidfd, which must still show the process alive (so the pid was not reused for the read).
 /// Every step that fails leaves its field false or empty: classify_peer refuses what is not proved.
-[[nodiscard]] PeerFacts probe_peer(int fd);
+[[nodiscard]] YUZU_EXPORT PeerFacts probe_peer(int fd);
 
 /// Publish this start's socket for `uid` in `dir` and wait for the helper to dial it. The socket is bound
 /// under a staging name, made mode 0666, put to listen and then renamed onto rendezvous_path, so the
@@ -49,7 +50,7 @@ using SessionReader = std::function<LoginSessionsRead(std::chrono::milliseconds)
 /// Each accepted peer goes to `probe`: a peer of another user is dropped and the wait goes on (at most
 /// kMaxStrayPeers of them); a peer of `uid` that is not proved to be the helper ends the start. The
 /// error is the provenance token of the refusal. `dir` must exist: it is systemd's RuntimeDirectory.
-[[nodiscard]] std::expected<ScopedFd, std::string>
+[[nodiscard]] YUZU_EXPORT std::expected<ScopedFd, std::string>
 rendezvous_accept(std::string_view dir, std::uint32_t uid, std::chrono::steady_clock::time_point until,
                   const PeerProbe& probe);
 
@@ -59,13 +60,13 @@ rendezvous_accept(std::string_view dir, std::uint32_t uid, std::chrono::steady_c
 /// SO_PEERCRED on the connected end; the socket is returned only when helper_trusts_daemon accepts both.
 /// `nobody_listening`: no directory, no socket, or a refused connect: the daemon is not waiting.
 /// `failed`: anything else, a listener that is not the daemon's included. `bound` must be positive.
-[[nodiscard]] std::expected<ScopedFd, HelperDial> dial_rendezvous(std::string_view dir, std::uint32_t uid,
-                                                                  std::chrono::milliseconds bound);
+[[nodiscard]] YUZU_EXPORT std::expected<ScopedFd, HelperDial>
+dial_rendezvous(std::string_view dir, std::uint32_t uid, std::chrono::milliseconds bound);
 
 /// The backend with its seams: `gate` is asked before any socket is bound, `dir` is where sockets are
 /// published, `unit_dirs` are where the helper's path unit must be installed, `probe` judges each peer
 /// and `read_sessions` lists logind's sessions.
-[[nodiscard]] std::unique_ptr<SessionBackend>
+[[nodiscard]] YUZU_EXPORT std::unique_ptr<SessionBackend>
 make_linux_session_backend_for_test(PidfdGate gate, std::string dir,
                                     std::vector<std::string> unit_dirs, PeerProbe probe,
                                     SessionReader read_sessions);
