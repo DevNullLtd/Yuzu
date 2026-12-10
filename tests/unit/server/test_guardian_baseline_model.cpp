@@ -310,3 +310,41 @@ TEST_CASE("baseline JSON projection: key order, new fields, escaping",
     bad.name = "bad\xff";
     CHECK_NOTHROW(baseline_json_text(baseline_summary_json(bad)));
 }
+
+TEST_CASE("baseline_apply_list_cap: cap-1, cap, cap+1 and a zero cap",
+          "[guardian_baseline_model]") {
+    SECTION("under the cap keeps everything") {
+        const auto r = baseline_apply_list_cap(4, 5);
+        CHECK(r.kept == 4);
+        CHECK_FALSE(r.truncated);
+    }
+    SECTION("exactly the cap keeps everything and is not truncated") {
+        const auto r = baseline_apply_list_cap(5, 5);
+        CHECK(r.kept == 5);
+        CHECK_FALSE(r.truncated);
+    }
+    SECTION("one over the cap keeps the cap and says truncated") {
+        const auto r = baseline_apply_list_cap(6, 5);
+        CHECK(r.kept == 5);
+        CHECK(r.truncated);
+    }
+    SECTION("an empty list is never truncated, even with a zero cap") {
+        const auto r = baseline_apply_list_cap(0, 0);
+        CHECK(r.kept == 0);
+        CHECK_FALSE(r.truncated);
+    }
+    SECTION("a zero cap keeps nothing and reports truncated when rows exist") {
+        const auto r = baseline_apply_list_cap(3, 0);
+        CHECK(r.kept == 0);
+        CHECK(r.truncated);
+    }
+    SECTION("the production cap is the one the list reads use") {
+        const auto at = baseline_apply_list_cap(kGuardianBaselineListCap, kGuardianBaselineListCap);
+        CHECK(at.kept == kGuardianBaselineListCap);
+        CHECK_FALSE(at.truncated);
+        const auto over =
+            baseline_apply_list_cap(kGuardianBaselineListCap + 1, kGuardianBaselineListCap);
+        CHECK(over.kept == kGuardianBaselineListCap);
+        CHECK(over.truncated);
+    }
+}

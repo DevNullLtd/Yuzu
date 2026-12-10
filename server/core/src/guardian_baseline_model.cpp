@@ -63,6 +63,11 @@ bool baseline_members_drifted(const std::string& lifecycle, const std::string& d
     return live_members != *deployed;
 }
 
+BaselineCapResult baseline_apply_list_cap(std::size_t total, std::size_t cap) noexcept {
+    const std::size_t kept = total < cap ? total : cap;
+    return {kept, total > kept};
+}
+
 BaselineAssignment baseline_split_assignment(const std::vector<BaselineGroupRef>& refs) {
     BaselineAssignment a;
     for (const auto& r : refs) {

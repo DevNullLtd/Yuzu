@@ -13504,6 +13504,106 @@ TEST_CASE("REST gs.baselines/{id}: the detail carries the live members, the enfo
     CHECK(h.audit_log[0].target_id == bid);
 }
 
+TEST_CASE("REST gs.baselines/{id}: a deployed Baseline in sync with its snapshot is not drifted",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    h.seed_rule("bl-r1", "guard-one");
+    h.seed_rule("bl-r2", "guard-two");
+    const auto bid = h.seed_deployed_baseline("In Sync Baseline", {"bl-r1", "bl-r2"});
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    CHECK(d["lifecycle"] == "deployed");
+    CHECK(d["drifted"] == false);
+    CHECK(d["snapshot_state"] == "ok");
+    CHECK(d["deployed_snapshot_members"] == nlohmann::json::array({"bl-r1", "bl-r2"}));
+    CHECK(d["members"].size() == 2);
+    CHECK(d["member_count"] == 2);
+}
+
+TEST_CASE("REST gs.baselines/{id}: a draft Baseline has an empty snapshot, snapshot_state none and "
+          "an empty assignment",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    h.seed_rule("bl-r1", "guard-one");
+    Baseline draft;
+    draft.name = "Draft Baseline";
+    auto bid = h.baseline_store->create_baseline(draft);
+    REQUIRE(bid.has_value());
+    REQUIRE(h.baseline_store->set_members(*bid, {"bl-r1"}).has_value());
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + *bid);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    CHECK(d["lifecycle"] == "draft");
+    CHECK(d["drifted"] == false);
+    CHECK(d["snapshot_state"] == "none");
+    CHECK(d["deployed_snapshot_members"] == nlohmann::json::array());
+    CHECK(d["assignment"]["include_groups"] == nlohmann::json::array());
+    CHECK(d["assignment"]["exclude_groups"] == nlohmann::json::array());
+    CHECK(d["members"].size() == 1);
+}
+
+TEST_CASE("REST gs.baselines/{id}: an unreadable deployed snapshot is drifted with snapshot_state "
+          "unreadable, never a quiet in-sync empty",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    h.seed_rule("bl-r1", "guard-one");
+    const auto bid = h.seed_deployed_baseline("Unreadable Baseline", {"bl-r1"});
+    Baseline b = *h.baseline_store->get_baseline(bid);
+    b.deployed_snapshot = "this is not json";
+    REQUIRE(h.baseline_store->update_baseline(b).has_value());
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    CHECK(d["lifecycle"] == "deployed");
+    CHECK(d["drifted"] == true);
+    CHECK(d["snapshot_state"] == "unreadable");
+    CHECK(d["deployed_snapshot_members"] == nlohmann::json::array());
+
+    // The list row agrees.
+    auto list = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(list);
+    const auto lj = nlohmann::json::parse(list->body);
+    REQUIRE(lj["data"].size() == 1);
+    CHECK(lj["data"][0]["snapshot_state"] == "unreadable");
+    CHECK(lj["data"][0]["drifted"] == true);
+}
+
+TEST_CASE("REST gs.baselines/{id}: an order-uncertain pair and an unrecognised state reach the "
+          "census as uncertain and unknown, and uncertain stays out of the total",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    h.seed_rule("bl-r1", "guard-one");
+    const auto bid = h.seed_deployed_baseline("Census Baseline", {"bl-r1"});
+    // A verdict first seen at 10:00:10, then an EARLIER-stamped one: the row keeps the verdict
+    // and is flagged order_uncertain.
+    h.seed_status("cu-1", "WS-9", "bl-r1", "guard.compliant", "2026-06-20T10:00:10Z");
+    h.seed_status("cu-2", "WS-9", "bl-r1", "drift.detected", "2026-06-20T10:00:00Z");
+    // A stored state the census does not recognise.
+    h.seed_raw_status("WS-8", "bl-r1", "weird-state", "t");
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    REQUIRE(d["members"].size() == 1);
+    const auto& m = d["members"][0]["census"];
+    CHECK(m["compliant"] == 1);
+    CHECK(m["unknown"] == 1);
+    CHECK(m["uncertain"] == 1);
+    CHECK(m["total"] == 2); // uncertain is not a bucket
+    CHECK(d["census"]["compliant"] == 1);
+    CHECK(d["census"]["unknown"] == 1);
+    CHECK(d["census"]["uncertain"] == 1);
+    CHECK(d["census"]["total"] == 2);
+}
+
 TEST_CASE("REST gs.baselines/{id}: a member whose rule left the catalogue is flagged unresolved",
           "[pg][rest][guaranteed_state][baselines]") {
     RestGsHarness h;

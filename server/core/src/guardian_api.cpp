@@ -155,8 +155,9 @@ public:
         }
         BaselineList out;
         out.total = all->size();
-        const std::size_t n = std::min(all->size(), kGuardianBaselineListCap);
-        out.truncated = all->size() > n;
+        const auto cap = baseline_apply_list_cap(all->size(), kGuardianBaselineListCap);
+        const std::size_t n = cap.kept;
+        out.truncated = cap.truncated;
         out.items.reserve(n);
         for (std::size_t i = 0; i < n; ++i) {
             const Baseline& b = (*all)[i];

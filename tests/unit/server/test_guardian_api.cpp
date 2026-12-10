@@ -955,18 +955,36 @@ TEST_CASE("GuardianApi::list_baselines: past the cap the list is cut and says so
     BaselineStore baseline_store{bl_pool};
     auto api = make_local_guardian_api(&store, &baseline_store);
 
-    const std::size_t n = yuzu::server::kGuardianBaselineListCap + 1;
-    for (std::size_t i = 0; i < n; ++i) {
+    const std::size_t cap = yuzu::server::kGuardianBaselineListCap;
+    auto add = [&](std::size_t i) {
         yuzu::server::Baseline b;
         b.name = std::format("bl-{:05}", i);
         REQUIRE(baseline_store.create_baseline(b).has_value());
+    };
+
+    // Exactly the cap: every row is returned and nothing is truncated.
+    for (std::size_t i = 0; i < cap; ++i)
+        add(i);
+    {
+        auto list = api->list_baselines();
+        REQUIRE(list.has_value());
+        CHECK(list->total == cap);
+        CHECK_FALSE(list->truncated);
+        CHECK(list->items.size() == cap);
+        CHECK(list->items.back().name == "bl-00499");
     }
+
+    // One past the cap: the cut drops the tail of the name order and says so.
+    add(cap);
     auto list = api->list_baselines();
     REQUIRE(list.has_value());
-    CHECK(list->total == n);
+    CHECK(list->total == cap + 1);
     CHECK(list->truncated);
-    REQUIRE(list->items.size() == yuzu::server::kGuardianBaselineListCap);
-    CHECK(list->items.front().name == "bl-00000"); // the cut drops the tail of the name order
+    REQUIRE(list->items.size() == cap);
+    CHECK(list->items.front().name == "bl-00000");
+    CHECK(list->items.back().name == "bl-00499");
+    for (const auto& item : list->items)
+        CHECK(item.name != "bl-00500");
 }
 
 TEST_CASE("GuardianApi::list_baselines: a degraded read behind the list is an error, never a short list",
@@ -1002,6 +1020,34 @@ TEST_CASE("GuardianApi::list_baselines: a degraded read behind the list is an er
     auto ok = api->list_baselines();
     REQUIRE(ok.has_value());
     CHECK(ok->items.size() == 2);
+}
+
+TEST_CASE("GuardianApi::list_baselines: with only drafts the member-count path degrades the list, "
+          "never a short list",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    // Drafts only: no row has a snapshot, so the list never calls get_members and the member
+    // table is read ONLY through the count.
+    make_baseline(baseline_store, "draft-a", {"r1", "r2"});
+    make_baseline(baseline_store, "draft-b", {"r1"});
+
+    exec_sql(bl_db.dsn(), "ALTER TABLE baseline_store.baseline_rules RENAME TO rules_broken");
+    auto list = api->list_baselines();
+    CHECK_FALSE(list.has_value());
+    exec_sql(bl_db.dsn(), "ALTER TABLE baseline_store.rules_broken RENAME TO baseline_rules");
+
+    auto ok = api->list_baselines();
+    REQUIRE(ok.has_value());
+    REQUIRE(ok->items.size() == 2);
+    CHECK(ok->items[0].member_count == 2);
+    CHECK(ok->items[1].member_count == 1);
 }
 
 TEST_CASE("GuardianApi::get_baseline_detail: unknown id is a successful not-found, not an error",
@@ -1202,4 +1248,46 @@ TEST_CASE("GuardianApi::get_baseline_detail: the census is tallied per member ru
     CHECK(d.members[1].census.unknown == 1);
     CHECK(d.members[1].census.total() == 2);
     CHECK(d.census.total() == 7);
+}
+
+TEST_CASE("GuardianApi::get_baseline_detail: an order-uncertain pair and an unrecognised state are "
+          "counted per member and summed, and uncertain stays out of the total",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    REQUIRE(store.create_rule(make_rule("rule-1", "One")).has_value());
+    REQUIRE(store.create_rule(make_rule("rule-2", "Two")).has_value());
+    const auto id = make_baseline(baseline_store, "ws", {"rule-1", "rule-2"});
+    // rule-1: one clean compliant pair and one compliant pair flagged order_uncertain.
+    raw_census_state(gs_db.dsn(), "agent-a", "rule-1", "compliant");
+    exec_sql(gs_db.dsn(), std::format("INSERT INTO {}.guardian_agent_rule_status (agent_id, "
+                                      "rule_id, state, updated_at, order_uncertain) VALUES "
+                                      "('agent-b', 'rule-1', 'compliant', 't', true)",
+                                      kGsSchema));
+    // rule-2: one pair in a state the census does not recognise.
+    raw_census_state(gs_db.dsn(), "agent-a", "rule-2", "something-else");
+
+    auto got = api->get_baseline_detail(id);
+    REQUIRE(got.has_value());
+    REQUIRE(got->has_value());
+    const auto& d = **got;
+    REQUIRE(d.members.size() == 2);
+    CHECK(d.members[0].census.compliant == 2);
+    CHECK(d.members[0].census.uncertain == 1);
+    CHECK(d.members[0].census.unknown == 0);
+    CHECK(d.members[0].census.total() == 2); // uncertain is not a bucket
+    CHECK(d.members[1].census.unknown == 1);
+    CHECK(d.members[1].census.uncertain == 0);
+    CHECK(d.members[1].census.total() == 1);
+    // The summed census carries the same values.
+    CHECK(d.census.compliant == 2);
+    CHECK(d.census.uncertain == 1);
+    CHECK(d.census.unknown == 1);
+    CHECK(d.census.total() == 3);
 }

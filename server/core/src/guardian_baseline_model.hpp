@@ -179,6 +179,16 @@ baseline_parse_deployed_snapshot(const std::string& deployed_snapshot);
                                             const std::string& deployed_snapshot,
                                             std::vector<std::string> live_members);
 
+/// What a list read keeps of `total` Baselines under a hard `cap`: the first `kept` rows (the
+/// list is ordered by name, so the cut drops the tail) and whether the cap cut anything. The cap
+/// is a parameter so the boundary is testable; production passes `kGuardianBaselineListCap`.
+struct BaselineCapResult {
+    std::size_t kept{0};
+    bool truncated{false};
+};
+[[nodiscard]] BaselineCapResult baseline_apply_list_cap(std::size_t total,
+                                                        std::size_t cap) noexcept;
+
 /// Split an assignment by disposition; ignores an entry whose disposition is neither.
 [[nodiscard]] BaselineAssignment baseline_split_assignment(const std::vector<BaselineGroupRef>& refs);
 

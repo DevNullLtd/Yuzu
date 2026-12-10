@@ -295,6 +295,13 @@ TEST_CASE("baseline REST: a group-confined Read caller is refused on both routes
     Rig r{db.dsn()};
     const auto bob = r.mint("bob");
 
+    // Positive control: bob's group grant is REAL (the role reaches his group's device) and is
+    // NOT global, so the refusals below are the confinement rule and not a missing grant.
+    REQUIRE(r.rig.rbac.check_scoped_permission("bob", "GuaranteedState", "Read", "bob-agent",
+                                               &r.rig.mgmt));
+    REQUIRE_FALSE(r.rig.rbac.check_permission("bob", "GuaranteedState", "Read"));
+    REQUIRE(r.rig.rbac.check_permission("gary", "GuaranteedState", "Read"));
+
     for (const auto& res : {r.list(bob), r.detail(bob)}) {
         CHECK(res.status == 403);
         CHECK(has_none_of(res.body, {kBaselineName, kRuleName, kBaselineId, "members"}));
@@ -351,6 +358,26 @@ TEST_CASE("baseline REST: a service-scoped token is refused and its 403 names no
     const bool one_names_id =
         (denied[0].target_id == kBaselineId) != (denied[1].target_id == kBaselineId);
     CHECK(one_names_id);
+    CHECK(r.audit_rows("guaranteed_state.baseline.view").empty());
+}
+
+// The id segment is attacker-shaped (the route regex is `[^/]+`): a malformed one must never
+// reach an audit row. The service-scoped refusal runs BEFORE the shape check, so its row exists
+// and its target_id must be exactly empty.
+TEST_CASE("baseline REST: a service-scoped token with a malformed id is refused 403 and its "
+          "denial row carries an empty target_id",
+          "[guardian][baseline_rest][authz][audit][pg]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, bl_rest_tpl);
+    Rig r{db.dsn()};
+    const auto scoped = r.mint("gary", "printers");
+
+    auto res = r.detail(scoped, "A1B2%0AFAKE");
+    CHECK(res.status == 403);
+    auto denied = r.audit_rows("guaranteed_state.baseline.read");
+    REQUIRE(denied.size() == 1);
+    CHECK(denied[0].result == "denied");
+    CHECK(denied[0].target_id.empty());
+    CHECK(denied[0].target_type == "GuaranteedState");
     CHECK(r.audit_rows("guaranteed_state.baseline.view").empty());
 }
 
