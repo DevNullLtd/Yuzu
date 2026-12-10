@@ -13,8 +13,17 @@
  * (read_bytes and write_bytes: block I/O), and the number of names in fd/ (handles). Elevation is the
  * uid pair. arch, integrity_rid and elevated are `unsupported`.
  *
- * Identity: stat is read first and again last. A closing read that fails is never reported as torn:
- * gone drops the row, anything else keeps it with that cause in every field. Only two readable start
+ * macOS sources: proc_pid_rusage (start stamp, private bytes = physical footprint, io = disk I/O)
+ * and the task and BSD info (ppid, start time, CPU time, resident bytes, threads, state,
+ * controlling terminal, real and effective uid, name). handles is the number of open descriptors,
+ * counted from the descriptor list and never taken from the table's allocated size. arch comes from
+ * the CPU type. session_id, integrity_rid and elevated are `unsupported`. A caller that is not root
+ * is refused for other accounts' processes, so those rows are all permission_denied. A zombie
+ * answers "no such process" to the task read and is counted in `exited`, not listed.
+ *
+ * Identity: Linux reads stat first and again last; macOS puts its reads between two rusage calls and
+ * compares the monotonic start stamps. A closing read that fails is never reported as torn: gone
+ * drops the row, anything else keeps it with that cause in every field. Only two readable start
  * times are compared, and a different one drops the row.
  *
  * `listed` is true only when the OS enumeration ran to its end or stopped at the row cap; otherwise
@@ -40,6 +49,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -529,5 +539,196 @@ PidEnumeration enumerate_proc_pids(DIR* proc, std::size_t max_rows,
 }
 
 #endif // !defined(_WIN32)
+
+// ── macOS ───────────────────────────────────────────────────────────────────
+// Plain mirrors of the libproc records, so the mapping is tested on every host. `err` is the
+// errno of that one call, 0 when it answered.
+
+struct MacRusage {
+    int err{0};
+    std::uint64_t start_abstime{0}, phys_footprint{0}, diskio_read{0}, diskio_written{0};
+};
+
+/// The task and BSD info. No member holds the descriptor table's size: it is the allocated size of
+/// the table, not the number of open descriptors.
+struct MacTaskAll {
+    int err{0};
+    std::uint32_t ppid{0}, uid{0}, ruid{0}, status{0}, tdev{0};
+    std::uint64_t start_sec{0}, start_usec{0}, resident{0}, total_user{0}, total_system{0};
+    std::int32_t threadnum{0};
+    std::string name;
+};
+
+/// The descriptor list, counted and never read. `count` == `capacity` means the list filled its
+/// buffer.
+struct MacFdList {
+    int err{0};
+    std::uint32_t count{0}, capacity{0};
+};
+
+struct MacArch {
+    int err{0};
+    std::int32_t cputype{0};
+};
+
+struct MacProcSource {
+    std::function<MacRusage(std::uint32_t pid)> rusage;
+    std::function<MacTaskAll(std::uint32_t pid)> taskall;
+    std::function<MacFdList(std::uint32_t pid)> fds;
+    std::function<MacArch(std::uint32_t pid)> arch;
+};
+
+/// mach_timebase_info: CPU times are in mach absolute time units.
+struct MacHostFacts {
+    std::uint32_t timebase_numer{0};
+    std::uint32_t timebase_denom{0};
+};
+
+inline constexpr std::int32_t kMacCpuX86 = 7, kMacCpuArm = 12, kMacCpuX86_64 = 0x01000007,
+                              kMacCpuArm64 = 0x0100000c;
+inline constexpr std::uint32_t kMacNoDevice = 0xFFFFFFFF; // NODEV
+
+/// ESRCH is the only "not found" (ENOENT is a failed read, not a gone process).
+constexpr FieldCause classify_macos_errno(int err) {
+    if (err == ESRCH)
+        return FieldCause::exited;
+    if (err == EPERM || err == EACCES)
+        return FieldCause::permission_denied;
+    return FieldCause::unreadable;
+}
+
+inline ProcState macos_proc_state(std::uint32_t status) {
+    switch (status) {
+    case 1:
+        return ProcState::idle;
+    case 2:
+        return ProcState::running;
+    case 3:
+        return ProcState::sleeping;
+    case 4:
+        return ProcState::stopped;
+    case 5:
+        return ProcState::zombie;
+    default:
+        return ProcState::unknown;
+    }
+}
+
+inline ProcArch macos_proc_arch(std::int32_t cputype) {
+    switch (cputype) {
+    case kMacCpuX86_64:
+        return ProcArch::x64;
+    case kMacCpuArm64:
+        return ProcArch::arm64;
+    case kMacCpuX86:
+        return ProcArch::x86;
+    case kMacCpuArm:
+        return ProcArch::arm;
+    default:
+        return ProcArch::unknown;
+    }
+}
+
+/// One macOS row, every read between two rusage calls.
+inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& source,
+                                     const MacHostFacts& host, ProcessDetail& row,
+                                     ProcAccessTally& tally) {
+    const MacRusage first = source.rusage(pid);
+    if (first.err != 0)
+        return settle_unidentified(pid, classify_macos_errno(first.err), row, tally);
+    const MacTaskAll task = source.taskall(pid);
+    if (task.err == ESRCH)
+        return RowOutcome::exited; // a zombie: rusage still answers it, the task read does not
+    const MacFdList fds = source.fds(pid);
+    const MacArch arch = source.arch(pid);
+    const MacRusage last = source.rusage(pid);
+    if (last.err != 0)
+        return settle_unidentified(pid, classify_macos_errno(last.err), row, tally);
+    if (last.start_abstime != first.start_abstime)
+        return RowOutcome::torn;
+
+    row = ProcessDetail{};
+    row.pid = pid;
+    row.start_token = first.start_abstime;
+    row.private_bytes = first.phys_footprint;
+    row.io_read_bytes = first.diskio_read;
+    row.io_write_bytes = first.diskio_written;
+    row.session_id = std::unexpected(FieldCause::unsupported);
+    row.integrity_rid = std::unexpected(FieldCause::unsupported);
+    row.elevated = std::unexpected(FieldCause::unsupported);
+
+    if (task.err != 0) {
+        const FieldCause cause = classify_macos_errno(task.err);
+        row.ppid = std::unexpected(cause);
+        row.start_unix_ms = std::unexpected(cause);
+        row.cpu_time_100ns = std::unexpected(cause);
+        row.resident_bytes = std::unexpected(cause);
+        row.threads = std::unexpected(cause);
+        row.state = std::unexpected(cause);
+        row.controlling_tty = std::unexpected(cause);
+        row.real_uid = std::unexpected(cause);
+        row.effective_uid = std::unexpected(cause);
+        note_cause(tally, cause);
+    } else {
+        row.name = proc_perf::sanitize_comm(task.name);
+        row.ppid = task.ppid;
+        const std::uint64_t start_ms = proc_perf::detail::sat_add(
+            proc_perf::detail::sat_mul(task.start_sec, 1000), task.start_usec / 1000);
+        if (start_ms <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            row.start_unix_ms = static_cast<std::int64_t>(start_ms);
+        if (host.timebase_denom != 0)
+            row.cpu_time_100ns =
+                proc_perf::detail::sat_mul(
+                    proc_perf::detail::sat_add(task.total_user, task.total_system),
+                    host.timebase_numer) /
+                host.timebase_denom / 100;
+        row.resident_bytes = task.resident;
+        if (task.threadnum >= 0)
+            row.threads = static_cast<std::uint32_t>(task.threadnum);
+        row.state = macos_proc_state(task.status);
+        row.controlling_tty =
+            task.tdev == kMacNoDevice ? std::uint64_t{0} : std::uint64_t{task.tdev};
+        row.real_uid = task.ruid;
+        row.effective_uid = task.uid;
+    }
+
+    if (fds.err != 0) {
+        const FieldCause cause = classify_macos_errno(fds.err);
+        row.handles = std::unexpected(cause);
+        note_cause(tally, cause);
+    } else if (fds.count >= fds.capacity) {
+        // The list filled its buffer, so the number of descriptors is not known.
+        row.handles = std::unexpected(fds.capacity == kFdCountCap ? FieldCause::oversized
+                                                                  : FieldCause::unreadable);
+    } else {
+        row.handles = std::uint64_t{fds.count};
+    }
+
+    if (arch.err != 0) {
+        const FieldCause cause = classify_macos_errno(arch.err);
+        row.arch = std::unexpected(cause);
+        note_cause(tally, cause);
+    } else {
+        row.arch = macos_proc_arch(arch.cputype);
+    }
+    return RowOutcome::row;
+}
+
+/// What one proc_listallpids call into a buffer of `max_rows` + 1 entries answered: a full buffer is
+/// the row cap.
+inline PidEnumeration settle_mac_pid_list(int returned, int err, std::span<const int> buf,
+                                          std::size_t max_rows) {
+    PidEnumeration out;
+    if (returned <= 0) {
+        out.error = err != 0 ? err : EIO;
+        return out;
+    }
+    const auto count = static_cast<std::size_t>(returned);
+    out.more = count > max_rows;
+    for (std::size_t i = 0; i < buf.size() && i < count && i < max_rows; ++i)
+        if (buf[i] >= 0)
+            out.pids.push_back(static_cast<std::uint32_t>(buf[i]));
+    return out;
+}
 
 } // namespace yuzu::shared
