@@ -492,6 +492,8 @@ agent_test_exe = executable(
     'unit/test_session_stream_state.cpp',  # user-session bridge: surveys, the pure reducer, budgets, admission, purge and rendering
     'unit/test_session_helper.cpp',        # user-session bridge: the helper loop over an in-memory channel with the real fixture plugins
     'unit/test_session_bridge_win_rules.cpp',  # user-session bridge, Windows: SID and SDDL rules, pipe suffix and owner, service SID, session resolution (pure, every OS)
+    'unit/test_session_bridge_mac_rules.cpp',  # user-session bridge, macOS: uid key, session resolution, peer requirement, XPC message and reply classes, launchctl trigger plan, provenance (pure, every OS)
+    'unit/test_session_bridge_mac_state.cpp',  # user-session bridge, macOS: frame inbox, acknowledgement and peer waiters, contained() (every OS)
     'unit/test_hardware_disks_macos.cpp',
     'unit/test_hardware_disks_win.cpp',  # portable half of the Windows disks leg: tokens, row, the drive read (fake reader or a stub that did not complete), the re-check of its answers and the written answer with its typed status; runs on every host
     'unit/test_certificates_macos.cpp',  # A-1.11 (INT-2 handoff): existed unregistered on the branch;
@@ -663,6 +665,7 @@ agent_test_exe = executable(
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_account_sid.cpp',            # agent-core bounded account-name to SID lookup (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_session_task.cpp',           # agent-core bounded Task Scheduler calls for the session helper (injected runner on every OS; one real-API case on a task nobody registered)
+    'unit/test_mac_gui_sessions.cpp',           # agent-core bounded macOS graphical-session read for the session bridge (injected reader on every OS; the real read answers Rejected off macOS)
     'unit/test_win_share_enum.cpp',             # agent-core bounded share enumeration
     'unit/test_win_ntfs_enum.cpp',              # agent-core bounded NTFS enumeration (injected readers and the names loop on every OS; real-API cases on Windows)
     'unit/test_ntfs_usn_parsers.cpp',           # NTFS USN record and hard-link decoders, volume-name grammar (agents/shared/ntfs_usn_parsers.hpp, [ntfs_usn], portable)
@@ -3847,6 +3850,27 @@ test('macOS Endpoint Security app packaging',
   # ~25 s on the macOS CI runner with 81 cases; more since (governance bci-2).
   timeout: 90,
 )
+# The user-session bridge's Objective-C++ targets must carry the project's deployment target (their
+# link needs apple_objcpp_link_args, which the loose-lane package builder does not check): agent-core,
+# the session helper and the interaction plugin. No binary named is an error, never a pass (the second
+# case must fail).
+if host_machine.system() == 'darwin' and build_agent
+  test('macOS deployment target of the session bridge binaries',
+    _python3_test,
+    args: [files('test_macos_deployment_target.py'), yuzu_agent_core_lib, yuzu_session_helper_exe,
+           interaction_plugin_lib],
+    depends: [yuzu_agent_core_lib, yuzu_session_helper_exe, interaction_plugin_lib],
+    suite: 'agent',
+    timeout: 30,
+  )
+  test('macOS deployment target check refuses an empty list',
+    _python3_test,
+    args: [files('test_macos_deployment_target.py')],
+    should_fail: true,
+    suite: 'agent',
+    timeout: 30,
+  )
+endif
 test('macOS development foundation checks',
   _python3_test,
   args: [files('test_macos_foundation.py')],
