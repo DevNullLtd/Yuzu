@@ -338,6 +338,86 @@ std::vector<ProcPerfSample> derive_proc_samples(const ProcSnapshot& prev, const 
     return out;
 }
 
+/// Every field of one /proc/[pid]/stat payload that a process row needs. A token that does not
+/// parse leaves its member empty; the other members are still read.
+struct LinuxPidStat {
+    std::string name; ///< comm, through sanitize_comm
+    std::optional<char> state;
+    std::optional<std::uint32_t> ppid, session, tty_nr, num_threads;
+    std::optional<std::uint64_t> flags, utime, stime, starttime;
+    std::optional<std::int64_t> rss_pages;
+};
+
+namespace detail {
+
+// Exception-free full-consumption parse (the dex_linux_proc rule — malformed content must never
+// unwind out of a caller's tick, and a corrupt token is never half-accepted).
+template <typename T> std::optional<T> parse_number(std::string_view t) {
+    T v = 0;
+    const auto [p, ec] = std::from_chars(t.data(), t.data() + t.size(), v);
+    return (ec == std::errc{} && p == t.data() + t.size()) ? std::optional{v} : std::nullopt;
+}
+
+} // namespace detail
+
+/// PURE: split one /proc/[pid]/stat payload into the fields above. comm is taken between the first
+/// '(' and the LAST ')' of the whole content (comm may contain spaces, parens and newlines).
+/// nullopt only when a paren is missing or fewer than 22 tokens follow the last ')'.
+inline std::optional<LinuxPidStat> parse_linux_pid_stat_fields(std::string_view stat_content) {
+    // comm sits between the first '(' and the LAST ')' — it may itself contain
+    // spaces and parens (prctl(PR_SET_NAME)), so the last-')' rule is the only
+    // correct parse and the content must never be line-split first.
+    const auto open = stat_content.find('(');
+    const auto close = stat_content.rfind(')');
+    if (open == std::string_view::npos || close == std::string_view::npos || close <= open)
+        return std::nullopt;
+
+    // Tokens after the ')' are stat fields 3+, so 0-indexed: field N → N−3.
+    //   state=0  ppid=1  session=3  tty_nr=4  flags=6  utime=11  stime=12
+    //   num_threads=17  starttime=19  rss=21
+    //   (proc(5), fields 3/4/6/7/9/14/15/20/22/24)
+    constexpr std::size_t kState = 0, kPpid = 1, kSession = 3, kTty = 4, kFlags = 6, kUtime = 11,
+                          kStime = 12, kThreads = 17, kStartTime = 19, kRss = 21;
+    constexpr std::size_t kNeed = kRss + 1;
+    const auto is_field_ws = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    };
+    std::string_view rest = stat_content.substr(close + 1);
+    std::string_view tok[kNeed];
+    std::size_t count = 0, i = 0;
+    while (i < rest.size() && count < kNeed) {
+        while (i < rest.size() && is_field_ws(rest[i]))
+            ++i;
+        const std::size_t start = i;
+        while (i < rest.size() && !is_field_ws(rest[i]))
+            ++i;
+        if (i > start)
+            tok[count++] = rest.substr(start, i - start);
+    }
+    if (count < kNeed)
+        return std::nullopt;
+
+    LinuxPidStat s;
+    // comm is attacker-settable RAW bytes (prctl(PR_SET_NAME)); sanitize_comm
+    // neutralizes wire-format separators, escapes '\'/'\n' for the
+    // process_live name join, and scrubs ill-formed UTF-8. derive_proc_samples
+    // matches operator redaction patterns in this SAME sanitized space.
+    s.name = sanitize_comm(stat_content.substr(open + 1, close - open - 1));
+    if (tok[kState].size() == 1)
+        s.state = tok[kState].front();
+    s.ppid = detail::parse_number<std::uint32_t>(tok[kPpid]);
+    s.session = detail::parse_number<std::uint32_t>(tok[kSession]);
+    s.tty_nr = detail::parse_number<std::uint32_t>(tok[kTty]);
+    s.flags = detail::parse_number<std::uint64_t>(tok[kFlags]);
+    s.utime = detail::parse_number<std::uint64_t>(tok[kUtime]);
+    s.stime = detail::parse_number<std::uint64_t>(tok[kStime]);
+    s.num_threads = detail::parse_number<std::uint32_t>(tok[kThreads]);
+    s.starttime = detail::parse_number<std::uint64_t>(tok[kStartTime]);
+    // rss is signed in the kernel's format string.
+    s.rss_pages = detail::parse_number<std::int64_t>(tok[kRss]);
+    return s;
+}
+
 /// PURE: parse one /proc/[pid]/stat payload into a ProcCounter. clk_tck
 /// (sysconf(_SC_CLK_TCK)) and page_size (sysconf(_SC_PAGESIZE)) are injected
 /// so the field handling is deterministic and unit-tested on every host.
@@ -360,75 +440,29 @@ inline std::optional<ProcCounter> parse_linux_pid_stat(std::uint32_t pid,
     if (clk_tck <= 0 || page_size <= 0)
         return std::nullopt;
 
-    // comm sits between the first '(' and the LAST ')' — it may itself contain
-    // spaces and parens (prctl(PR_SET_NAME)), so the last-')' rule is the only
-    // correct parse and the content must never be line-split first.
-    const auto open = stat_content.find('(');
-    const auto close = stat_content.rfind(')');
-    if (open == std::string_view::npos || close == std::string_view::npos || close <= open)
-        return std::nullopt;
-
-    // Tokens after the ')' are stat fields 3+, so 0-indexed: field N → N−3.
-    //   flags=6  utime=11  stime=12  starttime=19  rss=21
-    //   (proc(5), fields 9/14/15/22/24)
-    constexpr std::size_t kFlags = 6, kUtime = 11, kStime = 12, kStartTime = 19, kRss = 21;
-    constexpr std::size_t kNeed = kRss + 1;
-    const auto is_field_ws = [](char c) {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
-    };
-    std::string_view rest = stat_content.substr(close + 1);
-    std::string_view tok[kNeed];
-    std::size_t count = 0, i = 0;
-    while (i < rest.size() && count < kNeed) {
-        while (i < rest.size() && is_field_ws(rest[i]))
-            ++i;
-        const std::size_t start = i;
-        while (i < rest.size() && !is_field_ws(rest[i]))
-            ++i;
-        if (i > start)
-            tok[count++] = rest.substr(start, i - start);
-    }
-    if (count < kNeed)
-        return std::nullopt;
-
-    // Exception-free full-consumption parse (the dex_linux_proc rule —
-    // malformed content must never unwind out of the collect tick, and a
-    // corrupt token rejects the row rather than being half-accepted). rss is
-    // signed in the kernel's format string; a negative reading clamps to 0.
-    const auto parse_num = []<typename T>(std::string_view t, T) -> std::optional<T> {
-        T v = 0;
-        const auto [p, ec] = std::from_chars(t.data(), t.data() + t.size(), v);
-        return (ec == std::errc{} && p == t.data() + t.size()) ? std::optional{v} : std::nullopt;
-    };
-    const auto flags = parse_num(tok[kFlags], std::uint64_t{});
-    const auto utime = parse_num(tok[kUtime], std::uint64_t{});
-    const auto stime = parse_num(tok[kStime], std::uint64_t{});
-    const auto starttime = parse_num(tok[kStartTime], std::uint64_t{});
-    const auto rss = parse_num(tok[kRss], std::int64_t{});
-    if (!flags || !utime || !stime || !starttime || !rss)
+    // A corrupt token among the five this counter reads rejects the row rather than being
+    // half-accepted.
+    const auto s = parse_linux_pid_stat_fields(stat_content);
+    if (!s || !s->flags || !s->utime || !s->stime || !s->starttime || !s->rss_pages)
         return std::nullopt;
 
     ProcCounter p;
     p.pid = pid;
-    // comm is attacker-settable RAW bytes (prctl(PR_SET_NAME)); sanitize_comm
-    // neutralizes wire-format separators, escapes '\'/'\n' for the
-    // process_live name join, and scrubs ill-formed UTF-8. derive_proc_samples
-    // matches operator redaction patterns in this SAME sanitized space.
-    p.name = sanitize_comm(stat_content.substr(open + 1, close - open - 1));
+    p.name = s->name;
     // Flag-derived, not name-derived — see echo_proc_perf.hpp's "Kernel-thread
     // marker" note on why a name pattern is trivially spoofable in either
     // direction (prctl(PR_SET_NAME)) and this bit is not.
-    p.is_kthread = (*flags & detail::kPfKthreadFlag) != 0;
+    p.is_kthread = (*s->flags & detail::kPfKthreadFlag) != 0;
     // Ticks → 100 ns: ×1e7/clk_tck, multiply first (a real kernel needs ~570
     // CPU-years of jiffies to overflow; a forged /proc value is caught by the
     // saturating multiply). Keeps derive_proc_samples' capacity denominator
     // (elapsed·1e7·ncores) working unchanged.
     const auto clk = static_cast<std::uint64_t>(clk_tck);
-    p.cpu_100ns = detail::sat_mul(detail::sat_add(*utime, *stime), 10'000'000u) / clk;
+    p.cpu_100ns = detail::sat_mul(detail::sat_add(*s->utime, *s->stime), 10'000'000u) / clk;
     p.create_time_100ns =
-        static_cast<std::int64_t>(detail::sat_mul(*starttime, 10'000'000u) / clk);
-    p.ws_bytes = *rss > 0
-                     ? detail::sat_mul(static_cast<std::uint64_t>(*rss),
+        static_cast<std::int64_t>(detail::sat_mul(*s->starttime, 10'000'000u) / clk);
+    p.ws_bytes = *s->rss_pages > 0
+                     ? detail::sat_mul(static_cast<std::uint64_t>(*s->rss_pages),
                                        static_cast<std::uint64_t>(page_size))
                      : 0;
     return p;
