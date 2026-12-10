@@ -798,9 +798,9 @@ TEST_CASE("jwk counts the keys as they are read", "[cert][jwk]") {
 
 TEST_CASE("jwk counts every value as it is read", "[cert][jwk]") {
     using jwk::detail::Refusal;
-    // {"keys":[<ed key>],"pad":[0,0,...]} holds six values before the zeros: the keys array, the key object with its
-    // three members, and the pad array
-    constexpr std::size_t kFixed = 6;
+    // {"keys":[<ed key>],"pad":[0,0,...]} holds seven values before the zeros: the file's own object, the keys array,
+    // the key object with its three members, and the pad array
+    constexpr std::size_t kFixed = 7;
     const auto zeros = [](std::size_t n) {
         std::string out;
         for (std::size_t i = 0; i < n; ++i)
@@ -831,7 +831,7 @@ TEST_CASE("jwk counts every value as it is read", "[cert][jwk]") {
         const std::string head = "{\"pad\":[";
         for (const std::string_view each : {"null", "true", "1.5", "\"s\"", "[]", "{}"}) {
             std::string body;
-            for (std::size_t i = 0; i <= jwk::kMaxValues; ++i) // one more than the bound, the pad array itself counted
+            for (std::size_t i = 0; i + 1 < jwk::kMaxValues; ++i) // one more than the bound: the file's object and the pad array counted
                 body += (i ? "," : "") + std::string(each);
             INFO(each);
             CHECK(jwk::detail::preflight(head + body + "]}") == Refusal::too_large);

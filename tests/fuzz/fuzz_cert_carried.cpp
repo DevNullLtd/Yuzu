@@ -16,7 +16,7 @@
 // openssl CLI (genpkey -algorithm EC P-256, req -x509 with the subject /O=Example Ltd/CN=Example Seed Signer, cms
 // -sign -binary -nodetach -md sha256); the signing key was made for the seed and is not in the repository. The JWK
 // seeds hold constructed coordinates (base64url of the bytes 0x01 to 0x80 in order) that are no key. seed-jwk-value-count
-// is the reader selector byte 2 and one object holding 65 538 values (kMaxValues is 65 536), a file that is refused by
+// is the reader selector byte 2 and one object holding 65 537 values, its own object counted (kMaxValues is 65 536), a file that is refused by
 // the value count alone: every value is a zero and none is a key.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep the two in sync when adding sources. A

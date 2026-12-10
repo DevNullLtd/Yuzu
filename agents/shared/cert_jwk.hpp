@@ -214,7 +214,7 @@ class Preflight final : public nlohmann::json_sax<json> {
 
     std::array<Frame, kMaxDepth> stack_{};
     std::size_t depth_{0};
-    std::size_t values_{0};
+    std::size_t values_{1}; // the file's own object, which open() admits without element(), is the first value
     bool key_is_keys_{false};
 };
 
