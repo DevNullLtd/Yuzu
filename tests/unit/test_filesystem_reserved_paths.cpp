@@ -1021,6 +1021,8 @@ TEST_CASE("filesystem plugin: a 70-link chain at a reserved name refuses every r
 }
 #endif
 
+#ifndef _WIN32 // load_fs_plugin / make_runner and the hard-link fixtures are POSIX-only here
+
 // #8731: a walk reuses its reserved-set resolution and hard-link scan across entries. The cache must
 // not change WHAT is refused: many ordinary multi-link files are still reported, and the one hard
 // link to a reserved file is still left out, whatever order the walk meets them in.
@@ -1115,3 +1117,5 @@ TEST_CASE("filesystem plugin: a walk's reserved verdict equals read's, before an
     agree({"plain.txt", "multi.txt", "alias-1.txt", "alias-2.txt"});
     handle->descriptor()->shutdown(ctx.get());
 }
+
+#endif // !_WIN32 (#8731 cases)
