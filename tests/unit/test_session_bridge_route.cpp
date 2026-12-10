@@ -266,6 +266,23 @@ TEST_CASE("session route: target selection", "[session_bridge][route]") {
     CHECK_FALSE(select_targets(with_unresolved, ""));
 }
 
+TEST_CASE("select_targets: session_user matches the macOS short name by ASCII fold and reaches no other key",
+          "[session_bridge][route]") {
+    // macOS: the account name is the short name and the key is uid:<n>. session_user selects by the
+    // name (ASCII case folded) and nothing else: not a prefix, not another account's key.
+    SessionListing mac;
+    mac.state = ListingState::usable;
+    mac.targets = {{100015, "kim", "uid:501"}, {100031, "sam", "uid:502"}};
+    const auto named = select_targets(mac, "KIM");
+    REQUIRE(named);
+    REQUIRE(named->size() == 1);
+    CHECK(named->front().session_id == 100015);
+    CHECK(named->front().user_key == "uid:501");
+    CHECK(select_targets(mac, "al")->empty());       // a prefix is not the account
+    CHECK(select_targets(mac, "uid:501")->empty());  // the key is not a name
+    CHECK(select_targets(mac, "")->size() == 2);
+}
+
 TEST_CASE("session route: each target is named in the output", "[session_bridge][route]") {
     const auto reply = compose({answered(1, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL),
                                 missed(2, TargetOutcome::not_reachable, "bridge:wrong_session")});
