@@ -551,6 +551,13 @@ on_info({grpc_end, From, Status, Message}, #st{handler = From, phase = Phase} = 
   when Phase =/= ended ->
     finish(St, yuzu_grpc_frame:normalize_status(Status),
            yuzu_grpc_frame:normalize_message(Message), []);
+%% The same with extra trailer fields for an error status (yuzu_grpc_runner's
+%% handler contract). They are checked again here: this process sends them.
+on_info({grpc_end, From, Status, Message, Extra}, #st{handler = From, phase = Phase} = St)
+  when Phase =/= ended ->
+    finish(St, yuzu_grpc_frame:normalize_status(Status),
+           yuzu_grpc_frame:normalize_message(Message),
+           yuzu_grpc_frame:normalize_extra_trailers(Extra), []);
 on_info(grpc_deadline, #st{phase = Phase} = St) when Phase =/= ended ->
     finish(St#st{timer = undefined}, ?GRPC_STATUS_DEADLINE_EXCEEDED,
            <<"deadline exceeded">>, [stop]);
@@ -618,13 +625,19 @@ reason_class(_) -> "other".
 %% response was never opened. Total over a stream that has already ended: a
 %% second set of trailers would raise inside the connection process, so only
 %% what follows them (a `stop') is kept.
-finish(#st{phase = ended} = St, _Status, _Message, After) ->
+finish(St, Status, Message, After) ->
+    finish(St, Status, Message, #{}, After).
+
+%% Extra: the trailer fields a handler attached to its error status. They are
+%% part of the one set of trailers, so a trailers-only response carries them
+%% too; yuzu_grpc_frame:trailers/3 leaves them off an OK status.
+finish(#st{phase = ended} = St, _Status, _Message, _Extra, After) ->
     {After, St};
 finish(#st{headers_sent = Sent, timer = Timer, recv_timer = RecvTimer} = St,
-       Status, Message, After) ->
+       Status, Message, Extra, After) ->
     cancel_timer(Timer),
     cancel_timer(RecvTimer),
-    Trailers = yuzu_grpc_frame:trailers(Status, Message),
+    Trailers = yuzu_grpc_frame:trailers(Status, Message, Extra),
     Commands = case Sent of
         true -> [{trailers, Trailers}];
         false -> [{response, 200, trailers_only(Trailers), <<>>}]
