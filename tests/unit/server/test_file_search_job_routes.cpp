@@ -3,6 +3,7 @@
 
 #include "file_search_job_api.hpp"
 #include "file_search_job_routes.hpp"
+#include "forensics_read_audit.hpp"
 #include "instruction_execute.hpp"
 #include "service_scope_policy.hpp"
 #include "test_route_sink.hpp"
