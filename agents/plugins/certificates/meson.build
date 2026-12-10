@@ -37,6 +37,8 @@ certificates_plugin_lib = shared_library(
     'src/certificates_walk_win.cpp',
   ),
   protocols_sources,
+  # certificates_plugin.cpp exceeds the COFF section limit of a debug MSVC build.
+  cpp_args: cxx.get_id() == 'msvc' ? ['/bigobj'] : [],
   name_prefix: '',
   include_directories: [
     include_directories('../../shared'),  # macos_console_user.hpp, cert_*.hpp, fs_walk*.hpp
