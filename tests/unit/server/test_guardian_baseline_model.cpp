@@ -68,11 +68,12 @@ TEST_CASE("baseline_snapshot_state: ok, none and unreadable",
     // ok: deployed and a parsed array of strings, an empty array included.
     CHECK(baseline_snapshot_state("deployed", "[\"r1\"]") == kBaselineSnapshotOk);
     CHECK(baseline_snapshot_state("deployed", "[]") == kBaselineSnapshotOk);
-    // none: not deployed, or no snapshot text.
+    // none: not deployed (whatever the snapshot text).
     CHECK(baseline_snapshot_state("draft", "[\"r1\"]") == kBaselineSnapshotNone);
     CHECK(baseline_snapshot_state("draft", "") == kBaselineSnapshotNone);
-    CHECK(baseline_snapshot_state("deployed", "") == kBaselineSnapshotNone);
-    // unreadable: deployed, non-empty, not a parsable array of strings.
+    // unreadable: deployed, and the text is empty (enforcement reads it as zero guards) or not a
+    // parsable array of strings.
+    CHECK(baseline_snapshot_state("deployed", "") == kBaselineSnapshotUnreadable);
     CHECK(baseline_snapshot_state("deployed", "not json") == kBaselineSnapshotUnreadable);
     CHECK(baseline_snapshot_state("deployed", "{\"a\":1}") == kBaselineSnapshotUnreadable);
     CHECK(baseline_snapshot_state("deployed", "\"r1\"") == kBaselineSnapshotUnreadable);
@@ -80,7 +81,7 @@ TEST_CASE("baseline_snapshot_state: ok, none and unreadable",
     CHECK(baseline_snapshot_state("deployed", "[null]") == kBaselineSnapshotUnreadable);
 }
 
-TEST_CASE("baseline_members_drifted: only a deployed baseline with a parsable snapshot can drift",
+TEST_CASE("baseline_members_drifted: the one rule, unreadable snapshots included",
           "[guardian_baseline_model]") {
     const std::string snap = "[\"r1\",\"r2\"]";
     CHECK_FALSE(baseline_members_drifted("deployed", snap, {"r1", "r2"}));
@@ -90,11 +91,16 @@ TEST_CASE("baseline_members_drifted: only a deployed baseline with a parsable sn
     // A snapshot of "[]" is non-empty text: live members then differ from it.
     CHECK(baseline_members_drifted("deployed", "[]", {"r1"}));
     CHECK_FALSE(baseline_members_drifted("deployed", "[]", {}));
-    // Never drifted: a draft, a never-deployed (empty snapshot) or an unparsable snapshot.
+    // Never drifted: a Baseline that is not deployed.
     CHECK_FALSE(baseline_members_drifted("draft", snap, {"r9"}));
-    CHECK_FALSE(baseline_members_drifted("deployed", "", {"r9"}));
-    CHECK_FALSE(baseline_members_drifted("deployed", "not json", {"r9"}));
-    CHECK_FALSE(baseline_members_drifted("deployed", "{\"a\":1}", {"r9"}));
+    CHECK_FALSE(baseline_members_drifted("draft", "", {"r9"}));
+    CHECK_FALSE(baseline_members_drifted("draft", "not json", {"r9"}));
+    // Always drifted: a deployed Baseline whose snapshot is unreadable, whatever the members.
+    CHECK(baseline_members_drifted("deployed", "", {"r9"}));
+    CHECK(baseline_members_drifted("deployed", "", {}));
+    CHECK(baseline_members_drifted("deployed", "not json", {"r9"}));
+    CHECK(baseline_members_drifted("deployed", "{\"a\":1}", {"r9"}));
+    CHECK(baseline_members_drifted("deployed", "[\"r1\",7]", {"r1"})); // a non-string element
     // A duplicate in the snapshot, or in the live members, is not drift.
     CHECK_FALSE(baseline_members_drifted("deployed", "[\"r1\",\"r1\",\"r2\"]", {"r1", "r2"}));
     CHECK_FALSE(baseline_members_drifted("deployed", snap, {"r1", "r1", "r2"}));
@@ -151,14 +157,17 @@ TEST_CASE("build_baseline_summary: copies the record and derives the assignment 
     CHECK(s.exclude_group_count == 1);
 }
 
-TEST_CASE("build_baseline_summary: an unreadable snapshot reads drifted, never in sync",
+TEST_CASE("build_baseline_summary: an unreadable snapshot reads drifted through the shared rule",
           "[guardian_baseline_model]") {
     const BaselineAssignment none;
-    // The shared dashboard predicate says false for an unreadable snapshot; the summary overrides.
-    CHECK_FALSE(baseline_members_drifted("deployed", "not json", {"r1"}));
-    for (const char* bad : {"not json", "{\"a\":1}", "[\"r1\",7]"}) {
+    // The summary adds no override: the caller passes the shared predicate's answer, which is true
+    // for an unreadable snapshot.
+    for (const char* bad : {"", "not json", "{\"a\":1}", "[\"r1\",7]"}) {
         INFO(bad);
-        const auto s = build_baseline_summary(record("deployed", bad), 1, false, none);
+        const auto rec = record("deployed", bad);
+        const bool drifted = baseline_members_drifted(rec.lifecycle, rec.deployed_snapshot, {"r1"});
+        CHECK(drifted);
+        const auto s = build_baseline_summary(rec, 1, drifted, none);
         CHECK(s.snapshot_state == "unreadable");
         CHECK(s.drifted);
     }
@@ -166,14 +175,11 @@ TEST_CASE("build_baseline_summary: an unreadable snapshot reads drifted, never i
     const auto empty_ok = build_baseline_summary(record("deployed", "[]"), 0, false, none);
     CHECK(empty_ok.snapshot_state == "ok");
     CHECK_FALSE(empty_ok.drifted);
-    // Not deployed, or no snapshot yet: none, not drifted.
+    // Not deployed: none, not drifted.
     const auto draft = build_baseline_summary(record("draft"), 2, false, none);
     CHECK(draft.snapshot_state == "none");
     CHECK_FALSE(draft.drifted);
-    const auto never = build_baseline_summary(record("deployed"), 2, false, none);
-    CHECK(never.snapshot_state == "none");
-    CHECK_FALSE(never.drifted);
-    // The caller's drift answer is kept when the snapshot is readable.
+    // The caller's drift answer is kept.
     CHECK(build_baseline_summary(record("deployed", "[\"r1\"]"), 2, true, none).drifted);
     CHECK_FALSE(build_baseline_summary(record("deployed", "[\"r1\"]"), 1, false, none).drifted);
 }

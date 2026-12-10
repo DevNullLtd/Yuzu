@@ -3,8 +3,9 @@
 /// @file guardian_api.hpp
 /// The NINTH per-family in-process API seam for the presentation/core/engine
 /// split (ADR-0031, WS-A4), covering the Guardian / Guaranteed State READ
-/// surface — the Postgres-backed `GuaranteedStateStore`'s (+ one
-/// `BaselineStore` read) `GET /api/v1/guaranteed-state/{rules,rules/{id},
+/// surface: the Postgres-backed `GuaranteedStateStore`'s (+ three
+/// `BaselineStore`-backed methods: `device_compliance`, `list_baselines` and
+/// `get_baseline_detail`) `GET /api/v1/guaranteed-state/{rules,rules/{id},
 /// status,status/{agent_id},rules/{id}/status,agents/{id}/rules,
 /// device-compliance,events,baselines,baselines/{id}}` resources (and their MCP twins
 /// `list_guardian_rules`/`get_guardian_rule`/`get_guardian_status`/
@@ -12,7 +13,8 @@
 /// `get_guardian_device_guards`/`get_guardian_device_compliance`/
 /// `list_guardian_events`/`list_guardian_baselines`/`get_guardian_baseline`).
 /// Abstract, ZERO store-shaped dependencies: it
-/// includes only the pure `guardian_types.hpp` + std headers, so this header
+/// includes only the pure `guardian_types.hpp`, the pure `guardian_baseline_model.hpp` (which
+/// brings in `<nlohmann/json_fwd.hpp>`, a forward declaration only) + std headers, so this header
 /// can be included by a future presentation-side client without dragging the
 /// server's `GuaranteedStateStore`/`BaselineStore` (Postgres-backed stores)
 /// along.
@@ -225,7 +227,10 @@ public:
     /// of any read behind it (the Baseline, its members or assignment, the rule catalogue, a
     /// member's status census) - the caller MUST 503, never collapse a degrade into a 404 or a
     /// partial detail. The census is RAW (see `guardian_baseline_model.hpp`). The reads are not
-    /// one atomic snapshot: a Baseline deleted between them reads as found with no members.
+    /// one atomic snapshot: the Baseline is re-read at the end, and a Baseline deleted while the
+    /// detail was being read answers `std::nullopt`; one whose `updated_at` or `deployed_at`
+    /// changed between the two reads answers a degrade (retryable). `list_baselines` is per row
+    /// and may show a Baseline deleted while the list was being built (a ghost row).
     [[nodiscard]] virtual std::expected<std::optional<BaselineDetail>, GuaranteedStateReadError>
     get_baseline_detail(const std::string& baseline_id) const = 0;
 };

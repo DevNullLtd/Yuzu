@@ -17,9 +17,11 @@
 ///     `drifted` ("re-deploy to apply"). Both are exposed; neither stands in for the other.
 ///
 /// The deployed snapshot is read back from stored text, so it can be unreadable. `snapshot_state`
-/// says which: "ok" (deployed, a parsed JSON array of rule ids), "none" (not deployed, or no
-/// snapshot text yet) or "unreadable" (deployed, non-empty text that is not a JSON array of
-/// strings). An unreadable snapshot reports `drifted` true: the fleet cannot be confirmed in sync.
+/// says which: "ok" (deployed, a parsed JSON array of rule ids), "none" (not deployed) or
+/// "unreadable" (deployed, and the stored text is empty, not JSON, not an array, or has a
+/// non-string element). An unreadable snapshot reports `drifted` true: the fleet cannot be
+/// confirmed in sync. ONE predicate, `baseline_members_drifted`, decides this for the API and
+/// every dashboard surface.
 ///
 /// The status census here is RAW: it tallies the stored per-(agent, rule) verdicts of each live
 /// member exactly as the census holds them. It does NOT fold an offline agent to "unknown" and it
@@ -165,16 +167,16 @@ struct BaselineStatusSample {
 [[nodiscard]] std::vector<std::string>
 baseline_parse_deployed_snapshot(const std::string& deployed_snapshot);
 
-/// "none" for a Baseline that is not deployed or has no snapshot text; "ok" for a deployed one
-/// whose snapshot is a JSON array of strings (an empty array included); "unreadable" otherwise.
+/// "none" for a Baseline that is not deployed; "ok" for a deployed one whose snapshot is a JSON
+/// array of strings (an empty array included); "unreadable" otherwise (a deployed Baseline with
+/// empty snapshot text included: enforcement treats that as zero guards).
 [[nodiscard]] std::string_view baseline_snapshot_state(const std::string& lifecycle,
                                                        const std::string& deployed_snapshot);
 
-/// True iff the Baseline is deployed, has a non-empty snapshot that parses as a JSON array of
-/// strings, and its sorted, de-duplicated live members differ from the snapshot members. A draft,
-/// a never-deployed Baseline and an unreadable snapshot are never drifted HERE: this is the shared
-/// dashboard predicate. The API-level override for an unreadable snapshot is applied inside
-/// `build_baseline_summary`.
+/// THE drift rule, shared by the API and every dashboard surface. True iff the Baseline is
+/// deployed and either its snapshot is unreadable (`baseline_snapshot_state` is "unreadable") or
+/// its sorted, de-duplicated live members differ from the snapshot members. A Baseline that is
+/// not deployed is never drifted.
 [[nodiscard]] bool baseline_members_drifted(const std::string& lifecycle,
                                             const std::string& deployed_snapshot,
                                             std::vector<std::string> live_members);
@@ -192,8 +194,9 @@ struct BaselineCapResult {
 /// Split an assignment by disposition; ignores an entry whose disposition is neither.
 [[nodiscard]] BaselineAssignment baseline_split_assignment(const std::vector<BaselineGroupRef>& refs);
 
-/// `drifted` is the shared `baseline_members_drifted` answer; the summary additionally derives
-/// `snapshot_state` from the record and reports `drifted` true when the snapshot is unreadable.
+/// `drifted` MUST be the shared `baseline_members_drifted` answer (it already covers an
+/// unreadable snapshot); the summary adds no override of its own and derives `snapshot_state`
+/// from the record.
 [[nodiscard]] BaselineSummary build_baseline_summary(const BaselineRecord& rec,
                                                      std::size_t member_count, bool drifted,
                                                      const BaselineAssignment& assignment);

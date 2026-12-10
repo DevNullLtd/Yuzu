@@ -1125,6 +1125,46 @@ TEST_CASE("GuardianApi::get_baseline_detail: members, snapshot, drift, assignmen
     CHECK(d.assignment.exclude_groups == std::vector<std::string>{"g-ex"});
 }
 
+TEST_CASE("GuardianApi::get_baseline_detail: an empty member rule id is listed with a zero census "
+          "and never widens the census to other rules",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    REQUIRE(store.create_rule(make_rule("rule-1", "Disable SMBv1")).has_value());
+    REQUIRE(store.create_rule(make_rule("rule-other", "Not in the baseline")).has_value());
+    const auto id = make_baseline(baseline_store, "ws", {"rule-1"});
+    // The schema allows an empty rule_id (NOT NULL only); write one raw, as a corrupt row would be.
+    exec_sql(bl_db.dsn(), std::format("INSERT INTO baseline_store.baseline_rules(baseline_id, "
+                                      "rule_id) VALUES ('{}', '')",
+                                      id));
+    raw_census_state(gs_db.dsn(), "agent-a", "rule-1", "compliant");
+    raw_census_state(gs_db.dsn(), "agent-a", "rule-other", "drifted"); // not a member
+    raw_census_state(gs_db.dsn(), "agent-b", "rule-other", "errored"); // not a member
+
+    auto got = api->get_baseline_detail(id);
+    REQUIRE(got.has_value());
+    REQUIRE(got->has_value());
+    const auto& d = **got;
+    REQUIRE(d.members.size() == 2);
+    // Sorted by rule_id, so the empty id comes first.
+    CHECK(d.members[0].rule_id.empty());
+    CHECK_FALSE(d.members[0].rule_resolved);
+    CHECK(d.members[0].census.total() == 0);
+    CHECK(d.members[1].rule_id == "rule-1");
+    CHECK(d.members[1].census.compliant == 1);
+    // Only the real member's row is summed: the empty id did not read every rule's rows.
+    CHECK(d.census.total() == 1);
+    CHECK(d.census.compliant == 1);
+    CHECK(d.census.drifted == 0);
+    CHECK(d.census.errored == 0);
+}
+
 TEST_CASE("GuardianApi::get_baseline_detail: a degraded read behind the detail is an error, never "
           "a not-found or a partial detail",
           "[pg][guardian_api][baseline_reads]") {

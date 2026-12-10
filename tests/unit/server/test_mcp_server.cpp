@@ -11326,6 +11326,12 @@ TEST_CASE("MCP Guardian: a service-scoped token is refused both Baseline tools b
         // No ServiceScopeClass: C8 default-deny refuses it before the handler runs.
         CHECK(ts.audit_log.back() == "mcp." + tool + "|denied");
     }
+    // Each refusal left exactly one denial row in the audit log, for both twins.
+    for (const char* tool : {"list_guardian_baselines", "get_guardian_baseline"}) {
+        INFO(tool);
+        CHECK(std::count(ts.audit_log.begin(), ts.audit_log.end(),
+                         std::string("mcp.") + tool + "|denied") == 1);
+    }
     for (const auto& row : ts.audit_log)
         CHECK(row.rfind("guaranteed_state.baseline.view", 0) == std::string::npos);
 }

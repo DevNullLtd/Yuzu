@@ -46,19 +46,27 @@ std::vector<std::string> baseline_parse_deployed_snapshot(const std::string& dep
 
 std::string_view baseline_snapshot_state(const std::string& lifecycle,
                                          const std::string& deployed_snapshot) {
-    if (lifecycle != kLifecycleDeployed || deployed_snapshot.empty())
+    if (lifecycle != kLifecycleDeployed)
         return kBaselineSnapshotNone;
+    // A deployed Baseline with no snapshot text is unreadable, not "none": enforcement reads it
+    // as zero guards, so the fleet cannot be confirmed in sync with the live members.
+    if (deployed_snapshot.empty())
+        return kBaselineSnapshotUnreadable;
     return parse_snapshot_array(deployed_snapshot) ? kBaselineSnapshotOk
                                                    : kBaselineSnapshotUnreadable;
 }
 
 bool baseline_members_drifted(const std::string& lifecycle, const std::string& deployed_snapshot,
                               std::vector<std::string> live_members) {
-    if (lifecycle != kLifecycleDeployed || deployed_snapshot.empty())
+    if (lifecycle != kLifecycleDeployed)
         return false;
+    // An unreadable snapshot (empty, not JSON, not an array, or a non-string element) cannot be
+    // confirmed in sync, so it reads drifted on every surface.
+    if (deployed_snapshot.empty())
+        return true;
     const auto deployed = parse_snapshot_array(deployed_snapshot);
     if (!deployed)
-        return false;
+        return true;
     sort_unique(live_members);
     return live_members != *deployed;
 }
@@ -96,8 +104,7 @@ BaselineSummary build_baseline_summary(const BaselineRecord& rec, std::size_t me
     s.updated_at = rec.updated_at;
     s.member_count = member_count;
     s.snapshot_state = std::string(baseline_snapshot_state(rec.lifecycle, rec.deployed_snapshot));
-    // A snapshot that cannot be read cannot be confirmed in sync with the live members.
-    s.drifted = drifted || s.snapshot_state == kBaselineSnapshotUnreadable;
+    s.drifted = drifted;
     s.include_group_count = assignment.include_groups.size();
     s.exclude_group_count = assignment.exclude_groups.size();
     return s;

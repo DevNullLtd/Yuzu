@@ -2597,10 +2597,9 @@ TEST_CASE("a decommissioned device leaves the Guardian overview, the guard views
 
 // ── Baseline dashboard fragments: pins of the CURRENT rendering over the shared read model ─────
 // The list card, the Baseline page banner and the status-view card all render the "changes
-// pending" signal; the list card and the REST/MCP twins share `build_baseline_summary`, so an
-// unreadable deployed snapshot reads as pending there. The page banner and the status card keep
-// the shared dashboard predicate (`baseline_members_drifted`), which is NOT drifted for an
-// unreadable snapshot: that difference is current behaviour and is pinned below, not endorsed.
+// pending" signal from ONE predicate (`baseline_members_drifted`), the same one the REST and MCP
+// twins use through `build_baseline_summary`. An unreadable deployed snapshot therefore reads as
+// pending on every one of them.
 
 namespace {
 
@@ -2712,14 +2711,18 @@ TEST_CASE("baseline page banner and status card: the pending signal follows the 
         REQUIRE(status != nullptr);
         CHECK_FALSE(has(status->body, "changes pending"));
     }
-    SECTION("unreadable snapshot: the shared predicate is NOT drifted, so no banner or pill") {
-        h.seed_baseline("bl1", "Unreadable", {"g1", "g2"});
-        deploy_with_snapshot(h, "bl1", "this is not json");
-        auto page = h.sink.Get("/fragments/guardian/baseline/bl1/page");
-        REQUIRE(page != nullptr);
-        CHECK_FALSE(has(page->body, "Member Guards changed since last deploy"));
-        auto status = h.sink.Get("/fragments/guardian/status?view=baseline");
-        REQUIRE(status != nullptr);
-        CHECK_FALSE(has(status->body, "changes pending"));
+    SECTION("unreadable snapshot: the one shared predicate shows the banner and the pill") {
+        for (const char* bad : {"this is not json", R"(["g1",7])", ""}) {
+            INFO(bad);
+            h.seed_baseline("bl1", "Unreadable", {"g1", "g2"});
+            deploy_with_snapshot(h, "bl1", bad);
+            auto page = h.sink.Get("/fragments/guardian/baseline/bl1/page");
+            REQUIRE(page != nullptr);
+            CHECK(has(page->body, "Member Guards changed since last deploy"));
+            auto status = h.sink.Get("/fragments/guardian/status?view=baseline");
+            REQUIRE(status != nullptr);
+            CHECK(has(status->body, "<span class=\"gs-cpill sev-medium\">changes pending</span>"));
+            REQUIRE(h.baselines->delete_baseline("bl1").has_value());
+        }
     }
 }

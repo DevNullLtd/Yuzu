@@ -8,28 +8,86 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace yuzu::server {
 
 namespace {
 
-// One warning per degraded read, naming the read and the store's own error string. The id is a
+// Sampled warning for a degraded BaselineStore-backed read: the first occurrence of each read
+// name, then at most one per 60 s per read name. (The GuaranteedStateStore reads behind the detail
+// already log and count their own degrades, so they are not warned about here.) The id is a
 // baseline id the store itself returned (or one the route validated as 12 lowercase hex); no
 // operator-authored text is logged.
+constexpr std::int64_t kReadWarnIntervalSecs = 60;
+constexpr std::int64_t kSnapshotWarnIntervalSecs = 600;
+constexpr std::size_t kSnapshotWarnMapMax = 256;
+
+std::int64_t steady_now_secs() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+bool read_warn_due(std::string_view read) {
+    static std::mutex mu;
+    static std::unordered_map<std::string, std::int64_t> last; // one entry per read name
+    const std::int64_t now = steady_now_secs();
+    std::lock_guard lk(mu);
+    auto [it, inserted] = last.try_emplace(std::string(read), now);
+    if (inserted)
+        return true;
+    if (now - it->second < kReadWarnIntervalSecs)
+        return false;
+    it->second = now;
+    return true;
+}
+
 void warn_baseline_read_degraded(std::string_view read, std::string_view baseline_id,
                                  std::string_view error) {
+    if (!read_warn_due(read))
+        return;
     spdlog::warn("guardian baseline read degraded: read={} baseline_id={} error={}", read,
                  baseline_id, error);
 }
 
 // A deployed Baseline whose snapshot cannot be read is reported drifted with snapshot_state
-// "unreadable" (see guardian_baseline_model.hpp); the enforcement side warns about the same
-// condition, so the read side does too.
+// "unreadable" (see guardian_baseline_model.hpp). The enforcement side warns about an unreadable
+// snapshot too, but the read side is stricter: a non-string element makes the snapshot unreadable
+// here, whereas enforcement keeps the string elements. Warned at most once per baseline id per
+// 10 minutes (a list read would otherwise warn on every call); the map is cleared when it grows
+// past 256 entries.
 void warn_if_snapshot_unreadable(const BaselineSummary& s) {
-    if (s.snapshot_state == kBaselineSnapshotUnreadable)
-        spdlog::warn("guardian baseline deployed_snapshot is unreadable: baseline_id={}",
-                     s.baseline_id);
+    if (s.snapshot_state != kBaselineSnapshotUnreadable)
+        return;
+    static std::mutex mu;
+    static std::unordered_map<std::string, std::int64_t> last;
+    const std::int64_t now = steady_now_secs();
+    {
+        std::lock_guard lk(mu);
+        if (last.size() > kSnapshotWarnMapMax) {
+            for (auto it = last.begin(); it != last.end();) {
+                if (now - it->second >= kSnapshotWarnIntervalSecs)
+                    it = last.erase(it);
+                else
+                    ++it;
+            }
+            if (last.size() > kSnapshotWarnMapMax)
+                last.clear();
+        }
+        auto [it, inserted] = last.try_emplace(s.baseline_id, now);
+        if (!inserted) {
+            if (now - it->second < kSnapshotWarnIntervalSecs)
+                return;
+            it->second = now;
+        }
+    }
+    spdlog::warn("guardian baseline deployed_snapshot is unreadable: baseline_id={}", s.baseline_id);
 }
 
 } // namespace
@@ -166,11 +224,11 @@ public:
                 warn_baseline_read_degraded("get_assignment", b.baseline_id, assignment.error());
                 return std::unexpected(assignment.error());
             }
-            // Drift needs the live members; only a deployed Baseline with a snapshot can be
-            // drifted, so every other row takes the cheaper count.
+            // Drift needs the live members; only a deployed Baseline can be drifted, so every
+            // other row takes the cheaper count.
             std::size_t member_count = 0;
             bool drifted = false;
-            if (b.lifecycle == kBaselineDeployed && !b.deployed_snapshot.empty()) {
+            if (b.lifecycle == kBaselineDeployed) {
                 auto members = baseline_store_->get_members_checked(b.baseline_id);
                 if (!members) {
                     warn_baseline_read_degraded("get_members", b.baseline_id, members.error());
@@ -197,8 +255,11 @@ public:
     }
 
     // Not a snapshot read either: the Baseline, its members, its assignment, the rule catalogue
-    // and each member's census are separate reads. The Baseline is re-read once at the end, so a
-    // Baseline deleted while the census was being read answers not-found rather than a ghost 200.
+    // and each member's census are separate reads. The Baseline is re-read once at the end: a
+    // Baseline deleted meanwhile answers not-found rather than a ghost 200, and one whose
+    // `updated_at` or `deployed_at` moved answers a retryable degrade (BaselineStore::set_members
+    // touches `updated_at`). `updated_at` has one-second resolution, so two edits inside the same
+    // second are not told apart.
     [[nodiscard]] std::expected<std::optional<BaselineDetail>, GuaranteedStateReadError>
     get_baseline_detail(const std::string& baseline_id) const override {
         if (!store_ || !baseline_store_)
@@ -222,11 +283,11 @@ public:
             warn_baseline_read_degraded("get_assignment", baseline_id, assignment.error());
             return std::unexpected(GuaranteedStateReadError::kDegraded);
         }
+        // list_rules and agent_rule_statuses already log and count their own degrades
+        // (GuaranteedStateStore::note_read_degrade), so no second warning is raised here.
         auto rules = store_->list_rules();
-        if (!rules) {
-            warn_baseline_read_degraded("list_rules", baseline_id, rules.error());
+        if (!rules)
             return std::unexpected(GuaranteedStateReadError::kDegraded);
-        }
 
         std::unordered_map<std::string, BaselineRuleInfo> rule_info;
         rule_info.reserve(rules->size());
@@ -245,10 +306,8 @@ public:
             if (rid.empty())
                 continue;
             auto rows = store_->agent_rule_statuses(rid);
-            if (!rows) {
-                warn_baseline_read_degraded("agent_rule_statuses", baseline_id, rows.error());
+            if (!rows)
                 return std::unexpected(GuaranteedStateReadError::kDegraded);
-            }
             BaselineStatusCensus census;
             for (const auto& s : *rows)
                 baseline_tally_sample(
@@ -257,9 +316,13 @@ public:
         }
 
         // Torn-read guard: the Baseline must still exist after the member, assignment, rule and
-        // census reads.
+        // census reads, and its `updated_at` and `deployed_at` must be unchanged. A Baseline that
+        // was edited or re-deployed while the detail was being read could pair its new record
+        // with members read under the old one, so that answers a retryable degrade. The detail is
+        // built from this re-read row, the latest the read saw.
         store_ok = true;
-        if (!baseline_store_->get_baseline(baseline_id, &store_ok)) {
+        auto b2 = baseline_store_->get_baseline(baseline_id, &store_ok);
+        if (!b2) {
             if (!store_ok) {
                 warn_baseline_read_degraded("get_baseline_recheck", baseline_id,
                                             "store read failed");
@@ -267,8 +330,13 @@ public:
             }
             return std::optional<BaselineDetail>{}; // deleted while the detail was being read
         }
+        if (b2->updated_at != b->updated_at || b2->deployed_at != b->deployed_at) {
+            warn_baseline_read_degraded("get_baseline_torn", baseline_id,
+                                        "baseline changed while being read");
+            return std::unexpected(GuaranteedStateReadError::kDegraded);
+        }
 
-        auto detail = build_baseline_detail(baseline_record_from_store(*b), std::move(*members),
+        auto detail = build_baseline_detail(baseline_record_from_store(*b2), std::move(*members),
                                             baseline_group_refs_from_store(*assignment), rule_info,
                                             census_by_rule);
         warn_if_snapshot_unreadable(detail.summary);
