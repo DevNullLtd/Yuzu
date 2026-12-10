@@ -8585,8 +8585,15 @@ public:
             mgmt_group_store_->set_rbac_enabled_probe(
                 [this]() { return rbac_enforcement_in_effect(rbac_store_.get()); });
             // Ensure root "All Devices" group exists
-            auto root = mgmt_group_store_->get_group(ManagementGroupStore::kRootGroupId);
-            if (!root) {
+            // get_group_checked: a degraded read must not be taken for an absent root and
+            // answered with a create attempt (which cannot succeed on the same degraded pool).
+            const auto root_read =
+                mgmt_group_store_->get_group_checked(ManagementGroupStore::kRootGroupId);
+            if (!root_read) {
+                spdlog::warn("Root management group 'All Devices' could not be read; not "
+                             "creating it: {}",
+                             ::yuzu::log_key_token(root_read.error()));
+            } else if (!*root_read) {
                 ManagementGroup g;
                 g.id = ManagementGroupStore::kRootGroupId;
                 g.name = "All Devices";
@@ -8598,8 +8605,8 @@ public:
                 if (r)
                     spdlog::info("Auto-created root management group 'All Devices'");
                 else
-                    // A degraded read looks like an absent root: warn, so the boot collection
-                    // settings sweep's later guard decline is explained (#7274).
+                    // Warn, so the boot collection settings sweep's later guard decline is
+                    // explained (#7274).
                     spdlog::warn("Root management group 'All Devices' is absent and could not be "
                                  "created: {}",
                                  ::yuzu::log_key_token(r.error()));
@@ -9778,11 +9785,17 @@ public:
             mgmt_group_store_->is_open() && !startup_failed_) {
             collection_settings_orphan_owner_ =
                 std::make_unique<CollectionSettingsOrphanOwner>(*pg_pool_, &metrics_);
-            if (!mgmt_group_store_->get_group(ManagementGroupStore::kRootGroupId))
+            const auto sweep_root_read =
+                mgmt_group_store_->get_group_checked(ManagementGroupStore::kRootGroupId);
+            if (!sweep_root_read)
+                // A root that cannot be read makes the boot sweep's guard decline too.
+                spdlog::warn("Root management group 'All Devices' could not be read at the "
+                             "collection settings boot sweep; the sweep will decline: {}",
+                             ::yuzu::log_key_token(sweep_root_read.error()));
+            else if (!*sweep_root_read)
                 // An absent root here means the boot sweep's guard declines (guard_declined).
                 spdlog::warn("Root management group 'All Devices' is absent at the collection "
-                             "settings boot sweep; the sweep will decline (a degraded read looks "
-                             "the same as an absent root)");
+                             "settings boot sweep; the sweep will decline");
             (void)collection_settings_orphan_owner_->sweep_at_boot();
         }
 

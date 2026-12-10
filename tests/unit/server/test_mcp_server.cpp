@@ -35966,6 +35966,9 @@ TEST_CASE(
         REQUIRE(body["error"]["data"].contains("retry_after_ms"));
         CHECK(body["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
         CHECK_FALSE(body.contains("result"));
+        // The degraded read writes the generic failure row (a closed token, no caller bytes).
+        CHECK(std::count(ts.audit_log.begin(), ts.audit_log.end(),
+                         "mcp.update_management_group|failure") == 1);
     }
     // With the pool back, the group is unchanged and a real absence is still "group not found".
     const auto g = store.get_group(gid);
@@ -35977,6 +35980,43 @@ TEST_CASE(
     REQUIRE(abody.contains("error"));
     CHECK(abody["error"]["code"] == kInvalidParams);
     CHECK(abody["error"]["message"] == "group not found");
+}
+
+TEST_CASE("MCP list_management_groups: a read that cannot answer is a retryable store fault, not "
+          "an empty list",
+          "[mcp][pg][management_group][degrade]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    (void)mg_seed_group(store, "mcp-list-degraded");
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.start();
+    const std::string call =
+        R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_management_groups","arguments":{}}})";
+    {
+        auto held = hold_all_leases(pool);
+        auto res = ts.call(call);
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInternalError);
+        CHECK(body["error"]["message"] == "management group store unavailable");
+        REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+        CHECK(body["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
+        CHECK_FALSE(body.contains("result"));
+        CHECK(std::count(ts.audit_log.begin(), ts.audit_log.end(),
+                         "mcp.list_management_groups|failure") == 1);
+    }
+    // With the pool back the same call lists the group.
+    auto ok = ts.call(call);
+    REQUIRE(ok);
+    CHECK(ok->body.find("mcp-list-degraded") != std::string::npos);
+    CHECK(std::count(ts.audit_log.begin(), ts.audit_log.end(),
+                     "mcp.list_management_groups|success") == 1);
 }
 
 TEST_CASE("MCP update_management_group: an unstorable attempted row refuses the update, retryable, "

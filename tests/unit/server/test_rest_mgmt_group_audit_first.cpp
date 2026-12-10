@@ -520,6 +520,32 @@ TEST_CASE("POST /management-groups: a lost outcome row keeps the 201 and marks t
     CHECK(h.audits[0].result == "attempted");
 }
 
+TEST_CASE("GET /management-groups: a store fault answers a retryable 503, never an empty 200",
+          "[pg][rest][mgmt_group][degrade]") {
+    AuditFirstHarness h;
+    {
+        ManagementGroup g;
+        g.name = "rest-list-degrade";
+        g.membership_type = "static";
+        REQUIRE(h.mgmt_bundle->create_group(g).has_value());
+        auto ok = h.sink.Get("/api/v1/management-groups");
+        REQUIRE(ok);
+        CHECK(ok->status == 200);
+        CHECK(nlohmann::json::parse(ok->body)["pagination"]["total"].get<int>() == 1);
+    }
+    drop_mgmt_table(h, "management_group_store.management_groups");
+
+    auto res = h.sink.Get("/api/v1/management-groups");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    auto body = nlohmann::json::parse(res->body);
+    CHECK(body["error"]["retry_after_ms"].is_number());
+    CHECK(res->body.find("management group store unavailable") != std::string::npos);
+    CHECK(res->body.find("\"total\"") == std::string::npos);
+    // No libpq text.
+    CHECK(res->body.find("does not exist") == std::string::npos);
+}
+
 TEST_CASE("POST /management-groups: a store fault on create answers 503 with a fixed message and "
           "a store_error failure row, never the database text",
           "[pg][rest][mgmt_group][mgmt-audit-first]") {

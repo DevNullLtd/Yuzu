@@ -332,6 +332,34 @@ TEST_CASE(
     CHECK(res->body.find("could not be read") == std::string::npos);
 }
 
+TEST_CASE("management-groups fragment: member counts that cannot be read are not shown as zero",
+          "[pg][settings][management-groups][degrade]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    ManagementGroup g;
+    g.name = "counted-group";
+    g.membership_type = "static";
+    const auto gid = h.mgmt_group_store.create_group(g);
+    REQUIRE(gid.has_value());
+    REQUIRE(h.mgmt_group_store.add_member(*gid, "agent-counted-1").has_value());
+
+    {
+        auto res = h.sink.Get("/fragments/settings/management-groups");
+        REQUIRE(res);
+        CHECK(res->body.find("counted-group") != std::string::npos);
+        CHECK(res->body.find("Total memberships: 1") != std::string::npos);
+    }
+    // The group list still reads, but the member table does not: no "Members 0" row, no
+    // "Total memberships: 0".
+    exec_sql(db.dsn(), "DROP TABLE management_group_store.management_group_members CASCADE");
+    auto res = h.sink.Get("/fragments/settings/management-groups");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find("could not be read") != std::string::npos);
+    CHECK(res->body.find("Total memberships") == std::string::npos);
+    CHECK(res->body.find("counted-group") == std::string::npos);
+}
+
 TEST_CASE("management-groups fragment escapes a name containing markup",
           "[pg][settings][management-groups][security]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);

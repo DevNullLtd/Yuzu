@@ -16072,7 +16072,18 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                auto groups = mgmt_store->list_groups();
+                // list_groups_checked, not the fail-soft list_groups(): a degraded read must not
+                // answer success with an empty list, which a client reads as "no groups".
+                const auto groups_read = mgmt_store->list_groups_checked();
+                if (!groups_read) {
+                    mcp_audit("failure", "store_error");
+                    res.set_content(a4_error(kInternalError, "management group store unavailable",
+                                             "retry shortly",
+                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
+                    return;
+                }
+                const auto& groups = *groups_read;
                 JArr arr;
                 for (const auto& g : groups) {
                     arr.add(JObj()

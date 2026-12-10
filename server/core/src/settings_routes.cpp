@@ -2164,6 +2164,17 @@ std::string SettingsRoutes::render_management_groups_fragment() {
                "is degraded). Reload to try again.</span>";
     auto groups = std::move(*groups_read);
 
+    // One GROUP BY read for every member count (and the total): the fail-soft count_members()
+    // and count_all_members() answer 0 on a degrade, which would read as "no members".
+    const auto counts_read = mgmt_group_store_->count_members_by_group_checked();
+    if (!counts_read)
+        return "<span class=\"muted\">Management groups could not be read just now (the store "
+               "is degraded). Reload to try again.</span>";
+    const auto& member_counts = *counts_read;
+    std::size_t total_memberships = 0;
+    for (const auto& [group_id, n] : member_counts)
+        total_memberships += n;
+
     std::unordered_map<std::string, std::vector<const ManagementGroup*>> children_map;
     std::vector<const ManagementGroup*> roots;
     for (const auto& g : groups) {
@@ -2185,8 +2196,8 @@ std::string SettingsRoutes::render_management_groups_fragment() {
 
     html += "<div class=\"hint\" style=\"margin-bottom:0.75rem\">"
             "Total groups: " +
-            std::to_string(groups.size()) + " &middot; Total memberships: " +
-            std::to_string(mgmt_group_store_->count_all_members()) + "</div>";
+            std::to_string(groups.size()) +
+            " &middot; Total memberships: " + std::to_string(total_memberships) + "</div>";
 
     html += "<table class=\"user-table\">"
             "<thead><tr>"
@@ -2198,7 +2209,8 @@ std::string SettingsRoutes::render_management_groups_fragment() {
 
     std::function<void(const ManagementGroup*, int)> render_node = [&](const ManagementGroup* g,
                                                                        int depth) {
-        auto member_count = mgmt_group_store_->count_members(g->id);
+        const auto count_it = member_counts.find(g->id);
+        const std::size_t member_count = count_it == member_counts.end() ? 0 : count_it->second;
         bool is_root = (g->id == ManagementGroupStore::kRootGroupId);
 
         std::string indent;
