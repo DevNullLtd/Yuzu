@@ -17,8 +17,6 @@
 #include <sha256.hpp>
 
 #include <array>
-#include <chrono>
-#include <thread>
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
@@ -1137,8 +1135,9 @@ unsigned long long fs_totals(int which) {
     ::dlclose(lib);
     return v;
 }
-// Points the plugin's default reserved directories (XDG_DATA_HOME / HOME) at a scratch tree for one
-// case, so a large real ~/.local/share/yuzu cannot change what a cost test measures.
+// Points HOME / XDG_DATA_HOME at a scratch tree for one case. The plugin bakes its default reserved
+// directories once per process, so this may NOT take effect after the first load: tests must not
+// depend on it for isolation.
 struct HomeGuard {
     std::string old_home, old_xdg;
     bool had_home = false, had_xdg = false;
@@ -1161,7 +1160,10 @@ struct Totals {
 
 // #8731 AC3, at the walk seam: a walk over many multi-link files must answer from its cache. If the
 // cache is bypassed (every decision runs in full) `full` rises with the entry count and `scans`
-// rises with it. The tree is aged past the racy window first so the index is trusted.
+// rises with it. It does NOT bound `scans` or `resolves`: the plugin's default reserved directories
+// (including the host's real ~/.local/share/yuzu) are baked once per process and HomeGuard cannot
+// isolate them, so those counts are host-dependent; the unit cases in
+// test_filesystem_reserved_walk_cache.cpp bound them (once per walk, rescan on change).
 TEST_CASE("filesystem plugin: a walk resolves and scans the reserved set a bounded number of times (#8731)",
           "[agent][filesystem_plugin][reserved][hardlink][walk_cache]") {
     auto handle = load_fs_plugin();

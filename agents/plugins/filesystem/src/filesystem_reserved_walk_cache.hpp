@@ -117,7 +117,7 @@ public:
 [[nodiscard]] inline std::optional<std::string> ancestor_chain(const std::filesystem::path& p) {
     std::string out;
     std::filesystem::path cur = p;
-    for (int i = 0; i < 64; ++i) {
+    for (int i = 0; i <= 64; ++i) {
         const auto parent = cur.parent_path();
         if (parent.empty() || parent == cur)
             return out;
@@ -144,7 +144,13 @@ public:
 
 /// "" = cannot be fingerprinted (the caller must not cache). Bounded: a path deeper than the cap
 /// yields "". The print covers the deepest existing object AND every ancestor above it.
-[[nodiscard]] inline std::string fingerprint(const std::filesystem::path& p, int up = 0) {
+///
+/// `canon_out`, when given, receives the canonical spelling the print observed for the WHOLE path
+/// (the canonical form of the deepest existing object plus the components below it) whenever a link
+/// is on the path; it is left empty otherwise. `lookup` checks the resolver's answer against it.
+[[nodiscard]] inline std::string fingerprint(const std::filesystem::path& p, int up = 0,
+                                             std::string* canon_out = nullptr,
+                                             const std::filesystem::path& tail = {}) {
     if (up > 64)
         return {};
     struct stat st{};
@@ -183,6 +189,8 @@ public:
             if (!cchain)
                 return {};
             out += "|C:" + canon.string() + *cchain;
+            if (canon_out)
+                *canon_out = (tail.empty() ? canon : (canon / tail).lexically_normal()).string();
         }
         return out;
     }
@@ -191,7 +199,7 @@ public:
     const auto parent = p.parent_path();
     if (parent.empty() || parent == p)
         return {};
-    return fingerprint(parent, up + 1);
+    return fingerprint(parent, up + 1, canon_out, tail.empty() ? p.filename() : p.filename() / tail);
 }
 
 /// One directory the scan listed, with what its timestamps said.
@@ -217,6 +225,63 @@ struct DirStamp {
     d.ctime_ns = static_cast<std::int64_t>(st.st_ctim.tv_sec) * 1000000000 + st.st_ctim.tv_nsec;
 #endif
     return d;
+}
+
+/// The lister the per-walk hard-link index is built with (the plugin passes this one; a test drives
+/// it directly). It mirrors the inline scan in `path_is_reserved_unguarded`: no skip_permission_denied,
+/// and every error other than "no such file" refuses (returns false). It records a stamp for every
+/// directory it lists, and clears `cacheable` for anything whose staleness no stamp can show.
+[[nodiscard]] inline bool list_reserved_dir(const std::filesystem::path& dir, std::vector<ObjId>& ids,
+                                            std::vector<DirStamp>& stamps, std::size_t& entries,
+                                            bool& cacheable) {
+    namespace fs = std::filesystem;
+    const auto absent = [](const std::error_code& e) {
+        return e == std::errc::no_such_file_or_directory || e == std::errc::not_a_directory;
+    };
+    if (auto st = dir_stamp(dir))
+        stamps.push_back(std::move(*st));
+    else
+        return false;
+    std::error_code e4;
+    fs::recursive_directory_iterator it{dir, fs::directory_options::none, e4};
+    if (e4)
+        return false;
+    const fs::recursive_directory_iterator end{};
+    while (it != end) {
+        if (++entries > kMaxLinkScanEntries)
+            return false;
+        std::error_code e5;
+        if (it->is_symlink(e5)) // its target can move with no listed directory changing: never cache
+            cacheable = false;
+        e5.clear();
+        if (it->is_directory(e5) && !it->is_symlink(e5)) {
+            if (auto st = dir_stamp(it->path())) {
+                stamps.push_back(std::move(*st));
+            } else {
+                // Gone between the listing and the stamp: the inline scan skips an absent entry, so
+                // does this (never cached: the tree changed under the scan). Any other error refuses.
+                struct stat gone{};
+                if (::lstat(it->path().c_str(), &gone) == 0 || (errno != ENOENT && errno != ENOTDIR))
+                    return false;
+                cacheable = false;
+            }
+        }
+        e5.clear();
+        const bool reg = it->is_regular_file(e5);
+        if (e5 && !absent(e5))
+            return false;
+        if (reg && !e5) {
+            const auto r = stat_id(it->path());
+            if (r.kind == StatKind::Error)
+                return false;
+            if (r.kind == StatKind::Present)
+                ids.push_back(r.id);
+        }
+        it.increment(e4);
+        if (e4)
+            return false;
+    }
+    return true;
 }
 
 /// Process-wide totals, folded in when a WalkCache dies, plus the decisions the plugin answered from
@@ -254,14 +319,20 @@ public:
     const ResolvedReserved* lookup(const Set& original, Resolver&& resolve) {
         std::vector<std::string> prints;
         prints.reserve(original.files.size() + original.dirs.size());
+        // What each print saw as the path's canonical spelling (empty: no link on the path).
+        std::vector<std::string> file_canon;
+        std::vector<std::string> dir_canon;
         for (const auto* list : {&original.files, &original.dirs}) {
+            auto& canons = (list == &original.files) ? file_canon : dir_canon;
             for (const auto& s : *list) {
-                std::string fp = fingerprint(std::filesystem::path{s});
+                std::string canon;
+                std::string fp = fingerprint(std::filesystem::path{s}, 0, &canon);
                 if (fp.empty()) {
                     entry_.reset();
                     return nullptr;
                 }
                 prints.push_back(std::move(fp));
+                canons.push_back(std::move(canon));
             }
         }
         if (entry_ && entry_->original.files == original.files &&
@@ -281,6 +352,19 @@ public:
             refused_.refused = true;
             return &refused_;
         } else {
+            // The print was taken BEFORE the resolver ran. A link retargeted and restored around the
+            // resolve leaves the next print equal to this one while `resolved` holds the other target,
+            // so the print alone cannot vouch for it: every spelling the print saw must be what the
+            // resolver produced, or this answer is not cached (the full decision runs).
+            const auto agrees = [](const std::vector<std::string>& canons,
+                                   const std::vector<std::string>& resolved) {
+                for (const auto& c : canons)
+                    if (!c.empty() && std::find(resolved.begin(), resolved.end(), c) == resolved.end())
+                        return false;
+                return true;
+            };
+            if (!agrees(file_canon, e.value.resolved.files) || !agrees(dir_canon, e.value.resolved.dirs))
+                return nullptr;
             for (const auto& f : e.value.resolved.files) {
                 const StatResult r = stat_id(std::filesystem::path{f});
                 if (r.kind == StatKind::Error)

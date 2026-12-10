@@ -308,59 +308,6 @@ bool refresh_reserved_list(std::vector<std::string>& v) {
 }
 
 #ifndef _WIN32
-// #8731: the lister the per-walk hard-link index is built with. It mirrors the inline scan in
-// path_is_reserved_unguarded: no skip_permission_denied, and every error other than "no such file"
-// refuses (returns false). It also records a stamp for every directory it lists.
-bool list_reserved_dir(const fs::path& dir, std::vector<yuzu::filesystem::reserved::ObjId>& ids,
-                       std::vector<yuzu::filesystem::reserved::DirStamp>& stamps, std::size_t& entries,
-                       bool& cacheable) {
-    namespace rsv = yuzu::filesystem::reserved;
-    if (auto st = rsv::dir_stamp(dir))
-        stamps.push_back(std::move(*st));
-    else
-        return false;
-    std::error_code e4;
-    fs::recursive_directory_iterator it{dir, fs::directory_options::none, e4};
-    if (e4)
-        return false;
-    const fs::recursive_directory_iterator end{};
-    while (it != end) {
-        if (++entries > rsv::kMaxLinkScanEntries)
-            return false;
-        std::error_code e5;
-        if (it->is_symlink(e5)) // its target can move with no listed directory changing: never cache
-            cacheable = false;
-        e5.clear();
-        if (it->is_directory(e5) && !it->is_symlink(e5)) {
-            if (auto st = rsv::dir_stamp(it->path())) {
-                stamps.push_back(std::move(*st));
-            } else {
-                // Gone between the listing and the stamp: the inline scan skips an absent entry, so
-                // does this (never cached: the tree changed under the scan). Any other error refuses.
-                struct stat gone{};
-                if (::lstat(it->path().c_str(), &gone) == 0 || (errno != ENOENT && errno != ENOTDIR))
-                    return false;
-                cacheable = false;
-            }
-        }
-        e5.clear();
-        const bool reg = it->is_regular_file(e5);
-        if (e5 && !absent_error(e5))
-            return false;
-        if (reg && !e5) {
-            const auto r = rsv::stat_id(it->path());
-            if (r.kind == rsv::StatKind::Error)
-                return false;
-            if (r.kind == rsv::StatKind::Present)
-                ids.push_back(r.id);
-        }
-        it.increment(e4);
-        if (e4)
-            return false;
-    }
-    return true;
-}
-
 // The decision against the reserved set, using the per-walk cache. nullopt = the cache cannot answer
 // (a fingerprint or an identity could not be read, or the set is empty): the caller runs the full
 // decision below, which refuses on the same inputs. Same outcome as the full decision whenever it
@@ -400,7 +347,7 @@ std::optional<bool> decide_cached(yuzu::filesystem::reserved::WalkCache& wc, con
                 return true;
     }
     if (may_be_hard_link) {
-        const rsv::LinkIndex* idx = wc.link_index(*r, list_reserved_dir);
+        const rsv::LinkIndex* idx = wc.link_index(*r, rsv::list_reserved_dir);
         if (!idx)
             return std::nullopt;
         if (idx->refuse)

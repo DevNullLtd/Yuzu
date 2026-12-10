@@ -159,8 +159,10 @@ def check_walk_cache_wiring(code: str, flat: str, problems: list) -> None:
         problems.append("a walk wires env.is_refused somewhere other than the two pinned sites")
     if "bool path_is_reserved(const fs::path& p, yuzu::filesystem::reserved::WalkCache* wc = nullptr) { try { return path_is_reserved_unguarded(p, wc); } catch (...) { return true; } }" not in flat_code:
         problems.append("path_is_reserved is not exactly the try/catch(...)-refuses wrapper that forwards the cache")
-    if "#ifndef _WIN32 bool list_reserved_dir(" not in flat_code:
-        problems.append("list_reserved_dir is not POSIX-only")
+    if "wc.link_index(*r, rsv::list_reserved_dir)" not in flat_code:
+        problems.append("decide_cached no longer builds the hard-link index with the shared rsv::list_reserved_dir")
+    if "bool list_reserved_dir(" in flat_code:
+        problems.append("the plugin defines its own list_reserved_dir again: extend the shared one in filesystem_reserved_walk_cache.hpp")
     db = re.sub(r"\s+", " ", body(code, "std::optional<bool> decide_cached("))
     for needle, why in (("if (r->refused) return true;", "a resolver failure refuses"),
                         ("if (r->resolved.empty()) return std::nullopt;", "an empty set falls back to the full decision"),
