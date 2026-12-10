@@ -26,11 +26,12 @@ server.cpp, is a second path around the set); no second-tier or new-audit-verb s
 
 The job results reader (#9233) is pinned the same way: `job_match` is named by no server source but
 file_search_job_store.cpp, which holds exactly the four statements the file holds today (three of the answer
-writer, one the results SELECT); `read_results_page` is called at exactly one production site, inside
-`FileSearchJobRunner::results`; the runner's `results` is bound at exactly one site, `make_ports`; and the
-two functions keep their order of checks (the runner: audit sink, reader tri-state, lookup, store read, size
-trim, read row; the route: gate, query, resolver once, port), so a refactor that reads a row before the
-Forensics answer, or asks the resolver twice, fails here.
+writer, one the results SELECT); `read_results_page` is called at exactly one production site, an `->` call inside
+`FileSearchJobRunner::results`, and a `.` call anywhere fails; the runner's `results` is bound at exactly one
+site, `make_ports`; and the two functions keep their order of checks (the runner: audit sink, reader
+tri-state, lookup, store read, size trim, read row, the page returned only after its read row; the route:
+the wired check, gate, query, resolver once, port), so a refactor that reads a row before the Forensics
+answer, returns a page before its read row, or asks the resolver twice, fails here.
 
 GREP LIMIT: lexical; it cannot see a branch that never runs, a plugin name built at run time or one split
 across adjacent string literals (the unit tests assert the behaviour). `--selftest` deletes each required
@@ -140,11 +141,13 @@ ONE_SITE: list[tuple[str, str, str, str]] = [
 ORDER: list[tuple[str, str, str, str, list[str], str]] = [
     ("results-order-runner", RUNNER_CPP, "FileSearchJobRunner::results(", "FileSearchJobRunner::view(",
      ["if (!d_.audit)", "if (!reader)", "reader->has_value()", "find_for(job_id, actor)", "->read_results_page(",
-      "results_fit(page.entries, job_id)", "d_.audit(row(kForensicsReadVerb"],
-     "no row is read before the audit sink and the Forensics answer are judged, and no page leaves without its read row"),
+      "results_fit(page.entries, job_id)", "d_.audit(row(kForensicsReadVerb", "return page;"],
+     "no row is read before the audit sink and the Forensics answer are judged, and no page is returned before its read row"),
     ("results-order-route", ROUTES_CPP, "void handle_results(", "void handle_cancel(",
-     ["admit(d, req, res, kResultsVerb", "parse_results_query(", "d.forensics_visibility_fn(req)", "d.ports.results("],
-     "the gate runs before the query is read, the resolver is asked once and after the query, and the port is last"),
+     ["if (!wired(d) || !d.forensics_visibility_fn || !d.ports.results)", "admit(d, req, res, kResultsVerb",
+      "parse_results_query(", "d.forensics_visibility_fn(req)", "d.ports.results("],
+     "the unwired answer comes first, the gate runs before the query is read, the resolver is asked once and "
+     "after the query, and the port is last"),
 ]
 # Spellings counted inside one function (id, file, start marker, end marker, snippet, count, why).
 IN_FUNCTION: list[tuple[str, str, str, str, str, int, str]] = [
@@ -170,6 +173,8 @@ FORBIDDEN: list[tuple[str, str, str]] = [
      "stored file_search rows have no second read tier: they use the Forensics tier"),
     ("new-audit-verb", r"response\.restricted",
      "reads of stored file_search rows audit as response.forensics.read, never a verb of their own"),
+    ("results-reader-dot-call", r"\.read_results_page\(",
+     "read_results_page is called only by the runner's `->` call: a `.` call is a second reader of job_match"),
 ]
 
 # The files that may name the tier flag, and the files that may name the plugin by a string literal.
@@ -322,7 +327,8 @@ def selftest() -> int:
            "row-*: an added row without the statements was NOT detected")
 
     for rid, pattern, _why in FORBIDDEN:
-        spelling = {"second-tier": "TierVisibility x;", "new-audit-verb": '"response.restricted.read"'}[rid]
+        spelling = {"second-tier": "TierVisibility x;", "new-audit-verb": '"response.restricted.read"',
+                    "results-reader-dot-call": "store.read_results_page(j, a, 1, 2);"}[rid]
         expect(rid in ids(dict(base, **{FILTER_HPP: base.get(FILTER_HPP, "") + canonical(spelling)})),
                f"{rid}: appending its spelling was NOT detected")
         expect(re.search(pattern, canonical("// " + spelling)) is None,
