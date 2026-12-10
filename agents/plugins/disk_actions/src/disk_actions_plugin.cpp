@@ -120,7 +120,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "run_bounded_subprocess(diskutil list -plist internal physical)",
          "one row per partition of an internal physical disk; external disks and disk images are "
          "not listed, and a partition that backs an APFS container shows no mount point (the "
-         "volumes inside it are mounted from the synthesized disk, which `volumes` reports)"},
+         "volumes inside it are mounted from the synthesized disk, which `volumes` reports). "
+         "Measured on one Apple Silicon host; Intel and Fusion Drive layouts are unmeasured"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "WMI Win32_DiskPartition + Win32_LogicalDiskToPartition + Win32_LogicalDisk (bounded)",
@@ -138,8 +139,11 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "run_bounded_subprocess(diskutil apfs list -plist; diskutil list -plist internal "
          "physical)",
          "one row per APFS container on internal physical disks; containers on external disks or "
-         "disk images are omitted, and an AppleRAID or CoreStorage partition makes the answer "
-         "constrained (macos:topology:non_apfs_set_unread) because its set is not read"},
+         "disk images are omitted. An APFS partition with no listed container, or a container on a "
+         "whole disk, makes the answer constrained (macos:topology:apfs_store_uncovered), as "
+         "does an AppleRAID or CoreStorage partition (macos:topology:non_apfs_set_unread), whose "
+         "set is not read. Measured on one Apple Silicon host; Intel and Fusion Drive layouts are "
+         "unmeasured"},
         /* .windows_leg = */
         {YUZU_SUPPORT_PLANNED, 1, "no source ruled; stays planned",
          "not read yet: one unsupported status row, windows:planned"},
