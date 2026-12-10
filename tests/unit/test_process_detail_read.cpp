@@ -83,7 +83,13 @@ TEST_CASE("the real listing holds this process",
           "[process_detail][process_detail_real][bounded_os_call][agent]") {
     const auto self = own_row(read_process_details(kProcessDetailDeadline));
     CHECK(self.start_token.has_value());
-    CHECK(self.start_unix_ms.has_value());
+    // This process started within the last day: a wrong unit or a missing boot offset is outside it.
+    REQUIRE(self.start_unix_ms.has_value());
+    const std::int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+    CHECK(*self.start_unix_ms <= now_ms + 5'000);
+    CHECK(*self.start_unix_ms >= now_ms - std::chrono::milliseconds{24h}.count());
     CHECK(self.threads.value_or(0) >= 1);
     CHECK(self.resident_bytes.value_or(0) > 0);
     CHECK(self.cpu_time_100ns.has_value());
