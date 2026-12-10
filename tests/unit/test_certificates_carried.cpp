@@ -1631,6 +1631,24 @@ TEST_CASE("carried profile: a binary property list is unsupported, and a SignedD
     }
 }
 
+TEST_CASE("carried profile: a property list over 1 MiB is partial format_unsupported, and one of 1 MiB is read (ADR-3010 D10b)",
+          "[certificates_carried][profile]") {
+    std::string doc = configuration(payload("com.apple.security.root", data_el(raw_of(corpus::kRsaCaHex))));
+    REQUIRE(doc.size() < 1024 * 1024);
+    doc.append(1024 * 1024 - doc.size(), '\n'); // white space after the root element is part of the document
+    Tree at;
+    at.files["/r/a.mobileconfig"] = doc; // the control: exactly 1 MiB is read whole
+    const Walked read = walk_scan(at);
+    CHECK(read.gaps.empty());
+    CHECK(read.items.size() == 1);
+    Tree over;
+    over.files["/r/a.mobileconfig"] = doc + '\n';
+    const Walked past = walk_scan(over);
+    CHECK(past.items.empty());
+    CHECK(has_gap(past, "partial", "format_unsupported"));
+    CHECK_FALSE(has_gap(past, "unsupported", "format_unsupported"));
+}
+
 TEST_CASE("carried profile: a payload that is no certificate is a gap, never a silent miss", "[certificates_carried][profile]") {
     Tree tree;
     SECTION("a root payload that holds other bytes") {

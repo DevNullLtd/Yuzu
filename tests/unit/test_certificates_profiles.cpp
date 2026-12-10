@@ -358,12 +358,14 @@ TEST_CASE("profiles: a document of kMaxProfileBytes is read and one byte more is
     doc.append(kMaxProfileBytes - doc.size(), '\n'); // white space after the root element is part of the document
     const auto at_bound = parse_profile(doc);
     CHECK(at_bound.ok);
+    CHECK_FALSE(at_bound.over_bound);
     REQUIRE(at_bound.certs.size() == 1);
     CHECK(at_bound.certs[0].bytes == "ROOT");
 
     doc += '\n';
     const auto past = parse_profile(doc);
     CHECK_FALSE(past.ok);
+    CHECK(past.over_bound); // a bound reached: the scan reports it partial, never unsupported
     CHECK(past.kind.empty());
     CHECK(past.certs.empty());
     CHECK_FALSE(past.binary_plist);

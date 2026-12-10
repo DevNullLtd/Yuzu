@@ -531,6 +531,10 @@ struct WipeProfileOnExit {
     }
     profiles::Profile profile = profiles::parse_profile(plist);
     const WipeProfileOnExit wipe_profile{profile};
+    if (profile.over_bound) { // a bound reached (ADR-3010 D10b): partial, never unsupported
+        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        return out;
+    }
     if (profile.binary_plist || profile.kind.empty()) {
         cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
         return out;

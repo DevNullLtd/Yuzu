@@ -14,7 +14,7 @@
 // LIMIT. libxml2 holds the document's text as a tree, a skipped value included, until the document guard frees
 // it, and take_data holds an accepted element's base64 text until it returns. Both are freed, not wiped.
 //
-// BOUNDS. The document is at most kMaxProfileBytes, 1 MiB. That bounds the sum of every payload and, because libxml2
+// BOUNDS. The document is at most kMaxProfileBytes, 1 MiB; a longer one is not parsed and says so (`over_bound`). That bounds the sum of every payload and, because libxml2
 // builds a tree whose size follows the count of nodes, attributes and text runs of the document, which no count taken
 // before the parse can bound, the memory the parse takes. A data element is admitted to the decoder only when its
 // base64 length is at most kMaxBase64Chars, which keeps both the decoded size and the decoder's reserve (a quarter of
@@ -69,6 +69,7 @@ struct Profile {
     std::vector<ProfileCert> certs;
     bool ok = false;           ///< true only when the whole document was read inside every bound
     bool binary_plist = false; ///< a `bplist` buffer: nothing is read from it
+    bool over_bound = false;   ///< longer than kMaxProfileBytes: nothing is read from it
 };
 
 /// The plugin-layer count of payloads one container may yield: certificates_discover.hpp's
@@ -240,7 +241,11 @@ inline void walk_payloads(xmlNodePtr array, int depth, Walk& w) {
         out.binary_plist = true;
         return out;
     }
-    if (bytes.empty() || bytes.size() > kMaxProfileBytes)
+    if (bytes.size() > kMaxProfileBytes) {
+        out.over_bound = true;
+        return out;
+    }
+    if (bytes.empty())
         return out;
     certificates_protocols::detail::XmlDocGuard g{xmlReadMemory(bytes.data(), static_cast<int>(bytes.size()),
                                                                 "profile.plist", nullptr,
