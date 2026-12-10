@@ -1100,17 +1100,19 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
 /// Every chunk call opens the file again by path, so only the bytes of one call rest on one handle (ADR-3010 D10f): a
 /// file assembled from more than one chunk call is read a second time and compared byte for byte, in the order
 /// file_reader classifies its own second read (the first read before the second, the second before the compare), and a
-/// difference is `changed`: nothing of the file is delivered.
+/// difference is `changed`: nothing of the file is delivered. The second read is asked for one byte past the first, and
+/// is made only when both fit in `room`; when they do not, the file is `over`. `read_bytes` is every byte a chunk call
+/// delivered, a read that then failed included.
 [[nodiscard]] inline layers::StoreFs layer_store_fs(const cd::FileLeg& leg, std::function<bool()> stop) {
     layers::StoreFs fs;
     fs.stop = stop;
-    fs.read_small = [leg, stop = std::move(stop)](std::string_view path, std::size_t cap) {
+    fs.read_small = [leg, stop = std::move(stop)](std::string_view path, std::size_t cap, std::size_t room) {
         layers::ReadSmall out;
         const std::string file(path);
         std::size_t chunk_calls = 0; // chunk calls that delivered bytes
-        const auto read_whole = [&] {
+        const auto read_whole = [&](std::size_t max_bytes) {
             cd::rd::ReadBudget budget;
-            budget.max_bytes = cap + 1; // one byte past the cap says the file is over it
+            budget.max_bytes = max_bytes;
             budget.chunk_bytes = cd::kFileChunkBytes;
             budget.deadline = leg.now() + cd::kFileReadDeadline;
             return cd::rd::read_bounded(
@@ -1118,13 +1120,13 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
                     cd::rd::Chunk c = leg.read_chunk(file, offset, n);
                     if (c.status == cd::rd::ReadStatus::ok && !c.bytes.empty())
                         ++chunk_calls;
+                    out.read_bytes += c.bytes.size(); // counted here: a failed read hands back none of its bytes
                     return c;
                 },
                 0, budget, leg.now, stop);
         };
-        cd::rd::ReadResult read = read_whole();
+        cd::rd::ReadResult read = read_whole(cap + 1); // one byte past the cap says the file is over it
         const cd::WipeOnExit wipe{read.bytes};
-        out.read_bytes = read.bytes.size();
         switch (read.stop) {
         case cd::rd::ReadStop::complete:
         case cd::rd::ReadStop::budget_bytes: break;
@@ -1142,10 +1144,13 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
             return out;
         }
         if (chunk_calls > 1) {
+            if (out.read_bytes > room || read.bytes.size() + 1 > room - out.read_bytes) {
+                out.over = true; // the second read does not fit in what the store has left: the file is not used
+                return out;
+            }
             chunk_calls = 0;
-            cd::rd::ReadResult again = read_whole();
+            cd::rd::ReadResult again = read_whole(read.bytes.size() + 1); // a byte more than the first is a change
             const cd::WipeOnExit wipe_again{again.bytes};
-            out.read_bytes += again.bytes.size();
             // The second read is classified BEFORE its content is compared: one that failed (a file gone, or not a
             // regular file when read again, is a change) or was cut is that, never a content change.
             switch (again.stop) {

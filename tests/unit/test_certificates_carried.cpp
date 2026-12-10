@@ -2036,7 +2036,7 @@ TEST_CASE("carried layers: a metadata read the stop cuts is delivered as stopped
     tree.files[file] = "{\"Repositories\":{}}";
     const auto read = [&](bool stop_now) {
         const layers::StoreFs fs = scan::layer_store_fs(tree.leg(), [stop_now] { return stop_now; });
-        return fs.read_small(file, layers::kMaxReadBytes);
+        return fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes);
     };
     CHECK(read(true).state == layers::ReadState::stopped);
     const layers::ReadSmall whole = read(false); // the control: the same read, not cut
@@ -2057,7 +2057,7 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
     SECTION("the control: nothing moved, so the bytes are delivered after two reads") {
         Tree tree;
         const layers::StoreFs fs = make(tree);
-        const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes);
+        const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes);
         CHECK(read.state == layers::ReadState::ok);
         CHECK(read.bytes == body);
         CHECK(tree.reads_of(file) == 4); // two chunk calls per read, two reads
@@ -2068,7 +2068,7 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
         as_root(tree);
         tree.files[file] = "{\"Repositories\":{}}";
         const layers::StoreFs fs = scan::layer_store_fs(tree.leg(), [] { return false; });
-        const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes);
+        const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes);
         CHECK(read.state == layers::ReadState::ok);
         CHECK(tree.reads_of(file) == 1);
         CHECK(read.read_bytes == read.bytes.size());
@@ -2080,7 +2080,7 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
             if (offset == 0 && before == 1) // the second read's first chunk: same size and times, one byte spliced
                 bytes[3] = 'X';
         };
-        const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes);
+        const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes);
         CHECK(read.state == layers::ReadState::changed);
         CHECK(read.bytes.empty());
         CHECK(read.read_bytes == 2 * body.size());
@@ -2092,7 +2092,7 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
             if (offset != 0 && before == 1)
                 bytes.back() = 'X';
         };
-        CHECK(fs.read_small(file, layers::kMaxReadBytes).state == layers::ReadState::changed);
+        CHECK(fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state == layers::ReadState::changed);
     }
     SECTION("a second read that finds the file gone or not a file is changed") {
         for (const auto status : {cd::rd::ReadStatus::not_found, cd::rd::ReadStatus::link, cd::rd::ReadStatus::not_regular,
@@ -2102,7 +2102,7 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
             tree.fail = [status](std::uint64_t offset, std::size_t before) -> std::optional<cd::rd::ReadStatus> {
                 return offset == 0 && before == 1 ? std::optional{status} : std::nullopt;
             };
-            CHECK(fs.read_small(file, layers::kMaxReadBytes).state == layers::ReadState::changed);
+            CHECK(fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state == layers::ReadState::changed);
         }
     }
     SECTION("a second read that is refused or fails is that, never a change") {
@@ -2112,10 +2112,10 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
         tree.fail = [&answer](std::uint64_t offset, std::size_t before) -> std::optional<cd::rd::ReadStatus> {
             return offset == 0 && before == 1 ? std::optional{answer} : std::nullopt;
         };
-        CHECK(fs.read_small(file, layers::kMaxReadBytes).state == layers::ReadState::permission_denied);
+        CHECK(fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state == layers::ReadState::permission_denied);
         tree.per_offset.clear();
         answer = cd::rd::ReadStatus::io;
-        CHECK(fs.read_small(file, layers::kMaxReadBytes).state == layers::ReadState::failed);
+        CHECK(fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state == layers::ReadState::failed);
     }
     SECTION("a second read the stop cuts is stopped, never a change") {
         Tree tree;
@@ -2127,7 +2127,7 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
                 cut = true;
             }
         };
-        const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes);
+        const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes);
         CHECK(read.state == layers::ReadState::stopped);
         CHECK(read.bytes.empty());
     }
@@ -2137,13 +2137,39 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
         tree.fail = [](std::uint64_t offset, std::size_t) -> std::optional<cd::rd::ReadStatus> {
             return offset != 0 ? std::optional{cd::rd::ReadStatus::io} : std::nullopt; // the second chunk of the first read
         };
-        CHECK(fs.read_small(file, layers::kMaxReadBytes).state == layers::ReadState::failed);
+        CHECK(fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state == layers::ReadState::failed);
         CHECK(tree.reads_at(0) == 1); // no second read was made
+    }
+    SECTION("a second read that does not fit in the room is not made, and the file is over (ADR-3010 D10a)") {
+        Tree tree;
+        const layers::StoreFs fs = make(tree);
+        const layers::ReadSmall tight = fs.read_small(file, layers::kMaxReadBytes, 2 * body.size()); // a byte short
+        CHECK(tight.state == layers::ReadState::ok);
+        CHECK(tight.over);
+        CHECK(tight.bytes.empty());
+        CHECK(tight.read_bytes == body.size());
+        CHECK(tree.reads_of(file) == 2); // the first read's two chunk calls only
+        Tree fits;
+        const layers::StoreFs room = make(fits);
+        const layers::ReadSmall whole = room.read_small(file, layers::kMaxReadBytes, 2 * body.size() + 1);
+        CHECK(whole.state == layers::ReadState::ok);
+        CHECK(whole.bytes == body);
+        CHECK(whole.read_bytes == 2 * body.size());
+    }
+    SECTION("a read that fails after a chunk still counts the bytes that chunk read") {
+        Tree tree;
+        const layers::StoreFs fs = make(tree);
+        tree.fail = [](std::uint64_t offset, std::size_t) -> std::optional<cd::rd::ReadStatus> {
+            return offset != 0 ? std::optional{cd::rd::ReadStatus::io} : std::nullopt;
+        };
+        const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes);
+        CHECK(read.state == layers::ReadState::failed);
+        CHECK(read.read_bytes == cd::kFileChunkBytes);
     }
     SECTION("a file over its cap is dropped after one read: nothing is delivered, so nothing is compared") {
         Tree tree;
         const layers::StoreFs fs = make(tree);
-        const layers::ReadSmall read = fs.read_small(file, 1024);
+        const layers::ReadSmall read = fs.read_small(file, 1024, layers::kMaxStoreMetaBytes);
         CHECK(read.state == layers::ReadState::ok);
         CHECK(read.over);
         CHECK(read.bytes.empty());

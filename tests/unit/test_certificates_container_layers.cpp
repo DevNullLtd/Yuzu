@@ -89,8 +89,10 @@ struct FakeFs {
     std::vector<std::string> lists;
     std::vector<std::size_t> caps; ///< the cap each listing was asked with
     bool ignore_read_cap{};        ///< a boundary that hands back a file whole, whatever cap it was asked with
-    bool reads_twice{};            ///< a boundary that read every file it delivered twice (a second read to compare)
-    std::size_t delivered{};       ///< the bytes the reads handed back, summed
+    std::vector<std::size_t> read_rooms; ///< the room each read was handed
+    bool reads_twice{};            ///< a boundary that reads every file twice (a second read to compare) when both fit the room
+    bool fail_after_reading{};     ///< a `read_state` override is answered after the file was read whole (or to its cap)
+    std::size_t delivered{};       ///< every byte the reads took from the store, summed: a second and a failed read counted
     std::size_t stops{};       ///< how many times `stop` was asked
     std::size_t stop_before{}; ///< n > 0: `stop` is true when it is asked before call n (n - 1 calls were made)
     std::size_t stop_at_ask{}; ///< n > 0: `stop` is true at its n-th ask only, whatever the calls made, and false otherwise
@@ -110,32 +112,45 @@ struct FakeFs {
 
     cl::StoreFs fs() {
         cl::StoreFs out;
-        out.read_small = [this](std::string_view p, std::size_t cap) {
+        out.read_small = [this](std::string_view p, std::size_t cap, std::size_t room) {
             const std::string path{p};
             reads.push_back(path);
             read_caps.push_back(cap);
+            read_rooms.push_back(room);
             if (throw_on_read)
                 throw std::runtime_error("boundary failure");
             cl::ReadSmall r;
             r.owner = stamp(owner_of, path, 0);
             r.links = stamp(links_of, path, 1);
+            const auto it = files.find(path);
+            const auto took = [&](std::size_t n) { // the bytes this call read from the store
+                r.read_bytes = n;
+                delivered += n;
+            };
             if (const auto o = read_state.find(path); o != read_state.end()) {
                 r.state = o->second;
+                if (fail_after_reading && it != files.end())
+                    took((std::min)(it->second.size(), cap + 1));
                 return r;
             }
-            const auto it = files.find(path);
             if (it == files.end()) {
                 r.state = cl::ReadState::absent;
                 return r;
             }
             r.state = cl::ReadState::ok;
-            if (it->second.size() > cap && !ignore_read_cap) { // longer than its cap: no byte of it is delivered
+            const std::size_t size = it->second.size();
+            if (size > cap && !ignore_read_cap) { // longer than its cap: read to one byte past it, none delivered
+                took(cap + 1);
                 r.over = true;
                 return r;
             }
+            if (reads_twice && size + size + 1 > room) { // the second read does not fit: the file is not used
+                took(size);
+                r.over = true;
+                return r;
+            }
+            took(reads_twice ? 2 * size : size);
             r.bytes = it->second;
-            delivered += r.bytes.size();
-            r.read_bytes = reads_twice ? 2 * r.bytes.size() : 0;
             return r;
         };
         out.list_dir = [this](std::string_view p, std::size_t cap) {
@@ -856,7 +871,9 @@ TEST_CASE("a store of small files is read up to 64 MiB, not 48 MiB [bound]", "[c
 TEST_CASE("a file read twice is charged for both reads, so the store stops sooner [bound]",
           "[certificates][container_layers]") {
     // five image configurations of 12 MiB all fit when each is read once (the test above); read twice, each is charged
-    // 24 MiB: the third read takes the store past its 64 MiB, and nothing is read after it
+    // 24 MiB. The third is handed the room left (under 16 MiB), so its second read does not fit and it is not used; the
+    // fourth is over the room that is then left, which spends the store, and the fifth is never read. Every byte the
+    // fake boundary read, both reads counted, stays within the 64 MiB (ADR-3010 D10a)
     FakeFs f = docker_calls(5, 0);
     f.reads_twice = true;
     const std::string base = std::string{kDocker} + "/image/overlay2";
@@ -866,8 +883,35 @@ TEST_CASE("a file read twice is charged for both reads, so the store stops soone
     const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
     CHECK(out.state == "partial");
     CHECK(out.reason == "walk_budget");
-    CHECK(f.reads.size() == 4); // repositories.json and three configurations: the fourth finds no room
+    CHECK(f.reads.size() == 5); // repositories.json and four configurations: the fifth finds no room
+    REQUIRE(f.read_rooms.size() == 5);
+    CHECK(f.read_rooms[3] < 2 * twelve_mib); // the third configuration was handed the room left, not the whole bound
+    CHECK(f.delivered > std::size_t{48} << 20);
     CHECK(f.delivered <= cl::kMaxStoreMetaBytes);
+}
+
+TEST_CASE("a read that failed, was refused or changed is charged for the bytes it read [bound]",
+          "[certificates][container_layers]") {
+    // seven image configurations of 12 MiB, each read whole and then answered as not usable: none is used, yet each
+    // read took its bytes from the store, so the sixth is read only to the room left and the seventh is never asked for:
+    // the store is partial walk_budget (ADR-3010 D10a)
+    for (const auto state : {cl::ReadState::failed, cl::ReadState::permission_denied, cl::ReadState::changed}) {
+        FakeFs f = docker_calls(7, 0);
+        f.fail_after_reading = true;
+        const std::string base = std::string{kDocker} + "/image/overlay2";
+        for (unsigned i = 0; i < 7; ++i) {
+            const std::string path = base + "/imagedb/content/sha256/" + hex64(0x50000 + i);
+            f.file(path, padded_config(std::size_t{12} << 20));
+            f.read_state[path] = state;
+        }
+        const auto out = cl::resolve_layers(f.fs(), kDocker, cl::StoreKind::docker_overlay2);
+        CHECK(out.state == "partial");
+        const bool budget = out.reason == "walk_budget" ||
+                            std::ranges::any_of(out.more, [](const auto& m) { return m.second == "walk_budget"; });
+        CHECK(budget);
+        CHECK(f.reads.size() == 7); // repositories.json and six configurations: the seventh finds no room
+        CHECK(f.delivered <= cl::kMaxStoreMetaBytes);
+    }
 }
 
 TEST_CASE("a file that changed between its two reads is partial store_changed_during_read and is not used [coverage]",

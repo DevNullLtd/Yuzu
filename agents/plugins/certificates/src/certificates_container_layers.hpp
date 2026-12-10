@@ -37,11 +37,12 @@
 // Files inside a layer are image content with any owner and are the scan's concern, not this header's.
 //
 // WORK BOUNDS. Every boundary call is counted and every metadata byte is summed per store: at most kMaxStoreMetaCalls
-// calls and kMaxStoreMetaBytes bytes, each checked before the call it bounds. A read is asked for at most
-// kMaxReadBytes, the boundary's largest file, or for the room the store has left under kMaxStoreMetaBytes when that is
-// less, so the bytes delivered never pass the bound; a file longer than its cap is dropped unread and charged that cap.
-// A file the boundary assembled from more than one chunk call is read a second time and compared (ADR-3010 D10f), and
-// the store is charged for both reads, so the bytes read can pass the bound by at most the last read.
+// calls and kMaxStoreMetaBytes bytes, each checked before the call it bounds. Every byte the boundary reads is charged,
+// a second read and a read that failed, was refused or was cut included. A read is handed the room the store has left
+// and is asked for at most kMaxReadBytes, the boundary's largest file, or for one byte less than that room when that is
+// less (the byte past the cap says a file is over it); a file the boundary assembled from more than one chunk call is
+// read a second time and compared (ADR-3010 D10f) only when that read fits in the room too, so the bytes read never
+// pass the bound. A file longer than its cap, or whose second read does not fit, is not used (walk_budget).
 // Every listing is asked for kListCap names; a cut listing is a gap. At most
 // kMaxLayersPerStore roots are kept, the lowest keys of what the bounds let the walk collect. The join of images to
 // layers is bounded as a whole: each layer an image visits and each tag it inserts count one step against
@@ -94,8 +95,9 @@ inline constexpr std::size_t kMaxNameBytes = 256;
 enum class ReadState { ok, absent, permission_denied, failed, stopped, changed };
 
 /// A whole small regular file. `owner` and `links` are the stamp of the read that delivered `bytes`; an unknown value
-/// is nullopt. `over`: the file is longer than the cap it was asked for, and no byte of it is delivered. `read_bytes`:
-/// every byte the boundary read from the store for this call, a second read counted; the store is charged at least that.
+/// is nullopt. `over`: the file is longer than the cap it was asked for, or its second read would not fit in the room it
+/// was handed, and no byte of it is delivered. `read_bytes`: every byte the boundary read from the store for this call,
+/// whatever the state, a second read counted; the store is charged at least that.
 struct ReadSmall {
     ReadState state{ReadState::failed};
     bool over{};
@@ -115,9 +117,9 @@ struct ListDir {
 };
 
 /// The boundary. `stop` is asked before every call to the other two; true ends the resolve. `read_small` delivers a
-/// file of at most `cap` bytes; a longer one is `over`.
+/// file of at most `cap` bytes, and reads at most `room` bytes in all; a longer one is `over`.
 struct StoreFs {
-    std::function<ReadSmall(std::string_view path, std::size_t cap)> read_small;
+    std::function<ReadSmall(std::string_view path, std::size_t cap, std::size_t room)> read_small;
     std::function<ListDir(std::string_view path, std::size_t cap)> list_dir;
     std::function<bool()> stop;
 };
@@ -416,8 +418,9 @@ private:
 
     /// Reads one file and hands its bytes to `use`; the buffer is wiped when this returns. A missing file is a
     /// gap unless `absent_ok`. A file that is not root-owned or does not have exactly one link is not parsed. The
-    /// read is asked for kMaxReadBytes, or for the room the store has left when that is less; a file longer than that
-    /// is dropped unread (walk_budget) and charged the cap, so the store's bytes never pass kMaxStoreMetaBytes.
+    /// read is handed the room the store has left and asked for kMaxReadBytes, or for one byte less than the room when
+    /// that is less; every byte it read is charged before its state is looked at, and a file it found over its cap or
+    /// the room is dropped unread (walk_budget), so the store's bytes never pass kMaxStoreMetaBytes.
     template <class F>
     Got with_file(std::string_view rel, bool absent_ok, F&& use) {
         if (bytes_ >= kMaxStoreMetaBytes) { // no room for a byte more: no call is made
@@ -427,20 +430,20 @@ private:
         }
         if (!admit())
             return Got::unusable;
-        const std::size_t cap = (std::min)(kMaxReadBytes, kMaxStoreMetaBytes - bytes_);
-        ReadSmall rs = fs_.read_small(path_of(rel), cap);
+        const std::size_t room = kMaxStoreMetaBytes - bytes_;
+        const std::size_t cap = (std::min)(kMaxReadBytes, room - 1); // the byte past the cap fits in the room
+        ReadSmall rs = fs_.read_small(path_of(rel), cap, room);
         const cd::WipeOnExit wipe{rs.bytes};
-        // what the store is charged: every byte the boundary read for this call (a file of several chunks is read twice)
-        const std::size_t read = (std::max)(rs.read_bytes, rs.bytes.size());
+        // every byte the boundary read for this call is charged, whatever came of it (a file of several chunks is read
+        // twice, and a read that failed or was refused or cut still read its bytes)
+        bytes_ += (std::max)(rs.read_bytes, rs.bytes.size());
         switch (rs.state) {
         case ReadState::ok:
-            if (rs.over || rs.bytes.size() > cap) { // longer than its cap (or a boundary past it): dropped unread
-                bytes_ += cap;
+            if (rs.over || rs.bytes.size() > cap) { // over its cap or the room (or a boundary past it): dropped unread
                 note("walk_budget");
-                spent_ = spent_ || bytes_ >= kMaxStoreMetaBytes; // the cap was the room left: no more is read
+                spent_ = spent_ || bytes_ >= kMaxStoreMetaBytes; // the room is spent: no more is read
                 return Got::unusable;
             }
-            bytes_ += read;
             if (!root_owned(rs.owner) || !single_link(rs.links)) {
                 note("owner_or_link_refused");
                 return Got::unusable;
@@ -454,7 +457,6 @@ private:
         case ReadState::permission_denied: note("permission_denied"); return Got::unusable;
         case ReadState::failed: note("read_failed"); return Got::unusable;
         case ReadState::changed: // the second read differed from the first: nothing of the file is used
-            bytes_ += read;
             note("store_changed_during_read");
             return Got::unusable;
         case ReadState::stopped: // the stop cut the read: the resolve is interrupted, and no reason is noted for it
