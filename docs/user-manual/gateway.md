@@ -2418,6 +2418,114 @@ What this warning does **not** cover:
   channel options above only. `upstream_tcp_nodelay` and the other boolean environment
   settings log a warning of their own when their value is invalid.
 
+### Per-endpoint circuit breakers
+
+A channel with more than one endpoint (a gateway that dials both replicas of a server pair)
+keeps one circuit breaker **per endpoint**. Before #5648 the gateway had a single breaker for the
+whole channel, so one hung replica opened it and the healthy replica went unused. This section
+describes the per-endpoint behaviour; with **one** endpoint nothing changes: the endpoint's
+breaker is the gateway's breaker, with the same states, thresholds, generations and log lines.
+This is a part of the work tracked by #5648 and advances it. It does not by itself lift the HA
+safe-to-scale gate, which also needs the recorded rig run described under "How it is checked".
+
+**What counts as an endpoint.** The endpoints of the `default_channel` entry of `upstream_client`
+(at most 16: a channel with more is refused at boot, `{too_many_endpoints, Name, Count, 16}`). An
+endpoint is named in metrics and `/readyz` by its `host:port` as configured. A channel's pool
+connections to one endpoint share its breaker.
+
+**What is charged to which breaker.**
+
+- A call is charged to the endpoint whose connection carried it, including when the call timed
+  out or the connection was lost. The generations of every endpoint are read before the call; a
+  result counts against endpoint E only while E's breaker is not open and its generation is
+  still the one read, so a late timeout from before E last moved is dropped.
+- A call that never reached a connection (every endpoint it may use has none up) is charged to
+  the endpoints it was allowed to use, never to one it avoided. This is what makes a **dead**
+  endpoint beside a **hung** one trip: the hung one opens, and the calls that then find nothing to
+  use open the dead one.
+- Answers that blame the request (INVALID_ARGUMENT, FAILED_PRECONDITION and the others the module
+  doc lists), the re-registration refusal and a local encode failure are never charged, as before.
+
+**Routing.** A call asks the client to avoid every endpoint whose breaker is not closed. There is
+no fallback to an avoided endpoint. An endpoint that is half open is probed by one call at a time
+(a token per endpoint taken by compare-and-swap, held until the probe is decided or its deadline
+passes); every other call goes to a closed endpoint. With no endpoint closed and no probe token
+free, the call is refused with `circuit_open`.
+
+**Failover.** Three calls are idempotent and are tried **once** more on another endpoint whose
+breaker is **closed** (never a half-open one), inside the caller's deadline, when the first
+attempt fails in a way that counts against a breaker: a re-presented `ProxyRegister`
+(`reregister_session/3`, an owner restart), a replayed `ProxyRegister` and `ProxyInventory`. The
+failed attempt is charged to its endpoint. A **live** `ProxyRegister` (it mints a session and can
+spend a single-use enrollment token), `NotifyStreamStatus` (ordered pairs, with their own held
+store and resend) and `ForwardGuardianMessage` (best effort) are never retried; they still avoid
+endpoints that are not closed. The heartbeat flush passes the same avoid list and never takes a
+probe, because a flush that round-robins onto a hung endpoint stalls every other chunk by its
+timeout and starves the healthy replica's lease renewals.
+
+**The aggregate.** What the rest of the gateway reads as "the breaker" (`circuit_state/0`, the
+proxy gate, the held-notification drain, the replay pump, the `cb_*` fields of
+`sys:get_status(yuzu_gw_upstream)`) is the aggregate of the endpoint breakers: closed while any
+endpoint is closed, half open while none is closed and any is half open, open when all are open.
+It reads breakers only, not connections. Its generation moves whenever the aggregate **enters**
+half open from any state, so a result read before that cannot be mistaken for one of the new half
+open.
+
+**`/readyz`.** With one endpoint the `circuit_breaker` check is the breaker, as before. With
+several, the gateway is ready while **at least one endpoint is usable**: its breaker is not open
+and a connection of it is up. The body adds one object per endpoint, read without a call into the
+upstream process:
+
+```json
+{"status":"ready","checks":{"circuit_breaker":true, ...},
+ "upstream_endpoints":[{"endpoint":"s1:50051","state":"closed","connected":true,"usable":true},
+                       {"endpoint":"s2:50051","state":"open","connected":true,"usable":false}]}
+```
+
+`connected` is `null` when the channel is not running.
+
+**Metrics** (all labelled `endpoint`, at most 16 series each, every series created at 0 at start):
+
+| Metric | Meaning |
+|---|---|
+| `yuzu_gw_upstream_circuit_transitions_total{endpoint,state}` | Transitions of one endpoint's breaker. Pre-seeded for every endpoint and state, so the first open is visible to `increase()`. |
+| `yuzu_gw_upstream_endpoint_failures_total{endpoint}` | Failures charged to the endpoint's breaker. |
+| `yuzu_gw_upstream_endpoint_state{endpoint}` | 0 closed, 1 open, 2 half open. |
+| `yuzu_gw_upstream_endpoint_connection_up{endpoint}` | 1 while a connection of the endpoint is up (a dead endpoint reads closed on the state gauge until calls fail against it). Sampled every `telemetry_gauge_interval_ms`. |
+| `yuzu_gw_upstream_usable_endpoints` | Endpoints usable now; 0 is what makes `/readyz` 503. |
+
+**Alerts.** `YuzuGatewayUpstreamCircuitOpened` is per endpoint (warning): it names the endpoint
+that cannot be reached, and with another endpoint usable it is a degraded pair, not an outage.
+`YuzuGatewayNoUsableUpstream` (critical) fires when `yuzu_gw_upstream_usable_endpoints` is 0 for
+3 minutes. With one endpoint both fire on the same outage.
+
+**Reading a hung server.** A server that is up but not answering shows as
+`yuzu_gw_upstream_rpc_errors_total{code="4"}` (deadline) rising while that endpoint's
+`yuzu_gw_upstream_endpoint_connection_up` is 1; after the threshold its
+`yuzu_gw_upstream_endpoint_state` is 1 and the other endpoint's stays 0. A server that is gone
+shows `connection_up` 0 and no calls charged to it until it is the only endpoint left to use.
+Pausing a replica (`docker pause`) is a hang; stopping it is a dead endpoint.
+
+**How it is checked.** The eunit module `yuzu_gw_upstream_endpoint_tests` runs two real listeners
+behind a real channel and the real upstream process: one hung endpoint, one dead endpoint, dead
+and hung together, a flood of concurrent timeouts, failover against no failover, single-flight
+probes, the heartbeat flush, and a one-endpoint run against a model of the old breaker. The
+`breaker` scenario of `scripts/ha/ha-gateway-two-replica-probe.sh` does the same on the `pair`
+rig with a paused replica; it has not been run, and no figure in this section comes from a rig.
+
+**Not covered, known.**
+
+- During a shared-database brownout both replicas time out, each endpoint's breaker counts its
+  own failures, and the idempotent calls are made twice until a breaker opens, so inventory load
+  can double for that time.
+- A call whose first attempt times out may still be executed by a server that is un-hung later
+  (`grpc-timeout` is relative, so a frozen server starts a fresh clock when it resumes); whether
+  the server stops such a call is not verified.
+- The stream-permit sizing (#6057) assumes one connection's limit; with a pair a stream-limit
+  refusal counts against nothing, but a lowered server limit or larger pools need re-sizing.
+- Endpoints that mix `http` and `https`, and a name that resolves to several addresses behind one
+  endpoint, are not exercised.
+
 ### TLS posture (M1)
 
 > **⚠ SECURITY — do not expose the agent listener (`:50051`) to an untrusted

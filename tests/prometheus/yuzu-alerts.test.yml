@@ -5081,15 +5081,15 @@ tests:
   - interval: 1m
     name: gateway circuit opened - open then closed within 3m stays quiet
     input_series:
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="open"}'
         values: "0x5 1x30"
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="closed"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="closed"}'
         values: "0x7 1x28"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened"}'
         eval_time: 6m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened"}'
         eval_time: 8m
@@ -5107,9 +5107,9 @@ tests:
   - interval: 1m
     name: gateway circuit opened - open with no close for 3m fires
     input_series:
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="open"}'
         values: "0x5 1+1x25"
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="closed"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="closed"}'
         values: "0x30"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened"}'
@@ -5118,17 +5118,17 @@ tests:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending"}'
         eval_time: 8m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing"}'
         eval_time: 9m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing"}'
         eval_time: 25m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
 
   # CASE C -- a flapping server, up just often enough to close the breaker
@@ -5139,22 +5139,22 @@ tests:
   - interval: 1m
     name: gateway circuit opened - a flapping breaker that mostly fails still fires
     input_series:
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="open"}'
         values: "0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13 13"
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="half_open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="half_open"}'
         values: "0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13"
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="closed"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="closed"}'
         values: "0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing"}'
         eval_time: 12m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing"}'
         eval_time: 24m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
 
   # CASE D -- the first open of a fresh process (no series before it starts at
@@ -5163,9 +5163,9 @@ tests:
   - interval: 1m
     name: gateway circuit opened - first open of a fresh process fires
     input_series:
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="open"}'
         values: "_x5 0x1 1x20"
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="closed"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="closed"}'
         values: "_x5 0x22"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened"}'
@@ -5174,12 +5174,12 @@ tests:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending"}'
         eval_time: 7m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing"}'
         eval_time: 10m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
 
   # CASE E -- a crash-looping gateway: each life seeds `open` at 0, opens once
@@ -5188,24 +5188,76 @@ tests:
   - interval: 1m
     name: gateway circuit opened - a gateway that opens once per life fires
     input_series:
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="open"}'
         values: "0 1 _ 0 1 _ 0 1 _ 0 1 _ 0 1 _ 0 1 _ 0 1 _"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing"}'
         eval_time: 10m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
+
+  # CASE G -- one endpoint of a pair hung (#5648): s1 opens at t6 and keeps
+  # reopening, s2 never moves. Only s1 is named; the alert for it fires at 9m and
+  # nothing is ever raised for s2.
+  - interval: 1m
+    name: gateway circuit opened - one endpoint of a pair opens, the other is not named
+    input_series:
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="open"}'
+        values: "0x5 1+1x25"
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="closed"}'
+        values: "0x30"
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s2:50051",state="open"}'
+        values: "0x30"
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s2:50051",state="closed"}'
+        values: "0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50051", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", endpoint="s2:50051"}'
+        eval_time: 20m
+        exp_samples: []
+
+  # -- YuzuGatewayNoUsableUpstream (#5648) -------------------------------------
+  #
+  # The gauge is 0 when no endpoint is usable (every breaker open, or the ones
+  # that are not open have no connection up). Pending at the first 0, firing 3
+  # minutes later, and gone when one endpoint is usable again. A pair with one
+  # usable endpoint (gauge 1) is quiet whatever its other endpoint's breaker does.
+  - interval: 1m
+    name: gateway no usable upstream - zero usable endpoints for 3m fires, one is quiet
+    input_series:
+      - series: 'yuzu_gw_upstream_usable_endpoints{job="yuzu-gateway",instance="g1"}'
+        values: "1x4 0x8 1x10"
+      - series: 'yuzu_gw_upstream_usable_endpoints{job="yuzu-gateway",instance="g2"}'
+        values: "1x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", alertstate="pending"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", alertstate="pending", instance="g1", job="yuzu-gateway", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", alertstate="firing", instance="g1", job="yuzu-gateway", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream"}'
+        eval_time: 20m
+        exp_samples: []
 
   # CASE F -- a healthy gateway (every seeded series at 0, never moving) is quiet.
   - interval: 1m
     name: gateway circuit opened - seeded zero series stay quiet
     input_series:
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="open"}'
         values: "0x40"
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="half_open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="half_open"}'
         values: "0x40"
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="closed"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="closed"}'
         values: "0x40"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened"}'
