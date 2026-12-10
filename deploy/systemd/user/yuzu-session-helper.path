@@ -5,7 +5,7 @@
 # starts yuzu-session-helper.service (the service of the same name), which dials the socket. The daemon
 # enters no user's session and holds no privilege for it (docs/user-session-bridge.md, "Linux").
 #
-# No [Install]: the packages link this unit into default.target.wants. No start or trigger limit key
+# No [Install]: the packages link this unit into paths.target.wants. No start or trigger limit key
 # either: the service's own limit is switched off and its stop is held (see that unit), which bounds how
 # often a helper that dies before it dials is started, in every systemd the agent supports.
 

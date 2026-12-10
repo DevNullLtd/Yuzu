@@ -18,7 +18,14 @@ a real host. This test reads the constants from the rules header and pins the un
   * the unit file names are kLinuxHelperUnit and kLinuxHelperPathUnit;
   * yuzu-agent.service carries exactly one RuntimeDirectory, the last component of the rules header's
     directory (never `yuzu-agent`, which is the container-runtime proxy directory), and mode 0755;
-  * agents/core/meson.build installs the helper program under libexecdir/yuzu.
+  * agents/core/meson.build installs the helper program under libexecdir/yuzu;
+  * the Linux packages ship them: the .deb and .rpm stage the helper (required, 0755) under
+    /usr/libexec/yuzu, both units under /usr/lib/systemd/user (0644) and the link that puts the path unit in
+    paths.target.wants, in the agent package only, with the dialog tools as Suggests; the package scripts
+    reach each signed-in user's own manager with `runuser -u <name> -- env XDG_RUNTIME_DIR=/run/user/<uid>
+    systemctl --user ...` (never `-M`, which needs systemd 248), skip uid 0, run in the agent package only,
+    and end every step in `|| true`; the release archive carries the helper; the .deb and .rpm smoke tests
+    check it, its owner, its units and its link, and run it with no daemon.
 
 `--selftest` mutates the real files in memory, one rule at a time, and requires the test to name each one.
 
@@ -40,6 +47,18 @@ HELPER_PROGRAM = "yuzu-session-helper"
 HELPER_DIR = "/usr/libexec/yuzu"
 HINT = (" (this test pins the helper's units to the constants in " + RULES + "; if the design changed on "
         "purpose, update tests/test_linux_session_units.py and docs/user-session-bridge.md)")
+
+DEB_BUILD = "deploy/packaging/debian/build-deb.sh"
+DEB_POSTINST = "deploy/packaging/debian/postinst"
+DEB_PRERM = "deploy/packaging/debian/prerm"
+RPM_BUILD = "deploy/packaging/rpm/build-rpm.sh"
+RPM_SPEC = "deploy/packaging/rpm/yuzu-agent.spec"
+RELEASE_YML = ".github/workflows/release.yml"
+PRE_RELEASE_YML = ".github/workflows/pre-release.yml"
+USER_UNIT_DIR = "/usr/lib/systemd/user"
+LOOP_GUARD_UID = "case \"$uid\" in ''|0|*[!0-9]*) continue ;; esac"
+DEB_AGENT_MARKER = "=== Building yuzu-agent_"
+RPM_FILES_MARKER = "\n%files\n"
 
 PATH_KEYS = {"Unit": {"Description", "Documentation"}, "Path": {"PathExists"}}
 SERVICE_KEYS = {"Unit": {"Description", "Documentation", "PartOf", "StartLimitIntervalSec"},
@@ -92,6 +111,120 @@ def key_set_problems(name: str, unit: dict[str, list[tuple[str, str]]], allowed:
             found.append(f"{name} [{section}] does not have {key}{HINT}")
         for key in sorted({k for k in got if got.count(k) > 1}):
             found.append(f"{name} [{section}] has {key} more than once{HINT}")
+    return found
+
+
+def scoped(files: dict[str, str], path: str, scope: str) -> str:
+    """The part of `path` a packaging rule is about: the agent half of build-deb.sh, the %files, %post or %preun
+    section of the spec, the Package archive step of release.yml, or the whole file."""
+    text = files.get(path, "")
+    if scope == "deb_agent":
+        return text.partition(DEB_AGENT_MARKER)[2]
+    if scope == "deb_server":
+        return text.partition(DEB_AGENT_MARKER)[0]
+    if scope == "rpm_files":
+        return text.partition(RPM_FILES_MARKER)[2]
+    if scope == "rpm_post":
+        return text.partition("\n%post\n")[2].partition("\n%preun\n")[0]
+    if scope == "rpm_preun":
+        return text.partition("\n%preun\n")[2].partition("\n%postun\n")[0]
+    if scope == "release_archive":
+        return text.partition("- name: Package archive")[2].partition("tar czf \"yuzu-linux-x64.tar.gz\"")[0]
+    return text
+
+
+def packaging_requirements(path_unit: str, service_unit: str) -> list[tuple[str, str, str, str, int]]:
+    """(file, scope, literal text it must hold, what it pins, how many times)."""
+    helper = f"{HELPER_DIR}/{HELPER_PROGRAM}"
+    deb_helper = helper.lstrip("/")
+    unit_src = "deploy/systemd/user"
+    req: list[tuple[str, str, str, str, int]] = [
+        (DEB_BUILD, "deb_agent", f'cp "$SESSION_HELPER" "$PKG/{deb_helper}"', "the .deb staging the helper under usr/libexec/yuzu", 1),
+        (DEB_BUILD, "deb_agent", f'chmod 0755 "$PKG/{deb_helper}"', "the .deb helper mode 0755", 1),
+        (DEB_BUILD, "deb_agent", f'echo "ERROR: {HELPER_PROGRAM} not found in $BIN_DIR" >&2; exit 1', "the .deb build failing when the helper is absent", 1),
+        (DEB_BUILD, "deb_agent", f'{unit_src}/{path_unit}" "$PKG{USER_UNIT_DIR}/"', "the .deb carrying the path unit", 1),
+        (DEB_BUILD, "deb_agent", f'{unit_src}/{service_unit}" "$PKG{USER_UNIT_DIR}/"', "the .deb carrying the service unit", 1),
+        (DEB_BUILD, "deb_agent", f'chmod 0644 "$PKG{USER_UNIT_DIR}/{path_unit}" "$PKG{USER_UNIT_DIR}/{service_unit}"', "the .deb unit mode 0644", 1),
+        (DEB_BUILD, "deb_agent", f'ln -s ../{path_unit} "$PKG{USER_UNIT_DIR}/paths.target.wants/{path_unit}"', "the .deb linking the path unit into paths.target.wants", 1),
+        (DEB_BUILD, "deb_agent", "Suggests: zenity, libnotify-bin", "the .deb suggesting zenity and libnotify-bin", 1),
+        (RPM_BUILD, "all", f"for bin in yuzu-server yuzu-agent {HELPER_PROGRAM}; do", "the .rpm build requiring the helper", 1),
+        (RPM_BUILD, "all", 'ERROR: $bin not found in $BIN_DIR" >&2; exit 1', "the .rpm build failing when a binary is absent", 1),
+        (RPM_BUILD, "all", f'{unit_src}/{path_unit}" "$TOPDIR/SOURCES/"', "the .rpm sources carrying the path unit", 1),
+        (RPM_BUILD, "all", f'{unit_src}/{service_unit}" "$TOPDIR/SOURCES/"', "the .rpm sources carrying the service unit", 1),
+        (RPM_SPEC, "all", "Suggests:       zenity libnotify", "the .rpm suggesting zenity and libnotify", 1),
+        (RPM_SPEC, "all", f"install -D -m 0755 %{{_sourcedir}}/{HELPER_PROGRAM} %{{buildroot}}{helper}", "the .rpm installing the helper at /usr/libexec/yuzu", 1),
+        (RPM_SPEC, "all", f"install -D -m 0644 %{{_sourcedir}}/{path_unit} %{{buildroot}}{USER_UNIT_DIR}/{path_unit}", "the .rpm installing the path unit", 1),
+        (RPM_SPEC, "all", f"install -D -m 0644 %{{_sourcedir}}/{service_unit} %{{buildroot}}{USER_UNIT_DIR}/{service_unit}", "the .rpm installing the service unit", 1),
+        (RPM_SPEC, "all", f"ln -s ../{path_unit} %{{buildroot}}{USER_UNIT_DIR}/paths.target.wants/{path_unit}", "the .rpm linking the path unit into paths.target.wants", 1),
+        (RPM_SPEC, "rpm_files", f"\n{helper}\n", "the .rpm listing the helper", 1),
+        (RPM_SPEC, "rpm_files", f"\n{USER_UNIT_DIR}/{path_unit}\n", "the .rpm listing the path unit", 1),
+        (RPM_SPEC, "rpm_files", f"\n{USER_UNIT_DIR}/{service_unit}\n", "the .rpm listing the service unit", 1),
+        (RPM_SPEC, "rpm_files", f"\n{USER_UNIT_DIR}/paths.target.wants/{path_unit}\n", "the .rpm listing the paths.target.wants link", 1),
+        (RELEASE_YML, "release_archive", f'cp build-linux/agents/core/{HELPER_PROGRAM} "${{STAGING}}/bin/"', "the release archive carrying the helper", 1),
+    ]
+    for smoke in (f'HELPER={helper}',
+                  'stat -c %U:%G "$HELPER")" = root:root',
+                  f'test -f "{USER_UNIT_DIR}/$USER_UNIT"',
+                  f'readlink {USER_UNIT_DIR}/paths.target.wants/{path_unit})" = ../{path_unit}',
+                  f'runs "{HELPER_PROGRAM} with no daemon" timeout 30 "$HELPER"'):
+        req.append((PRE_RELEASE_YML, "all", smoke, f"each package smoke test checking the helper: {smoke.split()[0]}", 2))
+    return req
+
+
+# The one shape of a step of the package scripts that reaches a user's manager, and the verbs each script runs.
+RUNUSER_LINE = re.compile(
+    r'^\s*runuser -u "\$name" -- env XDG_RUNTIME_DIR="/run/user/\$uid" systemctl --user '
+    r'(?P<verb>daemon-reload|start (?P<start>\S+)|stop (?P<stop1>\S+) (?P<stop2>\S+)) </dev/null \|\| true$')
+
+
+def scriptlet_problems(label: str, text: str, verbs: list[str], guard: str, path_unit: str, service_unit: str) -> list[str]:
+    found: list[str] = []
+    steps = [line for line in text.splitlines() if "runuser" in line and not line.lstrip().startswith("#")]
+    seen: list[str] = []
+    for line in steps:
+        m = RUNUSER_LINE.match(line)
+        if not m:
+            found.append(f"{label}: a runuser step must be exactly `runuser -u \"$name\" -- env XDG_RUNTIME_DIR=\"/run/user/$uid\" "
+                         f"systemctl --user <verb> </dev/null || true` (never `--user -M`, which needs systemd 248, and "
+                         f"always `|| true`): {line.strip()}{HINT}")
+            continue
+        if m.group("start") not in (None, path_unit) or (m.group("stop1") is not None and
+                                                         (m.group("stop1"), m.group("stop2")) != (path_unit, service_unit)):
+            found.append(f"{label}: a runuser step names a unit other than {path_unit} and {service_unit}: {line.strip()}{HINT}")
+        seen.append(m.group("verb").split()[0])
+    if seen != verbs:
+        found.append(f"{label}: the runuser steps must be {verbs} in that order, not {seen}{HINT}")
+    if LOOP_GUARD_UID not in text:
+        found.append(f"{label}: the loop must skip uid 0 and a non-numeric uid ({LOOP_GUARD_UID}){HINT}")
+    if guard not in text:
+        found.append(f"{label}: the loop over loginctl list-users must sit under `{guard.splitlines()[0]}`: "
+                     f"the agent package only, and only on a host with systemd{HINT}")
+    return found
+
+
+def packaging_problems(files: dict[str, str], path_unit: str, service_unit: str) -> list[str]:
+    found: list[str] = []
+    for path, scope, literal, what, count in packaging_requirements(path_unit, service_unit):
+        if scoped(files, path, scope).count(literal) < count:
+            found.append(f"{path}: {what}: `{literal}` must appear {count} time(s){HINT}")
+    server = scoped(files, DEB_BUILD, "deb_server")
+    for word in (HELPER_PROGRAM, "Suggests:"):
+        if word in server:
+            found.append(f"{DEB_BUILD}: the server package must not carry `{word}`: the helper and its Suggests are the "
+                         f"agent package's{HINT}")
+    unit_loop = 'loginctl list-users --no-legend 2>/dev/null | while read -r uid name _; do'
+    for path in (DEB_POSTINST, DEB_PRERM):
+        if unit_loop not in files.get(path, ""):
+            found.append(f"{path}: must loop over `{unit_loop}`{HINT}")
+    deb_guard = 'if [[ "$COMPONENT" == "yuzu-agent" ]]; then\n                ' + unit_loop.split(" | ")[0]
+    found += scriptlet_problems(DEB_POSTINST, files.get(DEB_POSTINST, ""), ["daemon-reload", "start"], deb_guard,
+                                path_unit, service_unit)
+    found += scriptlet_problems(DEB_PRERM, files.get(DEB_PRERM, ""), ["stop"], deb_guard, path_unit, service_unit)
+    found += scriptlet_problems(f"{RPM_SPEC} %post", scoped(files, RPM_SPEC, "rpm_post"), ["daemon-reload", "start"],
+                                "if [ -d /run/systemd/system ]; then\n    loginctl list-users --no-legend", path_unit, service_unit)
+    found += scriptlet_problems(f"{RPM_SPEC} %preun", scoped(files, RPM_SPEC, "rpm_preun"), ["stop"],
+                                'if [ "$1" -eq 0 ] && [ -d /run/systemd/system ]; then\n    loginctl list-users --no-legend',
+                                path_unit, service_unit)
     return found
 
 
@@ -149,12 +282,14 @@ def problems(files: dict[str, str]) -> list[str]:
     if not exe:
         found.append(f"{CORE_MESON} must build {HELPER_PROGRAM} from src/session_helper_linux_main.cpp and "
                      f"install it under get_option('libexecdir') / 'yuzu', where {service_name} names it{HINT}")
+    found += packaging_problems(files, path_name, service_name)
     return found
 
 
 def load(root: str = REPO_ROOT) -> dict[str, str]:
     files: dict[str, str] = {}
-    paths = [RULES, AGENT_UNIT, CORE_MESON]
+    paths = [RULES, AGENT_UNIT, CORE_MESON, DEB_BUILD, DEB_POSTINST, DEB_PRERM, RPM_BUILD, RPM_SPEC, RELEASE_YML,
+             PRE_RELEASE_YML]
     user_dir = os.path.join(root, USER_UNITS)
     if os.path.isdir(user_dir):
         paths += [f"{USER_UNITS}/{name}" for name in sorted(os.listdir(user_dir))]
@@ -236,6 +371,46 @@ def selftest() -> int:
                  "libexecdir"), "the helper not installed under libexecdir/yuzu was NOT named")
     expect(named(mutated(CORE_MESON, lambda t: t.replace("src/session_helper_linux_main.cpp", "src/other.cpp")),
                  "session_helper_linux_main"), "the helper built from another file was NOT named")
+
+    # Packaging: every requirement removed on its own must be named.
+    for path, scope, literal, what, count in packaging_requirements("yuzu-session-helper.path", "yuzu-session-helper.service"):
+        if scope == "all":
+            expect(named(mutated(path, lambda t, lit=literal: t.replace(lit, "", 1) if count == 1 else t.replace(lit, "")), what),
+                   f"{what} removed was NOT named")
+        else:
+            expect(named(mutated(path, lambda t, lit=literal, sc=scope: t.replace(lit, "", 1)), what),
+                   f"{what} removed was NOT named")
+    server_marker = "=== Building yuzu-agent_"
+    expect(named(mutated(DEB_BUILD, lambda t: t.replace(server_marker, 'echo "yuzu-session-helper"\n' + server_marker, 1)),
+                 "server package must not carry"), "the helper in the server package was NOT named")
+    expect(named(mutated(DEB_BUILD, lambda t: t.replace(server_marker, 'echo "Suggests: zenity"\n' + server_marker, 1)),
+                 "server package must not carry"), "Suggests in the server package was NOT named")
+    def in_step(old: str, new: str):
+        """A mutation of the first runuser step only (a comment may name the same words)."""
+        return lambda t: re.sub(r"(?m)^(\s*runuser [^\n]*?)" + re.escape(old), lambda m: m.group(1) + new, t, count=1)
+
+    def last(old: str, new: str):
+        return lambda t: t.rpartition(old)[0] + new + t.rpartition(old)[2] if old in t else t
+
+    for script, label in ((DEB_POSTINST, "postinst"), (DEB_PRERM, "prerm")):
+        expect(named(mutated(script, in_step("systemctl --user ", "systemctl --user -M alice@ ")), "runuser step must be exactly"),
+               f"`--user -M` in the {label} was NOT named")
+        expect(named(mutated(script, in_step(" </dev/null || true", " </dev/null")), "runuser step must be exactly"),
+               f"a runuser step with no `|| true` in the {label} was NOT named")
+        expect(named(mutated(script, lambda t: t.replace(LOOP_GUARD_UID, "true", 1)), "skip uid 0"),
+               f"the uid 0 skip removed from the {label} was NOT named")
+        expect(named(mutated(script, last('[[ "$COMPONENT" == "yuzu-agent" ]]', '[[ "$COMPONENT" == "yuzu-server" ]]')),
+                     "agent package only"), f"the loop guarded for the server in the {label} was NOT named")
+        expect(named(mutated(script, in_step("yuzu-session-helper.path", "yuzu-agent.path")), "unit other than"),
+               f"another unit started in the {label} was NOT named")
+    expect(named(mutated(DEB_POSTINST, in_step("systemctl --user daemon-reload", "systemctl --user start yuzu-session-helper.path")),
+                 "the runuser steps must be"), "the postinst steps out of order or missing was NOT named")
+    expect(named(mutated(RPM_SPEC, in_step("systemctl --user ", "systemctl --user -M alice@ ")), "runuser step must be exactly"),
+           "`--user -M` in the spec was NOT named")
+    expect(named(mutated(RPM_SPEC, last("systemctl --user stop", "systemctl --user -M alice@ stop")), "runuser step must be exactly"),
+           "`--user -M` in the spec's %preun was NOT named")
+    expect(named(mutated(RPM_SPEC, lambda t: t.replace('[ "$1" -eq 0 ] && [ -d /run/systemd/system ]', "[ -d /run/systemd/system ]", 1)),
+                 "must sit under"), "the %preun loop running on upgrade was NOT named")
 
     gone = {k: v for k, v in base.items() if not k.endswith(".path")}
     expect(named(gone, "exactly the files"), "the path unit file gone was NOT named")

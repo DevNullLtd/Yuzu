@@ -427,6 +427,22 @@ jobs:
           else
             runs "yuzu-$PKG --version" "/usr/local/bin/yuzu-$PKG" --version
           fi
+          if [ "$PKG" = agent ]; then
+            # The user-session helper and the user units that start it (docs/user-session-bridge.md,
+            # "Linux"): installed, the helper root-owned, the path unit linked into paths.target.wants.
+            # With no daemon waiting for it the helper has nothing to do and leaves with status 0.
+            HELPER=/usr/libexec/yuzu/yuzu-session-helper
+            [ -x "$HELPER" ] && [ "$(stat -c %U:%G "$HELPER")" = root:root ] \
+              || { echo "FAIL: $HELPER is missing, not executable or not owned by root"; exit 1; }
+            for USER_UNIT in yuzu-session-helper.path yuzu-session-helper.service; do
+              test -f "/usr/lib/systemd/user/$USER_UNIT" \
+                || { echo "FAIL: no $USER_UNIT in /usr/lib/systemd/user"; exit 1; }
+            done
+            [ "$(readlink /usr/lib/systemd/user/paths.target.wants/yuzu-session-helper.path)" = ../yuzu-session-helper.path ] \
+              || { echo "FAIL: yuzu-session-helper.path is not linked into paths.target.wants"; exit 1; }
+            echo 'PASS: the session helper and its user units are installed'
+            runs "yuzu-session-helper with no daemon" timeout 30 "$HELPER"
+          fi
           dpkg -r "yuzu-$PKG"
           echo 'PASS: removed cleanly'
           SMOKE
@@ -595,6 +611,22 @@ jobs:
             echo 'PASS: the gateway stopped cleanly'
           else
             runs "yuzu-$PKG --version" "/usr/bin/yuzu-$PKG" --version
+          fi
+          if [ "$PKG" = agent ]; then
+            # The user-session helper and the user units that start it (docs/user-session-bridge.md,
+            # "Linux"): installed, the helper root-owned, the path unit linked into paths.target.wants.
+            # With no daemon waiting for it the helper has nothing to do and leaves with status 0.
+            HELPER=/usr/libexec/yuzu/yuzu-session-helper
+            [ -x "$HELPER" ] && [ "$(stat -c %U:%G "$HELPER")" = root:root ] \
+              || { echo "FAIL: $HELPER is missing, not executable or not owned by root"; exit 1; }
+            for USER_UNIT in yuzu-session-helper.path yuzu-session-helper.service; do
+              test -f "/usr/lib/systemd/user/$USER_UNIT" \
+                || { echo "FAIL: no $USER_UNIT in /usr/lib/systemd/user"; exit 1; }
+            done
+            [ "$(readlink /usr/lib/systemd/user/paths.target.wants/yuzu-session-helper.path)" = ../yuzu-session-helper.path ] \
+              || { echo "FAIL: yuzu-session-helper.path is not linked into paths.target.wants"; exit 1; }
+            echo 'PASS: the session helper and its user units are installed'
+            runs "yuzu-session-helper with no daemon" timeout 30 "$HELPER"
           fi
           rpm -e "yuzu-$PKG"
           echo 'PASS: removed cleanly'
