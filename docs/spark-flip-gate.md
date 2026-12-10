@@ -4756,8 +4756,8 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   either): (1) the owner ruled that this change may land despite the Spark freeze. `spark_registry.cpp` is a Spark
   file, so this change is inside the freeze scope, and the exemption rests on that ruling alone. The date 2026-11-18
   belongs to the owner's narrowing of the freeze scope to Spark and Guardian files, not to this ruling. The freeze
-  list itself is recorded in the owner's local notes only; no committed file states it. (2) The two residual spins
-  below are held, not filed, until push time.
+  list itself is recorded in the owner's local notes only; no committed file states it. (2) The owner ruled the residual
+  spins below held, not filed, until push time; they are now filed as #10094, #10095 and #10096 (see accepted gap (c)).
 - **CONFIRMED and FIXED in this change (option B, ruled by Dave).** Cause: `sweep_locked()` stopped a pass
   after `kSweepMaxItems` (256) watches and set `nudged_` unconditionally, so the sweeper's next wait returned at once
   whether or not any watch was due. Fix: one wake earns one rotation. A truncated pass that made progress re-nudges
@@ -4829,7 +4829,12 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   entry, not killed by the 60 s timeout). The earlier attempt on 2026-12-09 had been blocked because the unpatched
   library would not load against the test executable on the rig (0xC0000139). What stays reasoned is the mechanism
   (why each fails) and the unfixed pass rates in the quiet windows, which the run did not reach or record.
-  (c) The two residual spins named below are not yet filed as issues; the owner ruled they are held until push time.
+  (c) The residual spins and the other follow-ups named below are filed as issues (the owner had held them until
+  push time): #10094 (the wake cost above 256 watches: UP-5, UP-6, UP-7, and the churn early end of AR-1 and
+  UP-4), #10095 (the three older sweeper edge cases: UP-8, UP-10 and the Pending watch with no call past its health
+  grace) and #10096 (test hygiene: UP-1, UP-2, UP-3, UP-11, AR-2, AR-5, AR-6, the surviving mutants and the
+  meson timeout of BUILDCI-P4-1, whose timeout choice stays the owner's decision). Related, already filed: #9651
+  (the Deferred wake rate and the churn cell) and #4229 (Registry exception-safety follow-ups).
   (d) Narrowed by a fourth case, added after the governance runs (re-reviewed once by governance agents; compiled and
   run on one Windows rig at tip `3eb0b9925a`, never on a CI Windows leg). The first three cases cannot tell a rotation
   that completes from a single pass only: a mutant that never continues a rotation (the body of the
@@ -4892,8 +4897,7 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   watch's gratuitous visit can slip, and it is picked up at the next wake. Found by the external adversarial review
   (2026-12-09; two reviewers independently); the wording was corrected in the code comments, this record, the
   changelog fragment and the test header, and the code is unchanged. It supersedes the governance ledger's earlier
-  UP-4 row, which judged an early-ending rotation INFO and left the claim unqualified. The owner holds the
-  follow-up issues.
+  UP-4 row, which judged an early-ending rotation INFO and left the claim unqualified. Tracked in #10094.
   (#10013 UP-8) Inherited: `sweep_cursor_` is assigned before the visit body, so a watch whose visit threw (the pass
   is retried) waits until the next rotation reaches it.
 - Owner: Dave (repository owner), who ruled option B and is also the approver of this change. The commits were

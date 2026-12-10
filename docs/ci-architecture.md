@@ -5458,7 +5458,7 @@ against an earlier estimate and is kept; whether to raise it is the owner's deci
 cases' own deadlines (30 s to arm, up to 10 s of settling in each of the 257 and 256 cases, and for the 500 case
 10 + 5 + 10 s per nudge, two nudges, 80 s with its arming) can add up to more than 60 s, so a pathologically slow
 runner can hit the meson timeout before a named check fails. The scratch tree of the killed process is then leaked (no
-janitor covers the `SparkB1_*` keys). The entry is parallel: the cases run with the
+janitor covers the `SparkB1_*` keys). Both are tracked in #10096. The entry is parallel: the cases run with the
 periodic path verification off, so the ancestor event chain is off too and key churn elsewhere under
 `HKCU\Software` cannot wake the sweeper during the cases' quiet windows. The reverse direction is not proven either:
 the entry creates and deletes up to 500 child keys under `HKCU\Software\Yuzu\SparkB1_<tag>_<pid>_<salt>_<n>` (salted per process) while other shards create

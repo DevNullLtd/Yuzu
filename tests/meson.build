@@ -1603,7 +1603,7 @@ endif
 # waiting, for two nudges: 80 s in all), so on a pathologically slow runner meson can kill the
 # process before a named CHECK fails,
 # and the scratch tree of a killed process is leaked (no janitor covers the `SparkB1_*` keys under
-# HKCU\Software\Yuzu).
+# HKCU\Software\Yuzu). Both are tracked in #10096.
 #
 # The entry stays parallel (no is_parallel: false). Direction 1, other shards disturbing these
 # cases: the cases run with the periodic path verification off (make_registry_mechanism() seeds it
