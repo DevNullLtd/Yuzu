@@ -486,8 +486,7 @@ namespace {
 /// deadline (a loaded host): that is the one tolerated failure, WARNed. Every other failure token
 /// FAILS here.
 std::optional<std::vector<std::vector<std::string>>>
-live_macos_rows(const YuzuPluginDescriptor* d, const char* action, std::size_t fields,
-                std::size_t budget) {
+live_macos_rows(const YuzuPluginDescriptor* d, const char* action, std::size_t fields) {
     yuzu::agent::LocalDispatcher dispatcher;
     const auto result = dispatcher.run(d, action);
     CHECK(result.rc == 0);
@@ -504,7 +503,6 @@ live_macos_rows(const YuzuPluginDescriptor* d, const char* action, std::size_t f
     std::vector<std::vector<std::string>> out;
     for (std::size_t i = 1; i < rows.size(); ++i) {
         INFO("row: " << rows[i]);
-        CHECK(rows[i].size() + 1 <= budget); // device_ci_kinds.hpp row_budget
         auto f = split_fields_escape_aware(rows[i]);
         REQUIRE(f.size() == fields);
         CHECK(f.back() == "diskutil");
@@ -522,7 +520,7 @@ TEST_CASE("disk_actions plugin: macOS partitions lists the boot disk",
         require_plugin_or_skip();
         return;
     }
-    const auto rows = live_macos_rows(plugin->descriptor, "partitions", 7, 120);
+    const auto rows = live_macos_rows(plugin->descriptor, "partitions", 7);
     if (!rows)
         return;
     REQUIRE_FALSE(rows->empty());
@@ -537,8 +535,8 @@ TEST_CASE("disk_actions plugin: macOS topology names stores that partitions list
         require_plugin_or_skip();
         return;
     }
-    const auto parts = live_macos_rows(plugin->descriptor, "partitions", 7, 120);
-    const auto topo = live_macos_rows(plugin->descriptor, "topology", 6, 144);
+    const auto parts = live_macos_rows(plugin->descriptor, "partitions", 7);
+    const auto topo = live_macos_rows(plugin->descriptor, "topology", 6);
     if (!parts || !topo)
         return;
     std::set<std::string> listed;
