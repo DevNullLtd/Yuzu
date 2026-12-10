@@ -239,7 +239,7 @@ connection to the daemon and nothing else; when the daemon goes away or the help
 **Which plugin files the helper loads.** As on Windows, only the files in the daemon's `Hello`, by
 the absolute path the agent loaded from and the SHA-256 it hashed. The load goes through the descriptor
 the hash was taken from (`/dev/fd/<n>`, which opens the held inode even if the path was renamed over
-another file in the meantime), fails closed with no fallback to the path, and passes `RTLD_NODELETE`, so
+another file in the meantime), makes no fallback to the path in the loader (when the held file is not a loadable image, dyld itself retries the descriptor's own path), and passes `RTLD_NODELETE`, so
 a plugin the helper loaded is never unmapped: a block the plugin queued to the main thread, or an
 AppKit object it owns, can run after the plugin's shutdown call without running unmapped code. The
 helper does not look a symbol up by address after a close.
