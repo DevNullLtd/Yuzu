@@ -2391,6 +2391,23 @@ TEST_CASE("carried layers: a candidate inside .ssh in a layer is not opened, and
     CHECK_FALSE(has_gap(walk_store(clean), "partial", "reparse_point_not_read"));
 }
 
+TEST_CASE("carried layers: a layer is walked to 6 directory levels and a file below that is not read",
+          "[certificates_carried][layers]") {
+    Tree tree;
+    as_root(tree);
+    const std::string root = docker_root(1);
+    const std::string six = "a/b/c/d/e/f/";
+    docker_image(tree, 1, {{six + "in.pem", layer_pem()}, {six + "g/out.pem", layer_pem()}});
+    const Walked w = walk_store(tree);
+    CHECK(paths_of(w) == std::set<std::string>{root + "/" + six + "in.pem"});
+    CHECK(tree.reads_of(root + "/" + six + "g/out.pem") == 0);
+    CHECK(has_gap(w, "partial", "walk_budget"));
+    Tree shallow;
+    as_root(shallow);
+    docker_image(shallow, 1, {{six + "in.pem", layer_pem()}});
+    CHECK_FALSE(has_gap(walk_store(shallow), "partial", "walk_budget"));
+}
+
 TEST_CASE("carried layers: the composed position of the deepest layer path fits kMaxPositionBytes",
           "[certificates_carried][layers]") {
     Tree tree;
