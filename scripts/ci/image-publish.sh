@@ -453,7 +453,7 @@ case "$cmd" in
         echo "tags=$best_tags"
         for n in "${!st[@]}"; do
             if [ "${st[$n]}" = tagging ] && { [ -z "$best" ] || [ "$n" -gt "$best" ]; }; then
-                err "attempt $n of $NAME stopped while moving its tags (journal ends 'tagging'), above the published attempt ${best:-(none)}: a tag may name either digest. Re-run the job so a new attempt completes tagging"
+                err "attempt $n of $NAME stopped while moving its tags (journal ends 'tagging'), above the published attempt ${best:-(none)}: a tag may name another attempt's digest; the calling job's message says what to do"
                 exit 3
             fi
         done

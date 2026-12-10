@@ -583,6 +583,14 @@ agent_test_exe = executable(
     'unit/test_cert_keybox.cpp',               # cert discover: the GnuPG keybox framing (bounds K1-K8) and split into OpenPGP certificates (agents/shared/cert_keybox.hpp), gpg and gpgsm fixtures
     'unit/test_win_cert_store_read.cpp',      # cert discover: the Windows system-store reads (agent-core), the property rule and the two-pass paging over an injected store walk
     'unit/test_certificates_discover.cpp',    # cert discover: the pure driver (request, keyed adapter, slices, paging inside a row group, sealed cursor) over fake sources
+    'unit/test_cert_revocation.cpp',  # cert discover: CRL and OCSP response decode (agents/shared/cert_revocation.hpp), pure
+    'unit/test_cert_request.cpp',  # cert discover: CSR and attribute-certificate decode (agents/shared/cert_request.hpp), pure
+    'unit/test_cert_cvc.cpp',  # cert discover: card verifiable certificate decode (agents/shared/cert_cvc.hpp), pure
+    'unit/test_cert_signed_relatives.cpp',  # cert discover: CTL and timestamp-token decode over the CMS reader (agents/shared/cert_signed_relatives.hpp), pure
+    'unit/test_cert_efi_siglist.cpp',  # cert discover: EFI signature-list parse (agents/shared/cert_efi_siglist.hpp), pure
+    'unit/test_efi_variable_read.cpp',  # cert discover: the firmware variable read (agent-core) over an injected variable source
+    'unit/test_certificates_firmware.cpp',  # cert discover: the firmware certificate source of the certificates plugin over an injected variable read
+    'unit/test_certificates_relatives.cpp',  # cert discover and scan: the relatives of the certificate through the decode seam, the row writer's csr rule and the files that hold them (scan), over bytes handed in
     'unit/test_certificates_discover_legs.cpp',  # cert discover: the file source over a temp tree (POSIX), the cert-file, p11-kit and Windows blob parsers; temp files use the yuzu_test_ prefix
     'unit/test_certificates_discover_local_dispatcher.cpp',  # cert discover and scan: the real plugin via LocalDispatcher, real init (cursor key); discover's real per-OS plan on the build host, scan's descriptor and refusals (never its real plan: it would walk the build host)
     'unit/test_certificates_keystore_java.cpp',  # cert scan: the JKS, JCEKS and BKS readers against files written by keytool and BouncyCastle (integrity values, bounds, key entries skipped)

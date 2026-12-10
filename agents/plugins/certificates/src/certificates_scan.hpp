@@ -14,11 +14,20 @@
 //
 // SNIFF. A tier 2 file is a hit when its first bytes hold, at the start of a line, the BEGIN marker of a certificate or
 // PKCS#7 PEM block, or one of the binary magics (a JKS or JCEKS header, a SQLite header, a DER SEQUENCE with a valid
-// long-form length). A private key block, or a marker inside a line of configuration, is no hit: a file whose only PEM
+// long-form length, the two-byte tag of a card verifiable certificate). A private key block, or a marker inside a line of configuration, is no hit: a file whose only PEM
 // is a key is read no further than the sniff (at most its first 64 KiB). A hit is read again from offset 0 through the
 // tier 1 path; the sniff bytes are wiped and never reach a parser, so every parse rests on the one read whose integrity
 // the file source checks. A tier 2 hit that no reader claims reports nothing: only a tier 1 name, or a keystore name,
 // is `unsupported` when unread.
+//
+// THE RELATIVES OF THE CERTIFICATE (a revocation list, a certification request, an attribute certificate, an OCSP
+// response, a trust list, a timestamp token, a card verifiable certificate) are read from the files that hold them. Their
+// extensions are tier 1 names (kRelativeExtensions), so no tier 2 file is opened for one, and a per-user key directory
+// is read by file name only, whatever a file there is called. A PEM file holds them in blocks labelled `X509 CRL`,
+// `CERTIFICATE REQUEST`, `NEW CERTIFICATE REQUEST` or `ATTRIBUTE CERTIFICATE` (one object per block, beside the
+// certificate blocks, every other label counted and never decoded); a DER file is the first of the six decoders that
+// accepts its bytes structurally. A file with one of those extensions that no decoder accepts is `partial` with
+// `unreadable_file` (`over_object_bound` when it is over the object bound), never a clean answer.
 //
 // KEY-DERIVATION WORK is bounded in total, not only per call (KdfBudget): the driver checks its deadline between two
 // reads and then runs the parser synchronously, so a planted file holding many derivations, each within a per-call
@@ -53,10 +62,19 @@ namespace shc = ::yuzu::shared::cert;
 
 // ---- candidates ----
 
-inline constexpr std::array<std::string_view, 15> kTier1Extensions = {
+inline constexpr std::array<std::string_view, 25> kTier1Extensions = {
     ".pem", ".crt", ".cer", ".der", ".p7b", ".p7c", ".spc",
     ".p12", ".pfx", ".jks", ".jceks", ".keystore", ".truststore", ".bks", ".ks",
+    ".crl", ".csr", ".req", ".p10", ".stl", ".tsr", ".tst", ".ocsp", ".cvcert", ".cvc",
 };
+/// The extensions of the relatives of the certificate: the last ten of kTier1Extensions, the files whose content a
+/// decoder must accept (see the banner).
+inline constexpr std::array<std::string_view, 10> kRelativeExtensions = {
+    ".crl", ".csr", ".req", ".p10", ".stl", ".tsr", ".tst", ".ocsp", ".cvcert", ".cvc",
+};
+static_assert(std::ranges::all_of(kRelativeExtensions,
+                                  [](std::string_view e) { return std::ranges::find(kTier1Extensions, e) != kTier1Extensions.end(); }),
+              "a relatives extension is a tier 1 name");
 inline constexpr std::array<std::string_view, 8> kTier1Names = {
     "cacerts", "jssecacerts", "cert9.db", "authorized_keys", "authorized_keys2", "administrators_authorized_keys",
     "known_hosts", "ssh_known_hosts",
@@ -119,7 +137,7 @@ inline constexpr std::array<std::string_view, 5> kCertificatePemLabels = {
 inline constexpr std::string_view kContainerFormatKey = "container.format";
 
 /// What the first bytes of a file are.
-enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh };
+enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, cvc };
 
 /// True when `text` holds the BEGIN marker of a certificate or PKCS#7 block at the start of a line (the line rule
 /// scan_pem applies), so the PEM readers would find a block to read.
@@ -146,6 +164,8 @@ enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh };
         return Magic::sqlite;
     if (shc::openpgp_public_magic(b))
         return Magic::openpgp;
+    if (starts("\x7F\x21")) // the application tag 0x7F21 of a card verifiable certificate (BSI TR-03110)
+        return Magic::cvc;
     // a SEQUENCE whose length is indefinite (0x80) or in one to four following bytes: a certificate, a PKCS#7 or a PKCS#12
     if (b.size() >= 2 && static_cast<unsigned char>(b[0]) == 0x30 &&
         (static_cast<unsigned char>(b[1]) == 0x80 || (static_cast<unsigned char>(b[1]) >= 0x81 && static_cast<unsigned char>(b[1]) <= 0x84)))
@@ -254,6 +274,44 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
         cd::detail::push_unique(out.gaps, {"partial", *r == KdfBudget::Verdict::stopped ? "deadline_exceeded" : "kdf_over_bound"});
 }
 
+/// The kinds a DER file is tried as, in order, once it is no certificate, PKCS#7 bundle or PKCS#12 store: the first decoder
+/// that accepts its bytes structurally names the object. The last two are SignedData (a trust list, a timestamp token).
+inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,           shc::Kind::csr, shc::Kind::attr_cert,
+                                                            shc::Kind::ocsp_response, shc::Kind::ctl, shc::Kind::timestamp_token};
+
+/// The first of `kinds` whose decoder accepts `bytes` (decode_object: `walked_as_certificate` is the acceptance), or none.
+[[nodiscard]] inline std::optional<shc::Kind> first_accepting(const std::string& bytes, std::span<const shc::Kind> kinds) {
+    for (const shc::Kind kind : kinds)
+        if (ssh::decode_object(kind, as_bytes(bytes), std::nullopt).walked_as_certificate)
+            return kind;
+    return std::nullopt;
+}
+
+/// The objects of the PEM blocks that hold a CRL, a request or an attribute certificate, one per block, in file order,
+/// after the certificate blocks of `out`. A block whose body is not base64, or that its decoder does not accept, is a gap
+/// and no object. Every other label is counted by the framing and never decoded. The decoded bodies are wiped on every
+/// exit; each object holds its own copy of its body (object_of), which the driver wipes when it is done with the item.
+inline void add_pem_relatives(const std::string& text, cd::ParsedFile& out) {
+    shc::PemScan scan = shc::scan_pem_relatives(text);
+    const cd::WipePemBodiesOnExit wipe_bodies{scan}; // the decoded bodies: every exit below, a throw included
+    for (const shc::PemBlock& block : scan.blocks) {
+        if (out.objects.size() >= cd::kMaxCertsPerContainer) {
+            cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
+            break;
+        }
+        const shc::Kind kind = *shc::relative_pem_kind(block.label); // scan_pem_relatives frames no other label
+        if (!block.der || !first_accepting(*block.der, std::span<const shc::Kind>(&kind, 1))) {
+            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+            continue;
+        }
+        out.objects.push_back(ssh::detail::object_of(*block.der, kind, block.offset, std::nullopt, "pem", false));
+    }
+}
+
+[[nodiscard]] inline bool has_relative_extension(const std::string& name) {
+    return std::ranges::find(kRelativeExtensions, extension_of(lower_of(name))) != kRelativeExtensions.end();
+}
+
 [[nodiscard]] inline bool has_keystore_extension(const std::string& name) {
     const std::string lower = lower_of(name);
     const std::string_view ext = extension_of(lower);
@@ -277,9 +335,21 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
     // nothing (a binary file that merely starts with a SEQUENCE is not a finding). A tier 1 name is a promise of a
     // certificate file or keystore, so an unread one is `unsupported`.
     const bool tier2 = candidate(name) == cd::Admit::sniff;
+    // A file named for a relative of the certificate that no decoder accepts is a file that could not be read as what its
+    // name says, not a format this build lacks.
+    const bool relative_name = detail::has_relative_extension(name);
     const auto unsupported = [&] {
-        if (!tier2)
+        if (relative_name)
+            cd::detail::push_unique(out.gaps, {"partial", bytes.size() > shc::kMaxObjectBytes ? "over_object_bound" : "unreadable_file"});
+        else if (!tier2)
             cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
+    };
+    // the DER of a relative that no decoder before it claimed: the object of the first decoder that accepts the bytes
+    const auto relative_der = [&] {
+        const auto kind = detail::first_accepting(bytes, detail::kRelativeKinds);
+        if (kind)
+            out.objects.push_back(ssh::detail::object_of(bytes, *kind, 0, std::nullopt, "der", false));
+        return kind.has_value();
     };
     // a name the SSH grammars own is read by its grammar, never guessed from the bytes
     if (const auto grammar = ssh::ssh_grammar_of(lower_of(name)); grammar && *grammar != shc::SshGrammar::bare_keys)
@@ -308,6 +378,17 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
             for (cd::SourceStatus& g : pgp.gaps)
                 cd::detail::push_unique(out.gaps, std::move(g));
         }
+        detail::add_pem_relatives(bytes, out);
+        if (relative_name && out.objects.empty() && out.gaps.empty())
+            unsupported(); // no block of the file is an object of its kind
+        return out;
+    }
+    case Magic::cvc: {
+        if (shc::Kind kind = shc::Kind::cvc; detail::first_accepting(bytes, std::span<const shc::Kind>(&kind, 1))) {
+            out.objects.push_back(ssh::detail::object_of(bytes, kind, 0, std::nullopt, "der", false));
+            return out;
+        }
+        unsupported();
         return out;
     }
     case Magic::der: {
@@ -318,12 +399,18 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
         }
         if (auto p7 = keystore::parse_pkcs7_der(bytes)) {
             detail::set_format(*p7, "pkcs7");
+            // a SignedData that carries a trust list or a timestamp token is that object too, first; its certificates are the
+            // ones the PKCS#7 reader just returned
+            if (const auto kind = detail::first_accepting(bytes, std::span<const shc::Kind>(detail::kRelativeKinds).last(2)))
+                p7->objects.insert(p7->objects.begin(), ssh::detail::object_of(bytes, *kind, 0, std::nullopt, "pkcs7", false));
             return std::move(*p7);
         }
         if (auto p12 = keystore::parse_pkcs12(bytes, budget, scratch, operator_password)) {
             detail::set_format(*p12, "pkcs12");
             return std::move(*p12);
         }
+        if (relative_der())
+            return out;
         unsupported();
         return out;
     }
@@ -381,6 +468,10 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
             return out;
         }
     }
+    // a file read by its name holds a relative whose DER has a short-form length (a status-only OCSP response is five
+    // bytes): the sniff never admits that framing, so no magic names it
+    if (!tier2 && relative_der())
+        return out;
     unsupported();
     return out;
 }
