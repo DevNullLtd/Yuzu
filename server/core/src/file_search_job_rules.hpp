@@ -82,6 +82,19 @@ inline constexpr std::size_t kMaxAnswerBytes = 16u * 1024 * 1024;
 /// rule below, the refusal in the store's record_answer, and the column CHECK of migration 3.
 inline constexpr std::size_t kMaxMatchRowBytes = 192u * 1024;
 
+/// The results reader's page: entries (a match row, or a device with no match row) served by default
+/// and at most, and the bytes of one response page. The 4 MiB cap bounds the stored row bytes in the
+/// store's one statement (memory) and the whole serialized response body in the runner (wire).
+inline constexpr int kResultsDefaultRows = 200;
+inline constexpr int kResultsMaxRows = 1000;
+inline constexpr std::size_t kResultsPageBytes = 4u * 1024 * 1024;
+/// Characters of a device's `reason` a results page carries; the page read cuts it in SQL.
+inline constexpr int kResultsReasonChars = 256;
+static_assert(kResultsDefaultRows >= 1 && kResultsDefaultRows <= kResultsMaxRows,
+              "the default page is inside the allowed range");
+static_assert(kMaxMatchRowBytes < kResultsPageBytes,
+              "the one entry a page always holds fits the page's byte cap");
+
 /// True once a tick that began at `started_ms` has spent its budget at `now_ms` (the same monotonic
 /// clock for both; zero is a valid reading).
 [[nodiscard]] constexpr bool tick_budget_spent(std::int64_t started_ms,
