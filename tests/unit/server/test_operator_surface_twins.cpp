@@ -363,6 +363,47 @@ TEST_CASE("stored_creator_is_admin: one answer for the arming check, the dispatc
     CHECK_FALSE(read_called);
 }
 
+TEST_CASE("stored_creator_exists: an account that resolves exists whatever its role, and a store "
+          "fault is unavailable",
+          "[server][routes][mcp]") {
+    using yuzu::server::ArmingResult;
+    using yuzu::server::AuthDBError;
+    using yuzu::server::StoredUserRead;
+    using yuzu::server::stored_creator_exists;
+    const auto fails = [](AuthDBError e) -> StoredUserRead {
+        return [e](const std::string&) -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+            return std::unexpected(e);
+        };
+    };
+    const ArmingResult denied{false};
+    const ArmingResult held{std::unexpected(std::string("auth store not wired"))};
+
+    for (const auto role : {yuzu::server::auth::Role::admin, yuzu::server::auth::Role::user}) {
+        const StoredUserRead reads = [role](const std::string& name)
+            -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+            yuzu::server::auth::UserEntry user;
+            user.username = name;
+            user.role = role;
+            return user;
+        };
+        CHECK(stored_creator_exists("alice", reads, denied).value());
+    }
+    CHECK_FALSE(stored_creator_exists("ghost", fails(AuthDBError::UserNotFound), held).value());
+    CHECK_FALSE(stored_creator_exists("bad name", fails(AuthDBError::InvalidUsername), held).value());
+    CHECK_FALSE(stored_creator_exists("alice", fails(AuthDBError::QueryFailed), denied).has_value());
+    CHECK_FALSE(stored_creator_exists("alice", {}, denied).value());
+    CHECK_FALSE(stored_creator_exists("alice", {}, held).has_value());
+    // An empty name is false and reads nothing.
+    bool read_called = false;
+    const StoredUserRead spy = [&read_called](const std::string&)
+        -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+        read_called = true;
+        return std::unexpected(AuthDBError::QueryFailed);
+    };
+    CHECK_FALSE(stored_creator_exists("", spy, held).value());
+    CHECK_FALSE(read_called);
+}
+
 TEST_CASE("arming_check composition: RBAC legacy-open (disabled) admits regardless of grant",
           "[server][routes][mcp][pg]") {
     CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};

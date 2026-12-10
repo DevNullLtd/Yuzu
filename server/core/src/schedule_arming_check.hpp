@@ -120,6 +120,24 @@ using StoredUserRead = std::function<std::expected<auth::UserEntry, AuthDBError>
     return legacy_admin_lookup_failure(user.error());
 }
 
+/// Does the account of a stored creator still exist, from ONE auth-store read? The file search job
+/// tick asks it when the dispatch chokepoint refuses a slice as an anonymous operator. true = it
+/// resolves, whatever its role; false = no such account, a name the store will never accept, or an
+/// empty name (which reads nothing); unexpected = the store could not answer. `unwired` is the
+/// answer when no auth store is wired. Pure with respect to its inputs: the read is the caller's.
+[[nodiscard]] inline ArmingResult stored_creator_exists(const std::string& username,
+                                                        const StoredUserRead& read_user,
+                                                        const ArmingResult& unwired) {
+    if (!read_user)
+        return unwired;
+    if (username.empty())
+        return false;
+    const auto user = read_user(username);
+    if (user)
+        return true;
+    return legacy_admin_lookup_failure(user.error());
+}
+
 /// Decide whether `principal` may still arm `plugin.action` with `parameters`. `rbac` may be
 /// null (UNAVAILABLE). The securable judged is `effective_securable(cap, &parameters)`, the SAME
 /// rule `classify_and_authorize_dispatch` applies on the send path: a scheduled / outbox dispatch
