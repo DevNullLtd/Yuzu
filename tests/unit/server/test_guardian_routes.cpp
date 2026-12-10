@@ -2594,3 +2594,135 @@ TEST_CASE("a decommissioned device leaves the Guardian overview, the guard views
         CHECK(left->empty());
     }
 }
+
+// ── Baseline dashboard fragments: pins of the CURRENT rendering over the shared read model ─────
+// The list card, the Baseline page banner and the status-view card all render the "changes
+// pending" signal from ONE predicate (`baseline_members_drifted`), the same one the REST and MCP
+// twins use through `build_baseline_summary`. An unreadable deployed snapshot therefore reads as
+// pending on every one of them.
+
+namespace {
+
+// Mark `id` deployed with exactly this snapshot text (a valid JSON array, or junk).
+void deploy_with_snapshot(Harness& h, const std::string& id, const std::string& snapshot) {
+    auto b = h.baselines->get_baseline(id);
+    REQUIRE(b.has_value());
+    b->lifecycle = kBaselineDeployed;
+    b->deployed_snapshot = snapshot;
+    REQUIRE(h.baselines->update_baseline(*b).has_value());
+}
+
+} // namespace
+
+TEST_CASE("baseline list fragment: member count and the included / excluded group text",
+          "[pg][guardian_routes][baseline][fragment]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+    h.seed_baseline("bl1", "Both", {"g1", "g2"});
+    REQUIRE(h.baselines
+                ->set_assignment("bl1", {{"g-a", kAssignInclude},
+                                         {"g-b", kAssignInclude},
+                                         {"g-c", kAssignExclude}})
+                .has_value());
+    h.seed_baseline("bl2", "None", {"g1"});
+    h.seed_baseline("bl3", "ExcludeOnly", {});
+    REQUIRE(h.baselines->set_assignment("bl3", {{"g-x", kAssignExclude}}).has_value());
+
+    auto res = h.sink.Get(kBaselinesPath);
+    REQUIRE(res != nullptr);
+    REQUIRE(res->status == 200);
+    CHECK(has(res->body, "<span>2 Guards</span>"));
+    CHECK(has(res->body, "2 included &middot; 1 excluded group(s)"));
+    CHECK(has(res->body, "<span>1 Guards</span>"));
+    CHECK(has(res->body, "No management groups assigned"));
+    CHECK(has(res->body, "<span>0 Guards</span>"));
+    CHECK(has(res->body, "0 included &middot; 1 excluded group(s)"));
+}
+
+TEST_CASE("baseline list fragment: changes pending shows for a drifted deployed Baseline only",
+          "[pg][guardian_routes][baseline][fragment]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+
+    SECTION("a clean deployed Baseline has no marker") {
+        h.seed_baseline("bl1", "Clean", {"g1", "g2"});
+        deploy_with_snapshot(h, "bl1", R"(["g1","g2"])");
+        auto res = h.sink.Get(kBaselinesPath);
+        REQUIRE(res != nullptr);
+        CHECK(has(res->body, "lifecycle-deployed"));
+        CHECK_FALSE(has(res->body, "changes pending"));
+    }
+    SECTION("a draft never shows the marker") {
+        h.seed_baseline("bl1", "Draft", {"g1", "g2"});
+        auto res = h.sink.Get(kBaselinesPath);
+        REQUIRE(res != nullptr);
+        CHECK(has(res->body, "lifecycle-draft"));
+        CHECK_FALSE(has(res->body, "changes pending"));
+    }
+    SECTION("members changed since the deploy") {
+        h.seed_baseline("bl1", "Drifted", {"g1", "g2"});
+        deploy_with_snapshot(h, "bl1", R"(["g1"])");
+        auto res = h.sink.Get(kBaselinesPath);
+        REQUIRE(res != nullptr);
+        CHECK(has(res->body, "class=\"baseline-pending\">changes pending</span>"));
+    }
+    SECTION("an unreadable deployed snapshot reads as changes pending") {
+        h.seed_baseline("bl1", "Unreadable", {"g1", "g2"});
+        deploy_with_snapshot(h, "bl1", "this is not json");
+        auto res = h.sink.Get(kBaselinesPath);
+        REQUIRE(res != nullptr);
+        CHECK(has(res->body, "class=\"baseline-pending\">changes pending</span>"));
+    }
+    SECTION("a snapshot with a non-string element is unreadable too") {
+        h.seed_baseline("bl1", "Mixed", {"g1"});
+        deploy_with_snapshot(h, "bl1", R"(["g1",7])");
+        auto res = h.sink.Get(kBaselinesPath);
+        REQUIRE(res != nullptr);
+        CHECK(has(res->body, "changes pending"));
+    }
+}
+
+TEST_CASE("baseline page banner and status card: the pending signal follows the shared drift "
+          "predicate",
+          "[pg][guardian_routes][baseline][fragment]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+
+    SECTION("drifted: banner and status-card pill") {
+        h.seed_baseline("bl1", "Drifted", {"g1", "g2"});
+        deploy_with_snapshot(h, "bl1", R"(["g1"])");
+        auto page = h.sink.Get("/fragments/guardian/baseline/bl1/page");
+        REQUIRE(page != nullptr);
+        CHECK(has(page->body, "Member Guards changed since last deploy"));
+        auto status = h.sink.Get("/fragments/guardian/status?view=baseline");
+        REQUIRE(status != nullptr);
+        CHECK(has(status->body, "<span class=\"gs-cpill sev-medium\">changes pending</span>"));
+    }
+    SECTION("clean: neither shows") {
+        h.seed_baseline("bl1", "Clean", {"g1", "g2"});
+        deploy_with_snapshot(h, "bl1", R"(["g1","g2"])");
+        auto page = h.sink.Get("/fragments/guardian/baseline/bl1/page");
+        REQUIRE(page != nullptr);
+        CHECK_FALSE(has(page->body, "Member Guards changed since last deploy"));
+        auto status = h.sink.Get("/fragments/guardian/status?view=baseline");
+        REQUIRE(status != nullptr);
+        CHECK_FALSE(has(status->body, "changes pending"));
+    }
+    SECTION("unreadable snapshot: the one shared predicate shows the banner and the pill") {
+        for (const char* bad : {"this is not json", R"(["g1",7])", ""}) {
+            INFO(bad);
+            h.seed_baseline("bl1", "Unreadable", {"g1", "g2"});
+            deploy_with_snapshot(h, "bl1", bad);
+            auto page = h.sink.Get("/fragments/guardian/baseline/bl1/page");
+            REQUIRE(page != nullptr);
+            CHECK(has(page->body, "Member Guards changed since last deploy"));
+            auto status = h.sink.Get("/fragments/guardian/status?view=baseline");
+            REQUIRE(status != nullptr);
+            CHECK(has(status->body, "<span class=\"gs-cpill sev-medium\">changes pending</span>"));
+            REQUIRE(h.baselines->delete_baseline("bl1").has_value());
+        }
+    }
+}
