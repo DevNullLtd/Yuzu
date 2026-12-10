@@ -41,10 +41,12 @@
 
 -export([trailer_name/0, trailers/1, backlog_delay_ms/2, base_ms/0, check_env/0]).
 
-%% The gRPC retry design's pushback field. gRPC acts on it only under its own
-%% retry policy, which the agent daemon does not configure; a daemon that
-%% honours it has to read it itself (none does yet: issue #10067).
--define(TRAILER, <<"grpc-retry-pushback-ms">>).
+%% The gateway's own field, not the gRPC retry design's pushback field: a gRPC
+%% client acts on that one itself wherever a retry policy is configured, and
+%% this delay is for the agent daemon's reconnect loop, which has to read the
+%% field itself (no daemon does yet: issue #10067). The name starts with `x-',
+%% as every field a handler may attach must (yuzu_grpc_frame).
+-define(TRAILER, <<"x-yuzu-retry-after-ms">>).
 -define(DEFAULT_MS, 5000).
 -define(MAX_MS, 300000).
 

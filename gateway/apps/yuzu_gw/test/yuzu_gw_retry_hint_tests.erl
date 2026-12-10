@@ -27,7 +27,7 @@ hint_test_() ->
 
 trailer_field() ->
     Name = yuzu_gw_retry_hint:trailer_name(),
-    ?assertEqual(<<"grpc-retry-pushback-ms">>, Name),
+    ?assertEqual(<<"x-yuzu-retry-after-ms">>, Name),
     ?assertEqual(#{Name => <<"5000">>}, yuzu_gw_retry_hint:trailers(5000)),
     ?assertEqual(#{Name => <<"1">>}, yuzu_gw_retry_hint:trailers(1)),
     ?assertEqual(#{Name => <<"300000">>}, yuzu_gw_retry_hint:trailers(300000)),

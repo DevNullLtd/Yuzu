@@ -230,9 +230,11 @@ raw_end(Conn, Ref) ->
         {trailers, Trailers} -> {Trailers, trailers}
     end.
 
--define(HINT_KEPT, [{<<"grpc-retry-pushback-ms">>, <<"5000">>}, {<<"x-stub-note">>, <<"kept">>}]).
--define(HINT_DROPPED, [<<"grpc-encoding">>, <<"Bad Name">>, <<"bad name">>, <<"x-stub-break">>,
-                       <<"set-cookie">>]).
+-define(HINT_KEPT, [{<<"x-yuzu-retry-after-ms">>, <<"5000">>}, {<<"x-stub-note">>, <<"kept">>}]).
+%% The gRPC retry design's pushback field is among the ones left out: a handler
+%% may attach fields of its own only.
+-define(HINT_DROPPED, [<<"grpc-retry-pushback-ms">>, <<"Bad Name">>, <<"bad name">>,
+                       <<"x-stub-break">>, <<"set-cookie">>]).
 
 assert_hint_fields(Fields) ->
     [?assertEqual({K, V}, lists:keyfind(K, 1, Fields)) || {K, V} <- ?HINT_KEPT],
@@ -252,7 +254,7 @@ unary_extra_trailers(#{port := Port}) ->
     %% Extra fields that are no map: the status, and nothing else of the handler's.
     {Bad, trailers_only} = raw_heartbeat(Port, <<"err_hint_bad">>),
     ?assertEqual({<<"grpc-status">>, <<"14">>}, lists:keyfind(<<"grpc-status">>, 1, Bad)),
-    ?assertEqual(false, lists:keyfind(<<"grpc-retry-pushback-ms">>, 1, Bad)).
+    ?assertEqual(false, lists:keyfind(<<"x-yuzu-retry-after-ms">>, 1, Bad)).
 
 stream_extra_trailers(#{port := Port}) ->
     {Fields, How} = raw_call(Port, ?EXECUTE,
@@ -266,7 +268,7 @@ no_extra_trailers(#{port := Port}) ->
          {Fields, _} = raw_heartbeat(Port, Command),
          ?assertEqual({<<"grpc-status">>, Status}, lists:keyfind(<<"grpc-status">>, 1, Fields)),
          ?assertEqual([], [K || {K, _} <- Fields,
-                                K =:= <<"grpc-retry-pushback-ms">> orelse K =:= <<"x-stub-note">>])
+                                K =:= <<"x-yuzu-retry-after-ms">> orelse K =:= <<"x-stub-note">>])
      end || {Command, Status} <- [{<<"ok">>, <<"0">>}, {<<"err5">>, <<"5">>},
                                   {<<"throw12">>, <<"12">>}, {<<"badreturn">>, <<"13">>}]].
 

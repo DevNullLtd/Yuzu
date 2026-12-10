@@ -36,21 +36,18 @@
 -define(MAX_EXTRA_TRAILERS, 8).
 -define(MAX_TRAILER_NAME_BYTES, 64).
 -define(MAX_TRAILER_VALUE_BYTES, 256).
-%% The one `grpc-' field a handler may add: how long the caller should stay
-%% away, in decimal milliseconds (the gRPC retry design's pushback field). Its
-%% value must be digits only: a gRPC client parses it as an integer, and the
-%% C++ client turns a call whose value does not parse into INTERNAL ("Error
-%% parsing 'grpc-retry-pushback-ms' metadata"), so the caller would lose the
-%% status the field came with.
--define(PUSHBACK_TRAILER, <<"grpc-retry-pushback-ms">>).
--define(MAX_PUSHBACK_DIGITS, 18).
 %% The names a handler may set are an allow-list, not everything outside a
-%% deny-list: the retry pushback field, and names of its own that start with
-%% this prefix. A trailers-only response carries the extra fields in its one
-%% HEADERS frame, where a field that HTTP, the HTTP/2 library or a peer's
-%% parser gives a meaning to (content-type, set-cookie, proxy-authenticate and
-%% whatever is defined next) can cost the call its status or the connection;
-%% no field with such a meaning starts with this prefix.
+%% deny-list: names of its own that start with this prefix, and no other. A
+%% trailers-only response carries the extra fields in its one HEADERS frame,
+%% where a field that HTTP, the HTTP/2 library or a peer's parser gives a
+%% meaning to (content-type, set-cookie, proxy-authenticate and whatever is
+%% defined next) can cost the call its status or the connection; no field with
+%% such a meaning starts with this prefix. No `grpc-' field is admitted either,
+%% the gRPC retry design's pushback field included: a gRPC client acts on that
+%% one itself wherever a retry policy is configured, and the C++ client turns a
+%% call whose pushback value does not parse into INTERNAL, so the caller would
+%% lose the status the field came with. A handler that wants to say how long
+%% the caller should stay away uses a field of its own (yuzu_gw_retry_hint).
 -define(OWN_TRAILER_PREFIX, "x-").
 %% erlang:send_after/3 rejects anything above this.
 -define(MAX_TIMER_MS, 4294967295).
@@ -296,17 +293,15 @@ status_trailers(Status, Message) ->
       <<"grpc-message">> => encode_message(Message)}.
 
 %% @doc The extra trailer fields of a handler's error status, as a map that is
-%% safe to send: at most ?MAX_EXTRA_TRAILERS fields; a name that is the retry
-%% pushback field or starts with `x-' (?OWN_TRAILER_PREFIX: every other name,
-%% so every field of HTTP, HTTP/2 or gRPC, is refused), is made of lower-case
-%% letters, digits, `-', `_' and `.', is at most ?MAX_TRAILER_NAME_BYTES long
+%% safe to send: at most ?MAX_EXTRA_TRAILERS fields; a name that starts with
+%% `x-' (?OWN_TRAILER_PREFIX: every other name, so every field of HTTP, HTTP/2
+%% or gRPC, is refused), is made of lower-case letters, digits, `-', `_' and
+%% `.', is at most ?MAX_TRAILER_NAME_BYTES long
 %% and does not end in `-bin' (a binary field needs base64, which nothing here
 %% does); a value of printable ASCII that neither starts nor ends with a
 %% space (HTTP/2 forbids both and a peer may refuse the whole response), at
-%% most ?MAX_TRAILER_VALUE_BYTES long, and for the retry pushback field 1 to
-%% ?MAX_PUSHBACK_DIGITS decimal digits and nothing else (no sign, space, unit
-%% or fraction). A field that fails any of these is left out,
-%% and anything that is not a map of at most that many fields reads as none,
+%% most ?MAX_TRAILER_VALUE_BYTES long. A field that fails any of these is left
+%% out, and anything that is not a map of at most that many fields reads as none,
 %% rather than failing the status that carries them.
 -spec normalize_extra_trailers(term()) -> #{binary() => binary()}.
 normalize_extra_trailers(Extra) when is_map(Extra), map_size(Extra) =:= 0 ->
@@ -320,12 +315,10 @@ extra_trailer_ok(Name, Value) when is_binary(Name), is_binary(Value),
                                    byte_size(Name) >= 1,
                                    byte_size(Name) =< ?MAX_TRAILER_NAME_BYTES,
                                    byte_size(Value) =< ?MAX_TRAILER_VALUE_BYTES ->
-    trailer_name_ok(Name) andalso trailer_value_ok(Name, Value);
+    trailer_name_ok(Name) andalso trailer_value_ok(Value);
 extra_trailer_ok(_, _) ->
     false.
 
-trailer_name_ok(?PUSHBACK_TRAILER) ->
-    true;
 trailer_name_ok(<<?OWN_TRAILER_PREFIX, _/binary>> = Name) ->
     trailer_name_chars(Name) andalso not is_bin_field(Name);
 trailer_name_ok(_) ->
@@ -343,20 +336,13 @@ is_lower_alnum(C) ->
 is_bin_field(Name) ->
     byte_size(Name) >= 4 andalso binary:part(Name, byte_size(Name), -4) =:= <<"-bin">>.
 
-trailer_value_ok(?PUSHBACK_TRAILER, Value) ->
-    byte_size(Value) >= 1 andalso byte_size(Value) =< ?MAX_PUSHBACK_DIGITS
-        andalso digits_only(Value);
-trailer_value_ok(_Name, Value) ->
+trailer_value_ok(Value) ->
     printable_ascii(Value) andalso not edge_space(Value).
 
 %% A value that starts or ends with a space.
 edge_space(<<>>)          -> false;
 edge_space(<<$\s, _/binary>>) -> true;
 edge_space(Value)         -> binary:last(Value) =:= $\s.
-
-digits_only(<<C, Rest/binary>>) when C >= $0, C =< $9 -> digits_only(Rest);
-digits_only(<<>>)                                     -> true;
-digits_only(_)                                        -> false.
 
 printable_ascii(<<C, Rest/binary>>) when C >= 16#20, C =< 16#7E -> printable_ascii(Rest);
 printable_ascii(<<>>)                                           -> true;

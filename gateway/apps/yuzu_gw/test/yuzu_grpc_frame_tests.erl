@@ -245,11 +245,11 @@ trailers_test() ->
 %% Extra fields go with an error status, never with OK, and never replace the
 %% status or its message.
 trailers_with_extra_fields_test() ->
-    Hint = #{<<"grpc-retry-pushback-ms">> => <<"5000">>},
+    Hint = #{<<"x-yuzu-retry-after-ms">> => <<"5000">>},
     ?assertEqual(#{<<"grpc-status">> => <<"14">>, <<"grpc-message">> => <<"busy">>,
-                   <<"grpc-retry-pushback-ms">> => <<"5000">>},
+                   <<"x-yuzu-retry-after-ms">> => <<"5000">>},
                  yuzu_grpc_frame:trailers(14, <<"busy">>, Hint)),
-    ?assertEqual(#{<<"grpc-status">> => <<"14">>, <<"grpc-retry-pushback-ms">> => <<"5000">>},
+    ?assertEqual(#{<<"grpc-status">> => <<"14">>, <<"x-yuzu-retry-after-ms">> => <<"5000">>},
                  yuzu_grpc_frame:trailers(14, <<>>, Hint)),
     ?assertEqual(yuzu_grpc_frame:trailers(0, <<>>), yuzu_grpc_frame:trailers(0, <<>>, Hint)),
     ?assertEqual(yuzu_grpc_frame:trailers(5, <<"x">>), yuzu_grpc_frame:trailers(5, <<"x">>, #{})),
@@ -261,11 +261,14 @@ trailers_with_extra_fields_test() ->
 
 normalize_extra_trailers_test_() ->
     N = fun yuzu_grpc_frame:normalize_extra_trailers/1,
-    Kept = #{<<"grpc-retry-pushback-ms">> => <<"5000">>, <<"x-yuzu-retry-after-ms">> => <<"1">>,
-             <<"x-a">> => <<>>, <<"x-_1.b-c">> => <<"a ~">>},
+    Kept = #{<<"x-yuzu-retry-after-ms">> => <<"5000">>, <<"x-a">> => <<>>,
+             <<"x-_1.b-c">> => <<"a ~">>},
     Dropped = [{<<"grpc-status">>, <<"0">>}, {<<"grpc-message">>, <<"m">>},
                {<<"grpc-encoding">>, <<"gzip">>}, {<<"grpc-previous-rpc-attempts">>, <<"1">>},
                {<<"grpc-status-details-bin">>, <<"AA==">>}, {<<"x-thing-bin">>, <<"AA==">>},
+               %% No `grpc-' field at all, the retry design's pushback field
+               %% included: a gRPC client acts on that one itself.
+               {<<"grpc-retry-pushback-ms">>, <<"5000">>},
                {<<"content-type">>, <<"text/plain">>}, {<<"content-length">>, <<"0">>},
                {<<"te">>, <<"trailers">>}, {<<"connection">>, <<"close">>},
                {<<"transfer-encoding">>, <<"chunked">>},
@@ -286,18 +289,8 @@ normalize_extra_trailers_test_() ->
                {<<"x-tab">>, <<"a\tb">>},
                {<<"x-", (binary:copy(<<"n">>, 63))/binary>>, <<"v">>},
                {<<"x-long">>, binary:copy(<<"v">>, 257)},
-               {x_atom, <<"v">>}, {<<"x-not-binary">>, 5}, {"x-list", <<"v">>}]
-              %% The retry pushback field: digits only. A gRPC C++ client fails
-              %% the whole call (INTERNAL) on a value it cannot parse.
-              ++ [{<<"grpc-retry-pushback-ms">>, V}
-                  || V <- [<<>>, <<" 5000">>, <<"5000 ">>, <<"5000ms">>, <<"5 s">>, <<"5.0">>,
-                           <<"-1">>, <<"+5">>, <<"0x10">>, <<"5e3">>, <<"five">>,
-                           binary:copy(<<"9">>, 19)]],
+               {x_atom, <<"v">>}, {<<"x-not-binary">>, 5}, {"x-list", <<"v">>}],
     [?_assertEqual(Kept, N(Kept)),
-     ?_assertEqual(#{<<"grpc-retry-pushback-ms">> => <<"0">>},
-                   N(#{<<"grpc-retry-pushback-ms">> => <<"0">>})),
-     ?_assertEqual(#{<<"grpc-retry-pushback-ms">> => binary:copy(<<"9">>, 18)},
-                   N(#{<<"grpc-retry-pushback-ms">> => binary:copy(<<"9">>, 18)})),
      ?_assertEqual(#{}, N(#{})),
      ?_assertEqual(#{<<"x-n">> => binary:copy(<<"v">>, 256)},
                    N(#{<<"x-n">> => binary:copy(<<"v">>, 256)})),

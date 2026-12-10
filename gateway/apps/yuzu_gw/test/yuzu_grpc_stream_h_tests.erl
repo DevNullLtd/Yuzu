@@ -339,12 +339,12 @@ unary_test_() ->
                {Handler, St} = start_unary(Routes),
                {End, _} = yuzu_grpc_stream_h:info(
                             1, {grpc_end, Handler, 14, <<"busy">>,
-                                #{<<"grpc-retry-pushback-ms">> => <<"5000">>,
+                                #{<<"x-yuzu-retry-after-ms">> => <<"5000">>,
                                   <<"grpc-status">> => <<"0">>,
                                   <<"content-type">> => <<"text/plain">>}}, St),
                ?assertEqual([{response, 200, #{<<"grpc-status">> => <<"14">>,
                                                <<"grpc-message">> => <<"busy">>,
-                                               <<"grpc-retry-pushback-ms">> => <<"5000">>,
+                                               <<"x-yuzu-retry-after-ms">> => <<"5000">>,
                                                <<"content-type">> => <<"application/grpc">>}, <<>>}],
                             End)
            end),
@@ -354,9 +354,9 @@ unary_test_() ->
                {_, St1} = yuzu_grpc_stream_h:info(1, {grpc_frame, Handler, make_ref(), <<"F1">>}, St),
                {End, _} = yuzu_grpc_stream_h:info(
                             1, {grpc_end, Handler, 14, <<>>,
-                                #{<<"grpc-retry-pushback-ms">> => <<"5000">>}}, St1),
+                                #{<<"x-yuzu-retry-after-ms">> => <<"5000">>}}, St1),
                ?assertEqual([{trailers, #{<<"grpc-status">> => <<"14">>,
-                                          <<"grpc-retry-pushback-ms">> => <<"5000">>}}], End)
+                                          <<"x-yuzu-retry-after-ms">> => <<"5000">>}}], End)
            end),
      ?CASE("extra trailer fields are left off an OK status, and ones that are no map are none",
            begin
@@ -365,7 +365,7 @@ unary_test_() ->
                               when map_size(Fields) =:= 2,
                             yuzu_grpc_stream_h:info(
                               1, {grpc_end, H1, 0, <<>>,
-                                  #{<<"grpc-retry-pushback-ms">> => <<"5000">>}}, S1)),
+                                  #{<<"x-yuzu-retry-after-ms">> => <<"5000">>}}, S1)),
                {H2, S2} = start_unary(Routes),
                ?assertMatch({[{response, 200, Fields, <<>>}], _}
                               when map_size(Fields) =:= 2,
