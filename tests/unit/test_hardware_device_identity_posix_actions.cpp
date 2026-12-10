@@ -204,7 +204,8 @@ TEST_CASE("hardware plugin: processors reads real sysctlbyname CPU data",
     CHECK(result.result_provenance.find("macos:sysctl_hw_packages:unread") == std::string::npos);
 }
 
-// The one place the real system_profiler acquisition is asserted.
+// The one place the type and manufacturer read from the real system_profiler are asserted;
+// test_hardware_local_dispatcher.cpp also runs the action and checks the row shape only.
 TEST_CASE("hardware plugin: memory reads the real total, type and manufacturer",
           "[hardware][macos][posix_actions]") {
     auto plugin = load_plugin("hardware");
