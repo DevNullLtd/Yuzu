@@ -5,6 +5,7 @@
 #include "win_bounded_run.hpp" // the shared single-flight shell (named for its first users, the Windows reads)
 
 #if defined(__linux__) && defined(YUZU_HAVE_LIBSYSTEMD)
+#include <spdlog/spdlog.h>
 #include <systemd/sd-login.h>
 
 #include <pwd.h>
@@ -13,6 +14,8 @@
 #include <cerrno>
 #include <cstdlib>
 #include <memory>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #endif
 
@@ -42,16 +45,24 @@ struct StrvDeleter {
 
 enum class Got { ok, vanished, failed };
 
-/// One text property of a session (class, type, state). A session that ended between the list and this
-/// read answers -ENXIO or -ENODATA: it is gone, not an error.
-template <typename Get> Got get_text(Get get, const char* id, std::string& out) {
+/// Why the list is unknown, once per failed read: the call and its error. No user text.
+void warn_unreadable(std::string_view call, int err) {
+    spdlog::warn("session bridge: the login sessions could not be read ({}: {})", call,
+                 std::generic_category().message(err));
+}
+
+/// One text property of a session (class, type, state), `call` naming its sd-login call. A session that
+/// ended between the list and this read answers -ENXIO or -ENODATA: it is gone, not an error.
+template <typename Get> Got get_text(Get get, std::string_view call, const char* id, std::string& out) {
     char* raw = nullptr;
     const int rc = get(id, &raw);
     const std::unique_ptr<char, CStrDeleter> owned{raw};
-    if (rc < 0)
-        return rc == -ENXIO || rc == -ENODATA ? Got::vanished : Got::failed;
-    if (!owned)
+    if (rc == -ENXIO || rc == -ENODATA)
+        return Got::vanished;
+    if (rc < 0 || !owned) {
+        warn_unreadable(call, rc < 0 ? -rc : ENODATA);
         return Got::failed;
+    }
     out = owned.get();
     return Got::ok;
 }
@@ -62,9 +73,11 @@ std::string name_of_uid(uid_t uid) {
     passwd entry{};
     passwd* found = nullptr;
     char buffer[16384];
-    if (getpwuid_r(uid, &entry, buffer, sizeof(buffer), &found) != 0 || found == nullptr ||
-        entry.pw_name == nullptr)
+    const int rc = getpwuid_r(uid, &entry, buffer, sizeof(buffer), &found);
+    if (rc != 0 || found == nullptr || entry.pw_name == nullptr) {
+        warn_unreadable("getpwuid_r", rc != 0 ? rc : ENOENT);
         return {};
+    }
     return entry.pw_name;
 }
 
@@ -73,23 +86,25 @@ LoginSessionsRead read_raw() {
     char** raw = nullptr;
     const int count = sd_get_sessions(&raw);
     const std::unique_ptr<char*, StrvDeleter> ids{raw};
-    if (count < 0 || static_cast<std::size_t>(count) > kMaxLoginIds)
+    if (count < 0 || static_cast<std::size_t>(count) > kMaxLoginIds) {
+        warn_unreadable("sd_get_sessions", count < 0 ? -count : EOVERFLOW);
         return out;
+    }
     for (int i = 0; i < count; ++i) {
         const char* id = ids.get()[i];
         LoginSession row;
         row.id = id;
-        Got got = get_text(sd_session_get_class, id, row.cls);
+        Got got = get_text(sd_session_get_class, "sd_session_get_class", id, row.cls);
         if (got == Got::failed)
             return out;
         if (got == Got::vanished || row.cls != "user")
             continue;
-        got = get_text(sd_session_get_type, id, row.type);
+        got = get_text(sd_session_get_type, "sd_session_get_type", id, row.type);
         if (got == Got::failed)
             return out;
         if (got == Got::vanished || !is_graphical_type(row.type))
             continue;
-        got = get_text(sd_session_get_state, id, row.state);
+        got = get_text(sd_session_get_state, "sd_session_get_state", id, row.state);
         if (got == Got::failed)
             return out;
         if (got == Got::vanished)
@@ -98,18 +113,24 @@ LoginSessionsRead read_raw() {
         int rc = sd_session_get_uid(id, &uid);
         if (rc == -ENXIO || rc == -ENODATA)
             continue;
-        if (rc < 0)
+        if (rc < 0) {
+            warn_unreadable("sd_session_get_uid", -rc);
             return out;
+        }
         row.uid = uid;
         char* display_raw = nullptr;
         rc = sd_uid_get_display(uid, &display_raw);
         const std::unique_ptr<char, CStrDeleter> display{display_raw};
-        if (rc < 0 && rc != -ENODATA && rc != -ENXIO)
+        if (rc < 0 && rc != -ENODATA && rc != -ENXIO) {
+            warn_unreadable("sd_uid_get_display", -rc);
             return out;
+        }
         row.is_display = rc >= 0 && display && row.id == display.get();
         row.user = name_of_uid(uid);
-        if (out.sessions.size() >= kMaxLoginRows)
+        if (out.sessions.size() >= kMaxLoginRows) {
+            warn_unreadable("session row limit", EOVERFLOW);
             return out;
+        }
         out.sessions.push_back(std::move(row));
     }
     out.well_formed = true;
