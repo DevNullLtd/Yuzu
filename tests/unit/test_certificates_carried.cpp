@@ -718,6 +718,32 @@ TEST_CASE("carried ranged: a universal Mach-O is read through its headers and th
     CHECK(tree.reads_at(img.blob_off) == 2);
 }
 
+TEST_CASE("carried ranged: a universal Mach-O with more than 16 architectures is partial walk_budget",
+          "[certificates_carried][ranged]") {
+    const auto universal = [](std::size_t archs) {
+        std::vector<std::pair<std::uint32_t, Thin>> slices;
+        for (std::size_t i = 0; i < archs; ++i)
+            slices.push_back({kArm64 + static_cast<std::uint32_t>(i), build_thin(kArm64, 64, i == 0 ? kBlob : Bytes{})});
+        return build_fat(slices, 0);
+    };
+    Tree tree;
+    SECTION("16 architectures are read") {
+        const Image img = universal(16);
+        tree.files["/r/lib.dylib"] = img.bytes;
+        const Walked w = walk_root(tree);
+        CHECK(w.items.size() == 1);
+        CHECK_FALSE(has_gap(w, "partial", "walk_budget"));
+    }
+    SECTION("17 architectures yield no object and the file is partial walk_budget") {
+        const Image img = universal(17);
+        tree.files["/r/lib.dylib"] = img.bytes;
+        const Walked w = walk_root(tree);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "walk_budget"));
+        CHECK(tree.reads_at(img.blob_off) == 0);
+    }
+}
+
 TEST_CASE("carried ranged: an unsigned image and an ad hoc signed Mach-O yield no object and a complete source",
           "[certificates_carried][ranged]") {
     const Image unsigned_pe = build_pe(Bytes{}, 1024);
