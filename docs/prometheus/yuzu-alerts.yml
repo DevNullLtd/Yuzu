@@ -6219,6 +6219,9 @@ groups:
             inventory.devices.removals,
             fail closed instead: they withhold the data and answer a retryable -32603), and only the /crypto (crypto.libraries.*) pages
             also show an on-page "Audit not recorded" notice.
+            The Guardian rule writes (guaranteed_state.rule.create, .update and .delete) keep
+            their 2xx when their success row cannot be stored: they set Sec-Audit-Failed and
+            add audit_persisted:false to the response data, and the change was made.
             The Settings MFA disable (mfa.disabled) answers 503 with Sec-Audit-Failed
             when the "attempted" row or the in-transaction outcome row cannot be stored,
             and nothing is cleared; the CLI --mfa-reset exits 1 for the same condition.
