@@ -950,7 +950,7 @@ def tag_step_errors(text):
 # allowlist deliberately, never to get a new shape past it.
 TAG_STEP_KEYS = {"name", "id", "env", "run", "timeout-minutes"}
 SOURCED_ENV = {"BASH_ENV", "ENV"}
-TAG_EXCUSE = re.compile(r"\|\||\bset\s+\+[a-z]*e|\bset\s+\+o\b|\btrap\b")
+TAG_EXCUSE = re.compile(r"\|\||\bset\b[^\n;&|]*\s\+[A-Za-z]*e|\bset\b[^\n;&|]*\s\+o\b|\btrap\b")
 TAG_LAST = re.compile(r"exec scripts/ci/image-publish\.sh tag [^;&|#]*")
 TAG_FLOW = re.compile(r"^\s*(?:if|then|elif|else|fi|case|esac|while|until|for|do|done|exit|return|exec)\b|&&|;",
                       re.M)
@@ -988,6 +988,10 @@ class TagStepCannotBeSkipped(unittest.TestCase):
                 "set +o errexit": (lines[:exec_at] + [lines[exec_at].replace("exec scripts/",
                                                                              "set +o errexit; exec scripts/", 1)]
                                    + lines[exec_at + 1:], "can excuse a failure"),
+                "set -x +e": (lines[:exec_at] + [lines[exec_at].replace("exec scripts/", "set -x +e; exec scripts/", 1)]
+                              + lines[exec_at + 1:], "can excuse a failure"),
+                "set +Ee": (lines[:exec_at] + [lines[exec_at].replace("exec scripts/", "set +Ee; exec scripts/", 1)]
+                            + lines[exec_at + 1:], "can excuse a failure"),
                 "no exec": (lines[:exec_at] + [lines[exec_at].replace("exec scripts/", "scripts/", 1)]
                             + lines[exec_at + 1:], "does not end with an unindented `exec"),
                 "exec inside an if": (lines[:exec_at] + [wrapped] + lines[exec_at + 1:],

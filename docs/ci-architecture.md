@@ -1751,10 +1751,10 @@ files are attached first and then the job fails):
   not a transient failure: a re-run runs the same workflow, so the defect that skipped or hid the
   tag move repeats, and re-running a bundle job that succeeded is forbidden (the re-run table
   above). The same message also appears when this job's download missed the green attempt's record
-  (the residual at the end of this bullet), so re-run this job once first: it adds only missing
-  assets. If it refuses the same way, treat it as terminal for the release and resolve `:X.Y.Z` as
-  in the previous bullet; fix the workflow on `dev`. With `published=none` and no tag, this version ships without the
-  agent-bundle image: follow "When the agent bundle's gate fails, never re-tag" below (say so in the
+  (the residual at the end of this bullet), so re-run this job once first: it adds missing assets
+  and replaces only incomplete uploads. If it refuses the same way, treat it as terminal for the
+  release and resolve `:X.Y.Z` as in the previous bullet; fix the workflow on `dev`. With
+  `published=none` and no tag, this version ships without the agent-bundle image: follow "When the agent bundle's gate fails, never re-tag" below (say so in the
   release notes or announcement, cut the next patch release to deliver it). The Release run stays
   red, so Pre-release QA does not start, and a hand dispatch of `pre-release.yml` stops at the
   missing bundle tag before it scans the six published images (#9806). A bundle result other than
@@ -1830,8 +1830,8 @@ its failure excused. It is a lexical check of the workflow text:
 - the Tag step carries only `name`, `id`, `env`, `run` and `timeout-minutes` (so no `if:`,
   `continue-on-error`, `shell:` or `working-directory:`);
 - its run ends with an unindented `exec scripts/ci/image-publish.sh tag ...` line, has no control
-  flow before that line, and has no `||`, `set +o`, `trap` or `set +` with a flag set containing
-  `e` (`set +e`, `set +xe`);
+  flow before that line, and has no `||`, no `trap` and no `set` that turns an option off with
+  `+o` or with a `+` flag set containing `e` (`set +e`, `set +Ee`, `set -x +e`);
 - the job carries no job-level `if:`, `continue-on-error` or `defaults:`, and the workflow sets no
   `defaults:`;
 - no `env` of the Tag step, the job or the workflow sets `BASH_ENV` or `ENV` (a file bash sources
