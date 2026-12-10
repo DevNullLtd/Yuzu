@@ -1009,8 +1009,10 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_CONSTRAINED, 2,
          "sysctlbyname(hw.memsize) + run_bounded_subprocess(system_profiler SPMemoryDataType "
          "-json)",
-         "one aggregate row: total, memory type and manufacturer; no per-DIMM breakdown (macOS "
-         "has no public per-DIMM API)"},
+         "one aggregate row, no per-DIMM breakdown (macOS has no public per-DIMM API); type and "
+         "manufacturer are read where system_profiler reports its two top-level fields (measured "
+         "on one Apple Silicon host), else unknown and - with "
+         "macos:system_profiler_memory:aggregate_fields_absent"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_PhysicalMemory", nullptr},
     },
