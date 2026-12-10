@@ -12,7 +12,12 @@
 #include "sync_scheduler.hpp"
 #include "sync_source_device_ci.hpp"
 #include "sync_source_installed_software.hpp" // installed_software_actions
+#include "test_bounded_return.hpp"                 // must_return_within
+#include "test_helpers.hpp"                        // spin_until, ScopeExit
 
+#include "disk_actions_volumes_win.hpp" // the portable volumes emitter the composed case runs
+
+#include <yuzu/agent/win_volumes.hpp>
 #include <yuzu/plugin.h>
 
 #include <algorithm>
@@ -646,26 +651,6 @@ TEST_CASE("device_ci v2: a redacted mount point marks the section constrained an
     }
 }
 
-TEST_CASE("device_ci v2: the Windows volumes probe is reported unavailable and not run",
-          "[sync][device_ci][v2][windows]") {
-    const auto deferred = yuzu::agent::windows_volumes_deferred_result();
-    CHECK(deferred.rc == 0);
-    CHECK_FALSE(deferred.truncated);
-    CHECK(deferred.captured.empty());
-    CHECK(deferred.status == YUZU_RESULT_STATUS_UNAVAILABLE);
-    CHECK(deferred.provenance == "agent:windows_volumes_unbounded");
-
-    auto in = all_ok_inputs();
-    in.volumes = deferred;
-    const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
-    CHECK(p.status.at("volume") == Rec{"unavailable", "agent:windows_volumes_unbounded"});
-    CHECK(p.rows.count("volume") == 0);
-    // Only the volume section is affected.
-    CHECK(level_of(p, "partition") == "ok");
-    CHECK(level_of(p, "topology") == "ok");
-    CHECK(level_of(p, "disk") == "ok");
-}
-
 TEST_CASE("device_ci v2: rows are sorted and capped first-N with the cap disclosed",
           "[sync][device_ci][v2]") {
     auto in = all_ok_inputs();
@@ -903,10 +888,10 @@ void reset_ci_fakes() {
 }
 
 SyncSource make_ci(const YuzuPluginDescriptor* hw, bool with_disk_actions,
-                   std::shared_ptr<CollectorWorkers> workers, CollectorRunner runner = {}) {
-    return make_device_ci_source(hw, &kCiId, &kCiOs, &kCiNet,
-                                 with_disk_actions ? &kCiDisk : nullptr, std::move(workers),
-                                 std::move(runner));
+                   std::shared_ptr<CollectorWorkers> workers, CollectorRunner runner = {},
+                   const YuzuPluginDescriptor* disk = &kCiDisk) {
+    return make_device_ci_source(hw, &kCiId, &kCiOs, &kCiNet, with_disk_actions ? disk : nullptr,
+                                 std::move(workers), std::move(runner));
 }
 
 std::optional<std::pair<std::string, std::string>>
@@ -932,10 +917,6 @@ TEST_CASE("device_ci collect(): all actions ok yields a v2 blob and its hash",
     REQUIRE(p.status.size() == std::size(kCiV2Sections));
     for (const auto& [sec, st] : p.status) {
         CAPTURE(sec);
-#ifdef _WIN32
-        if (sec == "volume") // the Windows volumes probe is not run on the sync thread
-            continue;
-#endif
         CHECK(st == Rec{"ok", ""});
     }
     CHECK(p.scalar[0] == "Dell Inc.");
@@ -944,24 +925,22 @@ TEST_CASE("device_ci collect(): all actions ok yields a v2 blob and its hash",
     CHECK(p.rows.at("topology").size() == 1);
 }
 
-TEST_CASE("device_ci collect(): the volumes action is dispatched off Windows and never on it",
-          "[sync][device_ci][v2][collect][windows]") {
+TEST_CASE("device_ci collect(): the disk_actions sections are dispatched on every OS, in order",
+          "[sync][device_ci][v2][collect]") {
     reset_ci_fakes();
-    const auto r = collect_ci();
+    auto workers = std::make_shared<CollectorWorkers>();
+    const auto r = collect_ci(true, workers);
     REQUIRE(r.has_value());
     const auto p = parse_blob(r->first);
-#ifdef _WIN32
-    CHECK_FALSE(dispatched("volumes"));
-    CHECK(p.status.at("volume") == Rec{"unavailable", "agent:windows_volumes_unbounded"});
-    CHECK(p.rows.count("volume") == 0);
-#else
-    CHECK(dispatched("volumes"));
     CHECK(p.status.at("volume") == Rec{"ok", ""});
     CHECK(p.rows.at("volume").size() == 1);
-#endif
-    // partitions (bounded WMI on Windows) and topology (status-only on Windows) always run.
-    CHECK(dispatched("partitions"));
-    CHECK(dispatched("topology"));
+    const auto at = [](const char* action) {
+        return std::find(g_dispatched.begin(), g_dispatched.end(), action) - g_dispatched.begin();
+    };
+    CHECK(dispatched("volumes"));
+    CHECK(at("volumes") < at("partitions")); // the shared single-flight chain runs in this order
+    CHECK(at("partitions") < at("topology"));
+    CHECK(workers->outstanding() == 0); // every section worker has returned
 }
 
 TEST_CASE("device_ci collect(): a failing section action never aborts the cycle",
@@ -1305,6 +1284,21 @@ const YuzuPluginDescriptor kCiHungHw = {YUZU_PLUGIN_ABI_VERSION, "hardware", "1.
                                         kCiHwActions,            nullptr,    nullptr,
                                         ci_hung_hw_execute,      nullptr};
 
+// The hung disk_actions fake: the same hang, at `volumes`.
+int ci_hung_disk_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam* params,
+                         std::size_t param_count) {
+    if (g_ci_hang.load() && std::string_view(action) == "volumes") {
+        ++g_ci_hang_entries;
+        g_ci_hang_fixture->entered_p.set_value();
+        g_ci_hang_fixture->release.wait();
+        return 0;
+    }
+    return ci_fake_execute<4>(ctx, action, params, param_count);
+}
+const YuzuPluginDescriptor kCiHungDisk = {YUZU_PLUGIN_ABI_VERSION, "disk_actions", "1.0.0",
+                                          "test fake",             kCiDiskActions, nullptr,
+                                          nullptr,                 ci_hung_disk_execute, nullptr};
+
 // The injected runner (called only on the test thread). It records every limit. A call the test
 // marks (the next one) moves the work onto the fixture's thread and reports TimedOut only after the
 // worker is inside the action, so the hang counter and every later busy result are deterministic.
@@ -1312,6 +1306,7 @@ const YuzuPluginDescriptor kCiHungHw = {YUZU_PLUGIN_ABI_VERSION, "hardware", "1.
 struct CiRunner {
     CiHang* hang = nullptr;
     bool hang_next = false;
+    int hang_after = 0; ///< calls that complete inline before the armed one hangs
     bool reject = false;
     std::vector<std::chrono::milliseconds> limits;
 
@@ -1325,7 +1320,9 @@ struct CiRunner {
             limits.push_back(limit);
             if (reject)
                 return {std::nullopt, BoundedCallStatus::Rejected};
-            if (hang_next) {
+            if (hang_next && hang_after > 0)
+                --hang_after;
+            else if (hang_next) {
                 hang_next = false;
                 hang->worker = std::thread([f = std::move(fn)]() mutable { (void)f(); });
                 // A failure bound, not a timing assumption.
@@ -1338,7 +1335,7 @@ struct CiRunner {
     }
 };
 
-// The section actions in dispatch order (volumes is not run on Windows).
+// The section actions in dispatch order.
 constexpr const char* kSectionActions[] = {"chassis",    "baseboard", "swap",    "machine_id",
                                            "volumes",    "partitions", "topology"};
 } // namespace
@@ -1353,11 +1350,7 @@ TEST_CASE("device_ci collect(): the section actions go through the shared bounde
     CiRunner run;
     const auto r = collect_ci(true, std::make_shared<CollectorWorkers>(), run.runner());
     REQUIRE(r.has_value());
-#ifdef _WIN32
-    CHECK(run.limits.size() == 6); // volumes is not run on Windows
-#else
     CHECK(run.limits.size() == 7); // the 15 required actions never reach the runner
-#endif
     for (const auto& l : run.limits)
         CHECK(l == std::chrono::milliseconds{60000});
     CHECK(*r == *base);
@@ -1428,6 +1421,182 @@ TEST_CASE("device_ci collect(): the teardown barrier waits for a parked section 
     const auto after = make_ci(&kCiHungHw, true, workers).collect();
     REQUIRE(after.has_value());
     CHECK(*after == *base); // byte-identical to the healthy cycle
+}
+
+TEST_CASE("device_ci collect(): a collector timeout at volumes skips the cycle",
+          "[sync][device_ci][v2][collect][workers]") {
+    reset_ci_fakes();
+    CiHang hang;
+    CiRunner run;
+    run.hang = &hang;
+    run.hang_after = 4; // chassis, baseboard, swap and machine_id complete first
+    run.arm_hang_next();
+    auto workers = std::make_shared<CollectorWorkers>();
+    const auto r = make_ci(&kCiHw, true, workers, run.runner(), &kCiHungDisk).collect();
+    CHECK_FALSE(r.has_value());
+    CHECK(run.limits.size() == 5); // volumes is the fifth section call and ended the cycle
+    CHECK(g_ci_hang_entries.load() == 1);
+    CHECK(dispatched("machine_id"));
+    CHECK_FALSE(dispatched("partitions"));
+    CHECK_FALSE(dispatched("topology"));
+    CHECK(workers->outstanding() == 1);
+}
+
+TEST_CASE("device_ci collect(): a volumes answer carrying a bounded cause skips the cycle",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    const auto base = collect_ci();
+    REQUIRE(base.has_value());
+    for (const char* cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        CAPTURE(cause);
+        reset_ci_fakes();
+        g_ci[4].typed["volumes"] = {YUZU_RESULT_STATUS_CONSTRAINED,
+                                    std::string{"windows:volumes:"} + cause};
+        auto source = make_ci(&kCiHw, true, std::make_shared<CollectorWorkers>());
+        CHECK_FALSE(source.collect().has_value());
+        CHECK(dispatched("volumes"));
+        CHECK_FALSE(dispatched("partitions")); // the cycle ended at volumes
+        CHECK_FALSE(dispatched("topology"));
+
+        reset_ci_fakes(); // the cause cleared: the SAME source collects the healthy value
+        const auto again = source.collect();
+        REQUIRE(again.has_value());
+        CHECK(*again == *base);
+    }
+}
+
+TEST_CASE("device_ci collect(): a hardware answer carrying wmi_deadline_exceeded keeps its status",
+          "[sync][device_ci][v2][collect]") {
+    // The rule reads a ':' before the cause: a typed WMI token that merely ends in one is data.
+    reset_ci_fakes();
+    g_ci[0].typed["chassis"] = {YUZU_RESULT_STATUS_CONSTRAINED, "wmi_deadline_exceeded"};
+    const auto r = collect_ci();
+    REQUIRE(r.has_value());
+    CHECK(parse_blob(r->first).status.at("chassis") == Rec{"constrained", "wmi_deadline_exceeded"});
+    CHECK(dispatched("topology")); // the cycle went on to the last section
+}
+
+namespace {
+// The composed fake: a disk_actions whose `volumes` action runs the real portable emitter over
+// agent-core's read_volumes_for_test with a reader parked on a gate. Every other action delegates
+// to ci_fake_execute<4>. A descriptor's execute hook takes no capture, hence the globals.
+struct StalledVolumes {
+    std::promise<void> gate;
+    std::shared_future<void> opened = gate.get_future().share();
+    std::promise<void> entered_p;
+    std::future<void> entered = entered_p.get_future();
+    std::atomic<int> entries{0};
+    bool open = false;
+};
+StalledVolumes* g_stalled = nullptr;
+
+yuzu::agent::win::VolumeFacts stalled_volume_read(const std::string& name) {
+    if (g_stalled->entries.fetch_add(1) == 0)
+        g_stalled->entered_p.set_value();
+    g_stalled->opened.wait();
+    yuzu::agent::win::VolumeFacts f;
+    f.mount_points = {"C:\\"};
+    f.fstype = "NTFS";
+    f.extents = {{0, 1000}};
+    f.extents_reported = 1;
+    (void)name;
+    return f;
+}
+
+yuzu::agent::win::Volumes one_volume_listing() {
+    yuzu::agent::win::Volumes v;
+    v.volumes.emplace_back().name = "\\\\?\\Volume{1}\\";
+    return v;
+}
+
+int ci_stalled_disk_execute(YuzuCommandContext* raw, const char* action, const YuzuParam* params,
+                            std::size_t param_count) {
+    if (std::string_view(action) != "volumes")
+        return ci_fake_execute<4>(raw, action, params, param_count);
+    yuzu::CommandContext ctx{raw};
+    try {
+        yuzu::disk_actions::report_volumes(
+            ctx, yuzu::agent::win::read_volumes_for_test(std::chrono::milliseconds{200},
+                                                         one_volume_listing, stalled_volume_read));
+    } catch (...) {
+        yuzu::disk_actions::report_volumes_internal_error(ctx);
+    }
+    return 0;
+}
+const YuzuPluginDescriptor kCiStalledDisk = {YUZU_PLUGIN_ABI_VERSION, "disk_actions", "1.0.0",
+                                             "test fake", kCiDiskActions, nullptr, nullptr,
+                                             ci_stalled_disk_execute, nullptr};
+} // namespace
+
+TEST_CASE("device_ci collect(): a stalled volume read skips the cycle, drains, skips again and "
+          "collects once released",
+          "[sync][device_ci][v2][collect][workers]") {
+    static_assert(yuzu::agent::win::kVolumesDeadline < yuzu::agent::kDeviceCiSectionLimit);
+    reset_ci_fakes();
+    const auto base = collect_ci();
+    REQUIRE(base.has_value());
+    reset_ci_fakes();
+
+    StalledVolumes stalled;
+    g_stalled = &stalled;
+    const auto release = [&] {
+        if (!stalled.open) {
+            stalled.open = true;
+            stalled.gate.set_value();
+        }
+    };
+    // Every exit opens the gate and waits for the process-wide volumes slot to answer again, so a
+    // failing REQUIRE leaves no parked worker behind for a later case.
+    yuzu::test::ScopeExit opener{[&] {
+        release();
+        (void)yuzu::test::spin_until([] {
+            return yuzu::agent::win::read_volumes_for_test(
+                       std::chrono::seconds{60}, one_volume_listing,
+                       [](const std::string&) { return yuzu::agent::win::VolumeFacts{}; })
+                       .status == yuzu::agent::BoundedStatus::Completed;
+        });
+        g_stalled = nullptr;
+    }};
+
+    // The real bounded collector dispatches the section: no injected runner.
+    auto workers = std::make_shared<CollectorWorkers>();
+    auto src = make_ci(&kCiHw, true, workers, {}, &kCiStalledDisk);
+
+    std::optional<std::pair<std::string, std::string>> first;
+    yuzu::test::must_return_within(std::chrono::seconds{10}, "device_ci collect, stalled volume read",
+                                   [&] { first = src.collect(); });
+    CHECK_FALSE(first.has_value());
+    REQUIRE(stalled.entered.wait_for(std::chrono::seconds{5}) == std::future_status::ready);
+    CHECK_FALSE(dispatched("partitions"));
+    CHECK_FALSE(dispatched("topology"));
+    // The collector worker answered with the bounded cause; the core worker is still parked.
+    CHECK(drain_collector_workers(*workers, std::chrono::milliseconds{5000}, {}));
+    CHECK(workers->outstanding() == 0);
+
+    // A second cycle finds the slot abandoned and skips at once; the reader is not entered again.
+    std::optional<std::pair<std::string, std::string>> second;
+    yuzu::test::must_return_within(std::chrono::seconds{10}, "device_ci collect, abandoned volume slot",
+                                   [&] { second = src.collect(); });
+    CHECK_FALSE(second.has_value());
+    CHECK(stalled.entries.load() == 1);
+    CHECK_FALSE(dispatched("partitions"));
+    CHECK(drain_collector_workers(*workers, std::chrono::milliseconds{5000}, {}));
+
+    // Released and recovered, the same source collects one volume row and goes on to the rest.
+    release();
+    REQUIRE(yuzu::test::spin_until([] {
+        return yuzu::agent::win::read_volumes_for_test(
+                   std::chrono::seconds{60}, one_volume_listing,
+                   [](const std::string&) { return yuzu::agent::win::VolumeFacts{}; })
+                   .status == yuzu::agent::BoundedStatus::Completed;
+    }));
+    const auto third = src.collect();
+    REQUIRE(third.has_value());
+    const auto p = parse_blob(third->first);
+    CHECK(p.status.at("volume") == Rec{"ok", ""});
+    CHECK(p.rows.at("volume").size() == 1);
+    CHECK(dispatched("partitions"));
+    CHECK(dispatched("topology"));
 }
 
 TEST_CASE("device_ci sync: a hung section sends nothing and leaves the last report untouched",
