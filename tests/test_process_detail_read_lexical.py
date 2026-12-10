@@ -4,11 +4,15 @@
 The reader looks at EVERY process on the host, so what it may do is pinned in source text:
   * Windows: one OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION only, one OpenProcessToken with
     TOKEN_QUERY; no privilege, no memory, thread, terminate or image-path call, nothing opens a file;
-  * macOS: libproc reads only, from a flavour allow-list; no task port, no Mach VM, no path call; a
-    descriptor is counted, never described, and the descriptor table's size is never read;
+  * macOS: libproc reads only, each call naming an allow-listed flavour; no task port, no Mach VM,
+    no path call; a descriptor is counted, never described, and the descriptor table's size is never
+    read;
   * Linux: /proc is walked through enumerate_proc_pids and read through the no-follow, descriptor
     relative route; no exe, cmdline, environ, maps or mem;
-  * the public header keeps the driver, std::function, default arguments and test seams out;
+  * the core TU calls no Nt*/Zw* function and no sysctl, and makes one bounded read, on its own slot,
+    with the caller's deadline;
+  * the public header includes exactly the four headers named here and keeps std::function, default
+    arguments and test seams out;
   * neither agent core nor the shared headers include a plugin header.
 
 Best-effort: a name built by a macro or through a function pointer is not seen. Every check has a
@@ -39,11 +43,12 @@ BANS = re.compile(
     r"\b(AdjustTokenPrivileges|LookupPrivilegeValue\w*|SeDebugPrivilege|SE_DEBUG_NAME|"
     r"DuplicateHandle|ReadProcessMemory|VirtualQueryEx|OpenThread|CreateRemoteThread\w*|"
     r"TerminateProcess|QueryFullProcessImageName\w*|GetProcessImageFileName\w*|"
-    r"GetModuleFileNameEx\w*|CreateFile\w*|K32\w+|EnumProcessModules\w*|"
+    r"GetModuleFileNameEx\w*|CreateFile\w*|K32\w+|EnumProcess\w*|"
     r"task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"
     r"processor_set_tasks\w*|task_threads|task_info|(?:mach_)?vm_\w+|ptrace|"
     r"proc_pidpath|proc_regionfilename|proc_pidfdinfo|proc_fd|proc_fdtype|pbi_nfiles)\b")
-MEM_LITERAL = re.compile(r'"[^"\n]*/mem"')
+# The core TU only: the Windows header names the ntdll listing call by design.
+TU_BANS = re.compile(r"\b((?:Nt|Zw)[A-Z]\w*|sysctl|sysctlbyname|KERN_PROC\w*)\b")
 MACH_INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"](mach/[^>\"]*)[>\"]")
 MACH_ALLOWED = {"mach/mach_time.h", "mach/machine.h"}
 PROC_PID = re.compile(r"\bPROC_PID\w*")
@@ -51,13 +56,30 @@ PROC_PID_ALLOWED = {"PROC_PIDTASKALLINFO", "PROC_PIDARCHINFO", "PROC_PIDLISTFDS"
                     "PROC_PIDLISTFD_SIZE"}
 RUSAGE = re.compile(r"\bRUSAGE_INFO_\w+")
 RUSAGE_ALLOWED = {"RUSAGE_INFO_V2"}
+# Every use of a libproc read is a call whose second argument is an allowed flavour, so a number, a
+# variable or a bare reference to the function is a finding.
+LIBPROC_NAME = re.compile(r"\b(proc_pidinfo|proc_pid_rusage)\b")
+PID_ARGUMENT = r"(?:static_cast\s*<\s*int\s*>\s*\(\s*\w+\s*\)|\w+)"
+LIBPROC_CALL = {
+    "proc_pidinfo": re.compile(
+        rf"proc_pidinfo\s*\(\s*{PID_ARGUMENT}\s*,\s*"
+        r"(?:PROC_PIDTASKALLINFO|PROC_PIDARCHINFO|PROC_PIDLISTFDS)\s*,"),
+    "proc_pid_rusage": re.compile(
+        rf"proc_pid_rusage\s*\(\s*{PID_ARGUMENT}\s*,\s*RUSAGE_INFO_V2\s*,"),
+}
 LINUX_BANS = re.compile(r"\b(ifstream|fopen|readlink)\b")
-LINUX_LITERALS = re.compile(r'"(exe|cmdline|environ|maps|mem)"')
+# A literal that is one of these /proc entries, or a path that ends in one.
+LINUX_LITERALS = re.compile(r'"(?:[^"\n]*/)?(exe|cmdline|environ|maps|mem)"')
 OWN_WALK = re.compile(r"\b(readdir|fdopendir|closedir)\b")
 INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"]([^>\"\n]+)[>\"]")
 HEADER_BANS = re.compile(r"\b(std\s*::\s*function|\w+_for_test)\b")
 DEFAULT_ARGUMENT = re.compile(r"\bread_process_details\s*\([^;{]*=")
 NEEDED = ("OpenProcess", "proc_pidinfo", "proc_listallpids", "run_bounded_read")
+PUBLIC_INCLUDES = {"chrono", "process_detail.hpp", "yuzu/agent/bounded_status.hpp", "yuzu/plugin.h"}
+BOUNDED_READ = re.compile(r"\brun_bounded_read\s*<")
+BOUNDED_READ_CALL = re.compile(r"\brun_bounded_read\s*<\s*ProcessDetailRead\s*>\s*\(\s*"
+                               r"g_process_detail_slot\s*,\s*deadline\s*,")
+SLOT_DEFINITION = re.compile(r"\bSingleFlightSlot\s*&\s*g_process_detail_slot\s*=")
 
 
 def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
@@ -69,8 +91,6 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ident = lexh.lex(src, keep_strings=False)
         for m in BANS.finditer(ident):
             out.append(f"{name}: names {m.group(1)}")
-        if MEM_LITERAL.search(code):
-            out.append(f"{name}: has a string literal ending /mem")
         for m in MACH_INCLUDE.finditer(code):
             if m.group(1) not in MACH_ALLOWED:
                 out.append(f"{name}: includes <{m.group(1)}>")
@@ -80,6 +100,9 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         for m in RUSAGE.finditer(ident):
             if m.group(0) not in RUSAGE_ALLOWED:
                 out.append(f"{name}: rusage flavour {m.group(0)} is not on the allow-list")
+        for m in LIBPROC_NAME.finditer(ident):
+            if not LIBPROC_CALL[m.group(1)].match(ident, m.start()):
+                out.append(f"{name}: {m.group(1)} is not called with an allowed flavour")
         for m in LINUX_BANS.finditer(ident):
             out.append(f"{name}: names {m.group(1)} (/proc is read descriptor-relative only)")
         for m in LINUX_LITERALS.finditer(code):
@@ -109,13 +132,19 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         out.append(f"{TU}: does not walk /proc through enumerate_proc_pids")
     for m in OWN_WALK.finditer(ident):
         out.append(f"{TU}: walks a directory itself ({m.group(1)})")
+    for m in TU_BANS.finditer(ident):
+        out.append(f"{TU}: names {m.group(1)}")
+    if len(BOUNDED_READ.findall(ident)) != 1 or not BOUNDED_READ_CALL.search(ident):
+        out.append(f"{TU}: not exactly one bounded read on its slot with the caller's deadline")
+    if len(SLOT_DEFINITION.findall(ident)) != 1:
+        out.append(f"{TU}: g_process_detail_slot is not defined exactly once")
     for needed in NEEDED:
         if not re.search(rf"\b{needed}\b", ident):
             out.append(f"{TU}: does not contain {needed}: the gate would pass vacuously")
 
-    code = lexh.lex(public)
-    if "bounded_single_flight.hpp" in code:
-        out.append(f"{PUBLIC}: includes the driver")
+    included = set(INCLUDE.findall(lexh.lex(public)))
+    if included != PUBLIC_INCLUDES:
+        out.append(f"{PUBLIC}: includes {sorted(included)}, not exactly {sorted(PUBLIC_INCLUDES)}")
     for m in HEADER_BANS.finditer(lexh.lex(public, keep_strings=False)):
         out.append(f"{PUBLIC}: names {m.group(1)}")
     if DEFAULT_ARGUMENT.search(lexh.lex(public, keep_strings=False)):
@@ -155,7 +184,8 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
          "PROC_PIDVNODEPATHINFO"),
         ("a descriptor flavour", add("int f = PROC_PIDFDVNODEINFO;"), "PROC_PIDFDVNODEINFO"),
         ("another rusage flavour", swap("RUSAGE_INFO_V2", "RUSAGE_INFO_V4"), "RUSAGE_INFO_V4"),
-        ("a /mem literal", add('open("/proc/1/mem", 0);'), "ending /mem"),
+        ("a /mem literal", add('open("/proc/1/mem", 0);'), 'entry "mem"'),
+        ("a /proc path to environ", add('open("/proc/1/environ", 0);'), 'entry "environ"'),
         ("a mach VM include", add("#include <mach/mach_vm.h>"), "mach/mach_vm.h"),
         ("a stream read", add('std::ifstream f("/proc/1/stat");'), "names ifstream"),
         ("a path readlink", add("readlink(p, b, n);"), "names readlink"),
@@ -166,13 +196,30 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("no pid walk", swap("enumerate_proc_pids", "list_pids"), "enumerate_proc_pids"),
         ("no descriptor-relative route", swap("bind_proc_dir", "bind_path"), "no-follow"),
         ("no libproc listing", swap("proc_listallpids", "list_all"), "vacuously"),
+        ("a numeric libproc flavour", add("proc_pidinfo(1, 9, 0, 0, 0);"), "allowed flavour"),
+        ("a variable libproc flavour", add("proc_pidinfo(1, flavour, 0, 0, 0);"),
+         "allowed flavour"),
+        ("a bare libproc reference", add("auto* fn = &proc_pidinfo;"), "allowed flavour"),
+        ("a numeric rusage flavour", add("proc_pid_rusage(1, 2, &info);"), "allowed flavour"),
+        ("a token right joined by a number",
+         swap("TOKEN_QUERY, &raw_token", "TOKEN_QUERY | 0x0002, &raw_token"),
+         "OpenProcessToken is not called with the limited right"),
+        ("a constant deadline",
+         swap("g_process_detail_slot, deadline,",
+              "g_process_detail_slot, kProcessDetailDeadline,"), "one bounded read"),
+        ("another slot",
+         swap("g_process_detail_slot, deadline,", "g_other_slot, deadline,"), "one bounded read"),
+        ("a second slot definition",
+         add("SingleFlightSlot& g_process_detail_slot = other;"), "defined exactly once"),
     ]
+    tu_mutants += [(f"core TU names {n}", add(f"{n}(x);"), f"names {n}") for n in (
+        "NtReadVirtualMemory", "ZwReadVirtualMemory", "sysctl", "sysctlbyname", "KERN_PROCARGS2")]
     tu_mutants += [(f"banned {n}", add(f"{n}(x);"), f"names {n}") for n in (
         "AdjustTokenPrivileges", "LookupPrivilegeValueW", "SeDebugPrivilege", "SE_DEBUG_NAME",
         "DuplicateHandle", "ReadProcessMemory", "VirtualQueryEx", "OpenThread",
         "CreateRemoteThreadEx", "TerminateProcess", "QueryFullProcessImageNameW",
         "GetProcessImageFileNameW", "GetModuleFileNameExW", "CreateFileW",
-        "K32EnumProcesses", "EnumProcessModules", "task_for_pid", "task_read_for_pid",
+        "K32EnumProcesses", "EnumProcessModules", "EnumProcesses", "task_for_pid", "task_read_for_pid",
         "task_inspect_for_pid", "task_name_for_pid", "processor_set_tasks", "task_threads",
         "task_info", "mach_vm_read", "vm_region", "ptrace", "proc_pidpath", "proc_regionfilename",
         "proc_pidfdinfo", "proc_fd", "proc_fdtype", "pbi_nfiles")]
@@ -186,7 +233,9 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
             errs.append(f"self-check: did not flag the mutant: {name}")
     for name, mutate, expected in (
             ("driver include", add("#include <yuzu/agent/bounded_single_flight.hpp>"),
-             "includes the driver"),
+             "not exactly"),
+            ("another read header", add("#include <yuzu/agent/proc_snapshot_read.hpp>"),
+             "not exactly"),
             ("std::function", add("std::function<void()> hook;"), "std::function"),
             ("default argument",
              swap("(std::chrono::milliseconds deadline);",
