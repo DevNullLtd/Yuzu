@@ -272,7 +272,7 @@ TEST_CASE("assemble: an oversized, linked or off-shape first stat names its own 
           "[process_detail][agent]") {
     const std::vector<std::pair<RawRead, FieldCause>> cases{
         {failed(RawRead::Err::oversized), FieldCause::oversized},
-        {failed(RawRead::Err::symlink_refused), FieldCause::unreadable},
+        {failed(RawRead::Err::other), FieldCause::unreadable},
         {ok("No such process"), FieldCause::unreadable},
     };
     for (const auto& [read, expected] : cases) {
@@ -360,7 +360,7 @@ TEST_CASE("assemble: an oversized or linked status marks uid and private only",
           "[process_detail][agent]") {
     const std::vector<std::pair<RawRead::Err, FieldCause>> cases{
         {RawRead::Err::oversized, FieldCause::oversized},
-        {RawRead::Err::symlink_refused, FieldCause::unreadable},
+        {RawRead::Err::other, FieldCause::unreadable},
     };
     for (const auto& [error, expected] : cases) {
         FakeProc fake;

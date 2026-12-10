@@ -301,7 +301,7 @@ inline LinuxIoFields parse_linux_io_fields(std::string_view text) {
 
 /// One bounded file read, as the shell saw it.
 struct RawRead {
-    enum class Err { none, symlink_refused, not_regular, oversized, io };
+    enum class Err { none, oversized, io, other };
     Err error{Err::none};
     int err{0};
     std::string data;
@@ -488,27 +488,12 @@ inline LinuxProcSource bind_proc_dir(int pid_dirfd) {
     LinuxProcSource source;
     source.read = [pid_dirfd](const char* name, std::size_t cap) {
         FileRead file = read_file_no_follow_at(pid_dirfd, name, cap);
-        RawRead out;
-        out.err = file.err;
-        out.data = std::move(file.data);
-        switch (file.error) {
-        case ReadError::none:
-            out.error = RawRead::Err::none;
-            break;
-        case ReadError::symlink_refused:
-            out.error = RawRead::Err::symlink_refused;
-            break;
-        case ReadError::not_regular:
-            out.error = RawRead::Err::not_regular;
-            break;
-        case ReadError::oversized:
-            out.error = RawRead::Err::oversized;
-            break;
-        case ReadError::io:
-            out.error = RawRead::Err::io;
-            break;
-        }
-        return out;
+        // Anything else (a link, a non-regular file) is `other`, which has no value.
+        const auto error = file.error == ReadError::none        ? RawRead::Err::none
+                           : file.error == ReadError::oversized ? RawRead::Err::oversized
+                           : file.error == ReadError::io        ? RawRead::Err::io
+                                                                : RawRead::Err::other;
+        return RawRead{error, file.err, std::move(file.data)};
     };
     source.count_fds = [pid_dirfd] {
         FdCount out;
