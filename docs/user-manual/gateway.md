@@ -2592,6 +2592,12 @@ Prometheus: restricting both to loopback alone would break both.
 - Hot code upgrade (`code_change`) builds the endpoint breakers from the channel's current
   configuration: endpoint 1 keeps the breaker the process had, the others start closed. Hot code
   upgrade is not supported.
+- That a `NotifyStreamStatus` is never retried on another endpoint rests on a source-text test and
+  on reading the code, not on an end-to-end test (a requeued notification is sent again by the
+  held-notification drain, which cannot be told apart from a retry by counting calls).
+- A pick that waited for a connection with nothing avoided names the endpoint from the slot that
+  holds the connection; if the connection was lost in that instant the call is attributed to
+  endpoint 1. This is documented in the code only, with no test.
 - A result that names no endpoint, and an exception out of the client, are charged to endpoint 1
   and to every endpoint the call was allowed to use respectively; a pick that waited for a
   connection with nothing avoided can name endpoint 1 for a connection that was lost in that

@@ -319,6 +319,10 @@ mocked_test_() ->
        fun fence_drops_stale_and_open_results/0},
       {"a failover retries once, only on another endpoint, inside its deadline; a call with none never does",
        fun failover_is_once_and_bounded/0},
+      {"a late result of an expired probe never frees a newer holder's token",
+       fun late_result_does_not_free_a_newer_token/0},
+      {"a failover is never made onto a half_open endpoint",
+       fun failover_never_goes_to_a_half_open_endpoint/0},
       {"at one endpoint every call passes while half_open, as ever",
        {timeout, 30, fun one_endpoint_half_open_passes_every_call/0}},
       {"the gauge process reports nothing usable when the upstream is not running",
@@ -517,6 +521,12 @@ fence_drops_stale_and_open_results() ->
     [Cast({ok, #{}}, 0) || _ <- lists:seq(1, 8)],
     ?assertEqual(Held, ep_rec(2)),
     ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+    %% A late connection loss for the OPEN endpoint does not enter the list of
+    %% connections the breaker has counted (that list is capped and shared).
+    Lost = up_get(cb_lost_conns),
+    gen_server:cast(yuzu_gw_upstream, {rpc_result, 0, {error, {connection_lost, self()}}, Info(0)}),
+    _ = yuzu_gw_upstream:circuit_state(),
+    ?assertEqual(Lost, up_get(cb_lost_conns)),
     %% Half-open cycle: generation 1. A failure read before it (generation 0) is
     %% dropped; one read after it is a failed probe and reopens the endpoint.
     whereis(yuzu_gw_upstream) ! {circuit_half_open, 2},
@@ -528,6 +538,57 @@ fence_drops_stale_and_open_results() ->
     ?assertMatch({open, _, 1}, ep_view(2)),
     %% Endpoint 1 never moved.
     ?assertMatch({closed, 0, 0}, ep_view(1)).
+
+%% The probe token is released by compare-and-swap on the value its holder stored.
+%% Holder 1's token expires and holder 2 takes it; holder 1's LATE result (it carries
+%% its own, stale token value) must not free holder 2's token, or a second probe
+%% would go to the endpoint while the first still runs.
+late_result_does_not_free_a_newer_token() ->
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    {true, V1} = yuzu_gw_upstream:take_probe_token(2, 1),
+    ?assertEqual(false, yuzu_gw_upstream:take_probe_token(2, 1000)),
+    ok = wait_until(fun() -> erlang:monotonic_time(millisecond) > V1 end),
+    {true, V2} = yuzu_gw_upstream:take_probe_token(2, 60000),
+    ?assertNotEqual(V1, V2),
+    %% A request-fault answer moves no breaker, so only the release is under test.
+    Info = #{ep => 2, targets => [2], snap => #{1 => 0, 2 => 0}, probe => 2, token => V1},
+    gen_server:cast(yuzu_gw_upstream, {rpc_result, 0, {error, {<<"3">>, <<"x">>}}, Info}),
+    _ = yuzu_gw_upstream:circuit_state(),
+    ?assertEqual(false, yuzu_gw_upstream:take_probe_token(2, 1000)),
+    %% The holder's own result does free it.
+    gen_server:cast(yuzu_gw_upstream, {rpc_result, 0, {error, {<<"3">>, <<"x">>}},
+                                       Info#{token => V2}}),
+    _ = yuzu_gw_upstream:circuit_state(),
+    ?assertMatch({true, _}, yuzu_gw_upstream:take_probe_token(2, 1000)).
+
+%% A failed idempotent call is retried only on an endpoint whose breaker is CLOSED:
+%% with the other endpoint half_open there is no retry (one attempt), and that
+%% endpoint's probe token is not bypassed.
+failover_never_goes_to_a_half_open_endpoint() ->
+    Counter = counters:new(1, []),
+    ok = meck:expect(yuzu_grpc_client, unary,
+                     fun(_, _, _, _, Opts) ->
+                         counters:add(Counter, 1, 1),
+                         case first_not_avoided(Opts) of
+                             2 -> {endpoint, 2, {error, timeout}};
+                             _ -> {endpoint, 1, {ok, #{}, #{}}}
+                         end
+                     end),
+    ok = yuzu_gw_test_upstream:set_breaker_env(3),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    Info = #{ep => 1, targets => [1], snap => #{1 => 0, 2 => 0}, probe => undefined, token => 0},
+    [gen_server:cast(yuzu_gw_upstream, {rpc_result, 0, {error, timeout}, Info}) || _ <- [1, 2, 3]],
+    _ = yuzu_gw_upstream:circuit_state(),
+    whereis(yuzu_gw_upstream) ! {circuit_half_open, 1},
+    _ = yuzu_gw_upstream:circuit_state(),
+    ?assertMatch({half_open, _, 1}, ep_view(1)),
+    ?assertMatch({closed, _, _}, ep_view(2)),
+    {R, I} = yuzu_gw_upstream:do_rpc('ProxyInventory', #{}, inventory, #{}, 1000,
+                                     #{probe => false,
+                                       failover => {until, erlang:monotonic_time(millisecond) + 10000}}),
+    ?assertMatch({error, _}, R),
+    ?assertMatch(#{ep := 2}, I),
+    ?assertEqual(1, counters:get(Counter, 1)).
 
 %% do_rpc/6 against a client mock that fails endpoint 2 and answers endpoint 1: a
 %% call with `failover' is made twice (the failed attempt on 2, the retry on 1), a
@@ -654,7 +715,7 @@ never_retry_set_is_lexical() ->
     ?assertEqual(2, Count("#{probe => false, failover => none")),
     ?assertEqual(1, Count("#{plan => Plan, failover => none}")),
     ?assertEqual(0, Count("'NotifyStreamStatus', Notification, notify_stream, #{}, Timeout,\n"
-                          "                           #{probe => true"),
+                          "                           #{probe => true")),
     %% No worker is given a failover together with its plan or its mode.
     ?assertEqual(0, Count("#{plan => Plan, failover => {until")),
     ?assertEqual(0, Count("probe => false, failover => {until")).

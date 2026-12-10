@@ -482,7 +482,7 @@
 %% their states for /readyz and the gauges, the endpoints a caller that sends no
 %% breaker result (the heartbeat flush) should avoid, and the endpoint labels.
 -export([endpoint_states/0, avoid_set/0, endpoint_labels/0]).
--export([do_rpc/6]).  %% for testing (the failover and avoid rules of one call)
+-export([do_rpc/6, take_probe_token/2]).  %% for testing (the failover and avoid rules of one call; the probe token)
 -export([classify_tls_error/1]).  %% for testing (R-3 TLS-error classifier)
 -export([call_timeout/0]).        %% for testing (upstream_call_timeout_ms validation)
 %% The streams the lanes other than the permit pools can hold open on the
