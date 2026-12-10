@@ -33,6 +33,15 @@ using PeerProbe = std::function<PeerFacts(int fd)>;
 /// Whether this kernel gives out SO_PEERPIDFD.
 using PidfdGate = std::function<bool()>;
 using SessionReader = std::function<LoginSessionsRead(std::chrono::milliseconds)>;
+/// What dial_rendezvous does between two connects to a name that is not there.
+using DialPause = std::function<void()>;
+
+/// How often a waiting start takes its published name away, and for how long (kLinuxRepublishEvery and
+/// kLinuxRepublishGap). `every` must be positive.
+struct RepublishTimes {
+    std::chrono::milliseconds every;
+    std::chrono::milliseconds gap;
+};
 
 /// The kernel gate: `getsockopt(SO_PEERPIDFD)` on a socket pair, classified by classify_pidfd_probe. A
 /// feature probe, never a version text: it answers false below Linux 6.5.
@@ -50,9 +59,11 @@ using SessionReader = std::function<LoginSessionsRead(std::chrono::milliseconds)
 /// Each accepted peer goes to `probe`: a peer of another user is dropped and the wait goes on until `until`;
 /// a peer of `uid` that is not proved to be the helper ends the start. The error is the provenance token of
 /// the refusal. `dir` must exist: it is systemd's RuntimeDirectory.
+/// While it waits, every `times.every` it renames the published name to the staging name and `times.gap`
+/// later back (see kLinuxRepublishEvery); a rename that fails ends the start.
 [[nodiscard]] YUZU_EXPORT std::expected<ScopedFd, std::string>
 rendezvous_accept(std::string_view dir, std::uint32_t uid, std::chrono::steady_clock::time_point until,
-                  const PeerProbe& probe);
+                  const PeerProbe& probe, const RepublishTimes& times);
 
 /// The helper's side: connect to `uid`'s socket in `dir` and prove the listener is the daemon. The directory
 /// is read first (lstat: a link is not a directory), the socket is blocking with a send timeout of `bound`
@@ -60,8 +71,11 @@ rendezvous_accept(std::string_view dir, std::uint32_t uid, std::chrono::steady_c
 /// SO_PEERCRED on the connected end; the socket is returned only when helper_trusts_daemon accepts both.
 /// `nobody_listening`: no directory, no socket, or a refused connect: the daemon is not waiting.
 /// `failed`: anything else, a listener that is not the daemon's included. `bound` must be positive.
+/// A connect that finds no such name is tried again after `pause`, for kLinuxHelperDialSettle (inside
+/// `bound`): a waiting daemon takes the name away for kLinuxRepublishGap at a time.
 [[nodiscard]] YUZU_EXPORT std::expected<ScopedFd, HelperDial>
-dial_rendezvous(std::string_view dir, std::uint32_t uid, std::chrono::milliseconds bound);
+dial_rendezvous(std::string_view dir, std::uint32_t uid, std::chrono::milliseconds bound,
+                const DialPause& pause);
 
 /// The backend with its seams: `gate` is asked before any socket is bound, `dir` is where sockets are
 /// published, `unit_dirs` are where the helper's path unit must be installed, `probe` judges each peer

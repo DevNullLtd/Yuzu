@@ -2,8 +2,10 @@
 #
 # The daemon publishes one listening socket per start, at /run/yuzu-agent-session/<uid>.sock, and
 # removes it when the start ends, however it ends. This unit watches that user's name: its appearance
-# starts yuzu-session-helper.service (the service of the same name), which dials the socket. The daemon
-# enters no user's session and holds no privilege for it (docs/user-session-bridge.md, "Linux").
+# starts yuzu-session-helper.service (the service of the same name), which dials the socket. While a start
+# waits, the daemon takes the name away for a moment every quarter second and gives it back, because
+# systemd 239 and 245 start the service only when they see the name appear. The daemon enters no user's
+# session and holds no privilege for it (docs/user-session-bridge.md, "Linux").
 #
 # No [Install]: the packages link this unit into paths.target.wants. No start or trigger limit key
 # either: the service's own limit is switched off and its stop is held (see that unit), which bounds how

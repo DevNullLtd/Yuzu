@@ -4,9 +4,11 @@
 //
 // The daemon never enters /run/user/<uid> and holds no capability for the start: the socket is both the
 // rendezvous and the trigger. It is published under a staging name, made mode 0666, put to listen and
-// only then renamed to its published name, so a connect to the published name is never refused; it is
-// removed on every outcome (Rendezvous::~Rendezvous is the one unlink), so a start that ends leaves
-// nothing for a user's manager to start a helper for.
+// only then renamed to its published name, so a connect to the published name is never refused; while a
+// start waits, the name is taken away for a few milliseconds every quarter second and given back, so a
+// user's manager that looks again only when it sees the name appear is given an appearance; it is removed
+// on every outcome (Rendezvous::~Rendezvous is the one unlink), so a start that ends leaves nothing for a
+// user's manager to start a helper for.
 //
 // The peer is proved by the kernel, never by a process id from a frame: SO_PEERCRED gives its uid,
 // SO_PEERPIDFD gives a descriptor that names the process (kernel 6.5 and later; below that the backend
@@ -46,6 +48,7 @@
 #include <optional>
 #include <set>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 // The release floor's headers (glibc 2.28) do not define the option; its value is the same on both
@@ -80,8 +83,8 @@ std::string errno_text(int err) {
 
 // ── The published socket ─────────────────────────────────────────────────────
 
-/// The socket of one start and the name it is published under. Its destructor is the only unlink, and it
-/// runs before the listener's ScopedFd closes: a name that is published never refuses a connect.
+/// The socket of one start and the name it is under. Its destructor is the only unlink, and it runs before
+/// the listener's ScopedFd closes: a name that is published never refuses a connect.
 class Rendezvous {
 public:
     /// Owns `path`: a file at that name when this ends is removed. Constructed over a staging name before
@@ -96,7 +99,7 @@ public:
 
     /// Bind the staging name, make it connectable by any user, listen and rename it onto `published`.
     /// Empty: published. Otherwise the call that failed and its errno.
-    [[nodiscard]] std::string publish(const std::string& published) {
+    [[nodiscard]] std::string publish(const std::string& published, const RepublishTimes& times) {
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
         std::memcpy(addr.sun_path, path_.data(), path_.size()); // the caller checked fits_sun_path
@@ -111,23 +114,40 @@ public:
             return failure("chmod");
         if (::listen(listener_.get(), 8) != 0)
             return failure("listen");
+        staging_ = path_; // the longer name, so path_ never allocates again
+        published_ = published;
         if (::rename(path_.c_str(), published.c_str()) != 0)
             return failure("rename");
-        path_ = published;
+        path_ = published_;
+        times_ = times;
+        next_republish_ = Clock::now() + times.every;
         return {};
     }
 
-    /// The next connection, or the provenance token of the end: the deadline, or a listener that failed.
+    /// The next connection, or the provenance token of the end: the deadline, a listener that failed, or a
+    /// name that could not be moved.
     [[nodiscard]] std::expected<ScopedFd, std::string> accept(SteadyTime until) {
         for (;;) {
-            const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now());
-            if (left.count() <= 0)
+            const auto now = Clock::now();
+            if (now >= until)
                 return std::unexpected{std::string{kLinuxConnectTimeout}};
+            // At the top of every call and every turn, on a fixed schedule from the publish: peers that
+            // keep dialling cannot put it off.
+            if (now >= next_republish_) {
+                if (const std::string failed = republish(); !failed.empty()) {
+                    spdlog::warn("session bridge: the rendezvous socket {} could not be published again ({})",
+                                 published_, failed);
+                    return std::unexpected{std::string{kLinuxRendezvousUnavailable}};
+                }
+                next_republish_ = (std::max)(next_republish_ + times_.every, now);
+            }
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+                (std::min)(until, next_republish_) - Clock::now());
             pollfd pfd{listener_.get(), POLLIN, 0};
-            // clamped: a deadline more than INT_MAX milliseconds away must not wrap to a negative poll
-            // timeout, which poll() reads as unbounded
+            // clamped: a negative timeout is unbounded to poll(), and one above INT_MAX milliseconds must
+            // not wrap into a negative one
             const int ready = ::poll(
-                &pfd, 1, static_cast<int>((std::min<std::chrono::milliseconds::rep>)(left.count(), INT_MAX)));
+                &pfd, 1, static_cast<int>(std::clamp<std::chrono::milliseconds::rep>(left.count(), 0, INT_MAX)));
             if (ready < 0 && errno != EINTR) {
                 spdlog::warn("session bridge: waiting on the rendezvous socket failed ({})",
                              errno_text(errno));
@@ -151,7 +171,23 @@ private:
         return std::format("{}: {}", call, errno_text(errno));
     }
 
-    std::string path_;
+    /// The published name leaves and returns. path_ names the file at every step, for the one unlink.
+    [[nodiscard]] std::string republish() {
+        if (::rename(published_.c_str(), staging_.c_str()) != 0)
+            return failure("rename");
+        path_ = staging_;
+        std::this_thread::sleep_for(times_.gap);
+        if (::rename(staging_.c_str(), published_.c_str()) != 0)
+            return failure("rename");
+        path_ = published_;
+        return {};
+    }
+
+    std::string path_; ///< the name the socket file is under now
+    std::string staging_;
+    std::string published_;
+    RepublishTimes times_{};
+    SteadyTime next_republish_{};
     ScopedFd listener_;
 };
 
@@ -254,7 +290,7 @@ public:
         if (!guard.owns())
             return start_error(kLinuxStartInProgress);
         auto socket = rendezvous_accept(seams_.dir, *uid, (std::min)(until, Clock::now() + kLinuxConnectBound),
-                                        seams_.probe);
+                                        seams_.probe, {kLinuxRepublishEvery, kLinuxRepublishGap});
         if (!socket) {
             spdlog::warn("session bridge: no helper of user {} was started ({})", *uid, socket.error());
             return start_error(socket.error());
@@ -322,7 +358,8 @@ PeerFacts probe_peer(int fd) {
 }
 
 std::expected<ScopedFd, std::string> rendezvous_accept(std::string_view dir, std::uint32_t uid,
-                                                       SteadyTime until, const PeerProbe& probe) {
+                                                       SteadyTime until, const PeerProbe& probe,
+                                                       const RepublishTimes& times) {
     const std::string staging = rendezvous_staging_path(dir, uid);
     const std::string published = rendezvous_path(dir, uid);
     if (!fits_sun_path(staging) || !fits_sun_path(published)) {
@@ -331,7 +368,7 @@ std::expected<ScopedFd, std::string> rendezvous_accept(std::string_view dir, std
     }
     { const Rendezvous stale{staging}; } // its destructor removes a staging file an earlier start left
     Rendezvous rendezvous{staging};
-    if (const std::string failed = rendezvous.publish(published); !failed.empty()) {
+    if (const std::string failed = rendezvous.publish(published, times); !failed.empty()) {
         spdlog::warn("session bridge: the rendezvous socket {} could not be published ({})", published,
                      failed);
         return std::unexpected{std::string{kLinuxRendezvousUnavailable}};
@@ -361,7 +398,8 @@ std::expected<ScopedFd, std::string> rendezvous_accept(std::string_view dir, std
 }
 
 std::expected<ScopedFd, HelperDial> dial_rendezvous(std::string_view dir, std::uint32_t uid,
-                                                    std::chrono::milliseconds bound) {
+                                                    std::chrono::milliseconds bound,
+                                                    const DialPause& pause) {
     const std::string path = rendezvous_path(dir, uid);
     if (bound.count() <= 0 || !fits_sun_path(path))
         return std::unexpected{HelperDial::failed};
@@ -386,8 +424,21 @@ std::expected<ScopedFd, HelperDial> dial_rendezvous(std::string_view dir, std::u
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     std::memcpy(addr.sun_path, path.data(), path.size()); // fits_sun_path checked
-    const int err =
-        ::connect(sock.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0 ? 0 : errno;
+    const auto connect_errno = [&] {
+        const int rc = ::connect(sock.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+        return rc == 0 ? 0 : errno;
+    };
+    // A name that is not there may be one the waiting daemon has taken away for the gap of a re-publish,
+    // so it is dialled again for a short settle. A connect that finds no name leaves the socket
+    // unconnected, so the same socket is used.
+    const auto settle_until = Clock::now() + (std::min)(bound, kLinuxHelperDialSettle);
+    int err = connect_errno();
+    while (err == ENOENT) {
+        pause();
+        err = connect_errno();
+        if (Clock::now() >= settle_until)
+            break;
+    }
     if (const HelperDial dial = classify_helper_connect(err); dial != HelperDial::connected)
         return std::unexpected{dial};
 
@@ -404,7 +455,8 @@ std::expected<ScopedFd, HelperDial> dial_rendezvous(std::string_view dir, std::u
 int run_linux_session_helper() {
     try {
         auto dialed = dial_rendezvous(kLinuxRendezvousDir, ::getuid(),
-                                      std::chrono::ceil<std::chrono::milliseconds>(kLinuxHelperConnectBound));
+                                      std::chrono::ceil<std::chrono::milliseconds>(kLinuxHelperConnectBound),
+                                      [] { std::this_thread::sleep_for(kLinuxRepublishGap); });
         if (!dialed) {
             // Nobody waiting is how a path unit that fired for a start that has ended finds things: it is
             // not a failure. A listener that is not the daemon is refused, and the unit shows the code.

@@ -11,9 +11,11 @@
 # 30 starts served with the limit off). The key exists since systemd 230.
 #
 # ExecStopPost=/bin/sleep 1: the service stays "deactivating" for a second after every exit, however it
-# ended, and the path unit looks at its watched name again only when the service is inactive or failed.
-# A helper that dies before it dials is therefore started at most once a second, never in a tight loop,
-# and a start asked for while the previous helper is leaving is served about a second late. The daemon
+# ended. A helper that dies before it dials is therefore started at most once a second, never in a tight
+# loop, and a start asked for while the previous helper is leaving is served about a second late. systemd
+# 247, 249 and 255 look at the watched name again when this service has stopped; 239 and 245 start it only
+# when they see the name appear, so the waiting daemon takes the name away for a moment every quarter
+# second and gives it back (measured with stand-ins; docs/user-session-bridge.md, "Linux"). The daemon
 # removes the socket when its start ends, which is what ends the loop. The key is in systemd 239.
 #
 # No Restart=: during an automatic restart the path unit does not act, and a start limit hit would fail

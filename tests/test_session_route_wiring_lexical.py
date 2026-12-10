@@ -52,7 +52,8 @@ collapsed, so wrapping and comment text can neither satisfy nor break a check):
     helper's `dial_rendezvous` are spelled only in session_bridge_linux.{hpp,cpp}; SO_PEERCRED and
     SO_PEERPIDFD appear under agents/core/src only in session_bridge_linux.cpp; start_helper asks the
     kernel gate (peer_pidfd_supported) before it calls rendezvous_accept; the socket is bound, made mode
-    0666, put to listen and only then renamed to its published name; probe_peer reads the peer's
+    0666, put to listen and only then renamed to its published name; republish renames that name to the
+    staging name and back again; probe_peer reads the peer's
     credential, then its pidfd, then its cgroup, and polls the pidfd after the read, so the pid it read
     was not reused; the helper checks the daemon (the connect, the listener's SO_PEERCRED, then
     helper_trusts_daemon, all before dial_rendezvous returns the socket) before run_linux_session_helper
@@ -160,6 +161,10 @@ _SOCK_BIND = re.compile(_NOT_ID + r"::bind\(")
 _SOCK_CHMOD = re.compile(_NOT_ID + r"::chmod\(")
 _SOCK_LISTEN = re.compile(_NOT_ID + r"::listen\(")
 _SOCK_RENAME = re.compile(_NOT_ID + r"::rename\(")
+# The two renames of a re-publish, in `republish`: the published name away, then back.
+_REPUBLISH = re.compile(_NOT_ID + r"std::string republish\(")
+_SOCK_AWAY = re.compile(_NOT_ID + r"::rename\(published_\.c_str\(\),staging_\.c_str\(\)\)")
+_SOCK_BACK = re.compile(_NOT_ID + r"::rename\(staging_\.c_str\(\),published_\.c_str\(\)\)")
 _PROBE_PEER = re.compile(_NOT_ID + r"PeerFacts probe_peer\(")
 _CGROUP_READ = re.compile(_NOT_ID + r"read_cgroup_of\(")
 _PIDFD_POLL = re.compile(_NOT_ID + r"::poll\(")
@@ -430,6 +435,12 @@ def linux_order_problems(backend: str) -> list[tuple[str, str]]:
         found.append(("linux-socket-order", f"{LINUX_BACKEND_CPP}: the socket must be bound, made mode 0666 "
                       f"and put to listen before it is renamed to its published name: a published name "
                       f"that does not listen refuses a connect, and the helper then ends quietly{HINT}"))
+    republish = function_body(backend, _REPUBLISH) or ""
+    away, back = _first(republish, _SOCK_AWAY), _first(republish, _SOCK_BACK)
+    if not 0 <= away < back:
+        found.append(("linux-socket-order", f"{LINUX_BACKEND_CPP}: republish must rename the published name "
+                      f"to the staging name and then back again: a name left away is a start no helper can "
+                      f"find{HINT}"))
     probe = function_body(backend, _PROBE_PEER) or ""
     at = [_first(probe, r) for r in (_PEER_CRED, _PEER_PIDFD, _CGROUP_READ, _PIDFD_POLL)]
     if not 0 <= at[0] < at[1] < at[2] < at[3]:
@@ -834,6 +845,8 @@ def selftest() -> int:
     expect(split_gate_late is not None and "linux-gate-first" in linux_ids(split_gate_late),
            "linux-gate-first: a split accept before a split gate was NOT detected")
 
+    expect("linux-socket-order" in linux_ids(linux_cpp.replace("::rename(staging_.c_str(),published_.c_str())", "::other()", 1)),
+           "linux-socket-order: the rename back gone from republish was NOT detected")
     expect("linux-socket-order" in linux_ids(linux_cpp.replace("::chmod(", "::chown(", 1)),
            "linux-socket-order: the chmod gone from publish (stale pin) was NOT detected")
     expect("linux-socket-order" in linux_ids(linux_cpp.replace("if(::listen(", "::rename(a,b);if(::listen(", 1)),
@@ -841,7 +854,9 @@ def selftest() -> int:
     expect("linux-socket-order" in linux_ids(linux_cpp.replace("if(::chmod(", "::listen(a,1);if(::chmod(", 1)),
            "linux-socket-order: a listen before the chmod was NOT detected")
     sock_ok = ("std::string publish(const std::string& p) { ::bi\\\nnd(s, a, n); ::chm\\\nod(x, 0666); "
-               "::lis\\\nten(s, 8); ::ren\\\name(x, p); }")
+               "::lis\\\nten(s, 8); ::ren\\\name(x, p); } "
+               "std::string republish() { ::ren\\\name(published_.c_str(), staging_.c_str()); "
+               "::ren\\\name(staging_.c_str(), published_.c_str()); }")
     sock_late = ("std::string publish(const std::string& p) { ::ren\\\name(x, p); ::bi\\\nnd(s, a, n); "
                  "::chm\\\nod(x, 0666); ::lis\\\nten(s, 8); }")
     split_sock_ok, split_sock_late = scan_text(LINUX_BACKEND_CPP, sock_ok), scan_text(LINUX_BACKEND_CPP, sock_late)
@@ -885,7 +900,7 @@ def selftest() -> int:
         "return sock;ucred cred{};socklen_t cred_length=sizeof(cred);if(::getsockopt(sock.get()", 1)),
            "linux-helper-trust-first: the socket returned before the listener was checked was NOT detected")
     expect("linux-helper-trust-first" in linux_ids(linux_cpp.replace(
-        "const int err=::connect(", "getsockopt(1,1,SO_PEERCRED,0,0);const int err=::connect(", 1)),
+        "const int rc=::connect(", "getsockopt(1,1,SO_PEERCRED,0,0);const int rc=::connect(", 1)),
         "linux-helper-trust-first: the credential read before the connect was NOT detected")
     expect("linux-helper-trust-first" in linux_ids(linux_cpp.replace(
         "auto dialed=dial_rendezvous(", "UnixChannel early{};auto dialed=dial_rendezvous(", 1)),

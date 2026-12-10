@@ -23,6 +23,8 @@
 #include "test_helpers.hpp"
 
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -62,6 +64,10 @@ std::string cgroup_of(std::uint32_t uid) {
     return std::format("0::/user.slice/user-{0}.slice/user@{0}.service/app.slice/{1}\n", uid,
                        kLinuxHelperUnit);
 }
+
+constexpr RepublishTimes kTimes{kLinuxRepublishEvery, kLinuxRepublishGap};
+/// A re-publish a test can watch several of.
+constexpr RepublishTimes kFast{20ms, 1ms};
 
 PeerFacts helper_facts(std::uint32_t uid) {
     return {true, uid, true, cgroup_of(uid), true};
@@ -132,9 +138,10 @@ std::string provenance(const Accepted& accepted) {
 struct Accept {
     Accepted result{unset()};
     std::jthread thread;
-    Accept(const Dir& dir, std::uint32_t uid, const PeerProbe& probe, std::chrono::milliseconds bound = 30s)
-        : thread{[this, path = dir.path(), uid, probe, bound] {
-              result = rendezvous_accept(path, uid, Clock::now() + bound, probe);
+    Accept(const Dir& dir, std::uint32_t uid, const PeerProbe& probe, std::chrono::milliseconds bound = 30s,
+           RepublishTimes times = kTimes)
+        : thread{[this, path = dir.path(), uid, probe, bound, times] {
+              result = rendezvous_accept(path, uid, Clock::now() + bound, probe, times);
           }} {}
     void join() {
         yuzu::test::must_return_within(60s, "rendezvous_accept", [&] { thread.join(); });
@@ -152,6 +159,32 @@ bool has_pidfd_option() {
     const ScopedFd pidfd{rc == 0 ? raw : -1};
     return rc == 0;
 }
+
+/// The moves of `uid`'s published name, as inotify saw them in `dir`: `T` it arrived, `F` it left.
+struct Moves {
+    ScopedFd watch{::inotify_init1(IN_CLOEXEC | IN_NONBLOCK)};
+    std::string name;
+    std::string seen;
+    Moves(const std::string& dir, std::uint32_t uid) : name{std::format("{}.sock", uid)} {
+        REQUIRE(watch);
+        REQUIRE(::inotify_add_watch(watch.get(), dir.c_str(), IN_MOVED_FROM | IN_MOVED_TO) >= 0);
+    }
+    /// Take what has arrived, waiting at most `wait` for the first of it.
+    void read(std::chrono::milliseconds wait) {
+        pollfd pfd{watch.get(), POLLIN, 0};
+        if (::poll(&pfd, 1, static_cast<int>(wait.count())) <= 0)
+            return;
+        std::array<char, 4096> buffer{};
+        const ssize_t n = ::read(watch.get(), buffer.data(), buffer.size());
+        for (ssize_t at = 0; at < n;) {
+            inotify_event event{};
+            std::memcpy(&event, buffer.data() + at, sizeof(event));
+            if (event.len > 0 && name == buffer.data() + at + sizeof(event))
+                seen += (event.mask & IN_MOVED_TO) != 0 ? 'T' : 'F';
+            at += static_cast<ssize_t>(sizeof(event) + event.len);
+        }
+    }
+};
 
 std::vector<std::byte> bytes_of(std::string_view s) {
     std::vector<std::byte> out(s.size());
@@ -205,14 +238,14 @@ TEST_CASE("linux backend: rendezvous_accept leaves no file behind on every outco
     }
     SECTION("the deadline") {
         const Dir dir;
-        const auto result = rendezvous_accept(dir.path(), kUid, Clock::now() + 100ms, always({}));
+        const auto result = rendezvous_accept(dir.path(), kUid, Clock::now() + 100ms, always({}), kTimes);
         CHECK(provenance(result) == "linux:helper_connect_timeout");
         CHECK(dir.empty());
     }
     SECTION("a missing directory") {
         const Dir dir;
         const auto result = rendezvous_accept((dir.tmp.path / "absent").string(), kUid,
-                                              Clock::now() + 5s, always({}));
+                                              Clock::now() + 5s, always({}), kTimes);
         CHECK(provenance(result) == "linux:rendezvous_unavailable");
         CHECK(dir.empty());
     }
@@ -231,7 +264,8 @@ TEST_CASE("linux backend: rendezvous_accept returns at the deadline when no help
     const Dir dir;
     Accepted result = unset();
     yuzu::test::must_return_within(30s, "rendezvous_accept with no helper", [&] {
-        result = rendezvous_accept(dir.path(), kUid, Clock::now() + 100ms, always(helper_facts(kUid)));
+        result = rendezvous_accept(dir.path(), kUid, Clock::now() + 100ms, always(helper_facts(kUid)),
+                                   kTimes);
     });
     CHECK(provenance(result) == "linux:helper_connect_timeout");
 }
@@ -283,7 +317,7 @@ TEST_CASE("linux backend: peers of another user never end the wait", "[session_b
 
 TEST_CASE("linux backend: a start after a failed start binds again", "[session_bridge][linux_backend]") {
     const Dir dir;
-    const auto failed = rendezvous_accept(dir.path(), kUid, Clock::now() + 50ms, always({}));
+    const auto failed = rendezvous_accept(dir.path(), kUid, Clock::now() + 50ms, always({}), kTimes);
     CHECK(provenance(failed) == "linux:helper_connect_timeout");
     Accept accept{dir, kUid, always(helper_facts(kUid))};
     auto client = dial_when_published(dir.socket(kUid));
@@ -295,7 +329,7 @@ TEST_CASE("linux backend: a staging file an earlier start left is removed before
           "[session_bridge][linux_backend]") {
     const Dir dir;
     { std::ofstream{rendezvous_staging_path(dir.path(), kUid)} << "stale"; }
-    const auto result = rendezvous_accept(dir.path(), kUid, Clock::now() + 50ms, always({}));
+    const auto result = rendezvous_accept(dir.path(), kUid, Clock::now() + 50ms, always({}), kTimes);
     CHECK(provenance(result) == "linux:helper_connect_timeout"); // it bound, so it waited
     CHECK(dir.empty());
 }
@@ -313,6 +347,55 @@ TEST_CASE("linux backend: the published socket is mode 0666 and appears only aft
     CHECK(client.refused == 0);
     CHECK(client.socket);
     accept.join();
+}
+
+TEST_CASE("linux backend: the published name leaves and returns while a start waits",
+          "[session_bridge][linux_backend]") {
+    const Dir dir;
+    Moves moves{dir.path(), kUid}; // watched before the publish
+    Accept accept{dir, kUid, always(helper_facts(kUid)), 30s, kFast};
+    // Published, then away and back twice.
+    CHECK(yuzu::test::spin_until([&] {
+        moves.read(10ms);
+        return moves.seen.starts_with("TFTFT");
+    }));
+    auto client = dial_when_published(dir.socket(kUid));
+    CHECK(client.refused == 0);
+    accept.join();
+    CHECK(accept.result.has_value());
+    CHECK(dir.empty());
+}
+
+TEST_CASE("linux backend: peers that keep dialling do not put the re-publish off",
+          "[session_bridge][linux_backend]") {
+    const Dir dir;
+    Moves moves{dir.path(), kUid};
+    // A stranger closes without a word; the helper says one byte.
+    const PeerProbe probe = [](int fd) {
+        char said = 0;
+        return helper_facts(::recv(fd, &said, 1, 0) == 1 ? kUid : kUid + 1);
+    };
+    Accept accept{dir, kUid, probe, 30s, kFast};
+    CHECK(yuzu::test::spin_until([&] {
+        (void)dial_when_published(dir.socket(kUid)); // one more stranger, closed at once
+        moves.read(0ms);
+        return moves.seen.starts_with("TFTFT");
+    }));
+    auto helper = dial_when_published(dir.socket(kUid));
+    REQUIRE(::send(helper.socket.get(), "h", 1, MSG_NOSIGNAL) == 1);
+    accept.join();
+    CHECK(accept.result.has_value());
+    CHECK(dir.empty());
+}
+
+TEST_CASE("linux backend: a published name that cannot be moved ends the start",
+          "[session_bridge][linux_backend]") {
+    const Dir dir;
+    Accept accept{dir, kUid, always(helper_facts(kUid)), 30s, kFast};
+    CHECK(yuzu::test::spin_until([&] { return ::unlink(dir.socket(kUid).c_str()) == 0; }));
+    accept.join();
+    CHECK(provenance(accept.result) == "linux:rendezvous_unavailable");
+    CHECK(dir.empty());
 }
 
 TEST_CASE("linux backend: probe_peer on a socket pair reads this process", "[session_bridge][linux_backend]") {
@@ -455,7 +538,8 @@ TEST_CASE("linux backend: a second start for one uid while the first waits is li
     const auto second = backend->start_helper(kTarget, Clock::now() + 5s);
     REQUIRE_FALSE(second.has_value());
     CHECK(second.error().provenance == "linux:start_in_progress");
-    CHECK(::stat(fixture.dir.socket(kUid).c_str(), &st) == 0); // the first start's socket was not touched
+    // The first start's socket was not touched (its own re-publish takes the name away for a moment).
+    CHECK(yuzu::test::spin_until([&] { return ::stat(fixture.dir.socket(kUid).c_str(), &st) == 0; }));
 
     // The first start still gets its helper, and its channel names the helper's session.
     auto client = dial_when_published(fixture.dir.socket(kUid));
@@ -502,14 +586,16 @@ HelperDial refusal(const std::expected<ScopedFd, HelperDial>& dialed) {
     return dialed ? HelperDial::connected : dialed.error();
 }
 
+const DialPause kNoPause = [] {};
+
 } // namespace
 
 TEST_CASE("linux backend: dial_rendezvous finds nobody listening with no directory, no socket or no listener",
           "[session_bridge][linux_backend]") {
     const Dir dir;
     trusted(dir);
-    CHECK(refusal(dial_rendezvous(dir.path() + "/absent", kUid, 5s)) == HelperDial::nobody_listening);
-    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s)) == HelperDial::nobody_listening);
+    CHECK(refusal(dial_rendezvous(dir.path() + "/absent", kUid, 5s, kNoPause)) == HelperDial::nobody_listening);
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s, kNoPause)) == HelperDial::nobody_listening);
     {
         // A name left behind by a daemon that stopped: bound, never listening, so the connect is refused.
         ScopedFd stale{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
@@ -517,7 +603,30 @@ TEST_CASE("linux backend: dial_rendezvous finds nobody listening with no directo
         const auto addr = address_of(dir.socket(kUid));
         REQUIRE(::bind(stale.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
     }
-    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s)) == HelperDial::nobody_listening);
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s, kNoPause)) == HelperDial::nobody_listening);
+}
+
+TEST_CASE("linux backend: dial_rendezvous dials a name that is away again",
+          "[session_bridge][linux_backend]") {
+    const Dir dir;
+    trusted(dir);
+    ScopedFd listener;
+    int pauses = 0;
+    const auto dialed = dial_rendezvous(dir.path(), kUid, 5s, [&] {
+        if (++pauses == 1)
+            listener = listen_at(dir.socket(kUid)); // the name is back after the first pause
+    });
+    CHECK(dialed.has_value());
+    CHECK(pauses == 1);
+}
+
+TEST_CASE("linux backend: dial_rendezvous gives up on a name that never appears",
+          "[session_bridge][linux_backend]") {
+    const Dir dir;
+    trusted(dir);
+    int pauses = 0;
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s, [&] { ++pauses; })) == HelperDial::nobody_listening);
+    CHECK(pauses > 0);
 }
 
 TEST_CASE("linux backend: dial_rendezvous connects to the listener of the directory's owner",
@@ -525,7 +634,7 @@ TEST_CASE("linux backend: dial_rendezvous connects to the listener of the direct
     const Dir dir;
     trusted(dir);
     const ScopedFd listener = listen_at(dir.socket(kUid));
-    auto dialed = dial_rendezvous(dir.path(), kUid, 5s);
+    auto dialed = dial_rendezvous(dir.path(), kUid, 5s, kNoPause);
     REQUIRE(dialed.has_value());
 
     // The two ends are one stream: what the helper sends, the daemon's accepted end reads.
@@ -548,21 +657,21 @@ TEST_CASE("linux backend: dial_rendezvous refuses a directory another user can w
     const ScopedFd listener = listen_at(dir.socket(kUid));
 
     REQUIRE(::chmod(dir.path().c_str(), 0775) == 0); // group-writable
-    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s)) == HelperDial::failed);
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s, kNoPause)) == HelperDial::failed);
     REQUIRE(::chmod(dir.path().c_str(), 0757) == 0); // other-writable
-    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s)) == HelperDial::failed);
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s, kNoPause)) == HelperDial::failed);
 
     trusted(dir);
-    REQUIRE(dial_rendezvous(dir.path(), kUid, 5s).has_value()); // the same listener, once the mode is right
-    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 0ms)) == HelperDial::failed);
-    CHECK(refusal(dial_rendezvous(dir.path(), kUid, -1ms)) == HelperDial::failed);
+    REQUIRE(dial_rendezvous(dir.path(), kUid, 5s, kNoPause).has_value()); // the same listener, once the mode is right
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 0ms, kNoPause)) == HelperDial::failed);
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, -1ms, kNoPause)) == HelperDial::failed);
 
     // A link to the directory is not the directory: the path is read without following it.
     yuzu::test::TempDir links{"yuzu_test_linux_bridge_link_"};
     fs::create_directories(links.path);
     const fs::path link = links.path / "run";
     fs::create_symlink(dir.tmp.path, link);
-    CHECK(refusal(dial_rendezvous(link.string(), kUid, 5s)) == HelperDial::failed);
+    CHECK(refusal(dial_rendezvous(link.string(), kUid, 5s, kNoPause)) == HelperDial::failed);
 }
 
 TEST_CASE("linux backend: dial_rendezvous refuses a listener that is not the directory's owner",
@@ -573,9 +682,9 @@ TEST_CASE("linux backend: dial_rendezvous refuses a listener that is not the dir
     trusted(dir);
     const ScopedFd listener = listen_at(dir.socket(kUid)); // this process's uid is 0 ...
     REQUIRE(::chown(dir.path().c_str(), 65534, 65534) == 0); // ... and the directory is nobody's
-    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s)) == HelperDial::failed);
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s, kNoPause)) == HelperDial::failed);
     REQUIRE(::chown(dir.path().c_str(), 0, 0) == 0);
-    CHECK(dial_rendezvous(dir.path(), kUid, 5s).has_value());
+    CHECK(dial_rendezvous(dir.path(), kUid, 5s, kNoPause).has_value());
 }
 
 #endif // __linux__

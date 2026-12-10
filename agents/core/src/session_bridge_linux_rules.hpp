@@ -51,7 +51,16 @@ inline constexpr std::chrono::seconds kLinuxHelperConnectBound{5};
 /// The hold every helper exit is followed by (`ExecStopPost=/bin/sleep 1` in the service unit): the
 /// start rate of a helper that dies before it dials is at most one a second.
 inline constexpr std::chrono::seconds kLinuxHelperExitHold{1};
-static_assert(kLinuxConnectBound >= 4 * (kLinuxHelperExitHold + std::chrono::milliseconds{250}));
+/// While a start waits, the published name is taken away this often, for this long, and given back. A
+/// user's manager that looks at a path unit's name again only when it sees the name appear (systemd 239
+/// and 245, measured with stand-ins) is so given an appearance.
+inline constexpr std::chrono::milliseconds kLinuxRepublishEvery{250};
+inline constexpr std::chrono::milliseconds kLinuxRepublishGap{5};
+/// How long the helper goes on dialling a name that is not there before it ends quietly.
+inline constexpr std::chrono::milliseconds kLinuxHelperDialSettle{50};
+static_assert(kLinuxConnectBound >= 4 * (kLinuxHelperExitHold + kLinuxRepublishEvery + kLinuxRepublishGap +
+                                         std::chrono::milliseconds{250}));
+static_assert(kLinuxHelperDialSettle >= 4 * kLinuxRepublishGap);
 /// The most /proc/<pid>/cgroup text read.
 inline constexpr std::size_t kMaxCgroupBytes = 4096;
 inline constexpr std::size_t kMaxLinuxUserBytes = 256;
@@ -65,7 +74,8 @@ inline constexpr std::size_t kMaxSunPathBytes = 107;
 }
 
 /// The name the socket is bound under until it listens and is mode 0666, then renamed onto
-/// rendezvous_path: the published name never refuses a connect.
+/// rendezvous_path, and the name it goes back to for the gap of a re-publish: the published name never
+/// refuses a connect.
 [[nodiscard]] inline std::string rendezvous_staging_path(std::string_view dir, std::uint32_t uid) {
     return std::format("{}/.{}.sock.new", dir, uid);
 }
