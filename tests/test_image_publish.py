@@ -859,9 +859,10 @@ class GreenBundleWithoutATag(unittest.TestCase):
             self.assertEqual(rig.state("bundle", 1)[1].get("state"), "tagging")
             r = run_attach(rig)
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-            self.assertIn("latest attempt (1) did not end 'tagged': an attempt above the published one stopped "
-                          "while moving the bundle's tag", r.stdout)
-            self.assertNotIn("re-run docker-publish-agent-bundle", r.stdout)
+            self.assertIn("latest attempt (1) did not end 'tagged': an attempt stopped while moving the bundle's "
+                          "tag (above), so the tag may name that attempt's image or none", r.stdout)
+            self.assertNotIn("re-run docker-publish-agent-bundle", r.stdout + r.stderr)
+            self.assertNotIn("Re-run the job", r.stdout + r.stderr)
 
     def test_an_interrupted_attach_of_a_green_untagged_job_converges(self):
         # CH-3/CH-4 (UP-4, UP-5): the upload is interrupted, a re-run replaces the
@@ -923,6 +924,9 @@ def tag_step_errors(text):
             # An allowlist, so a `shell:` that never runs the script, a
             # `working-directory:` without it, or a new key is refused too (sg-3).
             errs += [f"{job}: its Tag step carries `{k}`" for k in sorted(set(st) - TAG_STEP_KEYS)]
+            env = st.get("env") or {}
+            errs += [f"{job}: its Tag step's env sets `{k}` (a file bash sources first)"
+                     for k in sorted(set(env) & {"BASH_ENV", "ENV"})]
             run = str(st["run"])
             if TAG_EXCUSE.search(run):
                 errs.append(f"{job}: its Tag step's run can excuse a failure (`||`, `set +e`, `set +o` or `trap`)")
@@ -937,6 +941,8 @@ def tag_step_errors(text):
 
 # The keys a Tag step may carry, what in its run can excuse a failure, its
 # last line, and control flow that could skip that line (#9727 governance, sg-3).
+# Accidental edits, not disguised scripts (the #9273 ruling): extend the key
+# allowlist deliberately, never to get a new shape past it.
 TAG_STEP_KEYS = {"name", "id", "env", "run", "timeout-minutes"}
 TAG_EXCUSE = re.compile(r"\|\||\bset\s+\+[a-z]*e|\bset\s+\+o\b|\btrap\b")
 TAG_LAST = re.compile(r"exec scripts/ci/image-publish\.sh tag [^;&|#]*")
@@ -980,6 +986,9 @@ class TagStepCannotBeSkipped(unittest.TestCase):
                             + lines[exec_at + 1:], "does not end with an unindented `exec"),
                 "exec inside an if": (lines[:exec_at] + [wrapped] + lines[exec_at + 1:],
                                       "does not end with an unindented `exec"),
+                "BASH_ENV in its env": (lines[:s + 1] + ["        env:", "          BASH_ENV: /tmp/x"]
+                                        + [ln for ln in lines[s + 1:e] if ln != "        env:"] + lines[e:],
+                                        "Tag step's env sets `BASH_ENV`"),
                 "job-level continue-on-error": (lines[:head + 1] + ["    continue-on-error: true"] + lines[head + 1:],
                                                 "the job carries `continue-on-error`"),
                 "job-level if:": (lines[:head + 1] + ["    if: false"] + lines[head + 1:], "the job carries `if`"),

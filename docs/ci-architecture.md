@@ -1729,8 +1729,8 @@ files are attached first and then the job fails):
   delete it to make the job pass. Investigate it as a release-integrity incident with the owner.
 - **A higher attempt stopped while tagging** (`stopped while moving the bundle's tag`): the record is
   attached, then the job fails, because `:X.Y.Z` may name either attempt's digest. When the bundle
-  job is red, "Re-run failed jobs" re-runs it; once an attempt ends `tagged`, this job passes. When
-  the bundle job is green, the next bullet applies instead. When the bundle
+  job is red or cancelled, "Re-run failed jobs" re-runs it; once an attempt ends `tagged`, this job
+  passes. When the bundle job is green, the next bullet applies instead. When the bundle
   job's re-run cannot pass (its gate refuses for a reason that needs a commit), this state is
   terminal for the release: do not keep re-running. Resolve `:X.Y.Z` (`docker buildx imagetools
   inspect ghcr.io/<owner>/yuzu-agent-bundle-chisel:X.Y.Z --format '{{.Manifest.Digest}}'`) and
@@ -1756,7 +1756,11 @@ files are attached first and then the job fails):
   release notes or announcement, cut the next patch release to deliver it). The Release run stays
   red, so Pre-release QA does not start, and a hand dispatch of `pre-release.yml` stops at the
   missing bundle tag before it scans the six published images (#9806). A bundle result other than
-  `success`, `failure` or `cancelled` attaches nothing.
+  `success`, `failure` or `cancelled` attaches nothing. The check takes the green attempt to be the
+  highest one the job downloaded; a download that does not list it (artifact listing can lag a
+  finalized upload, and a pattern download that matches nothing still succeeds) makes the job read
+  an older attempt, so it can then pass while `:X.Y.Z` names the green attempt's digest, or refuse
+  with this message for a green attempt that did tag (a residual, not yet closed).
 
 Do not attach the report by hand: a hand upload has no signed checksum list. If the bundle job never
 uploaded a report there is nothing to attach; its job log is the record. The report globs
@@ -1816,18 +1820,27 @@ once (a script or action it runs is not counted): release tags move only through
 `packages: write` must be a gated release job or listed as not a release image, so the workflow
 token's registry write cannot reach an unlisted job; this is a step towards #8224, whose runtime
 guard on registry write credentials, and stricter rule that only gated jobs hold `packages: write`,
-are still open. A gated job's tag move cannot be skipped or excused, by text these checks read,
-while the job reports success (#9727): its Tag step carries only `name`, `id`, `env`, `run` and
-`timeout-minutes` (so no `if:`, `continue-on-error`, `shell:` or `working-directory:`), its run ends
-with an unindented `exec scripts/ci/image-publish.sh tag ...` line with no control flow before it,
-and has no `||`, `set +e`, `set +o` or `trap`; the job carries no job-level `if:`,
-`continue-on-error` or `defaults:`, and the workflow sets no `defaults:`
-(`tests/test_image_publish.py`, `TagStepCannotBeSkipped`). At run time the release job's artifact
-check refuses an image before the release whose journals have no `tagged` attempt, and
-`attach-bundle-gate-report` refuses a green bundle job whose latest attempt did not end `tagged`.
-The six images before the release have only the first of these: a green re-run of one of them whose
-Tag step did not run, above an earlier attempt that did tag, passes the release check, which then
-names the earlier attempt (whose digest the tags still name).
+are still open. The fifth rule (#9727, `tests/test_image_publish.py`, `TagStepCannotBeSkipped`) is
+that an accidental edit cannot let a gated job report success while its tag move was skipped or
+its failure excused. It is a lexical check of the workflow text:
+
+- the Tag step carries only `name`, `id`, `env`, `run` and `timeout-minutes` (so no `if:`,
+  `continue-on-error`, `shell:` or `working-directory:`), and its `env` sets no `BASH_ENV` or
+  `ENV`;
+- its run ends with an unindented `exec scripts/ci/image-publish.sh tag ...` line, has no control
+  flow before that line, and has no `||`, `set +e`, `set +o` or `trap`;
+- the job carries no job-level `if:`, `continue-on-error` or `defaults:`, and the workflow sets no
+  `defaults:`.
+
+A disguised script still passes it (an unterminated heredoc or quote, a trailing line
+continuation, a function or alias shadowing `exec`), as the limits below say of every check here.
+
+At run time the release job's artifact check refuses an image before the release whose journals
+have no `tagged` attempt, and `attach-bundle-gate-report` refuses a green bundle job whose latest
+downloaded attempt did not end `tagged` (a download that misses the green attempt is a residual:
+the attach bullet on it above). The six images before the release have only the first of these: a
+green re-run of one of them whose Tag step did not run, above an earlier attempt that did tag,
+passes the release check, which then names the earlier attempt (whose digest the tags still name).
 
 The checks read text, so some things are not seen: a push assembled at run time (an `eval`, a
 command read from a file) or inside a remote action; a tag call or retag tool reached through a

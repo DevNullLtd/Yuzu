@@ -4038,9 +4038,13 @@ class AttachBundleReport(unittest.TestCase):
                 if bundle == "success" and upto != "tagged":
                     self.assertIn("docker-publish-agent-bundle succeeded while its latest attempt (2) did not "
                                   "end 'tagged': ", r.stdout)
-                    self.assertIn("stopped while moving the bundle's tag (above), so the tag may name either digest"
-                                  if upto == "tagging" else "no attempt published", r.stdout)
-                    self.assertNotIn("re-run docker-publish-agent-bundle", r.stdout)
+                    self.assertIn("an attempt stopped while moving the bundle's tag (above), so the tag may name "
+                                  "that attempt's image or none" if upto == "tagging" else "no attempt published",
+                                  r.stdout)
+                    # No re-run advice anywhere in the step's log, image-publish.sh's own
+                    # annotation on stderr included (g8-sg-1).
+                    self.assertNotIn("re-run docker-publish-agent-bundle", r.stdout + r.stderr)
+                    self.assertNotIn("Re-run the job", r.stdout + r.stderr)
                 elif upto == "tagging":
                     self.assertIn("re-run docker-publish-agent-bundle so a new attempt completes 'tagged'", r.stdout)
                     self.assertNotIn("did not end 'tagged'", r.stdout)
@@ -4112,9 +4116,10 @@ class AttachBundleReport(unittest.TestCase):
         self.write_report(upto="signed-attested", attempt=4, digest="sha256:" + "a" * 64)
         r = self.run_attach(bundle="success")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("latest attempt (4) did not end 'tagged': an attempt above the published one stopped while "
+        self.assertIn("latest attempt (4) did not end 'tagged': an attempt above attempt 2 stopped while "
                       "moving the bundle's tag (above), so the tag may name either digest", r.stdout)
-        self.assertNotIn("re-run docker-publish-agent-bundle", r.stdout)
+        self.assertNotIn("re-run docker-publish-agent-bundle", r.stdout + r.stderr)
+        self.assertNotIn("Re-run the job", r.stdout + r.stderr)
         names = set(self.assets())
         for n in (2, 3, 4):
             self.assertIn(f"publish-yuzu-agent-bundle-chisel.attempt-{n}.txt", names)
