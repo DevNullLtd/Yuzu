@@ -22621,11 +22621,17 @@ private:
         // The dashboard scope-selector's group list (id + name only). NO per-group
         // member count: that would be an N+1 get_members() over the store on every
         // render (UP-7); the selector needs names, not counts.
-        DexRoutes::GroupListFn dex_group_list_fn = [this]() -> std::vector<DexGroupOption> {
+        // list_groups_checked: nullopt on a degraded read, so the page says the groups could
+        // not be read instead of omitting the selector as if none were defined.
+        DexRoutes::GroupListFn dex_group_list_fn =
+            [this]() -> std::optional<std::vector<DexGroupOption>> {
             std::vector<DexGroupOption> out;
             if (!mgmt_group_store_)
                 return out;
-            for (const auto& g : mgmt_group_store_->list_groups())
+            const auto groups = mgmt_group_store_->list_groups_checked();
+            if (!groups)
+                return std::nullopt;
+            for (const auto& g : *groups)
                 out.push_back({g.id, g.name});
             return out;
         };
@@ -24319,18 +24325,26 @@ private:
         preflight_routes_ = std::make_unique<PreflightRoutes>();
         preflight_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, devices_fn,
-            [this]() -> std::vector<std::pair<std::string, std::string>> {
+            [this]() -> std::optional<std::vector<std::pair<std::string, std::string>>> {
                 std::vector<std::pair<std::string, std::string>> out;
-                if (mgmt_group_store_)
-                    for (const auto& g : mgmt_group_store_->list_groups())
-                        out.emplace_back(g.id, g.name);
+                if (!mgmt_group_store_)
+                    return out;
+                const auto groups = mgmt_group_store_->list_groups_checked();
+                if (!groups)
+                    return std::nullopt;
+                for (const auto& g : *groups)
+                    out.emplace_back(g.id, g.name);
                 return out;
             },
-            [this](const std::string& group_id) -> std::vector<std::string> {
+            [this](const std::string& group_id) -> std::optional<std::vector<std::string>> {
                 std::vector<std::string> out;
-                if (mgmt_group_store_)
-                    for (const auto& m : mgmt_group_store_->get_members(group_id))
-                        out.push_back(m.agent_id);
+                if (!mgmt_group_store_)
+                    return out;
+                const auto members = mgmt_group_store_->get_members_checked(group_id);
+                if (!members)
+                    return std::nullopt; // a degraded read is not an empty cohort
+                for (const auto& m : *members)
+                    out.push_back(m.agent_id);
                 return out;
             },
             // 6-param dispatch: execution_id carried so re-dispatched checks union
@@ -24360,11 +24374,15 @@ private:
         verify_routes_ = std::make_unique<VerifyRoutes>();
         verify_routes_->register_routes(
             *web_server_, auth_fn, perm_fn,
-            [this]() -> std::vector<std::pair<std::string, std::string>> {
+            [this]() -> std::optional<std::vector<std::pair<std::string, std::string>>> {
                 std::vector<std::pair<std::string, std::string>> out;
-                if (mgmt_group_store_)
-                    for (const auto& g : mgmt_group_store_->list_groups())
-                        out.emplace_back(g.id, g.name);
+                if (!mgmt_group_store_)
+                    return out;
+                const auto groups = mgmt_group_store_->list_groups_checked();
+                if (!groups)
+                    return std::nullopt;
+                for (const auto& g : *groups)
+                    out.emplace_back(g.id, g.name);
                 return out;
             },
             audit_fn, verify_api);
