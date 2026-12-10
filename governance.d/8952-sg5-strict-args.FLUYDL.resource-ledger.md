@@ -1,7 +1,8 @@
 # Resource Ledger: PR-SG-5 strict inputs (management groups, Guardian rules, MCP arguments)
 
-Range reviewed: `62d8ca8915..HEAD` (this file's rows cover every commit of the branch, including the fix rounds `4720f34bec`, `6788a394d9` and the governance round 2 fixes listed in the last section) on `fix/sg5-strict-management-group-and-guardian-args` (14 build commits plus
-five governance fix-round commits, 19 in all, the last being the dashboard edit-name carve-out, a one-line comparison). Companion to the `8952-sg5-strict-args.FLUYDL.jsonl` fragment.
+Range reviewed: `62d8ca8915..HEAD` (this file's rows cover every commit of the branch, including the fix rounds `4720f34bec`, `6788a394d9` and the governance round 2 fixes listed in the last section) on `fix/sg5-strict-management-group-and-guardian-args` (the build commits and the
+governance fix-round commits; the sections below are the per-commit record, and the last sections cover the commits
+made after scoped governance round 2). Companion to the `8952-sg5-strict-args.FLUYDL.jsonl` fragment.
 
 Resource Ledger: complete
 
@@ -132,3 +133,44 @@ with `(void)detail::emit_behavioral_audit(...)`, which holds nothing across the 
 response header on the handler's own `res` only on failure. No fd, thread, callback, allocation
 owner or cleanup path is added or changed. The OpenAPI edit is string text only; its literal
 segment stays under the MSVC literal cap.
+
+## Merge adaptation `8b560aa714` and `43fbc4e628`: MCP update read, Settings fragment
+
+No fd, HANDLE, SOCKET, `FILE*`, SQLite object, OpenSSL object, BCrypt handle, allocated C string, mapped library,
+temp path, subprocess, thread, detached work, raw cast or manual cleanup is added or changed.
+
+| Item | Kind | Ownership and lifetime |
+|---|---|---|
+| `existing` result of `get_group_checked` in `update_management_group` (`mcp_server.cpp`) | local `std::expected<std::optional<ManagementGroup>, std::string>` | owned value, moved into the handler's existing locals; the borrowed `const ManagementGroup&` bindings after it do not outlive it |
+| `render_management_groups_fragment` list and counts (`settings_routes.cpp`) | local `std::optional` containers | owned values, consumed before return |
+| two degrade tests (`test_mcp_server.cpp`, `test_settings_routes_management_groups.cpp`) holding every pool lease | Catch2 cases | the leases are the existing `hold_all_leases` RAII holder, released at scope end before the pool is destroyed; the test database is the per-case template database |
+| the dex perf-live test adaptation (`8b560aa714`) | test text | no object |
+
+## Group-read hardening `1a7e9b6248`
+
+No new resource of the listed kinds. Every C++ owner added is a value type or an existing RAII owner.
+
+| Item | Kind | Ownership and lifetime |
+|---|---|---|
+| `list_groups_checked()` / `count_members_by_group_checked()` results in the REST list, MCP list, Settings fragment and `render_scope_list` | local `std::optional` containers | owned values, consumed before return |
+| `mgmt_write_failed` lambda in `rest_api_v1.cpp` (moved above the list route) | lambda capturing `this` by reference as before | lives for the registration call; unchanged capture set plus the one reference the list route now takes |
+| two boot root probes (`server.cpp`) | `get_group_checked` result | owned local, consumed in the same statement block |
+| four new tests (REST, MCP, dashboard scope list, Settings counts) | Catch2 cases dropping a table through a second connection or holding every lease | the second connection and the lease holder are existing RAII owners released at scope end |
+
+## Picker refactor `a1cd2f68e4`
+
+No new resource of the listed kinds.
+
+| Item | Kind | Ownership and lifetime |
+|---|---|---|
+| `GroupListFn`, `GroupsFn`, `GroupMembersFn` now return `std::optional<std::vector<...>>` (`dex_routes.hpp`, `preflight_routes.hpp`, `verify_routes.hpp`) | `std::function` aliases | the optional is returned by value; the four lambdas in `server.cpp` capture the same borrowed store reference as before |
+| `resolve_targets` returns `std::optional<std::vector<DeviceRow>>` | owned value | consumed by the run handler before it dispatches |
+| new `groups_unreadable` flags | `bool` | no object |
+| tests (`test_preflight_routes.cpp`, `test_verify_routes.cpp`, two DEX UI tests) | Catch2 cases | per-case database and harness; a `bool` toggle on the harness, reset with it |
+
+## Baseline refusal rows and docs `2e0e7fbcba` (and the follow-up rename)
+
+No new resource. Eight bare `audit_fn_(...)` statements in `guardian_routes.cpp` become
+`(void)detail::emit_behavioral_audit(...)`, which holds nothing across the call and sets one response header on the
+handler's own `res` on failure. The local in `delete_baseline_action` is renamed `outcome_detail` (a value
+`std::string`). The rest is comments, test titles, documentation and a changelog fragment.

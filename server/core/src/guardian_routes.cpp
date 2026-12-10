@@ -1915,14 +1915,14 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
     // stays "success", but the detail and toast say the fleet was not re-converged.
     const bool degraded = was_deployed && pushed == -2;
     const bool not_pushed = was_deployed && pushed == -1;
-    const std::string detail =
+    const std::string outcome_detail =
         nm + (!was_deployed ? " (draft)"
               : degraded    ? " (was deployed; a store read degraded - fan-out deferred to reconcile)"
               : not_pushed  ? " (was deployed; push not wired or failed; fleet not re-converged)"
                             : " (was deployed; reconciled agents=" + std::to_string(pushed) + ")");
     (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                         degraded ? "degraded" : "success", "GuaranteedState",
-                                        baseline_id, detail);
+                                        baseline_id, outcome_detail);
 
     // Close the modal (its subject is gone) and refresh both lists out-of-band.
     // No main-target content → htmx clears #guardian-modal-content; guardianModalClose
