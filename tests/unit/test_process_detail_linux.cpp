@@ -444,6 +444,15 @@ TEST_CASE("list: a failed enumeration is not listed and has no rows", "[process_
     CHECK(list.rows.empty());
 }
 
+TEST_CASE("list: an enumeration with no pid is not a listing", "[process_detail][agent]") {
+    const auto list = yuzu::shared::assemble_posix_list(
+        PidEnumeration{},
+        [](std::uint32_t, ProcessDetail&, ProcAccessTally&) { return RowOutcome::row; });
+    CHECK_FALSE(list.listed);
+    CHECK(list.list_error == EIO);
+    CHECK(list.rows.empty());
+}
+
 TEST_CASE("list: the row cap is listed and truncated; outcomes are kept or counted",
           "[process_detail][agent]") {
     const PidEnumeration pids{.pids = {1, 2, 3}, .more = true};

@@ -33,8 +33,9 @@
  * drops the row, anything else keeps it with that cause in every field. Only two readable start
  * times are compared, and a different one drops the row.
  *
- * `listed` is true only when the OS enumeration ran to its end or stopped at the row cap; otherwise
- * `list_error` says why and there are NO rows. `truncated` is set only by the row cap.
+ * `listed` is true only when the OS enumeration ran to its end or stopped at the row cap, and it held
+ * at least one pid (a real listing holds the caller); otherwise `list_error` says why and there are
+ * NO rows. `truncated` is set only by the row cap.
  *
  * A /proc mounted with hidepid and no CAP_SYS_PTRACE gives a shorter list with nothing refused
  * (proc_access.hpp): that cannot be flagged.
@@ -177,14 +178,15 @@ inline RowOutcome settle_unidentified(std::uint32_t pid, FieldCause cause, Proce
     return RowOutcome::row;
 }
 
-/// The list over an enumeration: `row_of` fills one row per pid. A failed enumeration answers not
-/// listed with NO rows, whatever pids it returned first.
+/// The list over an enumeration: `row_of` fills one row per pid. A failed enumeration, or one that
+/// holds no pid, answers not listed with NO rows, whatever pids it returned first.
 inline ProcessDetailList assemble_posix_list(
     const PidEnumeration& pids,
     const std::function<RowOutcome(std::uint32_t, ProcessDetail&, ProcAccessTally&)>& row_of) {
     ProcessDetailList out;
-    if (pids.error != 0) {
-        out.list_error = pids.error;
+    // A real listing always holds the caller: an enumeration with no pid is not a listing.
+    if (pids.error != 0 || pids.pids.empty()) {
+        out.list_error = pids.error != 0 ? pids.error : EIO;
         return out;
     }
     out.listed = true;
