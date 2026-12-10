@@ -1,0 +1,312 @@
+#pragma once
+
+/// @file filesystem_reserved_walk_cache.hpp
+/// #8731: what one `search_dir` / `find_by_hash` walk may REUSE across its reserved-path decisions,
+/// and what it must re-check on every one. POSIX only: on Windows `lookup` and `link_index` answer
+/// "not usable" and the plugin runs the full per-entry decision (the pre-#8731 behaviour).
+///
+/// The reserved-path decision (filesystem_plugin.cpp `path_is_reserved_unguarded`) re-resolves every
+/// reserved path at each call, so a symlink planted at a reserved name, or a reserved file created,
+/// after the walk began is still seen. That is a security property and it stays. What this header
+/// removes is the REPEATED WORK when nothing has changed:
+///
+///  - `lookup` keeps the resolved reserved set and the (dev, ino) of each reserved object, and
+///    re-validates it per call with one FINGERPRINT per configured reserved path: the object the path
+///    names now (lstat follows every ancestor link, so a redirected ancestor changes it), a symlink's
+///    target text, or, for an absent path, the deepest existing ancestor's fingerprint. Any
+///    difference, and any fingerprint that cannot be read, drops the entry and the caller re-resolves
+///    in full.
+///  - `link_index` is the hard-link scan's result (the (dev, ino) of every regular file under the
+///    reserved directories) built once and reused while every directory it listed keeps its
+///    (dev, ino, mtime, ctime). A directory changed within `kRacyWindow` of the scan is never trusted
+///    (the timestamp could not yet tell a later change from none), so the index is rebuilt.
+///
+/// FAIL CLOSED: every doubt (an unreadable fingerprint, a stat error other than "no such file", an
+/// over-cap scan) answers "not usable", and the caller falls back to the full decision, which refuses
+/// on the same inputs. Nothing here decides a refusal on its own except an over-cap or unreadable scan,
+/// which refuses exactly as the inline scan does. Confinement stays best effort against a writer who
+/// controls a parent directory.
+
+#include "filesystem_reserved_paths.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <filesystem>
+#include <system_error>
+#endif
+
+namespace yuzu::filesystem::reserved {
+
+struct ObjId {
+    std::uint64_t dev = 0;
+    std::uint64_t ino = 0;
+    friend bool operator==(const ObjId&, const ObjId&) = default;
+    friend bool operator<(const ObjId& a, const ObjId& b) {
+        return a.dev != b.dev ? a.dev < b.dev : a.ino < b.ino;
+    }
+};
+
+/// How a stat of one path ended. `Error` is anything but "no such file" (EACCES, ELOOP, EIO, ...).
+enum class StatKind { Present, Absent, Error };
+
+struct StatResult {
+    StatKind kind = StatKind::Error;
+    ObjId id{};
+};
+
+/// Cap shared with the inline scan in filesystem_plugin.cpp.
+inline constexpr std::size_t kMaxLinkScanEntries = 20000;
+/// A directory changed this recently at scan time cannot be trusted by its timestamps.
+inline constexpr std::chrono::seconds kRacyWindow{2};
+
+/// The reserved set resolved once, plus the identity of each reserved object.
+struct ResolvedReserved {
+    bool refused = false; ///< the resolver could not resolve the set: every decision refuses
+    Set resolved;         ///< the original entries plus every distinct resolved spelling
+    std::vector<std::optional<ObjId>> file_ids; ///< parallel to resolved.files (nullopt: absent)
+    std::vector<std::optional<ObjId>> dir_ids;  ///< parallel to resolved.dirs (nullopt: absent)
+};
+
+/// The result of the hard-link scan: refuse, or the set of regular-file identities.
+struct LinkIndex {
+    bool refuse = false; ///< an unreadable entry, any error but "no such file", or over the cap
+    std::vector<ObjId> ids; ///< sorted
+    [[nodiscard]] bool contains(const ObjId& id) const {
+        return std::binary_search(ids.begin(), ids.end(), id);
+    }
+};
+
+#ifdef _WIN32
+
+class WalkCache {
+public:
+    template <class Resolver> const ResolvedReserved* lookup(const Set&, Resolver&&) { return nullptr; }
+    template <class Lister> const LinkIndex* link_index(const ResolvedReserved&, Lister&&) { return nullptr; }
+    [[nodiscard]] std::size_t resolves() const noexcept { return 0; }
+    [[nodiscard]] std::size_t scans() const noexcept { return 0; }
+};
+
+#else
+
+[[nodiscard]] inline StatResult stat_id(const std::filesystem::path& p) {
+    struct stat st{};
+    if (::stat(p.c_str(), &st) == 0)
+        return {StatKind::Present, {static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino)}};
+    return {(errno == ENOENT || errno == ENOTDIR) ? StatKind::Absent : StatKind::Error, {}};
+}
+
+/// "" = cannot be fingerprinted (the caller must not cache). Bounded: a path deeper than the cap
+/// yields "".
+[[nodiscard]] inline std::string fingerprint(const std::filesystem::path& p, int up = 0) {
+    if (up > 64)
+        return {};
+    struct stat st{};
+    if (::lstat(p.c_str(), &st) == 0) {
+        std::string out = "A" + std::to_string(up) + ":";
+        if (S_ISLNK(st.st_mode)) {
+            std::error_code ec;
+            const auto target = std::filesystem::read_symlink(p, ec);
+            if (ec)
+                return {};
+            const StatResult followed = stat_id(p);
+            if (followed.kind == StatKind::Error)
+                return {};
+            out += "L:" + target.string() + ":";
+            if (followed.kind == StatKind::Present)
+                out += std::to_string(followed.id.dev) + "/" + std::to_string(followed.id.ino);
+            else
+                out += "dangling";
+        } else {
+            out += "O:" + std::to_string(st.st_dev) + "/" + std::to_string(st.st_ino);
+        }
+        return out;
+    }
+    if (errno != ENOENT && errno != ENOTDIR)
+        return {};
+    const auto parent = p.parent_path();
+    if (parent.empty() || parent == p)
+        return {};
+    return fingerprint(parent, up + 1);
+}
+
+/// One directory the scan listed, with what its timestamps said.
+struct DirStamp {
+    std::string path;
+    ObjId id{};
+    std::int64_t mtime_ns = 0;
+    std::int64_t ctime_ns = 0;
+};
+
+[[nodiscard]] inline std::optional<DirStamp> dir_stamp(const std::filesystem::path& p) {
+    struct stat st{};
+    if (::lstat(p.c_str(), &st) != 0)
+        return std::nullopt;
+    DirStamp d;
+    d.path = p.string();
+    d.id = {static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino)};
+#if defined(__APPLE__)
+    d.mtime_ns = static_cast<std::int64_t>(st.st_mtimespec.tv_sec) * 1000000000 + st.st_mtimespec.tv_nsec;
+    d.ctime_ns = static_cast<std::int64_t>(st.st_ctimespec.tv_sec) * 1000000000 + st.st_ctimespec.tv_nsec;
+#else
+    d.mtime_ns = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+    d.ctime_ns = static_cast<std::int64_t>(st.st_ctim.tv_sec) * 1000000000 + st.st_ctim.tv_nsec;
+#endif
+    return d;
+}
+
+class WalkCache {
+public:
+    /// `racy_window` is a parameter so a test can use a short one; production uses kRacyWindow.
+    explicit WalkCache(std::chrono::nanoseconds racy_window = kRacyWindow) : racy_(racy_window) {}
+
+    /// `original` is the configured reserved set (not yet resolved). `resolve` takes a copy of its
+    /// entries, appends each one's resolved spelling and returns false when any cannot be resolved
+    /// (the decision then refuses). Returns nullptr when the entry cannot be cached or trusted: the
+    /// caller runs the full decision. Otherwise the returned entry is valid for this one call.
+    template <class Resolver>
+    const ResolvedReserved* lookup(const Set& original, Resolver&& resolve) {
+        std::vector<std::string> prints;
+        prints.reserve(original.files.size() + original.dirs.size());
+        for (const auto* list : {&original.files, &original.dirs}) {
+            for (const auto& s : *list) {
+                std::string fp = fingerprint(std::filesystem::path{s});
+                if (fp.empty()) {
+                    entry_.reset();
+                    return nullptr;
+                }
+                prints.push_back(std::move(fp));
+            }
+        }
+        if (entry_ && entry_->original.files == original.files &&
+            entry_->original.dirs == original.dirs && entry_->prints == prints)
+            return &entry_->value;
+        entry_.reset();
+        index_.reset();
+        Entry e;
+        e.original = original;
+        e.prints = std::move(prints);
+        e.value.resolved = original;
+        ++resolves_;
+        if (!resolve(e.value.resolved.files) || !resolve(e.value.resolved.dirs)) {
+            e.value.refused = true;
+        } else {
+            for (const auto& f : e.value.resolved.files) {
+                const StatResult r = stat_id(std::filesystem::path{f});
+                if (r.kind == StatKind::Error)
+                    return nullptr; // a reserved object that cannot be stat'ed: the full decision's rules
+                e.value.file_ids.push_back(r.kind == StatKind::Present ? std::optional<ObjId>{r.id}
+                                                                       : std::nullopt);
+            }
+            for (const auto& d : e.value.resolved.dirs) {
+                const StatResult r = stat_id(std::filesystem::path{d});
+                if (r.kind == StatKind::Error)
+                    return nullptr;
+                e.value.dir_ids.push_back(r.kind == StatKind::Present ? std::optional<ObjId>{r.id}
+                                                                      : std::nullopt);
+            }
+        }
+        entry_ = std::move(e);
+        return &entry_->value;
+    }
+
+    /// The hard-link scan for `r`'s directories, reused while every directory it listed is
+    /// unchanged. `list` is `bool(const std::filesystem::path& dir, std::vector<ObjId>& out,
+    /// std::vector<DirStamp>& stamps, std::size_t& entries)` and returns false for "refuse" (any
+    /// unreadable entry, any error but "no such file"); `entries` counts EVERY entry it visited, files
+    /// and directories alike, and the total over all directories above `kMaxLinkScanEntries` refuses.
+    template <class Lister>
+    const LinkIndex* link_index(const ResolvedReserved& r, Lister&& list) {
+        if (index_ && index_valid()) {
+            return &index_->value;
+        }
+        index_.reset();
+        IndexEntry ie;
+        const auto started = std::chrono::system_clock::now();
+        std::size_t seen = 0;
+        for (const auto& d : r.resolved.dirs) {
+            const std::filesystem::path dp{d};
+            std::error_code ec;
+            const bool exists = std::filesystem::exists(dp, ec);
+            if (ec) {
+                ie.value.refuse = true;
+                break;
+            }
+            if (!exists)
+                continue;
+            std::vector<ObjId> ids;
+            std::vector<DirStamp> stamps;
+            std::size_t entries = 0;
+            if (!list(dp, ids, stamps, entries)) {
+                ie.value.refuse = true;
+                break;
+            }
+            seen += entries;
+            if (seen > kMaxLinkScanEntries) {
+                ie.value.refuse = true;
+                break;
+            }
+            ie.value.ids.insert(ie.value.ids.end(), ids.begin(), ids.end());
+            ie.stamps.insert(ie.stamps.end(), stamps.begin(), stamps.end());
+        }
+        std::sort(ie.value.ids.begin(), ie.value.ids.end());
+        ++scans_;
+        // A directory touched within the racy window of the scan start cannot be trusted later.
+        const auto cutoff = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                started.time_since_epoch()) -
+                            racy_;
+        ie.cacheable = !ie.value.refuse;
+        for (const auto& s : ie.stamps)
+            if (std::chrono::nanoseconds{s.mtime_ns} >= cutoff || std::chrono::nanoseconds{s.ctime_ns} >= cutoff)
+                ie.cacheable = false;
+        index_ = std::move(ie);
+        return &index_->value;
+    }
+
+    [[nodiscard]] std::size_t resolves() const noexcept { return resolves_; }
+    [[nodiscard]] std::size_t scans() const noexcept { return scans_; }
+
+private:
+    struct Entry {
+        Set original;
+        std::vector<std::string> prints;
+        ResolvedReserved value;
+    };
+    struct IndexEntry {
+        LinkIndex value;
+        std::vector<DirStamp> stamps;
+        bool cacheable = false;
+    };
+
+    [[nodiscard]] bool index_valid() const {
+        if (!index_->cacheable)
+            return false;
+        for (const auto& s : index_->stamps) {
+            const auto now = dir_stamp(std::filesystem::path{s.path});
+            if (!now || !(now->id == s.id) || now->mtime_ns != s.mtime_ns || now->ctime_ns != s.ctime_ns)
+                return false;
+        }
+        return true;
+    }
+
+    std::chrono::nanoseconds racy_;
+    std::optional<Entry> entry_;
+    std::optional<IndexEntry> index_;
+    std::size_t resolves_ = 0;
+    std::size_t scans_ = 0;
+};
+
+#endif
+
+} // namespace yuzu::filesystem::reserved

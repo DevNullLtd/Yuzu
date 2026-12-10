@@ -43,6 +43,7 @@
 #include "filesystem_find_by_hash.hpp"
 #include <agent_reserved_path_keys.hpp>
 #include "filesystem_reserved_paths.hpp" // WP06 F55: refuse the agent's own secrets
+#include "filesystem_reserved_walk_cache.hpp" // #8731: per-walk reuse of the reserved decision
 #include "filesystem_stdio_identity.hpp"  // POSIX: the agent's own stdout/stderr when a regular file
 #include "filesystem_posix_names.hpp"
 #include "filesystem_search_dir.hpp"
@@ -248,6 +249,176 @@ Ident identity_of(const fs::path& a, const fs::path& b) {
     return same ? Ident::Same : Ident::Different;
 }
 
+// Re-resolve one list of reserved paths in place (the original entries stay; each distinct resolved
+// spelling is appended). Shared by the per-call decision and by the per-walk cache (#8731).
+// Returns false when a link chain does not resolve within the hop cap: the decision then
+// REFUSES (an unresolved link is a reserved name that may lead anywhere).
+bool refresh_reserved_list(std::vector<std::string>& v) {
+    const auto n = v.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        // weakly_canonical does not follow a DANGLING link at the leaf (the link's target
+        // does not exist, so it treats the name as a plain missing one): follow it by hand,
+        // bounded, so a link planted at a not-yet-existing reserved name reaches its target.
+        fs::path cur = path_from_bytes(v[i]);
+        bool ok = true;
+        bool resolved = false;
+        for (int hop = 0; hop < kMaxLinkHops && ok; ++hop) {
+            std::error_code rec;
+            cur = fs::weakly_canonical(cur, rec);
+            // FAIL CLOSED: only a failure that says the reserved entry cannot be reached by THIS
+            // process (absent, or an unsearchable parent) skips it. Any other error, the
+            // kernel's hop cap and MSVC's ERROR_CANT_RESOLVE_FILENAME (1921, a link chain past
+            // the reparse limit, which has no errc mapping) included, is an unresolvable link
+            // chain and REFUSES.
+            if (rec) {
+                if (absent_error(rec) || rec == std::errc::permission_denied ||
+                    rec == std::errc::operation_not_permitted) {
+                    ok = false;
+                    break;
+                }
+                return false;
+            }
+            const auto st = fs::symlink_status(cur, rec);
+            if (rec && !absent_error(rec))
+                return false;
+            if (rec || !fs::is_symlink(st)) {
+                resolved = true;
+                break;
+            }
+            auto t = fs::read_symlink(cur, rec);
+            if (rec) {
+                if (absent_error(rec) || rec == std::errc::permission_denied ||
+                    rec == std::errc::operation_not_permitted) {
+                    ok = false;
+                    break;
+                }
+                return false;
+            }
+            cur = t.is_relative() ? cur.parent_path() / t : t;
+        }
+        if (ok && !resolved)
+            return false; // the cap was hit on a link: do not push an unresolved path
+        if (ok) {
+            auto cstr = path_bytes(cur);
+            if (cstr != v[i])
+                v.push_back(std::move(cstr));
+        }
+    }
+    return true;
+}
+
+#ifndef _WIN32
+// #8731: the lister the per-walk hard-link index is built with. It mirrors the inline scan in
+// path_is_reserved_unguarded: no skip_permission_denied, and every error other than "no such file"
+// refuses (returns false). It also records a stamp for every directory it lists.
+bool list_reserved_dir(const fs::path& dir, std::vector<yuzu::filesystem::reserved::ObjId>& ids,
+                       std::vector<yuzu::filesystem::reserved::DirStamp>& stamps, std::size_t& entries) {
+    namespace rsv = yuzu::filesystem::reserved;
+    if (auto st = rsv::dir_stamp(dir))
+        stamps.push_back(std::move(*st));
+    else
+        return false;
+    std::error_code e4;
+    fs::recursive_directory_iterator it{dir, fs::directory_options::none, e4};
+    if (e4)
+        return false;
+    const fs::recursive_directory_iterator end{};
+    while (it != end) {
+        if (++entries > rsv::kMaxLinkScanEntries)
+            return false;
+        std::error_code e5;
+        if (it->is_directory(e5) && !it->is_symlink(e5)) {
+            if (auto st = rsv::dir_stamp(it->path()))
+                stamps.push_back(std::move(*st));
+            else
+                return false;
+        }
+        e5.clear();
+        const bool reg = it->is_regular_file(e5);
+        if (e5 && !absent_error(e5))
+            return false;
+        if (reg && !e5) {
+            const auto r = rsv::stat_id(it->path());
+            if (r.kind == rsv::StatKind::Error)
+                return false;
+            if (r.kind == rsv::StatKind::Present)
+                ids.push_back(r.id);
+        }
+        it.increment(e4);
+        if (e4)
+            return false;
+    }
+    return true;
+}
+
+// The decision against the reserved set, using the per-walk cache. nullopt = the cache cannot answer
+// (a fingerprint or an identity could not be read, or the set is empty): the caller runs the full
+// decision below, which refuses on the same inputs. Same outcome as the full decision whenever it
+// answers; the parts it skips are re-resolution of unchanged reserved paths, the per-reserved-object
+// identity stats and the per-candidate rescan of the reserved trees.
+std::optional<bool> decide_cached(yuzu::filesystem::reserved::WalkCache& wc, const fs::path& canon,
+                                  const std::string& cs, const yuzu::filesystem::reserved::Set& original) {
+    namespace rsv = yuzu::filesystem::reserved;
+    const rsv::ResolvedReserved* r = wc.lookup(original, [](std::vector<std::string>& v) { return refresh_reserved_list(v); });
+    if (!r)
+        return std::nullopt;
+    if (r->refused)
+        return true;
+    if (r->resolved.empty())
+        return std::nullopt;
+    if (rsv::is_agent_reserved_path(r->resolved, cs))
+        return true;
+
+    bool may_be_hard_link = false;
+    {
+        std::error_code e3;
+        const bool regular = fs::is_regular_file(canon, e3);
+        if (e3 && !absent_error(e3))
+            return true;
+        if (regular) {
+            const auto links = fs::hard_link_count(canon, e3);
+            may_be_hard_link = e3 || links > 1;
+        }
+    }
+    // The candidate's own identity. A stat failure other than "no such file" refuses (CandidateUnknown).
+    const rsv::StatResult cand = rsv::stat_id(canon);
+    if (cand.kind == rsv::StatKind::Error)
+        return true;
+    if (cand.kind == rsv::StatKind::Present) {
+        for (const auto& id : r->file_ids)
+            if (id && *id == cand.id)
+                return true;
+    }
+    if (may_be_hard_link) {
+        const rsv::LinkIndex* idx = wc.link_index(*r, list_reserved_dir);
+        if (!idx)
+            return std::nullopt;
+        if (idx->refuse)
+            return true;
+        if (cand.kind == rsv::StatKind::Present && idx->contains(cand.id))
+            return true;
+    }
+    for (fs::path a = canon; !a.empty(); a = a.parent_path()) {
+        const rsv::StatResult ar = rsv::stat_id(a);
+        if (ar.kind == rsv::StatKind::Error)
+            return true;
+        if (ar.kind == rsv::StatKind::Present) {
+            for (const auto& id : r->dir_ids)
+                if (id && *id == ar.id)
+                    return true;
+        }
+        if (a == a.parent_path())
+            break;
+    }
+    return false;
+}
+#else
+std::optional<bool> decide_cached(yuzu::filesystem::reserved::WalkCache&, const fs::path&,
+                                  const std::string&, const yuzu::filesystem::reserved::Set&) {
+    return std::nullopt;
+}
+#endif
+
 // Decide by IDENTITY, not spelling (a hard link, a bind mount, `..`, a case or Unicode alias all
 // name the same object under a different string). `p` need not exist. Any error resolving the
 // CANDIDATE refuses (fail closed). Best effort against a writer who controls a parent directory.
@@ -255,7 +426,7 @@ Ident identity_of(const fs::path& a, const fs::path& b) {
 // A reserved path that does not exist yet is compared by STRING (its canonical spelling), not by
 // identity: there is no object to compare. It is re-canonicalised at every decision so a symlink
 // planted at it after the snapshot is followed.
-bool path_is_reserved_unguarded(const fs::path& p) {
+bool path_is_reserved_unguarded(const fs::path& p, yuzu::filesystem::reserved::WalkCache* wc = nullptr) {
     // path_bytes (UTF-8), never p.string(): on MSVC string() throws for a name the active code page
     // cannot hold, and the guard turns a throw into a refusal, so such a name would be refused as if it
     // were reserved.
@@ -298,67 +469,16 @@ bool path_is_reserved_unguarded(const fs::path& p) {
         std::lock_guard lk(g_reserved_mu);
         snapshot = g_reserved_set();
     }
+    // #8731: inside a walk, answer from the per-walk cache when it can; it falls through to the full
+    // decision below on any doubt.
+    if (wc) {
+        if (const auto cached = decide_cached(*wc, canon, cs, snapshot))
+            return *cached;
+    }
     // Re-canonicalise every reserved path NOW: a symlink created after the snapshot at a reserved
     // name that did not exist then would otherwise hide the real target.
-    {
-        // Returns false when a link chain does not resolve within the hop cap: the decision then
-        // REFUSES (an unresolved link is a reserved name that may lead anywhere).
-        auto refresh = [](std::vector<std::string>& v) -> bool {
-            const auto n = v.size();
-            for (std::size_t i = 0; i < n; ++i) {
-                // weakly_canonical does not follow a DANGLING link at the leaf (the link's target
-                // does not exist, so it treats the name as a plain missing one): follow it by hand,
-                // bounded, so a link planted at a not-yet-existing reserved name reaches its target.
-                fs::path cur = path_from_bytes(v[i]);
-                bool ok = true;
-                bool resolved = false;
-                for (int hop = 0; hop < kMaxLinkHops && ok; ++hop) {
-                    std::error_code rec;
-                    cur = fs::weakly_canonical(cur, rec);
-                    // FAIL CLOSED: only a failure that says the reserved entry cannot be reached by THIS
-                    // process (absent, or an unsearchable parent) skips it. Any other error, the
-                    // kernel's hop cap and MSVC's ERROR_CANT_RESOLVE_FILENAME (1921, a link chain past
-                    // the reparse limit, which has no errc mapping) included, is an unresolvable link
-                    // chain and REFUSES.
-                    if (rec) {
-                        if (absent_error(rec) || rec == std::errc::permission_denied ||
-                            rec == std::errc::operation_not_permitted) {
-                            ok = false;
-                            break;
-                        }
-                        return false;
-                    }
-                    const auto st = fs::symlink_status(cur, rec);
-                    if (rec && !absent_error(rec))
-                        return false;
-                    if (rec || !fs::is_symlink(st)) {
-                        resolved = true;
-                        break;
-                    }
-                    auto t = fs::read_symlink(cur, rec);
-                    if (rec) {
-                        if (absent_error(rec) || rec == std::errc::permission_denied ||
-                            rec == std::errc::operation_not_permitted) {
-                            ok = false;
-                            break;
-                        }
-                        return false;
-                    }
-                    cur = t.is_relative() ? cur.parent_path() / t : t;
-                }
-                if (ok && !resolved)
-                    return false; // the cap was hit on a link: do not push an unresolved path
-                if (ok) {
-                    auto cstr = path_bytes(cur);
-                    if (cstr != v[i])
-                        v.push_back(std::move(cstr));
-                }
-            }
-            return true;
-        };
-        if (!refresh(snapshot.files) || !refresh(snapshot.dirs))
-            return true;
-    }
+    if (!refresh_reserved_list(snapshot.files) || !refresh_reserved_list(snapshot.dirs))
+        return true;
     if (yuzu::filesystem::reserved::is_agent_reserved_path(snapshot, cs))
         return true;
 
@@ -437,9 +557,9 @@ bool path_is_reserved_unguarded(const fs::path& p) {
 }
 
 // Any exception (an unrepresentable name, bad_alloc) REFUSES.
-bool path_is_reserved(const fs::path& p) {
+bool path_is_reserved(const fs::path& p, yuzu::filesystem::reserved::WalkCache* wc = nullptr) {
     try {
-        return path_is_reserved_unguarded(p);
+        return path_is_reserved_unguarded(p, wc);
     } catch (...) {
         return true;
     }
@@ -2261,8 +2381,9 @@ private:
         // through env.cancelled and the shell ends the run with the regex-too-complex error row
         // (return code 1, no trailer and no count).
         bool regex_gave_up = false;
+        yuzu::filesystem::reserved::WalkCache reserved_walk; // #8731: one per walk
         fbh::WalkEnv env;
-        env.is_refused = [](const fs::path& p) { return path_is_reserved(p); }; // WP06 F55
+        env.is_refused = [&reserved_walk](const fs::path& p) { return path_is_reserved(p, &reserved_walk); }; // WP06 F55, #8731
         env.cancelled = [&regex_gave_up] {
             return regex_gave_up || yuzu::agent::subprocess_cancel_requested();
         };
@@ -2994,8 +3115,9 @@ private:
         std::transform(target.begin(), target.end(), target.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
+        yuzu::filesystem::reserved::WalkCache reserved_walk; // #8731: one per walk
         fbh::WalkEnv env;
-        env.is_refused = [](const fs::path& p) { return path_is_reserved(p); }; // WP06 F55
+        env.is_refused = [&reserved_walk](const fs::path& p) { return path_is_reserved(p, &reserved_walk); }; // WP06 F55, #8731
         env.cancelled = [] {
             return yuzu::agent::subprocess_cancel_requested();
         };

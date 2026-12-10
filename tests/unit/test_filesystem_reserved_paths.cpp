@@ -1020,3 +1020,45 @@ TEST_CASE("filesystem plugin: a 70-link chain at a reserved name refuses every r
     handle->descriptor()->shutdown(ctx.get());
 }
 #endif
+
+// #8731: a walk reuses its reserved-set resolution and hard-link scan across entries. The cache must
+// not change WHAT is refused: many ordinary multi-link files are still reported, and the one hard
+// link to a reserved file is still left out, whatever order the walk meets them in.
+TEST_CASE("filesystem plugin: search_dir with many multi-link files still refuses the reserved hard link (#8731)",
+          "[agent][filesystem_plugin][reserved][hardlink]") {
+    auto handle = load_fs_plugin();
+    REQUIRE(handle);
+    yuzu::test::TempDir root{"yuzu_test_fs_reserved_walk_"};
+    std::error_code ec;
+    const auto data_dir = root.path / "data";
+    const auto open_dir = root.path / "open";
+    fs::create_directories(data_dir / "inner", ec);
+    fs::create_directories(open_dir, ec);
+    const auto key = data_dir / "inner" / "agent-client.key";
+    { std::ofstream(key) << "SECRET-SENTINEL"; }
+    // Reserved-tree filler, so the scan the old shape repeated per candidate is not trivial.
+    for (int i = 0; i < 60; ++i)
+        std::ofstream(data_dir / ("filler" + std::to_string(i))) << "x";
+    std::error_code hec;
+    fs::create_hard_link(key, open_dir / "zz-alias-of-key.txt", hec);
+    if (hec)
+        SKIP("hard links unavailable here");
+    constexpr int kLinked = 80;
+    for (int i = 0; i < kLinked; ++i) {
+        const auto base = open_dir / ("multi" + std::to_string(i) + ".txt");
+        std::ofstream(base) << "y";
+        std::error_code lec;
+        fs::create_hard_link(base, open_dir / ("multi" + std::to_string(i) + ".link"), lec);
+        REQUIRE_FALSE(lec);
+    }
+
+    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
+    auto run = make_runner(*handle);
+    auto sd = run("search_dir", {{"root", root.path.string()}, {"pattern", "*"}, {"match_type", "files"}, {"max_results", "1000"}});
+    CHECK(sd.captured.find("zz-alias-of-key.txt") == std::string::npos);
+    CHECK(sd.captured.find("agent-client.key") == std::string::npos);
+    CHECK(sd.captured.find("multi0.txt") != std::string::npos);
+    CHECK(sd.captured.find("multi" + std::to_string(kLinked - 1) + ".link") != std::string::npos);
+    handle->descriptor()->shutdown(ctx.get());
+}
