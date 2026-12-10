@@ -18,6 +18,7 @@
 #include "guardian_backend_fleet_tags.hpp" // yuzu.guardian_backend fleet rollup + device accessors (#2240)
 #include "guardian_health_fleet_tags.hpp" // Guardian M1 health-stream fleet telemetry table (#2298 gate 3, item 6d)
 #include "spark_file_verify_fleet_tags.hpp" // File verification count set (#7658)
+#include "spark_registry_verify_fleet_tags.hpp" // Registry verification set with a MAX row (#7658)
 #include "guardian_arm_fleet_tags.hpp" // Guardian arm-ledger fleet telemetry table (rung 9c PR-3)
 #include "guardian_baseline_fleet_tags.hpp" // Guardian baseline-persistence fleet telemetry table (#5605)
 #include "guardian_io_ceiling_fleet_tags.hpp" // Guardian io-ceiling fleet telemetry table (rung 9c PR-3)
@@ -3637,6 +3638,25 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             keys[i] = kSparkFileVerifyRows[i].tag;
         return keys;
     }();
+    // #7658 PR 3: the Registry mechanism's path-verification set (kSparkRegistryVerifyRows plus its
+    // one MAX row): a count of agents per normalized `os` for the seven count rows and the fleet
+    // MAXIMUM of the lane gauge, one combined bucket per os built from THIS sweep only.
+    std::unordered_map<std::string, SparkCountMaxOsBucket<kNSparkRegistryVerifyRows,
+                                                          kNSparkRegistryVerifyMaxRows>>
+        srv_os;
+    // Same static-destruction-safety rationale as gj_keys above.
+    static const std::array<std::string, kNSparkRegistryVerifyRows> srv_keys = [] {
+        std::array<std::string, kNSparkRegistryVerifyRows> keys;
+        for (std::size_t i = 0; i < kNSparkRegistryVerifyRows; ++i)
+            keys[i] = kSparkRegistryVerifyRows[i].tag;
+        return keys;
+    }();
+    static const std::array<std::string, kNSparkRegistryVerifyMaxRows> srv_max_keys = [] {
+        std::array<std::string, kNSparkRegistryVerifyMaxRows> keys;
+        for (std::size_t i = 0; i < kNSparkRegistryVerifyMaxRows; ++i)
+            keys[i] = kSparkRegistryVerifyMaxRows[i].tag;
+        return keys;
+    }();
     // Same static-destruction-safety rationale as gj_keys above.
     static const std::array<std::string, kNGuardianHealthMetrics> gh_keys = [] {
         std::array<std::string, kNGuardianHealthMetrics> keys;
@@ -4143,6 +4163,18 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             }
         }
 
+        // #7658 PR 3: the Registry verification set, a count of agents per os plus a fleet MAX.
+        // The bucket is touched for EVERY agent so `_reporting`/`_tag_rejected` publish (0
+        // included) for each os the sweep saw. Measured only if the presence row (a 0/1 witness
+        // the agent writes LAST) is valid AND all eight tags are present; a partial set or a
+        // refused value (the lane value above 16 included) is counted once in `rejected`, and a
+        // partial set is in no count and no MAX. A measured agent with a refused sibling is in
+        // `reporting` AND `rejected`; its valid count rows count, its refused MAX value is unused.
+        // A fully absent set is skipped (every released agent today). Eight in-place lookups
+        // under the existing mu_ pass: no copy, no new lock.
+        accumulate_spark_count_max_set(snap.status_tags, srv_keys, kSparkRegistryVerifyPresenceIndex,
+                                       srv_max_keys, kSparkRegistryVerifyMaxRows, srv_os[net_os]);
+
         // Guardian durable lifecycle-journal telemetry (#2298 gate 3). Unconditional -
         // unlike spark there is no posture/denominator tag to gate on: the writer is
         // sparse, so simply having a key IS the report. Reads go through get_view() so
@@ -4577,6 +4609,15 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     // ages out every series for that os disappears at the next sweep.
     publish_spark_count_set(metrics, kSparkFileVerifyRows, kSparkFileVerifyReportingGauge,
                             kSparkFileVerifyTagRejectedGauge, sfv_os);
+
+    // #7658 PR 3: the Registry verification set, published from the SAME tables the HELP is
+    // registered from, by ONE ordered call (`_reporting` cleared first and set last, the seven
+    // counts and the MAX family between). The MAX gauge exists only for an os whose `_reporting`
+    // is above 0 and that saw a valid value: never a fabricated 0. Not scrape-atomic (see the
+    // publisher's note).
+    publish_spark_count_max_set(metrics, kSparkRegistryVerifyRows, kSparkRegistryVerifyMaxRows,
+                                kSparkRegistryVerifyReportingGauge,
+                                kSparkRegistryVerifyTagRejectedGauge, srv_os);
 
     // #7658: reached only when every step above completed (a throw leaves the previous value). A
     // sweep that throws part-way leaves the families above half-published, which is why this
