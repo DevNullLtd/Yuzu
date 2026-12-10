@@ -618,12 +618,16 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
                                  const YuzuPluginDescriptor* device_identity,
                                  const YuzuPluginDescriptor* os_info,
                                  const YuzuPluginDescriptor* network_config,
-                                 const YuzuPluginDescriptor* disk_actions) {
+                                 const YuzuPluginDescriptor* disk_actions,
+                                 std::shared_ptr<CollectorWorkers> workers,
+                                 CollectorRunner runner) {
     SyncSource src;
     src.name = "device_ci";
     src.interval = std::chrono::hours{24};
-    src.collect = [hardware, device_identity, os_info, network_config,
-                   disk_actions]() -> std::optional<std::pair<std::string, std::string>> {
+    src.collect = [hardware, device_identity, os_info, network_config, disk_actions,
+                   workers = std::move(workers),
+                   runner = std::move(runner)]() -> std::optional<std::pair<std::string,
+                                                                          std::string>> {
         if (hardware == nullptr || device_identity == nullptr || os_info == nullptr ||
             network_config == nullptr) {
             spdlog::debug("sync: a device_ci source plugin is not loaded — source idle "
@@ -708,33 +712,53 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
             return std::nullopt;
         }
 
-        // The section actions added with v2 never abort the cycle: a failure, truncation or an
-        // absent plugin becomes a typed section status in the blob. A planned leg is the norm
-        // until the legs land, so a degraded section is only a debug line.
+        // The section actions added with v2 each run on a detached worker under
+        // kDeviceCiSectionLimit (single-flight per plugin, shared with installed_software). A
+        // section that answers with a failure, a truncation or an absent plugin becomes a typed
+        // section status in the blob; a planned leg is the norm until the legs land, so a degraded
+        // section is only a debug line. A section that does not answer (timed out, its plugin
+        // busy, no worker started) skips the cycle, as core_identity_unavailable does: the server
+        // replaces a device's stored scalars and rows with whatever a report says, so nothing is
+        // sent and the last acknowledged hash stays.
         auto run_section = [&](const YuzuPluginDescriptor* d, const char* action,
-                               CiActionResult& dst) {
-            dst = to_action_result(dispatcher.run(d, action));
+                               CiActionResult& dst) -> bool {
+            CollectorCall call =
+                bounded_collector_call(workers, d->name, d, action, {}, kDeviceCiSectionLimit,
+                                       LocalDispatcher::kCaptureMaxBytes, runner);
+            if (call.outcome != CollectorCall::Outcome::completed) {
+                spdlog::warn("sync: device_ci section action '{}' did not answer — skipping this "
+                             "cycle",
+                             action);
+                return false;
+            }
+            dst = to_action_result(std::move(call.result));
             if (dst.rc != 0 || dst.truncated || dst.status == YUZU_RESULT_STATUS_UNAVAILABLE ||
                 dst.status == YUZU_RESULT_STATUS_PERMISSION_DENIED)
                 spdlog::debug("sync: device_ci section action '{}' degraded (rc={}, truncated={})",
                               action, dst.rc, dst.truncated);
+            return true;
         };
-        run_section(hardware, "chassis", inputs.chassis);
-        run_section(hardware, "baseboard", inputs.baseboard);
-        run_section(hardware, "swap", inputs.swap);
-        run_section(hardware, "machine_id", inputs.machine_id);
+        // || short-circuits: the first section that does not answer ends the cycle, and no later
+        // section is dispatched.
+        if (!run_section(hardware, "chassis", inputs.chassis) ||
+            !run_section(hardware, "baseboard", inputs.baseboard) ||
+            !run_section(hardware, "swap", inputs.swap) ||
+            !run_section(hardware, "machine_id", inputs.machine_id))
+            return std::nullopt;
         inputs.disk_actions_loaded = disk_actions != nullptr;
         if (disk_actions != nullptr) {
             // The Windows volumes leg has no deadline on its DeviceIoControl calls (see
-            // windows_volumes_deferred_result). Windows partitions runs bounded WMI queries
-            // (agents/shared/wmi_bounded.hpp) and is dispatched like every other OS; only
-            // Windows topology is still status-only.
+            // windows_volumes_deferred_result): a worker would bound the wait, not the call, so
+            // it is not run. Windows partitions runs bounded WMI queries
+            // (agents/shared/wmi_bounded.hpp) and is dispatched like every other OS.
+            bool volumes_answered = true;
             if constexpr (kWindowsHost)
                 inputs.volumes = windows_volumes_deferred_result();
             else
-                run_section(disk_actions, "volumes", inputs.volumes);
-            run_section(disk_actions, "partitions", inputs.partitions);
-            run_section(disk_actions, "topology", inputs.topology);
+                volumes_answered = run_section(disk_actions, "volumes", inputs.volumes);
+            if (!volumes_answered || !run_section(disk_actions, "partitions", inputs.partitions) ||
+                !run_section(disk_actions, "topology", inputs.topology))
+                return std::nullopt;
         }
 
         std::string blob = device_ci_canonical_blob_v2(rec, inputs);

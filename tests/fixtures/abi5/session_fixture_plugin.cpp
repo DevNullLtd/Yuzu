@@ -188,6 +188,24 @@ int ask_collector(YuzuPluginContext* plugin, YuzuStreamContext* stream, const Yu
                 break;
         return YUZU_COLLECT_DONE;
     }
+    if (mode == "send_throws") { // a row the host could not send is refused and not counted
+        if (s.emit("send|throws"))
+            return YUZU_COLLECT_DECLINED;
+        for (int i = 0; i < 70; ++i)
+            if (!s.emit(std::format("r|{}", i)))
+                break;
+        return YUZU_COLLECT_DONE;
+    }
+    if (mode == "cb_throws") { // a callback that throws when called at once is refused
+        const auto seen = g_releases.now();
+        s.emit("ready|1");
+        // the test cancels this run, then releases it; the wait is bounded so a failed check
+        // before the release cannot hold the harness's teardown
+        g_releases.wait_past_for(seen, std::chrono::seconds{30});
+        return s.on_cancel([](void*) { throw std::runtime_error{"cancel callback"}; }, nullptr)
+                   ? YUZU_COLLECT_RETRY
+                   : YUZU_COLLECT_DONE;
+    }
     if (mode == "bytes") { // 4000-byte rows: eight fit in 32768 bytes, the ninth does not
         const std::string row = "k|" + std::string(3998, 'x');
         for (int i = 0; i < 10; ++i)

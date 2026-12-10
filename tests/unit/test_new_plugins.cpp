@@ -372,7 +372,7 @@ TEST_CASE("descriptor: interaction declares the session tables the bridge routes
             return std::string_view{a.action} == want.name;
         });
         REQUIRE(it != decl.actions.end());
-        CHECK(it->os_mask == YUZU_SESSION_OS_WINDOWS);
+        CHECK(it->os_mask == (YUZU_SESSION_OS_WINDOWS | YUZU_SESSION_OS_MACOS));
         CHECK(it->deadline_seconds == want.deadline_seconds);
         if (want.collector != nullptr) {
             REQUIRE(it->deferred_collector != nullptr);
@@ -385,40 +385,37 @@ TEST_CASE("descriptor: interaction declares the session tables the bridge routes
     REQUIRE(decl.collectors.size() == 1);
     const auto& collector = decl.collectors[0];
     CHECK(std::string_view{collector.name} == "survey");
-    CHECK(collector.os_mask == YUZU_SESSION_OS_WINDOWS);
+    CHECK(collector.os_mask == (YUZU_SESSION_OS_WINDOWS | YUZU_SESSION_OS_MACOS));
     CHECK(collector.run != nullptr);
     REQUIRE(collector.result_action != nullptr);
     CHECK(std::string_view{collector.result_action} == "survey_result");
     REQUIRE(collector.cancel_action != nullptr);
     CHECK(std::string_view{collector.cancel_action} == "survey_cancel");
 
-    REQUIRE(decl.storage_keys.size() == 2);
-    for (const char* key : {"dnd_enabled", "dnd_expires_at"})
-        CHECK(std::ranges::any_of(decl.storage_keys, [&](const char* k) {
-            return std::string_view{k} == key;
-        }));
+    REQUIRE(decl.storage_keys.size() == 1);
+    CHECK(std::string_view{decl.storage_keys[0]} == "dnd_state");
 
     // The route the daemon takes for each action, on each OS.
     using yuzu::agent::RouteKind;
     const auto route = [&](std::string_view action, bool with_window, std::uint32_t os) {
         return yuzu::agent::decide_route(d, action, with_window, os, yuzu::agent::RouteMode::daemon);
     };
-    constexpr std::uint32_t kWindows = YUZU_SESSION_OS_WINDOWS;
-    for (const auto& dialog : dialogs)
-        CHECK(route(dialog.name, false, kWindows) == RouteKind::session_call);
-    CHECK(route("survey", true, kWindows) == RouteKind::session_defer);
-    CHECK(route("notify", true, kWindows) == RouteKind::bad_request); // no collector to wait on
-    CHECK(route("survey_result", false, kWindows) == RouteKind::stream_result);
-    CHECK(route("survey_cancel", false, kWindows) == RouteKind::stream_cancel);
-    CHECK(route("set_dnd", false, kWindows) == RouteKind::in_process);
+    for (const std::uint32_t os : {YUZU_SESSION_OS_WINDOWS, YUZU_SESSION_OS_MACOS}) {
+        for (const auto& dialog : dialogs)
+            CHECK(route(dialog.name, false, os) == RouteKind::session_call);
+        CHECK(route("survey", true, os) == RouteKind::session_defer);
+        CHECK(route("notify", true, os) == RouteKind::bad_request); // no collector to wait on
+        CHECK(route("survey_result", false, os) == RouteKind::stream_result);
+        CHECK(route("survey_cancel", false, os) == RouteKind::stream_cancel);
+        CHECK(route("set_dnd", false, os) == RouteKind::in_process);
+    }
     constexpr const char* kAllActions[] = {"notify",  "message_box",   "input",         "survey",
                                            "set_dnd", "survey_result", "survey_cancel"};
-    for (const std::uint32_t os : {YUZU_SESSION_OS_LINUX, YUZU_SESSION_OS_MACOS})
-        for (const char* name : kAllActions)
-            CHECK(route(name, false, os) == RouteKind::in_process);
+    for (const char* name : kAllActions) // Linux declares no session action
+        CHECK(route(name, false, YUZU_SESSION_OS_LINUX) == RouteKind::in_process);
 
-#ifndef _WIN32
-    // Where the bridge has no answer-later survey, the plugin itself refuses the two actions.
+#if !defined(_WIN32) && !defined(__APPLE__)
+    // Where the bridge has no answer-later survey (Linux), the plugin itself refuses the two actions.
     yuzu::agent::LocalDispatcher dispatcher;
     for (const char* name : {"survey_result", "survey_cancel"}) {
         INFO(name);
@@ -445,6 +442,8 @@ TEST_CASE("interaction: set_dnd says so when the setting cannot be stored",
     REQUIRE(d != nullptr);
     yuzu::agent::LocalDispatcher dispatcher;
     const std::vector<YuzuParam> on{{"enabled", "true"}, {"duration_minutes", "5"}};
+    const std::vector<YuzuParam> off{{"enabled", "false"}};
+    const std::vector<YuzuParam> on_no_end{{"enabled", "true"}};
 
     SECTION("with no store behind the plugin") {
         static yuzu::agent::StandalonePluginContext no_store{"interaction", {}};
@@ -462,7 +461,26 @@ TEST_CASE("interaction: set_dnd says so when the setting cannot be stored",
         CHECK(out.rc == 0);
         CHECK(out.captured.find("dnd_enabled|true") != std::string::npos);
         CHECK(out.captured.find("status|ok") != std::string::npos);
-        CHECK(kv->get("interaction", "dnd_enabled") == std::optional<std::string>{"true"});
+        // One key holds the flag and its expiry.
+        CHECK(kv->list("interaction", "") == std::vector<std::string>{"dnd_state"});
+        const auto stored = kv->get("interaction", "dnd_state");
+        REQUIRE(stored.has_value());
+        CHECK(stored->starts_with("true "));
+        CHECK(*stored != "true 0");
+
+        CHECK(dispatcher.run(d, "set_dnd", off).rc == 0);
+        CHECK(kv->list("interaction", "") == std::vector<std::string>{"dnd_state"});
+        CHECK(kv->get("interaction", "dnd_state") == std::optional<std::string>{"false"});
+
+        // Seeded, then the store stops answering: the earlier value stands.
+        CHECK(dispatcher.run(d, "set_dnd", on_no_end).rc == 0);
+        CHECK(kv->get("interaction", "dnd_state") == std::optional<std::string>{"true 0"});
+        yuzu::agent::KvStore parked = std::move(*kv);
+        const auto refused = dispatcher.run(d, "set_dnd", off);
+        CHECK(refused.rc == 1);
+        CHECK(refused.captured == "status|error|do-not-disturb setting could not be stored");
+        *kv = std::move(parked);
+        CHECK(kv->get("interaction", "dnd_state") == std::optional<std::string>{"true 0"});
     }
 }
 DESCRIPTOR_TEST("agent_logging", "agent_logging", 2, "get_log", "get_key_files")

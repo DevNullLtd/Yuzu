@@ -145,7 +145,8 @@ TEST_CASE("AuthDB::upsert_sso_identity and AuthManager::provision_sso_identity n
         db->upsert_sso_identity("engine:" + breaks, "https://idp/", "s", "x", "oidc").has_value());
     yuzu::server::auth::AuthManager mgr;
     mgr.set_auth_db(db.get());
-    mgr.provision_sso_identity(bad, "https://idp.example.com/", "s'ub", "x");
+    CHECK(mgr.provision_sso_identity(bad, "https://idp.example.com/", "s'ub", "x", "") ==
+          yuzu::server::auth::SsoProvisionOutcome::kInvalidPrincipal);
     // A read of an invalid principal (quote refuses it, the Unicode breaks ride along).
     CHECK_FALSE(db->get_user(bad).has_value());
     cap.stop();

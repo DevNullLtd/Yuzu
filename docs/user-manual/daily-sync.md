@@ -147,19 +147,54 @@ status or token changes and again after Sync now, a server request, or a restart
 the agent, not on every quiet day. The component walk has its own 45-second budget inside the
 60-second stop of the sync thread (see "Bounds, per collection cycle").
 
-The other four sources are not collected on workers: their plugins are called in process on the
-sync thread, and each is bounded by its own caps in the table of sources (a blob over its cap skips
-the cycle) and, on Windows, by the 5-second bounds on the domain and adapter reads of `device_ci`.
-A collection that has to be skipped is retried one interval later.
+**`device_ci` sections.** The seven optional section actions of `device_ci` each run on a detached
+worker under 60 seconds, one at a time, through the same call and the same agent-lifetime set of
+single-flight flags as the installed-software actions:
 
-**Shutdown with a worker still inside a plugin.** A worker abandoned at its limit is left to
-finish inside its plugin. At shutdown the agent waits up to 3 seconds for such workers, then exits
-with code 3 rather than unload a plugin under one (the log carries a critical `collector worker(s)
-still inside a plugin` line). A stop that lands while a source is still waiting out its limit
-ends in the 20-second shutdown watchdog (exit code 4). On Windows that exit happens before the
-service reports stopped, so the Service Control Manager's recovery action restarts the agent after
-60 seconds even when an operator asked for the stop (bounded to three restarts a day; a later stop
-with no worker inside a plugin stops cleanly).
+| Section action | Plugin | Where it runs | Limit |
+|---|---|---|---|
+| `chassis`, `baseboard`, `swap`, `machine_id` | `hardware` | Worker | 60 seconds |
+| `partitions`, `topology` | `disk_actions` | Worker | 60 seconds |
+| `volumes` | `disk_actions` | Worker (Linux and macOS); not run on Windows | 60 seconds |
+
+A section that does not answer ends the `device_ci` collection for that day: its action did not
+return within 60 seconds (`timeout`), an earlier worker of any action of that plugin is still inside
+it (`busy`), or no worker could be started (`rejected`). The agent sends no device inventory report
+and runs no later section, so the record the server holds is kept: the server replaces a device's
+stored values with whatever a report says. The scheduler leaves the last acknowledged report hash as
+it was, so the first collection after the worker returns is an ordinary one, and it sends the hash
+alone when the record is unchanged. A skipped collection is retried one interval later. A plugin
+that never returns keeps `device_ci` skipping until it returns or the agent is restarted. A section
+whose action answers with a failure, a truncation or an absent plugin is sent as a section status
+(`unavailable` with its reason), and the rest of the record is unaffected.
+
+The flag is per plugin and shared across sources. A stuck `hardware` section worker makes the
+`hardware.drivers_inventory` action of installed software report `timeout` with the token `busy`,
+and a stuck `drivers_inventory` worker makes `device_ci` skip its collection at its first `hardware`
+section. The flag keeps out the other bounded collector calls; the fifteen required `device_ci`
+actions and the operator-triggered dispatch do not take it.
+
+The other three sources and the fifteen required `device_ci` actions are not collected on workers:
+their plugins are called in process on the sync thread, and each is bounded by its own caps in the
+table of sources (a blob over its cap skips the cycle) and, on Windows, by the 5-second bounds on
+the domain and adapter reads of `device_ci`. A collection that has to be skipped is retried one
+interval later.
+
+**Reconnect wait.** The sync thread is joined when the agent reconnects, so a reconnect waits for a
+`device_ci` collection in progress. A section that does not answer ends the collection after its own
+60-second limit; when every section answers just inside its limit the wait is at most 420 seconds,
+360 seconds on Windows. These figures come on top of the installed-software collection: the
+`hardware` flag is shared by both sources, so one stalled `hardware` worker is waited out once per
+pass, by whichever source reaches it first. The fifteen required actions have no limit of their own.
+
+**Shutdown with a worker still inside a plugin.** A worker abandoned at its limit, of either
+source, is left to finish inside its plugin. At shutdown the agent waits up to 3 seconds for such
+workers, then exits with code 3 rather than unload a plugin under one (the log carries a critical
+`collector worker(s) still inside a plugin` line). A stop that lands while a source is still
+waiting out its limit ends in the 20-second shutdown watchdog (exit code 4). On Windows that exit
+happens before the service reports stopped, so the Service Control Manager's recovery action
+restarts the agent after 60 seconds even when an operator asked for the stop (bounded to three
+restarts a day; a later stop with no worker inside a plugin stops cleanly).
 
 ## Collection settings
 
@@ -736,6 +771,7 @@ Every number in this document, with the named constant it comes from, where the 
 | 7 days, the full resend of the other sources | `SyncScheduler::kFullFloor` | `agents/core/src/sync_scheduler.hpp` |
 | 0 to 86,400 seconds, `delay_max_s` | `kSyncNowMaxDelaySeconds` | `agents/core/src/sync_now_decision.hpp` |
 | 10 minutes, a collected facet is reused | `kPassCooldown` | `agents/core/src/sync_source_installed_software.hpp` |
+| 60 seconds, the limit of a `device_ci` section action | `kDeviceCiSectionLimit` | `agents/core/src/sync_source_device_ci.hpp` |
 | 120 seconds and 60 seconds, the worker limits | `kSlowActionLimit`; `InventoryAction::time_limit` (default 60) | `agents/core/src/sync_source_installed_software.cpp` |
 | 3 seconds, the shutdown wait; exit code 3 | `kOrphanDrainGrace`; `hard_exit(3)` | `agents/core/src/hard_exit.hpp`; `agents/core/src/agent.cpp` |
 | 20 seconds, the shutdown watchdog; exit code 4 | `kShutdownDeadlineGrace`; `hard_exit(4)` | `agents/core/src/agent.cpp` |

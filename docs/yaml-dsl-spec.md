@@ -87,7 +87,7 @@ The core unit of the content model. Every ad-hoc command, scheduled task, policy
 
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `id` | string | Yes | -- | Globally unique identifier. Convention: `<scope>.<domain>.<action>` (e.g., `crossplatform.service.inspect`). The `mcp.` and `guardian.` prefixes are **reserved** and cannot be authored (#2442, #6062) — `mcp.` names MCP approval tickets, whose recall matches on the definition id, and `guardian.` is held for Guardian deploy approval tickets. The match is case-sensitive and on the exact prefix, so `Guardian.x` and `my.guardian.x` are not reserved. |
+| `id` | string | Yes | -- | Globally unique identifier. Convention: `<scope>.<domain>.<action>` (e.g., `crossplatform.service.inspect`). The `mcp.`, `guardian.` and `file_search_job.` prefixes are **reserved** and cannot be authored (#2442, #6062) — `mcp.` names MCP approval tickets, whose recall matches on the definition id, `guardian.` is held for Guardian deploy approval tickets, and `file_search_job.` for file search job approval tickets. The match is case-sensitive and on the exact prefix, so `Guardian.x` and `my.guardian.x` are not reserved. |
 | `displayName` | string | Yes | -- | Human-readable name shown in the dashboard. |
 | `version` | string | Yes | -- | Semantic version (e.g., `1.2.0`). Used for compatibility checks and pack versioning. |
 | `description` | string | No | `""` | Detailed description of what this definition does. |

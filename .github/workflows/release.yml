@@ -394,7 +394,7 @@ jobs:
       # records its SHA-256; the release job checks both.
       - name: Install syft (pinned)
         id: syft
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           syft-version: v1.57.2
 
@@ -622,7 +622,7 @@ jobs:
       # component. See the Linux job for the script and its naming.
       - name: Install syft (pinned)
         id: syft
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           syft-version: v1.57.2
 
@@ -1090,7 +1090,7 @@ jobs:
       # it is kept for 90 days as the windows-installer-manifest artifact.
       - name: Install syft (pinned)
         id: syft
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           syft-version: v1.57.2
 
@@ -1296,6 +1296,10 @@ jobs:
           # release Configure step above — the brew `pkg-config` install is inert
           # without this, and the earlier comment referenced a var no step set.
           PKG_CONFIG_PATH: ${{ github.workspace }}/vcpkg_installed/arm64-osx/lib/pkgconfig
+          # The agent compiles this Team ID into the code-signing requirement it
+          # holds the per-user session helper to (agents/core/src/session_bridge_mac_rules.hpp).
+          # Unset, the option is empty and the agent refuses every helper.
+          MACOS_TEAM_ID: ${{ secrets.MACOS_NOTARIZATION_TEAM_ID }}
         run: |
           # -Dbackend_max_links=1 serialises the link steps. `-j` bounds ninja's
           # job COUNT, not the per-process RSS of a monolithic full-LTO link of
@@ -1313,7 +1317,8 @@ jobs:
             -Dbuild_tests=false \
             -Dserver=disabled \
             -Db_lto=true \
-            -Dbackend_max_links=1
+            -Dbackend_max_links=1 \
+            -Dmacos_session_peer_identity="${MACOS_TEAM_ID}"
 
       - name: Build
         # -j pinned to YUZU_BUILD_JOBS = "6", set at JOB scope above (overriding the
@@ -1337,6 +1342,7 @@ jobs:
           MACOS_SIGNING_CERT: ${{ secrets.MACOS_SIGNING_CERT }}
           MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_TEAM_ID: ${{ secrets.MACOS_NOTARIZATION_TEAM_ID }}
         run: |
           # Create a temporary keychain for signing
           KEYCHAIN_PATH="${RUNNER_TEMP}/signing.keychain-db"
@@ -1376,6 +1382,30 @@ jobs:
             codesign --verify --verbose "${binary}"
           done
 
+          # The per-user session helper. The linker signs a binary with its file
+          # name as the identifier and does not bind the embedded Info.plist, so
+          # the identifier is set explicitly: the agent holds the helper to
+          # `identifier "com.yuzu.session-helper"`.
+          HELPER=build-macos/agents/core/yuzu-session-helper
+          echo "Signing: ${HELPER}"
+          codesign --force --options runtime \
+            --sign "${IDENTITY}" \
+            --timestamp \
+            --identifier com.yuzu.session-helper \
+            "${HELPER}"
+          codesign --verify --verbose "${HELPER}"
+          # The requirement the agent compiled in for this Team ID
+          # (agents/core/src/session_bridge_mac_rules.hpp, pinned equal by
+          # tests/test_session_route_wiring_lexical.py). A signature that fails it
+          # is refused by every agent built from this run.
+          if [ -n "${MACOS_TEAM_ID}" ]; then
+            REQUIREMENT="anchor apple generic and identifier \"com.yuzu.session-helper\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"${MACOS_TEAM_ID}\""
+            codesign --verify -R="${REQUIREMENT}" "${HELPER}"
+          else
+            echo "::error::MACOS_NOTARIZATION_TEAM_ID is not set while a signing certificate is: the agent built here refuses every session helper, so interaction actions answer not_reachable on macOS. Set the secret to the Team ID of the signing certificate."
+            exit 1
+          fi
+
           # Sign dylibs
           find build-macos -name '*.dylib' -print0 | while IFS= read -r -d '' dylib; do
             echo "Signing: ${dylib}"
@@ -1400,6 +1430,7 @@ jobs:
           NOTARIZE_ZIP="${RUNNER_TEMP}/yuzu-notarize.zip"
           zip -j "${NOTARIZE_ZIP}" \
             build-macos/agents/core/yuzu-agent
+          zip -j "${NOTARIZE_ZIP}" build-macos/agents/core/yuzu-session-helper
 
           # Add dylibs to the notarization payload
           find build-macos -name '*.dylib' -exec zip -j "${NOTARIZE_ZIP}" {} \;
@@ -1444,6 +1475,7 @@ jobs:
 
           # Agent only (ADR-0035): no yuzu-server.
           cp build-macos/agents/core/yuzu-agent "${STAGING}/bin/"
+          cp build-macos/agents/core/yuzu-session-helper "${STAGING}/bin/"
 
           # Agent core dylib
           find build-macos -name 'libyuzu_agent_core.dylib*' -exec cp {} "${STAGING}/bin/" \;
@@ -1506,7 +1538,7 @@ jobs:
       # each SBOM records is the shipped file's.
       - name: Install syft (pinned)
         id: syft
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           syft-version: v1.57.2
 

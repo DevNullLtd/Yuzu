@@ -1742,7 +1742,7 @@ bool has_gap(Harness& h, const std::string& id, const char* reason) {
 void put_survey(yuzu::test::FakeJournalStore& store, const std::string& id, std::string_view command,
                 std::int64_t expires_at, bool answered) {
     auto rec = stream::make_record(id, command, "survey_plugin", "ask", "ask_collector", {},
-                                   {{.account = "CORP\\jsmith", .user_sid = kSidA}}, expires_at - 600, 10);
+                                   {{.account = "CORP\\jsmith", .user_key = kSidA}}, expires_at - 600, 10);
     rec.expires_at = expires_at;
     if (answered)
         rec.members[0].state = stream::MemberState::answered;
@@ -2122,7 +2122,7 @@ TEST_CASE("session bridge: a survey held back for room reads pending until it ha
         std::string id(30, '0');
         id += (i < 10 ? "0" : "") + std::to_string(i);
         auto rec = stream::make_record(id, "", "survey_plugin", "ask", "ask_collector", {},
-                                       {{.account = "CORP\\jsmith", .user_sid = kSidA}}, now - 1000 + i, 60);
+                                       {{.account = "CORP\\jsmith", .user_key = kSidA}}, now - 1000 + i, 60);
         rec.expires_at = now + 3600;
         store.set("__bridge__", "stream/" + id, stream::record_to_json(rec));
         ids.push_back(id);
@@ -2164,7 +2164,7 @@ TEST_CASE("session bridge: stored surveys are read at start, and only open ones 
     const std::int64_t now = test_wall();
     const auto put = [&](const std::string& id, bool answered) {
         auto rec = stream::make_record(id, "", "survey_plugin", "ask", "ask_collector", {},
-                                       {{.account = "CORP\\jsmith", .user_sid = kSidA}}, now - 100, 60);
+                                       {{.account = "CORP\\jsmith", .user_key = kSidA}}, now - 100, 60);
         rec.expires_at = now + 3600;
         if (answered)
             rec.members[0].state = stream::MemberState::answered;
@@ -2257,7 +2257,7 @@ TEST_CASE("session bridge: a survey that ended long ago is purged, behind its cl
     const std::int64_t now = test_wall();
     const auto put = [&](const std::string& id, std::int64_t expires_at) {
         auto rec = stream::make_record(id, "", "survey_plugin", "ask", "ask_collector", {},
-                                       {{.account = "CORP\\jsmith", .user_sid = kSidA}}, expires_at - 600, 10);
+                                       {{.account = "CORP\\jsmith", .user_key = kSidA}}, expires_at - 600, 10);
         rec.members[0].state = stream::MemberState::answered;
         store.set("__bridge__", "stream/" + id, stream::record_to_json(rec));
     };
@@ -2430,7 +2430,7 @@ TEST_CASE("session bridge: the least that fits 500 surveys and 32 MiB, and no mo
     for (int i = 0; i < 500; ++i) {
         ids.push_back(std::format("{:032x}", i + 1));
         auto rec = stream::make_record(ids.back(), "", "survey_plugin", "ask", "ask_collector", {},
-                                       {{.account = "CORP\\jsmith", .user_sid = kSidA}}, now - 7200, 10);
+                                       {{.account = "CORP\\jsmith", .user_key = kSidA}}, now - 7200, 10);
         rec.members[0].state = stream::MemberState::answered;
         for (std::size_t r = 0; r < wire::kStreamRowsPerRun; ++r) // the budget's worst case
             rec.members[0].rows.push_back(std::string(wire::kStreamRowBytesPerRun / wire::kStreamRowsPerRun, '"'));

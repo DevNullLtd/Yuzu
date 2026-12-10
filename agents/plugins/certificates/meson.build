@@ -1,4 +1,4 @@
-# Certificates plugin: the list/details/delete actions and the `discover` and `scan` actions (ADR-3010). Multi-TU shape
+# Certificates plugin: the list/details/delete actions and the `discover`, `scan` and `walk` actions (ADR-3010). Multi-TU shape
 # follows agents/plugins/file_search/meson.build: one plugin TU and one shell per OS, each #if-gated inside (empty
 # elsewhere), so every one is listed unconditionally. The extractor (cert_*.hpp, sealed_token.hpp) and the
 # shared walker are headers in agents/shared.
@@ -30,6 +30,9 @@ certificates_plugin_lib = shared_library(
     'src/certificates_scan_win.cpp',
     'src/certificates_scan_linux.cpp',
     'src/certificates_scan_macos.cpp',
+    'src/certificates_walk_linux.cpp',
+    'src/certificates_walk_macos.cpp',
+    'src/certificates_walk_win.cpp',
   ),
   protocols_sources,
   name_prefix: '',
