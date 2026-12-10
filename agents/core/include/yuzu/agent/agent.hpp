@@ -104,6 +104,12 @@ struct Config {
                                    // co-determination-relevant — this is the control for
                                    // jurisdictions/agreements that require it off.
 
+    // Endpoint clock-offset measurement on the heartbeat (clock_offset.hpp).
+    bool clock_offset_disable{false}; // --clock-offset-disable /
+                                      // YUZU_AGENT_CLOCK_OFFSET_DISABLE: deploy-time opt-out;
+                                      // when set, no offset is computed and no yuzu.clock_*
+                                      // heartbeat tag is sent.
+
     // SparkEngine (ADR-0021 Stage-2, rung 1) — next-gen event-driven detection engine,
     // instantiated observe-only alongside the enforcing legacy IGuard path.
     bool spark_disable{false}; // --spark-disable / YUZU_AGENT_SPARK_DISABLE: boot-time

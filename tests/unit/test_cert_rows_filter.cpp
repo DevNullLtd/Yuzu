@@ -22,17 +22,27 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cert_cvc.hpp>
 #include <cert_filter.hpp>
 #include <cert_openpgp.hpp>
+#include <cert_request.hpp>
+#include <cert_revocation.hpp>
+#include <cert_signed_relatives.hpp>
 #include <cert_ssh.hpp>
 #include <cert_x509.hpp>
 
 #include "cert_corpus_fixtures.hpp"
+#include "cert_request_fixtures.hpp"
+#include "cert_revocation_fixtures.hpp"
+#include "cert_signed_relatives_fixtures.hpp"
 #include "cert_ssh_openpgp_fixtures.hpp"
 
 #include <algorithm>
+#include <array>
 #include <set>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cert = yuzu::shared::cert;
@@ -47,6 +57,40 @@ Bytes from_hex(const std::string& h) {
     Bytes out;
     for (std::size_t i = 0; i + 1 < h.size(); i += 2)
         out.push_back(static_cast<unsigned char>(std::stoi(h.substr(i, 2), nullptr, 16)));
+    return out;
+}
+
+/// One decoded record per decoder of a relative of the certificate: the lists, response and request OpenSSL wrote
+/// where the fixtures have them, and the builders' valid objects for the rest. A delta list is there for `crl.delta`.
+std::vector<cert::ObjectRecord> relative_records() {
+    namespace rev = yuzu::test::revocation_fixtures;
+    namespace req = yuzu::test::certrequest;
+    namespace sr = yuzu::test::signed_relatives;
+    // a card verifiable certificate: 0x7F21 { 0x7F4E { profile, authority, key, holder, role, effective, expiry }, signature }
+    static const std::string kCvcHex =
+        "7f2181e77f4e81a05f290100420f4445544553544356434130303030317f494f060a04007f00070202020203864104040404040404040404"
+        "040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404045f"
+        "200f4445544553545445524d30303030317f4c12060904007f000703010202530500000000035f25060205000100015f2406030500010001"
+        "5f37405a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a";
+    const auto span = [](const Bytes& b) { return std::span<const unsigned char>(b.data(), b.size()); };
+    std::vector<cert::ObjectRecord> out;
+    for (const std::string* hex : {&rev::kCrlHex, &rev::kCrlDeltaHex}) {
+        const Bytes b = from_hex(*hex);
+        out.push_back(cert::decode_crl(span(b)));
+    }
+    const Bytes ocsp = from_hex(rev::kOcspHex);
+    out.push_back(cert::decode_ocsp_response(span(ocsp)));
+    const Bytes csr = req::csr();
+    out.push_back(cert::decode_csr(span(csr)));
+    const Bytes ac = req::attr_cert();
+    out.push_back(cert::decode_attr_cert(span(ac)));
+    const Bytes ctl = sr::ctl_token();
+    out.push_back(cert::decode_ctl(span(ctl)));
+    const Bytes tst = sr::tst_token();
+    out.push_back(cert::decode_timestamp_token(span(tst)));
+    const Bytes cvc = from_hex(kCvcHex);
+    out.push_back(cert::decode_cvc(span(cvc)));
     return out;
 }
 
@@ -496,6 +540,13 @@ TEST_CASE("cert_rows: the key table is the closed set of keys a decode emits", "
                                                       }).fields)
                 emitted.insert(f.key);
     }
+    // the decoders of the relatives: every record is an accepted object, and its keys are the table's
+    for (const auto& rec : relative_records()) {
+        INFO("relative " << rec.id);
+        REQUIRE(rec.walked_as_certificate);
+        for (const auto& f : rec.fields)
+            emitted.insert(f.key);
+    }
     for (const auto& key : emitted) {
         INFO("emitted key " << key);
         const cert::KeyInfo* info = cert::find_key(key);
@@ -915,7 +966,12 @@ TEST_CASE("cert_filter: a convenience filter and its predicate select the same o
 
 TEST_CASE("cert_object: the kind names round-trip and the kind convenience accepts exactly them", "[cert_rows][cert_filter]") {
     using Given = std::vector<std::pair<std::string, std::string>>;
-    CHECK(cert::kKindNames.size() == 4);
+    // the table is the enum's order and the spelling is the only form a kind travels in (a row, a predicate, a cursor)
+    constexpr std::array<std::string_view, 11> kExpected = {"x509", "ssh_cert", "ssh_key", "openpgp", "crl", "ctl",
+                                                            "csr",  "attr_cert", "ocsp_response", "timestamp_token", "cvc"};
+    CHECK(cert::kKindNames == kExpected);
+    CHECK(cert::kind_from_name("cvc") == cert::Kind::cvc);
+    CHECK(cert::kind_from_name("timestamp_token") == cert::Kind::timestamp_token);
     for (std::size_t i = 0; i < cert::kKindNames.size(); ++i) {
         const auto k = cert::kind_from_name(cert::kKindNames[i]);
         REQUIRE(k.has_value());

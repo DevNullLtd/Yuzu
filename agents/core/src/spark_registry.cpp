@@ -392,7 +392,17 @@ constexpr std::size_t kDrainLaneCap = 8;  ///< concurrent detached drain workers
 /// retiring_ (#1979); teardown itself is never gated.
 constexpr std::size_t kRetiringCap = 256;
 /// Per-sweep budget under mu_: items visited / wall time before the sweeper
-/// yields and re-nudges itself (not N x D per pass - Astra correction).
+/// yields (not N x D per pass - Astra correction). A yielding pass that made
+/// progress (visited at least one watch) re-nudges itself only while the visits
+/// counted since the wake's first pass are fewer than the watches present
+/// (#10013). The count is of visits against the live watch count, so for a
+/// stable watch set every watch is visited at least once per wake. A watch
+/// erased between passes can end a rotation early (the count includes visits to
+/// watches since erased); an owed watch is then picked up by the next wake from
+/// next_wake_locked(), and an inserted watch starts Pending and wakes within one
+/// sweep cadence. The pass loop wraps, so a watch can be visited twice in one
+/// wake (at N=300 the second pass can run 256 visits). It used to re-nudge
+/// unconditionally, which never slept above 256 watches.
 constexpr std::size_t kSweepMaxItems = 256;
 constexpr std::chrono::milliseconds kSweepTimeBudget{5};
 /// Consecutive failed sweeper passes after which the mechanism reports itself
@@ -1795,6 +1805,8 @@ public:
         stopping_ = false;
         sweeper_stop_ = false;
         nudged_ = false;
+        sweep_rotation_visited_ = 0;
+        sweep_rotation_pending_ = false;
         drain_refusals_ = 0;
         drain_retry_at_ = {};
         try {
@@ -2144,6 +2156,8 @@ public:
         sweeper_stop_ = false;
         nudged_ = false;
         sweep_cursor_.clear();
+        sweep_rotation_visited_ = 0;
+        sweep_rotation_pending_ = false;
     }
 
     /// Each atomic read exactly ONCE into a local here (#4685 / governance Gate-8
@@ -4392,6 +4406,9 @@ private:
             }
         }
 
+        // Per-pass output (#10013): only the truncation site below may set it again. Cleared
+        // BEFORE the empty-map return so a pass over no watches never leaves a continuation.
+        sweep_rotation_pending_ = false;
         if (watches_.empty())
             return;
         auto it = sweep_cursor_.empty() ? watches_.begin() : watches_.upper_bound(sweep_cursor_);
@@ -4402,14 +4419,41 @@ private:
             // Budget check BEFORE the cursor moves past this entry, so a truncated
             // pass resumes AT the unprocessed watch, never one past it (ce-2).
             if (++visited > kSweepMaxItems || Clock::now() - t_start > kSweepTimeBudget) {
-                // Resume from the cursor without sleeping. NOTE (#8848, plan D12): nothing here or
-                // in the wait below rate-limits commits or re-arms; the only enforced bounds are
-                // the admission backoff (a refused launch, or a commit whose confirming read failed
-                // to confirm; an accepted commit takes none) and, for event verifications, one per
-                // watch per kRegChainFloor. A commit's own cost is a probe round trip. Adding a
-                // scheduling limit is a decision for the owner (it widens the gap between a fire
-                // and its re-arm).
-                nudged_ = true;
+                // Resume from the cursor without sleeping ONLY while this wake's rotation is
+                // incomplete (#10013; before, the nudge was unconditional and the sweeper never
+                // slept above 256 watches). One wake earns one rotation: sweeper_main() starts a
+                // new rotation on any wake that is not a continuation, and this site continues
+                // it until the visits counted since the wake began reach the watches present.
+                // For a stable watch set that visits every watch at least once per wake (a
+                // single pass does exactly that at 256 watches or fewer, unless the 5 ms budget
+                // truncates it). A watch erased between passes (under mu_, which the sweeper
+                // releases around run_off_lock) can end the rotation early, because the count
+                // includes visits to watches since erased; owed work is not lost, since the
+                // next wake comes from next_wake_locked() (a Pending watch, including a new
+                // one, wakes within a sweep cadence). The loop above wraps, so above 256
+                // watches a watch can be visited twice in one wake (at N=300 the second pass
+                // runs 256 visits, 212 of them repeats), and a wake takes at least ceil(N/256)
+                // back-to-back passes. NOTE (#8848, plan D12): nothing here
+                // or in the wait below rate-limits commits or re-arms; the only enforced bounds
+                // are the admission backoff (a refused launch, or a commit whose confirming read
+                // failed to confirm; an accepted commit takes none) and, for event verifications,
+                // one per watch per kRegChainFloor. A commit's own cost is a probe round trip.
+                // Adding a scheduling limit is a decision for the owner (it widens the gap
+                // between a fire and its re-arm). Decided for #10013: no scheduling limit was
+                // added; the rotation applies the 256-watch cadence per wake.
+                //
+                // `visited` counted the unprocessed entry, so `visited - 1` were processed. Zero
+                // progress (the budget was spent before the first visit, for example by the
+                // reserves or a slow sweep_hook above) must not re-nudge: that is an
+                // N-independent spin, and the next wake is next_wake_locked()'s. Never CLEAR
+                // nudged_ here: chain_due_locked() and the periodic staging set it for a Deferred
+                // probe that is due now. Scalar writes under mu_, nothing here can throw.
+                const std::size_t processed = visited - 1;
+                sweep_rotation_visited_ += processed;
+                if (processed > 0 && sweep_rotation_visited_ < watches_.size()) {
+                    sweep_rotation_pending_ = true;
+                    nudged_ = true;
+                }
                 break;
             }
             RegWatch& w = *it->second;
@@ -4989,6 +5033,9 @@ private:
             }
         }
         nudged_ = false; // the backoff wait below decides when the next pass runs
+        // A thrown pass never continues a rotation across its backoff (#10013).
+        sweep_rotation_pending_ = false;
+        sweep_rotation_visited_ = 0;
     }
 
     /// What sweeper_main() logs once mu_ is released (#4704). Before #4704 the
@@ -5043,6 +5090,11 @@ private:
             if (sweeper_stop_)
                 return;
             nudged_ = false;
+            // One wake earns one rotation (#10013): a wake that is not the continuation of a
+            // truncated pass starts a new rotation. A nudge landing mid-rotation does not
+            // restart it.
+            if (!sweep_rotation_pending_)
+                sweep_rotation_visited_ = 0;
             SweepWork work;
             bool ok = true;
             try {
@@ -5229,6 +5281,16 @@ private:
     /// Mechanism-global: bumped whenever an observation gap is recorded.
     std::uint64_t resync_epoch_{0};
     std::string sweep_cursor_;
+    /// #10013: one wake earns one rotation. `sweep_rotation_visited_` counts the watch visits
+    /// since this rotation began (visits, not distinct watches: the pass loop wraps);
+    /// `sweep_rotation_pending_` is set by a truncated pass that made progress with the rotation
+    /// still incomplete, and is the ONLY reason the truncation site in sweep_locked() nudges.
+    /// Both are written under mu_ by the sweeper thread (sweeper_main, sweep_locked,
+    /// unwind_pass_locked), plus the start() and stop-side resets, which run when no sweeper
+    /// does. Allocation-free scalars, so the RESERVE-BEFORE-MUTATE rule of
+    /// sweep_locked() is untouched.
+    std::size_t sweep_rotation_visited_{0};
+    bool sweep_rotation_pending_{false};
     std::vector<std::pair<DetachedLaunch, std::variant<DetachedCall<std::monostate>, DrainJob>>>
         drain_outcomes_; ///< sweeper-thread private scratch between run_off_lock and publish_locked
     std::shared_ptr<const ProbeHook> probe_hook_;                ///< test seam

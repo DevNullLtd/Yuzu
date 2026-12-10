@@ -72,6 +72,10 @@ elif host_machine.system() == 'darwin'
   # merge time, as both slices' comments anticipated.
   agent_platform_deps += dependency('appleframeworks', modules: ['IOKit', 'CoreFoundation'],
                                      include_type: 'system')
+  # SystemConfiguration: mac_gui_sessions.cpp reads State:/Users/ConsoleUser from the dynamic store # personal-data-ok: a SystemConfiguration key name, not a home path
+  # (the signed-in sessions the user-session bridge may reach). Hard dependency, like IOKit above.
+  agent_platform_deps += dependency('appleframeworks', modules: ['SystemConfiguration', 'CoreFoundation'],
+                                     include_type: 'system')
   # Endpoint Security (A0): shared top-level probe (meson.build), consumed
   # here for agent-core's pure ES helpers (es_client.hpp). Both the Command
   # Line Tools and Xcode SDKs ship ES, so these lists are normally non-empty.
@@ -93,9 +97,26 @@ elif host_machine.system() == 'windows'
   endforeach
 endif
 
+# macOS: the user-session bridge's XPC backend is Objective-C++ (session_bridge_mac.mm). An objcpp TU
+# gets none of this target's cpp_args, so the export define and the platform defines are passed again,
+# with the shared objcpp flags; and its link needs apple_objcpp_link_args, or the library's
+# LC_BUILD_VERSION minos becomes the SDK's and the agent stops loading on the project's macOS floor
+# (docs/native-objcpp-conventions.md; tests/test_macos_deployment_target.py guards it).
+agent_core_mm_sources = []
+agent_core_objcpp_args = []
+agent_core_link_args = []
+if host_machine.system() == 'darwin'
+  agent_core_mm_sources += files('src/session_bridge_mac.mm')
+  agent_core_objcpp_args += ['-DYUZU_AGENT_CORE_BUILDING'] + agent_platform_args + apple_objcpp_args
+  # Which helper the daemon accepts (rules header, peer_requirement). Empty refuses every helper.
+  agent_core_objcpp_args += '-DYUZU_MAC_SESSION_PEER_IDENTITY="@0@"'.format(
+    get_option('macos_session_peer_identity'))
+  agent_core_link_args += apple_objcpp_link_args
+endif
+
 yuzu_agent_core_lib = shared_library(
   'yuzu_agent_core',
-  files('src/agent.cpp', 'src/agent_csr.cpp', 'src/battery_read.cpp', 'src/binary_version_read.cpp', 'src/bounded_collectors.cpp', 'src/bundle_id_read.cpp', 'src/cert_discovery.cpp', 'src/cert_store.cpp', 'src/cloud_identity.cpp', 'src/command_dedup_store.cpp', 'src/command_secrets.cpp', 'src/confined_fs_posix.cpp', 'src/confined_fs_win.cpp', 'src/detached_signature.cpp', 'src/device_load_read.cpp', 'src/dex_event.cpp', 'src/dex_linux_collector.cpp', 'src/dex_linux_journal.cpp', 'src/dex_linux_kmsg.cpp', 'src/dex_linux_proc.cpp', 'src/dex_linux_storage.cpp', 'src/dex_linux_sysfs.cpp', 'src/dex_macos_collector.cpp', 'src/dex_macos_iokit.cpp', 'src/dex_macos_oslog.cpp', 'src/dex_macos_perf.cpp', 'src/dex_macos_signals.cpp', 'src/dex_observer.cpp', 'src/dex_perf_breach.cpp', 'src/dex_rate_limiter.cpp', 'src/dex_signal_catalog.cpp', 'src/dex_win_poll.cpp', 'src/dism_bounded_call.cpp', 'src/es_client.cpp', 'src/file_content_read.cpp', 'src/file_hash.cpp', 'src/fork_lock.cpp', 'src/guard_file.cpp', 'src/guard_registry.cpp', 'src/guard_service.cpp', 'src/guard_systemd.cpp', 'src/guardian_arm_ack.cpp', 'src/guardian_boot_epoch.cpp', 'src/guardian_convergence_scheduler.cpp', 'src/guardian_detached_worker_role.cpp', 'src/guardian_drift_event.cpp', 'src/guardian_engine.cpp', 'src/guardian_journal_format.cpp', 'src/guardian_lifecycle_journal.cpp', 'src/guardian_outbox_drain_worker.cpp', 'src/guardian_rule_eval.cpp', 'src/guardian_scope_guard.cpp', 'src/guardian_spark_runtime.cpp', 'src/guardian_spark_send.cpp', 'src/guardian_spark_timing.cpp', 'src/guardian_state_reader.cpp', 'src/identity_store.cpp', 'src/installed_software_v3.cpp', 'src/keychain_read.cpp', 'src/kv_store.cpp', 'src/local_dispatcher.cpp', 'src/log_handoff.cpp', 'src/msi_database_read.cpp', 'src/net_quality_sampler.cpp', 'src/network_interfaces.cpp', 'src/offline_hive_mutex.cpp', 'src/passwd_lookup.cpp', 'src/pkgdb_files_read.cpp', 'src/plugin_loader.cpp', 'src/proc_snapshot_read.cpp', 'src/process_enum.cpp', 'src/resilience_strategy.cpp', 'src/sdk_utilities.cpp', 'src/server_address_resolver.cpp', 'src/session_bridge.cpp', 'src/session_bridge_win.cpp', 'src/session_helper.cpp', 'src/spark_disk.cpp', 'src/spark_engine.cpp', 'src/spark_file.cpp', 'src/spark_interval.cpp', 'src/spark_registry.cpp', 'src/spark_service.cpp', 'src/spark_spec.cpp', 'src/spark_startup.cpp', 'src/subprocess_runner.cpp', 'src/sync_canonical.cpp', 'src/sync_scheduler.cpp', 'src/sync_source_app_perf.cpp', 'src/sync_source_app_usage.cpp', 'src/sync_source_device_ci.cpp', 'src/sync_source_installed_software.cpp', 'src/sync_source_software_licensing.cpp', 'src/temp_file.cpp', 'src/trigger_engine.cpp', 'src/update_signature_mode.cpp', 'src/updater.cpp', 'src/win_account_enum.cpp', 'src/win_account_sid.cpp', 'src/win_adapter_list.cpp', 'src/win_cert_store_read.cpp', 'src/win_join_info.cpp', 'src/win_etw_sessions.cpp', 'src/win_ntfs_enum.cpp', 'src/win_physical_drives.cpp', 'src/win_registry_read.cpp', 'src/win_session_enum.cpp', 'src/win_session_task.cpp', 'src/win_share_enum.cpp', 'src/win_vss_snapshots.cpp', 'src/win_wts_sessions.cpp', 'src/wua_noop_callback.cpp'),
+  agent_core_mm_sources + files('src/agent.cpp', 'src/agent_csr.cpp', 'src/battery_read.cpp', 'src/binary_version_read.cpp', 'src/bounded_collectors.cpp', 'src/bundle_id_read.cpp', 'src/cert_discovery.cpp', 'src/cert_store.cpp', 'src/clock_suspend_inclusive.cpp', 'src/cloud_identity.cpp', 'src/command_dedup_store.cpp', 'src/command_secrets.cpp', 'src/confined_fs_posix.cpp', 'src/confined_fs_win.cpp', 'src/detached_signature.cpp', 'src/device_load_read.cpp', 'src/dex_event.cpp', 'src/dex_linux_collector.cpp', 'src/dex_linux_journal.cpp', 'src/dex_linux_kmsg.cpp', 'src/dex_linux_proc.cpp', 'src/dex_linux_storage.cpp', 'src/dex_linux_sysfs.cpp', 'src/dex_macos_collector.cpp', 'src/dex_macos_iokit.cpp', 'src/dex_macos_oslog.cpp', 'src/dex_macos_perf.cpp', 'src/dex_macos_signals.cpp', 'src/dex_observer.cpp', 'src/dex_perf_breach.cpp', 'src/dex_rate_limiter.cpp', 'src/dex_signal_catalog.cpp', 'src/dex_win_poll.cpp', 'src/dism_bounded_call.cpp', 'src/efi_variable_read.cpp', 'src/es_client.cpp', 'src/file_content_read.cpp', 'src/file_hash.cpp', 'src/fork_lock.cpp', 'src/guard_file.cpp', 'src/guard_registry.cpp', 'src/guard_service.cpp', 'src/guard_systemd.cpp', 'src/guardian_arm_ack.cpp', 'src/guardian_boot_epoch.cpp', 'src/guardian_convergence_scheduler.cpp', 'src/guardian_detached_worker_role.cpp', 'src/guardian_drift_event.cpp', 'src/guardian_engine.cpp', 'src/guardian_journal_format.cpp', 'src/guardian_lifecycle_journal.cpp', 'src/guardian_outbox_drain_worker.cpp', 'src/guardian_rule_eval.cpp', 'src/guardian_scope_guard.cpp', 'src/guardian_spark_runtime.cpp', 'src/guardian_spark_send.cpp', 'src/guardian_spark_timing.cpp', 'src/guardian_state_reader.cpp', 'src/identity_store.cpp', 'src/installed_software_v3.cpp', 'src/keychain_read.cpp', 'src/kv_store.cpp', 'src/local_dispatcher.cpp', 'src/log_handoff.cpp', 'src/mac_gui_sessions.cpp', 'src/mac_session_trigger.cpp', 'src/msi_database_read.cpp', 'src/net_quality_sampler.cpp', 'src/network_interfaces.cpp', 'src/offline_hive_mutex.cpp', 'src/passwd_lookup.cpp', 'src/pkgdb_files_read.cpp', 'src/plugin_loader.cpp', 'src/proc_snapshot_read.cpp', 'src/process_enum.cpp', 'src/resilience_strategy.cpp', 'src/sdk_utilities.cpp', 'src/server_address_resolver.cpp', 'src/session_bridge.cpp', 'src/session_bridge_win.cpp', 'src/session_helper.cpp', 'src/spark_disk.cpp', 'src/spark_engine.cpp', 'src/spark_file.cpp', 'src/spark_interval.cpp', 'src/spark_registry.cpp', 'src/spark_service.cpp', 'src/spark_spec.cpp', 'src/spark_startup.cpp', 'src/subprocess_runner.cpp', 'src/sync_canonical.cpp', 'src/sync_scheduler.cpp', 'src/sync_source_app_perf.cpp', 'src/sync_source_app_usage.cpp', 'src/sync_source_device_ci.cpp', 'src/sync_source_installed_software.cpp', 'src/sync_source_software_licensing.cpp', 'src/temp_file.cpp', 'src/trigger_engine.cpp', 'src/update_signature_mode.cpp', 'src/updater.cpp', 'src/win_account_enum.cpp', 'src/win_account_sid.cpp', 'src/win_adapter_list.cpp', 'src/win_cert_store_read.cpp', 'src/win_join_info.cpp', 'src/win_etw_sessions.cpp', 'src/win_ntfs_enum.cpp', 'src/win_physical_drives.cpp', 'src/win_registry_read.cpp', 'src/win_session_enum.cpp', 'src/win_session_task.cpp', 'src/win_share_enum.cpp', 'src/win_volumes.cpp', 'src/win_vss_snapshots.cpp', 'src/win_wts_sessions.cpp', 'src/wua_noop_callback.cpp'),
   include_directories: [
     include_directories('include'),
     include_directories('../../sdk/include'),
@@ -104,6 +125,8 @@ yuzu_agent_core_lib = shared_library(
   ],
   dependencies: [yuzu_sdk_dep, yuzu_proto_dep, spdlog_dep, sqlite3_dep, nlohmann_dep] + agent_crypto_deps + agent_platform_deps,
   cpp_args: ['-DYUZU_AGENT_CORE_BUILDING'] + agent_platform_args,
+  objcpp_args: agent_core_objcpp_args,
+  link_args: agent_core_link_args,
   install: true,
 )
 
@@ -146,6 +169,34 @@ yuzu_agent_exe = executable(
   dependencies: [yuzu_agent_core_dep, spdlog_dep, cli11_dep, sqlite3_dep],
   install: true,
 )
+
+# The user-session helper on macOS: the program launchd starts in a signed-in user's session (the
+# LaunchAgent in deploy/packaging/macos). A plain Mach-O with its Info.plist embedded (no Dock icon, and
+# the bundle identifier the daemon's code-signing requirement names), over yuzu_agent_core. AppKit links
+# into this executable only: its main thread runs NSApplication's event loop, which is what delivers input
+# to the panels a plugin draws. The release signing step re-signs it with `codesign -i <identifier>`: the
+# linker signs with the file name, and only that step binds the embedded Info.plist.
+if host_machine.system() == 'darwin'
+  session_helper_plist = meson.current_source_dir() / 'src' / 'session_helper_mac.plist'
+  yuzu_session_helper_exe = executable(
+    'yuzu-session-helper',
+    files('src/session_helper_mac_main.mm'),
+    include_directories: [
+      include_directories('include'),
+      include_directories('../../sdk/include'),
+      include_directories('../shared'),
+    ],
+    dependencies: [
+      yuzu_agent_core_dep,
+      spdlog_dep,
+      dependency('appleframeworks', modules: ['AppKit'], required: true, include_type: 'system'),
+    ],
+    objcpp_args: apple_objcpp_args,
+    link_args: ['-Wl,-sectcreate,__TEXT,__info_plist,' + session_helper_plist] + apple_objcpp_link_args,
+    link_depends: files('src/session_helper_mac.plist'),
+    install: true,
+  )
+endif
 
 # The user-session helper (Windows only): the program the installer-registered task starts in a
 # signed-in user's session. A GUI-subsystem stub over yuzu_agent_core.dll; the daemon loads no code

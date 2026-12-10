@@ -3,7 +3,7 @@
 /// @file test_guardian_api_double.hpp
 /// FnGuardianApi — a test-only `GuardianApi` adapter backed by plain
 /// `std::function`s, mirroring `FnWorkflowApi`/`FnScheduleApi`/`FnVerifyApi`.
-/// Lets a route/MCP test inject an ARBITRARY result for any of the eight
+/// Lets a route/MCP test inject an ARBITRARY result for any of the ten
 /// methods — including a store degrade (`std::unexpected`/`nullopt`) —
 /// without standing up a real `GuaranteedStateStore`/`BaselineStore`/
 /// Postgres connection, and (its real purpose) lets a seam-bypass tripwire
@@ -17,7 +17,7 @@
 /// An unwired (default-constructed, empty `std::function`) field answers
 /// with the SAME "unavailable" shape `LocalGuardianApi` uses for a null
 /// backing store, so a test that only cares about ONE method can leave the
-/// other seven at their default-empty without accidentally exercising an
+/// other nine at their default-empty without accidentally exercising an
 /// unrelated code path.
 ///
 /// NOT for production use — the production factory is
@@ -59,15 +59,25 @@ public:
     using ListEventsFn = std::function<std::vector<yuzu::server::GuaranteedStateEventRow>(
         const yuzu::server::GuaranteedStateEventQuery&)>;
 
+    using ListBaselinesFn =
+        std::function<std::expected<yuzu::server::BaselineList, std::string>()>;
+    using GetBaselineDetailFn = std::function<std::expected<
+        std::optional<yuzu::server::BaselineDetail>, yuzu::server::GuaranteedStateReadError>(
+        const std::string&)>;
+
     FnGuardianApi(ListRulesFn list_rules_fn = {}, GetRuleFn get_rule_fn = {},
                  StatusFn status_fn = {}, AgentStatusFn agent_status_fn = {},
                  RuleStatusFn rule_status_fn = {}, DeviceGuardsFn device_guards_fn = {},
-                 DeviceComplianceFn device_compliance_fn = {}, ListEventsFn list_events_fn = {})
+                 DeviceComplianceFn device_compliance_fn = {}, ListEventsFn list_events_fn = {},
+                 ListBaselinesFn list_baselines_fn = {},
+                 GetBaselineDetailFn get_baseline_detail_fn = {})
         : list_rules_fn_(std::move(list_rules_fn)), get_rule_fn_(std::move(get_rule_fn)),
           status_fn_(std::move(status_fn)), agent_status_fn_(std::move(agent_status_fn)),
           rule_status_fn_(std::move(rule_status_fn)), device_guards_fn_(std::move(device_guards_fn)),
           device_compliance_fn_(std::move(device_compliance_fn)),
-          list_events_fn_(std::move(list_events_fn)) {}
+          list_events_fn_(std::move(list_events_fn)),
+          list_baselines_fn_(std::move(list_baselines_fn)),
+          get_baseline_detail_fn_(std::move(get_baseline_detail_fn)) {}
 
     [[nodiscard]] std::expected<std::vector<yuzu::server::GuaranteedStateRuleRow>, std::string>
     list_rules() const override {
@@ -151,6 +161,21 @@ public:
         return list_events_fn_(q);
     }
 
+    [[nodiscard]] std::expected<yuzu::server::BaselineList, std::string>
+    list_baselines() const override {
+        if (!list_baselines_fn_)
+            return std::unexpected(std::string{"FnGuardianApi: list_baselines unwired"});
+        return list_baselines_fn_();
+    }
+
+    [[nodiscard]] std::expected<std::optional<yuzu::server::BaselineDetail>,
+                                yuzu::server::GuaranteedStateReadError>
+    get_baseline_detail(const std::string& baseline_id) const override {
+        if (!get_baseline_detail_fn_)
+            return std::unexpected(yuzu::server::GuaranteedStateReadError::kDegraded);
+        return get_baseline_detail_fn_(baseline_id);
+    }
+
 private:
     ListRulesFn list_rules_fn_;
     GetRuleFn get_rule_fn_;
@@ -160,6 +185,8 @@ private:
     DeviceGuardsFn device_guards_fn_;
     DeviceComplianceFn device_compliance_fn_;
     ListEventsFn list_events_fn_;
+    ListBaselinesFn list_baselines_fn_;
+    GetBaselineDetailFn get_baseline_detail_fn_;
 };
 
 } // namespace yuzu::server::test

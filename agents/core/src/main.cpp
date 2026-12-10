@@ -541,6 +541,12 @@ int main(int argc, char* argv[]) {
                  "telemetry). Deploy-time opt-out; not a server-side runtime toggle.")
         ->envname("YUZU_AGENT_DEX_DISABLE");
 
+    app.add_flag("--clock-offset-disable", cfg.clock_offset_disable,
+                 "Stop measuring this endpoint's clock offset against the heartbeat "
+                 "responder: compute nothing and send no yuzu.clock_* heartbeat tag. "
+                 "Deploy-time opt-out; not a server-side runtime toggle.")
+        ->envname("YUZU_AGENT_CLOCK_OFFSET_DISABLE");
+
     app.add_flag("--inventory-disable", cfg.inventory_disable,
                  "Disable the daily installed-software inventory sync (ADR-0016): collect "
                  "and push no installed-software inventory. Deploy-time opt-out for "

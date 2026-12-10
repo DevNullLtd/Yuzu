@@ -3,6 +3,8 @@
 #include "guardian_rule_spec.hpp"
 
 #include "guardian_resilience_schema.hpp"
+#include "guardian_rule_body_shape.hpp" // kRuleSpecMaxBytes
+#include "guardian_spark_pairs.hpp"      // kKnownGuardAssertionTypes (the published set)
 #include "guardian_schema_registry.hpp" // supported_registry_hives / value_types
 
 #include <yuzu/guardian_file_hash_limits.hpp> // kMaxFileHashBytes (#2233 item 6)
@@ -13,6 +15,7 @@
 #include <cctype>
 #include <charconv>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -58,6 +61,40 @@ std::string str_param(const nlohmann::json& params, const char* k) {
     return {};
 }
 
+// A PRESENT member of `obj` that is not a JSON string is refused with a fixed text naming the
+// member ("assertion.params.hive must be a JSON string"); nullopt when absent or a string. The
+// `what` prefix is a literal supplied by the caller, never caller bytes.
+std::optional<ResilienceParamError> string_member_error(const nlohmann::json& obj, const char* what,
+                                                        std::initializer_list<const char*> keys) {
+    for (const char* k : keys) {
+        const auto it = obj.find(k);
+        if (it != obj.end() && !it->is_string())
+            return ResilienceParamError{std::string(what) + k + " must be a JSON string",
+                                        std::string("set ") + what + k + " to a JSON string"};
+    }
+    return std::nullopt;
+}
+
+// The top-level type and params of each structured block (spark / assertion / remediation): a
+// present `type` must be a JSON string and a present `params` a JSON object. Before this, a
+// non-string `type` THREW out of `.value("type", ...)` and a non-object `params` was either
+// replaced by `{}` for validation (the original still stored) or skipped the resilience check.
+// Runs on blocks that are objects only: a non-object block is refused by the callers' type table
+// (guardian_rule_body_shape.hpp) before derive_rule_spec runs.
+std::optional<ResilienceParamError> block_shape_error(const nlohmann::json& body,
+                                                      const char* block) {
+    const auto b = body.find(block);
+    if (b == body.end() || !b->is_object())
+        return std::nullopt;
+    if (const auto t = b->find("type"); t != b->end() && !t->is_string())
+        return ResilienceParamError{std::string(block) + ".type must be a JSON string",
+                                    std::string("set ") + block + ".type to a JSON string"};
+    if (const auto p = b->find("params"); p != b->end() && !p->is_object())
+        return ResilienceParamError{std::string(block) + ".params must be a JSON object",
+                                    std::string("set ") + block + ".params to a JSON object"};
+    return std::nullopt;
+}
+
 // Validate the assertion params against the published supported sets (H2), the
 // enforce-write dangerous-key denylist (H1, contract §6) and basic file-assertion
 // sanity (M1) — lenient where the agent is lenient, fail-loud where a value would
@@ -71,6 +108,11 @@ validate_assertion_params(const std::string& assertion_type, const nlohmann::jso
             : nlohmann::json::object();
 
     if (assertion_type == "registry-value-equals") {
+        // A present non-string member used to read as "" and be refused with a misleading text
+        // (or, for value_name and expected, be stored as sent).
+        if (auto err = string_member_error(params, "assertion.params.",
+                                           {"hive", "key", "value_name", "value_type", "expected"}))
+            return err;
         const std::string hive = str_param(params, "hive");
         const std::string key = str_param(params, "key");
         const std::string value_type = str_param(params, "value_type");
@@ -98,6 +140,8 @@ validate_assertion_params(const std::string& assertion_type, const nlohmann::jso
     }
 
     if (assertion_type == "file-exists") {
+        if (auto err = string_member_error(params, "assertion.params.", {"path", "expected"}))
+            return err;
         if (str_param(params, "path").empty())
             return ResilienceParamError{"file-exists assertion requires a non-empty 'path'",
                                         "set assertion.params.path to the absolute file path"};
@@ -112,6 +156,8 @@ validate_assertion_params(const std::string& assertion_type, const nlohmann::jso
     }
 
     if (assertion_type == "file-hash-equals") {
+        if (auto err = string_member_error(params, "assertion.params.", {"path", "expected_hash"}))
+            return err;
         if (str_param(params, "path").empty())
             return ResilienceParamError{"file-hash-equals assertion requires a non-empty 'path'",
                                         "set assertion.params.path to the absolute file path"};
@@ -168,6 +214,16 @@ validate_assertion_params(const std::string& assertion_type, const nlohmann::jso
             return ResilienceParamError{
                 "settle_ms must be a non-negative integer",
                 "set assertion.params.settle_ms in milliseconds, or omit it"};
+        // The wire forms are a whole number or a numeric string: a boolean, object, array or
+        // null, a negative or a fractional number was accepted and left to the agent. (A numeric
+        // zero stays the agent's rule, as for max_bytes.)
+        if (params.contains("settle_ms") && !params["settle_ms"].is_string() &&
+            !params["settle_ms"].is_number_unsigned() &&
+            !(params["settle_ms"].is_number_integer() &&
+              params["settle_ms"].get<std::int64_t>() >= 0))
+            return ResilienceParamError{
+                "settle_ms must be a non-negative integer",
+                "set assertion.params.settle_ms in milliseconds, or omit it"};
         return std::nullopt;
     }
 
@@ -184,6 +240,8 @@ validate_assertion_params(const std::string& assertion_type, const nlohmann::jso
                 "unsupported service assertion '" + assertion_type + "'",
                 "use an assertion published by GET /api/v1/guaranteed-state/schemas "
                 "(service-running, service-stopped)"};
+        if (auto err = string_member_error(params, "assertion.params.", {"service_name"}))
+            return err;
         const std::string svc = str_param(params, "service_name");
         if (svc.empty())
             return ResilienceParamError{
@@ -208,9 +266,9 @@ validate_assertion_params(const std::string& assertion_type, const nlohmann::jso
         return std::nullopt;
     }
 
-    // Unknown assertion type is not this validator's job to gate — the agent marks
-    // an unknown assertion errored (G11). derive_rule_spec validates only the
-    // types we publish in the schema catalog.
+    // An unknown assertion type is refused by derive_rule_spec itself, before this runs (it is
+    // stored and never armed otherwise); this validator checks only the params of the types the
+    // schema catalog publishes.
     return std::nullopt;
 }
 
@@ -337,6 +395,15 @@ RuleSpecResult derive_rule_spec(const nlohmann::json& body, const std::string& n
             return body[key];
         return nlohmann::json::object();
     };
+    // Nested types first (SG-5): everything below reads `type` with `.value(...)`, which THROWS on
+    // a present non-string, and treats a non-object `params` as absent. The callers' top-level type
+    // table (guardian_rule_body_shape.hpp) guarantees each block is an object or absent, so the
+    // `json_block` leniency for a non-object block below is unreachable from them.
+    for (const char* block : {"spark", "assertion", "remediation"})
+        if (auto err = block_shape_error(body, block)) {
+            out.error = std::move(err);
+            return out;
+        }
     nlohmann::json spark = json_block("spark");
     nlohmann::json assertion = json_block("assertion");
     nlohmann::json remediation = json_block("remediation");
@@ -357,6 +424,33 @@ RuleSpecResult derive_rule_spec(const nlohmann::json& body, const std::string& n
                 "(each with a 'type')",
                 "include spark.type and assertion.type, or omit all structured blocks for a "
                 "metadata-only update"};
+        return out;
+    }
+
+    // A spark or assertion type this server does not publish is stored and never armed (the agent
+    // marks it errored). The texts do not echo the caller's value.
+    if (std::find(kKnownGuardSparkTypes.begin(), kKnownGuardSparkTypes.end(),
+                  std::string_view(spark_type)) == kKnownGuardSparkTypes.end()) {
+        out.error = ResilienceParamError{
+            "unsupported spark type",
+            "use a spark type published by GET /api/v1/guaranteed-state/schemas"};
+        return out;
+    }
+    if (std::find(kKnownGuardAssertionTypes.begin(), kKnownGuardAssertionTypes.end(),
+                  std::string_view(assertion_type)) == kKnownGuardAssertionTypes.end()) {
+        out.error = ResilienceParamError{
+            "unsupported assertion type",
+            "use an assertion type published by GET /api/v1/guaranteed-state/schemas"};
+        return out;
+    }
+
+    // A published spark with a published assertion that it does not arm with is stored and never
+    // armed on either agent backend (kKnownGuardPairs). The text names no caller value.
+    if (!guard_spark_assertion_fit(spark_type, assertion_type)) {
+        out.error = ResilienceParamError{
+            "this spark type and assertion type cannot be armed together",
+            "pair registry-change with registry-value-equals, file-change with file-exists or "
+            "file-hash-equals, and service-status-change with service-running or service-stopped"};
         return out;
     }
 
@@ -394,11 +488,32 @@ RuleSpecResult derive_rule_spec(const nlohmann::json& body, const std::string& n
     // JCS-canonicalised — full RFC-8785 canonicalisation lands with rule signing
     // (contract G3, deferred).
     out.spec_json = spec.dump();
+    if (out.spec_json.size() > kRuleSpecMaxBytes) {
+        out = RuleSpecResult{};
+        out.error =
+            ResilienceParamError{"the structured spark, assertion and remediation blocks are too "
+                                 "large: the compact spec "
+                                 "and its generated yaml_source may each be at most 65536 bytes",
+                                 "shorten the params"};
+        return out;
+    }
     // yaml_source is a generated, never-parsed human-readable rendering (decision
     // 1). JSON is a valid YAML subset, so a header-commented pretty dump is honest.
     out.yaml_source =
         "# Guardian Guard (generated rendering — authoritative form is the structured spec)\n" +
         spec.dump(2) + "\n";
+    // The indented rendering is larger than the compact spec (whitespace per nesting level), so
+    // a spec under its own bound can render over the `yaml_source` bound: refused here, with the
+    // one text for both, so a stored `yaml_source` is never larger than the documented bound.
+    if (out.yaml_source.size() > kRuleYamlSourceMaxBytes) {
+        out = RuleSpecResult{};
+        out.error =
+            ResilienceParamError{"the structured spark, assertion and remediation blocks are too "
+                                 "large: the compact spec "
+                                 "and its generated yaml_source may each be at most 65536 bytes",
+                                 "shorten the params"};
+        return out;
+    }
     return out;
 }
 

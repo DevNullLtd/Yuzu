@@ -12,12 +12,29 @@ if host_machine.system() == 'windows'
   ]
 endif
 
+# macOS: the native form and the notice panel are Objective-C++ on AppKit (interaction_form_mac.mm),
+# drawn on the main queue of the user-session helper. An objcpp TU gets none of the cpp flags, and its
+# link needs apple_objcpp_link_args or the plugin stops loading on the project's macOS floor
+# (docs/native-objcpp-conventions.md; tests/test_macos_deployment_target.py guards it).
+interaction_sources = files('src/interaction_form_win.cpp', 'src/interaction_plugin.cpp')
+interaction_objcpp_args = []
+interaction_link_args = []
+if host_machine.system() == 'darwin'
+  interaction_sources += files('src/interaction_form_mac.mm')
+  interaction_deps += dependency('appleframeworks', modules: ['AppKit', 'Foundation'],
+                                 required: true, include_type: 'system')
+  interaction_objcpp_args += apple_objcpp_args
+  interaction_link_args += apple_objcpp_link_args
+endif
+
 interaction_plugin_lib = shared_library(
   'interaction',
-  files('src/interaction_form_win.cpp', 'src/interaction_plugin.cpp'),
+  interaction_sources,
   name_prefix: '',
   include_directories: include_directories('../../shared'),  # win_str.hpp (#1681)
   dependencies: interaction_deps,
+  objcpp_args: interaction_objcpp_args,
+  link_args: interaction_link_args,
   install: true,
   install_dir: get_option('libdir') / 'yuzu' / 'plugins',
 )

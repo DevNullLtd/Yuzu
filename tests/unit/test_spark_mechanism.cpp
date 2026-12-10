@@ -37706,4 +37706,391 @@ TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this p
     SUCCEED("tally reported");
 }
 
+// ── #10013: the Registry sweeper sleeps above 256 watches ────────────────────
+//
+// Before the fix a pass that stopped at kSweepMaxItems (256) watches re-nudged itself whether or
+// not any watch was due, so with 257 or more watches the sweeper never slept (about 56,000 passes
+// a second on an idle agent). The fix: one wake earns one rotation (the visits counted since the
+// wake are compared with the live watch count, so for a stable watch set every watch is visited
+// at least once per wake; a watch erased between passes can end a rotation early, and owed work
+// is then picked up by the next wake from next_wake_locked(); the pass loop wraps, so above 256
+// watches a watch can be visited twice in one wake), then the sweeper sleeps on
+// next_wake_locked(); a pass that made no progress does not continue. The cases below use a
+// stable watch set.
+//
+// These cases are hidden (`[.]`) and run only through the dedicated Windows-only entry
+// 'agent spark registry sweeper scale (#10013)' in tests/meson.build, selected by [10013]: arming
+// up to 500 real keys costs seconds, and the agent shards B and D have almost no headroom.
+//
+// Status (author-reported, one Windows rig, release build; the evidence is local to the author
+// and uncommitted). On 2026-12-09 the first three cases were built under MSVC and run against the
+// fixed Registry mechanism, and all three passed in 3 of 3 runs (about 1.6 s each and about 5 s
+// together); that run predates the RAII change to ScratchRegTree, the zero-progress guard, the
+// quiet-window bound constant, the 60 s meson timeout, the removal of is_parallel: false and the
+// fourth case. On 2026-12-10 the final code was built at merged tip 3eb0b9925a (the merge with
+// origin/dev compiled) and all four cases passed in 3 of 3 runs: 257 idle 1.63 s, the 256 control
+// 1.63 s, zero-progress 1.67 s, rotation at 500 watches 2.27 s, 7.3 s wall for the four. They have
+// still never run on a CI Windows leg. Against the unfixed spark_registry.cpp (the b6c1622572 file,
+// identical to origin/dev's) the 257, zero-progress and rotation-at-500 cases FAILED at their
+// stable_for settle checks and the 256 control passed, as designed (28.5 s wall, not killed by the
+// meson timeout). Mutants run once each: M-a and M-e (named in the fourth case) fail case 4 alone,
+// the other three cases pass. The other mutants named in this block were not run.
+//
+// Why each fails on the unfixed code (the failure was observed on the rig as stated above; the
+// mechanism given here is reasoned from the code): the unfixed sweeper re-nudges on every
+// pass that reaches the 256-item cap, so at N=257 the pass counter never stops moving and the
+// stable_for() below cannot settle (and the arming loop contends with a sweeper that holds mu_
+// for most of every pass); in the zero-progress case the unfixed truncation site nudges
+// unconditionally, so a pass that spent its 5 ms budget before its first visit repeats at once.
+// The N=256 case is a CONTROL: it passes on the unfixed code, because the cap is never reached.
+// The fourth case (a rotation's pass count) is the only one that fails a sweeper that sleeps but
+// never continues a rotation; its mutant analysis is in the case. It measures each of two nudges
+// once and requires [2, 4] passes from each. It can false-red on a scheduler stall of more than
+// 5 ms before the first visit of the first pass (delta 1 on correct code): a known LOW flake that
+// a rerun clears, accepted by the owner (not observed in the 3 rig runs of 2026-12-10). There is
+// no retry, because a retry would let a defect that suppresses exactly one nudge pass (gap (d) of
+// docs/spark-flip-gate.md).
+// The quiet-window bound is kQuietWindowSlackPasses (10 passes in one second), not 2: at N=257 one
+// stray wake is already two passes. The unfixed sweeper exceeds it by at least 6 times in
+// every case that discriminates (the derivation is at each use).
+namespace {
+
+/// Passes tolerated in a one second quiet window. Nothing is due, so the fixed sweeper adds none;
+/// the slack absorbs stray wakes (one wake is two passes at N=257, one pass otherwise). Each use
+/// documents why 10 still discriminates: the unfixed sweeper adds tens of thousands of passes
+/// (N=257) or about 64 to 83 (the zero-progress case) in the same window.
+constexpr std::size_t kQuietWindowSlackPasses = 10;
+
+/// A scratch parent key with zero-padded children `k0000`, `k0001`, ... under HKCU. The name salt
+/// is ScratchRegKey's (pid plus a process salt). Declare it BEFORE the engine so a fatal REQUIRE
+/// destroys the engine (joining its threads) before the keys go away. Every key has an RAII
+/// owner: each child is an OwnedRegKey (closes its handle, then deletes the key by name), and the
+/// owners are declared AFTER `base`, so they are destroyed first and the parent is deleted
+/// (ScratchRegKey's destructor, by name) only once it has no children. There is no explicit
+/// destructor and no manual close. Both vectors are reserved before the first key is created, and
+/// each owner is recorded in `children` (the one step that can allocate) before it is moved into
+/// the reserved `owners`, so nothing throws between a create and its owner.
+struct ScratchRegTree {
+    ScratchRegKey base;
+    std::vector<std::unique_ptr<OwnedRegKey>> owners; ///< declared after `base`: destroyed first
+    std::vector<std::string> children; ///< full subkey paths under HKCU, in map (lexical) order
+    ScratchRegTree(const char* tag, std::size_t n) : base(tag) {
+        owners.reserve(n);
+        children.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            std::string idx = std::to_string(i);
+            idx.insert(0, idx.size() < 4 ? 4 - idx.size() : 0, '0');
+            auto key = std::make_unique<OwnedRegKey>(base.sub + "\\k" + idx, KEY_SET_VALUE);
+            if (key->h == nullptr)
+                break; // children.size() != n: the case REQUIREs the count
+            children.push_back(key->sub);
+            owners.push_back(std::move(key)); // within the reserved capacity: cannot throw
+        }
+    }
+    ScratchRegTree(const ScratchRegTree&) = delete;
+    ScratchRegTree& operator=(const ScratchRegTree&) = delete;
+};
+
+/// Arms `n` registry watches through one consumer, waits until every one reports Notification,
+/// then requires the sweeper to go quiet: the pass counter settles, and a further one second
+/// window adds at most kQuietWindowSlackPasses passes (nothing is due: verification is off,
+/// nothing fired).
+void require_idle_sweeper_sleeps(const char* tag, std::size_t n) {
+    ScratchRegTree tree(tag, n);
+    REQUIRE(tree.children.size() == n);
+    // Declared BEFORE `engine` (locals unwind in reverse): a fatal REQUIRE then destroys the
+    // engine, joining its threads, before this state their callbacks capture.
+    Collector got;
+    std::atomic<std::size_t> passes{0}; // sweeper passes so far (sweep_hook below)
+    SparkEngine engine;
+    auto mech = make_registry_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::Registry, std::move(mech)).has_value());
+    {
+        RegistryMechanismTestControls ctl;
+        ctl.sweep_hook = [&passes] { passes.fetch_add(1, std::memory_order_relaxed); };
+        REQUIRE(set_registry_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    engine.start();
+
+    std::vector<SparkEngine::SubscriptionId> subs;
+    subs.reserve(n);
+    for (const auto& sub : tree.children) {
+        auto id = engine.arm(*c, registry_spec("HKCU", sub));
+        REQUIRE(id.has_value());
+        subs.push_back(*id);
+    }
+    REQUIRE(eventually(
+        [&] {
+            for (const auto& id : subs) {
+                auto est = engine.subscription_establishment(id);
+                if (!est.has_value() || est->coverage != SparkCoverage::Notification)
+                    return false;
+            }
+            return true;
+        },
+        30000ms));
+
+    // The pass counter settles: a sweeper that never sleeps fails HERE (unfixed, N > 256).
+    REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 500ms, 10000ms));
+    // And stays quiet: nothing is due, so the expected delta over the window is 0. The slack
+    // covers stray wakes: at N=257 one wake is two passes (the first makes 256 visits, the second
+    // also makes 256: one new watch and 255 repeats, because the loop wraps), so a bound of two
+    // would fail on a single stray wake. Discrimination: the unfixed sweeper made 61,000 to
+    // 66,000 passes a second at N=257 and 300 (author-reported bisect, one Windows rig, no test
+    // hook installed; the record is in docs/spark-flip-gate.md, #10013), so the window sees tens
+    // of thousands of passes against a bound of 10, a margin of more than 5,000 times (and the
+    // stable_for above fails first on unfixed code).
+    const auto before = passes.load(std::memory_order_relaxed);
+    std::this_thread::sleep_for(1000ms);
+    const auto after = passes.load(std::memory_order_relaxed);
+    INFO("watches: " << n << ", passes in the 1 s idle window: " << (after - before));
+    CHECK(after - before <= kQuietWindowSlackPasses);
+
+    for (const auto& id : subs)
+        engine.disarm(id);
+    engine.stop();
+}
+
+} // namespace
+
+TEST_CASE("Registry sweeper (real mechanism): 257 idle watches let the sweeper sleep and it does "
+          "not spin on the item cap (#10013)",
+          "[spark][mechanism][windows][.][10013]") {
+    require_idle_sweeper_sleeps("s10013_257", 257);
+}
+
+TEST_CASE("Registry sweeper (real mechanism): CONTROL: 256 idle watches stay quiet as before "
+          "(#10013; passes on the unfixed code too)",
+          "[spark][mechanism][windows][.][10013]") {
+    require_idle_sweeper_sleeps("s10013_256", 256);
+}
+
+TEST_CASE("Registry sweeper (real mechanism): a pass that spends its 5 ms budget before its first "
+          "visit does not re-nudge itself (#10013)",
+          "[spark][mechanism][windows][.][10013]") {
+    // N <= 256 on purpose: this spin does not depend on the watch count. Nothing is due: every
+    // watch is Idle and Notification, verification is off, no probe is parked and an established
+    // watch has already counted its grace. (With work due the retry is immediate under every
+    // option, so the case would then say nothing.)
+    ScratchRegTree tree("s10013_zero", 3);
+    REQUIRE(tree.children.size() == 3);
+    // Declared BEFORE `engine` (locals unwind in reverse): a fatal REQUIRE then destroys the
+    // engine, joining its threads, before this state their callbacks capture.
+    Collector got;
+    std::atomic<std::size_t> passes{0};
+    std::atomic<bool> slow{false}; // the hook below sleeps only once this is set
+    SparkEngine engine;
+    auto mech = make_registry_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::Registry, std::move(mech)).has_value());
+    // set_registry_test_controls_for_test REPLACES every hook on each call, so the one hook that
+    // counts also sleeps on demand and is installed once, before start().
+    {
+        RegistryMechanismTestControls ctl;
+        ctl.sweep_hook = [&passes, &slow] {
+            passes.fetch_add(1, std::memory_order_relaxed);
+            if (slow.load(std::memory_order_relaxed))
+                std::this_thread::sleep_for(12ms); // over kSweepTimeBudget (5 ms)
+        };
+        REQUIRE(set_registry_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    engine.start();
+
+    std::vector<SparkEngine::SubscriptionId> subs;
+    for (const auto& sub : tree.children) {
+        auto id = engine.arm(*c, registry_spec("HKCU", sub));
+        REQUIRE(id.has_value());
+        subs.push_back(*id);
+    }
+    REQUIRE(eventually(
+        [&] {
+            for (const auto& id : subs) {
+                auto est = engine.subscription_establishment(id);
+                if (!est.has_value() || est->coverage != SparkCoverage::Notification)
+                    return false;
+            }
+            return true;
+        },
+        10000ms));
+    REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 300ms, 5000ms));
+
+    // From here every pass spends more than the budget before its first visit. One more pass may
+    // still run for a nudge already in flight; then the sweeper must sleep (fixed) rather than
+    // repeat about 80 times a second (unfixed: zero progress still set nudged_).
+    slow.store(true, std::memory_order_relaxed);
+    const auto pre = passes.load(std::memory_order_relaxed);
+    {
+        // Wake the sweeper once so a slow pass actually runs; the control call nudges it. The
+        // re-applied hook is the same one (a control call replaces every hook).
+        RegistryMechanismTestControls ctl;
+        ctl.sweep_hook = [&passes, &slow] {
+            passes.fetch_add(1, std::memory_order_relaxed);
+            if (slow.load(std::memory_order_relaxed))
+                std::this_thread::sleep_for(12ms);
+        };
+        REQUIRE(set_registry_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    // The slow pass must have run: without this, a dropped nudge in the control call would leave
+    // the counter flat and the quiet-window checks below would pass without exercising anything.
+    REQUIRE(eventually([&] { return passes.load(std::memory_order_relaxed) > pre; }, 5000ms));
+    REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 300ms, 5000ms));
+    const auto before = passes.load(std::memory_order_relaxed);
+    std::this_thread::sleep_for(1000ms);
+    const auto after = passes.load(std::memory_order_relaxed);
+    INFO("passes in the 1 s window with a 12 ms sweep_hook: " << (after - before));
+    // Slack as above (a stray wake here is one pass, since a zero-progress pass never continues).
+    // Discrimination, reasoned from the code and not measured: each unfixed pass sleeps 12 ms in
+    // the hook and then re-nudges at once, so a 1 s window holds about 64 passes (a 15.6 ms
+    // timer tick) to 83 passes (an exact 12 ms): at least 6 times the bound of 10.
+    CHECK(after - before <= kQuietWindowSlackPasses);
+
+    slow.store(false, std::memory_order_relaxed);
+    for (const auto& id : subs)
+        engine.disarm(id);
+    engine.stop();
+}
+
+TEST_CASE("Registry sweeper (real mechanism): one nudge earns a full rotation above 256 watches "
+          "and the next nudge earns another (#10013)",
+          "[spark][mechanism][windows][.][10013]") {
+    // What it pins: a wake above the 256-item cap is a ROTATION, not one pass. At N=500 a
+    // truncated pass that made progress continues while the visits counted since the wake began
+    // are fewer than the watches present (sweep_rotation_visited_ < watches_.size() at the
+    // truncation site of sweep_locked()), and sweeper_main() zeroes the count on a wake that is not
+    // a continuation. Expected passes per nudge at N=500: pass 1 makes 256 visits (256 < 500, so
+    // it continues), pass 2 makes 256 more (512 >= 500, so it stops): exactly 2. The bound is
+    // [2, 4]: one stray wake is a full rotation of its own (two more passes), and a loaded
+    // runner that spends the 5 ms budget early can add a pass when the pass had made progress;
+    // a third stray wake is not tolerated. The second nudge guards the shape where state sticks
+    // after one rotation: a defect that suppresses exactly one nudge (a hysteresis reset or an
+    // alternating flag) gives delta 1 on that nudge, and each nudge is measured once, so delta
+    // 1 on either nudge fails.
+    //
+    // KNOWN FLAKE (LOW, owner decision: accepted, no retry). The pass clock t_start is taken in
+    // sweep_locked() (spark_registry.cpp, about line 4347) before the reserves and the test
+    // hook, so a scheduler stall of more than 5 ms between t_start and the first visit of the
+    // FIRST pass spends the budget with nothing processed. That pass makes no progress and does
+    // not continue, so the nudge earns one pass: delta 1 on correct code, a false red. A rerun
+    // clears it. No retry is used on purpose: a retry would let a defect that suppresses
+    // exactly one nudge pass, which is a worse failure than a rare rerun. The residual of M-a
+    // plus a stray wake (below) is therefore back to its single-chance form.
+    //
+    // Mutants. M-a and M-e were RUN on the Windows rig (2026-12-10, author-reported, one run each):
+    // case 4 alone failed under each, and the other three cases passed. Every other mutant below
+    // is REASONED FROM THE CODE and NOT RUN:
+    //   M-a  the body of the `processed > 0 && visited < size` branch deleted (never continues):
+    //        one pass per nudge, delta 1, fails the lower bound. Cases 1 and 2 and the
+    //        zero-progress case all still pass (the sweeper sleeps), which is why this case
+    //        exists. The same delta of 1 kills a continuation that sets
+    //        sweep_rotation_pending_ but not nudged_ (the sweeper sleeps after pass 1).
+    //   M-e  the zeroing in sweeper_main() removed: the count is raised only at truncation sites
+    //        and only grows. Arming past 256 watches runs truncated passes (256 visits each), so
+    //        it is already 256 or more before the first nudge; one more truncated pass takes it
+    //        past 500 and the rotation stops. The FIRST nudge earns one pass: delta 1, fails.
+    //        (Arming usually pushes the count past 512 by itself.)
+    //   M-f  the `!sweep_rotation_pending_` guard removed in sweeper_main() (zero on every wake,
+    //        continuations included): each pass counts 256 from zero, so 256 < 500 holds forever,
+    //        the rotation never ends and the first settle below fails. The 257 case fails the
+    //        same way (256 < 257 on every pass).
+    //   M-c  the `< watches_.size()` test removed: every truncated pass with progress continues,
+    //        so the sweeper never sleeps above 256 watches. Killed by the 257 case and by the
+    //        first settle below. It survives the zero-progress case (no progress, no nudge).
+    //   M-b  `processed > 0` removed: killed by the zero-progress case ONLY (progress 0 keeps the
+    //        count under the watch count and the pass re-nudges at once). It survives this case
+    //        and the 257 case: a pass at N=257 or N=500 always has visits.
+    //   Survivors (residuals, not killed here):
+    //   M-d  `<` changed to `<=`: EXPECTED TO SURVIVE. At N=500 the count after pass 2 is 512
+    //        and 512 <= 500 is false, so the mutant behaves exactly like the original. The two
+    //        differ only where the count lands exactly on the watch count (N = 512, 768, ...,
+    //        or an exact landing after a budget truncation), where the mutant runs one extra
+    //        pass of 256 visits: a near-equivalent mutant (one wasted pass, no wrong result).
+    //        Killing it would need N=512 and a delta of exactly 2 against a 3, which a stray
+    //        wake (two more passes) makes unreliable, so no bound here tries.
+    //   M-h  a continuation threshold of `2 * watches_.size()`: four passes at N=500 (256, 512,
+    //        768 and 1024 visits; stops at 1024 >= 1000), which is the upper bound. An
+    //        over-rotation, wasteful and not wrong, and not killed.
+    //   M-a plus one stray single-pass wake gives delta 2 and passes. It needs a stray wake
+    //        in the window of each of the two nudges (unlikely, not excluded).
+    // Unfixed code (observed on the rig, 2026-12-10): the sweeper never sleeps at N=500, so the
+    // first settle below fails.
+    constexpr std::size_t kWatches = 500;
+    ScratchRegTree tree("s10013_rot", kWatches);
+    REQUIRE(tree.children.size() == kWatches);
+    // Declared BEFORE `engine` (locals unwind in reverse): a fatal REQUIRE then destroys the
+    // engine, joining its threads, before this state their callbacks capture.
+    Collector got;
+    std::atomic<std::size_t> passes{0}; // sweeper passes so far (sweep_hook below)
+    SparkEngine engine;
+    auto mech = make_registry_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::Registry, std::move(mech)).has_value());
+    // set_registry_test_controls_for_test REPLACES every hook on each call and ends in a nudge, so
+    // the call that installs the counting hook is also the one that wakes the sweeper later.
+    const auto apply_counting_controls = [&] {
+        RegistryMechanismTestControls ctl;
+        ctl.sweep_hook = [&passes] { passes.fetch_add(1, std::memory_order_relaxed); };
+        return set_registry_test_controls_for_test(*raw, std::move(ctl));
+    };
+    REQUIRE(apply_counting_controls());
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    engine.start();
+
+    std::vector<SparkEngine::SubscriptionId> subs;
+    subs.reserve(kWatches);
+    for (const auto& sub : tree.children) {
+        auto id = engine.arm(*c, registry_spec("HKCU", sub));
+        REQUIRE(id.has_value());
+        subs.push_back(*id);
+    }
+    REQUIRE(eventually(
+        [&] {
+            for (const auto& id : subs) {
+                auto est = engine.subscription_establishment(id);
+                if (!est.has_value() || est->coverage != SparkCoverage::Notification)
+                    return false;
+            }
+            return true;
+        },
+        30000ms));
+
+    // One settled-nudge-settled round: returns the passes the nudge earned.
+    const auto passes_for_one_nudge = [&] {
+        // Settled first: a sweeper that never sleeps fails HERE (unfixed code).
+        REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 500ms, 10000ms));
+        const auto before = passes.load(std::memory_order_relaxed);
+        REQUIRE(apply_counting_controls()); // the nudge
+        // The nudge must have run a pass: without this a dropped nudge would leave the counter
+        // flat and the settle below would return at once with a delta of 0 (reported by the
+        // lower bound, but as a different failure).
+        REQUIRE(eventually([&] { return passes.load(std::memory_order_relaxed) > before; },
+                           5000ms));
+        // The rest of the rotation follows back to back; quiet again means it is over.
+        REQUIRE(stable_for([&] { return passes.load(std::memory_order_relaxed); }, 500ms, 10000ms));
+        return passes.load(std::memory_order_relaxed) - before;
+    };
+
+    constexpr std::size_t kMinPasses = 2; // exactly the expected count (see above)
+    constexpr std::size_t kMaxPasses = 4; // one stray wake of slack
+
+    // Each nudge is measured once (no retry; see KNOWN FLAKE above).
+    const auto first = passes_for_one_nudge();
+    INFO("watches: " << kWatches << ", passes earned by the first nudge: " << first);
+    CHECK(first >= kMinPasses);
+    CHECK(first <= kMaxPasses);
+    const auto second = passes_for_one_nudge();
+    INFO("passes earned by the second nudge: " << second);
+    CHECK(second >= kMinPasses);
+    CHECK(second <= kMaxPasses);
+
+    for (const auto& id : subs)
+        engine.disarm(id);
+    engine.stop();
+}
+
 #endif // _WIN32

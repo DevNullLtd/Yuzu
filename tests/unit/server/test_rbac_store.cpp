@@ -2898,6 +2898,72 @@ TEST_CASE("RbacStore: a fault at COMMIT itself (not an earlier statement) must n
         role_denies(second_reopen, "ITServiceOwner", "Decommission", "Delete"));
 }
 
+TEST_CASE("RbacStore: a seed grant whose COMMIT fails is logged and the reseed continues past it",
+          "[rbac_store][pg]") {
+    // seed_defaults() runs each grant() in its own mini-transaction and is fire-and-forget by
+    // design: one failed grant must not abort the rest of the reseed. PgTxn::commit() is
+    // [[nodiscard]]; the grant lambda checks it and logs. A DEFERRABLE INITIALLY DEFERRED
+    // constraint trigger is the real-Postgres way to make the INSERT succeed and only the COMMIT
+    // fail. Grant A is absent and fails at COMMIT; grant B is a LATER grant() call in the same
+    // pass and is also absent, so it proves the pass kept going.
+    RBAC_STORE(store);
+    REQUIRE(role_grants(store, "Administrator", "GuaranteedState", "Push"));
+    REQUIRE(role_grants(store, "Administrator", "ApiToken", "Rotate"));
+
+    {
+        pg::PgConn conn{PQconnectdb(rbac_db_fx_.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        // Direct SQL, not remove_permission(): that would write a revoked_seed_defaults marker
+        // and the reseed would then deliberately skip the grant.
+        pg::PgResult del_res{PQexec(
+            conn.get(), "DELETE FROM rbac_store.role_permissions WHERE role_name = "
+                        "'Administrator' AND ((securable_type = 'GuaranteedState' AND "
+                        "operation = 'Push') OR (securable_type = 'ApiToken' AND "
+                        "operation = 'Rotate'));")};
+        REQUIRE(del_res.ok());
+        pg::PgResult fn_res{PQexec(
+            conn.get(), "CREATE OR REPLACE FUNCTION rbac_store.f_seed_grant_commit_fail() "
+                        "RETURNS trigger AS $$ BEGIN RAISE EXCEPTION "
+                        "'test-induced seed grant COMMIT failure'; END; $$ LANGUAGE plpgsql;")};
+        REQUIRE(fn_res.ok());
+        pg::PgResult trig_res{PQexec(
+            conn.get(),
+            "CREATE CONSTRAINT TRIGGER t_seed_grant_commit_fail AFTER INSERT ON "
+            "rbac_store.role_permissions DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+            "WHEN (NEW.role_name = 'Administrator' AND NEW.securable_type = 'GuaranteedState' "
+            "AND NEW.operation = 'Push') EXECUTE FUNCTION "
+            "rbac_store.f_seed_grant_commit_fail();")};
+        REQUIRE(trig_res.ok());
+    }
+    REQUIRE(role_denies(store, "Administrator", "GuaranteedState", "Push"));
+    REQUIRE(role_denies(store, "Administrator", "ApiToken", "Rotate"));
+
+    yuzu::test::LogCapture capture(spdlog::level::err);
+    RbacStore reopened{rbac_pool_fx_};
+    REQUIRE(reopened.is_open());
+    capture.stop();
+    const std::string logs = capture.text();
+
+    // A failed commit is reported, naming the grant, and the grant stays absent (fails closed).
+    CHECK_THAT(logs, Catch::Matchers::ContainsSubstring(
+                         "could not commit the grant Administrator GuaranteedState:Push"));
+    CHECK(role_denies(reopened, "Administrator", "GuaranteedState", "Push"));
+    // The later grant of the same pass was still applied.
+    CHECK(role_grants(reopened, "Administrator", "ApiToken", "Rotate"));
+
+    // Clearing the fault lets the next start restore the missing grant.
+    {
+        pg::PgConn conn{PQconnectdb(rbac_db_fx_.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult drop_res{PQexec(conn.get(), "DROP TRIGGER t_seed_grant_commit_fail ON "
+                                                 "rbac_store.role_permissions;")};
+        REQUIRE(drop_res.ok());
+    }
+    RbacStore healed{rbac_pool_fx_};
+    REQUIRE(healed.is_open());
+    CHECK(role_grants(healed, "Administrator", "GuaranteedState", "Push"));
+}
+
 // ── check_scoped_permission ──────────────────────────────────────────────────
 
 namespace {
@@ -4246,6 +4312,44 @@ std::string read_write_generation_raw(PgPool& pool) {
     return PQgetvalue(r.get(), 0, 0);
 }
 } // namespace
+
+// #8952 A-up-3a: the Decommission carry-forward DELETE removes a grant a warm
+// peer may have cached as ALLOW, so it must advance write_generation in the
+// same transaction; a boot with nothing to carry forward must not.
+TEST_CASE("RbacStore: the Decommission carry-forward that deletes a grant advances "
+          "write_generation once, and a later boot does not",
+          "[rbac_store][pg][sg5]") {
+    RBAC_STORE(store);
+    REQUIRE(role_grants(store, "ITServiceOwner", "Decommission", "Delete"));
+    REQUIRE(store.remove_permission("ITServiceOwner", "SoftwareLicensing", "Delete").has_value());
+
+    const auto before = std::stoull(read_write_generation_raw(rbac_pool_fx_));
+    {
+        RbacStore reopened{rbac_pool_fx_};
+        REQUIRE(reopened.is_open());
+        CHECK(role_denies(reopened, "ITServiceOwner", "Decommission", "Delete"));
+    }
+    const auto after_carry = std::stoull(read_write_generation_raw(rbac_pool_fx_));
+    CHECK(after_carry == before + 1);
+
+    {
+        RbacStore again{rbac_pool_fx_};
+        REQUIRE(again.is_open());
+    }
+    CHECK(std::stoull(read_write_generation_raw(rbac_pool_fx_)) == after_carry);
+}
+
+TEST_CASE("RbacStore: a boot with no revoked conjunct grant leaves write_generation alone",
+          "[rbac_store][pg][sg5]") {
+    RBAC_STORE(store);
+    const auto before = std::stoull(read_write_generation_raw(rbac_pool_fx_));
+    {
+        RbacStore reopened{rbac_pool_fx_};
+        REQUIRE(reopened.is_open());
+        CHECK(role_grants(reopened, "ITServiceOwner", "Decommission", "Delete"));
+    }
+    CHECK(std::stoull(read_write_generation_raw(rbac_pool_fx_)) == before);
+}
 
 TEST_CASE("RbacStore: set_rbac_enforcement(true) refuses when the caller holds no "
           "authenticatable Administrator grant (fresh store) — flag unchanged, no generation "

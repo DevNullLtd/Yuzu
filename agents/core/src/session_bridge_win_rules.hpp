@@ -267,13 +267,13 @@ namespace winrules_detail {
             SessionTarget target;
             target.session_id = s.session_id;
             target.account = session_account(s);
-            target.user_sid = winrules_detail::looked_up_sid(sids, target.account);
-            if (target.user_sid.empty() && registry.usable) {
+            target.user_key = winrules_detail::looked_up_sid(sids, target.account);
+            if (target.user_key.empty() && registry.usable) {
                 const auto row = std::ranges::find_if(registry.rows, [&](const RegistryRow& r) {
                     return same_account(r.account, target.account);
                 });
                 if (row != registry.rows.end())
-                    target.user_sid = row->sid;
+                    target.user_key = row->sid;
             }
             out.targets.push_back(std::move(target));
         }

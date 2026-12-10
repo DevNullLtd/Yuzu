@@ -372,7 +372,7 @@ TEST_CASE("descriptor: interaction declares the session tables the bridge routes
             return std::string_view{a.action} == want.name;
         });
         REQUIRE(it != decl.actions.end());
-        CHECK(it->os_mask == YUZU_SESSION_OS_WINDOWS);
+        CHECK(it->os_mask == (YUZU_SESSION_OS_WINDOWS | YUZU_SESSION_OS_MACOS));
         CHECK(it->deadline_seconds == want.deadline_seconds);
         if (want.collector != nullptr) {
             REQUIRE(it->deferred_collector != nullptr);
@@ -385,7 +385,7 @@ TEST_CASE("descriptor: interaction declares the session tables the bridge routes
     REQUIRE(decl.collectors.size() == 1);
     const auto& collector = decl.collectors[0];
     CHECK(std::string_view{collector.name} == "survey");
-    CHECK(collector.os_mask == YUZU_SESSION_OS_WINDOWS);
+    CHECK(collector.os_mask == (YUZU_SESSION_OS_WINDOWS | YUZU_SESSION_OS_MACOS));
     CHECK(collector.run != nullptr);
     REQUIRE(collector.result_action != nullptr);
     CHECK(std::string_view{collector.result_action} == "survey_result");
@@ -400,22 +400,22 @@ TEST_CASE("descriptor: interaction declares the session tables the bridge routes
     const auto route = [&](std::string_view action, bool with_window, std::uint32_t os) {
         return yuzu::agent::decide_route(d, action, with_window, os, yuzu::agent::RouteMode::daemon);
     };
-    constexpr std::uint32_t kWindows = YUZU_SESSION_OS_WINDOWS;
-    for (const auto& dialog : dialogs)
-        CHECK(route(dialog.name, false, kWindows) == RouteKind::session_call);
-    CHECK(route("survey", true, kWindows) == RouteKind::session_defer);
-    CHECK(route("notify", true, kWindows) == RouteKind::bad_request); // no collector to wait on
-    CHECK(route("survey_result", false, kWindows) == RouteKind::stream_result);
-    CHECK(route("survey_cancel", false, kWindows) == RouteKind::stream_cancel);
-    CHECK(route("set_dnd", false, kWindows) == RouteKind::in_process);
+    for (const std::uint32_t os : {YUZU_SESSION_OS_WINDOWS, YUZU_SESSION_OS_MACOS}) {
+        for (const auto& dialog : dialogs)
+            CHECK(route(dialog.name, false, os) == RouteKind::session_call);
+        CHECK(route("survey", true, os) == RouteKind::session_defer);
+        CHECK(route("notify", true, os) == RouteKind::bad_request); // no collector to wait on
+        CHECK(route("survey_result", false, os) == RouteKind::stream_result);
+        CHECK(route("survey_cancel", false, os) == RouteKind::stream_cancel);
+        CHECK(route("set_dnd", false, os) == RouteKind::in_process);
+    }
     constexpr const char* kAllActions[] = {"notify",  "message_box",   "input",         "survey",
                                            "set_dnd", "survey_result", "survey_cancel"};
-    for (const std::uint32_t os : {YUZU_SESSION_OS_LINUX, YUZU_SESSION_OS_MACOS})
-        for (const char* name : kAllActions)
-            CHECK(route(name, false, os) == RouteKind::in_process);
+    for (const char* name : kAllActions) // Linux declares no session action
+        CHECK(route(name, false, YUZU_SESSION_OS_LINUX) == RouteKind::in_process);
 
-#ifndef _WIN32
-    // Where the bridge has no answer-later survey, the plugin itself refuses the two actions.
+#if !defined(_WIN32) && !defined(__APPLE__)
+    // Where the bridge has no answer-later survey (Linux), the plugin itself refuses the two actions.
     yuzu::agent::LocalDispatcher dispatcher;
     for (const char* name : {"survey_result", "survey_cancel"}) {
         INFO(name);

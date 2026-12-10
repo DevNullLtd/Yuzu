@@ -8,6 +8,7 @@
 #include <cstdint> // SIZE_MAX (sha256_file max_bytes default)
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -287,6 +288,12 @@ public:
 private:
     friend class PluginLoader;
 
+    /// load() through `dlopen_path` (a path naming the same file by a held descriptor), reporting
+    /// `so_path`. `never_unmap` keeps the image mapped for the life of the process.
+    static std::expected<PluginHandle, LoadError> load_via(const std::filesystem::path& so_path,
+                                                           const std::filesystem::path& dlopen_path,
+                                                           bool never_unmap);
+
     void* handle_{nullptr};
     const YuzuPluginDescriptor* descriptor_{nullptr};
     std::string path_;
@@ -337,8 +344,16 @@ public:
     /// the one the daemon took of the file it had verified.
     [[nodiscard]] static ScanResult load_listed(std::span<const ListedPlugin> listed);
 
+    /// load_listed with `after_hash` run once per file, after its hash check and before the
+    /// library is loaded: the window a swap of the path would have to hit.
+    [[nodiscard]] static ScanResult load_listed_for_test(std::span<const ListedPlugin> listed,
+                                                         const std::function<void()>& after_hash);
+
 private:
-    struct LoadState; // one scan's accepted names and Linux fd keepalive (plugin_loader.cpp)
+    struct LoadState; // one scan's accepted names and held-descriptor keepalive (plugin_loader.cpp)
+
+    [[nodiscard]] static ScanResult load_listed_hooked(std::span<const ListedPlugin> listed,
+                                                       const std::function<void()>* after_hash);
 
     /// Verify and load one file into `result`. `allowlist` is null when no hash check applies.
     static void load_file(const std::filesystem::path& file,

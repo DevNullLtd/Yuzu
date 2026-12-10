@@ -30,7 +30,7 @@ constexpr std::int64_t kDay = 86400;
 stream::Member pending(std::string account, std::string sid = {}) {
     stream::Member m;
     m.account = std::move(account);
-    m.user_sid = std::move(sid);
+    m.user_key = std::move(sid);
     return m;
 }
 
@@ -114,11 +114,11 @@ TEST_CASE("survey state: a record survives its JSON, and a bad one is refused",
     CHECK(back->id == rec.id);
     CHECK(back->command_id == "cmd-1");
     CHECK(back->cancelled_at == kNow + 5);
-    CHECK(back->members[0].user_sid == kSidA);
+    CHECK(back->members[0].user_key == kSidA);
     CHECK(back->members[0].rows == rec.members[0].rows);
     CHECK(back->members[0].gap_count == 1);
     CHECK(back->members[0].trail.front().event == "shown");
-    CHECK(back->members[1].user_sid.empty());
+    CHECK(back->members[1].user_key.empty());
     CHECK(back->params == rec.params);
     CHECK(stream::record_to_json(*back) == json);
 
@@ -222,8 +222,8 @@ TEST_CASE("survey state: the audience is fixed when the survey is sent",
         REQUIRE(members);
         REQUIRE(members->size() == 2);
         CHECK((*members)[0].account == "CORP\\jsmith");
-        CHECK((*members)[0].user_sid == kSidA);
-        CHECK((*members)[1].user_sid == kSidB);
+        CHECK((*members)[0].user_key == kSidA);
+        CHECK((*members)[1].user_key == kSidB);
     }
     SECTION("a user who signs in later is not in the record") {
         auto rec = survey(stream::plan_audience(active, "").value());
@@ -242,12 +242,12 @@ TEST_CASE("survey state: the audience is fixed when the survey is sent",
         const auto members = stream::plan_audience(active, "corp\\JSMITH");
         REQUIRE(members);
         REQUIRE(members->size() == 1);
-        CHECK((*members)[0].user_sid == kSidA); // seen: bound at once
+        CHECK((*members)[0].user_key == kSidA); // seen: bound at once
         const auto absent = stream::plan_audience(active, "CORP\\nobody");
         REQUIRE(absent);
         REQUIRE(absent->size() == 1);
         CHECK((*absent)[0].account == "CORP\\nobody");
-        CHECK((*absent)[0].user_sid.empty());
+        CHECK((*absent)[0].user_key.empty());
     }
     SECTION("a name that is not a name is refused") {
         CHECK_FALSE(stream::plan_audience(active, std::string(257, 'x')));
@@ -261,6 +261,34 @@ TEST_CASE("survey state: the audience is fixed when the survey is sent",
     }
 }
 
+TEST_CASE("plan_audience: two audit sessions of one uid key give one member",
+          "[session_bridge][stream_state]") {
+    // macOS: the session id is the audit session id and the account key is uid:<n>. A user id seen in
+    // two audit sessions is one member (delete the one-member-per-key rule and the survey is asked twice).
+    const std::vector<SessionTarget> active{{100015, "kim", "uid:501"}, {100022, "kim", "uid:501"},
+                                            {100031, "sam", "uid:502"}};
+    const auto members = stream::plan_audience(active, "");
+    REQUIRE(members);
+    REQUIRE(members->size() == 2);
+    CHECK((*members)[0].user_key == "uid:501");
+    CHECK((*members)[0].account == "kim");
+    CHECK((*members)[1].user_key == "uid:502");
+}
+
+TEST_CASE("reconcile: a member bound to uid:501 starts only in a session with that key",
+          "[session_bridge][stream_state][reconcile]") {
+    auto rec = survey({pending("kim", "uid:501")});
+    // Another uid under the same short name is no one: the key decides, never the name.
+    const auto other = sessions_of({{100031, "kim", "uid:502"}});
+    CHECK(stream::reconcile(rec, idle(rec), &other, kNow + 1).empty());
+    // The lowest audit session id of the bound uid is the one that starts.
+    const auto in = sessions_of({{100022, "kim", "uid:501"}, {100015, "kim", "uid:501"}});
+    const auto actions = stream::reconcile(rec, idle(rec), &in, kNow + 1);
+    REQUIRE(actions.size() == 1);
+    CHECK(actions[0].session_id == 100015);
+    CHECK(actions[0].bind_key.empty()); // already bound
+}
+
 TEST_CASE("survey state: a user whose SID could not be found is asked as soon as it is",
           "[session_bridge][stream_state]") {
     // Two sessions of one account, SID unknown: ONE member, by account.
@@ -269,7 +297,7 @@ TEST_CASE("survey state: a user whose SID could not be found is asked as soon as
     auto members = stream::plan_audience(active, "");
     REQUIRE(members);
     REQUIRE(members->size() == 2);
-    CHECK((*members)[0].user_sid.empty());
+    CHECK((*members)[0].user_key.empty());
     auto rec = survey(std::move(*members));
 
     SECTION("it is never started while its SID is unknown") {
@@ -281,11 +309,11 @@ TEST_CASE("survey state: a user whose SID could not be found is asked as soon as
         const auto actions = stream::reconcile(rec, idle(rec), &listing, kNow + 1);
         REQUIRE(actions.size() == 1);
         CHECK(actions[0].member == 0);
-        CHECK(actions[0].bind_sid == kSidA);
+        CHECK(actions[0].bind_key == kSidA);
         CHECK(actions[0].session_id == 4);
     }
     SECTION("once bound, only that SID matches: the same name with another SID is no one") {
-        rec.members[0].user_sid = kSidA;
+        rec.members[0].user_key = kSidA;
         const auto listing = sessions_of({{6, "CORP\\jsmith", kSidC}});
         CHECK(stream::reconcile(rec, idle(rec), &listing, kNow + 1).empty());
     }
@@ -311,7 +339,7 @@ TEST_CASE("survey state: a pending member is started when its user is there",
         REQUIRE(actions.size() == 1);
         CHECK(actions[0].kind == stream::Action::Kind::start);
         CHECK(actions[0].session_id == 4);
-        CHECK(actions[0].bind_sid.empty()); // already bound
+        CHECK(actions[0].bind_key.empty()); // already bound
     }
     SECTION("no listing, no guess") {
         CHECK(stream::reconcile(rec, idle(rec), nullptr, kNow + 1).empty());

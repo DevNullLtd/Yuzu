@@ -472,7 +472,11 @@ ManagementGroupStore::validate_new_group(const ManagementGroup& group) const {
             ancestors = get_ancestor_ids(group.parent_id);
         if (!ancestors) // confinement/hierarchy read degraded — refuse rather than mis-validate
             return std::unexpected("failed to resolve ancestor chain (store degraded)");
-        if (ancestors->size() >= 5)
+        // `ancestors` excludes the parent itself, so the chain from the top group down to the new
+        // child is `ancestors->size() + 2` groups long. A chain is at most 5 groups (the top group
+        // and 4 below it): refused from `ancestors->size() >= 4`, the same limit re-parenting
+        // enforces (`chain_size + 1 >= 5`, where `chain_size` also excludes the parent).
+        if (ancestors->size() >= 4)
             return std::unexpected("maximum hierarchy depth (5) exceeded");
     }
     return {};
@@ -634,13 +638,14 @@ ManagementGroupStore::get_children(const std::string& parent_id) const {
     return result;
 }
 
-std::expected<void, std::string> ManagementGroupStore::update_group(const ManagementGroup& group) {
+std::expected<void, std::string>
+ManagementGroupStore::update_group(const ManagementGroup& group, const ManagementGroup* expected) {
     if (!open_)
         return std::unexpected("database not open");
     if (!group.parent_id.empty() && group.parent_id == group.id)
         return std::unexpected("group cannot be its own parent");
 
-    const std::vector<std::optional<std::string>> params{
+    std::vector<std::optional<std::string>> params{
         sanitize_pg_text(group.name),
         sanitize_pg_text(group.description),
         group.parent_id.empty() ? std::nullopt
@@ -651,21 +656,56 @@ std::expected<void, std::string> ManagementGroupStore::update_group(const Manage
             : std::optional<std::string>(sanitize_pg_text(group.scope_expression)),
         std::to_string(now_secs()),
         sanitize_pg_text(group.id)};
-    constexpr const char* kUpdateSql =
+    std::string update_sql =
         "UPDATE management_group_store.management_groups SET name = $1, description = $2, "
         "parent_id = $3, membership_type = $4, scope_expression = $5, updated_at = $6::bigint "
         "WHERE id = $7";
+    if (expected != nullptr) {
+        // Compare-and-set on the values the caller read (no version column exists; adding one is a
+        // schema migration in a contested file). The stored parent and scope are NULL when empty,
+        // so those two comparisons are NULL-safe. An unchanged row, or one that changed and
+        // changed back, passes: the comparison is on content, which is what a stale read loses.
+        update_sql += " AND name = $8 AND description = $9 AND parent_id IS NOT DISTINCT FROM "
+                      "$10::text AND membership_type = $11 AND scope_expression IS NOT DISTINCT "
+                      "FROM $12::text";
+        params.emplace_back(sanitize_pg_text(expected->name));
+        params.emplace_back(sanitize_pg_text(expected->description));
+        params.emplace_back(
+            expected->parent_id.empty()
+                ? std::nullopt
+                : std::optional<std::string>(sanitize_pg_text(expected->parent_id)));
+        params.emplace_back(sanitize_pg_text(expected->membership_type));
+        params.emplace_back(expected->scope_expression.empty()
+                                ? std::nullopt
+                                : std::optional<std::string>(
+                                      sanitize_pg_text(expected->scope_expression)));
+    }
+    const char* const update_sql_cstr = update_sql.c_str();
     // The UPDATE and its answers, on the connection `c` (a lease or a transaction): the existing
     // error texts, unchanged.
     const auto run_update = [&](PGconn* c) -> std::expected<void, std::string> {
-        pg::PgResult r = pg::exec_params(c, kUpdateSql, params);
+        pg::PgResult r = pg::exec_params(c, update_sql_cstr, params);
         if (r.status() != PGRES_COMMAND_OK) {
             if (is_group_name_conflict(r.get()))
                 return std::unexpected("a group with that name already exists");
             return std::unexpected(std::string("update failed: ") + PQerrorMessage(c));
         }
-        if (std::string_view(PQcmdTuples(r.get())) == "0")
+        if (std::string_view(PQcmdTuples(r.get())) == "0") {
+            if (expected != nullptr) {
+                // Zero rows is a missing group or a changed one; tell them apart on the same
+                // connection (inside the re-parent transaction the row is locked, so the answer
+                // is the one the UPDATE saw).
+                pg::PgResult exists = pg::exec_params(
+                    c, "SELECT 1 FROM management_group_store.management_groups WHERE id = $1",
+                    std::vector<std::string>{sanitize_pg_text(group.id)});
+                if (exists.status() != PGRES_TUPLES_OK)
+                    return std::unexpected(std::string("update failed: ") + PQerrorMessage(c));
+                if (PQntuples(exists.get()) > 0)
+                    return std::unexpected(
+                        "group changed since it was read; read it again and retry");
+            }
             return std::unexpected("group not found");
+        }
         return {};
     };
 

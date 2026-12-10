@@ -45,7 +45,10 @@
 /// shutdown order (servers drained before any store is reset).
 ///
 /// Thread-safe to the extent its collaborators are: `run()` is called concurrently from every
-/// heartbeat thread and holds no state of its own except the two log-throttle atomics.
+/// heartbeat thread and holds no state of its own except the two log-throttle atomics and the
+/// per-replica map of agents already reported over the push size limit (`oversize_reported_`,
+/// guarded by `oversize_mu_`, bounded by `kOversizeReportedMax`; in memory only, so a restart or
+/// another replica reports an agent again).
 
 #include <atomic>
 #include <chrono>
@@ -53,6 +56,7 @@
 #include <expected>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -69,6 +73,7 @@
 #include "guardian_push_builder.hpp"
 #include "guardian_reconcile_budget.hpp"
 #include "guardian_reconcile_gate.hpp"
+#include "guardian_types.hpp"
 #include "guardian_rule_bundle.hpp"
 #include "scope_eval_error.hpp"
 
@@ -146,6 +151,8 @@ struct GuardianReconcileFlowDeps {
     std::function<std::string()> random_suffix;
     /// Clock for the log throttles. Empty = `steady_clock::now`.
     std::function<std::chrono::steady_clock::time_point()> now;
+    /// Largest serialized push the flow will send (`kGuardianPushMaxBytes`); a test lowers it.
+    std::size_t push_max_bytes{kGuardianPushMaxBytes};
 };
 
 class GuardianReconcileFlow {
@@ -164,7 +171,8 @@ public:
           random_suffix_(std::move(deps.random_suffix)),
           now_(deps.now ? std::move(deps.now)
                         : std::function<std::chrono::steady_clock::time_point()>{
-                              [] { return std::chrono::steady_clock::now(); }}) {
+                              [] { return std::chrono::steady_clock::now(); }}),
+          push_max_bytes_(deps.push_max_bytes) {
         // An empty std::function would otherwise surface as std::bad_function_call on the
         // first heartbeat that reaches it, thrown from a heartbeat thread. Fail at
         // construction, naming the dependency. (`audit` and `now` keep their defaults.)
@@ -607,6 +615,49 @@ public:
                          ::yuzu::log_id_token(agent_id));
             return;
         }
+        // The last gate before the wire: a push over the size limit is withheld WHOLE, never
+        // truncated (a narrowed full_sync would disarm the rules it dropped), and the agent keeps
+        // the rules it has. The claim stays, so the agent is looked at again once per slot; the
+        // counter moves every time, the log line and the ABORTED audit row once per generation.
+        const auto payload =
+            guardian::serialize_push_bounded(push, push_max_bytes_, &metrics_);
+        if (!payload) {
+            metrics_
+                .counter("yuzu_server_guardian_reconciles_total", {{"result", "push_too_large"}})
+                .increment();
+            bool first_at_generation = false;
+            {
+                std::lock_guard lk(oversize_mu_);
+                if (auto it = oversize_reported_.find(agent_id); it != oversize_reported_.end()) {
+                    first_at_generation = it->second != fresh_generation;
+                    it->second = fresh_generation;
+                } else {
+                    // At the cap, drop the entries recorded for an earlier generation (they can
+                    // never suppress anything again). Still full: this agent is counted but not
+                    // reported, so a fleet of over-limit agents past the cap cannot defeat the
+                    // once-per-generation rule by forcing a wholesale clear on every pass.
+                    if (oversize_reported_.size() >= kOversizeReportedMax)
+                        std::erase_if(oversize_reported_, [&](const auto& kv) {
+                            return kv.second != fresh_generation;
+                        });
+                    if (oversize_reported_.size() < kOversizeReportedMax) {
+                        oversize_reported_.emplace(agent_id, fresh_generation);
+                        first_at_generation = true;
+                    }
+                }
+            }
+            if (first_at_generation) {
+                spdlog::warn("Guardian heartbeat reconcile: the rule set for agent_id={} is "
+                             "over the push size limit ({} bytes) - withholding the push, the "
+                             "agent keeps the rules it has (generation {})",
+                             ::yuzu::log_id_token(agent_id), push_max_bytes_, fresh_generation);
+                audit_abort("push over the size limit",
+                            "the rules in scope for this agent serialize to more than " +
+                                std::to_string(push_max_bytes_) +
+                                " bytes; nothing was sent, the agent keeps its current rules");
+            }
+            return;  // send NOTHING: never a narrowed full_sync
+        }
         // Unique per re-push (random suffix) so a same-generation reconcile
         // can't collide with the agent's replay-dedup set (hp-F2/cons-S1).
         const auto command_id = "__guard__-reconcile-" + std::to_string(fresh_generation) + "-" +
@@ -618,7 +669,7 @@ public:
         // other post-admission store failure; an undelivered push is counted on its own series
         // (it was invisible here before).
         const GuardianPushSend push_send =
-            send_push_(agent_id, command_id, push.SerializeAsString(), session_id_at_start);
+            send_push_(agent_id, command_id, *payload, session_id_at_start);
         admitted.exclude(push_send.in_send);
         const GuardianPushOutcome push_outcome = push_send.outcome;
         if (push_outcome == GuardianPushOutcome::route_unreadable) {
@@ -743,6 +794,17 @@ private:
     const std::function<void(const AuditEvent&)> audit_;
     const std::function<std::string()> random_suffix_;
     const std::function<std::chrono::steady_clock::time_point()> now_;
+    const std::size_t push_max_bytes_;
+
+    // The policy generation each agent's over-size push was last reported (log + audit row) at, so
+    // an agent that stays over the limit is reported once per generation, not on every 25 s slot.
+    // Bounded at kOversizeReportedMax agents: at the cap, entries recorded for an earlier
+    // generation are erased; if the map is still full, the agent is counted (the metrics) but gets
+    // no log line and no audit row, so a replica with more than that many over-limit agents has
+    // agents without a row.
+    static constexpr std::size_t kOversizeReportedMax = 10000;
+    std::mutex oversize_mu_;
+    std::unordered_map<std::string, std::uint64_t> oversize_reported_;
 
     // steady_clock tick count of the last shed warning, or kNever. Throttles the shed log to
     // one line per minute (the shed counter is the signal; the log is a pointer to it).
