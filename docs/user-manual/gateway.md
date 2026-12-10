@@ -458,10 +458,10 @@ from those two settings, not an observed figure. Plan for these requirements:
   tried for this fault. Do it only if the counter rises on that node alone (a rise on every gateway means the server is the
   problem), keep the node stopped, and confirm its agents are routable through a survivor. It disconnects every agent on
   the node (agents older than 0.15.0 may wedge), and on a one-gateway deployment it takes the whole fleet offline. Whether a quarantine or
-  other protective action issued in this state reaches the endpoint have not been measured. The consequence for
+  other protective action issued in this state reaches the endpoint has not been measured. The consequence for
   dispatch on two server replicas was measured once, on one two-replica rig with a quiet fleet of 60 agents
   (3 fault runs): the agent stayed dispatchable through the replica that held its session and was refused through
-  the other from about 120 s after the fault until the path returned
+  the other from the +120 s probe round (it was delivered at +60 s) after the fault until the path returned
   ([the slice 13.6 record](../ha-spikes/ws13-6-two-replica-probe.md)). That is evidence for that rig only: a second
   server replica is not supported, and whether this moves inside the safe-to-scale gate is for the project lead
   (ADR-2002 section 7, "Decided 2026-11-04").
