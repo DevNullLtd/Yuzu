@@ -163,7 +163,9 @@ A section that does not answer ends the `device_ci` collection for that day: its
 return within 60 seconds (`timeout`), an earlier worker of any action of that plugin is still inside
 it (`busy`), no worker could be started (`rejected`), or, on Windows, the volume read did not
 complete (its answer ends `windows:volumes:deadline_exceeded`, `windows:volumes:call_in_progress` or
-`windows:volumes:abandoned_call_pending`). The agent sends no device inventory report
+`windows:volumes:abandoned_call_pending`). The agent logs a warning that names the action and the
+cause (`sync: device_ci section action '<action>' did not complete (<cause>) — skipping this cycle`),
+sends no device inventory report
 and runs no later section, so the record the server holds is kept: the server replaces a device's
 stored values with whatever a report says. The scheduler leaves the last acknowledged report hash as
 it was, so the first collection after the worker returns is an ordinary one, and it sends the hash
