@@ -661,3 +661,36 @@ TEST_CASE("targets_digest_input ends every id with a newline", "[file_search_job
     CHECK(targets_digest_input(std::vector<std::string>{"a"}) == "a\n");
     CHECK(targets_digest_input(std::vector<std::string>{"a", "bc"}) == "a\nbc\n");
 }
+
+TEST_CASE("a refusal asks only the question behind its reason", "[file_search_job]") {
+    using yuzu::server::detail::DispatchDenialReason;
+    using yuzu::server::detail::kAllDispatchDenialReasons;
+    for (const DispatchDenialReason reason : kAllDispatchDenialReasons) {
+        INFO("reason " << yuzu::server::detail::to_string(reason));
+        RefusalAsk want = RefusalAsk::None;
+        if (reason == DispatchDenialReason::Forbidden)
+            want = RefusalAsk::SendPermission;
+        else if (reason == DispatchDenialReason::AnonymousOperator)
+            want = RefusalAsk::CreatorAccount;
+        else if (reason == DispatchDenialReason::KillSwitched)
+            want = RefusalAsk::KillSwitch;
+        CHECK(refusal_ask(reason) == want);
+    }
+}
+
+TEST_CASE("only a definite no ends a refused job", "[file_search_job]") {
+    using Answer = std::expected<bool, std::string>;
+    CHECK(refusal_verdict(RefusalAsk::SendPermission, Answer{false}) == "file_retrieval_read_denied");
+    CHECK(refusal_verdict(RefusalAsk::CreatorAccount, Answer{false}) == "creator_account_not_found");
+    CHECK(refusal_verdict(RefusalAsk::KillSwitch, Answer{false}) == "kill_switched");
+    CHECK(refusal_verdict(RefusalAsk::None, Answer{false}).empty());
+    const Answer unanswered{std::unexpected(std::string("not read"))};
+    for (const RefusalAsk ask : {RefusalAsk::None, RefusalAsk::SendPermission,
+                                 RefusalAsk::CreatorAccount, RefusalAsk::KillSwitch}) {
+        CHECK(refusal_verdict(ask, Answer{true}).empty());
+        CHECK(refusal_verdict(ask, unanswered).empty());
+    }
+    CHECK(refusal_end_reason(RefusalAsk::KillSwitch) ==
+          yuzu::server::detail::to_string(
+              yuzu::server::detail::DispatchDenialReason::KillSwitched));
+}

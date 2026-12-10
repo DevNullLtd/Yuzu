@@ -14,11 +14,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "dispatch_denial.hpp" // detail::DispatchDenialReason
 
 namespace yuzu::server::file_search_job {
 
@@ -600,6 +603,61 @@ struct CanaryVerdict {
     if (window_passed)
         return {CanaryAction::fail, std::string(kReasonCanaryNoAnswer)};
     return {};
+}
+
+// ---- a refused slice ----
+
+/// The three-state question a refused slice asks before its job may be ended.
+enum class RefusalAsk { None, SendPermission, CreatorAccount, KillSwitch };
+
+/// What the dispatch chokepoint's refusal reason asks. The chokepoint fails closed, so a refusal on
+/// its own does not say whether the answer behind it is "no" or could not be read. `None` = no
+/// question is asked and the job is held. No `default:` arm: a reason added without a ruling is a
+/// build failure.
+[[nodiscard]] constexpr RefusalAsk refusal_ask(detail::DispatchDenialReason reason) noexcept {
+    using Reason = detail::DispatchDenialReason;
+    switch (reason) {
+    case Reason::Forbidden:
+        return RefusalAsk::SendPermission;
+    case Reason::AnonymousOperator:
+        return RefusalAsk::CreatorAccount;
+    case Reason::KillSwitched:
+        return RefusalAsk::KillSwitch;
+    case Reason::Unclassified:
+    case Reason::Ambiguous:
+    case Reason::ApprovalRequired:
+    case Reason::SecretNotConfigured:
+    case Reason::SecretUnavailable:
+        return RefusalAsk::None;
+    }
+    return RefusalAsk::None;
+}
+
+/// The reason a job ends with when the question's answer is a definite "no". Empty for `None`.
+[[nodiscard]] constexpr std::string_view refusal_end_reason(RefusalAsk ask) noexcept {
+    switch (ask) {
+    case RefusalAsk::SendPermission:
+        return "file_retrieval_read_denied";
+    case RefusalAsk::CreatorAccount:
+        return "creator_account_not_found";
+    case RefusalAsk::KillSwitch:
+        return "kill_switched";
+    case RefusalAsk::None:
+        return {};
+    }
+    return {};
+}
+static_assert(refusal_end_reason(RefusalAsk::KillSwitch) ==
+              detail::to_string(detail::DispatchDenialReason::KillSwitched));
+
+/// The end reason of a refused slice, given the answer to its question (true = the send is
+/// permitted). Empty = the job is held: only a definite "no" ends it, never an answer that could
+/// not be determined and never one that disagrees with the refusal.
+[[nodiscard]] inline std::string_view
+refusal_verdict(RefusalAsk ask, const std::expected<bool, std::string>& permitted) noexcept {
+    if (!permitted.has_value() || *permitted)
+        return {};
+    return refusal_end_reason(ask);
 }
 
 } // namespace yuzu::server::file_search_job
