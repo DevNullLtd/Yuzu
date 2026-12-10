@@ -4706,8 +4706,8 @@ What is still open with several upstream servers (a channel with several endpoin
   `replay_no_delivery_path` can rise while `unknown_session` stays at zero, and
   `unknown_session` also rises for benign reasons (for example after a database outage
   longer than the lease plus grace, until agents re-announce; see
-  [the metrics reference](metrics.md)). No alert rule covers a slow or non-converging
-  recovery, so during a lab run watch `yuzu_agents_connected` and
+  [the metrics reference](metrics.md)). No alert rule is written for a slow or non-converging
+  recovery (the alert on a large drop in connected agents is a different signal), so during a lab run watch `yuzu_agents_connected` and
   `yuzu_gw_registration_replay_total` by hand.
 - Measured once, in a lab: on one two-replica rig with 20 agents on one host, over 9
   runs the last rise of `replay_no_delivery_path` came 228 to 859 s after the fleet
