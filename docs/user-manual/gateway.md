@@ -464,7 +464,7 @@ from those two settings, not an observed figure. Plan for these requirements:
   the other from about 120 s after the fault until the path returned
   ([the slice 13.6 record](../ha-spikes/ws13-6-two-replica-probe.md)). That is evidence for that rig only: a second
   server replica is not supported, and whether this moves inside the safe-to-scale gate is for the project lead
-  (ADR-2002 section 4, "Decided 2026-11-04").
+  (ADR-2002 section 7, "Decided 2026-11-04").
 - **Agents older than 0.15.0** may wedge in their reconnect path and need a restart (see
   [Heartbeat admission](#heartbeat-admission)).
 
@@ -4678,7 +4678,7 @@ What it does not tell apart, and does not do:
 **Several core replicas.** The verdict and replay reconcile is correct and
 bounded on one core replica. A second server replica is not supported, and the
 safe-to-scale gate is not lifted (see
-[ADR-2002](../adr/2002-high-availability-architecture.md), section 4,
+[ADR-2002](../adr/2002-high-availability-architecture.md), section 7,
 "Decided 2026-11-04", and section 7g).
 
 What the server now does on any replica (ADR-2002 section 7g, Update 2026-12-02,
@@ -4702,7 +4702,13 @@ What is still open with several upstream servers (a channel with several endpoin
   bounds the replay rate but not the number of rounds. The server's counters
   `yuzu_server_gateway_route_desync_total{op="renew_leases",outcome="unknown_session"}`
   and `{op="batch_heartbeat",outcome="replay_no_delivery_path"}` are the two signals
-  that read zero once the reconcile has settled on a replica.
+  that read zero once the reconcile has settled on a replica. Read them together:
+  `replay_no_delivery_path` can rise while `unknown_session` stays at zero, and
+  `unknown_session` also rises for benign reasons (for example after a database outage
+  longer than the lease plus grace, until agents re-announce; see
+  [the metrics reference](metrics.md)). No alert rule covers a slow or non-converging
+  recovery, so during a lab run watch `yuzu_agents_connected` and
+  `yuzu_gw_registration_replay_total` by hand.
 - Measured once, in a lab: on one two-replica rig with 20 agents on one host, over 9
   runs the last rise of `replay_no_delivery_path` came 228 to 859 s after the fleet
   re-registered (859 s came from a run capped at 900 s, so it is a lower bound; nothing
@@ -4718,7 +4724,9 @@ What is still open with several upstream servers (a channel with several endpoin
   the channel's connections. With several upstream servers, failures on one server
   can open it and stop the gateway using the healthy one (successes from the healthy
   one reset the count, so how likely this is depends on the failure rate and the
-  call timeouts). Per-endpoint
+  call timeouts). `/readyz` reads this one breaker, so a gateway whose breaker is open
+  reports not ready even while a healthy server is reachable, and a load balancer
+  probing it can drain the gateway. Per-endpoint
   breakers and failover are tracked in #5648 and are not built.
 
 The durable cross-replica session lookup (WS-5, #4246 item 3, ADR-2002 section 7f)
