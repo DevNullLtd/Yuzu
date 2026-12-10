@@ -940,7 +940,7 @@ Binaries and network: Windows runs none, in-process CryptoAPI only, and links Op
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-09 · interactive user (elevated, machine SID redacted) · leg-hash 034780c2021b
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-10 · interactive user (elevated, machine SID redacted) · leg-hash 6523e3b90ae7
 
 ```
 == action=list
@@ -985,15 +985,15 @@ occ|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469
 prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|container.format|text|ssh_authorized_keys|19
 prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|ssh.line.option|text|command|7
 prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|ssh.line.option|text|from|4
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|file.modified|time|2026-12-09T21:56:06Z|20
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|file.changed|time|2026-12-09T21:56:06Z|20
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|file.birth|time|2026-12-09T21:56:09Z|20
+prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|file.modified|time|2026-12-10T20:29:03Z|20
+prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|file.changed|time|2026-12-10T20:29:03Z|20
+prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|file.birth|time|2026-12-10T20:29:04Z|20
 prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|key.association|text|unknown|7
 prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|key.exportable|text|unknown|7
 prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|key.note|text|key_may_since_have_been_deleted|31
 cert|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|ssh_key|ok|-|-|-|-|ssh-rsa|3072|-|-
 field|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|ssh.key.type|text|ssh-rsa|4|7
-… 12 of 195 rows shown
+… 12 of 196 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=delete
@@ -1020,12 +1020,12 @@ proto|tls|schannel|both|default|win.schannel.hashes|SYSTEM\CurrentControlSet\Con
 == action=walk source_kinds=disk where="kind in ssh_cert,ssh_key,openpgp;occ.store_or_path contains yuzu_test_snrcertssh"
 coverage|walk:user_directories|disk|not_attempted|user_dir_unmeasured|objects=0
 coverage|walk:C:/|disk|partial|reparse_point_not_read|objects=0
-cursor|cd1.spsB6kxJYml3VrH/xS4aYy6QnZlqubL5qw7eHLNTYoDJMU0A0YCV1qi5hmZnX/tb+HrcmPKaxxYV1QixjorRc/HRp29GLZVOa+VsbTMLRkgARTZ2jIk+XNnPKJ1eUnmZiqTQD0fvoQRRujeS3ngqps2IdSjUF+jTPhh4t1QqtHJ2mALUg29RkJ4OieEYQX0aGzZFPjnQtxOuAxLL0A+uJthu1uFHeQ5wBq9krMlvUnyqiKWhhFfxvuH/iP8+OzrXX5e/DL5jXUKpaS314ngfGW531fcyiW1IGh2o6b/B6Pj0h1WvbTdmQbobOGBQpXNWhgxwBkbecnGm/lorSRz4o381lA7CJ0KfWHWWDd7aqZeLrt0HSi/a3hzSoIgdvPKrv7pqq1K2VUfAFC1nLGOZ34A2sD9EqmjCMnOO5dcaWw==.81fb14716f65389f3b73d5f40a8031ba
+cursor|cd1.WPXgeCZNcxh3N3jeiqAeT7pNN06EOewviIM5/Tzj6a6dIY9H3MlCkvTwcM+4/sgYUNNwNryzNn/hgM6HUpOyhcp7kX5o2OVTjsDPOcvsHN8Dmn2vXDbrlgUvoz6w6M3oKn4kinbUrLTpeh0B21hRtQji17fi5CoMDIQZh09oegcfMs8oI9jtVP1glJ98tR3/WHcM8YUcu8lq2n4HqautBLRyZhR2W9OYCVWQqu2JcxpadnQAu+lsMIhOi0hWUglOp9ODpLqMNFHmbo0ezx33ZiYndpfvnvv8DmcqUFZcNMwEs2QZ/N+RmzzwNWDb3wZNqryIBC8UPmQCz2mCFFlHndkSECZK/j9gRprVFsKisZCbwJtIKz/FoMc4Ucqpfz0Lbwaq4dxSThHyj+zEnp5rI3383X8kyh7uyU0xGtIIa1k76t+VTuUwoWqMGbSJtAkqgZ0utj9ziI7oEDYOdKIkGhc/grgtxOY=.02c0661847a8de42e86a373cba8100bf
 discover|ok|-|seq=1|q=690eaef0|as_of=-|coverage=partial
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-09 · euid 501 · leg-hash 034780c2021b
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501 · leg-hash 6523e3b90ae7
 
 ```
 == action=list
@@ -1066,19 +1066,19 @@ coverage|firmware:tpm_ek|firmware|unsupported|not_supported_here|objects=0
 [result_status] UNDECLARED / UNKNOWN
 
 == action=scan where="kind in ssh_cert,ssh_key,openpgp;occ.store_or_path contains yuzu_test_snrcertssh"
-occ|946d30ec54bd2ad418f7be192d40b2f786fa17fa715215ce2420653743bb2479|cde2b88bcd5b11f1b5e374258e922ba4|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/.ssh/authorized_keys||||0|0
-prop|946d30ec54bd2ad418f7be192d40b2f786fa17fa715215ce2420653743bb2479|cde2b88bcd5b11f1b5e374258e922ba4|container.format|text|ssh_authorized_keys|19
-prop|946d30ec54bd2ad418f7be192d40b2f786fa17fa715215ce2420653743bb2479|cde2b88bcd5b11f1b5e374258e922ba4|ssh.line.option|text|command|7
-prop|946d30ec54bd2ad418f7be192d40b2f786fa17fa715215ce2420653743bb2479|cde2b88bcd5b11f1b5e374258e922ba4|ssh.line.option|text|from|4
-prop|946d30ec54bd2ad418f7be192d40b2f786fa17fa715215ce2420653743bb2479|cde2b88bcd5b11f1b5e374258e922ba4|file.modified|time|2026-12-09T21:53:47Z|20
-prop|946d30ec54bd2ad418f7be192d40b2f786fa17fa715215ce2420653743bb2479|cde2b88bcd5b11f1b5e374258e922ba4|file.changed|time|2026-12-09T21:53:47Z|20
-prop|946d30ec54bd2ad418f7be192d40b2f786fa17fa715215ce2420653743bb2479|cde2b88bcd5b11f1b5e374258e922ba4|file.birth|time|2026-12-09T21:53:47Z|20
-prop|946d30ec54bd2ad418f7be192d40b2f786fa17fa715215ce2420653743bb2479|cde2b88bcd5b11f1b5e374258e922ba4|key.association|text|unknown|7
-prop|946d30ec54bd2ad418f7be192d40b2f786fa17fa715215ce2420653743bb2479|cde2b88bcd5b11f1b5e374258e922ba4|key.exportable|text|unknown|7
-prop|946d30ec54bd2ad418f7be192d40b2f786fa17fa715215ce2420653743bb2479|cde2b88bcd5b11f1b5e374258e922ba4|key.note|text|key_may_since_have_been_deleted|31
-cert|946d30ec54bd2ad418f7be192d40b2f786fa17fa715215ce2420653743bb2479|ssh_key|ok|-|-|-|-|ssh-rsa|3072|-|-
-field|946d30ec54bd2ad418f7be192d40b2f786fa17fa715215ce2420653743bb2479|ssh.key.type|text|ssh-rsa|4|7
-… 12 of 226 rows shown
+occ|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/.ssh/authorized_keys||||0|0
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|container.format|text|ssh_authorized_keys|19
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|ssh.line.option|text|command|7
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|ssh.line.option|text|from|4
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|file.modified|time|2026-12-10T20:39:42Z|20
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|file.changed|time|2026-12-10T20:39:42Z|20
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|file.birth|time|2026-12-10T20:39:42Z|20
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|key.association|text|unknown|7
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|key.exportable|text|unknown|7
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|key.note|text|key_may_since_have_been_deleted|31
+cert|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|ssh_key|ok|-|-|-|-|ssh-rsa|3072|-|-
+field|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|ssh.key.type|text|ssh-rsa|4|7
+… 12 of 227 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=delete
@@ -1103,23 +1103,17 @@ coverage|mac.managed_prefs|unsupported|unsupported|binary_plist_unsupported|rows
 [result_status] UNDECLARED / UNKNOWN
 
 == action=walk source_kinds=disk fingerprint=17F3DE5E9F0F19E98EF61F32266E20C407AE30EE
-occ|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|disk|walk:/|/|/System/Library/AssetsV2/com_apple_MobileAsset_PKITrustStore/purpose_auto/d1b36c40ecf011c1a2dfeacc93215881ad4cf525.asset/.AssetData/Anchors/018E13F0772532CF809BD1B17281867283FC48C6E13BE9C69812854A490C1B05.cer||||0|0
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|container.format|text|der|3
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|file.modified|time|2026-09-28T21:43:07Z|20
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|file.changed|time|2026-09-28T21:43:07Z|20
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|file.birth|time|2026-09-28T21:43:07Z|20
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|key.association|text|unknown|7
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|key.exportable|text|unknown|7
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2a4a878dd9705f228368a5286b2a268b|key.note|text|key_may_since_have_been_deleted|31
-cert|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509|ok|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|2021-01-15T00:00:00Z|2046-01-14T23:59:59Z|ecPublicKey|384|ecdsa-with-SHA384|-
-field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.version|int|3|12|1
-field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.serial|text|9E09365ACF7D9C8B93E1C0B042A2EF3|15|16
-field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.serial.raw|bytes|09e09365acf7d9c8b93e1c0b042a2ef3|15|16
-… 12 of 64 rows shown
+coverage|walk:/System/Volumes/Data|disk|partial|firmlinks_only|objects=0
+coverage|walk:/System/Volumes/Data/home|disk|not_attempted|network_mount|objects=0
+coverage|walk:/dev|disk|not_attempted|fstype_not_allowed|objects=0
+coverage|walk:user_directories|disk|not_attempted|user_dir_unmeasured|objects=0
+coverage|walk:/|disk|partial|permission_denied|objects=0
+cursor|cd1.mewwbb0vE8M0dNjb6I2nfU6scXhebJ8+BWvaUHdrkHUGU+OmCReuS7esQ9UkB02Jjy/hKwXxoMbtpUEJi5IcWlQo2WzNuyEcIlDhvo7A6iFb880XUwlT6TDmhAW9pYW3D3LjySkqJixqwC2MWwgaJM5+BieIq4yegEZ7cY/zYGLOc1PeIUL0Ky7gSfwhwTz83heZW0ICuFaZF398LhcdHtK6/Z6QHDC7pAnHIILlolhmCkfP0U+jzhRyhy2OQoWd5ohLBycaJ16+nkc/GiRMwJ++ZWg3j6wYsIGN5t1XqiKADcDDG3jsJfBXdOYkPGcrmpTokrivGHBh+yhc/CjmreC80Mh+AY+DUXr9uu65y2ISR7yfVfiGevJQknyab0h7eOIzbZjOJW6mzYTAVjuoY7M69/9X402yS4yDU5mNSRKeVkVTVNFIoj+KvqBWt4IMiP0GcvA17nuZrfOyNNaWdgLgpKwfIRL8AF9Qmnk/IIEDZ+DAt2p7jOdLR6YUKoEL5Gu6d19NY1kEr1mM09WvNvBqaLe0lR346Mfg05/XPJTbMEKgk730CFfzRLwNDMFEdAIXPDWsmnhz6kkm+uGfzzBRk4kn36hScrAn5DqWkGEygsBOkg10qHqPHnvCJDZTL83h9Y6aOQ==.cab9f92b28325882c7c660813dec7d34
+discover|ok|-|seq=1|q=ca2929b7|as_of=-|coverage=partial
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-09 · euid 0, host name redacted · leg-hash 034780c2021b
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-10 · euid 0, host name redacted · leg-hash 6523e3b90ae7
 
 ```
 == action=list
@@ -1164,15 +1158,15 @@ occ|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d99
 prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|container.format|text|ssh_authorized_keys|19
 prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|ssh.line.option|text|command|7
 prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|ssh.line.option|text|from|4
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|file.modified|time|2026-12-09T22:06:23Z|20
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|file.changed|time|2026-12-09T22:06:23Z|20
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|file.birth|time|2026-12-09T22:06:23Z|20
+prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|file.modified|time|2026-12-10T22:01:46Z|20
+prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|file.changed|time|2026-12-10T22:01:46Z|20
+prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|file.birth|time|2026-12-10T22:01:46Z|20
 prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|key.association|text|unknown|7
 prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|key.exportable|text|unknown|7
 prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|key.note|text|key_may_since_have_been_deleted|31
 cert|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|ssh_key|ok|-|-|-|-|ssh-rsa|3072|-|-
 field|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|ssh.key.type|text|ssh-rsa|4|7
-… 12 of 187 rows shown
+… 12 of 189 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=delete
