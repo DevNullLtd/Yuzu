@@ -102,11 +102,9 @@ personal data (ADR-0070 D8). The rows are visible at the Forensics read tier onl
 `AdminOrApproval`. (2) A public keyring carries the names and e-mail addresses of other people (the key owner's
 correspondents), not only the key owner's.
 
-**Owner rulings on the firmware sources: GAP, not yet ruled.** `discover` reads the certificates held in the UEFI Secure
-Boot variables and in the shim's Machine Owner Key lists as source kind `firmware` (D5). This paragraph is reserved for
-the owner's rulings on those two sources, one per source, each with the date the owner gave it. **No ruling is recorded
-here: this text states no ruling, and the dates and wording are the owner's to give.** What the rows carry is stated in
-D5 as a fact of the build.
+**Owner ruling 2026-12-10, on the Secure Boot variables.** `discover` reads the certificates in the Secure Boot variables PK, KEK, db and dbx as source kind `firmware`. The subjects are platform, operating-system and firmware vendor names, plus any key the machine's owner enrolled. Join effect: joined to the device record, a row shows which keys a device trusts to boot and which it has revoked, and an owner-enrolled key's subject can name a person or a team. Rows are Forensics tier (D2); the signature owner GUID and the variable name are the only other values kept.
+
+**Owner ruling 2026-12-10, on the Machine Owner Key lists.** `discover` reads the certificates in the Machine Owner Key lists (MokListRT, MokListXRT). A key is enrolled by whoever administers the machine, so its subject is often a person, a team or an organisation. Join effect: joined to the device record, a row links that name to the device, and the same key on several devices links them to one enrolling party. Rows are Forensics tier; no other variable content is kept.
 
 **ADR-0070 D8, item by item.** The items that decision owes are each stated here as met, recorded or not collected, except the declared departures (fleet-wide versus single-target, the DPIA, and the owner rule below that also accepts a root-owned file), each with its ruling date.
 - *Key comments and option values* (per-user material is not machine-scope): never emitted, as above.
