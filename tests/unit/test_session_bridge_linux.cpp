@@ -470,6 +470,20 @@ struct BackendFixture {
 
 const SessionTarget kTarget{2, "user1", "uid:1000"};
 
+/// The provenance of a start whose one peer the probe describes as `facts`: the start must be refused and
+/// leave no file.
+std::string refused_start(const PeerFacts& facts) {
+    const BackendFixture fixture;
+    auto backend = fixture.backend([] { return true; }, always(facts));
+    std::expected<std::unique_ptr<HelperChannel>, StartError> started{std::unexpected{StartError{"unset"}}};
+    std::jthread starter{[&] { started = backend->start_helper(kTarget, Clock::now() + 30s); }};
+    auto client = dial_when_published(fixture.dir.socket(kUid));
+    yuzu::test::must_return_within(60s, "start_helper", [&] { starter.join(); });
+    REQUIRE_FALSE(started.has_value());
+    CHECK(fixture.dir.empty());
+    return started.error().provenance;
+}
+
 } // namespace
 
 TEST_CASE("linux backend: start_helper with a pidfd gate that answers ENOPROTOOPT is "
@@ -508,20 +522,19 @@ TEST_CASE("linux backend: start_helper answers the other causes before it publis
 TEST_CASE("linux backend: a peer whose pidfd cannot be read ends the start with "
           "linux:peer_pidfd_unavailable and leaves no file",
           "[session_bridge][linux_backend]") {
-    const BackendFixture fixture;
     PeerFacts facts = helper_facts(kUid);
     facts.pidfd_ok = false;
     facts.cgroup.reset();
     facts.alive_after_read = false;
-    auto backend = fixture.backend([] { return true; }, always(facts));
-    std::expected<std::unique_ptr<HelperChannel>, StartError> started{
-        std::unexpected{StartError{"unset"}}};
-    std::jthread starter{[&] { started = backend->start_helper(kTarget, Clock::now() + 30s); }};
-    auto client = dial_when_published(fixture.dir.socket(kUid));
-    yuzu::test::must_return_within(60s, "start_helper", [&] { starter.join(); });
-    REQUIRE_FALSE(started.has_value());
-    CHECK(started.error().provenance == "linux:peer_pidfd_unavailable");
-    CHECK(fixture.dir.empty());
+    CHECK(refused_start(facts) == "linux:peer_pidfd_unavailable");
+}
+
+TEST_CASE("linux backend: a peer that exited before its control group was read ends the start with "
+          "linux:peer_gone and leaves no file",
+          "[session_bridge][linux_backend]") {
+    PeerFacts facts = helper_facts(kUid); // the right user and the right unit, read from a pid that was gone
+    facts.alive_after_read = false;
+    CHECK(refused_start(facts) == "linux:peer_gone");
 }
 
 TEST_CASE("linux backend: a second start for one uid while the first waits is linux:start_in_progress "
