@@ -312,6 +312,8 @@ TEST_CASE("assemble: any other failed closing stat names its cause and is never 
         {failed(RawRead::Err::oversized), FieldCause::oversized},
         {io_error(EIO), FieldCause::unreadable},
         {ok("No such process"), FieldCause::unreadable},
+        // Cut after the start time: the identity reads, the other fields do not.
+        {ok(kStat.substr(0, kStat.find(" 12345678"))), FieldCause::unreadable},
     };
     for (const auto& [read, expected] : cases) {
         FakeProc fake;
@@ -411,6 +413,30 @@ TEST_CASE("assemble: a zombie leader with live threads has no resident, private 
     CHECK(got(dead.row.resident_bytes) == 0u);
     CHECK(got(dead.row.private_bytes) == 0u);
     CHECK(got(dead.row.handles) == 0u);
+}
+
+TEST_CASE("assemble: a leader exiting in either stat read has no memory or handle source",
+          "[process_detail][agent]") {
+    const std::string zombie = replaced(kStat, ") S ", ") Z ");
+    const std::vector<std::pair<std::string, std::string>> samples{
+        {kStat, zombie},                                            // the closing read only
+        {zombie, replaced(zombie, " 3 0 987654 ", " 1 0 987654 ")}, // the first read only
+        {kStat, replaced(kStat, " 4194304 ", " 4194308 ")},         // exiting, not yet state Z
+    };
+    for (const auto& [first, closing] : samples) {
+        FakeProc fake;
+        fake.reads["stat"] = {ok(first), ok(closing)};
+        fake.fds = {.count = 0};
+        const auto a = assemble(fake);
+        REQUIRE(a.outcome == RowOutcome::row);
+        CHECK(cause(a.row.resident_bytes) == FieldCause::unsupported);
+        CHECK(cause(a.row.private_bytes) == FieldCause::unsupported);
+        CHECK(cause(a.row.handles) == FieldCause::unsupported);
+        CHECK(got(a.row.cpu_time_100ns) == 300u * 100'000u);
+        CHECK(got(a.row.threads) == 3u);
+        CHECK(got(a.row.real_uid) == 1000u);
+        CHECK(got(a.row.effective_uid) == 1001u);
+    }
 }
 
 TEST_CASE("assemble: the descriptor count, or the cause of not counting",

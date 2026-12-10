@@ -11,10 +11,10 @@
  * Linux sources: /proc/<pid>/stat (name, ppid, start time, CPU time, resident bytes, threads, state,
  * session id, controlling terminal), status (real and effective uid; private bytes = RssAnon), io
  * (read_bytes and write_bytes: block I/O), and the number of names in fd/ (handles). Elevation is the
- * uid pair. arch, integrity_rid and elevated are `unsupported`. A process whose first thread exited
- * while others run reads as a zombie with several threads: its resident and private bytes and handles
- * are `unsupported`. So are the io fields of a live process that has no io file (a kernel without task
- * I/O accounting).
+ * uid pair. arch, integrity_rid and elevated are `unsupported`. When either stat read shows the
+ * first thread exiting or exited (state Z or the exiting flag) while others run, resident and
+ * private bytes and handles are `unsupported`. So are the io fields of a live process that has no
+ * io file (a kernel without task I/O accounting).
  *
  * macOS sources: proc_pid_rusage (start stamp, private bytes = physical footprint, io = disk I/O)
  * and the task and BSD info (ppid, start time, CPU time, resident bytes, threads, state,
@@ -369,6 +369,9 @@ inline ProcState linux_proc_state(char c) {
     }
 }
 
+/// PF_EXITING (<linux/sched.h>) in the stat flags word: the thread has started to exit.
+inline constexpr std::uint64_t kPfExitingFlag = 0x00000004;
+
 /// One /proc/<pid> row. Each failed read sets only its own fields to the cause of THAT call.
 inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& source,
                                      const LinuxHostFacts& host, ProcessDetail& row,
@@ -458,22 +461,28 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
         row.handles = fds.count;
     }
 
-    // A leader that exited while other threads run: its own files answer 0 or nothing for these
-    // three, which says nothing about the process, so they have no source.
-    if (parsed->state == 'Z' && parsed->num_threads > 1u) {
+    const RawRead last = source.read("stat", kStatCap);
+    if (last.error != RawRead::Err::none)
+        return settle_unidentified(pid, cause_of(last), row, tally);
+    const auto closing = proc_perf::parse_linux_pid_stat_fields(last.data);
+    const auto after = parse_stat_start_ticks(last.data);
+    if (!closing || !after)
+        return settle_unidentified(pid, FieldCause::unreadable, row, tally);
+    if (!same_process(before, after))
+        return RowOutcome::torn;
+    // A leader that is exiting or has exited while other threads run, seen in either stat read: its
+    // own files answer 0 or nothing for these three, which says nothing about the process, so they
+    // have no source. The exiting flag is set before memory and descriptors are released, state Z
+    // only after.
+    const auto leader_exiting = [](const proc_perf::LinuxPidStat& s) {
+        return (s.state == 'Z' || (s.flags && (*s.flags & kPfExitingFlag) != 0)) &&
+               s.num_threads > 1u;
+    };
+    if (leader_exiting(*parsed) || leader_exiting(*closing)) {
         row.resident_bytes = std::unexpected(FieldCause::unsupported);
         row.private_bytes = std::unexpected(FieldCause::unsupported);
         row.handles = std::unexpected(FieldCause::unsupported);
     }
-
-    const RawRead last = source.read("stat", kStatCap);
-    if (last.error != RawRead::Err::none)
-        return settle_unidentified(pid, cause_of(last), row, tally);
-    const auto after = parse_stat_start_ticks(last.data);
-    if (!after)
-        return settle_unidentified(pid, FieldCause::unreadable, row, tally);
-    if (!same_process(before, after))
-        return RowOutcome::torn;
     // The process was there before and after the io read, so a missing io file is not an exit: this
     // kernel has no task I/O accounting.
     for (auto* field : {&row.io_read_bytes, &row.io_write_bytes})
