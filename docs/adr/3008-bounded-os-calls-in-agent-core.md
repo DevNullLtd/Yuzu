@@ -88,6 +88,8 @@ covers the wait for the slot and the call together.
   `forward_bounded_failure()` writes `<prefix>:<cause>`; `shares` and `filesystem_posture` carry the
   same cause token through their own status writers.
 - Echo skips the tick on a user or mapped-drive read that did not complete, and keeps its baseline.
+- The `device_ci` daily-sync source skips the cycle on a section action whose answer's provenance ends
+  in one of these causes (`carries_bounded_cause()`), and the stored record stands (ADR-0016).
 - The `CONSTRAINED` rule above covers reporting actions. A dispatched Echo collect reports the
   events it recorded and sets no status; the skip shows in `echo.status` health and in `snapshot`.
 - The return code follows each plugin's existing convention: an unanswered read returns 1 in
@@ -135,7 +137,8 @@ covers the wait for the slot and the call together.
 - `bounded_wait.hpp` is superseded for plugin use. Agent-core and test binaries remain valid
   callers. Existing plugin-local sites are frozen by `tests/test_bounded_os_call_lexical.py` until
   each moves. The gate also refuses the listed direct Windows calls (`OpenFileById` among them), any
-  spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL` or `FSCTL_GET_NTFS_VOLUME_DATA`, a
+  spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL`, `FSCTL_GET_NTFS_VOLUME_DATA` or
+  `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, a
   direct include of the driver, a `_for_test` seam in plugin sources and any spelling of
   `read_file_content_chunk` in a plugin (its allow-list names three files, all in the certificates plugin:
   `certificates_file_leg.hpp`, the POSIX leg the `discover` and `scan` shells share, and
@@ -159,6 +162,7 @@ covers the wait for the slot and the call together.
 | `read_usn_enum_page` | `win_ntfs_enum.hpp` | `kUsnEnumDeadline` | 60000 ms | `g_usn_slot` | one `FSCTL_GET_NTFS_VOLUME_DATA` call for the serial and one `FSCTL_ENUM_USN_DATA` call into a 1 MiB buffer; one such page spanning 2,894,239 MFT record slots, with 6,292 records, ran past 5000 ms twice (the figures are at the constant in the header) |
 | `read_file_names_by_id` | `win_ntfs_enum.hpp` | `kFileNamesDeadline` | 5000 ms | `g_names_slot` | up to 1,024 ids and all their names, and the volume serial; the first id is always attempted, then the worker stops taking ids at three quarters of it and answers each remaining id as unattempted (1460, or 234 past the 8 MiB result cap) |
 | `read_physical_drives` | `win_physical_drives.hpp` | `kPhysicalDrivesDeadline` | 5000 ms | `g_drives_slot` | all drives asked for, up to 64 |
+| `read_volumes` | `win_volumes.hpp` | `kVolumesDeadline` | 15000 ms | `g_volumes_slot` | the whole walk: the volume names (up to 256) and, for each volume, its mount points, filesystem and backing-drive extents (up to 32) |
 | `read_hklm_values` | `win_registry_read.hpp` | `kRegistryReadDeadline` | 5000 ms | `g_registry_slot` | one request |
 | `read_smb_sessions` | `win_session_enum.hpp` | `kSmbSessionsDeadline` | 5000 ms | `g_smb_slot` | all pages at one level |
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
@@ -247,13 +251,15 @@ Measurement for `read_efi_variable` (2026-12-10, one arm64 UEFI virtual machine:
 
 A cold file, and a network or spinning disk, are not covered by these figures; D6 needs the deadline at least four times the worst healthy read on a real host, so a host that measures a chunk over 1,250 ms raises the constant.
 
+Measurement for `read_volumes` (2026-12-10, one Windows 11 host, an elevated administrator token, MSVC debug build, idle, three fixed volumes, one with a drive letter, none removable, none on a network and none unreadable; a throwaway test case in a scratch tree, not committed): ten consecutive calls each answered Completed with all three volumes. The calls took 0.274 ms at the fastest, 0.286 ms at the median and 0.834 ms at the slowest, the slowest being the first (cold) call. `kVolumesDeadline` is 15,000 ms, about 17,985 times the slowest, so D6's four-times rule holds with a wide margin. The three `volume` rows of the device record were 96, 91 and 92 bytes against the server's 144-byte row budget. The figures cover a healthy host with three volumes only: a host with many volumes, a removable or network volume, a slow disk, a non-administrator service account (where a volume open can be refused) and a wedged device are not measured, and a host whose healthy walk exceeds 3,750 ms raises the constant.
+
 ### D7. Not covered; stays in #3925
 
 - File reads on dead network mounts (including a `read_file_content_chunk` of a path on a mount nothing
   refused).
 - The reconnect thread-pool join.
 - The busy-worker and queue-depth metric.
-- The `disk_actions` `DeviceIoControl` volume reads.
+- The `disk_actions` `smart` action's `DeviceIoControl` reads.
 - Blocking plugin calls not in the D6 table, for example the firewall plugin's own
   `GetAdaptersAddresses` and Echo's outbound mapped-drive (`WNet*`) enumeration.
 - `device_identity.ou` (`GetComputerObjectNameA`), which the daily sync runs right after the
@@ -294,7 +300,7 @@ They are valid callers:
 
 | Criterion | Answer |
 |---|---|
-| A recorded decision on bounding OS calls, covering COM, `DeviceIoControl`, `ioctl` and IOKit, and in-flight resources | D1 and D3. The `disk_actions` volume reads are not converted (D7, #3925). |
+| A recorded decision on bounding OS calls, covering COM, `DeviceIoControl`, `ioctl` and IOKit, and in-flight resources | D1 and D3. The `disk_actions` `volumes` reads are `read_volumes`; its `smart` reads are not converted (D7, #3925). |
 | A shared primitive is safe against unload, and the `bounded_wait.hpp` limits are met or superseded | D1, D2 and D5. The worker runs agent-core code; at most one is abandoned per function; a refusal at the 64-call ceiling is `Rejected`, reported as `deadline_exceeded`; plugin use is superseded. |
 | The `filesystem_posture` VSS read adopts the outcome and its hazard banner is removed or narrowed | It calls `read_vss_snapshots`; the banner is gone and the plugin README states the 15 s bound. |
 | A test or documented manual procedure shows a wedged provider no longer exhausts the dispatch pool | Test: `tests/unit/test_bounded_single_flight.cpp`, `a stalled slot does not wedge the thread pool`: with the call still blocked, all twelve tasks on a four-thread pool finish (one `TimedOut`, the rest `Abandoned` or `Busy`) and a later plain task runs. Per reader, for example `tests/unit/test_win_vss_snapshots.cpp`: a never-returning reader times out, the next call is `Abandoned` without starting a reader, then the slot recovers. Manual procedure below. |

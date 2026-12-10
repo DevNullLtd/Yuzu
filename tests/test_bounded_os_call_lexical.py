@@ -5,7 +5,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (a) no direct call of a Windows API that agent-core reads for plugins (BANNED, the two WTS reads
       in their unsuffixed, A, W and Ex spellings); GetAdaptersAddresses stays allowed in the
       firewall plugin only; and no spelling at all of the three NTFS-only control codes the NTFS
-      reads use (BANNED_CODES: a code is an argument, so a call pattern would not see it);
+      reads use and of the volume-extents code read_volumes uses (BANNED_CODES: a code is an
+      argument, so a call pattern would not see it);
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
       pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp or agents/core/src/device_load_read.hpp;
@@ -15,7 +16,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       shares' unanswered page; users' "did not complete" returns, its declaration of a failed or
       cut read, its return on a refused session listing, and the tool budget's deadline, settlement
       and end-of-run status on the per-account tools; the status device_identity and network_config
-      forward; and the cause filesystem_posture puts on its VSS marks;
+      forward; the cause filesystem_posture puts on its VSS marks; and disk_actions' volumes leg,
+      which hands read_volumes' answer to its portable half;
   (e) no `.detach(`: a thread detached by plugin code can outlive the plugin;
   (f) no spelling of `read_package_files` or `read_host_packages`
       (agents/core/include/yuzu/agent/pkgdb_read.hpp): neither reader has a wall-clock bound of its
@@ -57,7 +59,8 @@ BANNED = (
     "QueryAllTraces[AW]?",
     "OpenFileById",
 )
-BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA")
+BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA",
+                "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS")
 ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages"),
            # the consumers of the bounded content read (ADR-3010): certificates `discover` and `scan` (the POSIX leg
@@ -139,6 +142,10 @@ WIRED = (
     # The ETW session read is the pure report's only input.
     ("system_hardening/src/system_hardening_win.cpp", r"\bread_etw_sessions\s*\(",
      r"[^;]*;\s*const\s+auto\s+report\s*=\s*trace::build_trace_report\s*\(\s*read\s*\)\s*;", 1),
+    # The Windows volumes leg reads through agent-core and hands the answer to its portable half.
+    ("disk_actions/src/disk_actions_win.cpp",
+     r"\breport_volumes\s*\(\s*ctx\s*,\s*yuzu::agent::win::read_volumes\s*\(",
+     r"\s*yuzu::agent::win::kVolumesDeadline\s*\)\s*\)\s*;", 1),
     # The one allowed spelling of read_host_packages (see ALLOWED) is the HostReader default.
     ("installed_apps/src/installed_apps_pkgdb_read.hpp", r"\bread_host_packages\b",
      r"\s*\)\s*\{", 1),
@@ -284,6 +291,8 @@ class BoundedOsCall(unittest.TestCase):
              "spells FSCTL_QUERY_USN_JOURNAL"),
             (new, "constexpr auto c = ::FSCTL_GET_NTFS_VOLUME_DATA;",
              "spells FSCTL_GET_NTFS_VOLUME_DATA"),
+            (new, "DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, 0, 0, o, 8, &n, 0);",
+             "spells IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS"),
             (new, "#include <yuzu/agent/bounded_single_flight.hpp>", "agent-core only"),
             (new, '  #  include "bounded_single_flight.hpp"', "agent-core only"),
             (new, "auto r = read_vss_snapshots_for_test(d, f);", "seam for test binaries"),
@@ -328,6 +337,7 @@ class BoundedOsCall(unittest.TestCase):
         network = "network_config/src/network_config_plugin.cpp"
         posture = "filesystem_posture/src/filesystem_posture_win.cpp"
         hardening = "system_hardening/src/system_hardening_win.cpp"
+        disks = "disk_actions/src/disk_actions_win.cpp"
         guard = r"if \(yuzu::agent::forward_bounded_failure\("
         # (file, what to break, its replacement, how often it occurs): one occurrence at a time.
         for name, pattern, replacement, expected in (
@@ -349,6 +359,8 @@ class BoundedOsCall(unittest.TestCase):
             (network, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
             (posture, r"provenance\.append\([^;]*mark\.cause\);", "", 1),
             (hardening, r"trace::build_trace_report\(read\)", "trace::build_trace_report(other)", 1),
+            (disks, r"yuzu::agent::win::read_volumes\(", "yuzu::agent::win::read_other(", 1),
+            (disks, r"yuzu::agent::win::kVolumesDeadline", "std::chrono::seconds{0}", 1),
         ):
             src = self.srcs[name]
             matches = list(re.finditer(pattern, src))
@@ -382,6 +394,7 @@ class BoundedOsCall(unittest.TestCase):
                 'void f() { dism_bounded_call(); }\n'
                 '// OpenFileById( FSCTL_ENUM_USN_DATA\nauto n = "FSCTL_QUERY_USN_JOURNAL";\n'
                 'auto k = IOCTL_STORAGE_QUERY_PROPERTY;\n'
+                '// IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS\nauto x = "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS";\n'
                 '// read_package_files(r, n, l, e)\nauto u = "read_package_files(";\n'
                 'void g() { read_package_files_bounded(); }\n'
                 '// read_host_packages(r, l, e)\nauto v = "read_host_packages(";\n'
