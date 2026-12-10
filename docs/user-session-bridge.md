@@ -780,6 +780,9 @@ copy, and what is Linux's is `interaction_form_tools.hpp` (pure, tested on every
   does not import its display variables into the manager leaves the helper with none, and every dialog then
   answers `interaction:no_display`. Whether a real X11 or Wayland login does import them was not run
   (section 15).
+- **Whose display.** The environment is the one the user's systemd manager holds, not that of the session the
+  call targets. Where a user has two graphical sessions, or a manager outlived a sign-out, the dialog can open
+  on the other display or answer `interaction:no_display`.
 - **The display check.** Before a dialog runs the display must be reachable: the socket of the Wayland
   display (`WAYLAND_DISPLAY`, or `wayland-0` when it is unset; a relative name is joined to an absolute
   `XDG_RUNTIME_DIR`, an absolute name is the path) or of the local X11 display (`:N`, `:N.S`, `unix:N` and
