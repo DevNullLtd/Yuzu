@@ -1373,7 +1373,7 @@ clean and dirty pages of `smaps_rollup`), its thread count and the change in its
 context switches over 60 s, idle and with a dialog showing. **No reading of the shipped helper has been
 taken**; the figure for this change is recorded in its pull request, with the host and the build type, and
 a reading over the target is disclosed there and tracked. The deadlines were sized from **stand-in**
-measurements (containers on a 7.0 kernel, a Python program for each end in place of the daemon and helper,
+measurements (containers in a Docker VM on a local Mac host, kernel 7.0, a Python program for each end in place of the daemon and helper,
 the real unit files, user managers and logind; one run per row unless a count is given). With the re-publish
 and the one second hold of section 3.3, an idle start connected in a median 25 to 29 ms on systemd 255.4,
 249.11, 247.3 and 239 and 280 ms on 245.4 (20 runs each), the worst of 60 randomly spaced starts was 1,076 ms
