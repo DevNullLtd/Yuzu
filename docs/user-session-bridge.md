@@ -401,6 +401,10 @@ manager starts it at the user's next sign-in. The Linux release archive carries 
 packages suggest `zenity` and `notify-send` (`libnotify-bin` on Debian, `libnotify` on RPM): without a tool the
 dialog answers `status|unavailable` (section 8.3).
 
+**Turning the helper off.** `systemctl --global mask yuzu-session-helper.path`, run as root, masks the path unit
+for every user. It takes effect when a user's manager next starts (a reboot at the latest); what a manager
+already running does was not measured. A call for a user whose manager does not watch answers
+`linux:helper_connect_timeout`. `systemctl --global unmask` restores it the same way.
 
 ## 4. Which sessions a call reaches
 
