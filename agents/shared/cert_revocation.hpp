@@ -20,7 +20,8 @@
  * which cannot run past the span, and is counted, never stored. The record holds nothing per entry or per
  * response, so its size does not depend on how many there are (an entry's extension OID, a response's
  * algorithm and times are read into short-lived strings that are not kept). An object over kMaxObjectBytes is
- * not read, and an object whose issuer name, key identifier or responder is over kMaxPropBytes is refused (as
+ * not read, and an object with a name (issuer or responder) over kMaxPropBytes, or a key identifier or responder key
+ * over kMaxKeyIdBytes (kMaxPropBytes / 2 octets, whose hex is at most kMaxPropBytes), is refused (as
  * `walked_as_certificate` false), like every other relative: no value is emitted cut.
  *
  * WHAT IS EMITTED. A CRL: issuer, thisUpdate (not_before), nextUpdate (not_after, empty when absent), the
