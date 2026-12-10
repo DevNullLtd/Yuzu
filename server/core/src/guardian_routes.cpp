@@ -1929,8 +1929,7 @@ std::string GuardianRoutes::render_baselines_fragment() const {
         const auto live_members = baseline_store_->get_members(b.baseline_id); // ORDER BY rule_id
         const auto assign = baseline_store_->get_assignment(b.baseline_id);
         const auto summary = build_baseline_summary(
-            baseline_record_from_store(b), live_members.size(),
-            baseline_members_drifted(b.lifecycle, b.deployed_snapshot, live_members),
+            baseline_record_from_store(b), live_members,
             baseline_split_assignment(baseline_group_refs_from_store(assign)));
         const bool drifted = summary.drifted;
         const std::size_t members = summary.member_count;

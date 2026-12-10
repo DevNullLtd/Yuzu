@@ -1008,7 +1008,7 @@ TEST_CASE("GuardianApi::list_baselines: a degraded read behind the list is an er
     };
     SECTION("the baselines table") { breaks("baselines", "baselines_broken"); }
     SECTION("the assignment table") { breaks("baseline_groups", "groups_broken"); }
-    SECTION("the member table (count of a draft, members of a deployed baseline)") {
+    SECTION("the member table (the members of a draft and of a deployed baseline)") {
         breaks("baseline_rules", "rules_broken");
     }
 
@@ -1022,7 +1022,7 @@ TEST_CASE("GuardianApi::list_baselines: a degraded read behind the list is an er
     CHECK(ok->items.size() == 2);
 }
 
-TEST_CASE("GuardianApi::list_baselines: with only drafts the member-count path degrades the list, "
+TEST_CASE("GuardianApi::list_baselines: with only drafts a degraded member table degrades the list, "
           "never a short list",
           "[pg][guardian_api][baseline_reads]") {
     YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
@@ -1033,8 +1033,8 @@ TEST_CASE("GuardianApi::list_baselines: with only drafts the member-count path d
     BaselineStore baseline_store{bl_pool};
     auto api = make_local_guardian_api(&store, &baseline_store);
 
-    // Drafts only: no row has a snapshot, so the list never calls get_members and the member
-    // table is read ONLY through the count.
+    // Drafts only: no row has a snapshot, so no row can be drifted, but every row (a draft
+    // included) still reads its members, so a broken member table degrades the whole list.
     make_baseline(baseline_store, "draft-a", {"r1", "r2"});
     make_baseline(baseline_store, "draft-b", {"r1"});
 
@@ -1233,28 +1233,34 @@ TEST_CASE("GuardianApi baseline reads: an unreadable deployed snapshot is drifte
         b.lifecycle = yuzu::server::kBaselineDeployed;
         REQUIRE(baseline_store.update_baseline(b).has_value());
     };
-    deploy_with(bad_id, "this is not json");
     deploy_with(ok_id, "[\"r1\",\"r1\"]"); // a duplicate in the snapshot is not drift
 
-    auto list = api->list_baselines();
-    REQUIRE(list.has_value());
-    REQUIRE(list->items.size() == 3);
-    CHECK(list->items[0].name == "a-ok");
-    CHECK(list->items[0].snapshot_state == "ok");
-    CHECK_FALSE(list->items[0].drifted);
-    CHECK(list->items[1].name == "b-unreadable");
-    CHECK(list->items[1].snapshot_state == "unreadable");
-    CHECK(list->items[1].drifted);
-    CHECK(list->items[2].name == "c-draft");
-    CHECK(list->items[2].snapshot_state == "none");
-    CHECK_FALSE(list->items[2].drifted);
+    // Empty snapshot text is unreadable too (enforcement reads it as zero guards): pin both the
+    // list and the detail path against it.
+    for (const char* bad : {"this is not json", "", "{\"a\":1}", "[\"r1\",7]"}) {
+        INFO("snapshot text: '" << bad << "'");
+        deploy_with(bad_id, bad);
 
-    auto detail = api->get_baseline_detail(bad_id);
-    REQUIRE(detail.has_value());
-    REQUIRE(detail->has_value());
-    CHECK((*detail)->summary.snapshot_state == "unreadable");
-    CHECK((*detail)->summary.drifted);
-    CHECK((*detail)->deployed_snapshot_members.empty());
+        auto list = api->list_baselines();
+        REQUIRE(list.has_value());
+        REQUIRE(list->items.size() == 3);
+        CHECK(list->items[0].name == "a-ok");
+        CHECK(list->items[0].snapshot_state == "ok");
+        CHECK_FALSE(list->items[0].drifted);
+        CHECK(list->items[1].name == "b-unreadable");
+        CHECK(list->items[1].snapshot_state == "unreadable");
+        CHECK(list->items[1].drifted);
+        CHECK(list->items[2].name == "c-draft");
+        CHECK(list->items[2].snapshot_state == "none");
+        CHECK_FALSE(list->items[2].drifted);
+
+        auto detail = api->get_baseline_detail(bad_id);
+        REQUIRE(detail.has_value());
+        REQUIRE(detail->has_value());
+        CHECK((*detail)->summary.snapshot_state == "unreadable");
+        CHECK((*detail)->summary.drifted);
+        CHECK((*detail)->deployed_snapshot_members.empty());
+    }
     (void)draft_id;
 }
 

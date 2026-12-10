@@ -13553,26 +13553,30 @@ TEST_CASE("REST gs.baselines/{id}: an unreadable deployed snapshot is drifted wi
     RestGsHarness h;
     h.seed_rule("bl-r1", "guard-one");
     const auto bid = h.seed_deployed_baseline("Unreadable Baseline", {"bl-r1"});
-    Baseline b = *h.baseline_store->get_baseline(bid);
-    b.deployed_snapshot = "this is not json";
-    REQUIRE(h.baseline_store->update_baseline(b).has_value());
+    // Empty snapshot text is unreadable too: enforcement reads it as zero guards.
+    for (const char* bad : {"this is not json", ""}) {
+        INFO("snapshot text: '" << bad << "'");
+        Baseline b = *h.baseline_store->get_baseline(bid);
+        b.deployed_snapshot = bad;
+        REQUIRE(h.baseline_store->update_baseline(b).has_value());
 
-    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
-    REQUIRE(res);
-    REQUIRE(res->status == 200);
-    const auto d = nlohmann::json::parse(res->body)["data"];
-    CHECK(d["lifecycle"] == "deployed");
-    CHECK(d["drifted"] == true);
-    CHECK(d["snapshot_state"] == "unreadable");
-    CHECK(d["deployed_snapshot_members"] == nlohmann::json::array());
+        auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        const auto d = nlohmann::json::parse(res->body)["data"];
+        CHECK(d["lifecycle"] == "deployed");
+        CHECK(d["drifted"] == true);
+        CHECK(d["snapshot_state"] == "unreadable");
+        CHECK(d["deployed_snapshot_members"] == nlohmann::json::array());
 
-    // The list row agrees.
-    auto list = h.sink.Get("/api/v1/guaranteed-state/baselines");
-    REQUIRE(list);
-    const auto lj = nlohmann::json::parse(list->body);
-    REQUIRE(lj["data"].size() == 1);
-    CHECK(lj["data"][0]["snapshot_state"] == "unreadable");
-    CHECK(lj["data"][0]["drifted"] == true);
+        // The list row agrees.
+        auto list = h.sink.Get("/api/v1/guaranteed-state/baselines");
+        REQUIRE(list);
+        const auto lj = nlohmann::json::parse(list->body);
+        REQUIRE(lj["data"].size() == 1);
+        CHECK(lj["data"][0]["snapshot_state"] == "unreadable");
+        CHECK(lj["data"][0]["drifted"] == true);
+    }
 }
 
 TEST_CASE("REST gs.baselines/{id}: an order-uncertain pair and an unrecognised state reach the "

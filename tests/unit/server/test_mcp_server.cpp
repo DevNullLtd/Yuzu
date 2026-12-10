@@ -11119,6 +11119,8 @@ TEST_CASE("MCP Guardian: get_guardian_baseline reports an in-sync deployed Basel
     const auto in_sync = make("In Sync", true, R"(["bl-r1","bl-r2"])");
     const auto draft = make("Draft", false, "");
     const auto unreadable = make("Unreadable", true, "this is not json");
+    // Empty snapshot text is unreadable too (enforcement reads it as zero guards).
+    const auto unreadable_empty = make("Unreadable Empty", true, "");
 
     McpTestServer ts;
     ts.guaranteed_state_store_for_test = &store;
@@ -11148,6 +11150,12 @@ TEST_CASE("MCP Guardian: get_guardian_baseline reports an in-sync deployed Basel
     CHECK(c["drifted"] == true);
     CHECK(c["snapshot_state"] == "unreadable");
     CHECK(c["deployed_snapshot_members"] == nlohmann::json::array());
+
+    const auto e = detail(unreadable_empty, 7053);
+    CHECK(e["lifecycle"] == "deployed");
+    CHECK(e["drifted"] == true);
+    CHECK(e["snapshot_state"] == "unreadable");
+    CHECK(e["deployed_snapshot_members"] == nlohmann::json::array());
 }
 
 TEST_CASE("MCP Guardian: get_guardian_baseline carries an order-uncertain pair and an "

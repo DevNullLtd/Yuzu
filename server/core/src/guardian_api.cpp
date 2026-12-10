@@ -58,10 +58,13 @@ void warn_baseline_read_degraded(std::string_view read, std::string_view baselin
 
 // A deployed Baseline whose snapshot cannot be read is reported drifted with snapshot_state
 // "unreadable" (see guardian_baseline_model.hpp). The enforcement side warns about an unreadable
-// snapshot too, but the read side is stricter: a non-string element makes the snapshot unreadable
-// here, whereas enforcement keeps the string elements. Warned at most once per baseline id per
-// 10 minutes (a list read would otherwise warn on every call); the map is cleared when it grows
-// past 256 entries.
+// snapshot too, but not identically: enforcement warns for a non-array snapshot or a non-string
+// element and does NOT warn for an EMPTY snapshot (baseline_store.cpp skips it silently), whereas
+// the read side also treats an empty snapshot as unreadable and a non-string element makes the
+// whole snapshot unreadable (enforcement keeps the string elements). Warned at most once per
+// baseline id per 10 minutes (a list read would otherwise warn on every call). When the map
+// grows past 256 entries, expired entries are evicted first and, if it is still over, the single
+// oldest entry.
 void warn_if_snapshot_unreadable(const BaselineSummary& s) {
     if (s.snapshot_state != kBaselineSnapshotUnreadable)
         return;
@@ -77,8 +80,13 @@ void warn_if_snapshot_unreadable(const BaselineSummary& s) {
                 else
                     ++it;
             }
-            if (last.size() > kSnapshotWarnMapMax)
-                last.clear();
+            if (last.size() > kSnapshotWarnMapMax) {
+                auto oldest = last.begin();
+                for (auto it = last.begin(); it != last.end(); ++it)
+                    if (it->second < oldest->second)
+                        oldest = it;
+                last.erase(oldest);
+            }
         }
         auto [it, inserted] = last.try_emplace(s.baseline_id, now);
         if (!inserted) {
@@ -224,29 +232,13 @@ public:
                 warn_baseline_read_degraded("get_assignment", b.baseline_id, assignment.error());
                 return std::unexpected(assignment.error());
             }
-            // Drift needs the live members; only a deployed Baseline can be drifted, so every
-            // other row takes the cheaper count.
-            std::size_t member_count = 0;
-            bool drifted = false;
-            if (b.lifecycle == kBaselineDeployed) {
-                auto members = baseline_store_->get_members_checked(b.baseline_id);
-                if (!members) {
-                    warn_baseline_read_degraded("get_members", b.baseline_id, members.error());
-                    return std::unexpected(members.error());
-                }
-                member_count = members->size();
-                drifted = baseline_members_drifted(b.lifecycle, b.deployed_snapshot,
-                                                    std::move(*members));
-            } else {
-                auto count = baseline_store_->member_count_checked(b.baseline_id);
-                if (!count) {
-                    warn_baseline_read_degraded("member_count", b.baseline_id, count.error());
-                    return std::unexpected(count.error());
-                }
-                member_count = *count;
+            auto members = baseline_store_->get_members_checked(b.baseline_id);
+            if (!members) {
+                warn_baseline_read_degraded("get_members", b.baseline_id, members.error());
+                return std::unexpected(members.error());
             }
             auto summary = build_baseline_summary(
-                baseline_record_from_store(b), member_count, drifted,
+                baseline_record_from_store(b), std::move(*members),
                 baseline_split_assignment(baseline_group_refs_from_store(*assignment)));
             warn_if_snapshot_unreadable(summary);
             out.items.push_back(std::move(summary));
@@ -258,8 +250,10 @@ public:
     // and each member's census are separate reads. The Baseline is re-read once at the end: a
     // Baseline deleted meanwhile answers not-found rather than a ghost 200, and one whose
     // `updated_at` or `deployed_at` moved answers a retryable degrade (BaselineStore::set_members
-    // touches `updated_at`). `updated_at` has one-second resolution, so two edits inside the same
-    // second are not told apart.
+    // touches `updated_at`). Both timestamps have one-second resolution, so two edits inside the
+    // same second are not told apart. The re-read does NOT see
+    // BaselineStore::remove_rule_everywhere / remove_group_everywhere cascade deletes, which
+    // never touch `updated_at`.
     [[nodiscard]] std::expected<std::optional<BaselineDetail>, GuaranteedStateReadError>
     get_baseline_detail(const std::string& baseline_id) const override {
         if (!store_ || !baseline_store_)
@@ -316,9 +310,11 @@ public:
         }
 
         // Torn-read guard: the Baseline must still exist after the member, assignment, rule and
-        // census reads, and its `updated_at` and `deployed_at` must be unchanged. A Baseline that
-        // was edited or re-deployed while the detail was being read could pair its new record
-        // with members read under the old one, so that answers a retryable degrade. The detail is
+        // census reads, and its `updated_at` and `deployed_at` (both one-second resolution) must
+        // be unchanged. A Baseline edited or re-deployed while the detail was being read could
+        // pair its new record with members read under the old one, so that answers a retryable
+        // degrade. Not seen: a same-second edit, and the BaselineStore::remove_rule_everywhere /
+        // remove_group_everywhere cascade deletes (they never touch `updated_at`). The detail is
         // built from this re-read row, the latest the read saw.
         store_ok = true;
         auto b2 = baseline_store_->get_baseline(baseline_id, &store_ok);

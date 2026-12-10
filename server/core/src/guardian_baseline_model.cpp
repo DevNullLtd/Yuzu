@@ -89,8 +89,9 @@ BaselineAssignment baseline_split_assignment(const std::vector<BaselineGroupRef>
     return a;
 }
 
-BaselineSummary build_baseline_summary(const BaselineRecord& rec, std::size_t member_count,
-                                       bool drifted, const BaselineAssignment& assignment) {
+BaselineSummary build_baseline_summary(const BaselineRecord& rec,
+                                       std::vector<std::string> live_members,
+                                       const BaselineAssignment& assignment) {
     BaselineSummary s;
     s.baseline_id = rec.baseline_id;
     s.name = rec.name;
@@ -102,9 +103,10 @@ BaselineSummary build_baseline_summary(const BaselineRecord& rec, std::size_t me
     s.deployed_at = rec.deployed_at;
     s.created_at = rec.created_at;
     s.updated_at = rec.updated_at;
-    s.member_count = member_count;
+    s.member_count = live_members.size();
     s.snapshot_state = std::string(baseline_snapshot_state(rec.lifecycle, rec.deployed_snapshot));
-    s.drifted = drifted;
+    s.drifted = baseline_members_drifted(rec.lifecycle, rec.deployed_snapshot,
+                                         std::move(live_members));
     s.include_group_count = assignment.include_groups.size();
     s.exclude_group_count = assignment.exclude_groups.size();
     return s;
@@ -133,8 +135,7 @@ BaselineDetail build_baseline_detail(
     BaselineDetail d;
     d.assignment = baseline_split_assignment(assignment);
     d.deployed_snapshot_members = baseline_parse_deployed_snapshot(rec.deployed_snapshot);
-    const bool drifted = baseline_members_drifted(rec.lifecycle, rec.deployed_snapshot, live_members);
-    d.summary = build_baseline_summary(rec, live_members.size(), drifted, d.assignment);
+    d.summary = build_baseline_summary(rec, live_members, d.assignment);
 
     d.members.reserve(live_members.size());
     for (auto& rid : live_members) {

@@ -139,7 +139,7 @@ TEST_CASE("build_baseline_summary: copies the record and derives the assignment 
     BaselineAssignment a;
     a.include_groups = {"g1", "g2"};
     a.exclude_groups = {"g3"};
-    const auto s = build_baseline_summary(record("deployed", "[\"r1\"]"), 4, true, a);
+    const auto s = build_baseline_summary(record("deployed", "[\"r1\"]"), {"r2", "r3", "r4", "r5"}, a);
     CHECK(s.baseline_id == "b1");
     CHECK(s.name == "Workstations");
     CHECK(s.description == "desc");
@@ -157,31 +157,32 @@ TEST_CASE("build_baseline_summary: copies the record and derives the assignment 
     CHECK(s.exclude_group_count == 1);
 }
 
-TEST_CASE("build_baseline_summary: an unreadable snapshot reads drifted through the shared rule",
+TEST_CASE("build_baseline_summary: drifted comes from the live members through the shared rule",
           "[guardian_baseline_model]") {
     const BaselineAssignment none;
-    // The summary adds no override: the caller passes the shared predicate's answer, which is true
-    // for an unreadable snapshot.
+    // The summary computes drift itself, so it cannot disagree with `snapshot_state`: every
+    // unreadable snapshot reads drifted, whatever the live members are.
     for (const char* bad : {"", "not json", "{\"a\":1}", "[\"r1\",7]"}) {
         INFO(bad);
-        const auto rec = record("deployed", bad);
-        const bool drifted = baseline_members_drifted(rec.lifecycle, rec.deployed_snapshot, {"r1"});
-        CHECK(drifted);
-        const auto s = build_baseline_summary(rec, 1, drifted, none);
-        CHECK(s.snapshot_state == "unreadable");
-        CHECK(s.drifted);
+        for (const auto& live : {std::vector<std::string>{"r1"}, std::vector<std::string>{}}) {
+            const auto s = build_baseline_summary(record("deployed", bad), live, none);
+            CHECK(s.snapshot_state == "unreadable");
+            CHECK(s.drifted);
+            CHECK(s.member_count == live.size());
+        }
     }
     // A valid empty snapshot with no live members is in sync, and says so.
-    const auto empty_ok = build_baseline_summary(record("deployed", "[]"), 0, false, none);
+    const auto empty_ok = build_baseline_summary(record("deployed", "[]"), {}, none);
     CHECK(empty_ok.snapshot_state == "ok");
     CHECK_FALSE(empty_ok.drifted);
-    // Not deployed: none, not drifted.
-    const auto draft = build_baseline_summary(record("draft"), 2, false, none);
+    // Not deployed: none, not drifted, whatever the members are.
+    const auto draft = build_baseline_summary(record("draft"), {"r1", "r2"}, none);
     CHECK(draft.snapshot_state == "none");
     CHECK_FALSE(draft.drifted);
-    // The caller's drift answer is kept.
-    CHECK(build_baseline_summary(record("deployed", "[\"r1\"]"), 2, true, none).drifted);
-    CHECK_FALSE(build_baseline_summary(record("deployed", "[\"r1\"]"), 1, false, none).drifted);
+    CHECK(draft.member_count == 2);
+    // A readable snapshot is compared with the live members.
+    CHECK(build_baseline_summary(record("deployed", "[\"r1\"]"), {"r1", "r2"}, none).drifted);
+    CHECK_FALSE(build_baseline_summary(record("deployed", "[\"r1\"]"), {"r1"}, none).drifted);
 }
 
 TEST_CASE("build_baseline_detail: live members, snapshot, drift flag, assignment and raw census",
@@ -291,7 +292,7 @@ TEST_CASE("baseline JSON projection: key order, new fields, escaping",
         keys.push_back(it.key());
     // The summary keys flat, then the detail keys in this order.
     REQUIRE(keys.size() == summary_keys.size() + 6);
-    CHECK(std::vector<std::string>(keys.begin() + static_cast<long>(summary_keys.size()),
+    CHECK(std::vector<std::string>(keys.begin() + static_cast<std::ptrdiff_t>(summary_keys.size()),
                                    keys.end()) ==
           std::vector<std::string>{"members", "deployed_snapshot_members", "assignment", "census",
                                    "census_basis", "census_member_set"});
@@ -299,7 +300,7 @@ TEST_CASE("baseline JSON projection: key order, new fields, escaping",
     CHECK(dj["census_member_set"] == "live");
     CHECK(dj["census"]["total"] == 2);
     CHECK(dj["census"]["uncertain"] == 1);
-    CHECK(dj["assignment"]["include_groups"] == nlohmann::json::array({"g1"}));
+    CHECK(dj["assignment"]["include_groups"] == nlohmann::ordered_json::array({"g1"}));
 
     // Operator-authored strings round-trip through the serialized text, so they are escaped.
     const auto text = baseline_json_text(dj);

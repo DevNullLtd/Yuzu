@@ -113,7 +113,10 @@ struct BaselineMemberDetail {
 struct BaselineDetail {
     BaselineSummary summary;
     std::vector<BaselineMemberDetail> members;            // live, sorted by rule_id
-    std::vector<std::string> deployed_snapshot_members;   // the enforced set, sorted
+    // The members recorded in the snapshot text, sorted. Empty when that text is empty or
+    // unreadable (`summary.snapshot_state` "unreadable"); it is then NOT the set enforcement
+    // uses, which keeps the string elements of a mixed array.
+    std::vector<std::string> deployed_snapshot_members;
     BaselineAssignment assignment;
     BaselineStatusCensus census; // sum over `members` (pairs, not distinct agents)
 };
@@ -194,11 +197,11 @@ struct BaselineCapResult {
 /// Split an assignment by disposition; ignores an entry whose disposition is neither.
 [[nodiscard]] BaselineAssignment baseline_split_assignment(const std::vector<BaselineGroupRef>& refs);
 
-/// `drifted` MUST be the shared `baseline_members_drifted` answer (it already covers an
-/// unreadable snapshot); the summary adds no override of its own and derives `snapshot_state`
-/// from the record.
+/// `live_members` are the Baseline's current member rule ids. The summary computes `drifted`
+/// from them through the shared `baseline_members_drifted` and derives `snapshot_state` from the
+/// record, so the two cannot disagree. `member_count` is `live_members.size()`.
 [[nodiscard]] BaselineSummary build_baseline_summary(const BaselineRecord& rec,
-                                                     std::size_t member_count, bool drifted,
+                                                     std::vector<std::string> live_members,
                                                      const BaselineAssignment& assignment);
 
 /// Add one stored verdict to a census. This is the ONE tally implementation: the store-facing
