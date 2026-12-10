@@ -458,8 +458,13 @@ from those two settings, not an observed figure. Plan for these requirements:
   tried for this fault. Do it only if the counter rises on that node alone (a rise on every gateway means the server is the
   problem), keep the node stopped, and confirm its agents are routable through a survivor. It disconnects every agent on
   the node (agents older than 0.15.0 may wedge), and on a one-gateway deployment it takes the whole fleet offline. Whether a quarantine or
-  other protective action issued in this state reaches the endpoint, and the consequence for dispatch on
-  two server replicas, have not been measured.
+  other protective action issued in this state reaches the endpoint has not been measured. The consequence for
+  dispatch on two server replicas was measured once, on one two-replica rig with a quiet fleet of 60 agents
+  (3 fault runs): the agent stayed dispatchable through the replica that held its session and was refused through
+  the other from the +120 s probe round (it was delivered at +60 s) after the fault until the path returned
+  ([the slice 13.6 record](../ha-spikes/ws13-6-two-replica-probe.md)). That is evidence for that rig only: a second
+  server replica is not supported, and whether this moves inside the safe-to-scale gate is for the project lead
+  (ADR-2002 section 7, "Decided 2026-11-04").
 - **Agents older than 0.15.0** may wedge in their reconnect path and need a restart (see
   [Heartbeat admission](#heartbeat-admission)).
 
@@ -1788,7 +1793,7 @@ out the permits in force (`yuzu_gw_upstream_permit_limit`):
   streams on the gateway's connections; ...`). The other lanes can then hit the
   server's limit too, and a failed stream-status notification counts against the
   circuit breaker as before. Raise the server's `--grpc-max-concurrent-streams`
-  (not the channel's `pool_size`; see "Keep one upstream connection" below).
+  (not the channel's `pool_size`; see "Several connections per channel" below).
 - Each change is logged (`Upstream permits in force: ...` or `Upstream permits
   lowered to the server's stream limit: ...`).
 
@@ -1806,7 +1811,7 @@ There is nothing to configure for this. To give the gateway more upstream capaci
 raise the server's stream limit; raising `upstream_register_concurrency` above what
 the server allows has no effect.
 
-**Keep one upstream connection.** The server's limit applies to each connection on
+**Several connections per channel.** The server's limit applies to each connection on
 its own, and the gateway's HTTP/2 client enforces it per connection, but the gateway
 adds the limits of all the channel's connections together and sizes its permits from
 the total, while each call goes to one connection, round-robin. With one connection
@@ -1815,10 +1820,15 @@ the total, while each call goes to one connection, round-robin. With one connect
 a channel), one connection can be asked for more streams than the server allows on
 it; the gateway then refuses the call itself (`too_many_streams`), and on the
 stream-status lane, which does not retry, that counts against the circuit breaker.
-Keep `pool_size` 1 and one endpoint. A second, smaller window exists even with one
+At the shipped sizes (48 register and 8 inventory permits plus the 61 reserved
+streams: 117) this stays below the C++ server's default limit of 128 per connection,
+so it can only bite against a lowered server limit or raised permit settings. Several endpoints
+are the shape ADR-2002 section 7g designs for, but a second server replica is not
+supported (see "Several core replicas" under [What happens when the server restarts](#what-happens-when-the-server-restarts)),
+so a deployment runs one server replica and keeps `pool_size` 1 and one endpoint. A second, smaller window exists even with one
 connection: after it is lost, the gateway knows no limit until the server's
 `SETTINGS` arrives on the new connection, so the permits go back to the configured
-sizes (48 register and 8 inventory, plus the 61 reserved streams: 117). Against a
+sizes (117 as above). Against a
 server limit below that, the first burst after a redial can exceed it; the server
 resets the excess streams (`REFUSED_STREAM`), and each counts as an ordinary failed
 call (`code="stream_error"`). The C++ default of 128 leaves room. Per-connection
@@ -2229,7 +2239,7 @@ those) is a dev or UAT posture, and the gateway refuses the unsafe half of it at
 
 | Channel option | Default | Meaning |
 |---|---|---|
-| `pool_size` | 1 | HTTP/2 connections **per endpoint**, 1 to 64 (a value outside that range is replaced by the default and the gateway logs a warning at boot, see [Bad values replaced by defaults](#bad-values-replaced-by-defaults)). One connection is what the grpcbox client held. **Raising it has consequences:** calls go round-robin over the live connections, so behind a layer-4 VIP in front of several server replicas the connections can land on different replicas (see "Several core replicas" under [What happens when the server restarts](#what-happens-when-the-server-restarts)), and after a certificate change the connections redial independently, and the gateway sums the server's per-connection stream limit over them while each connection enforces its own (see "Keep one upstream connection", #6057). Registration and inventory calls run one at a time, so a larger pool does not speed them up. Keep 1 |
+| `pool_size` | 1 | HTTP/2 connections **per endpoint**, 1 to 64 (a value outside that range is replaced by the default and the gateway logs a warning at boot, see [Bad values replaced by defaults](#bad-values-replaced-by-defaults)). One connection is what the grpcbox client held. **Raising it has consequences:** calls go round-robin over the live connections, so behind a layer-4 VIP in front of several server replicas the connections can land on different replicas, which the reconcile tolerates only probabilistically (see "Several core replicas" under [What happens when the server restarts](#what-happens-when-the-server-restarts)), and after a certificate change the connections redial independently, and the gateway sums the server's per-connection stream limit over them while each connection enforces its own (see "Several connections per channel", #6057). Registration and inventory calls run one at a time, so a larger pool does not speed them up. Keep 1 |
 | `connect_timeout` | 5000 | Milliseconds allowed for the TCP connect and, separately, for the TLS handshake, 1 to 600000 |
 | `max_receive_message_bytes` | 16777216 (16 MiB) | The largest response message accepted, up to 1 GiB; a larger one fails the call as soon as the limit is passed |
 
@@ -4604,7 +4614,7 @@ plus the call.
 | Symptom | What you see | Cause | Action |
 |---|---|---|---|
 | Agents slow to come back after a server restart on a large fleet | The server log shows more than one `[gateway] ProxyRegister succeeded` line per agent; agents give up on a `Register` after 30 s; `yuzu_gw_upstream_rpc_duration_ms` for the `register` rpc name has a high mean | Before the `upstream_tcp_nodelay` change, the 43 ms per-`Register` Nagle delay (OBSERVED on a rig, see above); otherwise a slow server: the register pool (48) drains at 48 divided by the server's answer time | Confirm `upstream_tcp_nodelay` is not `false` in the `yuzu_gw` section of `sys.config` (and that no endpoint has a hand-set `{nodelay, false}`); check the server's `ProxyRegister` latency and `yuzu_gw_upstream_permits_waiting{class="register"}`. A slow server shows as `yuzu_gw_upstream_slow` 1 and a duty cycle near 1; see "Slow server" below |
-| Registrations are being refused or abandoned while the gateway is busy | `yuzu_gw_upstream_permit_refused_total{class="register"}` rises (`queue_full` or `deadline`), with `yuzu_gw_upstream_calls_dropped_total{rpc_name="register"}` for the deadline case; agents log `UNAVAILABLE` and retry | Every register permit is held and the wait queue is full, or a request's deadline passed while it waited; nothing is sent for it, so no server session is created for a request nobody waits for | Look at the cause (a slow server `ProxyRegister`, a restart herd; see the table above). The refused agents retry; a sustained `queue_full` with a healthy server points at raising `upstream_register_concurrency` together with the server's stream limit (see "Upstream call permits"; keep the channel's `pool_size` at 1, see "Keep one upstream connection") |
+| Registrations are being refused or abandoned while the gateway is busy | `yuzu_gw_upstream_permit_refused_total{class="register"}` rises (`queue_full` or `deadline`), with `yuzu_gw_upstream_calls_dropped_total{rpc_name="register"}` for the deadline case; agents log `UNAVAILABLE` and retry | Every register permit is held and the wait queue is full, or a request's deadline passed while it waited; nothing is sent for it, so no server session is created for a request nobody waits for | Look at the cause (a slow server `ProxyRegister`, a restart herd; see the table above). The refused agents retry; a sustained `queue_full` with a healthy server points at raising `upstream_register_concurrency` together with the server's stream limit (see "Upstream call permits"; keep the channel's `pool_size` at 1, see "Several connections per channel") |
 
 **Slow server.** A gateway reaches the server through lanes of bounded capacity, and
 "slow" is defined from how often those lanes are full, not from a latency figure.
@@ -4666,30 +4676,66 @@ What it does not tell apart, and does not do:
   samples; not run against a live server.
 
 **Several core replicas.** The verdict and replay reconcile is correct and
-bounded on one core replica. On several replicas it converges in one round only
-if a gateway's `BatchHeartbeat`, replay `ProxyRegister` and re-announced
-`NotifyStreamStatus` reach the same replica during the reconcile. The shipped
-gateway sends all of these calls through one channel and one endpoint, through a
-layer-4 VIP, and with the default `pool_size` of 1 that is one HTTP/2 connection, as it was
-with grpcbox: unchanged. **Warning:** a channel opens `pool_size` connections per endpoint
-and sends each call on the next live connection, round-robin, so with `pool_size` above 1
-each connection can land on a different replica and two consecutive calls of the
-reconcile can reach different replicas (read from `yuzu_grpc_client_channel`, not run on
-several replicas); keep `pool_size` at 1 where this matters. A multi-endpoint node list (the channel
-round-robins per call) or a layer-7 per-RPC balancer breaks it too. Convergence is
-then probabilistic, not bounded, and the per-session guard bounds the replay
-rate but not the number of rounds. No multi-replica run exists; this is
-inferred from the code. The durable cross-replica session lookup (WS-5,
-#4246 item 3, ADR-2002 section 7f) is the fix for the session-resolution part:
-`BatchHeartbeat`, `ProxyInventory` and `NotifyStreamStatus` now resolve a session
-against the durable directory on any replica. It does not lift the safe-to-scale
-gate: the gate still forbids a second replica, so run exactly one server
-replica (see [ADR-2002](../adr/2002-high-availability-architecture.md),
-section 7c, update 2026-10-04, and section 7f). Deferred:
-the surfaces that read only the local registry (`/api/agents`, the dashboard
+bounded on one core replica. A second server replica is not supported, and the
+safe-to-scale gate is not lifted (see
+[ADR-2002](../adr/2002-high-availability-architecture.md), section 7,
+"Decided 2026-11-04", and section 7g).
+
+What the server now does on any replica (ADR-2002 section 7g, Update 2026-12-02,
+awaiting the project lead's ratification): a `ProxyRegister` replay of a session the
+replica already holds as live is a no-op that keeps placement, and a
+`BatchHeartbeat` lists a session that the replica holds but cannot deliver to, so the
+gateway replays it. The gateway's verdict trigger for a full replay is the response's
+`directory_unknown_session_count` (the route directory does not know the session), not
+the number of ids listed; a count above zero is necessary but not sufficient (the
+listing must be truncated or the count must reach half the batch and a floor, and a
+cooldown applies), and the gateway has two other triggers, loss of its held
+notifications and a manual one. The count is used because a replica that merely lacks a local entry lists a
+session the directory knows (#9214).
+
+What is still open with several upstream servers (a channel with several endpoints, or
+`pool_size` above 1 behind a layer-4 VIP, which the gateway warns about at boot):
+
+- The channel picks a connection per call, so the replay, the re-announced
+  `NotifyStreamStatus` and the verdict can each reach a different replica.
+  Convergence is therefore probabilistic, not bounded, and the per-session guard
+  bounds the replay rate but not the number of rounds. The server's counters
+  `yuzu_server_gateway_route_desync_total{op="renew_leases",outcome="unknown_session"}`
+  and `{op="batch_heartbeat",outcome="replay_no_delivery_path"}` are the two signals
+  that read zero once the reconcile has settled on a replica. Read them together:
+  `replay_no_delivery_path` can rise while `unknown_session` stays at zero, and
+  `unknown_session` also rises for benign reasons (for example after a database outage
+  longer than the lease plus grace, until agents re-announce; see
+  [the metrics reference](metrics.md)). No alert rule is written for a slow or non-converging
+  recovery (the alert on a large drop in connected agents is a different signal), so during a lab run watch `yuzu_agents_connected` and
+  `yuzu_gw_registration_replay_total` by hand.
+- Measured once, in a lab: on one two-replica rig with 20 agents on one host, over 9
+  runs the last rise of `replay_no_delivery_path` came 228 to 859 s after the fleet
+  re-registered (859 s came from a run capped at 900 s, so it is a lower bound; nothing
+  rose after 538 s in the three runs watched for 1800 s), and a 5-run pass at a settle
+  time of 1200 s and a window of 600 s passed 5 of 5 (`converge` and `settletime` in
+  `scripts/ha/ha-gateway-two-replica-probe.sh`). Those figures are that script's lab
+  default for 20 agents on one host. They are not a service level, not a convergence
+  bound for a production fleet, and not yet ratified by the project lead; settle time
+  plausibly grows with fleet size.
+- The no-op skips the device-token revoke sweep, the root-group add, the agent-online
+  publish and the client-leaf signer, because the identity did not change (#9199, #5685).
+- The gateway has ONE circuit breaker, counting consecutive failed calls over all of
+  the channel's connections. With several upstream servers, failures on one server
+  can open it and stop the gateway using the healthy one (successes from the healthy
+  one reset the count, so how likely this is depends on the failure rate and the
+  call timeouts). `/readyz` reads this one breaker, so a gateway whose breaker is open
+  reports not ready even while a healthy server is reachable, and a load balancer
+  probing it can drain the gateway. Per-endpoint
+  breakers and failover are tracked in #5648 and are not built.
+
+The durable cross-replica session lookup (WS-5, #4246 item 3, ADR-2002 section 7f)
+resolves a session for `BatchHeartbeat`, `ProxyInventory` and `NotifyStreamStatus`
+against the durable directory on any replica. Run exactly one server replica.
+Deferred: the surfaces that read only the local registry (`/api/agents`, the dashboard
 device list, `yuzu_agents_connected`, the guardian heartbeat reconcile) on a
-replica that has not been hydrated by the replay, and the failover and restart
-validation scenarios (WS-9). The unique index on the directory's `session_id`
+replica that has not been hydrated by the replay, and the remaining failover and
+restart validation scenarios (WS-9). The unique index on the directory's `session_id`
 column (#5683) has shipped (see "Forged or colliding session ids" below).
 
 **Degraded directory reads.** The posture differs per RPC on purpose.
