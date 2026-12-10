@@ -583,16 +583,16 @@ implementation is.
 | installed_apps | list_inventory | linux | supported | 2 | dpkg status and rpm database (sqlite, ndb, bdb) read in-process; pacman/apk via bounded argv runner | - |
 | installed_apps | list_inventory | macos | supported | 2 | system_profiler + pkgutil via bounded argv runner + native SecCode/CFBundle enrichment | - |
 | installed_apps | list_inventory | windows | supported | 1 | Reg*W enumeration of the Uninstall key(s) | - |
-| interaction | notify | linux | supported | 2 | notify_send | - |
+| interaction | notify | linux | supported | 2 | user_session_bridge+notify_send | runs in the signed-in user's graphical session; not_reachable when nobody is signed in to one, on a kernel without SO_PEERPIDFD, or when the session helper units are not installed; unavailable when the dialog tool is not installed or the display cannot be reached |
 | interaction | notify | macos | supported | 1 | user_session_bridge+native_panel | runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it |
 | interaction | notify | windows | supported | 1 | user_session_bridge+shell_notifyicon | runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent; can be suppressed by the user's notification settings |
-| interaction | message_box | linux | supported | 2 | zenity | - |
+| interaction | message_box | linux | supported | 2 | user_session_bridge+zenity | runs in the signed-in user's graphical session; not_reachable when nobody is signed in to one, on a kernel without SO_PEERPIDFD, or when the session helper units are not installed; unavailable when the dialog tool is not installed or the display cannot be reached |
 | interaction | message_box | macos | supported | 1 | user_session_bridge+native_form | runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it |
 | interaction | message_box | windows | supported | 1 | user_session_bridge+native_form | runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent |
-| interaction | input | linux | supported | 2 | zenity | - |
+| interaction | input | linux | supported | 2 | user_session_bridge+zenity | runs in the signed-in user's graphical session; not_reachable when nobody is signed in to one, on a kernel without SO_PEERPIDFD, or when the session helper units are not installed; unavailable when the dialog tool is not installed or the display cannot be reached |
 | interaction | input | macos | supported | 1 | user_session_bridge+native_form | runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it |
 | interaction | input | windows | supported | 1 | user_session_bridge+native_form | runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent |
-| interaction | survey | linux | supported | 2 | zenity | - |
+| interaction | survey | linux | supported | 2 | user_session_bridge+zenity | runs in the signed-in user's graphical session; not_reachable when nobody is signed in to one, on a kernel without SO_PEERPIDFD, or when the session helper units are not installed; unavailable when the dialog tool is not installed or the display cannot be reached |
 | interaction | survey | macos | supported | 1 | user_session_bridge+native_form | runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it |
 | interaction | survey | windows | supported | 1 | user_session_bridge+native_form | runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent |
 | interaction | set_dnd | linux | supported | 1 | local_kv_store | - |
