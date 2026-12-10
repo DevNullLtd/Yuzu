@@ -68,6 +68,12 @@ a later closed set that adds its own functions to the same headers cannot trip i
        kSparkRegistryVerifyPresenceIndex is 0 (and its static_assert stands); each count local is
        built from its own field and each row is assigned from its own local (R11).
 
+  R15  The lane cap, the server's MAX ceiling and the alert threshold agree: `kRegVerifyLaneCap`
+       (parsed from spark_registry.cpp) is at most the lane row's ceiling in the server table (a
+       cap above the ceiling makes every honest agent's MAX a rejected value, so the alert would
+       be silent exactly while the lane saturates), and the threshold of
+       YuzuSparkRegistryVerifyLaneSaturated (`>= N` on its expression) equals `kRegVerifyLaneCap`.
+
 Not covered lexically (covered by the C++ tests, which this gate does not replace): which os bucket
 an agent lands in (`srv_os[net_os]`) and the roll-up's behaviour end to end, in
 tests/unit/server/test_agent_health_store.cpp ("REAL AgentHealthStore: registry verify lane MAX
@@ -845,8 +851,34 @@ def docs_problems(out: list) -> None:
                    f"docs/user-manual/metrics.md#{MANUAL_ANCHOR}")
 
 
+def lane_cap_problems(out: list) -> None:
+    """R15: the lane cap, the server's MAX ceiling and the alert threshold agree."""
+    m = re.search(r"\bkRegVerifyLaneCap\s*=\s*(\d+)\s*;", lexh.code_only(read(REG_CPP)))
+    if not m:
+        out.append("R15: kRegVerifyLaneCap was not found in spark_registry.cpp (vacuity: nothing to pin)")
+        return
+    cap = int(m.group(1))
+    _counts, maxes = table_rows(read(TABLE_HPP))
+    if len(maxes) != 1:
+        out.append(f"R15: expected one MAX row in the server table, found {len(maxes)} (vacuity)")
+        return
+    ceiling = maxes[0][2]
+    if cap > ceiling:
+        out.append(f"R15: kRegVerifyLaneCap is {cap}, above the server's MAX ceiling {ceiling}: every honest "
+                   "agent's lane value would be a rejected value and the lane alert would stay silent "
+                   "while the lane saturates")
+    expr = dict(alert_rules(read(ALERTS_YML))).get("YuzuSparkRegistryVerifyLaneSaturated")
+    t = re.search(r">=\s*(\d+)\s*$", expr.strip()) if expr else None
+    if not t:
+        out.append("R15: the lane alert's expression has no trailing `>= N` threshold (vacuity: not found)")
+    elif int(t.group(1)) != cap:
+        out.append(f"R15: the lane alert's threshold is {t.group(1)} but kRegVerifyLaneCap is {cap}: the "
+                   "alert would fire below the cap or never")
+
+
 def problems() -> list:
     out = []
+    lane_cap_problems(out)
     docs_problems(out)
     alert_problems(out)
     agent_stats_problems(out)
@@ -1162,6 +1194,27 @@ class SparkRegistryExportLexical(unittest.TestCase):
     # ---- server: R14 / R1 ----
     def test_mutation_lane_ceiling_changed(self):
         self._expect(self._mutate("     16, 2},", "     17, 2},", path=TABLE_HPP), "R14", "lane row's domain")
+
+    # ---- R15: the lane cap, the server ceiling and the alert threshold ----
+    def test_lane_cap_pin_found_what_it_pins(self):
+        out = []
+        lane_cap_problems(out)
+        self.assertEqual(out, [])
+        self.assertEqual(re.findall(r"\bkRegVerifyLaneCap\s*=\s*(\d+)\s*;", lexh.code_only(read(REG_CPP))), ["4"])
+        expr = dict(alert_rules(read(ALERTS_YML)))["YuzuSparkRegistryVerifyLaneSaturated"]
+        self.assertEqual(re.findall(r">=\s*(\d+)\s*$", expr.strip()), ["4"])
+
+    def test_mutation_lane_cap_above_the_server_ceiling(self):
+        self._expect(self._mutate("constexpr std::size_t kRegVerifyLaneCap = 4;",
+                                  "constexpr std::size_t kRegVerifyLaneCap = 20;"), "R15", "above the server's MAX ceiling")
+
+    def test_mutation_alert_threshold_differs_from_the_cap(self):
+        self._expect(self._mutate("[5m:1m]) >= 4\n        for: 15m", "[5m:1m]) >= 5\n        for: 15m",
+                                  path=ALERTS_YML), "R15", "alert's threshold is 5")
+
+    def test_mutation_alert_threshold_removed(self):
+        self._expect(self._mutate("[5m:1m]) >= 4\n        for: 15m", "[5m:1m]) > 0\n        for: 15m",
+                                  path=ALERTS_YML), "R15", "no trailing")
 
     def test_mutation_lane_digit_gate_changed(self):
         self._expect(self._mutate("     16, 2},", "     16, 3},", path=TABLE_HPP), "R14", "lane row's domain")

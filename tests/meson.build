@@ -5627,8 +5627,9 @@ test('file mechanism verification stats surface drift gate (#7658)',
 # atomics plus the lane read, behind the interval AND the engagement latch, no lock), the latch store
 # (once, in commit_locked after the no-wait return, never reset), the heartbeat emitter (its own
 # contained call after File's, the presence row last, the frozen value domains), the server table,
-# accumulate step and ordered publisher, and the HELP ASCII list. Carries its own in-memory mutation
-# self-tests (about 70, a few seconds in total). No build required. Suite 'docs', for the same reason
+# accumulate step and ordered publisher, the HELP ASCII list, and the lane cap against the server's
+# MAX ceiling and the alert threshold (R15). Carries its own in-memory mutation self-tests (130,
+# about 26 s in total on the author's machine). No build required. Suite 'docs', for the same reason
 # as the File gate above.
 test('registry mechanism verification export drift gate (#7658)',
   _python3_test,

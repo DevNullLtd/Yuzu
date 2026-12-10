@@ -8175,7 +8175,7 @@ groups:
   # severity=warning: both inputs are agent-self-reported inside the heartbeat trust boundary.
   # The threshold, window and hold are not derived from fleet data.
   #
-  # YuzuSparkRegistryVerifyLaneSaturated (#7658, cases RV1 to RV16) is a different shape: it reads
+  # YuzuSparkRegistryVerifyLaneSaturated (#7658, cases RV1 to RV17) is a different shape: it reads
   # ONE MAX gauge, yuzu_fleet_spark_registry_verify_workers_active_max (the largest verification
   # lane occupancy any one Windows agent reported), and fires when that fleet maximum stays at or
   # above the lane cap (4) for 15 minutes. It is the ONLY rule over a Registry verification gauge; no rule
@@ -8202,7 +8202,7 @@ groups:
   #    arms a Registry watch while prefer_spark is false, so today only a forged heartbeat can fire
   #    it. The threshold and hold MUST be re-derived from measured fleet data (#9603) before the
   #    Registry path check is enabled at scale (R3 PR-B).
-  #  - STALE HOLD: the rule reads only the MAX gauge. If the sweep stops publishing and the
+  #  - STALE HOLD (RV17): the rule reads only the MAX gauge. If the sweep stops publishing and the
   #    gauge keeps its last value (a throw before the publish, or a wedged sweeper on a replica
   #    that still serves /metrics), the alert keeps firing. A freshness guard on
   #    yuzu_fleet_health_sweep_last_success_timestamp_seconds is a follow-up.

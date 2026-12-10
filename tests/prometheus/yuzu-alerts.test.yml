@@ -9687,6 +9687,8 @@ tests:
   # agent from several taking the cap in turn, and a server restart can resolve or restart the alert.
   # RV16 is an addition to the plan's RV1 to RV15: without it `max by` -> `sum by` leaves every other
   # case green, because every other case has a single reporting series or a 4/0 pair.
+  # RV17 is a characterisation of the known stale-hold limit (a frozen sweep keeps the alert firing); it
+  # kills no mutation of the rule and is not in the table above.
 
   # CASE RV1 -- one agent at the cap from the first evaluation: pending at once, quiet at 14 minutes, firing at 15
   # and still firing at 30. The label set is asserted exactly: job, os, mechanism, severity, no instance.
@@ -10191,6 +10193,40 @@ tests:
       - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
         eval_time: 30m
         exp_samples: []
+
+  # CASE RV17 -- CHARACTERISATION of a known limit, not an endorsement: the lane maximum stays flat at 4 for 30 minutes
+  # while yuzu_fleet_health_sweep_last_success_timestamp_seconds is frozen at its first value (the sweep stopped
+  # succeeding, so the gauge is stale, not a live reading). The rule reads only the maximum, so it fires at minute 15
+  # and keeps firing: a stale gauge holds the alert exactly as a live one would. The second expression records
+  # how old the frozen timestamp is (1800 s at minute 30), the signal a freshness guard would read. A guard on
+  # that timestamp is a follow-up, NOT part of this rule; when it lands this case changes and RV17 must go
+  # with it, never be edited quietly to green.
+  - interval: 1m
+    name: spark registry verify lane saturated - a frozen sweep holds the alert (known limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "4x40"
+      - series: 'yuzu_fleet_health_sweep_last_success_timestamp_seconds{job="yuzu",instance="s1"}'
+        values: "0x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'time() - max(yuzu_fleet_health_sweep_last_success_timestamp_seconds)'
+        eval_time: 30m
+        exp_samples:
+          - labels: '{}'
+            value: 1800
 
   # -- Workflow-run saturation and integrity (group yuzu-dispatch, #2146) -----------------------
   #

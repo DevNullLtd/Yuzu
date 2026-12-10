@@ -5898,6 +5898,31 @@ TEST_CASE("REAL AgentHealthStore: registry verify count rows are strict, never c
     CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 2.0); // `bad`'s lane value is valid
 }
 
+TEST_CASE("REAL AgentHealthStore: registry verify count rows refuse a sign, a space, an empty "
+          "value and 11 digits exactly as they refuse garbage",
+          "[spark][registry_verify][fleet][real]") {
+    // Each value is one that a lax parser (strtoull, from_chars after a trim, an empty-as-zero
+    // fallback, a length cap on the number rather than the token) could accept. The accounting
+    // must match the existing garbage row: the agent is measured (its witness is valid), counted
+    // in `rejected` once, and the refused row does not count while its siblings do.
+    const std::vector<std::string> refused{"+1", " 1", "1 ", "", "12345678901", "00000000001"};
+    for (const auto& bad : refused) {
+        INFO("refused count value: '" << bad << "'");
+        yuzu::server::detail::AgentHealthStore store;
+        yuzu::MetricsRegistry metrics;
+        fault_beat(store, "ok", "windows", srv_full("1", "1", "1"));
+        fault_beat(store, "bad", "windows", srv_set({"1", bad, "1", "1", "1", "1", "1", "1"}));
+        const auto out = srv_sweep(store, metrics);
+        CHECK(series_val(out, fault_series(kSrvRep, "windows")) == 2.0);
+        CHECK(series_val(out, fault_series(kSrvRej, "windows")) == 1.0);
+        CHECK(series_val(out, fault_series(srv_gauge(0), "windows")) == 2.0); // the witness row
+        CHECK(series_val(out, fault_series(srv_gauge(1), "windows")) == 1.0); // only `ok`
+        for (std::size_t row = 2; row < kSrvN; ++row)
+            CHECK(series_val(out, fault_series(srv_gauge(row), "windows")) == 2.0);
+        CHECK(series_val(out, fault_series(kSrvLane, "windows")) == 1.0);
+    }
+}
+
 TEST_CASE("REAL AgentHealthStore: registry verify buckets per normalized os and drops with the "
           "last fresh agent of an os",
           "[spark][registry_verify][fleet][real]") {

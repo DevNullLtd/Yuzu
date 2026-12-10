@@ -1501,6 +1501,64 @@ TEST_CASE("registry verify: a throw at EVERY insert never leaves the presence ro
     CHECK(none.m.empty());
 }
 
+TEST_CASE("registry verify: the emitter writes EXACTLY the eight tags, the witness last, into a "
+          "map of any size",
+          "[spark][fleet][registry_verify]") {
+    const std::optional<SparkRegistryVerifyStats> rv = SparkRegistryVerifyStats{
+        .verify_launched_total = 1,
+        .verify_admission_rejected_total = 2,
+        .verify_lost_total = 3,
+        .verify_undecided_total = 4,
+        .verify_name_undecided_total = 5,
+        .commit_name_missing_total = 6,
+        .verify_strike_faults_total = 7,
+        .verify_workers_active = 3};
+    const std::set<std::string> wire = rv_tag_set();
+    REQUIRE(wire.size() == kRvAll);
+    const std::string witness = yuzu::agent::kSparkRegistryVerifyLaunchedTag;
+    // A map that already holds MANY unrelated tags (an engaged agent near the gateway's tag
+    // limit): the emitter must not size-gate itself and skip the set.
+    const auto seed = [](GatedTags& t, int n) {
+        for (int i = 0; i < n; ++i)
+            t.m["yuzu.zz_unrelated_" + std::to_string(i)] = "x";
+    };
+
+    SECTION("no failure: exactly the eight keys are written, once each, the witness last") {
+        for (const int preexisting : {0, 120, 400}) {
+            INFO("pre-existing tags: " << preexisting);
+            GatedTags tags;
+            seed(tags, preexisting);
+            yuzu::agent::emit_spark_registry_verify_tags(tags, rv);
+            CHECK(tags.m.size() == static_cast<std::size_t>(preexisting) + kRvAll);
+            REQUIRE(tags.order.size() == kRvAll);
+            CHECK(std::set<std::string>(tags.order.begin(), tags.order.end()) == wire);
+            CHECK(tags.order.back() == witness);
+            CHECK(tags.index_of(witness) == static_cast<std::ptrdiff_t>(kRvAll) - 1);
+        }
+    }
+    SECTION("a sink that fails after k writes leaves k siblings and never the witness") {
+        for (int k = 0; k < static_cast<int>(kRvAll); ++k) {
+            INFO("writes before the failure: " << k);
+            GatedTags tags;
+            tags.gated = wire;
+            tags.throw_at = k; // the (k+1)th gated write throws, so k succeed
+            seed(tags, 120);
+            CHECK_THROWS_AS(yuzu::agent::emit_spark_registry_verify_tags(tags, rv), std::runtime_error);
+            CHECK(tags.m.count(witness) == 0);
+            CHECK(tags.index_of(witness) == -1);
+            REQUIRE(tags.order.size() == static_cast<std::size_t>(k));
+            for (const auto& key : tags.order)
+                CHECK(wire.count(key) == 1);
+            // What was left is a partial set: the server counts it rejected (or, with nothing
+            // written, not at all), never measured.
+            std::map<std::string, std::string> left = tags.m;
+            const auto b = rv_accumulate(left);
+            CHECK(b.counts.reporting == 0);
+            CHECK(b.counts.rejected == (k == 0 ? 0 : 1));
+        }
+    }
+}
+
 TEST_CASE("registry verify: a failing set inside the REAL composer is contained and cannot skip "
           "the other set",
           "[spark][fleet][registry_verify]") {
