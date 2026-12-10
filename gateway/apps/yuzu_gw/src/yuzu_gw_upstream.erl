@@ -1159,7 +1159,18 @@ endpoint_states() ->
 avoid_set() ->
     case ep_view() of
         {N, Eps} when N > 1 ->
-            case [E || {E, closed, _} <- Eps] of
+            %% Only a closed endpoint with a connection is somewhere to send to: avoiding
+            %% every other endpoint when the closed one is down would leave the flush
+            %% with nowhere to go while a half_open endpoint could still answer.
+            Conn = try yuzu_grpc_client_channel:endpoint_connected(?UPSTREAM_CHANNEL)
+                   catch _:_ -> unknown
+                   end,
+            Up = fun(E) -> case Conn of
+                               L when is_list(L), length(L) =:= N -> lists:nth(E, L) =/= false;
+                               _ -> true
+                           end
+                 end,
+            case [E || {E, closed, _} <- Eps, Up(E)] of
                 []     -> [];
                 Closed -> [E || {E, _, _} <- Eps, not lists:member(E, Closed)]
             end;
@@ -1881,7 +1892,13 @@ handle_cast({forward_guardian_message, AgentId, ResponseFrame},
     %% (upstream known-down) or the dedicated in-flight budget is full. Each
     %% accepted message is sent on its own monitored process so a slow upstream
     %% can't block the gen_server, and the count is bounded.
-    case CbState of
+    %% With several endpoints an aggregate half_open means no endpoint is closed, and a
+    %% forward never takes a probe, so it would be counted accepted and then refused: drop
+    %% it here, counted, as for open. With one endpoint every call passes while half_open.
+    case case CbState of
+             half_open when map_size(State#state.eps) > 1 -> open;
+             _ -> CbState
+         end of
         open ->
             logger:debug("Dropping guardian message for ~s (circuit open)",
                          [yuzu_gw_env:log_text(AgentId)]),
@@ -2325,6 +2342,15 @@ with_info(Other, Info) ->
 
 replay_sent(AgentId, Pid, SessionId, Result) ->
     case Result of
+        {error, circuit_open} ->
+            %% Not sent. With several endpoints the call is refused while no endpoint is
+            %% closed and a half_open one's probe is out (or all are open): wait and ask
+            %% again like a stream limit, bounded by the replay deadline, instead of
+            %% consuming the entry as failed. With one endpoint it is a failure, as ever.
+            case ep_view() of
+                {N, _} when N > 1 -> stream_limit;
+                _                 -> {sent, failed, Result}
+            end;
         {error, too_many_streams} ->
             %% Not sent: the connection is at the server's stream limit
             %% (replay_attempt/5 waits and asks again).
@@ -3016,7 +3042,7 @@ drain(#state{mode = flushing, cb_state = CbState} = State) when CbState =/= clos
     Drained = drain(State#state{cb_state = closed}),
     Drained#state{cb_state = CbState};
 drain(#state{cb_state = closed} = State) ->
-    drain_unacked(drain_fresh(State));
+    probe_idle_half_open(drain_unacked(drain_fresh(State)));
 drain(#state{cb_state = half_open, notify_probe = undefined, notify_pids = Pids} = State)
         when map_size(Pids) < ?MAX_NOTIFY_INFLIGHT ->
     %% The probe goes to ONE half_open endpoint whose probe token is free (with one
@@ -3035,13 +3061,57 @@ drain_probe(PE, Token, #state{notify_pending = Pending} = State) ->
             %% Nothing held: a due resend is the probe, so a breaker that
             %% half-opened with only refused notices waiting is still decided.
             case take_ready_unacked(State) of
-                {none, State1}        -> release_probe(token_of(PE, State1), Token), State1;
+                {none, State1}        -> idle_probe(PE, Token, State1);
                 {Key, Event, State1} -> start_probe(Key, Event, true, PE, Token, State1)
             end;
         {Key, Event, Pending1} ->
             start_probe(Key, Event, false, PE, Token,
                         mark_unacked_taken(Key, State#state{notify_pending = Pending1}))
     end.
+
+%% The aggregate breaker is closed while any endpoint is, so the half_open clause of
+%% drain/1 never runs for a half_open endpoint beside a closed one, and every other caller
+%% avoids it: with several endpoints, give that endpoint its idle probe here (one at a
+%% time, by its token). Never during a planned stop.
+probe_idle_half_open(#state{mode = running, eps = Eps} = State) when map_size(Eps) > 1 ->
+    Candidates = [E || {E, #ep{cb_state = half_open}} <- lists:sort(maps:to_list(Eps))],
+    case Candidates =/= [] andalso first_token(Candidates, rpc_timeout() + ?PROBE_TOKEN_SLACK_MS) of
+        {ok, PE, Token} -> idle_probe(PE, Token, State);
+        _               -> State
+    end;
+probe_idle_half_open(State) ->
+    State.
+
+%% Nothing is held to probe with. With several endpoints a half_open endpoint is avoided by
+%% every other caller, so on a quiet fleet nothing would ever decide it and a recovered
+%% replica would stay unused: the probe is an empty BatchHeartbeat (the server answers it and
+%% changes nothing), sent to that endpoint alone on its own worker, which reports its result
+%% to the breaker like any call. One probe at a time (it holds the endpoint's token until it
+%% answers or the token's hold passes); a failed probe reopens the endpoint, and its next
+%% half_open cycle sends another. With one endpoint there is no token and every call passes
+%% while half_open, so nothing is sent.
+idle_probe(PE, Token, #state{eps = Eps} = State) when map_size(Eps) > 1 ->
+    case application:get_env(yuzu_gw, upstream_idle_probe, true) of
+        false -> release_probe(token_of(PE, State), Token), State;
+        _     -> start_idle_probe(PE, Token, State)
+    end;
+idle_probe(PE, Token, State) ->
+    release_probe(token_of(PE, State), Token),
+    State.
+
+start_idle_probe(PE, Token, #state{eps = Eps} = State) ->
+    Snap = snap_of(State),
+    Plan = #{avoid => [E || E <- maps:keys(Eps), E =/= PE], targets => [PE], snap => Snap,
+             probe => PE, token => Token},
+    Gen = State#state.cb_gen,
+    Timeout = rpc_timeout(),
+    spawn(fun() ->
+        {R, Info} = do_rpc('BatchHeartbeat', #{heartbeats => [], gateway_node => <<>>},
+                           batch_heartbeat, #{}, Timeout,
+                           #{plan => Plan, failover => none}),
+        gen_server:cast(?SERVER, {rpc_result, Gen, R, Info})
+    end),
+    State.
 
 %% The endpoint a half_open probe is sent to, with its probe token taken: the
 %% first half_open endpoint whose token is free. With one endpoint there is no
@@ -3112,7 +3182,9 @@ drain_unacked(#state{notify_pids = Pids, notify_unacked_pids = UPids} = State) -
 %% One notification send on its own monitored worker. The result goes to this
 %% process before the worker exits, so it is in the mailbox ahead of the 'DOWN'
 %% that frees the slot.
-spawn_notify(Key, {AgentId, Notification} = Ev, #state{notify_pids = Pids, cb_gen = Gen} = State) ->
+spawn_notify(Key, {AgentId, Notification} = Ev, #state{notify_pids = Pids, cb_gen = Gen,
+                                                        mode = SendMode} = State) ->
+    Flushing = SendMode =:= flushing,
     Server = self(),
     Timeout = notify_rpc_timeout(State),
     Snap = snap_of(State),
@@ -3120,8 +3192,16 @@ spawn_notify(Key, {AgentId, Notification} = Ev, #state{notify_pids = Pids, cb_ge
         %% Never retried (ordered pairs, fenced by stream_home_id; the gateway holds,
         %% acknowledges and resends its own), never a probe; it avoids endpoints that
         %% are not closed.
-        {R, Info} = do_rpc('NotifyStreamStatus', Notification, notify_stream, #{}, Timeout,
-                           #{probe => false, failover => none, snap => Snap}),
+        %% The last gasp (mode `flushing') is the only chance to send what is held, so it
+        %% avoids no endpoint: with no endpoint closed a planned call would answer
+        %% circuit_open and count the notice lost without sending it.
+        Mode = case Flushing of
+                   true  -> #{plan => #{avoid => [], targets => lists:sort(maps:keys(Snap)),
+                                        snap => Snap, probe => undefined},
+                              failover => none};
+                   false -> #{probe => false, failover => none, snap => Snap}
+               end,
+        {R, Info} = do_rpc('NotifyStreamStatus', Notification, notify_stream, #{}, Timeout, Mode),
         Result = ack_result(R),
         log_notify_result(AgentId, Result),
         Server ! {notify_result, self(), Result, Info}
@@ -4265,6 +4345,8 @@ rpc_types('ProxyInventory')     -> {'yuzu.agent.v1.InventoryReport',
                                     'yuzu.agent.v1.InventoryAck'};
 rpc_types('NotifyStreamStatus') -> {'yuzu.gateway.v1.StreamStatusNotification',
                                     'yuzu.gateway.v1.StreamStatusAck'};
+rpc_types('BatchHeartbeat')     -> {'yuzu.gateway.v1.BatchHeartbeatRequest',
+                                    'yuzu.gateway.v1.BatchHeartbeatResponse'};
 rpc_types('ForwardGuardianMessage') -> {'yuzu.gateway.v1.ForwardGuardianRequest',
                                         'yuzu.gateway.v1.ForwardGuardianAck'}.
 

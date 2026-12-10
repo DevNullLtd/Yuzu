@@ -1680,10 +1680,10 @@ groups:
             stream-status notices. FIRST: is that server up? If it is down, its
             own alerts cover it. A server that is up but hung (a frozen process, a
             stuck database) shows as yuzu_gw_upstream_rpc_errors_total rising with
-            code 4 (deadline) while yuzu_gw_upstream_endpoint_connection_up for it
-            is 1. A half-open endpoint beside a closed one is probed only by proxied
-            traffic, so on a quiet fleet its state can sit at 2 with connection_up 1
-            until a call reaches it. A dead endpoint beside a healthy one is never
+            code="timeout" while yuzu_gw_upstream_endpoint_connection_up for it
+            is 1. A half-open endpoint is probed by the gateway (an empty BatchHeartbeat when
+            nothing else is waiting), so it closes within about one probe after the server
+            answers; one that stays at 2 with connection_up 1 is answering no probe. A dead endpoint beside a healthy one is never
             charged, so its breaker stays closed and only connection_up 0 shows it. For
             a server that is reachable but failing, read
             yuzu_gw_upstream_rpc_errors_total by code (16 = the server refuses
@@ -1707,7 +1707,7 @@ groups:
         # /readyz calls usable, which counts a half_open endpoint (it is about to be
         # probed), so a hung pair cycling open (10-30 s) and half_open (one RPC timeout)
         # reads 1 for part of every cycle and would reset this rule's 3-minute hold
-        # for ever; and a half_open endpoint nothing probes (a quiet fleet) stays
+        # for ever; and a half_open endpoint that answers no probe stays
         # half_open and reads usable for ever. Here a half_open endpoint is not
         # closed, so those cases fire. The converse is accepted: /readyz can answer
         # 200 (a half_open endpoint, about to be probed) while this fires, and a

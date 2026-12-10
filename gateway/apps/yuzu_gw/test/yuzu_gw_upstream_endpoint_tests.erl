@@ -47,7 +47,7 @@
 -define(ENV_KEYS, [upstream_client, circuit_breaker_failure_threshold,
                    circuit_breaker_reset_timeout_ms, circuit_breaker_max_reset_timeout_ms,
                    upstream_rpc_timeout_ms, health_port, grpc_listeners, allow_no_listeners,
-                   heartbeat_batch_interval_ms, notify_probe_timeout_ms]).
+                   heartbeat_batch_interval_ms, notify_probe_timeout_ms, upstream_idle_probe]).
 -define(FIELDSK, {?MODULE, state_fields}).
 
 %%%===================================================================
@@ -67,6 +67,14 @@ real_channel_test_() ->
       {timeout, 60, fun failover_only_for_idempotent_calls/0}},
      {"a half_open endpoint is probed by one call at a time",
       {timeout, 60, fun half_open_probe_is_single_flight/0}},
+     {"a recovered half_open endpoint is closed by the idle probe with no traffic at all",
+      {timeout, 60, fun idle_probe_closes_a_recovered_endpoint/0}},
+     {"an idle probe to a still-hung endpoint reopens it and is sent once per half_open cycle",
+      {timeout, 60, fun idle_probe_to_a_hung_endpoint_reopens_it/0}},
+     {"the heartbeat flush avoids nothing when the only closed endpoint has no connection",
+      {timeout, 60, fun flush_avoids_nothing_when_the_closed_endpoint_is_down/0}},
+     {"a guardian forward is dropped, counted, while no endpoint is closed",
+      {timeout, 60, fun guardian_forward_dropped_with_no_closed_endpoint/0}},
      {"the heartbeat flush avoids an endpoint whose breaker is open and takes no probe",
       {timeout, 60, fun heartbeat_flush_avoids_open_endpoint/0}},
      {"a Guardian forward and a heartbeat flush that reach a hung endpoint are attempted once, never retried",
@@ -219,6 +227,53 @@ half_open_probe_is_single_flight() ->
         ?assertEqual(9, length([ok || {ok, _} <- Results]))
     end).
 
+%% A recovered replica: its breaker opened while it hung, it answers again by the time
+%% it half-opens, and nothing else is sending: only the gateway's own probe can close it.
+idle_probe_closes_a_recovered_endpoint() ->
+    with_world(#{threshold => 2, reset => 600, max_reset => 600, idle_probe => true}, fun() ->
+        set_mode(b, hang),
+        ok = drive_until(fun() -> state(2) =:= open end, fun reg/0),
+        set_mode(b, ok),
+        Before = rpc_calls(b, heartbeat),
+        ok = wait_until(fun() -> state(2) =:= closed end),
+        %% The probe was an empty BatchHeartbeat to the recovered endpoint alone.
+        ?assert(rpc_calls(b, heartbeat) > Before),
+        ?assertEqual(closed, state(1))
+    end).
+
+idle_probe_to_a_hung_endpoint_reopens_it() ->
+    with_world(#{threshold => 2, reset => 600, max_reset => 600, idle_probe => true}, fun() ->
+        set_mode(b, hang),
+        ok = drive_until(fun() -> state(2) =:= open end, fun reg/0),
+        Opens0 = length(transitions(<<"open">>)),
+        %% Still hung: the probe is sent, times out, and the endpoint opens again; the
+        %% other endpoint is never touched.
+        ok = wait_until(fun() -> length(transitions(<<"open">>)) > Opens0 end),
+        ?assertEqual(closed, state(1)),
+        ?assert(rpc_calls(b, heartbeat) >= 1)
+    end).
+
+flush_avoids_nothing_when_the_closed_endpoint_is_down() ->
+    %% Only b has a listener: a is closed (nothing was ever charged to it) but has no
+    %% connection. With b open, avoiding b as well would leave the flush nowhere to go.
+    with_world(#{listeners => [b], threshold => 2}, fun() ->
+        set_mode(b, hang),
+        ok = drive_until(fun() -> state(2) =:= open end, fun reg/0),
+        ?assertEqual(closed, state(1)),
+        ?assertEqual([], yuzu_gw_upstream:avoid_set())
+    end).
+
+guardian_forward_dropped_with_no_closed_endpoint() ->
+    with_world(#{threshold => 1, reset => 600, max_reset => 600}, fun() ->
+        set_mode(a, hang), set_mode(b, hang),
+        ok = drive_until(fun() -> lists:all(fun(S) -> S =/= closed end, states()) end, fun reg/0),
+        ok = wait_until(fun() -> lists:member(half_open, states()) end),
+        Before = counter({a, guardian}) + counter({b, guardian}),
+        yuzu_gw_upstream:forward_guardian_message(<<"agent-9">>, #{plugin => <<"__guard__">>}),
+        receive after 300 -> ok end,
+        ?assertEqual(Before, counter({a, guardian}) + counter({b, guardian}))
+    end).
+
 heartbeat_flush_avoids_open_endpoint() ->
     with_world(#{}, fun() ->
         set_mode(b, hang),
@@ -344,6 +399,7 @@ mock_setup() ->
     catch meck:unload(yuzu_grpc_client),
     ok = meck:new(yuzu_grpc_client, [non_strict, no_link]),
     ok = meck:expect(yuzu_grpc_client, unary, fun(_, _, _, _, _) -> {ok, #{}, #{}} end),
+    application:set_env(yuzu_gw, upstream_idle_probe, false),
     application:set_env(yuzu_gw, health_port, 0),
     application:unset_env(yuzu_gw, grpc_listeners),
     application:set_env(yuzu_gw, allow_no_listeners, true),
@@ -713,7 +769,8 @@ never_retry_set_is_lexical() ->
     Text = binary_to_list(Bin),
     Count = fun(Pattern) -> length(string:split(Text, Pattern, all)) - 1 end,
     ?assertEqual(2, Count("#{probe => false, failover => none")),
-    ?assertEqual(1, Count("#{plan => Plan, failover => none}")),
+    %% The notification probe and the idle probe (an empty BatchHeartbeat): a plan, no failover.
+    ?assertEqual(2, Count("#{plan => Plan, failover => none}")),
     ?assertEqual(0, Count("'NotifyStreamStatus', Notification, notify_stream, #{}, Timeout,\n"
                           "                           #{probe => true")),
     %% No worker is given a failover together with its plan or its mode.
@@ -840,6 +897,7 @@ with_world(Opts, Fun) ->
     application:set_env(yuzu_gw, circuit_breaker_max_reset_timeout_ms,
                         maps:get(max_reset, Opts, 600000)),
     application:set_env(yuzu_gw, upstream_rpc_timeout_ms, 400),
+    application:set_env(yuzu_gw, upstream_idle_probe, maps:get(idle_probe, Opts, false)),
     application:set_env(yuzu_gw, heartbeat_batch_interval_ms, 600000),
     application:set_env(yuzu_gw, health_port, 0),
     application:unset_env(yuzu_gw, grpc_listeners),

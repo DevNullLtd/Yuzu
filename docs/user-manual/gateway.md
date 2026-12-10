@@ -1714,6 +1714,7 @@ client at start, except `upstream_call_timeout_ms` and `upstream_rpc_timeout_ms`
 | `registration_replay_queue_max` | 10000 | 1 to 1000000 | Most agents the replay queue holds when a heartbeat verdict appends to it; there is one pending entry per agent, and an id past the cap is counted in `yuzu_gw_heartbeat_verdict_dropped_total{reason="queue_full"}` (so is an id in a verdict that the heartbeat buffer did not cast because the upstream client's mailbox held more than 100 messages, see "Heartbeat batching interval" below). The cap bounds only verdict appends: a full replay walks the registry in chunks of 500 and is not capped (it is bounded by the number of agents the node holds) |
 | `notify_pending_max` | three per agent-listener connection (sum of `limits.max_connections`), at least 15000 | 1 to 1000000 | Most stream-status notification keys (agent id, session id and stream home id) the upstream client holds while they cannot be sent, counting the sends in flight. The cap counts keys, not agents. When full, a `DISCONNECTED` evicts the oldest held `CONNECTED`; anything else past the cap is refused and counted. The derivation, the drop policy and the memory per key are under "Stream Status Notification" above. `sys.config.prod` and the reference compose config ship 180000 for their 60,000 connections; change it with `max_connections`. Read once at start and logged in the start line of the upstream client |
 | `notify_probe_timeout_ms` | 15000 | 100 to 300000 | The gateway's own deadline for the half-open notification probe. A probe worker that has not reported after this many ms is killed, and the probe fails like any failed probe: its notification goes back to the head of the held queue, the breaker opens again with the doubled backoff, and the next half-open cycle sends a new probe. One WARN `Notify probe worker for <agent> did not answer within <ms>ms and was killed; the notification is held again` is logged per timeout. It bounds the notification probe only, not the call-path RPCs (`ProxyRegister`, `ProxyInventory`, replay), and it does not depend on the upstream client's connect and call bounds. Tuning: 15000 sits above the upstream client's default bounds (a 5000 ms connect and a 5000 ms call), so a healthy upstream answers in milliseconds and a silent one is cut off after one deadline. A `did not answer` WARN that repeats while the server is healthy points at RAISING the value, not lowering it. A value below about 5000 kills probes that would have answered. A killed probe is requeued, so delivery stays at least once. Read once at start (a change needs a gateway restart). Not present in any shipped `sys.config`. A value outside the range, or one that is not an integer, falls back to the default with a WARN that names the key |
+| `upstream_idle_probe` | true | `true` / `false` | With several upstream endpoints, whether the gateway probes a half-open endpoint itself, with an empty `BatchHeartbeat`, when no call is waiting to probe it. `false` leaves a recovered endpoint half open until a call that reports its result reaches it (a quiet fleet may never send one). Ignored with one endpoint. Read when the probe is due. Not present in any shipped `sys.config` |
 | `notify_unacked_retry_base_ms` | 1000 | 10 to 60000 | The first backoff before a notification the server refused (`acknowledged=false`) is sent again; each later delay is a random value between this and three times the previous delay, capped at `notify_unacked_retry_max_ms` (the normal phase; a `CONNECTED` in the slow phase waits `notify_unacked_slow_max_ms` instead, see below). See "When the server does not record a notification". Read once at start |
 | `notify_unacked_retry_max_ms` | 60000 | 100 to 3600000 (raised to the base when below it) | The longest backoff between resends of a refused notification in the normal phase: once the server accepts again, every refused notification still in that phase is sent within about this long. A `CONNECTED` already in the slow phase (refused continuously for `notify_unacked_slow_after_ms`, 15 minutes by default) is sent within `notify_unacked_slow_max_ms` instead (600 s by default). Read once at start |
 | `notify_unacked_disconnected_window_ms` | 120000 | 0 to 3600000 | How long after its first refusal a refused `DISCONNECTED` is still sent again (0: never), then counted lost (`reason="unacknowledged"`). The default is past the server's 90 s route lease, after which the row the `DISCONNECTED` would remove is no longer routable. A refused `CONNECTED` has no window. Read once at start |
@@ -2529,7 +2530,7 @@ inhibit_rules:
 ```
 
 **Reading a hung server.** A server that is up but not answering shows as
-`yuzu_gw_upstream_rpc_errors_total{code="4"}` (deadline) rising while that endpoint's
+`yuzu_gw_upstream_rpc_errors_total{code="timeout"}` (a client timeout; the gRPC status 4 is a server answer) rising while that endpoint's
 `yuzu_gw_upstream_endpoint_connection_up` is 1; after the threshold its
 `yuzu_gw_upstream_endpoint_state` is 1 and the other endpoint's stays 0. A server that is gone
 shows `connection_up` 0 and no calls charged to it until it is the only endpoint left to use.
@@ -2540,11 +2541,7 @@ endpoint with no connection, so its breaker stays closed (state 0) and no rpc er
 `yuzu_gw_upstream_endpoint_connection_up` 0 (and `connected: false` in the `/readyz` body) shows it,
 and no alert fires for it while another endpoint serves; alert on `connection_up == 0` for
 `for: 5m` yourself if you want to know (not shipped: a low-severity rule on every restart of a
-replica would be noise). A **half-open** endpoint beside a closed one is probed only by proxied
-traffic (a call, never a synthetic RPC and never the heartbeat flush or a notification worker), so
-on a quiet fleet it can stay half open: the operator sees `endpoint_state` 2 with `connection_up` 1
-and no calls reaching it. `/readyz` counts it usable, although an endpoint no call is probing
-carries no traffic (state gauge stuck at 2, `connection_up` 1).
+replica would be noise). A **half-open** endpoint is probed by a call that reports its result (an idempotent call that can fail over, or a notification) and, when nothing is waiting to be sent, by an empty `BatchHeartbeat` the gateway sends to that endpoint alone (the server answers it and changes nothing). One probe is out at a time; a failed probe reopens the endpoint with the longer timeout and the next half-open cycle probes again, so a recovered replica closes on a quiet fleet without waiting for traffic. The heartbeat flush never takes a probe, and avoids an endpoint that is not closed only while a closed endpoint with a connection exists.
 
 **How it is checked.** The eunit module `yuzu_gw_upstream_endpoint_tests` runs two real listeners
 behind a real channel and the real upstream process: one hung endpoint, one dead endpoint, dead
@@ -2580,9 +2577,7 @@ Prometheus: restricting both to loopback alone would break both.
   refusal counts against nothing, but a lowered server limit or larger pools need re-sizing.
 - Endpoints that mix `http` and `https` (the gateway refuses them at boot), and a name that
   resolves to several addresses behind one endpoint, are not exercised.
-- Quiet-fleet recovery: a half-open endpoint beside a closed one is probed only by proxied traffic
-  (and only by an idempotent call while another endpoint is closed: a live registration never
-  probes), so with no such traffic it stays half open.
+- Quiet-fleet recovery: the idle probe is an empty `BatchHeartbeat`; a server that answers that and fails real calls closes the breaker and opens it again on the next failures.
 - A probe token is held for one RPC timeout plus a second. If the probe is still running when it
   expires a second probe can go to the same endpoint; the release of a token is a compare-and-swap,
   so a late result never frees a newer holder's token.
