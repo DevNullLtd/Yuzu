@@ -373,8 +373,10 @@ and 5 (the loop was wedged), with at most one stderr line a run.
 **Which plugin files the helper loads.** As on the other two OSes: only the files in the daemon's `Hello`,
 by absolute path and SHA-256. The load goes through the descriptor the hash was taken from
 (`/proc/self/fd/<n>`, which opens the held inode even if the path was renamed over another file in the
-meantime), makes no fallback to the path and passes `RTLD_NODELETE`, so a plugin the helper loaded is never
-unmapped under a thread it started.
+meantime) and makes no fallback to the path. Nothing is unloaded under a running call: `HelperLoop::run` calls the
+plugins' shutdown only when no worker remains, and the Linux helper ends its process while one does. A
+plugin starts no thread to bound a call of its own (ADR-3008 D1: a detached thread in an unloadable plugin is
+a use-after-unload).
 
 **What is deliberately not used.** No process id from a frame, and none read without a pidfd; no
 `SCM_CREDENTIALS` message; no impersonation and no user token; no capability for the start; no `sudo`,
