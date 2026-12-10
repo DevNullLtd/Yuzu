@@ -236,6 +236,25 @@ TEST_CASE("macos: a failed closing rusage is never torn", "[process_detail][agen
     CHECK(assemble(gone).outcome == RowOutcome::exited);
 }
 
+TEST_CASE("macos: a refused read is counted when the closing rusage ends the row",
+          "[process_detail][agent]") {
+    FakeMac task_only;
+    task_only.taskall = {EPERM};
+    task_only.rusage = {kRusage, {ESRCH}};
+    const auto a = assemble(task_only);
+    CHECK(a.outcome == RowOutcome::exited);
+    CHECK(a.tally.refused == 1);
+
+    FakeMac all_three;
+    all_three.taskall = {EPERM};
+    all_three.fds = {EPERM, 0, 0};
+    all_three.arch = {EPERM, 0};
+    all_three.rusage = {kRusage, {ESRCH}};
+    const auto b = assemble(all_three);
+    CHECK(b.outcome == RowOutcome::exited);
+    CHECK(b.tally.refused == 3);
+}
+
 TEST_CASE("macos: a different start stamp is torn", "[process_detail][agent]") {
     FakeMac fake;
     fake.rusage = {kRusage, {0, 1001, 5000, 10, 20}};

@@ -643,8 +643,12 @@ inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& sou
     const MacTaskAll task = source.taskall(pid);
     if (task.err == ESRCH)
         return RowOutcome::exited; // a zombie: rusage still answers it, the task read does not
+    // Each refusal is counted straight after its read: the closing read can end the row.
+    tally.note(task.err);
     const MacFdList fds = source.fds(pid);
+    tally.note(fds.err);
     const MacArch arch = source.arch(pid);
+    tally.note(arch.err);
     const MacRusage last = source.rusage(pid);
     if (last.err != 0)
         return settle_unidentified(pid, classify_macos_errno(last.err), row, tally);
@@ -672,7 +676,6 @@ inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& sou
         row.controlling_tty = std::unexpected(cause);
         row.real_uid = std::unexpected(cause);
         row.effective_uid = std::unexpected(cause);
-        note_cause(tally, cause);
     } else {
         row.name = proc_perf::sanitize_comm(task.name);
         row.ppid = task.ppid;
@@ -697,9 +700,7 @@ inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& sou
     }
 
     if (fds.err != 0) {
-        const FieldCause cause = classify_macos_errno(fds.err);
-        row.handles = std::unexpected(cause);
-        note_cause(tally, cause);
+        row.handles = std::unexpected(classify_macos_errno(fds.err));
     } else if (fds.count >= fds.capacity) {
         // The list filled its buffer, so the number of descriptors is not known.
         row.handles = std::unexpected(fds.capacity == kFdCountCap ? FieldCause::oversized
@@ -708,13 +709,10 @@ inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& sou
         row.handles = std::uint64_t{fds.count};
     }
 
-    if (arch.err != 0) {
-        const FieldCause cause = classify_macos_errno(arch.err);
-        row.arch = std::unexpected(cause);
-        note_cause(tally, cause);
-    } else {
+    if (arch.err != 0)
+        row.arch = std::unexpected(classify_macos_errno(arch.err));
+    else
         row.arch = macos_proc_arch(arch.cputype);
-    }
     return RowOutcome::row;
 }
 
