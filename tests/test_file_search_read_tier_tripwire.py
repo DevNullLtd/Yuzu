@@ -295,7 +295,7 @@ def selftest() -> int:
         text = base.get(path, "")
         needle = canonical(snippet).strip()
         if needle not in text:
-            expect(False, f"{rid}: the statement no longer matches the real source (stale snippet)")
+            expect(False, f"{rid}: the statement does not match the real source (stale snippet)")
             continue
         if rid.startswith("row-"):
             for i, row in enumerate(catalogue_rows(text)):
@@ -364,7 +364,7 @@ def selftest() -> int:
     for rid, path, snippet, n, _why in COUNTS:
         text = base.get(path, "")
         needle = canonical(snippet).strip()
-        expect(text.count(needle) == n, f"{rid}: the statement no longer matches the real source (stale snippet)")
+        expect(text.count(needle) == n, f"{rid}: the statement does not match the real source (stale snippet)")
         expect(rid in ids(dict(base, **{path: text + needle})), f"{rid}: an extra copy was NOT detected")
         expect(rid in ids(dict(base, **{path: text.replace(needle, "", 1)})),
                f"{rid}: deleting a copy was NOT detected")
@@ -383,7 +383,7 @@ def selftest() -> int:
         text = base.get(path, "")
         body = _slice(text, start, end) or ""
         needle = canonical(snippet).strip()
-        expect(body.count(needle) == n, f"{rid}: the statement no longer matches the real source (stale snippet)")
+        expect(body.count(needle) == n, f"{rid}: the statement does not match the real source (stale snippet)")
         at = text.find(body)
         expect(rid in ids(dict(base, **{path: text[:at] + body + needle + text[at + len(body):]})),
                f"{rid}: a second ask was NOT detected")
@@ -395,7 +395,7 @@ def selftest() -> int:
         at = text.find(body)
         for x in snippets:
             needle = canonical(x).strip()
-            expect(needle in body, f"{rid}: `{x}` no longer matches the real source (stale snippet)")
+            expect(needle in body, f"{rid}: `{x}` does not match the real source (stale snippet)")
             moved = body.replace(needle, "", 1) + needle  # the statement runs last instead of in its place
             if x != snippets[-1]:
                 expect(rid in ids(dict(base, **{path: text[:at] + moved + text[at + len(body):]})),

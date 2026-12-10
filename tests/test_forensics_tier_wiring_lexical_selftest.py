@@ -61,7 +61,7 @@ def main() -> int:
     for rid, pat, _why in g.REQUIRED:
         m = re.search(pat, t, re.S)
         if not m:
-            expect(False, f"{rid}: pattern no longer matches the real source (stale pattern)")
+            expect(False, f"{rid}: pattern does not match the real source (stale pattern)")
             continue
         a, b = m.span("k")
         mutated = t[:a] + t[b:]
@@ -78,7 +78,7 @@ def main() -> int:
             expect("file-search-job-results-fn" in ids(g.problems_canonical(t[:a_] + repl + t[b_:])),
                    f"file-search-job-results-fn: {what} was NOT detected")
     else:
-        expect(False, "file-search-job-results-fn: pattern no longer matches the real source (stale pattern)")
+        expect(False, "file-search-job-results-fn: pattern does not match the real source (stale pattern)")
 
     # An exact row must name a counted row, or its exactness is silently lost.
     expect(g.COUNTED_EXACT <= {r[0] for r in g.COUNTED},
@@ -377,7 +377,7 @@ def main() -> int:
                 continue
             text = asrc if fname == "agent_service_impl.cpp" else psources[fname]
             m = re.search(pat, g.canonical(text), re.S)
-            expect(m is not None, f"{rid}: pattern no longer matches the real source (stale pattern)")
+            expect(m is not None, f"{rid}: pattern does not match the real source (stale pattern)")
     for rid, pat, want, _why in g.PROVENANCE_EXACT["server.cpp"]:
         if rid == "prov-record-after-finalize":
             moved = g.canonical(psources["server.cpp"])
