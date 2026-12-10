@@ -2549,7 +2549,7 @@ carries no traffic (state gauge stuck at 2, `connection_up` 1).
 **How it is checked.** The eunit module `yuzu_gw_upstream_endpoint_tests` runs two real listeners
 behind a real channel and the real upstream process: one hung endpoint, one dead endpoint, dead
 and hung together, a flood of concurrent timeouts, failover against no failover, single-flight
-probes, the heartbeat flush, and a one-endpoint run against a model of the old breaker. The
+probes, the heartbeat flush, and a one-endpoint run against a model of a single breaker. The
 `breaker` scenario of `scripts/ha/ha-gateway-two-replica-probe.sh` does the same on the `pair`
 rig with a paused replica; it has not been run, and no figure in this section comes from a rig.
 
@@ -2567,6 +2567,9 @@ Prometheus: restricting both to loopback alone would break both.
 
 **Not covered, known.**
 
+- One endpoint that fronts several replicas (a layer-4 virtual IP, or a name with several
+  addresses) has ONE breaker and no failover: per-endpoint behaviour needs each replica listed as
+  its own endpoint.
 - During a shared-database brownout both replicas time out, each endpoint's breaker counts its
   own failures, and the idempotent calls are made twice until a breaker opens, so inventory load
   can double for that time.
