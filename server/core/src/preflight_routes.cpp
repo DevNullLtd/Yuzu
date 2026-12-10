@@ -592,7 +592,7 @@ void PreflightRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermF
     // /fragments/auto's saved-runs-rail HALF only. The config-options half
     // (`groups_fn_`, the management-group catalogue for the scope dropdown)
     // is DELIBERATELY NOT duplicated here: `groups_fn_` is wired from
-    // server.cpp to `mgmt_group_store_->list_groups()` — byte-identical to
+    // server.cpp to `mgmt_group_store_->list_groups_checked()` — the same list as
     // what `GET /api/v1/management-groups` (ManagementGroup:Read) and the
     // `list_management_groups` MCP tool already serve. Folding it into this
     // response would (a) violate the shared-builder Rule 1 by giving the same

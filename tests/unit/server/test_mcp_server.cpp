@@ -69258,8 +69258,11 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: truncated is true when 
     }
 }
 
-TEST_CASE("MCP get_dex_device_perf_live / procperf_live: strict arguments (object, agent_id 1..256 and never "
-          "__all__, no other key); a refusal writes no row, sends nothing, takes no slot and is not counted",
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: strict arguments (object, agent_id 1..256 "
+          "and never "
+          "__all__, no other key); a refusal sends nothing, takes no slot and is not counted, and "
+          "writes no "
+          "row unless `arguments` is not an object (the server-wide check writes one denied row)",
           "[mcp][integration][live][perfread][2146]") {
     for (const auto& t : dex_echo_tools()) {
         DYNAMIC_SECTION(t.read) {

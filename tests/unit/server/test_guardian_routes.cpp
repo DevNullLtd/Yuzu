@@ -447,6 +447,35 @@ TEST_CASE("deploy_baseline marks deployed, writes the snapshot, and pushes fleet
     CHECK(h.audit_count("guaranteed_state.baseline.deploy", "success") == 1);
 }
 
+TEST_CASE("baseline deploy and delete refusals mark a lost audit row with Sec-Audit-Failed",
+          "[pg][guardian_routes][baseline][deploy][delete][audit]") {
+    Harness h;
+    h.audit_ok = false;
+
+    // An absent baseline is refused (a `denied` row); a lost row sets the header and leaves the
+    // refusal body as it was.
+    auto d = h.sink.dispatch("POST", "/fragments/guardian/baseline/nope/deploy", "",
+                             "application/x-www-form-urlencoded");
+    REQUIRE(d != nullptr);
+    CHECK(d->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(d->body.find("Baseline not found") != std::string::npos);
+
+    auto x = h.sink.dispatch("POST", "/fragments/guardian/baseline/nope/delete", "",
+                             "application/x-www-form-urlencoded");
+    REQUIRE(x != nullptr);
+    CHECK(x->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(x->body.find("Baseline not found") != std::string::npos);
+    CHECK(h.audit_attempts == 2);
+
+    // Control: with the sink working, the same refusals carry no header.
+    h.audit_ok = true;
+    auto ok = h.sink.dispatch("POST", "/fragments/guardian/baseline/nope/deploy", "",
+                              "application/x-www-form-urlencoded");
+    REQUIRE(ok != nullptr);
+    CHECK(ok->get_header_value("Sec-Audit-Failed").empty());
+    CHECK(h.audit_count("guaranteed_state.baseline.deploy", "denied") == 1);
+}
+
 TEST_CASE("deploy_baseline is gated on GuaranteedState:Push (no push when denied)",
           "[pg][guardian_routes][baseline][deploy][rbac]") {
     Harness h;

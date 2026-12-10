@@ -69,6 +69,8 @@ All endpoints require authentication (session cookie or API token). Management g
 curl -s -b cookies.txt http://localhost:8080/api/v1/management-groups
 ```
 
+If the store cannot be read the call answers `503` with `retry_after_ms`, never `200` with an empty list; the MCP tool `list_management_groups` answers a retryable `-32603` the same way.
+
 All list endpoints return a paginated envelope:
 
 ```json
@@ -548,7 +550,7 @@ Groups are created and deleted through the **Settings** page in the HTMX dashboa
 From the Settings page, administrators can:
 
 - **Create groups** -- specify name, description, parent, and membership type. If the audit row for the create cannot be stored the form shows an error toast and creates nothing.
-- **View member counts** -- each group row shows the number of member agents.
+- **View member counts** -- each group row shows the number of member agents. If the group list or the member counts cannot be read (a degraded store), the section says "Management groups could not be read just now" instead of showing zero groups or zero members; reload to try again.
 - **Delete groups** -- a delete button appears on every group except the root group. The delete is audit-first like the REST route: if the audit row cannot be stored the page shows an error toast and deletes nothing, and a session that ends or a permission revoked after the audit row was stored shows a fixed-text toast and deletes nothing. A store fault shows a fixed-text toast and the store's own message is never shown; it is recorded as a `store_error` row, which does not prove that nothing was deleted.
 
 Group updates (rename, re-parent, membership type changes) are performed via the REST API `PUT` endpoint.

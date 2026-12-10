@@ -12437,7 +12437,7 @@ TEST_CASE("REST gs.rules: a refusal row, and a throwing audit hook, are surfaced
                         RestGsHarness::make_rule_body("g8ch3-b", "b"))
                 ->status == 201);
 
-    // Controls for update and delete: the audit store works, so no header and no field.
+    // Control for update: the audit store works, so no header and no field.
     {
         auto res = h.sink.Put("/api/v1/guaranteed-state/rules/g8ch3-b", R"({"name": "b1"})",
                               "application/json");

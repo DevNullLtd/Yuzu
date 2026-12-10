@@ -6219,9 +6219,11 @@ groups:
             inventory.devices.removals,
             fail closed instead: they withhold the data and answer a retryable -32603), and only the /crypto (crypto.libraries.*) pages
             also show an on-page "Audit not recorded" notice.
-            The Guardian rule writes (guaranteed_state.rule.create, .update and .delete) keep
-            their 2xx when their success row cannot be stored: they set Sec-Audit-Failed and
-            add audit_persisted:false to the response data, and the change was made.
+            The REST Guardian rule writes (guaranteed_state.rule.create, .update and .delete)
+            keep their 2xx when their success row cannot be stored: they set Sec-Audit-Failed
+            and add audit_persisted:false to the response data, and the change was made (the
+            MCP twins add audit_persisted:false only). Their refusal rows, every row of the
+            dashboard Guard create and the dashboard baseline writes also set Sec-Audit-Failed.
             The Settings MFA disable (mfa.disabled) answers 503 with Sec-Audit-Failed
             when the "attempted" row or the in-transaction outcome row cannot be stored,
             and nothing is cleared; the CLI --mfa-reset exits 1 for the same condition.
@@ -7307,9 +7309,11 @@ groups:
         # The group LIST joins them: list_groups_checked and
         # count_members_by_group_checked (the /groups page, which shows a
         # "could not be read" box) count here, and the legacy list_groups() is
-        # now list_groups_checked().value_or({}), so its other callers
-        # (dashboard, Pre-flight, Settings, MCP, REST, server) count a failed
-        # group-list read here too and still render an empty list.
+        # list_groups_checked().value_or({}), so a caller still on it counts a
+        # failed group-list read here too and renders an empty list. The REST
+        # list, the MCP list and update, the Settings page, the dashboard scope
+        # picker and the DEX, Pre-flight and VERIFY pickers read through the
+        # checked twins and report the degrade instead.
         # reason = store_not_open | pool_acquire_timeout | query_error.
         expr: |
           sum(rate(yuzu_server_mgmt_group_read_degrade_total[5m])) by (reason) > 0

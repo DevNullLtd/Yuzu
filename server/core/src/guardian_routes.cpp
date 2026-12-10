@@ -1665,8 +1665,9 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
                "class=\"btn btn-secondary\" onclick=\"guardianCloseModal()\">Close</button></div></div>";
     };
     if (!baseline_store_ || !baseline_store_->is_open()) {
-        audit_fn_(req, "guaranteed_state.baseline.deploy", "denied", "GuaranteedState", baseline_id,
-                  "baseline store unavailable");
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "baseline store unavailable");
         res.set_content(panel("Baseline store unavailable."), "text/html; charset=utf-8");
         return;
     }
@@ -1678,15 +1679,17 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         // not be misreported as "Baseline not found" and audit-logged
         // "denied" for a baseline that still exists.
         if (!baseline_store_ok) {
-            audit_fn_(req, "guaranteed_state.baseline.deploy", "degraded", "GuaranteedState",
-                      baseline_id, "baseline read degraded");
+            (void)detail::emit_behavioral_audit(
+                audit_fn_, req, res, "guaranteed_state.baseline.deploy", "degraded",
+                "GuaranteedState", baseline_id, "baseline read degraded");
             res.set_content(
                 panel("Deploy failed: baseline store degraded, could not read the baseline. Retry."),
                 "text/html; charset=utf-8");
             return;
         }
-        audit_fn_(req, "guaranteed_state.baseline.deploy", "denied", "GuaranteedState", baseline_id,
-                  "no such baseline");
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "no such baseline");
         res.set_content(panel("Baseline not found."), "text/html; charset=utf-8");
         return;
     }
@@ -1699,8 +1702,9 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // ADR-0055 (baseline_store.hpp get_members_checked doc).
     auto members_result = baseline_store_->get_members_checked(baseline_id);
     if (!members_result) {
-        audit_fn_(req, "guaranteed_state.baseline.deploy", "degraded", "GuaranteedState",
-                  baseline_id, "member read degraded: " + members_result.error());
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "degraded", "GuaranteedState", baseline_id,
+                                            "member read degraded: " + members_result.error());
         res.set_content(panel("Deploy failed: baseline store degraded, could not read the "
                               "current member set. Retry."),
                         "text/html; charset=utf-8");
@@ -1724,8 +1728,9 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         b->updated_by = session->username;
     }
     if (auto r = baseline_store_->update_baseline(*b); !r) {
-        audit_fn_(req, "guaranteed_state.baseline.deploy", "failure", "GuaranteedState", baseline_id,
-                  "update failed: " + r.error());
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "failure", "GuaranteedState", baseline_id,
+                                            "update failed: " + r.error());
         res.set_content(panel("Deploy failed: " + html_escape(r.error())),
                         "text/html; charset=utf-8");
         return;
@@ -1869,23 +1874,26 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
                "class=\"btn btn-secondary\" onclick=\"guardianCloseModal()\">Close</button></div></div>";
     };
     if (!baseline_store_ || !baseline_store_->is_open()) {
-        audit_fn_(req, "guaranteed_state.baseline.delete", "denied", "GuaranteedState", baseline_id,
-                  "baseline store unavailable");
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "baseline store unavailable");
         res.set_content(panel("Baseline store unavailable."), "text/html; charset=utf-8");
         return;
     }
     auto b = baseline_store_->get_baseline(baseline_id);
     if (!b) {
-        audit_fn_(req, "guaranteed_state.baseline.delete", "denied", "GuaranteedState", baseline_id,
-                  "no such baseline");
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "no such baseline");
         res.set_content(panel("Baseline not found."), "text/html; charset=utf-8");
         return;
     }
     const bool was_deployed = b->lifecycle == kBaselineDeployed;
     const std::string nm = b->name;
     if (auto r = baseline_store_->delete_baseline(baseline_id); !r) {
-        audit_fn_(req, "guaranteed_state.baseline.delete", "failure", "GuaranteedState", baseline_id,
-                  "delete failed: " + r.error());
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "failure", "GuaranteedState", baseline_id,
+                                            "delete failed: " + r.error());
         res.set_content(panel("Delete failed: " + html_escape(r.error())), "text/html; charset=utf-8");
         return;
     }

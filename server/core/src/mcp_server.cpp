@@ -16702,7 +16702,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     // CONFINEMENT/hierarchy reads are degrade-distinguishable (ADR-0042,
                     // matching the REST twin's own handling of these two calls exactly):
                     // nullopt here means the mgmt-store degraded, a REAL transient fault
-                    // distinct from the collapsed get_group shape above.
+                    // distinct from the group-row read above (also a checked read now).
                     auto descendants = mgmt_store->get_descendant_ids(group_id);
                     if (!descendants) {
                         res.set_content(a4_error(kInternalError, "management group store unavailable",
