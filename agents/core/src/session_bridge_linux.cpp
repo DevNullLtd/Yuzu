@@ -15,7 +15,9 @@
 // (is_helper_unit_cgroup). A peer of another user is dropped and the wait goes on; a peer of the expected
 // user that is not the helper ends the start.
 //
-// The backend creates no thread and registers no callback with any library.
+// The backend registers no callback with any library and starts no thread of its own. The list of
+// sessions is read by the bounded driver's worker thread (linux_login_sessions.cpp, ADR-3008), which is
+// left to finish by itself when logind or the passwd database does not answer in time.
 
 #if defined(__linux__)
 
