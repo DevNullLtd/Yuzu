@@ -13,9 +13,10 @@
 %%% init/1 does, so a registry call (30 s timeout) made in init/1 held every
 %%% other agent's start_child, and the supervisor's handling of child exits,
 %%% for as long as the registry took: in a reconnect storm the storm was
-%%% serialised through the supervisor. start_link_async/1 (the supervisor's
-%%% start function) returns as soon as the process exists. A caller that needs
-%%% the outcome (the Subscribe handler, through yuzu_gw_agent_sup:start_agent/1,
+%%% serialised through the supervisor. start_owner/1 (the supervisor's
+%%% start function) returns as soon as the process exists, before init/1 has
+%%% run (start_link_async/1, for direct callers, after it). A caller that needs
+%%% the outcome (the Subscribe handler, through yuzu_gw_agent_sup:start_agent/2,
 %%% and start_link/1) passes an alias in `registered_ack' and waits for it in
 %%% await_registration/2, in its OWN process.
 %%%
@@ -94,6 +95,8 @@
 %% API
 -export([start_link/1,
          start_link_async/1,
+         start_owner/1,
+         enter_owner/1,
          await_registration/2,
          dispatch/3,
          get_info/1,
@@ -172,7 +175,7 @@
 %% `{ok, Pid}' with the agent in the routing table, or `{error, Reason}' for a
 %% refused one (session_limit, registry_unavailable), the process then gone.
 %% The wait is in the caller; for direct callers and tests. The supervisor uses
-%% start_link_async/1.
+%% start_owner/1.
 -spec start_link(map()) -> {ok, pid()} | {error, term()}.
 start_link(Args) ->
     Alias = alias([reply]),
@@ -184,17 +187,65 @@ start_link(Args) ->
             Error
     end.
 
-%% @doc Start an agent process and return as soon as it exists; the
-%% registration is its first event. The agent supervisor's start function.
-%% With `registered_ack => Alias' in Args the outcome is sent to Alias (see
-%% await_registration/2).
+%% @doc Start an agent process and return as soon as its init/1 has returned;
+%% the registration is its first event. For start_link/1 (the agent
+%% supervisor's start function is start_owner/1, which does not wait for
+%% init/1 either). With `registered_ack => Alias' in Args the outcome is sent
+%% to Alias (see await_registration/2).
 -spec start_link_async(map()) -> {ok, pid()} | {error, term()}.
 start_link_async(Args) ->
     gen_statem:start_link(?MODULE, Args, []).
 
+%% @doc The agent supervisor's start function: spawn the owner linked to the
+%% caller (the supervisor) and return its pid at once, WITHOUT waiting for
+%% init/1.
+%%
+%% gen_statem:start_link/3 makes the supervisor wait for the child's `ack'
+%% in proc_lib:sync_start/2, a receive that matches on the child's pid and so
+%% reads past every message already in the supervisor's mailbox; when the
+%% child is gone by then, demonitor(Ref, [flush]) reads past them a second
+%% time. One start therefore costs time in proportion to the supervisor's
+%% backlog, and a backlogged supervisor starts owners more slowly the further
+%% behind it is (see yuzu_gw_agent_sup's module doc).
+%% Nothing is gained by the wait: init/1 of a supervised owner never fails
+%% (see init/1) and does no work the supervisor depends on, and the caller of
+%% yuzu_gw_agent_sup:start_agent/1,2 waits for the registration, not for init/1
+%% (await_registration/2).
+%%
+%% Supervision is unchanged: the process is linked to the supervisor before
+%% this returns and is the child the supervisor records, so no owner runs
+%% unsupervised; it traps exits in init/1 and gen_statem reads the supervisor
+%% as its parent from proc_lib's `$ancestors', so a supervisor shutdown runs
+%% terminate/3 as before. An exception in init/1, which start_link turned into
+%% a failed start, is now the exit of a running child: a crash report, and a
+%% restart counted against the supervisor's intensity.
+%%
+%% Start is what init/1 takes: `#{owner_key => Key, ...}' from
+%% yuzu_gw_agent_sup:start_agent/1,2 (and from the supervisor for a restart), or
+%% an agent's arguments directly (a caller of supervisor:start_child with no
+%% owner row: such an agent is not recovered after a crash).
+-spec start_owner(map()) -> {ok, pid()}.
+start_owner(Start) when is_map(Start) ->
+    {ok, proc_lib:spawn_link(?MODULE, enter_owner, [Start])}.
+
+%% @private The body of a supervised owner (start_owner/1).
+-spec enter_owner(map()) -> no_return().
+enter_owner(Start) ->
+    %% The initial call a gen_statem started with start_link reports
+    %% (proc_lib:translate_initial_call/1 and the proc_lib crash report read
+    %% this key): yuzu_gw_crash_redact recognises an unnamed agent process by
+    %% it, so it must not change with the way the process is started.
+    put('$initial_call', {?MODULE, init, 1}),
+    {ok, State, Data, Actions} = init(Start),
+    gen_statem:enter_loop(?MODULE, [], State, Data, Actions).
+
 %% @doc Wait, in the calling process, for the registration outcome of Pid,
 %% started with `registered_ack => Alias' (an alias the caller made with
-%% `alias([reply])'). `{error, session_limit | registry_unavailable}' as the
+%% `alias([reply])'). `{ok, Owner}' names the process that registered: Pid,
+%% or the successor the supervisor started under the same arguments when Pid
+%% ended before it had claimed its row (the acknowledgement carries its
+%% sender, so the caller is never handed a process that did not register).
+%% `{error, session_limit | registry_unavailable}' as the
 %% registry answered; `{error, registry_unavailable}' too when the agent does
 %% not answer in time (it is then told to disconnect, which it does once its
 %% registry call returns) or dies first. Fixed reasons only: a crash reason
@@ -203,9 +254,9 @@ start_link_async(Args) ->
 await_registration(Pid, Alias) ->
     MRef = monitor(process, Pid),
     receive
-        {Alias, registered} ->
+        {Alias, {registered, Owner}} when is_pid(Owner) ->
             demonitor(MRef, [flush]),
-            {ok, Pid};
+            {ok, Owner};
         {Alias, {refused, Reason}} ->
             %% The process stops right after answering; return once it is gone.
             receive {'DOWN', MRef, process, Pid, _} -> ok
@@ -276,9 +327,18 @@ init(#{owner_key := Key} = Start) ->
     case yuzu_gw_agent_sup:owner_row(Key) of
         {ok, #{home := undefined, args := Args}} ->
             Home = mint_stream_home(),
-            ok = yuzu_gw_agent_sup:owner_set(Key, [{home, Home}, {pid, self()}]),
-            init_owner(Args#{registered_ack => maps:get(registered_ack, Start, undefined)},
-                       Key, Home);
+            %% The claim and the removal of a row nobody started
+            %% (yuzu_gw_agent_sup:drop_unstarted/2) cannot both succeed. A row
+            %% that went between the read above and the claim is as no row:
+            %% this process must not register a session it holds no row for.
+            case yuzu_gw_agent_sup:owner_claim(Key, Home) of
+                true ->
+                    init_owner(Args#{registered_ack =>
+                                         maps:get(registered_ack, Start, undefined)},
+                               Key, Home);
+                false ->
+                    start_given_up(Key)
+            end;
         {ok, #{pid := Predecessor}} ->
             %% The row keeps naming the predecessor until recover/3 takes it
             %% over (in one row update with the announced state): until then
@@ -286,10 +346,21 @@ init(#{owner_key := Key} = Start) ->
             %% admission reads a dead owner as "being restarted".
             {ok, recovering, {recover, Key, Predecessor}, [{next_event, internal, recover}]};
         none ->
-            {ok, recovering, {recover, Key, undefined}, [{next_event, internal, recover}]}
+            start_given_up(Key)
     end;
 init(Args) ->
     init_owner(Args, undefined, mint_stream_home()).
+
+%% No row to start from: the start was given up before this process ran. Its
+%% record was swept (old, and the Subscribe handler that asked for it dead:
+%% yuzu_gw_owner_admission) and took the row with it, or the handler dropped
+%% the row itself when it stopped waiting. Counted as the stale
+%% start it is, like the one found in registering/3 (the same start, had the
+%% sweep not come first). The process then ends through `recovering', which
+%% finds no row; terminate/3 removes what is left under the key.
+start_given_up(Key) ->
+    telemetry:execute([yuzu, gw, agent, stale_start], #{count => 1}, #{}),
+    {ok, recovering, {recover, Key, undefined}, [{next_event, internal, recover}]}.
 
 %% Opaque per-process-instance id (HA WS-4, #4324): minted once per session's
 %% first owner, never regenerated (a restarted owner reuses it), and stamped on
@@ -347,9 +418,36 @@ init_owner(#{agent_id := AgentId, agent_info := AgentInfo,
 registering(enter, _OldState, _Data) ->
     keep_state_and_data;
 
-registering(internal, {register, ConnKey, Ack},
-            #data{agent_id = AgentId, session_id = SessionId, hostname = Hostname,
-                  plugins = Plugins, register_req = RegisterReq} = Data) ->
+registering(internal, {register, ConnKey, Ack}, #data{stream_pid = StreamPid} = Data) ->
+    %% A start request can wait in the supervisor's mailbox longer than the
+    %% agent waits for anything: its connection closes, the Subscribe handler
+    %% that asked for this owner dies with it, and the agent registers again.
+    %% Registering now would put a session nobody holds in the routing table
+    %% (taking the agent's place there from a newer registration if one ran
+    %% ahead), announce CONNECTED and then DISCONNECTED upstream, and make the
+    %% registry and the server work for a stream that is gone. So an owner
+    %% whose stream handler is already dead ends here, having registered
+    %% nothing: `normal', which the supervisor does not restart, and
+    %% terminate/3 removes the row. (A stream that dies after this check is
+    %% found by its monitor, as before.)
+    case is_pid(StreamPid) andalso node(StreamPid) =:= node()
+         andalso not is_process_alive(StreamPid) of
+        true ->
+            telemetry:execute([yuzu, gw, agent, stale_start], #{count => 1}, #{}),
+            ack(Ack, {refused, stream_gone}),
+            {stop, normal};
+        false ->
+            register_first(ConnKey, Ack, Data)
+    end;
+
+registering(_EventType, _Event, _Data) ->
+    %% Unreachable in practice (the registration is the first event, and the
+    %% registry call runs inside it); anything else waits for its outcome.
+    {keep_state_and_data, [postpone]}.
+
+register_first(ConnKey, Ack,
+               #data{agent_id = AgentId, session_id = SessionId, hostname = Hostname,
+                     plugins = Plugins, register_req = RegisterReq} = Data) ->
     %% Register in the routing table. The RegisterRequest is stashed in the
     %% registry so yuzu_gw_upstream can re-proxy it when the upstream
     %% connection re-establishes.
@@ -366,7 +464,10 @@ registering(internal, {register, ConnKey, Ack},
                                              [{announced, connected},
                                               {connected_at, Data#data.connected_at}]),
             Next = announce_connected(Data),
-            ack(Ack, registered),
+            ack(Ack, {registered, self()}),
+            %% The registry holds the session now: the start is no longer in
+            %% flight (done here, not only by the caller, which may be gone).
+            ok = yuzu_gw_owner_admission:start_done(Data#data.owner_key),
             {next_state, Next, drop_request(Data)};
         {error, Reason} when Reason =:= registry_unavailable; Reason =:= session_limit ->
             %% session_limit: the connection holds its quota of other agents'
@@ -376,12 +477,7 @@ registering(internal, {register, ConnKey, Ack},
             %% stop `normal', which writes no crash report.
             ack(Ack, {refused, Reason}),
             {stop, normal}
-    end;
-
-registering(_EventType, _Event, _Data) ->
-    %% Unreachable in practice (the registration is the first event, and the
-    %% registry call runs inside it); anything else waits for its outcome.
-    {keep_state_and_data, [postpone]}.
+    end.
 
 ack(undefined, _Result) -> ok;
 ack(Alias, Result)      -> Alias ! {Alias, Result}, ok.

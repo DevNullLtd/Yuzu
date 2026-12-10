@@ -808,15 +808,30 @@ max_sessions_per_connection() ->
 
 %% The slots held on ConnKey other than AgentId's own live row and committed
 %% pending row (its live insert replaces the first and its commit supersedes the
-%% second): one per live session of another agent, one per reservation (each is a
+%% second): one per other agent with a live session or with a session whose owner
+%% is being started (Subscribe took its pending row and its live row is not
+%% written yet: yuzu_gw_owner_admission:starts_on_connection/2; without them a
+%% connection could hold, and send heartbeats for, more sessions than the cap for
+%% as long as the starts wait), one per reservation (each is a
 %% Register in flight, whatever agent holds it), and one per other agent whose
 %% committed pending row is not past its TTL and who has no reservation in flight
 %% (a commit of that reservation supersedes the committed row). In mode `live'
 %% AgentId's reservations are left out too. A table that does not exist counts as
 %% empty: its absence is reported by the calls that need it, not here.
+%%
+%% The three are read in the order a session moves through them: the pending
+%% rows, then the starts, then the live rows. Subscribe takes the pending row
+%% and then writes the start, and the owner removes the start after its live
+%% row is written (all outside this process). A session that moves on after the
+%% table it was in has been read is therefore counted, and one that is read in
+%% the pending rows and again in the starts is counted twice when its agent is
+%% not AgentId (the error is on the side of refusing). The one session these
+%% reads do not find is the one that has left the pending table and has not
+%% written its start yet.
 others_on_connection(ConnKey, AgentId, Mode) ->
-    Live = [A || A <- live_agents(ConnKey), A =/= AgentId],
     {Reserved, Committed} = pending_slots(ConnKey),
+    Starts = yuzu_gw_owner_admission:starts_on_connection(ConnKey, AgentId),
+    Live = lists:usort([A || A <- live_agents(ConnKey), A =/= AgentId] ++ Starts),
     Reservations = case Mode of
         live    -> [A || A <- Reserved, A =/= AgentId];
         reserve -> Reserved

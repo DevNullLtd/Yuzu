@@ -18,6 +18,10 @@
 %%%   Bidi:          Module:Fun(Ref, Stream)  -> ok | {grpc_error, {Status, Msg}}
 %%%                  (loops until the stream ends)
 %%% A handler may also throw({grpc_error, {Status, Msg}}) from anywhere.
+%%% An error may carry extra trailer fields as a third element, returned or
+%%% thrown: {grpc_error, {Status, Msg}, #{Name => Value}} (binaries; checked by
+%%% yuzu_grpc_frame:normalize_extra_trailers/1, see yuzu_grpc_runner). Register
+%%% uses it for the retry delay of a load-shedding refusal.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_agent_service).
@@ -117,8 +121,37 @@ register_checked(Ctx, RegisterReq0) ->
     %% `after' clause: a guard process watching this one releases the reservation
     %% then, promptly (see guard/1).
     AgentInfo0 = maps:get(info, RegisterReq, maps:get(<<"info">>, RegisterReq, #{})),
-    case yuzu_gw_registry:reserve_session(yuzu_gw_conn:key_from_ctx(Ctx),
-                                          extract_agent_id(AgentInfo0)) of
+    AgentId0 = extract_agent_id(AgentInfo0),
+    %% Load shedding, before anything is reserved or sent to the server: while
+    %% the owner starts already asked for are not done (the agent supervisor or
+    %% the registry is behind), a registration would be finished too late to be
+    %% of use and would add to what the gateway is behind with
+    %% (yuzu_gw_owner_admission).
+    case yuzu_gw_owner_admission:register_admission() of
+        ok ->
+            register_admitted(Ctx, RegisterReq, PeerAddr, AgentId0);
+        {busy, Why} ->
+            telemetry:execute([yuzu, gw, register, refused], #{count => 1}, #{reason => Why}),
+            shed(Why)
+    end.
+
+%% The answer to a Register the gateway sheds. It carries how long the agent
+%% should stay away as a trailer field (yuzu_gw_retry_hint): an agent that
+%% reads the field can wait at least that long, and one that does not know it
+%% (every agent daemon today, issue #10067) retries with its own growing delay.
+shed(owner_start_backlog = Why) ->
+    Hint = yuzu_gw_retry_hint:trailers(yuzu_gw_owner_admission:retry_delay_ms()),
+    case map_size(Hint) of
+        0 -> {grpc_error, {?GRPC_STATUS_UNAVAILABLE, busy_message(Why)}};
+        _ -> {grpc_error, {?GRPC_STATUS_UNAVAILABLE, busy_message(Why)}, Hint}
+    end.
+
+busy_message(owner_start_backlog) ->
+    <<"Registration not accepted: the gateway is busy starting agent sessions; "
+      "retry later">>.
+
+register_admitted(Ctx, RegisterReq, PeerAddr, AgentId0) ->
+    case yuzu_gw_registry:reserve_session(yuzu_gw_conn:key_from_ctx(Ctx), AgentId0) of
         {ok, Reservation} ->
             Guard = guard(Reservation),
             try
@@ -291,65 +324,95 @@ subscribe(Ref, State) ->
             throw({grpc_error, {?GRPC_STATUS_INVALID_ARGUMENT,
                                 <<"Missing x-yuzu-session-id header">>}});
         _ ->
-            case yuzu_gw_registry:take_pending(SessionId) of
-                {error, registry_unavailable} ->
-                    logger:warning("Subscribe failed: registry_unavailable"),
+            AgentPid = start_owner(SessionId, yuzu_gw_conn:key_from_stream(State)),
+            stream_loop(Ref, State, AgentPid)
+    end.
+
+%% Take the pending registration of SessionId and start the owner of its
+%% session, for the Subscribe stream on the connection ConnKey handled by this
+%% process: the owner's pid, or a throw of the gRPC error.
+%%
+%% The start is recorded as soon as the pending row is taken, before anything
+%% else is done for the session. The pending row holds one of the connection's
+%% session slots, and so does the record of a start in flight
+%% (yuzu_gw_registry:others_on_connection/3); the row cannot be taken and the
+%% record written in one step, so between the two the session is in neither
+%% table (the residual the manual lists under the per-connection session cap).
+%%
+%% Nothing is recorded for a session that has no pending row.
+start_owner(SessionId, ConnKey) ->
+    Key = make_ref(),
+    try
+        start_pending(Key, SessionId, ConnKey)
+    after
+        %% Decided, or never to be: the owner removes the record as soon as it
+        %% is registered, this covers every other way out that this process
+        %% lives to see (a handler stopped before it gets here leaves a record
+        %% for the sweep: yuzu_gw_owner_admission).
+        yuzu_gw_owner_admission:start_done(Key)
+    end.
+
+start_pending(Key, SessionId, ConnKey) ->
+    case yuzu_gw_registry:take_pending(SessionId) of
+        {error, registry_unavailable} ->
+            logger:warning("Subscribe failed: registry_unavailable"),
+            throw({grpc_error, {?GRPC_STATUS_INTERNAL,
+                                <<"Internal: registry unavailable">>}});
+
+        undefined ->
+            logger:warning("Subscribe: no pending registration for session ~s",
+                           [yuzu_gw_env:log_text(SessionId)]),
+            throw({grpc_error, {?GRPC_STATUS_NOT_FOUND,
+                                <<"No pending registration for session">>}});
+
+        #{agent_id := AgentId, agent_info := AgentInfo,
+          peer_addr := PeerAddr} = Pending ->
+
+            %% First, so that the session holds its connection slot again.
+            ok = yuzu_gw_owner_admission:start_begin(Key, SessionId, ConnKey, AgentId),
+
+            %% register_req carries the verbatim RegisterRequest.
+            %% maps:get/3 (not a match clause) so a pending entry
+            %% written by a pre-upgrade Register still resolves.
+            RegisterReq = maps:get(register_req, Pending, #{}),
+
+            %% Spawn the agent process — it owns this stream.
+            %% We pass stream_pid=self() so the agent process sends
+            %% commands back to us via {send_command, Cmd} messages.
+            %% conn_key is the connection carrying THIS Subscribe
+            %% stream: the session is bound to it for the life of
+            %% the agent process (heartbeat admission).
+            Args = #{agent_id     => AgentId,
+                     session_id   => SessionId,
+                     stream_pid   => self(),
+                     agent_info   => AgentInfo,
+                     register_req => RegisterReq,
+                     peer_addr    => PeerAddr,
+                     conn_key     => ConnKey},
+
+            %% The connection's session quota is asked before the agent
+            %% process is started: a refusal then costs no process and
+            %% no crash report. The registry asks again at the live
+            %% insert, where the decision is made.
+            case yuzu_gw_registry:session_admission(ConnKey, AgentId) of
+                ok                     -> ok;
+                {error, session_limit} -> throw(session_limit_error())
+            end,
+
+            case yuzu_gw_agent_sup:start_agent(Key, Args) of
+                {ok, AgentPid} ->
+                    AgentPid;
+
+                {error, session_limit} ->
+                    %% Counted and logged by the registry (one WARN per
+                    %% second, naming only the cap).
+                    throw(session_limit_error());
+
+                {error, Reason} ->
+                    logger:error("Failed to start agent process for ~s: ~p",
+                                 [yuzu_gw_env:log_text(AgentId), Reason]),
                     throw({grpc_error, {?GRPC_STATUS_INTERNAL,
-                                        <<"Internal: registry unavailable">>}});
-
-                undefined ->
-                    logger:warning("Subscribe: no pending registration for session ~s",
-                                   [yuzu_gw_env:log_text(SessionId)]),
-                    throw({grpc_error, {?GRPC_STATUS_NOT_FOUND,
-                                        <<"No pending registration for session">>}});
-
-                #{agent_id := AgentId, agent_info := AgentInfo,
-                  peer_addr := PeerAddr} = Pending ->
-
-                    %% register_req carries the verbatim RegisterRequest.
-                    %% maps:get/3 (not a match clause) so a pending entry
-                    %% written by a pre-upgrade Register still resolves.
-                    RegisterReq = maps:get(register_req, Pending, #{}),
-
-                    %% Spawn the agent process — it owns this stream.
-                    %% We pass stream_pid=self() so the agent process sends
-                    %% commands back to us via {send_command, Cmd} messages.
-                    %% conn_key is the connection carrying THIS Subscribe
-                    %% stream: the session is bound to it for the life of
-                    %% the agent process (heartbeat admission).
-                    Args = #{agent_id     => AgentId,
-                             session_id   => SessionId,
-                             stream_pid   => self(),
-                             agent_info   => AgentInfo,
-                             register_req => RegisterReq,
-                             peer_addr    => PeerAddr,
-                             conn_key     => yuzu_gw_conn:key_from_stream(State)},
-
-                    %% The connection's session quota is asked before the agent
-                    %% process is started: a refusal then costs no process and
-                    %% no crash report. The registry asks again at the live
-                    %% insert, where the decision is made.
-                    case yuzu_gw_registry:session_admission(maps:get(conn_key, Args),
-                                                            AgentId) of
-                        ok                     -> ok;
-                        {error, session_limit} -> throw(session_limit_error())
-                    end,
-
-                    case yuzu_gw_agent_sup:start_agent(Args) of
-                        {ok, AgentPid} ->
-                            stream_loop(Ref, State, AgentPid);
-
-                        {error, session_limit} ->
-                            %% Counted and logged by the registry (one WARN per
-                            %% second, naming only the cap).
-                            throw(session_limit_error());
-
-                        {error, Reason} ->
-                            logger:error("Failed to start agent process for ~s: ~p",
-                                         [yuzu_gw_env:log_text(AgentId), Reason]),
-                            throw({grpc_error, {?GRPC_STATUS_INTERNAL,
-                                                <<"Internal: agent process start failed">>}})
-                    end
+                                        <<"Internal: agent process start failed">>}})
             end
     end.
 

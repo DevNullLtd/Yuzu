@@ -115,6 +115,11 @@ handle_info(tick, #state{interval = Interval, prev_sched = PrevSched} = State) -
     Count = try yuzu_gw_registry:agent_count() catch _:_ -> 0 end,
     telemetry:execute([yuzu, gw, agent, count], #{count => Count}, #{}),
 
+    %% Agent session starts in flight: what the Register bound compares with
+    %% owner_start_backlog_max (0 without the table).
+    telemetry:execute([yuzu, gw, owner_starts, in_flight],
+                      #{count => yuzu_gw_owner_admission:backlog()}, #{}),
+
     %% BEAM process count.
     telemetry:execute([yuzu, gw, vm, process_count],
                       #{count => erlang:system_info(process_count)}, #{}),
