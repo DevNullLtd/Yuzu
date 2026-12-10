@@ -1977,6 +1977,55 @@ static const ToolDef kTools[] = {
      R"({"type":"object","properties":{}})",
      R"j({"type":"object","properties":{"rules":{"type":"array","items":{"type":"object","properties":{"rule_id":{"type":"string"},"name":{"type":"string"},"yaml_source":{"type":"string"},"spec_json":{"type":"string"},"version":{"type":"integer"},"enabled":{"type":"boolean"},"enforcement_mode":{"type":"string"},"severity":{"type":"string"},"os_target":{"type":"string"},"scope_expr":{"type":"string"},"created_at":{"type":"string"},"updated_at":{"type":"string"},"created_by":{"type":"string"},"updated_by":{"type":"string"}},"required":["rule_id","name","version","enabled","enforcement_mode"]}},"total":{"type":"integer"}},"required":["rules","total"]})j"},
 
+    {"list_guardian_baselines",
+     "List every Guardian Baseline (a named set of Guards plus an assignment of management "
+     "groups), configuration only, ordered by name and capped at 500 rows: total is the number "
+     "of Baselines that exist and truncated is true when the cap cut the list. Each row carries "
+     "lifecycle (draft or deployed), member_count (the LIVE member set an operator last "
+     "edited), drifted (true when a deployed Baseline's live members differ from its deployed "
+     "snapshot, so a re-deploy is needed; also true when the stored snapshot cannot be read), "
+     "snapshot_state (ok: deployed with a readable list of rule ids; none: not deployed; "
+     "unreadable: deployed, and the stored snapshot is empty, not JSON, not an array, or has a "
+     "non-string element) and the "
+     "include/exclude management-group counts. It carries NO status census, no rule spec and no "
+     "event; read one Baseline in full with get_guardian_baseline. Writes no per-open audit row "
+     "beyond the generic mcp.list_guardian_baselines row. Requires GLOBAL "
+     "GuaranteedState:Read: a management-group-confined grant and a service-scoped API token "
+     "are refused, because a Baseline is fleet-wide configuration. A degraded store is an "
+     "internal error with retry_after_ms, never a short or empty list. Mirrors GET "
+     "/api/v1/guaranteed-state/baselines.",
+     R"({"type":"object","properties":{},"additionalProperties":false})",
+     R"j({"type":"object","properties":{"baselines":{"type":"array","items":{"type":"object","properties":{"baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$"},"name":{"type":"string"},"description":{"type":"string"},"lifecycle":{"type":"string","enum":["draft","deployed"]},"deployed_by":{"type":"string"},"created_by":{"type":"string"},"updated_by":{"type":"string"},"deployed_at":{"type":"integer","minimum":0},"created_at":{"type":"integer","minimum":0},"updated_at":{"type":"integer","minimum":0},"member_count":{"type":"integer","minimum":0},"drifted":{"type":"boolean"},"snapshot_state":{"type":"string","enum":["ok","none","unreadable"]},"include_group_count":{"type":"integer","minimum":0},"exclude_group_count":{"type":"integer","minimum":0}},"required":["baseline_id","name","description","lifecycle","deployed_by","created_by","updated_by","deployed_at","created_at","updated_at","member_count","drifted","snapshot_state","include_group_count","exclude_group_count"]}},"total":{"type":"integer","minimum":0},"truncated":{"type":"boolean"}},"required":["baselines","total","truncated"]})j"},
+
+    {"get_guardian_baseline",
+     "One Guardian Baseline in full, by baseline_id (12 lowercase hex characters; find ids with "
+     "list_guardian_baselines): its summary fields, the LIVE member Guards (rule_id, name, "
+     "severity, enforcement_mode, rule_resolved, and a per-member status census), "
+     "deployed_snapshot_members (the rule ids the fleet enforces when snapshot_state is ok; "
+     "empty otherwise, and when unreadable the API does not vouch for the set), the assignment (include_groups and exclude_groups management-group ids) "
+     "and the census summed over the live members (census_member_set \"live\": the census covers "
+     "the live members, not the deployed snapshot). drifted is true when a deployed Baseline's "
+     "live members differ from its deployed snapshot, or when the stored snapshot cannot be "
+     "read (snapshot_state \"unreadable\"; \"ok\" and \"none\" otherwise). The census counts "
+     "(device, rule) pairs from the stored per-device verdicts as they are (census_basis "
+     "\"raw\"): it does NOT fold "
+     "an offline device to unknown and does NOT account for rules a platform cannot arm, so it "
+     "can differ from the percentage the dashboard shows; uncertain pairs are also counted in "
+     "one of the four buckets and are not part of total. No rule spec, no event and no device "
+     "id is returned; use list_guardian_events for events. Every read that reaches the store and "
+     "resolves is audited as "
+     "guaranteed_state.baseline.view (success, or not_found for an unknown id) before the "
+     "answer; if the audit row cannot persist the read still succeeds and audit_persisted is "
+     "false (for an unknown id the error text says the audit was not persisted). Requires GLOBAL GuaranteedState:Read: a management-group-confined grant and a "
+     "service-scoped API token are refused. A degraded store is an internal error with "
+     "retry_after_ms, never not-found or a partial detail; the same retryable error is also "
+     "answered when the Baseline is edited or re-deployed while the detail is being read (the "
+     "check compares updated_at and deployed_at at one-second resolution); an unknown baseline_id is an "
+     "invalid-params error (not found). Mirrors GET "
+     "/api/v1/guaranteed-state/baselines/{baseline_id}.",
+     R"({"type":"object","properties":{"baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$","minLength":12,"maxLength":12}},"required":["baseline_id"],"additionalProperties":false})",
+     R"j({"type":"object","properties":{"baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$"},"name":{"type":"string"},"description":{"type":"string"},"lifecycle":{"type":"string","enum":["draft","deployed"]},"deployed_by":{"type":"string"},"created_by":{"type":"string"},"updated_by":{"type":"string"},"deployed_at":{"type":"integer","minimum":0},"created_at":{"type":"integer","minimum":0},"updated_at":{"type":"integer","minimum":0},"member_count":{"type":"integer","minimum":0},"drifted":{"type":"boolean"},"snapshot_state":{"type":"string","enum":["ok","none","unreadable"]},"include_group_count":{"type":"integer","minimum":0},"exclude_group_count":{"type":"integer","minimum":0},"members":{"type":"array","items":{"type":"object","properties":{"rule_id":{"type":"string"},"name":{"type":"string"},"severity":{"type":"string"},"enforcement_mode":{"type":"string"},"rule_resolved":{"type":"boolean"},"census":{"type":"object","properties":{"compliant":{"type":"integer","minimum":0},"drifted":{"type":"integer","minimum":0},"errored":{"type":"integer","minimum":0},"unknown":{"type":"integer","minimum":0},"uncertain":{"type":"integer","minimum":0},"total":{"type":"integer","minimum":0}},"required":["compliant","drifted","errored","unknown","uncertain","total"]}},"required":["rule_id","name","severity","enforcement_mode","rule_resolved","census"]}},"deployed_snapshot_members":{"type":"array","items":{"type":"string"}},"assignment":{"type":"object","properties":{"include_groups":{"type":"array","items":{"type":"string"}},"exclude_groups":{"type":"array","items":{"type":"string"}}},"required":["include_groups","exclude_groups"]},"census":{"type":"object","properties":{"compliant":{"type":"integer","minimum":0},"drifted":{"type":"integer","minimum":0},"errored":{"type":"integer","minimum":0},"unknown":{"type":"integer","minimum":0},"uncertain":{"type":"integer","minimum":0},"total":{"type":"integer","minimum":0}},"required":["compliant","drifted","errored","unknown","uncertain","total"]},"census_basis":{"type":"string","enum":["raw"]},"census_member_set":{"type":"string","enum":["live"]},"audit_persisted":{"type":"boolean","enum":[false]}},"required":["baseline_id","name","description","lifecycle","deployed_by","created_by","updated_by","deployed_at","created_at","updated_at","member_count","drifted","snapshot_state","include_group_count","exclude_group_count","members","deployed_snapshot_members","assignment","census","census_basis","census_member_set"]})j"},
+
     {"list_guardian_events",
      "Query Guaranteed State events (rule violations, remediations, agent sync events; also "
      "carries ruleless DEX signal observations under rule_id='__observation__'). Optional "
@@ -6506,6 +6555,12 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     // mirroring their REST siblings' require_list_read bare-deny posture.
     {"get_guardian_status", {"GuaranteedState", "Read"}},
     {"list_guardian_rules", {"GuaranteedState", "Read"}},
+    // list_guardian_baselines/get_guardian_baseline: a Baseline is fleet-wide configuration and
+    // its detail carries a per-device verdict census, so (like list_guardian_rules) NO
+    // ServiceScopeClass: a service-scoped token is denied outright, and the handlers admit a
+    // caller on a GLOBAL GuaranteedState:Read only.
+    {"list_guardian_baselines", {"GuaranteedState", "Read"}},
+    {"get_guardian_baseline", {"GuaranteedState", "Read"}},
     // get_guardian_policy_generation: a fleet-wide scalar read (the raise's read-only
     // twin) with no per-service slice, so no ServiceScopeClass: a service-scoped token is
     // denied outright, like list_guardian_rules.
@@ -7400,6 +7455,8 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
     {"get_guardian_schemas", {ToolEffect::ReadOnly, true, "Get Guardian schemas"}},
     {"get_guardian_status", {ToolEffect::ReadOnly, true, "Get Guardian status rollup"}},
     {"list_guardian_rules", {ToolEffect::ReadOnly, true, "List Guardian rules"}},
+    {"list_guardian_baselines", {ToolEffect::ReadOnly, true, "List Guardian Baselines"}},
+    {"get_guardian_baseline", {ToolEffect::ReadOnly, true, "Get a Guardian Baseline in full"}},
     {"get_guardian_policy_generation", {ToolEffect::ReadOnly, true, "Get Guardian policy generation"}},
     {"list_guardian_events", {ToolEffect::ReadOnly, true, "List Guardian events"}},
     {"get_guardian_rule_status", {ToolEffect::ReadOnly, true, "Get per-guard agent status"}},
@@ -20876,6 +20933,132 @@ McpServer::HandlerFn McpServer::build_handler(
                                              .add("total", static_cast<int64_t>(rows->size()))
                                              .str(),
                                         kObjectOutputSchema)),
+                    "application/json");
+                return;
+            }
+
+            if (tool_name == "list_guardian_baselines") {
+                if (!tier_allows(tier, "GuaranteedState", "Read")) {
+                    res.set_content(
+                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
+                        "application/json");
+                    return;
+                }
+                // Defence in depth, same posture as REST GET /guaranteed-state/baselines.
+                // Unreachable while this tool's service-scope class stays `denied`: the generic
+                // default-deny gate refuses a service-scoped token first and its
+                // `mcp.list_guardian_baselines|denied` row is the real denial record.
+                if (deny_fleet_wide_service_scoped(
+                        "guaranteed_state.baseline.read", "GuaranteedState",
+                        "fleet-wide Guaranteed State Baseline list denied to a service-scoped "
+                        "token (MCP list_guardian_baselines)",
+                        "service-scoped tokens may not read the fleet-wide Guaranteed State "
+                        "Baseline list"))
+                    return;
+                if (!perm_fn(req, res, "GuaranteedState", "Read"))
+                    return;
+                if (!guardian_api_) {
+                    res.set_content(
+                        error_response(id, kInternalError, "Guaranteed State store unavailable"),
+                        "application/json");
+                    return;
+                }
+                // A degrade of any read behind the list is an error, never a short or empty list.
+                auto list = guardian_api_->list_baselines();
+                if (!list) {
+                    res.set_content(
+                        a4_error(kInternalError, "guaranteed-state store degraded", {},
+                                /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        "application/json");
+                    return;
+                }
+                mcp_audit("success");
+                res.set_content(
+                    success_response(
+                        id, tool_result(JObj()
+                                             .raw("baselines", baseline_json_text(
+                                                                   baseline_summaries_json(
+                                                                       list->items)))
+                                             .add("total", static_cast<int64_t>(list->total))
+                                             .add("truncated", list->truncated)
+                                             .str(),
+                                        kObjectOutputSchema)),
+                    "application/json");
+                return;
+            }
+
+            if (tool_name == "get_guardian_baseline") {
+                if (!tier_allows(tier, "GuaranteedState", "Read")) {
+                    res.set_content(
+                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
+                        "application/json");
+                    return;
+                }
+                const std::string baseline_id = param_str(args, "baseline_id");
+                // A Baseline id is 12 lowercase hex characters (server-generated). Checked before
+                // anything is audited, so an attacker-shaped id never reaches an audit row.
+                const bool id_ok = baseline_id.size() == 12 &&
+                                   std::all_of(baseline_id.begin(), baseline_id.end(), [](char c) {
+                                       return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                                   });
+                // Defence in depth, same posture as REST GET
+                // /guaranteed-state/baselines/{baseline_id}. Unreachable while this tool's
+                // service-scope class stays `denied`: the generic default-deny gate refuses a
+                // service-scoped token first and its `mcp.get_guardian_baseline|denied` row is
+                // the real denial record.
+                if (deny_fleet_wide_service_scoped(
+                        "guaranteed_state.baseline.read", "GuaranteedState",
+                        "Guaranteed State Baseline read denied to a service-scoped token (MCP "
+                        "get_guardian_baseline)",
+                        "service-scoped tokens may not read Guaranteed State Baselines"))
+                    return;
+                if (!perm_fn(req, res, "GuaranteedState", "Read"))
+                    return;
+                if (!id_ok) {
+                    res.set_content(error_response(id, kInvalidParams,
+                                                   "baseline_id must be 12 lowercase hex "
+                                                   "characters"),
+                                    "application/json");
+                    return;
+                }
+                if (!guardian_api_) {
+                    res.set_content(
+                        error_response(id, kInternalError, "Guaranteed State store unavailable"),
+                        "application/json");
+                    return;
+                }
+                // Three-state read: found / genuinely absent / degraded. A degrade of any read
+                // behind the detail is an error, never not-found or a partial detail.
+                auto row = guardian_api_->get_baseline_detail(baseline_id);
+                if (!row) {
+                    res.set_content(
+                        a4_error(kInternalError, "guaranteed-state store degraded", {},
+                                /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        "application/json");
+                    return;
+                }
+                const bool found = row->has_value();
+                // Audit-on-open BEFORE the not-found answer, MCP set-and-proceed posture (never
+                // fail closed, unlike the REST twin's 503): the read is served and the payload
+                // says audit_persisted:false when the row could not be stored.
+                const bool audit_ok = yuzu::server::detail::try_persist_audit(
+                    audit_fn, req, "guaranteed_state.baseline.view",
+                    found ? "success" : "not_found", "GuaranteedState", baseline_id,
+                    "Guardian Baseline detail via MCP");
+                if (!found) {
+                    res.set_content(
+                        error_response(id, kInvalidParams,
+                                       audit_ok ? "baseline not found"
+                                                : "baseline not found (audit not persisted)"),
+                        "application/json");
+                    return;
+                }
+                auto payload = baseline_detail_json(**row);
+                if (!audit_ok)
+                    payload["audit_persisted"] = false;
+                res.set_content(
+                    success_response(
+                        id, tool_result(baseline_json_text(payload), kObjectOutputSchema)),
                     "application/json");
                 return;
             }

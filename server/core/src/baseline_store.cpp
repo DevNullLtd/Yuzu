@@ -315,20 +315,24 @@ std::optional<Baseline> BaselineStore::get_baseline_by_name(const std::string& n
 }
 
 std::vector<Baseline> BaselineStore::list_baselines() const {
-    std::vector<Baseline> out;
+    return list_baselines_checked().value_or(std::vector<Baseline>{});
+}
+
+std::expected<std::vector<Baseline>, std::string> BaselineStore::list_baselines_checked() const {
     if (!open_)
-        return out;
+        return std::unexpected("database not open");
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease)
-        return out;
+        return std::unexpected("no database connection: " + pool_.last_error());
     const std::string sql =
         std::string("SELECT ") + kBaselineCols + " FROM baseline_store.baselines ORDER BY name";
     pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
     if (res.status() != PGRES_TUPLES_OK) {
         spdlog::error("BaselineStore::list_baselines: query failed: {}",
                       PQresultErrorMessage(res.get()));
-        return out;
+        return std::unexpected("query failed: " + std::string(PQresultErrorMessage(res.get())));
     }
+    std::vector<Baseline> out;
     const int n = PQntuples(res.get());
     out.reserve(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i)
@@ -621,12 +625,16 @@ BaselineStore::set_assignment(const std::string& baseline_id_in,
 
 std::vector<BaselineGroupAssignment>
 BaselineStore::get_assignment(const std::string& baseline_id) const {
-    std::vector<BaselineGroupAssignment> out;
+    return get_assignment_checked(baseline_id).value_or(std::vector<BaselineGroupAssignment>{});
+}
+
+std::expected<std::vector<BaselineGroupAssignment>, std::string>
+BaselineStore::get_assignment_checked(const std::string& baseline_id) const {
     if (!open_)
-        return out;
+        return std::unexpected("database not open");
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease)
-        return out;
+        return std::unexpected("no database connection: " + pool_.last_error());
     // Sort include-before-exclude then by group_id for a stable UI order.
     pg::PgResult res = pg::exec_params(
         lease.get(),
@@ -634,7 +642,8 @@ BaselineStore::get_assignment(const std::string& baseline_id) const {
         "ORDER BY disposition, group_id",
         std::vector<std::string>{sanitize_pg_text(baseline_id)});
     if (res.status() != PGRES_TUPLES_OK)
-        return out;
+        return std::unexpected("query failed: " + std::string(PQresultErrorMessage(res.get())));
+    std::vector<BaselineGroupAssignment> out;
     const int n = PQntuples(res.get());
     out.reserve(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i) {
@@ -823,16 +832,21 @@ std::expected<std::size_t, std::string> BaselineStore::deployed_baseline_count_c
 }
 
 std::size_t BaselineStore::member_count(const std::string& baseline_id) const {
+    return member_count_checked(baseline_id).value_or(0);
+}
+
+std::expected<std::size_t, std::string>
+BaselineStore::member_count_checked(const std::string& baseline_id) const {
     if (!open_)
-        return 0;
+        return std::unexpected("database not open");
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease)
-        return 0;
+        return std::unexpected("no database connection: " + pool_.last_error());
     pg::PgResult res = pg::exec_params(
         lease.get(), "SELECT COUNT(*) FROM baseline_store.baseline_rules WHERE baseline_id = $1",
         std::vector<std::string>{sanitize_pg_text(baseline_id)});
     if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0)
-        return 0;
+        return std::unexpected("query failed: " + std::string(PQresultErrorMessage(res.get())));
     return static_cast<std::size_t>(to_i64(PQgetvalue(res.get(), 0, 0)));
 }
 
