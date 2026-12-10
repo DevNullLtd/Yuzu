@@ -103,6 +103,24 @@ TEST_CASE("bounded_cause names every status that is not Completed", "[bounded_os
     CHECK(bounded_cause(BoundedStatus::Abandoned) == "abandoned_call_pending");
 }
 
+TEST_CASE("carries_bounded_cause reads the provenance forward_bounded_failure writes",
+          "[bounded_os_call][agent]") {
+    using yuzu::agent::carries_bounded_cause;
+    CHECK(carries_bounded_cause("windows:volumes:deadline_exceeded"));
+    CHECK(carries_bounded_cause("windows:volumes:call_in_progress"));
+    CHECK(carries_bounded_cause("windows:volumes:abandoned_call_pending"));
+    CHECK(carries_bounded_cause(":deadline_exceeded"));
+    CHECK_FALSE(carries_bounded_cause(""));
+    CHECK_FALSE(carries_bounded_cause("deadline_exceeded")); // a bare cause, no prefix
+    CHECK_FALSE(carries_bounded_cause("wmi_deadline_exceeded"));
+    CHECK_FALSE(carries_bounded_cause("windows:volumes:deadline_exceeded:extra"));
+    CHECK_FALSE(carries_bounded_cause("windows:volumes:unread"));
+    // Every cause forward_bounded_failure can write is one it recognises.
+    for (const auto status : {BoundedStatus::TimedOut, BoundedStatus::Busy,
+                              BoundedStatus::Abandoned, BoundedStatus::Rejected})
+        CHECK(carries_bounded_cause("src:" + std::string{yuzu::agent::bounded_cause(status)}));
+}
+
 TEST_CASE("forward_bounded_failure reports CONSTRAINED and PARTIAL with prefix:cause",
           "[bounded_os_call][agent]") {
     YuzuPluginDescriptor descriptor{};

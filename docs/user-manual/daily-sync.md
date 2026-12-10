@@ -154,12 +154,18 @@ single-flight flags as the installed-software actions:
 | Section action | Plugin | Where it runs | Limit |
 |---|---|---|---|
 | `chassis`, `baseboard`, `swap`, `machine_id` | `hardware` | Worker | 60 seconds |
-| `partitions`, `topology` | `disk_actions` | Worker | 60 seconds |
-| `volumes` | `disk_actions` | Worker (Linux and macOS); not run on Windows | 60 seconds |
+| `volumes`, `partitions`, `topology` | `disk_actions` | Worker | 60 seconds |
+
+On Windows the `volumes` action makes its OS calls on a separate bounded worker in the agent core,
+under a 15-second deadline for the whole walk of the host's volumes.
 
 A section that does not answer ends the `device_ci` collection for that day: its action did not
 return within 60 seconds (`timeout`), an earlier worker of any action of that plugin is still inside
-it (`busy`), or no worker could be started (`rejected`). The agent sends no device inventory report
+it (`busy`), no worker could be started (`rejected`), or, on Windows, the volume read did not
+complete (its answer ends `windows:volumes:deadline_exceeded`, `windows:volumes:call_in_progress` or
+`windows:volumes:abandoned_call_pending`). The agent logs a warning that names the action and the
+cause (`sync: device_ci section action '<action>' did not complete (<cause>) — skipping this cycle`),
+sends no device inventory report
 and runs no later section, so the record the server holds is kept: the server replaces a device's
 stored values with whatever a report says. The scheduler leaves the last acknowledged report hash as
 it was, so the first collection after the worker returns is an ordinary one, and it sends the hash
@@ -182,8 +188,8 @@ interval later.
 
 **Reconnect wait.** The sync thread is joined when the agent reconnects, so a reconnect waits for a
 `device_ci` collection in progress. A section that does not answer ends the collection after its own
-60-second limit; when every section answers just inside its limit the wait is at most 420 seconds,
-360 seconds on Windows. These figures come on top of the installed-software collection: the
+60-second limit; when every section answers just inside its limit the wait is at most 420 seconds.
+These figures come on top of the installed-software collection: the
 `hardware` flag is shared by both sources, so one stalled `hardware` worker is waited out once per
 pass, by whichever source reaches it first. The fifteen required actions have no limit of their own.
 
@@ -663,13 +669,11 @@ sync, defeating the hash-skip protocol.
   levels means "not collected", not "the device has none". A reason of the form
   `<os>:planned` means the collector for that OS is not shipped yet; `agent:action_absent`
   means the installed plugin predates the section; `agent:plugin_not_loaded` means the
-  disk plugin is not loaded on that host; `agent:windows_volumes_unbounded` means the
-  Windows volume probe was not run, because it has no deadline and the daily sync must not
-  block on a wedged drive, so the Windows `volume` section is `unavailable` with no rows;
+  disk plugin is not loaded on that host;
   `agent:mount_points_redacted` means at least one mount point under a user profile or under
-  `/Volumes` was replaced with `[redacted]` and the rest of the row is unchanged. The Windows reason
-  is expected on every Windows host and needs no action; the operator-triggered `volumes` action
-  still works there. To see how many devices report each state, query
+  `/Volumes` was replaced with `[redacted]` and the rest of the row is unchanged. A Windows volume
+  read that does not complete is not a section state: the agent skips that day's collection and the
+  stored record stands. To see how many devices report each state, query
   `SELECT kind, level, reason, count(*) FROM device_inventory_store.device_ci_section GROUP BY kind, level, reason ORDER BY kind, count(*) DESC;`.
   A reason ending `agent_cap:<kept>/<total>`
   means the agent kept only the first `kept` of `total` rows (it caps each list to

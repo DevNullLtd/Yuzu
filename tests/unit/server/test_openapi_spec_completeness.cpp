@@ -2621,7 +2621,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"5cc8cc196545ed6b\"";
+    static const std::string kOperationIdChecksum = "\"961c36453a0f0068\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -2863,6 +2863,17 @@ TEST_CASE("openapi documents: the corrected success schemas match their handlers
          {"rule_id", "name", "yaml_source", "spec_json", "version", "enabled", "enforcement_mode",
           "severity", "os_target", "scope_expr", "created_at", "updated_at", "created_by",
           "updated_by"},
+         true,
+         "",
+         {}},
+        // baseline_summary_json (15 fields) through the list envelope; the pagination object
+        // carries `truncated` as well as total, start and page_size.
+        {"/guaranteed-state/baselines",
+         kList,
+         true,
+         {"baseline_id", "name", "description", "lifecycle", "deployed_by", "created_by",
+          "updated_by", "deployed_at", "created_at", "updated_at", "member_count", "drifted",
+          "snapshot_state", "include_group_count", "exclude_group_count"},
          true,
          "",
          {}},
@@ -4044,4 +4055,62 @@ TEST_CASE("openapi_spec_json(): the compliance schemas and the status table decl
     const auto& with_guides = yuzu::server::openapi_spec_with_guides_json();
     CHECK(with_guides.find("[\"blocked\", \"Policy evaluation refused to dispatch") !=
           std::string::npos);
+}
+
+// The Baseline detail schema is an allOf (the summary plus the detail members), so the generic
+// response-pin table cannot read its properties; pin its keys against the handler here.
+TEST_CASE("openapi documents: the Guardian Baseline detail schema names every key the handler writes",
+          "[openapi][structure][envelope][guardian_baseline]") {
+    using json = nlohmann::json;
+    const std::set<std::string> summary_keys = {
+        "baseline_id", "name", "description", "lifecycle", "deployed_by", "created_by",
+        "updated_by", "deployed_at", "created_at", "updated_at", "member_count", "drifted",
+        "snapshot_state", "include_group_count", "exclude_group_count"};
+    for (const bool with_guides : {false, true}) {
+        INFO("form: " << form_name(with_guides));
+        const json spec = json::parse(document_text(with_guides));
+        const json& get =
+            spec["paths"].at("/guaranteed-state/baselines/{baseline_id}").at("get");
+        CHECK(get.at("operationId") == "getGuaranteedStateBaselinesByBaselineId");
+        const json& schema = get.at("responses")
+                                 .at("200")
+                                 .at("content")
+                                 .at("application/json")
+                                 .at("schema");
+        CHECK(key_set(schema.at("properties")) == std::set<std::string>{"data", "meta"});
+        const json detail = resolve_ref(spec, schema.at("properties").at("data"));
+        REQUIRE(detail.contains("allOf"));
+        REQUIRE(detail["allOf"].size() == 2);
+        const json summary = resolve_ref(spec, detail["allOf"][0]);
+        CHECK(key_set(summary.at("properties")) == summary_keys);
+        const json& extra = detail["allOf"][1];
+        CHECK(key_set(extra.at("properties")) ==
+              std::set<std::string>{"members", "deployed_snapshot_members", "assignment", "census",
+                                    "census_basis", "census_member_set"});
+        const json member = extra["properties"]["members"].at("items");
+        CHECK(key_set(member.at("properties")) ==
+              std::set<std::string>{"rule_id", "name", "severity", "enforcement_mode",
+                                    "rule_resolved", "census"});
+        const json census = resolve_ref(spec, member["properties"].at("census"));
+        CHECK(key_set(census.at("properties")) ==
+              std::set<std::string>{"compliant", "drifted", "errored", "unknown", "uncertain",
+                                    "total"});
+        CHECK(key_set(extra["properties"]["assignment"].at("properties")) ==
+              std::set<std::string>{"include_groups", "exclude_groups"});
+        CHECK(extra["properties"]["census_basis"].at("enum") == json::array({"raw"}));
+        CHECK(extra["properties"]["census_member_set"].at("enum") == json::array({"live"}));
+        CHECK(summary.at("properties")["snapshot_state"].at("enum") ==
+              json::array({"ok", "none", "unreadable"}));
+        // The list route's pagination object carries the truncation flag.
+        const json& list = spec["paths"]
+                               .at("/guaranteed-state/baselines")
+                               .at("get")
+                               .at("responses")
+                               .at("200")
+                               .at("content")
+                               .at("application/json")
+                               .at("schema");
+        CHECK(key_set(list["properties"]["pagination"].at("properties")) ==
+              std::set<std::string>{"total", "start", "page_size", "truncated"});
+    }
 }

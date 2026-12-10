@@ -852,3 +852,488 @@ TEST_CASE("the unordered-agents gauge is absent until a read answers",
     CHECK(metrics.serialize().find(yuzu::server::detail::kGuardianCensusUnorderedAgentsMetric) ==
           std::string::npos);
 }
+
+// ── Baseline reads: list_baselines / get_baseline_detail ────────────────────────────────────
+
+namespace {
+
+void raw_census_state(const std::string& dsn, const std::string& agent, const std::string& rule,
+                      const std::string& state) {
+    exec_sql(dsn, std::format("INSERT INTO {}.guardian_agent_rule_status (agent_id, rule_id, state, "
+                              "updated_at) VALUES ('{}', '{}', '{}', 't')",
+                              kGsSchema, agent, rule, state));
+}
+
+std::string make_baseline(BaselineStore& store, const std::string& name,
+                          const std::vector<std::string>& members) {
+    yuzu::server::Baseline b;
+    b.name = name;
+    auto id = store.create_baseline(b);
+    REQUIRE(id.has_value());
+    REQUIRE(store.set_members(*id, members).has_value());
+    return *id;
+}
+
+} // namespace
+
+TEST_CASE("GuardianApi::list_baselines: an empty store is a successful empty list",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    auto list = api->list_baselines();
+    REQUIRE(list.has_value());
+    CHECK(list->items.empty());
+    CHECK(list->total == 0);
+    CHECK_FALSE(list->truncated);
+}
+
+TEST_CASE("GuardianApi::list_baselines: summaries carry member count, drift and assignment counts",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    // A draft, a deployed-and-unchanged baseline, and a deployed baseline whose live members
+    // changed after the deploy.
+    const auto draft = make_baseline(baseline_store, "c-draft", {"r1", "r2", "r3"});
+    make_deployed_baseline(baseline_store, "a-clean", {"r1", "r2"});
+    make_deployed_baseline(baseline_store, "b-drifted", {"r1", "r2"});
+    auto drifted_id = baseline_store.list_baselines();
+    std::string drifted_baseline_id;
+    for (const auto& b : drifted_id)
+        if (b.name == "b-drifted")
+            drifted_baseline_id = b.baseline_id;
+    REQUIRE_FALSE(drifted_baseline_id.empty());
+    REQUIRE(baseline_store.set_members(drifted_baseline_id, {"r1", "r2", "r3"}).has_value());
+    REQUIRE(baseline_store
+                .set_assignment(draft, {{"g-in", yuzu::server::kAssignInclude},
+                                        {"g-ex1", yuzu::server::kAssignExclude},
+                                        {"g-ex2", yuzu::server::kAssignExclude}})
+                .has_value());
+
+    auto list = api->list_baselines();
+    REQUIRE(list.has_value());
+    CHECK(list->total == 3);
+    CHECK_FALSE(list->truncated);
+    REQUIRE(list->items.size() == 3);
+    // ORDER BY name.
+    CHECK(list->items[0].name == "a-clean");
+    CHECK(list->items[1].name == "b-drifted");
+    CHECK(list->items[2].name == "c-draft");
+
+    CHECK(list->items[0].lifecycle == "deployed");
+    CHECK(list->items[0].member_count == 2);
+    CHECK_FALSE(list->items[0].drifted);
+
+    CHECK(list->items[1].member_count == 3);
+    CHECK(list->items[1].drifted);
+
+    CHECK(list->items[2].lifecycle == "draft");
+    CHECK(list->items[2].member_count == 3);
+    CHECK_FALSE(list->items[2].drifted);
+    CHECK(list->items[2].include_group_count == 1);
+    CHECK(list->items[2].exclude_group_count == 2);
+}
+
+TEST_CASE("GuardianApi::list_baselines: past the cap the list is cut and says so",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    const std::size_t cap = yuzu::server::kGuardianBaselineListCap;
+    auto add = [&](std::size_t i) {
+        yuzu::server::Baseline b;
+        b.name = std::format("bl-{:05}", i);
+        REQUIRE(baseline_store.create_baseline(b).has_value());
+    };
+
+    // Exactly the cap: every row is returned and nothing is truncated.
+    for (std::size_t i = 0; i < cap; ++i)
+        add(i);
+    {
+        auto list = api->list_baselines();
+        REQUIRE(list.has_value());
+        CHECK(list->total == cap);
+        CHECK_FALSE(list->truncated);
+        CHECK(list->items.size() == cap);
+        CHECK(list->items.back().name == "bl-00499");
+    }
+
+    // One past the cap: the cut drops the tail of the name order and says so.
+    add(cap);
+    auto list = api->list_baselines();
+    REQUIRE(list.has_value());
+    CHECK(list->total == cap + 1);
+    CHECK(list->truncated);
+    REQUIRE(list->items.size() == cap);
+    CHECK(list->items.front().name == "bl-00000");
+    CHECK(list->items.back().name == "bl-00499");
+    for (const auto& item : list->items)
+        CHECK(item.name != "bl-00500");
+}
+
+TEST_CASE("GuardianApi::list_baselines: a degraded read behind the list is an error, never a short list",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    make_baseline(baseline_store, "draft-one", {"r1"});
+    make_deployed_baseline(baseline_store, "deployed-one", {"r1"});
+
+    auto breaks = [&](const char* table, const char* renamed) {
+        exec_sql(bl_db.dsn(), std::format("ALTER TABLE baseline_store.{} RENAME TO {}", table, renamed));
+        auto list = api->list_baselines();
+        CHECK_FALSE(list.has_value());
+        exec_sql(bl_db.dsn(), std::format("ALTER TABLE baseline_store.{} RENAME TO {}", renamed, table));
+    };
+    SECTION("the baselines table") { breaks("baselines", "baselines_broken"); }
+    SECTION("the assignment table") { breaks("baseline_groups", "groups_broken"); }
+    SECTION("the member table (the members of a draft and of a deployed baseline)") {
+        breaks("baseline_rules", "rules_broken");
+    }
+
+    SECTION("a null baseline store") {
+        auto no_baselines = make_local_guardian_api(&store, nullptr);
+        CHECK_FALSE(no_baselines->list_baselines().has_value());
+    }
+    // Recovers once the schema is back.
+    auto ok = api->list_baselines();
+    REQUIRE(ok.has_value());
+    CHECK(ok->items.size() == 2);
+}
+
+TEST_CASE("GuardianApi::list_baselines: with only drafts a degraded member table degrades the list, "
+          "never a short list",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    // Drafts only: no row has a snapshot, so no row can be drifted, but every row (a draft
+    // included) still reads its members, so a broken member table degrades the whole list.
+    make_baseline(baseline_store, "draft-a", {"r1", "r2"});
+    make_baseline(baseline_store, "draft-b", {"r1"});
+
+    exec_sql(bl_db.dsn(), "ALTER TABLE baseline_store.baseline_rules RENAME TO rules_broken");
+    auto list = api->list_baselines();
+    CHECK_FALSE(list.has_value());
+    exec_sql(bl_db.dsn(), "ALTER TABLE baseline_store.rules_broken RENAME TO baseline_rules");
+
+    auto ok = api->list_baselines();
+    REQUIRE(ok.has_value());
+    REQUIRE(ok->items.size() == 2);
+    CHECK(ok->items[0].member_count == 2);
+    CHECK(ok->items[1].member_count == 1);
+}
+
+TEST_CASE("GuardianApi::get_baseline_detail: unknown id is a successful not-found, not an error",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    auto missing = api->get_baseline_detail("does-not-exist");
+    REQUIRE(missing.has_value());
+    CHECK_FALSE(missing->has_value());
+}
+
+TEST_CASE("GuardianApi::get_baseline_detail: members, snapshot, drift, assignment and raw census",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    REQUIRE(store.create_rule(make_rule("rule-1", "Disable SMBv1")).has_value());
+    REQUIRE(store.create_rule(make_rule("rule-2", "Lock screen")).has_value());
+    REQUIRE(store.create_rule(make_rule("rule-other", "Not in the baseline")).has_value());
+    // "rule-gone" is a member whose rule is not in the catalogue.
+    make_deployed_baseline(baseline_store, "ws", {"rule-1", "rule-2"});
+    std::string id;
+    for (const auto& b : baseline_store.list_baselines())
+        id = b.baseline_id;
+    // Edit after the deploy: add a member (drift) and set an assignment.
+    REQUIRE(baseline_store.set_members(id, {"rule-1", "rule-2", "rule-gone"}).has_value());
+    REQUIRE(baseline_store
+                .set_assignment(id, {{"g-in", yuzu::server::kAssignInclude},
+                                     {"g-ex", yuzu::server::kAssignExclude}})
+                .has_value());
+
+    raw_census_state(gs_db.dsn(), "agent-a", "rule-1", "compliant");
+    raw_census_state(gs_db.dsn(), "agent-b", "rule-1", "drifted");
+    raw_census_state(gs_db.dsn(), "agent-a", "rule-2", "errored");
+    raw_census_state(gs_db.dsn(), "agent-a", "rule-other", "compliant"); // not a member
+
+    auto got = api->get_baseline_detail(id);
+    REQUIRE(got.has_value());
+    REQUIRE(got->has_value());
+    const auto& d = **got;
+
+    CHECK(d.summary.name == "ws");
+    CHECK(d.summary.lifecycle == "deployed");
+    CHECK(d.summary.member_count == 3);
+    CHECK(d.summary.drifted);
+    CHECK(d.deployed_snapshot_members == std::vector<std::string>{"rule-1", "rule-2"});
+
+    REQUIRE(d.members.size() == 3);
+    CHECK(d.members[0].rule_id == "rule-1");
+    CHECK(d.members[0].name == "Disable SMBv1");
+    CHECK(d.members[0].severity == "high");
+    CHECK(d.members[0].enforcement_mode == "enforce");
+    CHECK(d.members[0].census.compliant == 1);
+    CHECK(d.members[0].census.drifted == 1);
+    CHECK(d.members[1].rule_id == "rule-2");
+    CHECK(d.members[1].census.errored == 1);
+    CHECK(d.members[2].rule_id == "rule-gone");
+    CHECK_FALSE(d.members[2].rule_resolved);
+    CHECK(d.members[2].name == "rule-gone");
+    CHECK(d.members[2].census.total() == 0);
+
+    CHECK(d.census.total() == 3); // rule-other is not counted
+    CHECK(d.assignment.include_groups == std::vector<std::string>{"g-in"});
+    CHECK(d.assignment.exclude_groups == std::vector<std::string>{"g-ex"});
+}
+
+TEST_CASE("GuardianApi::get_baseline_detail: an empty member rule id is listed with a zero census "
+          "and never widens the census to other rules",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    REQUIRE(store.create_rule(make_rule("rule-1", "Disable SMBv1")).has_value());
+    REQUIRE(store.create_rule(make_rule("rule-other", "Not in the baseline")).has_value());
+    const auto id = make_baseline(baseline_store, "ws", {"rule-1"});
+    // The schema allows an empty rule_id (NOT NULL only); write one raw, as a corrupt row would be.
+    exec_sql(bl_db.dsn(), std::format("INSERT INTO baseline_store.baseline_rules(baseline_id, "
+                                      "rule_id) VALUES ('{}', '')",
+                                      id));
+    raw_census_state(gs_db.dsn(), "agent-a", "rule-1", "compliant");
+    raw_census_state(gs_db.dsn(), "agent-a", "rule-other", "drifted"); // not a member
+    raw_census_state(gs_db.dsn(), "agent-b", "rule-other", "errored"); // not a member
+
+    auto got = api->get_baseline_detail(id);
+    REQUIRE(got.has_value());
+    REQUIRE(got->has_value());
+    const auto& d = **got;
+    REQUIRE(d.members.size() == 2);
+    // Sorted by rule_id, so the empty id comes first.
+    CHECK(d.members[0].rule_id.empty());
+    CHECK_FALSE(d.members[0].rule_resolved);
+    CHECK(d.members[0].census.total() == 0);
+    CHECK(d.members[1].rule_id == "rule-1");
+    CHECK(d.members[1].census.compliant == 1);
+    // Only the real member's row is summed: the empty id did not read every rule's rows.
+    CHECK(d.census.total() == 1);
+    CHECK(d.census.compliant == 1);
+    CHECK(d.census.drifted == 0);
+    CHECK(d.census.errored == 0);
+}
+
+TEST_CASE("GuardianApi::get_baseline_detail: a degraded read behind the detail is an error, never "
+          "a not-found or a partial detail",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    REQUIRE(store.create_rule(make_rule("rule-1", "Disable SMBv1")).has_value());
+    const auto id = make_baseline(baseline_store, "ws", {"rule-1"});
+    raw_census_state(gs_db.dsn(), "agent-a", "rule-1", "compliant");
+
+    auto degraded = [&](auto&& detail) {
+        REQUIRE_FALSE(detail.has_value());
+        CHECK(detail.error() == yuzu::server::GuaranteedStateReadError::kDegraded);
+    };
+    SECTION("the baseline row") {
+        exec_sql(bl_db.dsn(), "ALTER TABLE baseline_store.baselines RENAME TO baselines_broken");
+        degraded(api->get_baseline_detail(id));
+    }
+    SECTION("the member read") {
+        exec_sql(bl_db.dsn(), "ALTER TABLE baseline_store.baseline_rules RENAME TO rules_broken");
+        degraded(api->get_baseline_detail(id));
+    }
+    SECTION("the assignment read") {
+        exec_sql(bl_db.dsn(), "ALTER TABLE baseline_store.baseline_groups RENAME TO groups_broken");
+        degraded(api->get_baseline_detail(id));
+    }
+    SECTION("the rule catalogue") {
+        exec_sql(gs_db.dsn(), std::format("ALTER TABLE {}.guaranteed_state_rules RENAME TO rules_broken",
+                                          kGsSchema));
+        degraded(api->get_baseline_detail(id));
+    }
+    SECTION("the status census") {
+        exec_sql(gs_db.dsn(),
+                 std::format("ALTER TABLE {}.guardian_agent_rule_status RENAME TO status_broken",
+                             kGsSchema));
+        degraded(api->get_baseline_detail(id));
+    }
+    SECTION("a null store") {
+        degraded(make_local_guardian_api(nullptr, &baseline_store)->get_baseline_detail(id));
+        degraded(make_local_guardian_api(&store, nullptr)->get_baseline_detail(id));
+    }
+}
+
+TEST_CASE("GuardianApi baseline reads: an unreadable deployed snapshot is drifted with "
+          "snapshot_state unreadable, never a quiet in-sync empty",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    const auto bad_id = make_baseline(baseline_store, "b-unreadable", {"r1"});
+    const auto ok_id = make_baseline(baseline_store, "a-ok", {"r1"});
+    const auto draft_id = make_baseline(baseline_store, "c-draft", {"r1"});
+    auto deploy_with = [&](const std::string& id, const std::string& snapshot) {
+        auto b = *baseline_store.get_baseline(id);
+        b.deployed_snapshot = snapshot;
+        b.lifecycle = yuzu::server::kBaselineDeployed;
+        REQUIRE(baseline_store.update_baseline(b).has_value());
+    };
+    deploy_with(ok_id, "[\"r1\",\"r1\"]"); // a duplicate in the snapshot is not drift
+
+    // Empty snapshot text is unreadable too (enforcement reads it as zero guards): pin both the
+    // list and the detail path against it.
+    for (const char* bad : {"this is not json", "", "{\"a\":1}", "[\"r1\",7]"}) {
+        INFO("snapshot text: '" << bad << "'");
+        deploy_with(bad_id, bad);
+
+        auto list = api->list_baselines();
+        REQUIRE(list.has_value());
+        REQUIRE(list->items.size() == 3);
+        CHECK(list->items[0].name == "a-ok");
+        CHECK(list->items[0].snapshot_state == "ok");
+        CHECK_FALSE(list->items[0].drifted);
+        CHECK(list->items[1].name == "b-unreadable");
+        CHECK(list->items[1].snapshot_state == "unreadable");
+        CHECK(list->items[1].drifted);
+        CHECK(list->items[2].name == "c-draft");
+        CHECK(list->items[2].snapshot_state == "none");
+        CHECK_FALSE(list->items[2].drifted);
+
+        auto detail = api->get_baseline_detail(bad_id);
+        REQUIRE(detail.has_value());
+        REQUIRE(detail->has_value());
+        CHECK((*detail)->summary.snapshot_state == "unreadable");
+        CHECK((*detail)->summary.drifted);
+        CHECK((*detail)->deployed_snapshot_members.empty());
+    }
+    (void)draft_id;
+}
+
+TEST_CASE("GuardianApi::get_baseline_detail: the census is tallied per member rule, each rule "
+          "counting only its own rows",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    REQUIRE(store.create_rule(make_rule("rule-1", "One")).has_value());
+    REQUIRE(store.create_rule(make_rule("rule-2", "Two")).has_value());
+    const auto id = make_baseline(baseline_store, "ws", {"rule-1", "rule-2"});
+    for (int i = 0; i < 5; ++i)
+        raw_census_state(gs_db.dsn(), "agent-" + std::to_string(i), "rule-1", "compliant");
+    raw_census_state(gs_db.dsn(), "agent-0", "rule-2", "drifted");
+    raw_census_state(gs_db.dsn(), "agent-1", "rule-2", "something-else");
+
+    auto got = api->get_baseline_detail(id);
+    REQUIRE(got.has_value());
+    REQUIRE(got->has_value());
+    const auto& d = **got;
+    REQUIRE(d.members.size() == 2);
+    CHECK(d.members[0].census.compliant == 5);
+    CHECK(d.members[0].census.total() == 5);
+    CHECK(d.members[1].census.drifted == 1);
+    CHECK(d.members[1].census.unknown == 1);
+    CHECK(d.members[1].census.total() == 2);
+    CHECK(d.census.total() == 7);
+}
+
+TEST_CASE("GuardianApi::get_baseline_detail: an order-uncertain pair and an unrecognised state are "
+          "counted per member and summed, and uncertain stays out of the total",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    REQUIRE(store.create_rule(make_rule("rule-1", "One")).has_value());
+    REQUIRE(store.create_rule(make_rule("rule-2", "Two")).has_value());
+    const auto id = make_baseline(baseline_store, "ws", {"rule-1", "rule-2"});
+    // rule-1: one clean compliant pair and one compliant pair flagged order_uncertain.
+    raw_census_state(gs_db.dsn(), "agent-a", "rule-1", "compliant");
+    exec_sql(gs_db.dsn(), std::format("INSERT INTO {}.guardian_agent_rule_status (agent_id, "
+                                      "rule_id, state, updated_at, order_uncertain) VALUES "
+                                      "('agent-b', 'rule-1', 'compliant', 't', true)",
+                                      kGsSchema));
+    // rule-2: one pair in a state the census does not recognise.
+    raw_census_state(gs_db.dsn(), "agent-a", "rule-2", "something-else");
+
+    auto got = api->get_baseline_detail(id);
+    REQUIRE(got.has_value());
+    REQUIRE(got->has_value());
+    const auto& d = **got;
+    REQUIRE(d.members.size() == 2);
+    CHECK(d.members[0].census.compliant == 2);
+    CHECK(d.members[0].census.uncertain == 1);
+    CHECK(d.members[0].census.unknown == 0);
+    CHECK(d.members[0].census.total() == 2); // uncertain is not a bucket
+    CHECK(d.members[1].census.unknown == 1);
+    CHECK(d.members[1].census.uncertain == 0);
+    CHECK(d.members[1].census.total() == 1);
+    // The summed census carries the same values.
+    CHECK(d.census.compliant == 2);
+    CHECK(d.census.uncertain == 1);
+    CHECK(d.census.unknown == 1);
+    CHECK(d.census.total() == 3);
+}

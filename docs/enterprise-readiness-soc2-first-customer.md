@@ -1210,10 +1210,16 @@ acceptance records; WP15/S9).** What exists, for a questionnaire or an auditor's
   its gate passed, uploaded as a 90-day workflow artifact; for a release that was created, every
   attempt's files of the six release images as release assets inside `SHA256SUMS`, and the agent
   bundle's, every attempt's, with a signed checksum list per attempt once the attach job attaches
-  them (it does so before failing on a higher attempt stopped while tagging).
+  them (it does so before failing on a higher attempt stopped while tagging, or on a green bundle job
+  whose latest attempt did not end `tagged`).
   Not kept: anything from an attempt whose runner was killed (SIGKILL, a lost runner) before the
   upload, or whose report upload and its one retry both failed, which leaves no record at all; and a refusal never followed by a release, which exists only
-  as the 90-day artifact, shorter than a Type II window: export it if the period needs it.
+  as the 90-day artifact, shorter than a Type II window: export it if the period needs it. A
+  residual, tracked in #10086: an artifact listing that lags a finalized upload can
+  make the bundle's attach job read an older attempt, so the release record can name an earlier
+  attempt than the one the bundle's `:X.Y.Z` names, and the published image's gate evidence is then
+  only in the 90-day artifact (`docs/ci-architecture.md`, "Release image vulnerability gate");
+  check the published journal's digest against the tag (`docs/user-manual/release-verification.md`).
 - *Acceptances:* `.trivyignore.yaml`, `.grypeignore.yaml` (its acceptances and provider waivers) and `scripts/ci/image-vuln-gate-not-covered.txt` entries (the file holds none)
   carry an approver, a date and a pull-request reference, which the gate checks for FORMAT ONLY;
   the control is the pull-request review of changes to those files, the gate scripts and the

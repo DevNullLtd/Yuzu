@@ -5,6 +5,8 @@
 
 #include <inventory_status_row.hpp> // parse_status_row: the plugins' own status-row grammar
 
+#include <yuzu/agent/bounded_status.hpp> // carries_bounded_cause
+
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -169,14 +171,7 @@ constexpr std::string_view kLevelDenied = "permission_denied";
 constexpr std::size_t kBaseReasonMax = kMaxFieldLen - kCiAgentCapReserve;
 
 // Reasons the agent authors beyond the typed ones (the contract is in the header).
-constexpr std::string_view kReasonWindowsVolumesUnbounded = "agent:windows_volumes_unbounded";
 constexpr std::string_view kReasonMountPointsRedacted = "agent:mount_points_redacted";
-
-#ifdef _WIN32
-constexpr bool kWindowsHost = true;
-#else
-constexpr bool kWindowsHost = false;
-#endif
 
 struct SectionStatus {
     std::string level;
@@ -452,13 +447,6 @@ std::string device_ci_canonical_blob_v2(const CiRecord& rec, const CiSectionInpu
     return blob;
 }
 
-CiActionResult windows_volumes_deferred_result() {
-    CiActionResult r;
-    r.status = YUZU_RESULT_STATUS_UNAVAILABLE;
-    r.provenance = std::string(kReasonWindowsVolumesUnbounded);
-    return r;
-}
-
 namespace {
 
 constexpr std::string_view kRedactedMount = "[redacted]";
@@ -732,6 +720,14 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
                 return false;
             }
             dst = to_action_result(std::move(call.result));
+            // The read did not complete (a bounded cause in the provenance): the cycle is skipped
+            // and the stored record stands, as for a collector timeout (ADR-3008 D4).
+            if (carries_bounded_cause(dst.provenance)) {
+                spdlog::warn("sync: device_ci section action '{}' did not complete ({}) — "
+                             "skipping this cycle",
+                             action, dst.provenance);
+                return false;
+            }
             if (dst.rc != 0 || dst.truncated || dst.status == YUZU_RESULT_STATUS_UNAVAILABLE ||
                 dst.status == YUZU_RESULT_STATUS_PERMISSION_DENIED)
                 spdlog::debug("sync: device_ci section action '{}' degraded (rc={}, truncated={})",
@@ -747,16 +743,11 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
             return std::nullopt;
         inputs.disk_actions_loaded = disk_actions != nullptr;
         if (disk_actions != nullptr) {
-            // The Windows volumes leg has no deadline on its DeviceIoControl calls (see
-            // windows_volumes_deferred_result): a worker would bound the wait, not the call, so
-            // it is not run. Windows partitions runs bounded WMI queries
-            // (agents/shared/wmi_bounded.hpp) and is dispatched like every other OS.
-            bool volumes_answered = true;
-            if constexpr (kWindowsHost)
-                inputs.volumes = windows_volumes_deferred_result();
-            else
-                volumes_answered = run_section(disk_actions, "volumes", inputs.volumes);
-            if (!volumes_answered || !run_section(disk_actions, "partitions", inputs.partitions) ||
+            // Every OS dispatches the three sections alike. The Windows volumes leg reads through
+            // agent-core's bounded read_volumes, so a stalled device ends as a typed answer
+            // carrying a bounded cause, which run_section treats as not answered.
+            if (!run_section(disk_actions, "volumes", inputs.volumes) ||
+                !run_section(disk_actions, "partitions", inputs.partitions) ||
                 !run_section(disk_actions, "topology", inputs.topology))
                 return std::nullopt;
         }

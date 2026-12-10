@@ -144,6 +144,10 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"list_guardian_events", "GuaranteedState", "Read", true},
     {"get_guardian_rule_status", "GuaranteedState", "Read", true},
     {"get_guardian_device_guards", "GuaranteedState", "Read", true},
+    // Pinned against the GET /api/v1/guaranteed-state/baselines and .../baselines/{baseline_id}
+    // routes (the same global GuaranteedState:Read gate).
+    {"list_guardian_baselines", "GuaranteedState", "Read", true},
+    {"get_guardian_baseline", "GuaranteedState", "Read", true},
     // The read-only twin of raise_guardian_policy_generation, pinned against GET
     // /api/v1/guaranteed-state/policy-generation (the same GuaranteedState:Read gate).
     {"get_guardian_policy_generation", "GuaranteedState", "Read", true},
