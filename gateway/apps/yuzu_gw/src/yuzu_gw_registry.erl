@@ -1348,7 +1348,13 @@ remove_agent_monitor(AgentId, MonRef, #state{monitor_refs = Mons, agent_mons = B
 drop_agent_monitor(AgentId, #state{monitor_refs = Mons, agent_mons = ByAgent} = State) ->
     case maps:take(AgentId, ByAgent) of
         {MonRef, ByAgent2} ->
-            demonitor(MonRef, [flush]),
+            %% Without `flush': that option reads past every message queued
+            %% here to find a 'DOWN' that is almost never there, which costs
+            %% this process a reduction per queued message, for every agent
+            %% that disconnects. A 'DOWN' already queued for the dropped
+            %% monitor is harmless: its reference is in neither monitor map
+            %% any more, so handle_info/2 ignores it.
+            demonitor(MonRef),
             State#state{monitor_refs = maps:remove(MonRef, Mons), agent_mons = ByAgent2};
         error ->
             State
