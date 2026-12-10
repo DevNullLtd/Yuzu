@@ -189,7 +189,8 @@ inline constexpr std::string_view kResultsCursorParam = "cursor";
 
 /// The cursor token `fr1:<key>:<base64url(agent id)>`: the last entry served and where it resumes.
 /// `key` is that entry's match row seq plus one (0 for a device that has no match row), so it is in
-/// [0, kMaxMatchRows]; the agent id is 1 to `auth::kMaxAgentIdLength` bytes with no NUL. A token is
+/// [0, kMaxMatchRows]; the agent id is 1 to `auth::kMaxAgentIdLength` bytes of valid UTF-8 with no
+/// NUL, since it is bound as a query parameter and the database refuses any other text. A token is
 /// refused unless it is exactly what `encode_results_cursor` writes.
 inline constexpr std::string_view kResultsCursorPrefix = "fr1:";
 static_assert(FileSearchJobStore::kMaxMatchRows == 50,
@@ -215,7 +216,7 @@ decode_results_cursor(std::string_view token) {
         keyset::parse_int(rest.substr(0, colon), 0, FileSearchJobStore::kMaxMatchRows);
     auto id = keyset::b64url_decode(rest.substr(colon + 1));
     if (!key || !id || id->empty() || id->size() > auth::kMaxAgentIdLength ||
-        id->find('\0') != std::string::npos)
+        !model_detail::valid_text(*id))
         return std::nullopt;
     FileSearchJobStore::ResultsCursor c{std::move(*id), static_cast<int>(*key) - 1};
     if (encode_results_cursor(c) != token)

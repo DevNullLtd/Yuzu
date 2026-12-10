@@ -1255,6 +1255,7 @@ TEST_CASE("file search job routes: the results cursor codec round-trips and refu
           "FR1:1:YQ"s,
           "fr1:1:"s + keyset::b64url_encode(std::string(257, 'z')),
           "fr1:1:"s + keyset::b64url_encode("a\0b"s),
+          "fr1:0:_w"s, // one 0xFF byte: not valid UTF-8, and it re-encodes to itself
           "fr1:1:"s + std::string(2048, 'A')}) {
         INFO(bad.substr(0, 40));
         CHECK_FALSE(api::decode_results_cursor(bad).has_value());
@@ -1414,8 +1415,8 @@ TEST_CASE("file search job routes: results asks the resolver once and hands its 
 TEST_CASE("file search job routes: a refused results query is 400, asks no resolver and calls no port",
           "[file_search_job][routes]") {
     const std::string base = kResultsPath;
-    for (const std::string& query : {"?limit=0", "?limit=1001", "?limit=x", "?cursor=bad", "?other=1",
-                                     "?limit=1&limit=2"}) {
+    for (const std::string& query : {"?limit=0", "?limit=1001", "?limit=x", "?cursor=bad",
+                                     "?cursor=fr1:0:_w", "?other=1", "?limit=1&limit=2"}) {
         Rig rig;
         INFO(query);
         const auto res = rig.get(base + query);
