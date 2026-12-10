@@ -4875,8 +4875,8 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   not ruled on any code cap):
   (#10013 UP-5) Per-pass reserve cost: every pass reserves its containers for `min(N, 256) + 1` visits whatever the
   rotation has left, which costs most when passes are slow; the reserves could be sized from the remaining rotation.
-  (#10013 UP-6) Wake-rate multiplier: `on_fire` and the launch step of `publish_locked` call `nudge_locked()`
-  unconditionally, and each nudge on an idle sweeper starts a full rotation. Anyone with write access to a watched
+  (#10013 UP-6) Wake-rate multiplier: `on_fire` calls `nudge_locked()` unconditionally (after the fire is
+  recorded and again after its probe launch), and each nudge on an idle sweeper starts a full rotation. Anyone with write access to a watched
   key can fire it, so the rate is not gated on the actor. A hot watched key firing about 500 times a second with
   N=500 is about 250,000 visits a second (500 x 500), about 50 percent of one core at the measured p99 of 0.51 ms
   per 256 visits (250,000 / 256 x 0.51 ms, about 0.5 s of CPU per second). Both the visit rate and the CPU figure are
