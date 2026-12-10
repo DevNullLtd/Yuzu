@@ -1106,7 +1106,8 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
 /// file_reader classifies its own second read (the first read before the second, the second before the compare), and a
 /// difference is `changed`: nothing of the file is delivered. The second read is asked for one byte past the first, and
 /// is made only when both fit in `room`; when they do not, the file is `over`. `read_bytes` is every byte a chunk call
-/// delivered, a read that then failed included.
+/// delivered, a read that then failed included, plus the size asked by a chunk call that failed `changed`, `io` or
+/// `unanswered` (it may have read bytes it did not hand back).
 [[nodiscard]] inline layers::StoreFs layer_store_fs(const cd::FileLeg& leg, std::function<bool()> stop) {
     layers::StoreFs fs;
     fs.stop = stop;
@@ -1124,7 +1125,13 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
                     cd::rd::Chunk c = leg.read_chunk(file, offset, n);
                     if (c.status == cd::rd::ReadStatus::ok && !c.bytes.empty())
                         ++chunk_calls;
-                    out.read_bytes += c.bytes.size(); // counted here: a failed read hands back none of its bytes
+                    // counted here: a failed read hands back none of its bytes. A chunk call that itself failed in a
+                    // way the OS may already have read (`changed`, `io`, `unanswered`) delivers none, so it is charged
+                    // the size it asked for (ADR-3010 D10a: each byte read is charged).
+                    const bool may_have_read = c.status == cd::rd::ReadStatus::changed ||
+                                               c.status == cd::rd::ReadStatus::io ||
+                                               c.status == cd::rd::ReadStatus::unanswered;
+                    out.read_bytes += may_have_read ? (std::max)(n, c.bytes.size()) : c.bytes.size();
                     return c;
                 },
                 0, budget, leg.now, stop);

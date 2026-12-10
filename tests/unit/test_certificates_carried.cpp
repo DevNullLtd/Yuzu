@@ -2174,14 +2174,27 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
         CHECK(whole.bytes == body);
         CHECK(whole.read_bytes == 2 * body.size());
     }
-    SECTION("a read that fails after a chunk still counts the bytes that chunk read") {
+    SECTION("a read that fails after a chunk counts that chunk, and the failed chunk call is charged what it asked") {
+        // the failed call delivers no byte but may have read them (ADR-3010 D10a): it is charged its asked size
+        for (const auto status : {cd::rd::ReadStatus::io, cd::rd::ReadStatus::changed, cd::rd::ReadStatus::unanswered}) {
+            Tree tree;
+            const layers::StoreFs fs = make(tree);
+            tree.fail = [status](std::uint64_t offset, std::size_t) -> std::optional<cd::rd::ReadStatus> {
+                return offset != 0 ? std::optional{status} : std::nullopt;
+            };
+            const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes);
+            CHECK(read.state == layers::ReadState::failed); // a first read's failed chunk is a failed read
+            CHECK(read.read_bytes == 2 * cd::kFileChunkBytes);
+        }
+    }
+    SECTION("a chunk call refused before any read is not charged") {
         Tree tree;
         const layers::StoreFs fs = make(tree);
         tree.fail = [](std::uint64_t offset, std::size_t) -> std::optional<cd::rd::ReadStatus> {
-            return offset != 0 ? std::optional{cd::rd::ReadStatus::io} : std::nullopt;
+            return offset != 0 ? std::optional{cd::rd::ReadStatus::permission_denied} : std::nullopt;
         };
         const layers::ReadSmall read = fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes);
-        CHECK(read.state == layers::ReadState::failed);
+        CHECK(read.state == layers::ReadState::permission_denied);
         CHECK(read.read_bytes == cd::kFileChunkBytes);
     }
     SECTION("a file over its cap is dropped after one read: nothing is delivered, so nothing is compared") {
