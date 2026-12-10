@@ -1758,8 +1758,9 @@ files are attached first and then the job fails):
   missing bundle tag before it scans the six published images (#9806). A bundle result other than
   `success`, `failure` or `cancelled` attaches nothing. The check takes the green attempt to be the
   highest one the job downloaded; a partial listing that leaves it out (artifact listing can lag a
-  finalized upload) makes the job read an older attempt, so it can then pass while `:X.Y.Z` names the green attempt's digest, or refuse
-  with this message for a green attempt that did tag (a residual, not yet closed).
+  finalized upload) makes the job read an older attempt, so it can then pass while `:X.Y.Z` names
+  the green attempt's digest, or refuse with this message for a green attempt that did tag (a
+  residual, not yet closed).
 
 Do not attach the report by hand: a hand upload has no signed checksum list. If the bundle job never
 uploaded a report there is nothing to attach; its job log is the record. The report globs
