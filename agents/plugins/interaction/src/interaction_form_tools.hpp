@@ -229,14 +229,15 @@ enum class ToolDialog { info, ok_cancel, yes_no, entry, list };
     return type == "error" ? "critical" : type == "warning" ? "normal" : "low";
 }
 
-/// The command line of a notification: the expire time is how long it stays up, and the title and the
-/// message follow a `--` so a leading hyphen stays text.
+/// The command line of a notification: the expire time is how long it stays up (never below a millisecond:
+/// notify-send reads 0 as never expiring), and the title and the message follow a `--` so a leading hyphen
+/// stays text.
 [[nodiscard]] inline std::vector<std::string> notify_send_argv(const std::string& notify_send_path,
                                                                std::string_view title, std::string_view message,
                                                                std::string_view type,
                                                                std::chrono::milliseconds expire) {
     return {notify_send_path, "--urgency=" + std::string{notify_urgency(type)},
-            "--expire-time=" + std::to_string(expire.count()), "--", std::string{title}, std::string{message}};
+            "--expire-time=" + std::to_string((std::max)(std::chrono::milliseconds{1}, expire).count()), "--", std::string{title}, std::string{message}};
 }
 
 // ── What an ending means ─────────────────────────────────────────────────────

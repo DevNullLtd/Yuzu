@@ -196,6 +196,15 @@ TEST_CASE("form tools: notify_send_argv maps each type to its urgency and the ho
     CHECK(notify_send_argv(tool, "T", "M", "anything else", 5000ms)[1] == "--urgency=low");
 }
 
+TEST_CASE("form tools: notify_send_argv never asks for an expire time of zero, which notify-send reads as "
+          "never expiring",
+          "[interaction][form_tools]") {
+    const std::string tool = "/usr/bin/notify-send";
+    for (const auto hold : {0ms, -5ms})
+        CHECK(notify_send_argv(tool, "T", "M", "info", hold)[2] == "--expire-time=1");
+    CHECK(notify_send_argv(tool, "T", "M", "info", 1ms)[2] == "--expire-time=1");
+}
+
 TEST_CASE("form tools: capture_of and tool_run_options give a text dialog stdout alone and a button dialog "
           "its diagnostics",
           "[interaction][form_tools]") {
