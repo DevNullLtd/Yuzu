@@ -68,10 +68,6 @@ std::string name_of_uid(uid_t uid) {
     return entry.pw_name;
 }
 
-bool is_graphical(const std::string& type) {
-    return type == "x11" || type == "wayland";
-}
-
 LoginSessionsRead read_raw() {
     LoginSessionsRead out;
     char** raw = nullptr;
@@ -91,7 +87,7 @@ LoginSessionsRead read_raw() {
         got = get_text(sd_session_get_type, id, row.type);
         if (got == Got::failed)
             return out;
-        if (got == Got::vanished || !is_graphical(row.type))
+        if (got == Got::vanished || !is_graphical_type(row.type))
             continue;
         got = get_text(sd_session_get_state, id, row.state);
         if (got == Got::failed)

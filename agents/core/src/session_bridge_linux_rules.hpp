@@ -94,10 +94,6 @@ inline constexpr std::size_t kMaxSunPathBytes = 107;
     return counted ? (kCounted | n) : n;
 }
 
-[[nodiscard]] inline bool is_graphical_type(std::string_view type) noexcept {
-    return type == "x11" || type == "wayland";
-}
-
 /// The sessions a call reaches, from one logind read.
 ///
 /// A target is a logind session of class `user` AND a graphical type (`x11` or `wayland`: a user whose

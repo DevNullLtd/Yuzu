@@ -18,9 +18,15 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yuzu::agent {
+
+/// The session types a call may reach: the read keeps only these and the rules filter on them again.
+[[nodiscard]] inline bool is_graphical_type(std::string_view type) noexcept {
+    return type == "x11" || type == "wayland";
+}
 
 /// One logind session of class `user` with a graphical type, as logind states it.
 struct LoginSession {
