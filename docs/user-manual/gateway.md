@@ -2427,10 +2427,9 @@ What this warning does **not** cover:
 ### Per-endpoint circuit breakers
 
 A channel with more than one endpoint (a gateway that dials both replicas of a server pair)
-keeps one circuit breaker **per endpoint**. Before #5648 the gateway had a single breaker for the
-whole channel, so one hung replica opened it and the healthy replica went unused. This section
-describes the per-endpoint behaviour; with **one** endpoint nothing changes: the endpoint's
-breaker is the gateway's breaker, with the same states, thresholds, generations and log lines.
+keeps one circuit breaker **per endpoint**, so a hung replica opens its own breaker and the healthy
+replica keeps serving. With **one** endpoint the endpoint's breaker is the gateway's breaker, with
+the same states, thresholds, generations and log lines.
 This is a part of the work tracked by #5648 and advances it. It does not by itself lift the HA
 safe-to-scale gate, which also needs the recorded rig run described under "How it is checked".
 
@@ -2450,7 +2449,7 @@ connections to one endpoint share its breaker.
   endpoint beside a **hung** one trip: the hung one opens, and the calls that then find nothing to
   use open the dead one.
 - Answers that blame the request (INVALID_ARGUMENT, FAILED_PRECONDITION and the others the module
-  doc lists), the re-registration refusal and a local encode failure are never charged, as before.
+  doc lists), the re-registration refusal and a local encode failure are never charged.
 
 **Routing.** A call asks the client to avoid every endpoint whose breaker is not closed. There is
 no fallback to an avoided endpoint. An endpoint that is half open is probed by one call at a time
@@ -2479,7 +2478,7 @@ It reads breakers only, not connections. Its generation moves whenever the aggre
 half open from any state, so a result read before that cannot be mistaken for one of the new half
 open.
 
-**`/readyz`.** With one endpoint the `circuit_breaker` check is the breaker, as before. With
+**`/readyz`.** With one endpoint the `circuit_breaker` check is the breaker. With
 several, the gateway is ready while **at least one endpoint is usable**: its breaker is not open
 and a connection of it is up. The body adds one object per endpoint, read without a call into the
 upstream process:
@@ -2504,10 +2503,8 @@ upstream process:
 
 **Alerts.** `YuzuGatewayUpstreamCircuitOpened` is per endpoint (warning): it names the endpoint
 that cannot be reached, and with another endpoint usable it is a degraded pair, not an outage. Its
-labels are now `instance` and `endpoint` (they were `instance`): a silence, an Alertmanager route or
-an inhibit rule keyed on the old label set (`alertname` plus `instance` only still matches, but a
-matcher on a label the old alert did not carry, or an `equal` list, must be revisited) needs
-checking, and the alert now fires once per open endpoint.
+labels are `instance` and `endpoint`, and it fires once per open endpoint: routes, silences and
+inhibit rules that match on its labels should match both.
 `YuzuGatewayNoUsableUpstream` (critical) fires when no endpoint is both closed and connected for 3
 minutes: `sum by (instance) ((yuzu_gw_upstream_endpoint_state == bool 0) * on (instance, endpoint)
 yuzu_gw_upstream_endpoint_connection_up) == 0`.
@@ -2546,7 +2543,8 @@ and no alert fires for it while another endpoint serves; alert on `connection_up
 replica would be noise). A **half-open** endpoint beside a closed one is probed only by proxied
 traffic (a call, never a synthetic RPC and never the heartbeat flush or a notification worker), so
 on a quiet fleet it can stay half open: the operator sees `endpoint_state` 2 with `connection_up` 1
-and no calls reaching it, and `/readyz` counts it usable.
+and no calls reaching it. `/readyz` counts it usable, although an endpoint no call is probing
+carries no traffic (state gauge stuck at 2, `connection_up` 1).
 
 **How it is checked.** The eunit module `yuzu_gw_upstream_endpoint_tests` runs two real listeners
 behind a real channel and the real upstream process: one hung endpoint, one dead endpoint, dead
@@ -2559,10 +2557,13 @@ rig with a paused replica; it has not been run, and no figure in this section co
 (`prometheus_port`, 9568) are unauthenticated and bind **all interfaces**; nothing in the gateway
 restricts them. The `upstream_endpoints` field of the `/readyz` body and the `endpoint` metric label
 therefore name the upstream server addresses (`host:port` as configured) to anyone who can reach
-those ports; `/metrics` carried the label from the first release of this change on, so removing the
-field would not remove the exposure. If the server's address is not for the gateway's neighbours,
-restrict the two ports at the network (a firewall, a container network, or publishing them to
-loopback or the monitoring network only), as for any gateway observability port.
+those ports; `/metrics` carries the label as well, so removing the field would not remove the
+exposure. If the server's address is not for the gateway's neighbours,
+restrict the two ports at the network (a firewall, a container network, or publishing them to the
+monitoring and load-balancer networks only), as for any gateway observability port. Keep 8081
+reachable by the load balancer's health check (the two-replica HAProxy configuration,
+`deploy/docker/ha-gateway-failover/haproxy-two-replica.cfg`, checks port 8081) and 9568 reachable by
+Prometheus: restricting both to loopback alone would break both.
 
 **Not covered, known.**
 
@@ -2589,8 +2590,8 @@ loopback or the monitoring network only), as for any gateway observability port.
   connection's limit; a `too_many_streams` refusal counts against no breaker, so it is invisible to
   the breaker but shows as `yuzu_gw_upstream_rpc_errors_total{code="too_many_streams"}`.
 - Hot code upgrade (`code_change`) builds the endpoint breakers from the channel's current
-  configuration: endpoint 1 keeps the breaker the process had, the others start closed. (The gateway
-  ships no relup; a restart is the supported way to take a new build.)
+  configuration: endpoint 1 keeps the breaker the process had, the others start closed. Hot code
+  upgrade is not supported.
 - A result that names no endpoint, and an exception out of the client, are charged to endpoint 1
   and to every endpoint the call was allowed to use respectively; a pick that waited for a
   connection with nothing avoided can name endpoint 1 for a connection that was lost in that
@@ -4823,8 +4824,8 @@ What it does not tell apart, and does not do:
   service rate is below the rate work arrives, which is the thing measured. The latency histogram in
   the table says which it was.
 - It is one figure for the gateway, not one per upstream endpoint. With several servers behind a
-  channel it does not say which server is slow; per-endpoint state is not exported yet (#5648,
-  #5655).
+  channel it does not say which server is slow; per-endpoint breaker state is exported, see
+  [Per-endpoint circuit breakers](#per-endpoint-circuit-breakers).
 - It does not change what the gateway does. The breaker still counts only failed calls, so a
   server that answers every call in 3 to 5 s never opens it; this is how that case is seen. What
   the gateway should do about it is open (#5681).

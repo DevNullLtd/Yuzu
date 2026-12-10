@@ -654,7 +654,10 @@ never_retry_set_is_lexical() ->
     ?assertEqual(2, Count("#{probe => false, failover => none")),
     ?assertEqual(1, Count("#{plan => Plan, failover => none}")),
     ?assertEqual(0, Count("'NotifyStreamStatus', Notification, notify_stream, #{}, Timeout,\n"
-                          "                           #{probe => true")).
+                          "                           #{probe => true"),
+    %% No worker is given a failover together with its plan or its mode.
+    ?assertEqual(0, Count("#{plan => Plan, failover => {until")),
+    ?assertEqual(0, Count("probe => false, failover => {until")).
 
 endpoint_count_is_capped() ->
     Max = yuzu_grpc_client_config:max_endpoints(),
