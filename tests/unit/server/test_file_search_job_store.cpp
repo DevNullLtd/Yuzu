@@ -876,7 +876,7 @@ TEST_CASE("FileSearchJobStore: count_active counts the canary and running jobs o
     CHECK(query_errors() == 1.0);
 }
 
-TEST_CASE("FileSearchJobStore: the unscoped job read and count_active report a lease timeout as a "
+TEST_CASE("FileSearchJobStore: the job reads and count_active report a lease timeout as a "
           "fault, each counted once",
           "[pg][store][file_search_job]") {
     JobPg fx;
@@ -899,6 +899,37 @@ TEST_CASE("FileSearchJobStore: the unscoped job read and count_active report a l
     CHECK(timeouts() == 1.0);
     CHECK_FALSE(fx.store().count_active().has_value());
     CHECK(timeouts() == 2.0);
+    // The two reads of the routes have a bounded acquire of their own. The approval id is not empty:
+    // an empty one answers before it asks for a lease.
+    CHECK_FALSE(fx.store().get_job_by_approval("ticket-1", "alice").has_value());
+    CHECK(timeouts() == 3.0);
+    CHECK_FALSE(fx.store().get_job_view("j1").has_value());
+    CHECK(timeouts() == 4.0);
+}
+
+TEST_CASE("FileSearchJobStore: the approval and view reads report a query the database cannot answer "
+          "as a fault, each counted once",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const auto query_errors = [&] {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                     {{"reason", "query_error"}})
+            .value();
+    };
+    create(fx, "j1", numbered("a", 3));
+
+    fx.exec("ALTER TABLE file_search_job_store.jobs RENAME TO jobs_moved");
+    CHECK_FALSE(fx.store().get_job_view("j1").has_value());
+    CHECK(query_errors() == 1.0);
+    CHECK_FALSE(fx.store().get_job_by_approval("ticket-1", "alice").has_value());
+    CHECK(query_errors() == 2.0);
+    fx.exec("ALTER TABLE file_search_job_store.jobs_moved RENAME TO jobs");
+    CHECK(fx.store().get_job_view("j1").has_value());
+    CHECK(fx.store().get_job_by_approval("ticket-1", "alice").has_value());
+    CHECK(query_errors() == 2.0);
 }
 
 TEST_CASE("FileSearchJobStore: the ready read is served by the pending index with no sort",
@@ -1363,4 +1394,163 @@ TEST_CASE("FileSearchJobStore: a finished job holds no admission capacity",
     for (const auto& agent : next)
         REQUIRE(claim(fx, "j2", agent, 0, "y-" + agent).has_value());
     CHECK(fx.store().count_in_flight() == 100);
+}
+
+TEST_CASE("FileSearchJobStore get_job_by_approval is owner-scoped and an empty id matches nothing",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const auto read_degrades = [&] {
+        double n = 0;
+        for (const char* reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
+            n += metrics
+                     .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                              {{"reason", reason}})
+                     .value();
+        return n;
+    };
+    auto approved = make_job("j1", "alice");
+    approved.status = "running";
+    approved.approval_id = "ticket-1";
+    REQUIRE(fx.store().create_job(approved, {"a"}, {}) == CreateResult::created);
+    // A job an administrator ran on that role stores no approval id.
+    auto plain = make_job("p1", "alice");
+    plain.status = "running";
+    REQUIRE(fx.store().create_job(plain, {"b"}, {}) == CreateResult::created);
+
+    const auto mine = fx.store().get_job_by_approval("ticket-1", "alice");
+    REQUIRE(mine.has_value());
+    REQUIRE(mine->has_value());
+    CHECK((*mine)->job_id == "j1");
+
+    const auto other = fx.store().get_job_by_approval("ticket-1", "bob");
+    REQUIRE(other.has_value());
+    CHECK_FALSE(other->has_value()); // another creator's job reads as absent
+    const auto unknown = fx.store().get_job_by_approval("ticket-2", "alice");
+    REQUIRE(unknown.has_value());
+    CHECK_FALSE(unknown->has_value());
+
+    // The empty id would match every plain job of the creator: it answers empty and asks nothing.
+    const auto none = fx.store().get_job_by_approval("", "alice");
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+    CHECK(read_degrades() == 0.0); // a miss is never a degrade
+}
+
+TEST_CASE("FileSearchJobStore get_job_view reads the job and its six device counts together",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const auto agents = numbered("a", 6);
+    create(fx, "j1", agents);
+    const auto view = [&](const std::string& id) {
+        const auto v = fx.store().get_job_view(id);
+        REQUIRE(v.has_value());
+        REQUIRE(v->has_value());
+        return **v;
+    };
+    const auto sum = [](const FileSearchJobStore::DeviceCounts& d) {
+        return d.pending + d.in_flight + d.done + d.capped + d.unknown + d.failed;
+    };
+
+    const auto fresh = view("j1");
+    CHECK(fresh.job.job_id == "j1");
+    CHECK(fresh.job.status == "canary");
+    CHECK(fresh.devices.pending == 6);
+    CHECK(sum(fresh.devices) == 6);
+
+    // Five claims: one device stays pending, five are in flight.
+    for (std::size_t i = 0; i < 5; ++i)
+        REQUIRE(claim(fx, "j1", agents[i], 0, "x-" + agents[i]).has_value());
+    const auto claimed = view("j1");
+    CHECK(claimed.job.status == "canary");
+    CHECK(claimed.devices.pending == 1);
+    CHECK(claimed.devices.in_flight == 5);
+
+    // Four answers settle four of the six states; the fifth device stays in flight.
+    const auto settle_as = [&](std::size_t i, const std::string& state,
+                               const std::vector<std::string>& rows = {}) {
+        const auto& a = agents[i];
+        return fx.store().record_answer("j1", a, "x-" + a, answer(state), rows, 2000);
+    };
+    CHECK(settle_as(0, "done").applied);
+    CHECK(settle_as(1, "unknown").applied);
+    CHECK(settle_as(2, "failed").applied);
+    std::vector<std::string> too_many;
+    for (int i = 0; i <= FileSearchJobStore::kMaxMatchRows; ++i)
+        too_many.push_back("match|row" + std::to_string(i));
+    const auto capped = settle_as(3, "done", too_many);
+    REQUIRE(capped.applied);
+    REQUIRE(capped.state == "capped");
+
+    const auto settled = view("j1");
+    CHECK(settled.devices.pending == 1);
+    CHECK(settled.devices.in_flight == 1);
+    CHECK(settled.devices.done == 1);
+    CHECK(settled.devices.capped == 1);
+    CHECK(settled.devices.unknown == 1);
+    CHECK(settled.devices.failed == 1);
+    CHECK(sum(settled.devices) == 6);
+
+    // finish_job moves the job and its devices in one transaction, and the one statement sees
+    // either both before it or both after it: an ended status with nothing pending or in flight.
+    REQUIRE(fx.store().finish_job("j1", "canary", "cancelled", "r", 9000));
+    const auto ended = view("j1");
+    CHECK(ended.job.status == "cancelled");
+    CHECK(ended.job.completed_at_ms == 9000);
+    CHECK(ended.devices.pending == 0);
+    CHECK(ended.devices.in_flight == 0);
+    CHECK(ended.devices.unknown == 3); // the answered one and the two the end swept
+    CHECK(ended.devices.done == 1);
+    CHECK(ended.devices.capped == 1);
+    CHECK(ended.devices.failed == 1);
+    CHECK(sum(ended.devices) == 6);
+}
+
+TEST_CASE("FileSearchJobStore get_job_view: a job with no device rows reads all zero and an unknown id "
+          "reads no job",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    create(fx, "j1", {"a"});
+    REQUIRE(fx.store().finish_job("j1", "canary", "cancelled", "r", 5000));
+    fx.exec("DELETE FROM file_search_job_store.job_device WHERE job_id = 'j1'");
+
+    const auto empty = fx.store().get_job_view("j1");
+    REQUIRE(empty.has_value());
+    REQUIRE(empty->has_value());
+    const auto& d = (*empty)->devices;
+    CHECK(d.pending == 0);
+    CHECK(d.in_flight == 0);
+    CHECK(d.done == 0);
+    CHECK(d.capped == 0);
+    CHECK(d.unknown == 0);
+    CHECK(d.failed == 0);
+
+    const auto missing = fx.store().get_job_view("nope");
+    REQUIRE(missing.has_value());
+    CHECK_FALSE(missing->has_value());
+}
+
+TEST_CASE("FileSearchJobStore: the approval and view reads of a closed store fail and count "
+          "store_not_open",
+          "[pg][store][file_search_job]") {
+    PgPool pool{{.conninfo = "host=127.0.0.1 port=1 dbname=nowhere connect_timeout=1", .size = 1}};
+    FileSearchJobStore store{pool};
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    const auto not_open = [&] {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                     {{"reason", "store_not_open"}})
+            .value();
+    };
+    CHECK_FALSE(store.get_job_by_approval("ticket-1", "alice").has_value());
+    CHECK(not_open() == 1.0);
+    CHECK_FALSE(store.get_job_view("j").has_value());
+    CHECK(not_open() == 2.0);
+    // The empty id asks nothing, so a closed store has nothing to count for it.
+    const auto none = store.get_job_by_approval("", "alice");
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+    CHECK(not_open() == 2.0);
 }

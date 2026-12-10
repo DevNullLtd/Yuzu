@@ -1,0 +1,145 @@
+#pragma once
+
+/// @file file_search_job_routes.hpp
+/// The REST surface of the file search job runner (file_search_job_runner.hpp), on /api/v1:
+///
+///   POST /api/v1/file-search/jobs               create: an administrator's own job, or the
+///                                               approval mint and spend of a creator who is not
+///                                               an administrator
+///   GET  /api/v1/file-search/jobs/{id}          status: the job's state and its device counts
+///   POST /api/v1/file-search/jobs/{id}/cancel   cancel: stop new claims
+///
+/// WHERE THE AUTHORITY IS. The routes decide none of it. `FileSearchJobRunner` owns the
+/// administrator-or-ticket rule, the Forensics:Read entitlement, the confirmation rule, the audit
+/// rows of create and cancel, and who may read or cancel a job; a route asks the runner and maps
+/// its token to a status (`file_search_job_api.hpp`, the refusal table). A route never asks a role,
+/// never builds a `DispatchCaller` and never intersects visibility: WHO IS REACHED is decided at
+/// dispatch (`dispatch_confined_arms.hpp`), on the creator's stored identity, by the tick.
+///
+/// THE GATE, on all three routes, in this order: authenticate; a service-scoped token is refused;
+/// an engine principal is refused; `Execution:Execute` (a GLOBAL grant); the same principal on a
+/// second resolution; and, on a POST, the same-site write gate.
+///
+/// SEAMS. Every call the handlers make that reaches a store goes through `Ports`, a set of
+/// `std::function`s, so a unit test drives the whole sequence over fakes. `make_ports` is the ONE
+/// production binding, and the only place that mints (`submit_typed`) or spends (`consume_ticket`)
+/// an approval. A port left empty makes its route answer 503: a wiring slip fails closed.
+///
+/// THE APPROVAL FLOW. The first request of a creator who is not an administrator names no
+/// `approval_id`. The route asks the runner; when the runner answers `creator_not_administrator`
+/// the route mints an approval for the request's subject (the string `precheck` returns, the one
+/// `create` spells) and answers 202 `pending_approval`; a different person approves it. The second
+/// request names the `approval_id`: the route checks the request in full, spends the ticket in
+/// the same request that creates the job, and `create` proves the spend from the approval store
+/// and answers one uniform `approval_refused` for every ticket it will not use. Nothing is spent
+/// for a request the runner would refuse for a reason of its own. The route writes an `attempted`
+/// row before the mint and before the spend, and a row that does not persist mints and spends
+/// nothing and answers `audit_unavailable` (ADR-0033 section 9).
+
+#include "approval_manager.hpp"
+#include "audit_store.hpp"
+#include "audited_write.hpp"
+#include "file_search_job_runner.hpp"
+#include "file_search_job_store.hpp"
+
+#include <yuzu/metrics.hpp>
+#include <yuzu/server/auth.hpp>
+
+#include <httplib.h>
+
+#include <expected>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace yuzu::server {
+class HttpRouteSink;
+}
+
+namespace yuzu::server::file_search_job_routes {
+
+/// The calls the handlers make. `std::function`s, so a test supplies fakes; `make_ports` binds each
+/// to exactly one production call.
+struct Ports {
+    /// `FileSearchJobRunner::precheck`: the approval subject of a request, or the token `create`
+    /// would refuse with. Stores nothing, writes no row.
+    std::function<std::expected<std::string, std::string>(
+        const FileSearchJobRunner::JobSpec& spec, const std::vector<std::string>& agent_ids,
+        bool confirm, const std::string& creator)>
+        precheck;
+    /// `FileSearchJobRunner::create`: the job id, or a refusal token.
+    std::function<std::expected<std::string, std::string>(
+        const FileSearchJobRunner::JobSpec& spec, const std::vector<std::string>& agent_ids,
+        bool confirm, const std::string& creator, const std::string& approval_id,
+        const FileSearchJobRunner::Origin& origin)>
+        create;
+    /// `FileSearchJobRunner::cancel`.
+    std::function<std::expected<FileSearchJobRunner::CancelResult, std::string>(
+        const std::string& job_id, const std::string& actor, const FileSearchJobRunner::Origin& origin)>
+        cancel;
+    /// `FileSearchJobRunner::view`.
+    std::function<std::expected<FileSearchJobStore::JobView, std::string>(const std::string& job_id,
+                                                                        const std::string& actor)>
+        view;
+    /// `FileSearchJobStore::get_job_by_approval`: the job `creator` already made from the ticket.
+    std::function<std::expected<std::optional<FileSearchJobStore::JobRow>, std::string>(
+        const std::string& approval_id, const std::string& creator)>
+        find_started;
+    /// The one-time spend of a ticket of this surface, by `consumed_by`, with the request-match
+    /// precondition. The origin is part of the binding.
+    std::function<std::expected<void, ConsumeError>(const std::string& approval_id,
+                                                    const std::string& consumed_by,
+                                                    const ConsumePrecondition& precondition)>
+        spend;
+    /// The unexpired pending approvals `submitted_by` holds: a fault is not a zero.
+    std::function<std::expected<int, StoreReadError>(const std::string& submitted_by)>
+        pending_count_for;
+    /// Mints an approval for `subject` on behalf of `submitted_by`, unbound, of this surface.
+    std::function<std::expected<std::string, SubmitError>(const std::string& submitted_by,
+                                                          const std::string& subject)>
+        mint;
+};
+
+/// The ONE production binding of `Ports`. A null pointer leaves the ports that need it empty.
+[[nodiscard]] Ports make_ports(FileSearchJobRunner* runner, FileSearchJobStore* store,
+                               ApprovalManager* approvals);
+
+struct Deps {
+    using AuthFn =
+        std::function<std::optional<auth::Session>(const httplib::Request&, httplib::Response&)>;
+    using PermFn = std::function<bool(const httplib::Request&, httplib::Response&,
+                                      const std::string& securable, const std::string& operation)>;
+    using AuditFn = std::function<bool(const httplib::Request&, const std::string& action,
+                                       const std::string& result, const std::string& target_type,
+                                       const std::string& target_id, const std::string& detail)>;
+    /// `AuthRoutes::audit_as_session_fn()`: the row names the `session` it is given and never
+    /// resolves the request again, which can name a different actor. A handler binds it to the
+    /// session it gated and writes every row of the route through that binding.
+    using AuditAsSessionFn = std::function<bool(
+        const httplib::Request&, const auth::Session& session, const std::string& principal_role,
+        const std::string& action, const std::string& result, const std::string& target_type,
+        const std::string& target_id, const std::string& detail)>;
+    /// `AuthRoutes::audit_event_for_session_fn()`: the audit event a session-bound row would carry
+    /// (role, class, source address, user agent, session correlator), which is where a job's
+    /// `Origin` is copied from, so the runner's rows and the route's rows name one actor one way.
+    using EventForSessionFn = std::function<AuditEvent(
+        const httplib::Request&, const auth::Session&, const std::string& principal_role,
+        const std::string& action, const std::string& result, const std::string& target_type,
+        const std::string& target_id)>;
+
+    AuthFn auth_fn;
+    PermFn perm_fn;
+    AuditAsSessionFn audit_as_session; ///< the route's own rows; unset = unwired, the routes answer 503
+    EventForSessionFn event_for_session;
+    WriteGate write_gate;
+    /// Told the securable a service-scoped refusal is counted under (path_class `rest`).
+    std::function<void(const std::string&)> service_scope_denied_fn;
+    yuzu::MetricsRegistry* metrics = nullptr;
+    Ports ports;
+};
+
+/// Registers the three routes.
+void register_file_search_job_routes(HttpRouteSink& sink, Deps deps);
+
+} // namespace yuzu::server::file_search_job_routes

@@ -62,7 +62,7 @@
 /// cap. Chunked request bodies are legal HTTP, and this repo does not
 /// control every client that will ever talk to these routes, so the bit
 /// DEFAULTS OFF and is opted into per class, not per table. It is ON for
-/// eight classes: `/mcp/` (that surface's own protocol/client contract already requires
+/// nine classes: `/mcp/` (that surface's own protocol/client contract already requires
 /// `Content-Length` on every framed body - see `web_utils.hpp:577`'s
 /// `mcp_body_unmeasurable` rationale - so refusing an unmeasurable MCP body
 /// costs a conforming client nothing), `upload_session`, `upload_commit` (a carve-out of
@@ -73,7 +73,9 @@
 /// (`POST /api/v1/commands`, a new route whose MCP twin `execute_instruction` already requires a
 /// measurable body, so a REST caller is held to the same contract) and `removals_epoch_bump`
 /// (`POST /api/v1/inventory/removals/epoch-bump`, a tiny destructive-to-consumers admin action whose
-/// gates run in the handler, after httplib has buffered the body). Every other
+/// gates run in the handler, after httplib has buffered the body) and `file_search_jobs` (the file
+/// search job routes, whose create body names up to 10000 device ids and whose gates run in the
+/// handler, after httplib has buffered the body). Every other
 /// class below — public REST (bundles), SCIM, certificate import (REST + dashboard), the
 /// plugin trust bundle, product-pack/workflow authoring, and the OTA upload — keeps it
 /// OFF and falls back to httplib's 100 MiB backstop for a body it cannot
@@ -84,10 +86,10 @@
 /// KNOWN LIMITATION, recorded deliberately, not implied away: because of the
 /// default above, a chunked or Content-Length-less body is NOT refused BEFORE
 /// BEING READ on any class that keeps `requires_measurable` off (all but the
-/// eight listed above); this table's pre-routing chokepoint
+/// nine listed above); this table's pre-routing chokepoint
 /// admits it, up to httplib's own 100 MiB backstop, without checking this
 /// table's cap at all. A comment or doc that says chunked bodies are
-/// "refused" without naming all eight classes that require a measurable body is wrong.
+/// "refused" without naming all nine classes that require a measurable body is wrong.
 /// This is a recorded adjudication, not an oversight — see the paragraph
 /// above for why — kept in sync with `docs/user-manual/rest-api.md` "Pre-Auth
 /// Request Body Caps".
@@ -705,6 +707,15 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // cap on this route while the twin refuses it. ANY method: the segment-boundary match keeps a
     // future sibling under this prefix capped too (rule 4 in the routed-concern row).
     {kBodyCapAnyMethod, "/api/v1/commands", 4u * 1024 * 1024, true, "commands", 30'000},
+    // /api/v1/file-search/jobs -- POST create, GET status and POST cancel (file_search_job_routes.cpp).
+    // The create body names up to 10000 device ids (file_search_job_api.hpp pins the worst case under
+    // this 4 MiB with a static_assert) and an approval id. The value budget is the ids plus the other
+    // keys, with room. requires_measurable = true: a chunked or length-less POST is refused at this
+    // pre-routing cap rather than buffered ahead of the handler's own gates, as on the `commands`
+    // row; the cancel POST carries no body but must still say so with Content-Length. ANY method:
+    // matching is on the path, and the segment-boundary match covers `/jobs/{id}` and `/jobs/{id}/cancel`.
+    {kBodyCapAnyMethod, "/api/v1/file-search/jobs", 4u * 1024 * 1024, true, "file_search_jobs",
+     12'000},
     // /api/v1/result-sets -- POST create (and its sub-routes): `device_ids` admits up to 100000
     // members (`kMaxMembersPerSet`), so the catch-all's 100000-value budget would refuse a legitimate
     // maximal body; the same 200000 as the MCP twin `create_result_set`. The cap stays the catch-all's

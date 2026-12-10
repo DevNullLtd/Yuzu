@@ -234,7 +234,7 @@ std::vector<std::string> validate_definition_yaml(const std::string& yaml_source
             }
         }
         // Same contract, second rule on the id (#2442): the store refuses the
-        // reserved namespaces (`mcp.`, `guardian.`) on Save, so validate must refuse it here.
+        // reserved namespaces (`mcp.`, `guardian.`, `file_search_job.`) on Save, so validate must refuse it here.
         // Both sides call the ONE predicate rather than copying it — the
         // charset gate above was copied, and copying is how this contract broke
         // on #2010 and again when the reservation first landed.

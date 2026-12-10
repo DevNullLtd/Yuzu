@@ -14,6 +14,7 @@
  *  - spark_type_metric_tag composes "yuzu.spark_<type>_<metric>".
  */
 #include "spark_fleet_tags.hpp"
+#include "spark_file_verify_fleet_tags.hpp" // #7658: the File verification set
 
 #include "guardian_unsupported_heartbeat.hpp" // agent emitter for the F7 unsupported gauge
 #include "spark_heartbeat.hpp"  // agent emitter — bind its ACTUAL emitted keys to the reader
@@ -21,8 +22,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -117,6 +123,11 @@ TEST_CASE("agent emit keys bind exactly to the server tag constants", "[spark][f
     for (const char* mech : detail::kSparkMechTokens)
         for (const char* metric : detail::kSparkMetricTokens)
             reader_keys.insert(detail::spark_type_metric_tag(mech, metric));
+    // #7658: the closed File verification set is ALSO a set of keys the reader recognises (through
+    // the count table, not the per-{mechanism,metric} family), so an emitted key of that set must
+    // not read as unrecognised here.
+    for (const auto& row : detail::kSparkFileVerifyRows)
+        reader_keys.insert(row.tag);
 
     // Emit with EVERY counter non-zero for all three mechanisms, so every key the
     // agent can produce is exercised. THAT IS THE WHOLE POINT OF THIS CASE, and it is
@@ -143,6 +154,15 @@ TEST_CASE("agent emit keys bind exactly to the server tag constants", "[spark][f
         ms.slow_op_total = 7;
         by_type[t] = ms;
     }
+    // #7658: an ENGAGED File verification set with every row non-zero, so every key of the closed
+    // set is exercised by this bind as well (an unset optional is "not measured", emits nothing).
+    by_type[SparkType::File].file_verify = yuzu::agent::SparkFileVerifyStats{
+        .verify_launched_total = 1,
+        .verify_unverifiable_total = 2,
+        .verify_refused_total = 3,
+        .verify_launch_failed_total = 4,
+        .path_lost_stuck_total = 5,
+        .verify_starved_total = 6};
     std::map<std::string, std::string> tags;
     emit_spark_heartbeat_tags(tags, /*running=*/true, ss, by_type);
 
@@ -159,6 +179,9 @@ TEST_CASE("agent emit keys bind exactly to the server tag constants", "[spark][f
     CHECK(tags.count(detail::kSparkTagConsumerErrors) == 1);
     CHECK(tags.count(detail::kSparkTagArmRaceUnwatchFailures) == 1);
     CHECK(tags.count(detail::spark_type_metric_tag("registry", "quarantined")) == 1);
+    // #7658: all six File verification keys are emitted, every one is a row of the server table.
+    for (const auto& row : detail::kSparkFileVerifyRows)
+        CHECK(tags.count(row.tag) == 1);
 }
 
 // F7 (#2298 rung 2) WRITER<->READER BIND for the unsupported gauge - a SEPARATE case
@@ -338,5 +361,385 @@ TEST_CASE("parse_spark_disabled is STRICT — a garbage discriminator pages on n
                                 "1.0", "00", "disabled"}) {
         INFO("value: '" << garbage << "'");
         CHECK(parse_spark_disabled(garbage) == SparkDisabledState::Unknown);
+    }
+}
+
+// ── #7658: the File verification closed set ─────────────────────────────────────────────────────
+// WRITER<->READER BIND for the six-tag set: the agent's REAL emitter, the server's table, and the
+// value domains each side promises the other. A rename or a reorder on either side is a red test
+// here, not a silently dead gauge.
+
+namespace {
+using yuzu::agent::SparkFileVerifyStats;
+
+std::map<std::string, std::string> emit_file_verify(const std::optional<SparkFileVerifyStats>& fv,
+                                                    bool inert = false) {
+    std::map<SparkType, yuzu::agent::SparkMechanismStats> by_type;
+    by_type[SparkType::File].file_verify = fv;
+    by_type[SparkType::File].inert = inert;
+    std::map<std::string, std::string> tags;
+    yuzu::agent::emit_spark_heartbeat_tags(tags, /*running=*/true, yuzu::agent::SparkEngineStats{},
+                                           by_type);
+    return tags;
+}
+
+/// A tag map whose Nth assignment throws, to exercise the emitter's write ordering.
+struct ThrowingTags {
+    std::map<std::string, std::string> m;
+    int writes_before_throw;
+    struct Slot {
+        ThrowingTags* owner;
+        std::string key;
+        Slot& operator=(std::string v) {
+            if (owner->writes_before_throw-- <= 0)
+                throw std::runtime_error("injected tag-map failure");
+            owner->m[key] = std::move(v);
+            return *this;
+        }
+    };
+    Slot operator[](const std::string& k) { return Slot{this, k}; }
+    Slot operator[](const char* k) { return Slot{this, k}; }
+};
+} // namespace
+
+TEST_CASE("file verify: the agent's tag constants equal the server table, in wire order",
+          "[spark][fleet][file_verify]") {
+    namespace ya = yuzu::agent;
+    CHECK(std::string_view(ya::kSparkFileVerifyLaunchedTag) ==
+          detail::kSparkFileVerifyRows[0].tag);
+    CHECK(std::string_view(ya::kSparkFileVerifyUnverifiableTag) ==
+          detail::kSparkFileVerifyRows[1].tag);
+    CHECK(std::string_view(ya::kSparkFileVerifyRefusedTag) == detail::kSparkFileVerifyRows[2].tag);
+    CHECK(std::string_view(ya::kSparkFileVerifyLaunchFailedTag) ==
+          detail::kSparkFileVerifyRows[3].tag);
+    CHECK(std::string_view(ya::kSparkFilePathLostStuckTag) ==
+          detail::kSparkFileVerifyRows[4].tag);
+    CHECK(std::string_view(ya::kSparkFileVerifyStarvedTag) ==
+          detail::kSparkFileVerifyRows[5].tag);
+    // The presence row is row 0 and the agent's wire ceiling is the server's implausibility bound.
+    CHECK(detail::kSparkFileVerifyPresenceIndex == 0);
+    CHECK(ya::kSparkVerifyWireCeiling == detail::kMaxPlausibleSparkCount);
+    // The agent struct has exactly the six table rows' worth of values.
+    static_assert(sizeof(SparkFileVerifyStats) ==
+                      detail::kNSparkFileVerifyRows * sizeof(std::uint64_t),
+                  "the agent's File verification struct and the server table are one closed set");
+}
+
+TEST_CASE("file verify: an unengaged mechanism emits NOTHING, an engaged one emits all six incl. 0",
+          "[spark][fleet][file_verify]") {
+    SECTION("nullopt: not measured, no key") {
+        const auto tags = emit_file_verify(std::nullopt);
+        for (const auto& row : detail::kSparkFileVerifyRows)
+            CHECK(tags.count(row.tag) == 0);
+    }
+    SECTION("engaged at all zeros: six keys, the witness is 0") {
+        const auto tags = emit_file_verify(SparkFileVerifyStats{});
+        for (const auto& row : detail::kSparkFileVerifyRows)
+            CHECK(tags.at(row.tag) == "0");
+    }
+    SECTION("not gated on inert") {
+        const auto tags = emit_file_verify(SparkFileVerifyStats{}, /*inert=*/true);
+        for (const auto& row : detail::kSparkFileVerifyRows)
+            CHECK(tags.count(row.tag) == 1);
+    }
+    SECTION("a mechanism that is not File never emits the set") {
+        std::map<SparkType, yuzu::agent::SparkMechanismStats> by_type;
+        by_type[SparkType::Registry].quarantined_total = 1;
+        std::map<std::string, std::string> tags;
+        yuzu::agent::emit_spark_heartbeat_tags(tags, true, yuzu::agent::SparkEngineStats{},
+                                               by_type);
+        for (const auto& row : detail::kSparkFileVerifyRows)
+            CHECK(tags.count(row.tag) == 0);
+    }
+}
+
+TEST_CASE("file verify: the witness is exactly 0 or 1, counts saturate at the ceiling",
+          "[spark][fleet][file_verify]") {
+    SparkFileVerifyStats st;
+    st.verify_launched_total = 1;
+    CHECK(emit_file_verify(st).at(yuzu::agent::kSparkFileVerifyLaunchedTag) == "1");
+    st.verify_launched_total = 123456;
+    CHECK(emit_file_verify(st).at(yuzu::agent::kSparkFileVerifyLaunchedTag) == "1");
+    st.verify_launched_total = ~0ULL;
+    CHECK(emit_file_verify(st).at(yuzu::agent::kSparkFileVerifyLaunchedTag) == "1");
+
+    st = SparkFileVerifyStats{.verify_unverifiable_total = 1'000'000'000ULL,
+                              .verify_refused_total = 1'000'000'001ULL,
+                              .verify_launch_failed_total = ~0ULL,
+                              .path_lost_stuck_total = 999'999'999ULL,
+                              .verify_starved_total = 7};
+    const auto tags = emit_file_verify(st);
+    CHECK(tags.at(yuzu::agent::kSparkFileVerifyUnverifiableTag) == "1000000000");
+    CHECK(tags.at(yuzu::agent::kSparkFileVerifyRefusedTag) == "1000000000");
+    CHECK(tags.at(yuzu::agent::kSparkFileVerifyLaunchFailedTag) == "1000000000");
+    CHECK(tags.at(yuzu::agent::kSparkFilePathLostStuckTag) == "999999999");
+    CHECK(tags.at(yuzu::agent::kSparkFileVerifyStarvedTag) == "7");
+    // Every value the agent can emit is one the server accepts as a valid reading.
+    for (const auto& [k, v] : tags) {
+        if (k == yuzu::agent::kSparkFileVerifyLaunchedTag)
+            CHECK(detail::classify_spark_witness(v) != detail::SparkCountVerdict::kRejected);
+        else if (k.starts_with("yuzu.spark_file_"))
+            CHECK(detail::classify_spark_count(v).verdict != detail::SparkCountVerdict::kRejected);
+    }
+}
+
+TEST_CASE("file verify: each field feeds ITS OWN row (distinct values, none saturated)",
+          "[spark][fleet][file_verify]") {
+    // Distinct sub-ceiling values, so a swap of two rows cannot pass. Table order is the struct
+    // field order: launched (witness, 1), unverifiable, refused, launch_failed, path_lost_stuck,
+    // starved.
+    const auto tags = emit_file_verify(SparkFileVerifyStats{.verify_launched_total = 9,
+                                                            .verify_unverifiable_total = 11,
+                                                            .verify_refused_total = 22,
+                                                            .verify_launch_failed_total = 33,
+                                                            .path_lost_stuck_total = 44,
+                                                            .verify_starved_total = 55});
+    const char* expect[] = {"1", "11", "22", "33", "44", "55"};
+    for (std::size_t i = 0; i < detail::kNSparkFileVerifyRows; ++i) {
+        INFO("row " << i << " " << detail::kSparkFileVerifyRows[i].tag);
+        CHECK(tags.at(detail::kSparkFileVerifyRows[i].tag) == expect[i]);
+    }
+}
+
+TEST_CASE("file verify: a set that fails inside the REAL composer is contained, legacy tags stay",
+          "[spark][fleet][file_verify]") {
+    // The composer-level wrapper, not the helper alone: a tag map that throws ONLY on the six
+    // closed-set keys must not stop emit_spark_heartbeat_tags, and the legacy per-mechanism keys
+    // written before the set must survive.
+    struct FileSetFailTags {
+        std::map<std::string, std::string> m;
+        struct Slot {
+            FileSetFailTags* owner;
+            std::string key;
+            Slot& operator=(std::string v) {
+                for (const auto& row : detail::kSparkFileVerifyRows)
+                    if (key == row.tag)
+                        throw std::runtime_error("injected closed-set failure");
+                owner->m[key] = std::move(v);
+                return *this;
+            }
+        };
+        Slot operator[](const std::string& k) { return Slot{this, k}; }
+        Slot operator[](const char* k) { return Slot{this, k}; }
+    };
+    std::map<SparkType, yuzu::agent::SparkMechanismStats> by_type;
+    by_type[SparkType::File].slow_op_total = 4;
+    by_type[SparkType::File].file_verify = SparkFileVerifyStats{.verify_launched_total = 1};
+    FileSetFailTags tags;
+    CHECK_NOTHROW(yuzu::agent::emit_spark_heartbeat_tags(tags, /*running=*/true,
+                                                         yuzu::agent::SparkEngineStats{}, by_type));
+    CHECK(tags.m.count("yuzu.spark_file_slow_op") == 1);
+    for (const auto& row : detail::kSparkFileVerifyRows)
+        CHECK(tags.m.count(row.tag) == 0);
+}
+
+TEST_CASE("count set: the publisher never shows _reporting without that os's counts",
+          "[spark][fleet][file_verify]") {
+    // The registry locks per operation, so a scrape (or a throw) can land between any two
+    // operations. Inject a throw at EVERY operation and check the state it leaves.
+    using Bucket = detail::SparkCountOsBucket<detail::kNSparkFileVerifyRows>;
+    struct FakeMetrics {
+        std::map<std::string, std::map<std::string, double>> fam; // gauge -> os -> value
+        int ops_before_throw;
+        struct Gauge {
+            FakeMetrics* owner;
+            std::string name;
+            std::string os;
+            void set(double v) {
+                if (owner->ops_before_throw-- <= 0)
+                    throw std::runtime_error("injected publish failure");
+                owner->fam[name][os] = v;
+            }
+        };
+        void clear_gauge_family(const std::string& name) {
+            if (ops_before_throw-- <= 0)
+                throw std::runtime_error("injected publish failure");
+            fam[name].clear();
+        }
+        Gauge gauge(const std::string& name,
+                    const std::vector<std::pair<std::string, std::string>>& labels) {
+            return Gauge{this, name, labels.at(0).second};
+        }
+    };
+    std::map<std::string, Bucket> by_os;
+    by_os["windows"].reporting = 3;
+    by_os["windows"].rejected = 1;
+    by_os["windows"].counts = {1, 2, 0, 0, 1, 0};
+    by_os["linux"].reporting = 2;
+    by_os["other"].reporting = 0; // seen, nobody measured: meta gauges only
+    by_os["other"].rejected = 4;
+
+    for (int budget = 0; budget < 64; ++budget) {
+        FakeMetrics m{{}, budget};
+        // Seed the previous sweep's state, so a clear that never ran would show as stale series.
+        for (const auto& r : detail::kSparkFileVerifyRows)
+            m.fam[r.gauge]["windows"] = 99;
+        m.fam[detail::kSparkFileVerifyReportingGauge]["windows"] = 99;
+        bool threw = false;
+        try {
+            detail::publish_spark_count_set(m, detail::kSparkFileVerifyRows,
+                                            detail::kSparkFileVerifyReportingGauge,
+                                            detail::kSparkFileVerifyTagRejectedGauge, by_os);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        INFO("operations allowed before the throw: " << budget);
+        // THE invariant: an os with _reporting above 0 has every count series.
+        for (const auto& [os, rep] : m.fam[detail::kSparkFileVerifyReportingGauge]) {
+            if (rep > 0)
+                for (const auto& r : detail::kSparkFileVerifyRows)
+                    CHECK(m.fam[r.gauge].count(os) == 1);
+        }
+        if (!threw) {
+            CHECK(m.fam[detail::kSparkFileVerifyReportingGauge].at("windows") == 3);
+            CHECK(m.fam[detail::kSparkFileVerifyReportingGauge].at("other") == 0);
+            CHECK(m.fam[detail::kSparkFileVerifyTagRejectedGauge].at("other") == 4);
+            CHECK(m.fam[detail::kSparkFileVerifyRows[1].gauge].at("windows") == 2);
+            // Not measured: no count series for an os with reporting 0.
+            for (const auto& r : detail::kSparkFileVerifyRows)
+                CHECK(m.fam[r.gauge].count("other") == 0);
+        }
+    }
+}
+
+TEST_CASE("file verify: the presence row is written LAST, so a failed write never leaves it alone",
+          "[spark][fleet][file_verify]") {
+    const std::optional<SparkFileVerifyStats> fv = SparkFileVerifyStats{.verify_launched_total = 1};
+    // A throw at every possible write position: the presence row is present only if all six wrote.
+    for (int ok_writes = 0; ok_writes <= 6; ++ok_writes) {
+        ThrowingTags tags{{}, ok_writes};
+        bool threw = false;
+        try {
+            yuzu::agent::emit_spark_file_verify_tags(tags, fv);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        INFO("writes allowed before the throw: " << ok_writes);
+        CHECK(threw == (ok_writes < 6));
+        const bool presence = tags.m.count(yuzu::agent::kSparkFileVerifyLaunchedTag) == 1;
+        CHECK(presence == (ok_writes == 6));
+        CHECK(tags.m.size() == static_cast<std::size_t>((std::min)(ok_writes, 6)));
+    }
+}
+
+TEST_CASE("file verify: a failing set is contained and cannot skip a set emitted after it",
+          "[spark][fleet][file_verify]") {
+    bool second_ran = false;
+    yuzu::agent::spark_emit_set_contained([] { throw std::runtime_error("first set failed"); });
+    yuzu::agent::spark_emit_set_contained([&] { second_ran = true; });
+    CHECK(second_ran);
+    static_assert(noexcept(yuzu::agent::spark_emit_set_contained([] {})),
+                  "containment must not let an exception escape the heartbeat composer");
+}
+
+TEST_CASE("file verify: table names, HELP wording and ASCII", "[spark][fleet][file_verify]") {
+    std::set<std::string> gauges;
+    for (const auto& row : detail::kSparkFileVerifyRows) {
+        const std::string tag = row.tag;
+        REQUIRE(tag.starts_with("yuzu."));
+        // The mechanical name rule: gauge == yuzu_fleet_agents_ + the tag minus "yuzu.".
+        CHECK(std::string(row.gauge) == "yuzu_fleet_agents_" + tag.substr(5));
+        CHECK(gauges.insert(row.gauge).second);
+        const std::string help = row.help;
+        CHECK(help.starts_with("Agents that "));
+        CHECK(help.find("yuzu_fleet_agents_spark_file_verify_reporting") != std::string::npos);
+        CHECK(help.find(tag) != std::string::npos);
+        for (unsigned char c : help)
+            CHECK(c < 0x80);
+    }
+    for (const char* meta : {detail::kSparkFileVerifyReportingGauge,
+                             detail::kSparkFileVerifyTagRejectedGauge})
+        CHECK(gauges.insert(meta).second);
+    CHECK(std::string(detail::kSparkFileVerifyReportingHelp).starts_with("Agents of that os"));
+    CHECK(std::string(detail::kSparkFileVerifyTagRejectedHelp).starts_with("Agents of that os"));
+    for (unsigned char c : std::string(detail::kSparkFileVerifyReportingHelp) +
+                               detail::kSparkFileVerifyTagRejectedHelp)
+        CHECK(c < 0x80);
+}
+
+TEST_CASE("count set: the witness validator accepts exactly the tokens 0 and 1",
+          "[spark][fleet][file_verify]") {
+    using V = detail::SparkCountVerdict;
+    CHECK(detail::classify_spark_witness("0") == V::kNotCounted);
+    CHECK(detail::classify_spark_witness("1") == V::kCounted);
+    for (const char* bad : {"", "2", "10", "01", "00", "+1", "-1", "0x1", " 1", "1 ", "true", "1e0",
+                            "1000000000", "1.0"})
+        CHECK(detail::classify_spark_witness(bad) == V::kRejected);
+    CHECK(detail::classify_spark_witness(std::string_view("1\0", 2)) == V::kRejected);
+}
+
+TEST_CASE("count set: a count row is strict, rejected and never clamped",
+          "[spark][fleet][file_verify]") {
+    using V = detail::SparkCountVerdict;
+    CHECK(detail::classify_spark_count("0").verdict == V::kNotCounted);
+    CHECK(detail::classify_spark_count("007").verdict == V::kCounted);
+    CHECK(detail::classify_spark_count("1000000000").verdict == V::kCounted);
+    for (const char* bad : {"", "+1", "-1", "1e3", "0x10", " 1", "1 ", "1000000001", "12345678901",
+                            "NaN", "inf"})
+        CHECK(detail::classify_spark_count(bad).verdict == V::kRejected);
+}
+
+TEST_CASE("count set: tally measured and rejected rules", "[spark][fleet][file_verify]") {
+    constexpr std::size_t N = detail::kNSparkFileVerifyRows;
+    std::array<std::string, N> keys;
+    for (std::size_t i = 0; i < N; ++i)
+        keys[i] = detail::kSparkFileVerifyRows[i].tag;
+    const auto read = [&](const std::map<std::string, std::string>& tags) {
+        detail::SparkCountSetTally t;
+        std::array<bool, N> counted{};
+        detail::tally_spark_count_rows(tags, keys, detail::kSparkFileVerifyPresenceIndex, t,
+                                       counted);
+        return std::pair{t, counted};
+    };
+    std::map<std::string, std::string> full;
+    for (std::size_t i = 0; i < N; ++i)
+        full[keys[i]] = "0";
+
+    SECTION("an absent set is not measured and not rejected") {
+        const auto [t, c] = read({});
+        CHECK_FALSE(t.measured(N));
+        CHECK_FALSE(t.rejected(N));
+    }
+    SECTION("a complete clean set is measured, not rejected, and counts only values above 0") {
+        auto tags = full;
+        tags[keys[0]] = "1";
+        tags[keys[3]] = "2";
+        const auto [t, c] = read(tags);
+        CHECK(t.measured(N));
+        CHECK_FALSE(t.rejected(N));
+        CHECK(c[0]);
+        CHECK_FALSE(c[1]);
+        CHECK(c[3]);
+    }
+    SECTION("the presence row missing: partial, rejected, in no count") {
+        auto tags = full;
+        tags.erase(keys[0]);
+        const auto [t, c] = read(tags);
+        CHECK_FALSE(t.measured(N));
+        CHECK(t.rejected(N));
+    }
+    SECTION("a sibling missing: partial, rejected") {
+        auto tags = full;
+        tags.erase(keys[4]);
+        const auto [t, c] = read(tags);
+        CHECK_FALSE(t.measured(N));
+        CHECK(t.rejected(N));
+    }
+    SECTION("the witness out of contract ('2'): not measured, rejected") {
+        auto tags = full;
+        tags[keys[0]] = "2";
+        const auto [t, c] = read(tags);
+        CHECK_FALSE(t.measured(N));
+        CHECK(t.rejected(N));
+    }
+    SECTION("a sibling value refused: measured AND rejected, the refused row is not counted") {
+        auto tags = full;
+        tags[keys[2]] = "1000000001";
+        tags[keys[5]] = "3";
+        const auto [t, c] = read(tags);
+        CHECK(t.measured(N));
+        CHECK(t.rejected(N));
+        CHECK_FALSE(c[2]);
+        CHECK(c[5]);
     }
 }

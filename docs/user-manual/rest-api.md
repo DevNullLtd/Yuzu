@@ -120,6 +120,7 @@ A separate, narrower shape applies to ordinary mutation routes that audit a chan
   - [File Retrieval](#file-retrieval)
   - [Uploads](#uploads)
   - [Guaranteed State](#guaranteed-state)
+  - [File Search Jobs](#file-search-jobs)
 - [Legacy API Endpoints](#legacy-api-endpoints)
   - [Commands](#commands)
   - [Agents](#agents)
@@ -321,7 +322,7 @@ Every request is checked against a per-route body-size cap **before authenticati
 | Status | Meaning |
 |---|---|
 | `413` | The body's **declared `Content-Length`** exceeds the resolved cap for this route's class. |
-| `411` | The body cannot be **measured** in advance **by framing** — chunked `Transfer-Encoding`, or a POST/PUT/PATCH with no `Content-Length` at all — and this route's class refuses that. **Eight classes refuse an unmeasurable body today: `/mcp/`, `upload_session` (`PUT /api/v1/uploads/{id}/chunk` and its sibling agent-facing upload routes), `upload_commit` (`POST /api/v1/uploads/{id}/commit`), `hardware`, `dex_score_policy`, `dex_score_policy_form`, `commands` and `removals_epoch_bump`** — every other class below falls through and is admitted up to httplib's own 100 MiB backstop, because chunked request bodies are legal HTTP and this repo does not control every client population talking to public REST/SCIM/upload routes. This is a deliberate per-class opt-in (`requires_measurable`), not a blanket rule. `upload_session` opts in for the same reason `/mcp/` does: its session gate lives in the route HANDLER, after httplib would otherwise buffer the body, so the pre-routing bound is what actually stops an unauthenticated caller forcing a ~100 MiB buffer per connection — the agent uploader always sends an identity-encoded body with a `Content-Length` (the protocol's `Content-Range` header requires knowing it), so this costs a conforming client nothing. A non-`identity` `Content-Encoding` is judged separately — see `415` below, not this row. |
+| `411` | The body cannot be **measured** in advance **by framing** — chunked `Transfer-Encoding`, or a POST/PUT/PATCH with no `Content-Length` at all — and this route's class refuses that. **Nine classes refuse an unmeasurable body today: `/mcp/`, `upload_session` (`PUT /api/v1/uploads/{id}/chunk` and its sibling agent-facing upload routes), `upload_commit` (`POST /api/v1/uploads/{id}/commit`), `hardware`, `dex_score_policy`, `dex_score_policy_form`, `commands`, `removals_epoch_bump` and `file_search_jobs`** — every other class below falls through and is admitted up to httplib's own 100 MiB backstop, because chunked request bodies are legal HTTP and this repo does not control every client population talking to public REST/SCIM/upload routes. This is a deliberate per-class opt-in (`requires_measurable`), not a blanket rule. `upload_session` opts in for the same reason `/mcp/` does: its session gate lives in the route HANDLER, after httplib would otherwise buffer the body, so the pre-routing bound is what actually stops an unauthenticated caller forcing a ~100 MiB buffer per connection — the agent uploader always sends an identity-encoded body with a `Content-Length` (the protocol's `Content-Range` header requires knowing it), so this costs a conforming client nothing. A non-`identity` `Content-Encoding` is judged separately — see `415` below, not this row. |
 | `415` | The request carries a `Content-Encoding` header set to anything other than `identity` (case-insensitive). Refused **unconditionally, on every route class, regardless of `requires_measurable`** — unlike the framing rule above, this does not depend on a per-class opt-in. Why: this build compiles `CPPHTTPLIB_BROTLI_SUPPORT`, httplib decompresses transparently and enforces only its 100 MiB global limit against the **decompressed** size, so `Content-Length` on a compressed body measures the wrong thing and a sub-cap compressed body can expand to ~100 MiB before anything downstream sees it. No Yuzu route accepts a compressed request body today, so this costs a conforming client nothing — send the body identity-encoded by **omitting `Content-Encoding` entirely**. An explicit `Content-Encoding: identity` is admitted by this gate and, on cpp-httplib 0.59, passed through unchanged by httplib's body reader (through 0.37.1 httplib answered it with a bare `415` of its own). Omitting the header remains the plainest way to send an identity-encoded body. |
 
 All three responses use the standard [A4 error envelope](#json-envelope) with a `remediation` hint (no `permission` field — the request is rejected before any principal is resolved) — **except the `scim` class**, which publishes SCIM's own RFC 7644 §3.12 error shape (`schemas`/`status`/`detail`) on `application/scim+json` instead of the generic envelope (`scim::error()`, `scim_json.hpp:192`; wired into all three status codes above in `server.cpp`'s pre-routing handler). This gate is separate from, and runs *before*, any route-local body check a handler may also carry (e.g. the SCIM/response-template 64 KiB checks below) — those still exist for defense-in-depth if a future edit widens this table's entry, but on the current table this pre-routing gate rejects first. **This is not purely a timing change for every affected class.** For most (response templates, CA import), an earlier rejection at the same byte count is the entire effect. SCIM is **no longer** an exception to that either (fixed as part of this change, D7): the pre-routing rejection's SCIM shape matches the wording of the handler's own (now-superseded, and unreachable — the pre-routing cap and the handler check the identical 64 KiB threshold, so the pre-routing gate always wins first) `413` check exactly, and extends the same shape to the `411`/`415` cases the handler-level check never covered.
@@ -332,7 +333,7 @@ All three responses use the standard [A4 error envelope](#json-envelope) with a 
 
 ### Post-Read Backstop (#2407)
 
-The pre-routing gate above is what stops an oversized body from being buffered at all — but it can only act on a **declared** size. Its structural limit, recorded in `body_cap_policy.hpp`'s KNOWN LIMITATION paragraph: on the 35 of 43 classes (distinct `path_class` labels, the catch-all `default` included) below that don't set `requires_measurable`, a genuine chunked (or otherwise undeclared) body is not size-checked by the pre-routing gate at all — it is admitted, up to httplib's own 100 MiB backstop, without that table's cap being consulted.
+The pre-routing gate above is what stops an oversized body from being buffered at all — but it can only act on a **declared** size. Its structural limit, recorded in `body_cap_policy.hpp`'s KNOWN LIMITATION paragraph: on the 35 of 44 classes (distinct `path_class` labels, the catch-all `default` included) below that don't set `requires_measurable`, a genuine chunked (or otherwise undeclared) body is not size-checked by the pre-routing gate at all — it is admitted, up to httplib's own 100 MiB backstop, without that table's cap being consulted.
 
 A second stage, installed by `server.cpp` through `PostReadStageRegistry` and run by the route sink (`HttplibRouteSink` wraps every handler it registers on the web server), closes that gap from the other side. It runs **after** httplib's `read_content` has consumed the body off the socket into `req.body`, and after the route has matched, but **before the route's own handler runs**. It is deliberately not `Server::set_pre_request_handler`: from cpp-httplib v0.47.0 that handler runs *before* the body is read, where `req.body` is empty and a size check on it can never fire. At that point the body's actual size is known, so this stage resolves the SAME `kBodyCapTable`/`resolve_body_cap` the pre-routing gate uses (no forked table) and, if the now-fully-read body is over the class's cap, refuses with the same `413` A4/SCIM envelope shape and the same 1-in-100 per-reason log throttle as the pre-routing gate (tagged `[#2407 post-read]` in the journal rather than `[#2407]`). The rejection reason is a new value, `over_cap_post_read`, on `yuzu_body_cap_rejected_total{path_class,reason}` — pre-seeded at 0 for every class, unconditionally, unlike `unmeasurable`; see `docs/user-manual/metrics.md`'s `yuzu_body_cap_rejected_total` row for the full description.
 
@@ -353,7 +354,7 @@ Derived directly from `server/core/src/body_cap_policy.hpp`'s `kBodyCapTable` (l
 
 | Method | Path prefix | Cap | `path_class` | Notes |
 |---|---|---|---|---|
-| any | `/mcp/` | 4 MiB | `mcp` | One of eight classes with `requires_measurable=true` — see the 411 row above. |
+| any | `/mcp/` | 4 MiB | `mcp` | One of nine classes with `requires_measurable=true` — see the 411 row above. |
 | POST | `/api/v1/bundles` | 70 MiB | `bundles` | Sized to the live-query bundle route's own computed 64 MiB parameter-byte floor plus JSON overhead headroom. |
 | any | `/api/v1/uploads` | 8 MiB | `upload_session` | The second `requires_measurable=true` class. Exact mirror of the PR1.6a chunked-receive protocol's own `kDefaultChunkMaxBytes` (`upload_grant_parsers.hpp`), bound to it by a `static_assert` in `file_retrieval_routes.cpp` so the two cannot drift. Any method — the session-open POST, chunk PUT, status GET and cancel DELETE share this class (the commit POST is carved out into `upload_commit`, below); only the chunk PUT carries a large body, but scoping to PUT alone would silently drop the sibling verbs to the 4 MiB catch-all. |
 | POST | `/api/v1/uploads/` | 4 KiB | `upload_commit` | The seventh `requires_measurable=true` class: the upload commit (`POST /api/v1/uploads/{id}/commit`), whose body is `{"sha256": "<hex>"}`. Its own class because the `/api/v1/uploads` row admits 8 MiB of chunk bytes for any method and matches by prefix, so the commit's JSON body would otherwise be parsed under that cap with no value budget; at 4 KiB the tree is about 100 KB. The chunk `PUT` and the session open keep the 8 MiB row. Like that row it sets `requires_measurable=true`, so a chunked or undeclared commit body is refused `411` before it is buffered. |
@@ -399,12 +400,13 @@ Derived directly from `server/core/src/body_cap_policy.hpp`'s `kBodyCapTable` (l
 | any | `/api/v1/inventory/software/collection-settings` | 16 KiB | `software_collection_settings` | The per-group collection settings routes. The only body-bearing route is `PUT .../{group_id}`: one small JSON object (an interval, a window, a zone name, six boolean switches, a priority and a version). The GET siblings share the prefix. |
 | any | `/api/v1/inventory/software/lifecycle/rules` | 4 MiB | `software_lifecycle_rules` | The lifecycle rule import. `POST` carries the raw `csv` or `cle` file, which the parser refuses over 4 MiB, so the cap mirrors that bound exactly (a `static_assert` pins the pair). Its own row because a csv body is not JSON: the JSON value budget is off here, and the `cle` parser applies its own depth and value budgets. `GET` and `DELETE` share the path and carry no body. |
 | any | `/api/v1/inventory/removals/epoch-bump` | 1 KiB | `removals_epoch_bump` | The removals feed epoch bump. The body is `{"acknowledge_consumers_rebaseline": true}`, under 64 bytes; 1 KiB mirrors the handler's own `device_removals_epoch_bump::kBodyMaxBytes` exactly (a `static_assert` pins the pair). The eighth `requires_measurable=true` class: a chunked or length-less POST is refused here with `411` before the handler's own gates run. A specific prefix on purpose: the bodyless `GET /api/v1/inventory/removals` feed read stays on the catch-all. |
+| any | `/api/v1/file-search/jobs` | 4 MiB | `file_search_jobs` | The ninth `requires_measurable=true` class: the file search job routes (see [File Search Jobs](#file-search-jobs)). The create body names at most 10,000 device ids of at most 256 bytes, which is under 2.6 MiB with the other fields (a `static_assert` in `file_search_job_api.hpp` pins the worst case under this cap); the value budget is 12,000. Any method, so `GET /api/v1/file-search/jobs/{id}` and `POST .../{id}/cancel` share the class: a chunked or length-less `POST` is refused `411` before the handler's own gates run. |
 | any (catch-all) | *(empty prefix: matches everything not listed above)* | 4 MiB | `default` | Applies to ordinary JSON/form mutation routes not called out individually. Reviewed defaults (no table row of their own): the instruction authoring twins under `/api/v1/instructions` and `/api/v1/instruction-sets`, including `POST /api/v1/instructions/import`, which is therefore 4 MiB where the legacy `POST /api/instructions/import` is 16 MiB (`instruction_import`). |
 
 † = a reasoned margin over a real, cited handler-level check — the pre-routing gate sees the RAW body while the handler checks a DECODED/PARSED value (form-decoded, JSON-unescaped, or multipart-extracted), so the two numbers are never expected to match exactly. Reasoned headroom, not a measured worst case; getting the margin wrong rejects legitimate traffic (the `echo_dashboard_sql`/`echo_result_set_sql` history above is a shipped example).
 ‡ = a generous, explicit, judgment-call bound because no aggregate size contract exists for that class yet, reasoned against that class's OWN realistic scale rather than copy-pasted from a sibling — **not** a fixed multiple below httplib's 100 MiB backstop: it ranges from ~12.5× for the 8 MiB `nvd_match` entry (just over one order of magnitude) down to 6.25× for the five 16 MiB entries (under one order of magnitude) — none of the ‡ entries reach two orders of magnitude. Do not read either footnote as license to invent a number for a different route — see the header block of `body_cap_policy.hpp`.
 
-Counting by table **ROW** (one `BodyCapEntry` struct in `kBodyCapTable` = one row): **8 rows carry †** (`plugin_config`, `ca_import_chain_dashboard`, `plugin_trust_bundle`, `echo_dashboard_sql`, `echo_result_set_sql`, and all three `instruction_yaml` rows) and **6 rows carry ‡** (`nvd_match`, both `guardian_rule_authoring` rows, `workflow_yaml`, `product_pack_yaml`, `instruction_import`) — **14 rows total**, out of **47 rows** in the table overall (A2 added `rbac_role_assignment`, A1 `rbac_enforcement`, the policy-generation raise `guardian_policy_generation`, #5342 `users`, and then `crypto`, `config`, `dex_score_policy`, `dex_score_policy_form`, `commands`, `crypto_revocation_sources`, `software_curation`, `software_alias_pack`, `software_collection_settings`, `software_lifecycle_rules` and `removals_epoch_bump`, all unmarked — an exact reasoned-from-real-shape bound, not a measured mirror or a judgment call against an arbitrary-content class). Counting by **CLASS** (`path_class`; several classes span multiple rows) that collapses to **6 † classes and 5 ‡ classes — 11 classes total**, out of **43 classes** overall (the catch-all `default` included). Every other row/class mirrors a cited, decoded-equals-raw byte count exactly (this now includes `upload_session`, added alongside `plugin_config` in this table — an exact protocol-constant mirror, not a reasoned margin, so it carries neither footnote). A third, unmarked category is `ota_upload`, pinned at httplib's own 100 MiB backstop as an explicit, reviewed decision rather than squeezed or given a judgment-call number — it is not "reasoned" in the † /‡ sense, since an installer's size is not boundable here. `json_to_csv_export` left this category: it is capped at 16 MiB and 1,000,000 JSON values (#2146).
+Counting by table **ROW** (one `BodyCapEntry` struct in `kBodyCapTable` = one row): **8 rows carry †** (`plugin_config`, `ca_import_chain_dashboard`, `plugin_trust_bundle`, `echo_dashboard_sql`, `echo_result_set_sql`, and all three `instruction_yaml` rows) and **6 rows carry ‡** (`nvd_match`, both `guardian_rule_authoring` rows, `workflow_yaml`, `product_pack_yaml`, `instruction_import`) — **14 rows total**, out of **48 rows** in the table overall (A2 added `rbac_role_assignment`, A1 `rbac_enforcement`, the policy-generation raise `guardian_policy_generation`, #5342 `users`, and then `crypto`, `config`, `dex_score_policy`, `dex_score_policy_form`, `commands`, `crypto_revocation_sources`, `software_curation`, `software_alias_pack`, `software_collection_settings`, `software_lifecycle_rules`, `removals_epoch_bump` and `file_search_jobs`, all unmarked — an exact reasoned-from-real-shape bound, not a measured mirror or a judgment call against an arbitrary-content class). Counting by **CLASS** (`path_class`; several classes span multiple rows) that collapses to **6 † classes and 5 ‡ classes — 11 classes total**, out of **44 classes** overall (the catch-all `default` included). Every other row/class mirrors a cited, decoded-equals-raw byte count exactly (this now includes `upload_session`, added alongside `plugin_config` in this table — an exact protocol-constant mirror, not a reasoned margin, so it carries neither footnote). A third, unmarked category is `ota_upload`, pinned at httplib's own 100 MiB backstop as an explicit, reviewed decision rather than squeezed or given a judgment-call number — it is not "reasoned" in the † /‡ sense, since an installer's size is not boundable here. `json_to_csv_export` left this category: it is capped at 16 MiB and 1,000,000 JSON values (#2146).
 
 ### JSON value budget (#2146)
 
@@ -13062,6 +13064,42 @@ Raise the server's Guardian policy generation to a chosen value. This is the sup
 - **Metrics:** `yuzu_server_guardian_policy_generation_raise_total{transport="rest",result}` with `result` one of `applied`, `unchanged`, `refused` (a rejected body or target, or an empty rule set sent without `acknowledge_empty_rule_set`, `400`), `failed` (a store fault, an unreadable count or an unwritable `attempted` row, `503`). On MCP, `refused` is counted for the empty-rule-set refusal as well as on REST; a bad argument type is rejected by the MCP input-schema check before the handler runs and is not counted. A caller turned away by a gate is not counted. See [Metrics](metrics.md).
 - **MCP twin:** `raise_guardian_policy_generation`, same arguments (including the optional `acknowledge_empty_rule_set`) and the same result fields; supervised tier with an approval ticket and the same administrator check (there is no MFA on MCP; the protection is the approval ticket plus the administrator check). The read-only counterpart is `GET /api/v1/guaranteed-state/policy-generation` (MCP `get_guardian_policy_generation`).
 
+#### `GET /api/v1/guaranteed-state/baselines`
+
+List the Guardian Baselines. A Baseline is a named set of Guards plus an assignment of management groups (see [Guaranteed State](guaranteed-state.md), "Baselines"). This is the machine-readable twin of the Baselines list on the Guardian dashboard, and it is configuration only.
+
+- **Permission:** global `GuaranteedState:Read`. A Baseline is fleet-wide configuration, so a management-group-confined grant and a service-scoped API token are both refused with `403`. For the service-scoped case the error body names no `.permission`, because the Read grant would not admit a service-scoped caller; a group-confined refusal comes from the shared RBAC gate and may name the permission.
+- **Response:** `data[]` ordered by `name`, each `{baseline_id, name, description, lifecycle, deployed_by, created_by, updated_by, deployed_at, created_at, updated_at, member_count, drifted, snapshot_state, include_group_count, exclude_group_count}`. `lifecycle` is `draft` or `deployed`. The three timestamps are epoch **seconds** as integers (`deployed_at` is `0` for a Baseline never deployed), unlike rule timestamps, which are ISO-8601 strings. `snapshot_state` is `ok` (deployed, with a snapshot that is a readable JSON array of rule ids, possibly empty), `none` (not deployed, a draft) or `unreadable` (deployed, but the stored snapshot is empty, not JSON, not an array, or has a non-string element). The snapshot set is sorted and de-duplicated. `member_count` is the LIVE member set an operator last edited. `drifted` is `true` when a deployed Baseline's live members differ from its deployed snapshot, so a re-deploy is needed, or when `snapshot_state` is `unreadable`, since the API cannot confirm the fleet matches the members. The dashboard uses the same single drift rule. The row carries no status census, no rule spec and no event; read one Baseline in full with the route below.
+- **Cap:** the list is unpaged and capped at 500 rows. `pagination` is `{total, start, page_size, truncated}`: `total` is the number of Baselines that exist, `start` is always `0`, `page_size` is the number returned, and `truncated` is `true` when the cap cut the list. Unlike the other list routes, `pagination.total` is the TRUE total (not the size of the returned page); `result_truncated_by_cap` is not used here, and `start` and `limit` are ignored.
+- **4xx:** `401` not authenticated; `403` as above (A4 envelope).
+- **5xx:** `503` (A4 envelope, `retry_after_ms: 5000`) when the Guaranteed State or Baseline store is degraded; a degraded read is never a short or empty list.
+- **Audit:** none. The list is not audited; a service-scoped denial writes `guaranteed_state.baseline.read` (`denied`).
+- **Example:**
+
+  ```json
+  {"data":[{"baseline_id":"a1b2c3d4e5f6","name":"Workstations","description":"","lifecycle":"deployed","deployed_by":"alice","created_by":"alice","updated_by":"alice","deployed_at":1765000000,"created_at":1764900000,"updated_at":1765000000,"member_count":2,"drifted":false,"snapshot_state":"ok","include_group_count":1,"exclude_group_count":0}],"pagination":{"total":1,"start":0,"page_size":1,"truncated":false},"meta":{"api_version":"v1"}}
+  ```
+
+- **MCP twin:** `list_guardian_baselines`.
+
+#### `GET /api/v1/guaranteed-state/baselines/{baseline_id}`
+
+Read one Baseline in full. `baseline_id` is the 12 lowercase hexadecimal characters the list returns; Baselines are addressed by id only on this route.
+
+- **Permission:** global `GuaranteedState:Read`, with the same refusals as the list (a management-group-confined grant and a service-scoped API token get `403`).
+- **Response:** `data` holds the list-row fields above and, in addition, `members[]` (the LIVE member Guards, each `{rule_id, name, severity, enforcement_mode, rule_resolved, census}`), `deployed_snapshot_members[]` (the rule ids the fleet enforces when `snapshot_state` is `ok`; empty otherwise, and when `unreadable` the API does not vouch for the set, since enforcement may still apply the string elements of a mixed array), `assignment` (`{include_groups[], exclude_groups[]}` management-group ids), `census` (the per-member census summed over the live members), `census_basis` (always `"raw"`) and `census_member_set` (always `"live"`). Each census is `{compliant, drifted, errored, unknown, uncertain, total}`.
+- **The census is raw.** It counts each member's stored per-device verdicts as they are: `total` is the number of (device, rule) pairs, and a stored state that is none of compliant, drifted or errored counts as `unknown`. A pair whose order cannot be proven is also counted in `uncertain`, which is not a fifth bucket, so `uncertain` is not part of `total`. It does NOT fold an offline device to `unknown` and does NOT account for rules a platform cannot arm, so it can differ from the percentage the dashboard shows for the same Baseline. No rule spec, no event and no device id is returned; read events with `GET /api/v1/guaranteed-state/events`. The census is kept per Guard across every device that has reported it, NOT limited to the Baseline's assigned groups, so a draft Baseline's members show verdicts reported under any other Baseline. `census_member_set: "live"` means it covers the LIVE members: a rule removed from the live set but still in the deployed snapshot is enforced but not counted.
+- **4xx:** `400` when `baseline_id` is not 12 lowercase hex characters; `401` not authenticated; `403` as above; `404` when no Baseline has the id.
+- **5xx:** `503` (A4 envelope, `retry_after_ms: 5000`) when the store is degraded, which is never a `404` or a partial detail, and also, retryably, when the Baseline is edited or re-deployed while the detail is being read (the check compares `updated_at` and `deployed_at` at one-second resolution); and `503` with `Sec-Audit-Failed: true` (`retry_after_ms: 5000`) when the audit row cannot persist, in which case nothing is served (see [the `Sec-Audit-Failed` section above](#sec-audit-failed-and-the-behavioural-pii-audit-posture)).
+- **Audit:** `guaranteed_state.baseline.view` (`success` or `not_found`), `target_type=GuaranteedState`, `target_id=<baseline_id>`, written on open and before any `404`, because the detail names every device's verdict tally. The id is audited only after it passes the 12-hex check; a degraded-store read (`503`) and a malformed id write no row of this verb. MCP twin: `get_guardian_baseline` (`audit_persisted:false` posture instead of fail-closed).
+- **Example:**
+
+  ```json
+  {"data":{"baseline_id":"a1b2c3d4e5f6","name":"Workstations","description":"","lifecycle":"deployed","deployed_by":"alice","created_by":"alice","updated_by":"alice","deployed_at":1765000000,"created_at":1764900000,"updated_at":1765000000,"member_count":1,"drifted":false,"snapshot_state":"ok","include_group_count":1,"exclude_group_count":0,"members":[{"rule_id":"disable-smb1","name":"Disable SMBv1","severity":"high","enforcement_mode":"enforce","rule_resolved":true,"census":{"compliant":9,"drifted":1,"errored":0,"unknown":0,"uncertain":0,"total":10}}],"deployed_snapshot_members":["disable-smb1"],"assignment":{"include_groups":["g-prod"],"exclude_groups":[]},"census":{"compliant":9,"drifted":1,"errored":0,"unknown":0,"uncertain":0,"total":10},"census_basis":"raw","census_member_set":"live"},"meta":{"api_version":"v1"}}
+  ```
+
+- **Scope:** read only. Creating, editing, deploying and deleting a Baseline remain dashboard-only, and no REST or MCP route for them is shipped here.
+
 #### `GET /api/v1/guaranteed-state/events`
 
 Query Guaranteed State events (rule violations, remediations, agent sync events).
@@ -14130,6 +14168,100 @@ curl -X DELETE https://yuzu-server:8080/api/settings/users/admin \
 # HX-Trigger: {"showToast":{"message":"Cannot delete your own account","level":"error"}}
 ```
 
+### File Search Jobs
+
+A file search job runs one `file_search` search on each of up to 10,000 named devices, in slices, as the account that created it, and goes on across scheduler turns until every device has settled or the job's 24-hour window ends it. These three routes create, read and cancel a job. The job runner behind them owns every authority decision (who may create, the approval, the Forensics grant, who may read or cancel), and the routes map its answers to the statuses below. There are no match rows on these routes: the status body holds the job's own request, its state and the number of devices in each state.
+
+Every route requires `Execution:Execute`, checked as a **global** grant (a grant limited to management groups does not pass). A service-scoped API token and an engine principal are refused with `403` before that check. A cookie session must name this site in `Origin` or `Referer` on a `POST` (`403`, audited `csrf.denied`). The credentials of one request must resolve to the same principal twice (`401`, `reason: "principal_changed"`). The MCP twins are owed; until they land the routes are the only surface.
+
+#### `POST /api/v1/file-search/jobs`
+
+Starts a job, or asks for the approval it needs.
+
+**Request body** (a JSON object; any field not listed, such as `scope` or `group`, is refused with `400` by name):
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `root` | string | Yes | The directory the search starts in: 1 to 4096 bytes, no control character. |
+| `pattern` | string | Yes | The name pattern: 1 to 128 bytes, no control character. |
+| `kinds` | string | No | `files`, `directories` or `both`; `files` when omitted. |
+| `agent_ids` | array of strings | Yes | The devices to search: at most 10,000, each at most 256 bytes, used as given. There is no group, scope or all-devices form. An empty list is refused (`empty_targets`). |
+| `confirm` | boolean | No | Must be the JSON boolean `true` for more than 100 distinct devices; a string or a number does not confirm. |
+| `approval_id` | string | No | The approval a previous request of this account was answered with: 1 to 128 printable characters. |
+
+**Which devices are sent to.** The ids are not checked for existence, and the route does not intersect them with the caller's visibility. Which devices are sent to is decided at dispatch, as the creator: a device that is not connected, or that the creator's `Execution:Execute` visibility does not include, is not sent to. Its claim is reverted and it stays `pending`, and later scheduler turns try it again until the job ends. The creator also needs the global `Forensics:Read` grant (`403`, `reason: "forensics_read_required"`, `error.permission` `Forensics:Read`) and the `FileRetrieval:Read` permission the search is dispatched under (`403`, `reason: "file_retrieval_read_required"`, `error.permission` `FileRetrieval:Read`), which is checked before any approval is minted or spent, so a creator the dispatch would refuse is never asked for an approval. A job of up to 5 distinct devices starts `running`; a larger one starts `canary`, a trial on its first 5 devices (sorted by id).
+
+**Who may create.** An **administrator** is an account whose *stored* role is administrator; a temporary elevation does not count. It runs the job on that role and is answered `202` with `status: "started"` and the `job_id`. Anyone else needs an approval, in two requests:
+
+1. The first request names no `approval_id`. It is answered `202` with `status: "pending_approval"` and an `approval_id`. The approval names this one search and its device list (the search, the number of devices and a digest of their ids), and a different person must approve it; nobody approves their own.
+2. The second request is the same body plus that `approval_id`. The route checks the whole request, **spends** the approval in the same request that creates the job, and answers `202` with `status: "started"`. The approval then covers the job's slices for up to 24 hours from its first use and never past the approval's own lifetime.
+
+An approval that cannot be used for the request (not yet approved, expired, spent, another account's, minted for another surface, or for another request) is answered with one `403`, `reason: "approval_refused"`, so the answer does not say which. Nothing is spent for a request the job runner would refuse for a reason of its own (a bad root, too many devices without `confirm`, no Forensics grant, no `FileRetrieval:Read`).
+
+**Idempotency.** A repeat of the same request with the same `approval_id` answers `202` with `status: "joined"` and the same `job_id`, and creates nothing. A request **without** an `approval_id` is not idempotent: each one creates a job (an administrator) or asks for a further approval (anyone else); the job id of a created job is on its `file_search_job.create` audit row. If the approval was spent and the job could not be stored (a `503`), repeat the same request with the same `approval_id`: the spent approval still covers it, and one approval never makes two jobs; a concurrent duplicate of the same request is answered `403` and joins on its next try.
+
+**The per-account limit on pending approvals** is a soft bound of about 25 (`kSubmitterPendingCap`, the one constant the other approval surfaces use): the count is read and then the approval is submitted, so concurrent requests from one account can exceed it by the number in flight. At the bound the first request is answered `429`, `reason: "approval_cap_reached"`, with a null `retry_after_ms` and no `Retry-After` header, because only a reviewer or the expiry of the pending approvals frees a slot. Every unapproved repeat of the first request asks for a further approval until that bound answers.
+
+**Success** is `202 Accepted`:
+
+```json
+{"data": {"status": "started", "job_id": "9f2c41d07a6b83e5"}, "meta": {"api_version": "v1"}}
+```
+
+`status` is `started` or `joined` (with `job_id`) or `pending_approval` (with `approval_id`).
+
+**Body size.** The route has its own `file_search_jobs` body-cap class (4 MiB, `requires_measurable`, see the body cap table): a body with no declared length is refused `411`, a body over 4 MiB `413`, and a `Content-Encoding` other than `identity` `415`.
+
+**Audit.** `file_search_job.create`: the job runner writes a `requested` row before it stores the job and refuses the request (`503`, `reason: "audit_unavailable"`, `Sec-Audit-Failed: true`) when that row cannot be stored. The route writes an `attempted` row before it mints an approval and another before it spends one, and when that row cannot be stored it mints nothing, spends nothing, creates nothing and answers the same `503`; a minted approval then writes a `pending` row. See the audit log reference.
+
+**Errors.** Every error is the A4 envelope with a machine-readable `error.reason`. A `Retry-After` header (whole seconds) and a non-null `retry_after_ms` appear only where the table says retryable.
+
+| Status | `reason` | Retryable | Meaning |
+|---|---|---|---|
+| `400` | `invalid_request` | No | Not JSON, not an object, an unknown or wrongly typed field, more than 10,000 ids, or an `approval_id` that is not 1 to 128 printable characters. No row is written. |
+| `400` | `invalid_root`, `invalid_pattern`, `invalid_kinds` | No | The job runner refuses the search. |
+| `400` | `invalid_targets` | No | An id cannot be written to an audit row (control characters, or over 256 bytes). |
+| `400` | `empty_targets` | No | `agent_ids` names no device. |
+| `400` | `confirmation_required` | No | More than 100 distinct devices without `confirm: true`. |
+| `401` | `principal_changed` | No | The request's credentials resolved to two principals. |
+| `403` | `forensics_read_required` | No | The creator lacks the global `Forensics:Read` grant. |
+| `403` | `file_retrieval_read_required` | No | The creator lacks the `FileRetrieval:Read` permission the search is dispatched under. Nothing was minted, spent or created. |
+| `403` | `approval_refused` | No | The named approval cannot be used for this request. |
+| `403` | *(none)* | No | `Execution:Execute` missing, a service-scoped token, an engine principal, or a cookie write that does not name this site. |
+| `429` | `approval_cap_reached` | No | The per-account soft bound on pending approvals. |
+| `500` | `approval_submit_failed` | No | The approval could not be created. |
+| `503` | `unavailable` | Yes (5 s) | A store, the Forensics or administrator answer, or the approval check could not be read, or a dependency is not wired. |
+| `503` | `audit_unavailable` | Yes (5 s) | An audit row that gates the next step could not be stored, and no job is created. When it is the route's `attempted` row for an approval mint or spend, nothing is minted or spent. When it is the job's `requested` row and the request named an approval, that approval is already spent: a retry with the same `approval_id` creates the job on it, within 24 hours of the spend and the approval's 7-day lifetime. Carries `Sec-Audit-Failed: true`. |
+| `503` | `approval_unavailable` | Yes (5 s) | The approval store could not answer (the pending count, or the spend); nothing was spent or created. |
+| `503` | `approval_queue_full` | No | The global approval queue is full; only a reviewer deciding pending approvals frees a slot. |
+
+#### `GET /api/v1/file-search/jobs/{id}`
+
+Reads a job's state and its device counts. The route does not check `Forensics:Read`: the body holds the job's own request, its state and the counts by device state, and no match row. The creator reads its own job and an administrator (the stored role) any job; an unknown id and another creator's job are the same `404`, `reason: "not_found"`. A read writes no audit row.
+
+```json
+{"data": {"job_id": "9f2c41d07a6b83e5", "status": "running", "reason": "", "root": "/srv", "pattern": "*.log", "kinds": "files",
+          "total": 3, "created_at_ms": 1767880000000, "deadline_at_ms": 1767966400000, "completed_at_ms": null,
+          "devices": {"pending": 0, "in_flight": 1, "done": 2, "capped": 0, "unknown": 0, "failed": 0}},
+ "meta": {"api_version": "v1"}}
+```
+
+**Reading rule.** `status` is the job's state (`canary`, `running`, `complete`, `failed`, `cancelled`) and decides; the device counts are progress, read in the same snapshot as `status`. `complete` means every device **settled** (`done`, `capped`, `failed` or `unknown`), not that every device answered, so read `unknown` and `failed` before treating a complete job as a full answer. A job reads `running` with no device `pending` or `in_flight` from the moment its last device settles until a scheduler turn ends it, so decide on `status` and never on the counts. `completed_at_ms` is `null` while the job is active.
+
+Errors: `401` (`principal_changed`), `403` (`Execution:Execute` missing, a service-scoped token or an engine principal), `404` (`not_found`), `503` (`unavailable`, retryable in 5 s: a read that fails is never answered as zero counts), `411`, `413` and `415` from the pre-routing body cap (a `GET` that frames a body, declares over 4 MiB, or carries a `Content-Encoding` other than `identity`).
+
+#### `POST /api/v1/file-search/jobs/{id}/cancel`
+
+Stops new claims. Once the call has answered, no device of the job is claimed again; a slice whose claim committed before the cancel may still be sent, and its answer is never recorded. Devices still `pending` or `in_flight` become `unknown` with reason `job_cancelled`. The creator may cancel the job it created and an administrator (the stored role) any job; for anyone else an unknown id and another creator's job are the same `404` (`not_found`), and a refused cancel writes a `denied` audit row. Cancelling a job that has already ended answers `200` with its stored status and `changed: false` and writes no row. The call carries no body but needs `Content-Length` (`411` otherwise).
+
+```json
+{"data": {"job_id": "9f2c41d07a6b83e5", "status": "cancelled", "reason": "cancelled", "changed": true}, "meta": {"api_version": "v1"}}
+```
+
+**Audit.** `file_search_job.cancel`: a `requested` row is stored before the job changes, and a cancel whose row cannot be stored changes nothing and is answered `503`, `reason: "audit_unavailable"`, `Sec-Audit-Failed: true`.
+
+Errors: `401`, `403` (as above, and a cookie write that does not name this site), `404` (`not_found`), `503` (`unavailable` or `audit_unavailable`, retryable in 5 s), `411`, `413` and `415`.
+
 ---
 
 ## Legacy API Endpoints
@@ -14663,7 +14795,7 @@ uniqueness against existing definitions.
 **Response (400):** Validation error (missing required field, invalid
 `approval_mode`, malformed JSON, a request/`parameter_schema`/`visualization_spec`/
 `response_templates_spec` body nesting deeper than 32 levels (`kMcpMaxJsonDepth`),
-an `id` of `.` or `..` or under the reserved `mcp.` or `guardian.` prefix, or a `plugin` or `action`
+an `id` of `.` or `..` or under the reserved `mcp.`, `guardian.` or `file_search_job.` prefix, or a `plugin` or `action`
 that is longer than 128 characters or holds a character outside `A-Za-z0-9._-` (the rule the v1
 twins apply; an empty `plugin` on a create is still the store's `plugin is required`, on a `PUT`
 that would blank a stored `plugin` it is the same `plugin must be 1 to 128 characters` refusal the v1 and MCP updates give,

@@ -1049,6 +1049,28 @@ jobs:
             exit 1
           fi
           echo "PASS: $PLUGINS plugins installed"
+          # The per-user session helper and the LaunchAgent that starts it: both
+          # root-owned and not writable by another account, the plist holding
+          # exactly the four keys the package ships (no RunAtLoad or KeepAlive:
+          # the agent starts the job itself), and the daemon's plist declaring the
+          # Mach service the helper dials.
+          HELPER=/usr/local/bin/yuzu-session-helper
+          AGENT_PLIST=/Library/LaunchAgents/com.yuzu.session-helper.plist
+          test -x "$HELPER" || { echo "FAIL: session helper missing"; exit 1; }
+          [ "$(/usr/bin/stat -f '%Su:%Sg %Lp' "$HELPER")" = "root:wheel 755" ] ||
+            { echo "FAIL: session helper is not root:wheel 755"; exit 1; }
+          [ "$(/usr/bin/stat -f '%Su:%Sg %Lp' "$AGENT_PLIST")" = "root:wheel 644" ] ||
+            { echo "FAIL: session helper LaunchAgent is not root:wheel 644"; exit 1; }
+          PLIST_KEYS=$(/usr/libexec/PlistBuddy -c Print "$AGENT_PLIST" | grep -cE '^    [A-Za-z]+ = ')
+          [ "$PLIST_KEYS" = 4 ] || { echo "FAIL: session helper LaunchAgent has $PLIST_KEYS keys, expected 4"; exit 1; }
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$AGENT_PLIST")" = com.yuzu.session-helper ] &&
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$AGENT_PLIST")" = "$HELPER" ] &&
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :LimitLoadToSessionType' "$AGENT_PLIST")" = Aqua ] &&
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :ThrottleInterval' "$AGENT_PLIST")" = 1 ] ||
+            { echo "FAIL: session helper LaunchAgent keys are not the packaged ones"; exit 1; }
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :MachServices:com.yuzu.agent.session-bridge' /Library/LaunchDaemons/com.yuzu.agent.plist)" = true ] ||
+            { echo "FAIL: the daemon's plist does not declare the session bridge Mach service"; exit 1; }
+          echo "PASS: session helper and LaunchAgent installed"
 
   # ── Artifact deep inspection ────────────────────────────────────────
   artifact-verify:

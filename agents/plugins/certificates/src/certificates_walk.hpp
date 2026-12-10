@@ -56,10 +56,10 @@ namespace fsw = ::yuzu::shared::fs_walk;
 
 // ---- vocabulary and bounds ----
 
-/// The kinds of source a walk reads: `discover`'s six, `scan`'s `file`, and `disk`, the unit and note sources of the
+/// The kinds of source a walk reads: `discover`'s seven, `scan`'s `file`, and `disk`, the unit and note sources of the
 /// walk itself. `source_kinds` is a closed vocabulary per action: `discover` and `scan` refuse `disk`.
-inline constexpr std::array<std::string_view, 8> kWalkSourceKinds = {"machine", "user",  "service", "policy",
-                                                                     "enterprise", "trust", "file",    "disk"};
+inline constexpr std::array<std::string_view, 9> kWalkSourceKinds = {"machine", "user",  "service", "policy", "enterprise",
+                                                                     "trust",   "firmware", "file",  "disk"};
 inline constexpr std::string_view kDiskKind = "disk";
 
 /// Directory levels walked below a unit's root. Pinned to the cursor: the deepest position of 765-byte names at this

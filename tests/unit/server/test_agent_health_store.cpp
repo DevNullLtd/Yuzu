@@ -33,6 +33,7 @@
 #include "network_perf_rules.hpp" // SHIPPED net-fact validators (no parallel repro)
 #include "plugin_init_failed_labels.hpp" // SHIPPED catalogue bound + rejected-gauge names
 #include "spark_fleet_tags.hpp"   // SHIPPED spark helpers (no parallel repro)
+#include "spark_file_verify_fleet_tags.hpp" // #7658: the SHIPPED File verification table
 #include "echo_corruption_audit.hpp" // #1567 SHIPPED audit gate + tag keys
 #include "echo_storage_offline_tag.hpp" // #7290 SHIPPED storage-offline tag + parser
 
@@ -43,6 +44,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -5432,4 +5434,215 @@ TEST_CASE("REAL AgentHealthStore: two stores publishing into one registry keep p
     const auto out = metrics.serialize();
     CHECK(series_val(out, fault_series(kRep, "linux")) == 2.0);
     CHECK(series_val(out, fault_series(kProbeG, "linux")) == 0.0);
+}
+
+// ── #7658: the File verification closed set (kSparkFileVerifyRows) ──────────────────────────────
+// A COUNT OF AGENTS per normalized os through the REAL store, never the helper in isolation.
+// See server/core/src/spark_file_verify_fleet_tags.hpp and spark_count_set_fleet_tags.hpp.
+
+namespace {
+
+using FileVerifyKv = std::vector<std::pair<std::string, std::string>>;
+namespace sd = yuzu::server::detail;
+
+const std::string kSfvRep = sd::kSparkFileVerifyReportingGauge;
+const std::string kSfvRej = sd::kSparkFileVerifyTagRejectedGauge;
+
+std::string sfv_gauge(std::size_t row) {
+    return sd::kSparkFileVerifyRows[row].gauge;
+}
+
+/// The six tags, in table order, from six values.
+FileVerifyKv sfv_set(const std::array<std::string, sd::kNSparkFileVerifyRows>& v) {
+    FileVerifyKv kv;
+    for (std::size_t i = 0; i < sd::kNSparkFileVerifyRows; ++i)
+        kv.emplace_back(sd::kSparkFileVerifyRows[i].tag, v[i]);
+    return kv;
+}
+
+FileVerifyKv sfv_all(const std::string& v) {
+    return sfv_set({v, v, v, v, v, v});
+}
+
+std::vector<std::string> sfv_all_gauges() {
+    std::vector<std::string> g{sfv_gauge(0), sfv_gauge(1), sfv_gauge(2),
+                               sfv_gauge(3), sfv_gauge(4), sfv_gauge(5),
+                               kSfvRep,      kSfvRej};
+    return g;
+}
+
+} // namespace
+
+TEST_CASE("REAL AgentHealthStore: file verify counts publish 0 once an agent reports and none "
+          "has anything to count",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "a", "windows", sfv_all("0"));
+    fault_beat(store, "b", "windows", sfv_all("0"));
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(kSfvRej, "windows")) == 0.0);
+    for (std::size_t i = 0; i < sd::kNSparkFileVerifyRows; ++i)
+        CHECK(series_val(out, fault_series(sfv_gauge(i), "windows")) == 0.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: file verify counts are ABSENT when no agent sends the set (every "
+          "released agent today)",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "old1", "windows", {});
+    fault_beat(store, "old2", "linux", {{"yuzu.spark_running", "1"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    // The denominator and the rejected meta publish 0 for each os the sweep saw ...
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(kSfvRep, "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kSfvRej, "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(kSfvRej, "linux")) == 0.0);
+    // ... and no count exists anywhere: absent means "not measured", never a clean 0.
+    for (std::size_t i = 0; i < sd::kNSparkFileVerifyRows; ++i)
+        for (const auto* os : {"windows", "linux", "darwin", "other", "unknown"})
+            CHECK_FALSE(fault_has_series(out, sfv_gauge(i), os));
+    // An empty fleet publishes nothing at all.
+    yuzu::server::detail::AgentHealthStore empty;
+    yuzu::MetricsRegistry m2;
+    empty.recompute_metrics(m2, std::chrono::seconds{300});
+    const auto out2 = m2.serialize();
+    for (const auto& g : sfv_all_gauges())
+        CHECK(out2.find("\n" + g + "{") == std::string::npos);
+}
+
+TEST_CASE("REAL AgentHealthStore: file verify counts each row on its own gauge, as a count of "
+          "agents above 0",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    // Distinct per-row populations (witness 5 agents ... starved 0) so a swapped column shows. A
+    // large value counts as ONE agent, never as its magnitude.
+    fault_beat(store, "a", "windows", sfv_set({"1", "9", "1", "1", "1", "0"}));
+    fault_beat(store, "b", "windows", sfv_set({"1", "1", "1", "1", "0", "0"}));
+    fault_beat(store, "c", "windows", sfv_set({"1", "1", "1", "0", "0", "0"}));
+    fault_beat(store, "d", "windows", sfv_set({"1", "1", "0", "0", "0", "0"}));
+    fault_beat(store, "e", "windows", sfv_set({"1", "0", "0", "0", "0", "0"}));
+    fault_beat(store, "f", "windows", sfv_set({"0", "0", "0", "0", "0", "0"}));
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 6.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(0), "windows")) == 5.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(1), "windows")) == 4.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(2), "windows")) == 3.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(3), "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(4), "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(5), "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(kSfvRej, "windows")) == 0.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: file verify out-of-contract and partial sets are rejected once, "
+          "never clamped, and a partial set is in no count",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "ok", "windows", sfv_set({"1", "0", "0", "0", "0", "0"}));
+    // A count above the ceiling on a sibling row: still measured (the presence row is valid), in
+    // `rejected` once however many rows are bad, and the refused row does not count.
+    fault_beat(store, "bad_count", "windows",
+               sfv_set({"1", "1000000001", "garbage", "1", "0", "0"}));
+    // The witness out of contract: the set is not measured and counts nowhere, even though its
+    // other rows are valid and above 0.
+    fault_beat(store, "bad_witness", "windows", sfv_set({"2", "5", "5", "5", "5", "5"}));
+    fault_beat(store, "bad_witness_big", "windows",
+               sfv_set({"1000000000", "5", "5", "5", "5", "5"}));
+    // The presence row missing and a sibling missing: partial sets.
+    {
+        auto kv = sfv_all("3");
+        kv.erase(kv.begin());
+        fault_beat(store, "no_presence", "windows", kv);
+    }
+    {
+        auto kv = sfv_all("1");
+        kv.pop_back();
+        fault_beat(store, "no_sibling", "windows", kv);
+    }
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    // Measured: ok and bad_count. Rejected: bad_count, bad_witness, bad_witness_big, no_presence,
+    // no_sibling.
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(kSfvRej, "windows")) == 5.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(0), "windows")) == 2.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(1), "windows")) == 0.0); // refused, never clamped
+    CHECK(series_val(out, fault_series(sfv_gauge(2), "windows")) == 0.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(3), "windows")) == 1.0);
+    // A count never exceeds the denominator.
+    for (std::size_t i = 0; i < sd::kNSparkFileVerifyRows; ++i)
+        CHECK(series_val(out, fault_series(sfv_gauge(i), "windows")) <=
+              series_val(out, fault_series(kSfvRep, "windows")));
+}
+
+TEST_CASE("REAL AgentHealthStore: file verify buckets per normalized os and drops with the last "
+          "fresh agent of an os",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "w", "windows", sfv_set({"1", "0", "0", "0", "0", "0"}));
+    fault_beat(store, "l", "linux", sfv_all("0"));
+    fault_beat(store, "x", "plan9", sfv_all("0")); // normalizes to "other"
+    fault_beat(store, "n", "", {});                // no yuzu.os: "unknown", no set
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(sfv_gauge(0), "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(0), "linux")) == 0.0);
+    CHECK(series_val(out, fault_series(kSfvRep, "other")) == 1.0);
+    // "unknown" was seen but nobody there reports: meta published, no counts.
+    CHECK(series_val(out, fault_series(kSfvRep, "unknown")) == 0.0);
+    CHECK_FALSE(fault_has_series(out, sfv_gauge(0), "unknown"));
+    CHECK_FALSE(fault_has_series(out, kSfvRep, "plan9")); // never an agent-controlled label value
+
+    // Age-out: every series of every os leaves with its last fresh agent.
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    store.recompute_metrics(metrics, std::chrono::seconds{0});
+    out = metrics.serialize();
+    for (const auto& g : sfv_all_gauges())
+        for (const auto* os : {"windows", "linux", "other", "unknown"})
+            CHECK_FALSE(fault_has_series(out, g, os));
+}
+
+TEST_CASE("REAL AgentHealthStore: a File verification set does not disturb the Guardian fault trio "
+          "or the legacy per-mechanism family",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    auto kv = sfv_set({"1", "2", "0", "0", "0", "0"});
+    kv.emplace_back(kFaultProbe, "3");
+    kv.emplace_back(kFaultSnap, "0");
+    kv.emplace_back(kFaultQuery, "0");
+    fault_beat(store, "a", "windows", kv);
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kProbeG, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(1), "windows")) == 1.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: file verify a later beat without the set removes the agent from "
+          "the count, never merges with the old one",
+          "[spark][file_verify][fleet][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "a", "windows", sfv_set({"1", "3", "0", "0", "0", "0"}));
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 1.0);
+    CHECK(series_val(out, fault_series(sfv_gauge(1), "windows")) == 1.0);
+    // The SAME agent id sends its next beat without the set: the stored tags are replaced, not
+    // merged, so the agent leaves _reporting and the counts leave with it.
+    fault_beat(store, "a", "windows", {});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    out = metrics.serialize();
+    CHECK(series_val(out, fault_series(kSfvRep, "windows")) == 0.0);
+    CHECK_FALSE(fault_has_series(out, sfv_gauge(1), "windows"));
 }

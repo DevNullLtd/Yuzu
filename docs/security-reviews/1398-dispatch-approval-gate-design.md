@@ -239,7 +239,8 @@ diff against a documented list, not a silent addition:
    **Owner ruling, 2026-12-07:** the file search job's approval mirrors the MCP
    cover above, and three things are decided together. (a) A new approval origin,
    `file_search_job`, with an unbound ticket. (b) This fourth stamping site: the
-   ticket was spent by the surface in the request that created the job, and the tick
+   ticket was spent by the surface (`POST /api/v1/file-search/jobs`, in
+   `file_search_job_routes.cpp`, which also mints the approval) in the request that created the job, and the tick
    stamps `Ticket` after the claim and before the dispatch, consuming nothing. (c) A
    second production caller of `ApprovalManager::covers_continuation`
    (`file_search_job_approval_covers`, in `file_search_job_runner.cpp`; the source

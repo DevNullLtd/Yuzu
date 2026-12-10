@@ -805,8 +805,9 @@ InstructionStore::validate_and_prepare(InstructionDefinition& def) const {
         // row that predates this check stays readable, editable and deletable.
         if (def.id == "." || def.id == "..")
             return std::unexpected("definition id may not be '.' or '..'");
-        // Reserved namespaces (#2442, #6062): mcp.<tool> ids belong to the MCP approval-ticket gate
-        // and guardian.<...> ids to the Guardian rule-deploy approvals.
+        // Reserved namespaces (#2442, #6062): mcp.<tool> ids belong to the MCP approval-ticket gate,
+        // guardian.<...> ids to the Guardian rule-deploy approvals and file_search_job.<...> ids to
+        // the file search job approvals.
         // Create-path only, deliberately: an update cannot originate an id, so an id that
         // predates the reservation stays editable and executable rather than becoming
         // uneditable on upgrade.

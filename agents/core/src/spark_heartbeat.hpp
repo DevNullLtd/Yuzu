@@ -14,7 +14,8 @@
 /// to boot must not look like one that was never asked to (governance Gate-4
 /// consistency + UP-10):
 ///
-///   RUNNING   yuzu.spark_running=1, yuzu.spark_mechs=<CSV>, sparse counters
+///   RUNNING   yuzu.spark_running=1, yuzu.spark_mechs=<CSV>, sparse counters (except the closed
+///             verification sets, #7658, which ship every row including 0 while engaged)
 ///   FAILED    yuzu.spark_running=0                       (enabled, but boot threw)
 ///   DISABLED  yuzu.spark_running=0, yuzu.spark_disabled=1  (--spark-disable)
 ///   ABSENT    no yuzu.spark_* key at all (a pre-rung-1 agent, a dead one, or the
@@ -27,7 +28,10 @@
 /// The DEX sibling already got this right: it emits `yuzu.dex_observer_armed = "0"`
 /// when enabled-but-deaf rather than going quiet.
 
+#include <algorithm>
+#include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -37,6 +41,68 @@
 #include "spark_mechanism.hpp" // SparkMechanismStats
 
 namespace yuzu::agent {
+
+// ── The File verification set (#7658) ─────────────────────────────────────────────
+// A CLOSED set of six tags. `SparkFileVerifyStats` field order is the wire row order;
+// `verify_launched` is row 0 and the presence row, written LAST. The server's reader is
+// server/core/src/spark_file_verify_fleet_tags.hpp (a count of agents per `os`); the pairing is
+// pinned by tests/unit/server/test_spark_fleet_tags.cpp and
+// tests/test_spark_file_verify_lexical.py.
+// The set is closed, value domains included: row 0 is only "0" or "1" (a latched witness that
+// periodic identity checks have launched, never a per-beat counter), rows 1 to 5 are counts
+// saturated at kSparkVerifyWireCeiling. None collides with the composed legacy keys
+// `yuzu.spark_<type>_{watch_rejected,quarantined,slow_op}` written by the loop below.
+inline constexpr char kSparkFileVerifyLaunchedTag[] = "yuzu.spark_file_verify_launched"; // row 0
+inline constexpr char kSparkFileVerifyUnverifiableTag[] = "yuzu.spark_file_verify_unverifiable";
+inline constexpr char kSparkFileVerifyRefusedTag[] = "yuzu.spark_file_verify_refused";
+inline constexpr char kSparkFileVerifyLaunchFailedTag[] = "yuzu.spark_file_verify_launch_failed";
+inline constexpr char kSparkFilePathLostStuckTag[] = "yuzu.spark_file_path_lost_stuck";
+inline constexpr char kSparkFileVerifyStarvedTag[] = "yuzu.spark_file_verify_starved";
+/// The largest value a count row is sent as. Equal to the server's kMaxPlausibleSparkCount; the
+/// equality is pinned by tests/unit/server/test_spark_fleet_tags.cpp.
+inline constexpr std::uint64_t kSparkVerifyWireCeiling = 1'000'000'000ULL;
+
+/// Writes the File verification set. `nullopt` (the mechanism has never committed a registration:
+/// not measured) writes NOTHING. Engaged: all six rows are written, INCLUDING 0, every value string
+/// built BEFORE any row is assigned and row 0 assigned LAST, so a throw before a write leaves
+/// nothing and a throw after one leaves siblings without the presence row, never the presence row
+/// without its siblings. Not gated on `inert`.
+template <typename TagMap>
+void emit_spark_file_verify_tags(TagMap& tags, const std::optional<SparkFileVerifyStats>& s) {
+    if (!s)
+        return;
+    // `(std::min)` is parenthesised on purpose: Windows translation units include windows.h without
+    // NOMINMAX (spark_file_sentinel.hpp states the repo rule), where a bare `std::min(` is a macro.
+    const auto sat = [](std::uint64_t v) {
+        return std::to_string((std::min)(v, kSparkVerifyWireCeiling));
+    };
+    std::string unverifiable = sat(s->verify_unverifiable_total);
+    std::string refused = sat(s->verify_refused_total);
+    std::string launch_failed = sat(s->verify_launch_failed_total);
+    std::string path_lost = sat(s->path_lost_stuck_total);
+    std::string starved = sat(s->verify_starved_total);
+    std::string launched = s->verify_launched_total > 0 ? "1" : "0";
+    tags[kSparkFileVerifyUnverifiableTag] = std::move(unverifiable);
+    tags[kSparkFileVerifyRefusedTag] = std::move(refused);
+    tags[kSparkFileVerifyLaunchFailedTag] = std::move(launch_failed);
+    tags[kSparkFilePathLostStuckTag] = std::move(path_lost);
+    tags[kSparkFileVerifyStarvedTag] = std::move(starved);
+    tags[kSparkFileVerifyLaunchedTag] = std::move(launched); // row 0, last
+}
+
+/// Runs one closed set's emitter so that its failure cannot skip the sets emitted AFTER it (#7658).
+/// Swallows: this header has no logger. A partial set stays in the map (no rollback) and the
+/// server counts it once in that set's _tag_rejected for the beat. It does NOT cover an exception
+/// while the call's arguments are built, nor one in the capability emission, the engine-level
+/// counters or the legacy loop (those run before the wrappers: a throw there skips every closed
+/// set for the beat).
+template <typename Fn>
+void spark_emit_set_contained(Fn&& emit) noexcept {
+    try {
+        std::forward<Fn>(emit)();
+    } catch (...) {
+    }
+}
 
 /// FAILED / DISABLED: the engine is not running, so there is nothing to report but the
 /// fact itself. `disabled` distinguishes the deliberate opt-out from a boot failure.
@@ -56,7 +122,9 @@ void emit_spark_absent_tags(TagMap& tags, bool disabled) {
 /// STOPPED engine (governance Gate-4 UP-4).
 ///
 /// SPARSE: a counter tag is omitted when 0 (fleet-scale, and every counter is 0 at
-/// rung 1), so a quiescent agent ships only the two always-present capability keys.
+/// rung 1), so a quiescent agent ships only the two always-present capability keys, except the
+/// closed verification sets (#7658), which ship every row including 0 while their mechanism is
+/// engaged.
 ///
 /// #2833 — WHAT THIS FUNCTION CANNOT REPORT, AND WHY THE FIX IS NOT HERE. The !running
 /// early-return below is not the only gate, and it is not the binding one. The agent's
@@ -210,6 +278,12 @@ void emit_spark_heartbeat_tags(TagMap& tags, bool running, const SparkEngineStat
         if (ms.slow_op_total > 0)
             tags[p + "slow_op"] = std::to_string(ms.slow_op_total);
     }
+    // The closed File verification set (#7658): the LAST statement, after the legacy loop,
+    // contained.
+    spark_emit_set_contained([&] {
+        if (const auto it = by_type.find(SparkType::File); it != by_type.end())
+            emit_spark_file_verify_tags(tags, it->second.file_verify);
+    });
 }
 
 } // namespace yuzu::agent

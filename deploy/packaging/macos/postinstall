@@ -66,6 +66,9 @@ CONFIG_DIR="/etc/yuzu-agent"
 CERT_DIR="$CONFIG_DIR/certs"
 PLIST="/Library/LaunchDaemons/com.yuzu.agent.plist"
 INCOMING_PLIST="/Library/LaunchDaemons/.com.yuzu.agent.incoming.plist"
+LAUNCH_AGENT_DIR="/Library/LaunchAgents"
+HELPER_PLIST="$LAUNCH_AGENT_DIR/com.yuzu.session-helper.plist"
+INCOMING_HELPER_PLIST="$LAUNCH_AGENT_DIR/.com.yuzu.session-helper.incoming.plist"
 STATE_DIR="/var/db/yuzu-agent"
 # This package's own root-owned Scripts directory (see preinstall).
 SCRIPT_SRC="$(cd "$(dirname "$0")" && pwd)"
@@ -321,7 +324,7 @@ carries_acl() {
 code_directory_chain_trusted() {
     local lane="${1:-bundle}" path owner mode
     local paths="/usr/local /usr/local/lib /usr/local/lib/yuzu"
-    [[ "$lane" != loose ]] || paths="$paths $LOOSE_BIN"
+    [[ "$lane" != loose ]] || paths="$paths $LOOSE_BIN $LAUNCH_AGENT_DIR"
     for path in $paths; do
         [[ -e "$path" || -L "$path" ]] || continue
         [[ -d "$path" && ! -L "$path" ]] || return 1
@@ -343,7 +346,8 @@ code_directory_chain_trusted() {
 reject_untrusted_code_entries() {
     local entry owner mode bad="" found
     for entry in "$LOOSE_BIN"/yuzu-agent* "$LOOSE_BIN"/libyuzu_agent_core* \
-                 "$LOOSE_BIN"/.yuzu-* "$LOOSE_BIN"/.libyuzu_agent_core*; do
+                 "$LOOSE_BIN"/.yuzu-* "$LOOSE_BIN"/.libyuzu_agent_core* \
+                 "$LOOSE_BIN"/yuzu-session-helper "$HELPER_PLIST" "$INCOMING_HELPER_PLIST"; do
         [[ -e "$entry" || -L "$entry" ]] || continue
         if [[ -L "$entry" ]]; then
             bad="$bad$entry"$'\n'; continue
@@ -374,7 +378,7 @@ reject_untrusted_code_entries() {
 # Both checks run and report before either refuses (G8-S1). $1 is the lane.
 require_trusted_code_tree() {
     local lane="$1" failed=0 directories="/usr/local, /usr/local/lib and /usr/local/lib/yuzu"
-    [[ "$lane" != loose ]] || directories="/usr/local, /usr/local/lib, /usr/local/lib/yuzu and /usr/local/bin"
+    [[ "$lane" != loose ]] || directories="/usr/local, /usr/local/lib, /usr/local/lib/yuzu, $LAUNCH_AGENT_DIR and /usr/local/bin"
     if ! code_directory_chain_trusted "$lane"; then
         echo "ERROR: $directories must be root-owned and not group/world writable; the active service was left unchanged" >&2
         failed=1
@@ -645,13 +649,16 @@ reject_unsigned_plugins_under_enforcement() {
 # (PR #4482 governance ch-5).
 verify_incoming_loose_code() {
     local name file recorded actual
-    for name in yuzu-agent libyuzu_agent_core.dylib; do
+    for name in yuzu-agent libyuzu_agent_core.dylib yuzu-session-helper; do
         case "$name" in
             yuzu-agent) file="$LOOSE_BIN/.yuzu-agent.incoming" ;;
+            yuzu-session-helper) file="$LOOSE_BIN/.yuzu-session-helper.incoming" ;;
             *) file="$LOOSE_BIN/.libyuzu_agent_core.incoming.dylib" ;;
         esac
-        # Both are required: yuzu-agent links the shared core (FortitudeEtc
-        # 2026-10-15), and build-pkg.sh refuses to build without it.
+        # All three are required: yuzu-agent links the shared core (FortitudeEtc
+        # 2026-10-15), the agent starts the session helper for every call that
+        # needs the signed-in user, and build-pkg.sh refuses to build without
+        # any of them.
         recorded="$(awk -v n="bin/$name" '$2 == n {print $1; exit}' "$INCOMING_HASHES")"
         [[ -n "$recorded" ]] || {
             echo "ERROR: the package recorded no hash for $name; the active service was left unchanged" >&2; return 1; }
@@ -660,6 +667,8 @@ verify_incoming_loose_code() {
         [[ "${actual%% *}" == "$recorded" ]] || {
             echo "ERROR: incoming $name does not match the package; the active service was left unchanged" >&2; return 1; }
     done
+    [[ -f "$INCOMING_HELPER_PLIST" && ! -L "$INCOMING_HELPER_PLIST" ]] || {
+        echo "ERROR: incoming session helper LaunchAgent plist is missing or not a regular file; the active service was left unchanged" >&2; return 1; }
 }
 
 # Recovery writes into and deletes from the code directories before this run's
@@ -681,9 +690,12 @@ require_trusted_restore_targets() {
             echo "ERROR: an interrupted Yuzu Agent install was not recovered: $path is not a real, root-owned directory protected from other accounts. The agent may be stopped. Make $path root-owned, remove group/world write and any ACL (chmod -N), then install again." >&2
             return 1; }
     done
-    [[ "$RESTORE_LANE" != loose ]] || code_directory_trusted "$LOOSE_BIN" || {
-        echo "ERROR: an interrupted Yuzu Agent install was not recovered: $LOOSE_BIN is not a real, root-owned directory protected from other accounts. The agent may be stopped. Fix it, then install again." >&2
-        return 1; }
+    # The per-user helper's LaunchAgent plist is restored into /Library/LaunchAgents.
+    for path in "$LOOSE_BIN" "$LAUNCH_AGENT_DIR"; do
+        [[ "$RESTORE_LANE" != loose ]] || code_directory_trusted "$path" || {
+            echo "ERROR: an interrupted Yuzu Agent install was not recovered: $path is not a real, root-owned directory protected from other accounts. The agent may be stopped. Fix it, then install again." >&2
+            return 1; }
+    done
 }
 
 # A directory a restored agent may run code from: absent, or real, root-owned,
@@ -803,8 +815,14 @@ restore_previous() {
     if [[ "$RESTORE_LANE" == loose ]] || code_directory_trusted "$LOOSE_BIN"; then
         rm -f "$LOOSE_BIN/yuzu-agent" "$LOOSE_BIN/libyuzu_agent_core.dylib" \
               "$LOOSE_BIN/yuzu-agent.old" "$LOOSE_BIN/.yuzu-update-verified"
+        rm -f "$LOOSE_BIN/yuzu-session-helper"
     else
         echo "WARNING: left any Yuzu agent files in $LOOSE_BIN in place: the directory is not protected from other accounts" >&2
+    fi
+    if [[ "$RESTORE_LANE" == loose ]] || code_directory_trusted "$LAUNCH_AGENT_DIR"; then
+        rm -f "$HELPER_PLIST"
+    else
+        echo "WARNING: left any Yuzu session helper LaunchAgent in $LAUNCH_AGENT_DIR in place: the directory is not protected from other accounts" >&2
     fi
     rm -f /usr/local/lib/libyuzu_agent_core.dylib
     [[ ! -e "$recovery/LaunchDaemons/com.yuzu.agent.plist" ]] || \
@@ -814,6 +832,10 @@ restore_previous() {
         ditto "$recovery/loose/yuzu-agent" "$LOOSE_BIN/yuzu-agent"
     [[ ! -e "$recovery/loose/libyuzu_agent_core.dylib" ]] || \
         ditto "$recovery/loose/libyuzu_agent_core.dylib" "$LOOSE_BIN/libyuzu_agent_core.dylib"
+    [[ ! -e "$recovery/loose/yuzu-session-helper" ]] || \
+        ditto "$recovery/loose/yuzu-session-helper" "$LOOSE_BIN/yuzu-session-helper"
+    [[ ! -e "$recovery/LaunchAgents/com.yuzu.session-helper.plist" ]] || \
+        ditto "$recovery/LaunchAgents/com.yuzu.session-helper.plist" "$HELPER_PLIST"
     # A package from before #5144 kept the core dylib in /usr/local/lib.
     [[ ! -e "$recovery/loose/legacy-lib/libyuzu_agent_core.dylib" ]] || \
         ditto "$recovery/loose/legacy-lib/libyuzu_agent_core.dylib" /usr/local/lib/libyuzu_agent_core.dylib
@@ -853,6 +875,8 @@ restore_missing_live_files() {
     copy_back "$recovery/YuzuAgent.app" "$APP"
     copy_back "$recovery/loose/yuzu-agent" "$LOOSE_BIN/yuzu-agent"
     copy_back "$recovery/loose/libyuzu_agent_core.dylib" "$LOOSE_BIN/libyuzu_agent_core.dylib"
+    copy_back "$recovery/loose/yuzu-session-helper" "$LOOSE_BIN/yuzu-session-helper"
+    copy_back "$recovery/LaunchAgents/com.yuzu.session-helper.plist" "$HELPER_PLIST"
     copy_back "$recovery/loose/legacy-lib/libyuzu_agent_core.dylib" /usr/local/lib/libyuzu_agent_core.dylib
     copy_back "$recovery/package-mode" "$MODE_FILE"
     copy_back "$recovery/package-files.list" "$MANIFEST"
@@ -972,6 +996,8 @@ rm -rf "$APP"
 # An updater rollback file belongs to the code being replaced (ch-4, rd-5).
 rm -f "$LOOSE_BIN/yuzu-agent" "$LOOSE_BIN/libyuzu_agent_core.dylib" /usr/local/lib/libyuzu_agent_core.dylib \
       "$LOOSE_BIN/yuzu-agent.old" "$LOOSE_BIN/.yuzu-update-verified"
+# The session helper and its LaunchAgent plist belong to the loose lane alone.
+rm -f "$LOOSE_BIN/yuzu-session-helper" "$HELPER_PLIST"
 if [[ "$MODE" == "bundle" ]]; then
     mv "$INCOMING_APP" "$APP"
     rm -f "$INCOMING_BUNDLE_ARCHIVE"
@@ -979,6 +1005,8 @@ else
     mv "$LOOSE_BIN/.yuzu-agent.incoming" "$LOOSE_BIN/yuzu-agent"
     [[ ! -e "$LOOSE_BIN/.libyuzu_agent_core.incoming.dylib" ]] || \
         mv "$LOOSE_BIN/.libyuzu_agent_core.incoming.dylib" "$LOOSE_BIN/libyuzu_agent_core.dylib"
+    mv "$LOOSE_BIN/.yuzu-session-helper.incoming" "$LOOSE_BIN/yuzu-session-helper"
+    mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"
 fi
 mkdir -p "$PLUGIN_DIR"
 for incoming_plugin in "$INCOMING_PLUGIN_DIR"/*; do
@@ -1010,6 +1038,9 @@ else
         chmod -N "$LOOSE_BIN/libyuzu_agent_core.dylib"
         chmod go-w "$LOOSE_BIN/libyuzu_agent_core.dylib"
     fi
+    chown root:wheel "$LOOSE_BIN/yuzu-session-helper" "$HELPER_PLIST"
+    chmod -N "$LOOSE_BIN/yuzu-session-helper" "$HELPER_PLIST"
+    chmod go-w "$LOOSE_BIN/yuzu-session-helper" "$HELPER_PLIST"
     harden_managed_plugins "$MANIFEST"
 fi
 sync

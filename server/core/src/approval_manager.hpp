@@ -547,7 +547,8 @@ struct ConsumeError {
     /// cases, so an empty `sqlstate` DOES take the transient arm if that
     /// `kStoreError` ever reaches `approval_store_error_body` (see
     /// `consume_ticket`'s guard-clause comment for why this is harmless
-    /// today — the sole production caller never triggers them).
+    /// today — neither production caller, the MCP recall or the file search job route,
+    /// triggers them: each pre-validates the id and names a non-empty `consumed_by`).
     std::string sqlstate;
     /// True ONLY when the #2442 cross-surface/cross-submitter binding check's
     /// own read (`get_checked` inside `consume_ticket`) is the thing that

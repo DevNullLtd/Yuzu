@@ -91,6 +91,13 @@ using AdminAnswer = std::expected<bool, std::string>;
 AdminAnswer not_admin() { return false; }
 AdminAnswer admin_unavailable() { return std::unexpected(std::string("auth store unavailable")); }
 
+/// An arming check (the dispatch-permission question) that permits every creator: for a runner whose
+/// test is not about it.
+AdminAnswer permits(const std::string&, const std::string&, const std::string&,
+                    const std::unordered_map<std::string, std::string>&) {
+    return true;
+}
+
 ConfinedDispatchOutcome delivered() {
     ConfinedDispatchOutcome outcome;
     outcome.sent = 1;
@@ -259,6 +266,7 @@ public:
     std::vector<std::string> resolver_asked;
     std::map<std::string, AdminAnswer> admin; // by creator; absent = an administrator
     std::vector<std::string> admin_asked;
+    std::map<std::string, AdminAnswer> arming; // dispatch permission by creator; absent = permitted
     std::vector<Sent> sent;
     std::function<ConfinedDispatchOutcome(const Sent&)> on_dispatch; // unset = delivered
     std::map<std::string, ChunkRead> answers; // by execution id; absent = no row stored
@@ -364,6 +372,12 @@ public:
                           })
                     : std::function<AdminAnswer(const std::string&, const std::string&,
                                                 const std::string&)>{},
+            .arming_check =
+                [this](const std::string& principal, const std::string&, const std::string&,
+                       const std::unordered_map<std::string, std::string>&) -> AdminAnswer {
+                const auto it = arming.find(principal);
+                return it == arming.end() ? AdminAnswer{true} : it->second;
+            },
         }};
     }
 
@@ -465,6 +479,7 @@ TEST_CASE("FileSearchJobRunner create refuses in order: targets, entitlement, co
                 return visibility;
             },
         .audit = audit_log.sink(),
+        .arming_check = permits,
     }};
     const auto refusal = [&](std::vector<std::string> ids, bool confirm) {
         const auto made = runner.create(spec(), std::move(ids), confirm, "alice");
@@ -545,6 +560,7 @@ TEST_CASE("FileSearchJobRunner create asks the administrator after the entitleme
                 return answer;
             },
         .audit = audit_log.sink(),
+        .arming_check = permits,
     };
     FileSearchJobRunner runner{deps};
     deps.admin_for = nullptr; // the same runner, with the administrator check unwired
@@ -577,6 +593,185 @@ TEST_CASE("FileSearchJobRunner create asks the administrator after the entitleme
     answer = true;
     CHECK(refusal(runner, agents(3), false) == "unavailable");
     CHECK(admin_calls == 3);
+}
+
+TEST_CASE("FileSearchJobRunner create and precheck ask the dispatch permission after the "
+          "entitlement and before the confirmation",
+          "[file_search_job]") {
+    struct Ask {
+        std::string principal;
+        std::string plugin;
+        std::string action;
+        std::map<std::string, std::string> parameters;
+    };
+    std::vector<Ask> asked;
+    AdminAnswer arming = true;
+    ForensicsVisibility visibility = granted();
+    int admin_calls = 0;
+    AuditLog audit_log;
+    FileSearchJobRunner::Deps deps{
+        .forensics_for = [&](const std::string&) { return visibility; },
+        .admin_for =
+            [&](const std::string&) {
+                ++admin_calls;
+                return AdminAnswer{true};
+            },
+        .audit = audit_log.sink(),
+        .arming_check =
+            [&](const std::string& principal, const std::string& plugin, const std::string& action,
+                const std::unordered_map<std::string, std::string>& parameters) {
+                asked.push_back({principal, plugin, action,
+                                 std::map<std::string, std::string>(parameters.begin(),
+                                                                    parameters.end())});
+                return arming;
+            },
+    };
+    FileSearchJobRunner runner{deps};
+    const auto created = [&](std::vector<std::string> ids, bool confirm) {
+        const auto made = runner.create(spec(), std::move(ids), confirm, "alice");
+        return made ? std::string("(created)") : made.error();
+    };
+    const auto prechecked = [&](std::vector<std::string> ids, bool confirm) {
+        const auto checked = runner.precheck(spec(), std::move(ids), confirm, "alice");
+        return checked ? std::string("(subject)") : checked.error();
+    };
+
+    // The question is the slice's own pair with the job's own arguments, put for the creator.
+    arming = false;
+    CHECK(created(agents(3), false) == "file_retrieval_read_required");
+    REQUIRE(asked.size() == 1);
+    CHECK(asked.front().principal == "alice");
+    CHECK(asked.front().plugin == "file_search");
+    CHECK(asked.front().action == "search");
+    CHECK(asked.front().parameters ==
+          std::map<std::string, std::string>{{"root", "/srv"}, {"pattern", "*.log"}, {"kinds", "files"}});
+
+    // A refusal is the caller's: create writes ONE denied row naming it, precheck writes none, and
+    // neither goes on to ask the administrator.
+    REQUIRE(audit_log.rows.size() == 1);
+    CHECK(audit_log.rows.front().result == "denied");
+    CHECK(audit_log.rows.front().detail.starts_with("reason=file_retrieval_read_required "));
+    CHECK(prechecked(agents(3), false) == "file_retrieval_read_required");
+    CHECK(audit_log.rows.size() == 1);
+    CHECK(admin_calls == 0);
+
+    // It comes after the entitlement (a creator without Forensics:Read is told that first, and the
+    // permission is not asked) and before the confirmation (a creator who may not send is not asked
+    // to confirm).
+    asked.clear();
+    visibility = denied();
+    CHECK(created(agents(3), false) == "forensics_read_required");
+    visibility = unknown();
+    CHECK(created(agents(3), false) == "unavailable");
+    CHECK(asked.empty());
+    visibility = granted();
+    CHECK(created(agents(101), false) == "file_retrieval_read_required");
+    arming = true;
+    CHECK(created(agents(101), false) == "confirmation_required");
+    CHECK(prechecked(agents(101), false) == "confirmation_required");
+
+    // An answer that could not be determined is a fault of the server: unavailable, and no row.
+    const std::size_t rows = audit_log.rows.size();
+    arming = admin_unavailable();
+    CHECK(created(agents(3), false) == "unavailable");
+    CHECK(prechecked(agents(3), false) == "unavailable");
+    CHECK(audit_log.rows.size() == rows);
+
+    // A runner with no arming check cannot answer it: unavailable, never a permit.
+    deps.arming_check = nullptr;
+    FileSearchJobRunner unwired{deps};
+    CHECK(unwired.create(spec(), agents(3), false, "alice").error() == "unavailable");
+    CHECK(unwired.precheck(spec(), agents(3), false, "alice").error() == "unavailable");
+    CHECK(audit_log.rows.size() == rows);
+    CHECK(admin_calls == 0);
+}
+
+TEST_CASE("FileSearchJobRunner precheck answers the token create answers for each refusal that "
+          "precedes the administrator, and writes no row",
+          "[file_search_job]") {
+    int admin_calls = 0;
+    int cover_calls = 0;
+    int dispatches = 0;
+    ForensicsVisibility visibility = granted();
+    AuditLog audit_log;
+    FileSearchJobRunner runner{FileSearchJobRunner::Deps{
+        .dispatch =
+            [&](const std::string&, const std::string&, const std::vector<std::string>&,
+                const std::unordered_map<std::string, std::string>&, const std::string&,
+                const DispatchCaller&) {
+                ++dispatches;
+                return delivered();
+            },
+        .forensics_for = [&](const std::string&) { return visibility; },
+        .admin_for =
+            [&](const std::string&) {
+                ++admin_calls;
+                return AdminAnswer{true};
+            },
+        .audit = audit_log.sink(),
+        .approval_covers =
+            [&](const std::string&, const std::string&, const std::string&) -> AdminAnswer {
+            ++cover_calls;
+            return true;
+        },
+        .arming_check = permits,
+    }};
+
+    struct Case {
+        FileSearchJobRunner::JobSpec shape;
+        std::vector<std::string> ids;
+        bool confirm;
+        ForensicsVisibility visible;
+        std::string token;
+    };
+    const std::vector<Case> cases{
+        {{"", "*.log", "files"}, agents(3), true, granted(), "invalid_root"},
+        {{"/srv", "", "files"}, agents(3), true, granted(), "invalid_pattern"},
+        {{"/srv", "*.log", "nope"}, agents(3), true, granted(), "invalid_kinds"},
+        {spec(), {"agent-1", "agent-2\n"}, true, granted(), "invalid_targets"},
+        {spec(), {"", ""}, true, granted(), "empty_targets"},
+        {spec(), agents(3), true, denied(), "forensics_read_required"},
+        {spec(), agents(3), true, unknown(), "unavailable"},
+        {spec(), agents(101), false, granted(), "confirmation_required"},
+    };
+
+    // Every precheck first: none of them writes a row or asks the administrator, the approval
+    // store or the dispatch seam.
+    for (const auto& c : cases) {
+        visibility = c.visible;
+        const auto checked = runner.precheck(c.shape, c.ids, c.confirm, "alice");
+        INFO(c.token);
+        REQUIRE_FALSE(checked.has_value());
+        CHECK(checked.error() == c.token);
+    }
+    CHECK(audit_log.rows.empty());
+    CHECK(admin_calls == 0);
+    CHECK(cover_calls == 0);
+    CHECK(dispatches == 0);
+
+    // Then create: the same token for each.
+    for (const auto& c : cases) {
+        visibility = c.visible;
+        const auto made = runner.create(c.shape, c.ids, c.confirm, "alice");
+        INFO(c.token);
+        REQUIRE_FALSE(made.has_value());
+        CHECK(made.error() == c.token);
+    }
+
+    // A request that passes every check answers the approval subject, over the sorted distinct ids.
+    visibility = granted();
+    auto shuffled = agents(3);
+    std::ranges::reverse(shuffled);
+    shuffled.push_back(shuffled.front()); // a repeat is one id
+    const auto subject = runner.precheck(spec(), shuffled, false, "alice");
+    REQUIRE(subject.has_value());
+    CHECK(*subject == subject_of(agents(3)));
+
+    // An unwired entitlement resolver is a fault of the server, not a grant.
+    FileSearchJobRunner unwired{FileSearchJobRunner::Deps{.audit = audit_log.sink()}};
+    const auto none = unwired.precheck(spec(), agents(3), false, "alice");
+    REQUIRE_FALSE(none.has_value());
+    CHECK(none.error() == "unavailable");
 }
 
 TEST_CASE("read_slice_chunks reports an unreadable response store as nullopt",
@@ -673,6 +868,42 @@ TEST_CASE("FileSearchJobRunner create stores a job only with the confirmation it
 
     CHECK(fx.job(fx.create(runner, agents(3))).status == "running"); // too small for a trial
     CHECK(fx.sent.empty()); // create never dispatches
+}
+
+TEST_CASE("FileSearchJobRunner precheck stores nothing and asks only the entitlement",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+
+    const auto subject = runner.precheck(spec(), agents(5), false, "alice");
+    REQUIRE(subject.has_value());
+    CHECK(*subject == subject_of(agents(5)));
+    // The subject is the one create's approval question names.
+    fx.on_cover = [](const CoverAsk&) { return AdminAnswer{true}; };
+    fx.audit_log.rows.clear();
+    const auto made = runner.create(spec(), agents(5), false, "alice", "ticket-1");
+    REQUIRE(made.has_value());
+    REQUIRE(fx.cover_asked.size() == 1);
+    CHECK(fx.cover_asked.front().subject == *subject);
+
+    // A precheck of another request stores no job and writes no row.
+    fx.audit_log.rows.clear();
+    fx.admin_asked.clear();
+    fx.cover_asked.clear();
+    const auto before = fx.store->list_active().value().size();
+    REQUIRE(runner.precheck(spec(), agents(7), false, "alice").has_value());
+    CHECK(fx.store->list_active().value().size() == before);
+    CHECK(fx.audit_log.rows.empty());
+    CHECK(fx.admin_asked.empty());
+    CHECK(fx.cover_asked.empty());
+    CHECK(fx.sent.empty());
+
+    // An entitlement that cannot be determined is unavailable, and nothing else is asked.
+    fx.visibility.insert_or_assign("alice", unknown());
+    const auto held = runner.precheck(spec(), agents(5), false, "alice");
+    REQUIRE_FALSE(held.has_value());
+    CHECK(held.error() == "unavailable");
+    CHECK(fx.admin_asked.empty());
 }
 
 // ── dispatch ────────────────────────────────────────────────────────────────
@@ -2213,12 +2444,15 @@ TEST_CASE("FileSearchJobRunner create writes one denied row for every refusal th
           "[file_search_job]") {
     ForensicsVisibility visibility = granted();
     AdminAnswer admin = true;
+    AdminAnswer arming = true;
     AuditLog audit_log;
     // No store: every refusal below is decided before the store is reached.
     FileSearchJobRunner runner{FileSearchJobRunner::Deps{
         .forensics_for = [&](const std::string&) { return visibility; },
         .admin_for = [&](const std::string&) { return admin; },
         .audit = audit_log.sink(),
+        .arming_check = [&](const std::string&, const std::string&, const std::string&,
+                            const std::unordered_map<std::string, std::string>&) { return arming; },
     }};
     const FileSearchJobRunner::Origin origin{"Operator", "10.0.0.7", "curl/8", "sess-1", "human"};
     const auto attempt = [&](const FileSearchJobRunner::JobSpec& shape, std::vector<std::string> ids,
@@ -2262,6 +2496,9 @@ TEST_CASE("FileSearchJobRunner create writes one denied row for every refusal th
     visibility = denied();
     rows_after("forensics_read_required", spec(), agents(3), 3);
     visibility = granted();
+    arming = false;
+    rows_after("file_retrieval_read_required", spec(), agents(3), 3);
+    arming = true;
     rows_after("confirmation_required", spec(), agents(101), 101);
     admin = false;
     rows_after("creator_not_administrator", spec(), agents(3), 3);
@@ -2271,6 +2508,9 @@ TEST_CASE("FileSearchJobRunner create writes one denied row for every refusal th
     visibility = unknown();
     CHECK(attempt(spec(), agents(3), false) == "unavailable");
     visibility = granted();
+    arming = admin_unavailable();
+    CHECK(attempt(spec(), agents(3), false) == "unavailable");
+    arming = true;
     admin = admin_unavailable();
     CHECK(attempt(spec(), agents(3), false) == "unavailable");
     admin = true; // an administrator, and no store to write the job to
@@ -2605,6 +2845,98 @@ TEST_CASE("FileSearchJobRunner cancel answers not_found alike for an unknown id 
     REQUIRE_FALSE(unknown_to_admin.has_value());
     CHECK(unknown_to_admin.error() == "not_found");
     CHECK(fx.audit_log.rows.empty());
+}
+
+TEST_CASE("FileSearchJobRunner view: the creator and an administrator read a job, anyone else reads "
+          "not_found, and no row is written",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3), "alice");
+    fx.admin.insert_or_assign("bob", not_admin());
+    fx.audit_log.rows.clear();
+    fx.admin_asked.clear();
+
+    const auto own = runner.view(job, "alice");
+    REQUIRE(own.has_value());
+    CHECK(own->job.job_id == job);
+    CHECK(own->job.created_by == "alice");
+    CHECK(own->devices.pending == 3);
+    CHECK(fx.admin_asked.empty()); // the creator is not asked for a role
+
+    const auto admin = runner.view(job, "root"); // an administrator reads another creator's job
+    REQUIRE(admin.has_value());
+    CHECK(admin->job.created_by == "alice");
+    CHECK(fx.admin_asked == std::vector<std::string>{"root"});
+
+    // Another creator who is not an administrator, and an unknown id, read the same answer.
+    const auto stranger = runner.view(job, "bob");
+    REQUIRE_FALSE(stranger.has_value());
+    CHECK(stranger.error() == "not_found");
+    const auto unknown_to_bob = runner.view("no-such-job", "bob");
+    REQUIRE_FALSE(unknown_to_bob.has_value());
+    CHECK(unknown_to_bob.error() == "not_found");
+    const auto unknown_to_root = runner.view("no-such-job", "root");
+    REQUIRE_FALSE(unknown_to_root.has_value());
+    CHECK(unknown_to_root.error() == "not_found");
+    CHECK(fx.audit_log.rows.empty()); // a read writes no row, a refused one included
+}
+
+TEST_CASE("FileSearchJobRunner view: an administrator check or a view read that cannot answer is "
+          "unavailable",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3), "alice");
+
+    fx.admin.insert_or_assign("bob", admin_unavailable());
+    const auto held = runner.view(job, "bob");
+    REQUIRE_FALSE(held.has_value());
+    CHECK(held.error() == "unavailable");
+
+    // The lookup of the job row answers; the one statement that also counts the devices cannot.
+    // The answer is a refusal, never zero counts.
+    fx.exec("ALTER TABLE file_search_job_store.job_device RENAME TO job_device_moved");
+    const auto unreadable = runner.view(job, "alice");
+    REQUIRE_FALSE(unreadable.has_value());
+    CHECK(unreadable.error() == "unavailable");
+
+    // A runner with no store reads nothing.
+    FileSearchJobRunner unwired{FileSearchJobRunner::Deps{}};
+    const auto none = unwired.view(job, "alice");
+    REQUIRE_FALSE(none.has_value());
+    CHECK(none.error() == "unavailable");
+}
+
+TEST_CASE("FileSearchJobRunner view: a job whose devices have all settled reads running until a tick "
+          "turn ends it",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3), "alice"); // too small for a trial: running
+    runner.tick();
+    REQUIRE(fx.sent.size() == 3);
+    for (const auto& id : agents(3)) {
+        const auto d = fx.device(job, id);
+        REQUIRE(fx.store
+                    ->record_answer(job, id, d.execution_id, {"done", "", 0, 0, "complete", "", 0},
+                                    {}, fx.now)
+                    .applied);
+    }
+
+    // Every device settled, no tick turn since: the documented reading, decided on status.
+    const auto settled = runner.view(job, "alice");
+    REQUIRE(settled.has_value());
+    CHECK(settled->job.status == "running");
+    CHECK(settled->devices.pending == 0);
+    CHECK(settled->devices.in_flight == 0);
+    CHECK(settled->devices.done == 3);
+
+    runner.tick(); // the turn that ends it
+    const auto ended = runner.view(job, "alice");
+    REQUIRE(ended.has_value());
+    CHECK(ended->job.status == "complete");
+    CHECK(ended->devices.done == 3);
 }
 
 TEST_CASE("FileSearchJobRunner cancel of an ended job answers its status, changes nothing and writes "

@@ -105,8 +105,8 @@ TEST_CASE("step-up policy: kFactorCredential is exactly the two factor-credentia
 
 TEST_CASE("step-up policy: the table's total and per-class row counts are pinned",
           "[stepup][policy]") {
-    // Executable pins for the table counts (266 mutating REST routes: 41 required, 2
-    // factor-credential, 3 own-gate, 147 exempt, 73 pending; #2146 batch C added the eight v1
+    // Executable pins for the table counts (268 mutating REST routes: 41 required, 2
+    // factor-credential, 3 own-gate, 149 exempt, 73 pending; #2146 batch C added the eight v1
     // instruction-definition and instruction-set authoring rows (create, update, delete, import,
     // yaml, validate-yaml, set create, set delete); #2146 batch B added the two v1 execution
     // cancel/rerun rows, the v1 commands row, the v1 instruction-definition execute row and the
@@ -115,16 +115,35 @@ TEST_CASE("step-up policy: the table's total and per-class row counts are pinned
     // added its POST and DELETE rows, ADR-0070 R1 added four revocation-source rows, the DEX
     // Scoring tab added its save, preview and reset rows, the removals feed epoch bump added its
     // POST row, the query-parameter form of the RBAC role unassign added its DELETE row, and the
-    // policy fragment re-approve route added its POST row, and the DEX per-device perf and procperf
-    // reads added two read-shaped POST rows). A row added or reclassified without
+    // policy fragment re-approve route added its POST row, the DEX per-device perf and procperf
+    // reads added two read-shaped POST rows, and the file search job routes added the create and
+    // cancel POST rows). A row added or reclassified without
     // these numbers moving together fails here.
-    CHECK(kStepUpPolicyCount == 266);
-    CHECK(count_class(StepUpClass::kExempt) == 147);
+    CHECK(kStepUpPolicyCount == 268);
+    CHECK(count_class(StepUpClass::kExempt) == 149);
     CHECK(count_class(StepUpClass::kPendingRuling) == 73);
     CHECK(count_class(StepUpClass::kRequired) + count_class(StepUpClass::kFactorCredential) +
               count_class(StepUpClass::kOwnGate) + count_class(StepUpClass::kStrong) +
               count_class(StepUpClass::kExempt) + count_class(StepUpClass::kPendingRuling) ==
           kStepUpPolicyCount);
+}
+
+TEST_CASE("step-up policy: the file search job create and cancel POSTs are exempt under their own "
+          "reasons",
+          "[stepup][policy]") {
+    // Create is execution dispatch (its gate is the runner's administrator-or-ticket rule and the
+    // approval); cancel closes a job and starts no work. The status GET is not a mutation and has no row.
+    const auto* create = step_up_policy_for("POST", R"(/api/v1/file-search/jobs)");
+    const auto* cancel = step_up_policy_for(
+        "POST", R"(/api/v1/file-search/jobs/([A-Za-z0-9_-]{1,128})/cancel)");
+    REQUIRE(create != nullptr);
+    REQUIRE(cancel != nullptr);
+    CHECK(create->cls == StepUpClass::kExempt);
+    CHECK(create->reason == step_up_detail::kExecutionDispatch);
+    CHECK(cancel->cls == StepUpClass::kExempt);
+    CHECK(cancel->reason == step_up_detail::kCancelsRecord);
+    CHECK(step_up_policy_for("GET", R"(/api/v1/file-search/jobs/([A-Za-z0-9_-]{1,128}))") ==
+          nullptr);
 }
 
 TEST_CASE("step-up policy: the DEX Scoring tab's three POSTs are exempt operational data",

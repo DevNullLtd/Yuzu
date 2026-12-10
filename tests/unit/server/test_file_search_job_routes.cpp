@@ -1,0 +1,1175 @@
+// The file search job REST routes: the pure request parse and bounds, the refusal table and the
+// status body (file_search_job_api.hpp). No database, no socket and no real process.
+
+#include "file_search_job_api.hpp"
+#include "file_search_job_routes.hpp"
+#include "instruction_execute.hpp"
+#include "service_scope_policy.hpp"
+#include "test_route_sink.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <nlohmann/json.hpp>
+#include <yuzu/metrics.hpp>
+
+#include <algorithm>
+#include <cstddef>
+#include <expected>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace api = yuzu::server::file_search_job_api;
+namespace routes = yuzu::server::file_search_job_routes;
+namespace fsj = yuzu::server::file_search_job;
+namespace ie = yuzu::server::instruction_execute;
+namespace auth = yuzu::server::auth;
+using yuzu::server::Approval;
+using yuzu::server::AuditEvent;
+using yuzu::server::ConsumeError;
+using yuzu::server::ConsumeFailure;
+using yuzu::server::ConsumePrecondition;
+using yuzu::server::FileSearchJobRunner;
+using yuzu::server::FileSearchJobStore;
+using yuzu::server::StoreReadError;
+using yuzu::server::SubmitError;
+using yuzu::server::SubmitFailure;
+using yuzu::server::test::TestRouteSink;
+using nlohmann::json;
+
+namespace {
+
+json valid_body() {
+    return json{{"root", "/srv"}, {"pattern", "*.log"}, {"agent_ids", json::array({"a1", "a2"})}};
+}
+
+std::string refusal_of(const json& body) {
+    const auto parsed = api::parse_create_request(body);
+    return parsed ? std::string("(parsed)") : parsed.error();
+}
+
+bool is_valid_utf8_json(const std::string& text) {
+    try {
+        static_cast<void>(json(text).dump());
+        return true;
+    } catch (const json::exception&) {
+        return false;
+    }
+}
+
+} // namespace
+
+// ── the request parse ───────────────────────────────────────────────────────
+
+TEST_CASE("file search job routes: a valid body parses to its spec, ids, confirm and approval id",
+          "[file_search_job][routes]") {
+    auto body = valid_body();
+    body["kinds"] = "both";
+    body["confirm"] = true;
+    body["approval_id"] = "ticket-1";
+    const auto parsed = api::parse_create_request(body);
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->spec.root == "/srv");
+    CHECK(parsed->spec.pattern == "*.log");
+    CHECK(parsed->spec.kinds == "both");
+    CHECK(parsed->agent_ids == std::vector<std::string>{"a1", "a2"});
+    CHECK(parsed->confirm);
+    CHECK(parsed->approval_id == "ticket-1");
+
+    const auto minimal = api::parse_create_request(valid_body());
+    REQUIRE(minimal.has_value());
+    CHECK(minimal->spec.kinds.empty());
+    CHECK_FALSE(minimal->confirm);
+    CHECK(minimal->approval_id.empty());
+
+    // An empty id list is the runner's refusal (`empty_targets`, with its audit row), not the parse's.
+    auto none = valid_body();
+    none["agent_ids"] = json::array();
+    CHECK(api::parse_create_request(none).has_value());
+}
+
+TEST_CASE("file search job routes: a body that is not an object with the three required keys is refused",
+          "[file_search_job][routes]") {
+    CHECK(refusal_of(json::array()) == "request body must be a JSON object");
+    CHECK(refusal_of(json("text")) == "request body must be a JSON object");
+    CHECK(refusal_of(json(nullptr)) == "request body must be a JSON object");
+
+    for (const char* missing : {"root", "pattern", "agent_ids"}) {
+        auto body = valid_body();
+        body.erase(missing);
+        INFO(missing);
+        CHECK(refusal_of(body) != "(parsed)");
+    }
+    auto wrong = valid_body();
+    wrong["root"] = 5;
+    CHECK(refusal_of(wrong) == "root is required and must be a string");
+    wrong = valid_body();
+    wrong["pattern"] = json::array();
+    CHECK(refusal_of(wrong) == "pattern is required and must be a string");
+    wrong = valid_body();
+    wrong["kinds"] = 5;
+    CHECK(refusal_of(wrong) == "kinds must be a string");
+    wrong = valid_body();
+    wrong["agent_ids"] = "a1";
+    CHECK(refusal_of(wrong) == "agent_ids is required and must be an array of strings");
+    wrong = valid_body();
+    wrong["agent_ids"] = json::array({"a1", 2});
+    CHECK(refusal_of(wrong) == "agent_ids must contain only strings");
+}
+
+TEST_CASE("file search job routes: an unknown key is refused by name and no other value is echoed",
+          "[file_search_job][routes]") {
+    for (const char* key : {"scope", "group", "scope_expression", "kind"}) {
+        auto body = valid_body();
+        body[key] = "x";
+        INFO(key);
+        CHECK(refusal_of(body) == std::string("unknown request field ") + key);
+    }
+
+    // No other value of the request reaches a message: a field that is refused is refused with its
+    // fixed text, never with the value it held.
+    const auto secret_body = [] {
+        return json{{"root", "SECRET-VALUE"},
+                    {"pattern", "SECRET-VALUE"},
+                    {"kinds", "SECRET-VALUE"},
+                    {"agent_ids", json::array({"SECRET-VALUE"})},
+                    {"confirm", true},
+                    {"approval_id", "SECRET-VALUE"}};
+    };
+    const auto refused_with = [&](const char* field, const json& wrong) {
+        auto body = secret_body();
+        body[field] = wrong;
+        const auto message = refusal_of(body);
+        INFO(field);
+        CHECK(message != "(parsed)");
+        CHECK(message.find("SECRET") == std::string::npos);
+    };
+    refused_with("root", json::array({"SECRET-VALUE"}));
+    refused_with("pattern", json::array({"SECRET-VALUE"}));
+    refused_with("kinds", json::array({"SECRET-VALUE"}));
+    refused_with("agent_ids", json("SECRET-VALUE"));
+    refused_with("agent_ids", json::array({"SECRET-VALUE", 7}));
+    refused_with("confirm", json("SECRET-VALUE"));
+    refused_with("approval_id", json("SECRET VALUE")); // a space is outside the token bytes
+    refused_with("approval_id", json::array({"SECRET-VALUE"}));
+}
+
+TEST_CASE("file search job routes: an unknown key is echoed cut to 64 bytes, as valid UTF-8",
+          "[file_search_job][routes]") {
+    CHECK(api::kMaxEchoedKeyBytes == 64);
+
+    auto huge = valid_body();
+    huge[std::string(1024 * 1024, 'k')] = 1;
+    const auto message = refusal_of(huge);
+    CHECK(message.size() < 200);
+    CHECK(message == "unknown request field " + std::string(64, 'k'));
+
+    // A cut inside a multi-byte sequence: 63 ASCII bytes, then U+00E9 (two bytes) cut after its
+    // lead byte. The lead byte maps to one '_', so the message is still valid UTF-8.
+    auto cut = valid_body();
+    cut[std::string(63, 'a') + "\xC3\xA9"] = 1;
+    const auto cut_message = refusal_of(cut);
+    CHECK(cut_message == "unknown request field " + std::string(63, 'a') + "_");
+    CHECK(is_valid_utf8_json(cut_message));
+
+    // A key that fits, with a multi-byte character, is echoed whole.
+    auto fits = valid_body();
+    fits["caf\xC3\xA9"] = 1;
+    const auto fits_message = refusal_of(fits);
+    CHECK(fits_message == "unknown request field caf\xC3\xA9");
+    CHECK(is_valid_utf8_json(fits_message));
+
+    // Characters that structure an audit or log line are neutralised.
+    auto structural = valid_body();
+    structural["a b=c,d"] = 1;
+    CHECK(refusal_of(structural) == "unknown request field a_b_c_d");
+}
+
+TEST_CASE("file search job routes: confirm is a JSON boolean and an approval id is a bounded token",
+          "[file_search_job][routes]") {
+    for (const json& bad : {json("true"), json(1), json(0), json(nullptr), json::array()}) {
+        auto body = valid_body();
+        body["confirm"] = bad;
+        INFO(bad.dump());
+        CHECK(refusal_of(body) == "confirm must be a JSON boolean");
+    }
+    auto off = valid_body();
+    off["confirm"] = false;
+    const auto parsed = api::parse_create_request(off);
+    REQUIRE(parsed.has_value());
+    CHECK_FALSE(parsed->confirm);
+
+    const auto approval_message = refusal_of([] {
+        auto body = valid_body();
+        body["approval_id"] = "";
+        return body;
+    }());
+    CHECK(approval_message == "approval_id must be 1 to 128 printable characters");
+    for (const json& bad : {json(""), json(5), json(nullptr), json(std::string(129, 'a')),
+                            json("has space"), json("tab\t"), json("\x7F"), json("caf\xC3\xA9"),
+                            json("line\n")}) {
+        auto body = valid_body();
+        body["approval_id"] = bad;
+        INFO(bad.dump());
+        CHECK(refusal_of(body) == approval_message);
+    }
+    for (const std::string good : {std::string(128, 'a'), std::string("t"), std::string("~!"),
+                                   std::string("a-b_c.d")}) {
+        auto body = valid_body();
+        body["approval_id"] = good;
+        INFO(good);
+        const auto ok = api::parse_create_request(body);
+        REQUIRE(ok.has_value());
+        CHECK(ok->approval_id == good);
+    }
+}
+
+TEST_CASE("file search job routes: the id list holds at most 10000 ids", "[file_search_job][routes]") {
+    CHECK(api::kMaxJobTargets == 10000);
+
+    json ids = json::array();
+    for (std::size_t i = 0; i < api::kMaxJobTargets; ++i)
+        ids.push_back("agent-" + std::to_string(i));
+    auto body = valid_body();
+    body["agent_ids"] = ids;
+    const auto at_limit = api::parse_create_request(body);
+    REQUIRE(at_limit.has_value());
+    CHECK(at_limit->agent_ids.size() == 10000);
+
+    ids.push_back("one-more");
+    body["agent_ids"] = ids;
+    CHECK(refusal_of(body) == "agent_ids has more than 10000 entries");
+}
+
+// ── the refusal table ───────────────────────────────────────────────────────
+
+TEST_CASE("file search job routes: each refusal token has its status, retry hint and permission",
+          "[file_search_job][routes]") {
+    CHECK(api::kRetryAfterMs == 5000);
+
+    struct Expect {
+        const char* token;
+        int http;
+        bool retryable;
+        bool audit_failed;
+        const char* permission;
+    };
+    const std::vector<Expect> expected{
+        // the runner's create and cancel tokens
+        {"invalid_root", 400, false, false, ""},
+        {"invalid_pattern", 400, false, false, ""},
+        {"invalid_kinds", 400, false, false, ""},
+        {"invalid_targets", 400, false, false, ""},
+        {"empty_targets", 400, false, false, ""},
+        {"confirmation_required", 400, false, false, ""},
+        {"forensics_read_required", 403, false, false, "Forensics:Read"},
+        {"file_retrieval_read_required", 403, false, false, "FileRetrieval:Read"},
+        {"creator_not_administrator", 403, false, false, ""},
+        {"approval_refused", 403, false, false, ""},
+        {"unavailable", 503, true, false, ""},
+        {"audit_unavailable", 503, true, true, ""},
+        {"not_found", 404, false, false, ""},
+        // the approval mint
+        {"approval_cap_reached", 429, false, false, ""},
+        {"approval_unavailable", 503, true, false, ""},
+        {"approval_queue_full", 503, false, false, ""},
+        {"approval_submit_failed", 500, false, false, ""},
+    };
+    REQUIRE(api::kRefusals.size() == expected.size());
+    for (const auto& e : expected) {
+        const auto& r = api::refusal_for(e.token);
+        INFO(e.token);
+        CHECK(r.token == e.token);
+        CHECK(r.http == e.http);
+        CHECK(r.retryable == e.retryable);
+        CHECK(r.audit_failed == e.audit_failed);
+        CHECK(r.permission == e.permission);
+        CHECK_FALSE(r.message.empty());
+    }
+    // One row per token.
+    for (const auto& a : api::kRefusals)
+        CHECK(std::ranges::count_if(api::kRefusals, [&](const auto& b) { return b.token == a.token; }) == 1);
+
+    // A token the table does not know is a server fault with no hint.
+    const auto& unknown = api::refusal_for("something_else");
+    CHECK(unknown.http == 500);
+    CHECK_FALSE(unknown.retryable);
+    CHECK_FALSE(unknown.audit_failed);
+    CHECK(unknown.permission.empty());
+    CHECK(api::refusal_for("").http == 500);
+}
+
+// ── the status body ─────────────────────────────────────────────────────────
+
+TEST_CASE("file search job routes: the status body holds the request, the state and the device counts",
+          "[file_search_job][routes]") {
+    FileSearchJobStore::JobView view;
+    view.job.job_id = "j1";
+    view.job.created_by = "alice";
+    view.job.root = "/srv";
+    view.job.pattern = "*.log";
+    view.job.kinds = "files";
+    view.job.status = "running";
+    view.job.total = 7;
+    view.job.created_at_ms = 1000;
+    view.job.deadline_at_ms = 90000;
+    view.job.completed_at_ms = 0;
+    view.devices = {.pending = 1, .in_flight = 2, .done = 3, .capped = 4, .unknown = 5, .failed = 6};
+
+    const json active = api::status_json(view);
+    CHECK(active.size() == 11);
+    CHECK(active.at("job_id") == "j1");
+    CHECK(active.at("status") == "running");
+    CHECK(active.at("reason") == "");
+    CHECK(active.at("root") == "/srv");
+    CHECK(active.at("pattern") == "*.log");
+    CHECK(active.at("kinds") == "files");
+    CHECK(active.at("total") == 7);
+    CHECK(active.at("created_at_ms") == 1000);
+    CHECK(active.at("deadline_at_ms") == 90000);
+    CHECK(active.at("completed_at_ms").is_null()); // null while the job is active
+    const json& devices = active.at("devices");
+    CHECK(devices.size() == 6);
+    CHECK(devices.at("pending") == 1);
+    CHECK(devices.at("in_flight") == 2);
+    CHECK(devices.at("done") == 3);
+    CHECK(devices.at("capped") == 4);
+    CHECK(devices.at("unknown") == 5);
+    CHECK(devices.at("failed") == 6);
+    // No creator, no approval and no match appears in the body.
+    CHECK_FALSE(active.contains("created_by"));
+    CHECK_FALSE(active.contains("approval_id"));
+
+    view.job.status = "canary";
+    CHECK(api::status_json(view).at("completed_at_ms").is_null());
+
+    view.job.status = "cancelled";
+    view.job.reason = "cancelled";
+    view.job.completed_at_ms = 5000;
+    const json ended = api::status_json(view);
+    CHECK(ended.at("status") == "cancelled");
+    CHECK(ended.at("reason") == "cancelled");
+    CHECK(ended.at("completed_at_ms") == 5000);
+}
+
+// ── the routes over fake ports ──────────────────────────────────────────────
+
+namespace {
+
+struct AuditRow {
+    std::string action;
+    std::string result;
+    std::string target_type;
+    std::string target_id;
+    std::string detail;
+    std::string session;     ///< the user of the session the row was written for
+    std::size_t after_calls; ///< how many port calls had been made when the row was written
+};
+
+constexpr const char* kCreatePath = "/api/v1/file-search/jobs";
+constexpr const char* kStatusPath = "/api/v1/file-search/jobs/job-1";
+constexpr const char* kCancelPath = "/api/v1/file-search/jobs/job-1/cancel";
+
+json create_body() {
+    return json{{"root", "/srv"}, {"pattern", "*.log"}, {"agent_ids", json::array({"a1", "a2"})}};
+}
+
+/// A token session ("api_token" is not a cookie session, so the same-site gate admits it).
+auth::Session token_session(const std::string& name) {
+    auth::Session s;
+    s.username = name;
+    s.role = auth::Role::user;
+    s.auth_source = "api_token";
+    return s;
+}
+
+/// The routes over recording fakes. Declaration order is teardown order reversed: the sink holds
+/// handlers that capture this rig, so it is declared last.
+struct Rig {
+    // ---- the gate ----
+    auth::Session session = token_session("alice");
+    std::optional<auth::Session> second; ///< the second resolution; unset = the same session
+    bool authenticated = true;
+    bool perm_admits = true;
+    int auth_calls = 0;
+    std::vector<std::string> perm_asked;
+    std::vector<AuditRow> audit;
+    bool audit_ok = true;        ///< false: no row persists
+    std::string audit_fails_on;  ///< a row of this result does not persist (empty: none)
+    std::vector<std::string> scope_counted;
+    yuzu::MetricsRegistry metrics;
+
+    // ---- the ports: what they answer ----
+    std::expected<std::string, std::string> precheck_answer{std::string("subject-1")};
+    std::expected<std::string, std::string> create_answer{std::string("job-1")};
+    std::expected<std::optional<FileSearchJobStore::JobRow>, std::string> started_answer{std::nullopt};
+    std::expected<void, ConsumeError> spend_answer{};
+    std::expected<int, StoreReadError> pending_answer{0};
+    std::expected<std::string, SubmitError> mint_answer{std::string("A1B2C3D4E5F6G7H8")};
+    std::expected<FileSearchJobRunner::CancelResult, std::string> cancel_answer{
+        FileSearchJobRunner::CancelResult{"cancelled", "cancelled", true}};
+    std::expected<FileSearchJobStore::JobView, std::string> view_answer{FileSearchJobStore::JobView{}};
+
+    // ---- the ports: what they saw ----
+    std::vector<std::string> calls; ///< port names, in call order
+    struct CreateCall {
+        std::string creator;
+        std::string approval_id;
+        bool confirm;
+        std::vector<std::string> ids;
+        FileSearchJobRunner::Origin origin;
+    };
+    std::vector<CreateCall> creates;
+    std::vector<std::pair<std::string, std::string>> spends; ///< approval id, consumed_by
+    ConsumePrecondition precondition;
+    std::vector<std::pair<std::string, std::string>> mints; ///< submitted_by, subject
+    std::vector<std::string> cancels;
+    std::vector<std::string> views;
+
+    // ---- the audit event the origin is copied from ----
+    std::string user_agent = "agent/1.0";
+
+    TestRouteSink sink;
+
+    routes::Deps deps() {
+        routes::Deps d;
+        d.auth_fn = [this](const httplib::Request&, httplib::Response& res) -> std::optional<auth::Session> {
+            if (!authenticated) {
+                res.status = 401;
+                return std::nullopt;
+            }
+            return ++auth_calls == 1 || !second ? session : *second;
+        };
+        d.perm_fn = [this](const httplib::Request&, httplib::Response& res, const std::string& type,
+                           const std::string& op) {
+            perm_asked.push_back(type + ":" + op);
+            if (!perm_admits)
+                res.status = 403;
+            return perm_admits;
+        };
+        d.audit_as_session = [this](const httplib::Request&, const auth::Session& as,
+                                    const std::string&, const std::string& action,
+                                    const std::string& result, const std::string& type,
+                                    const std::string& id, const std::string& detail) {
+            audit.push_back({action, result, type, id, detail, as.username, calls.size()});
+            return audit_ok && result != audit_fails_on;
+        };
+        d.event_for_session = [this](const httplib::Request&, const auth::Session&,
+                                     const std::string&, const std::string&, const std::string&,
+                                     const std::string&, const std::string&) {
+            AuditEvent ev;
+            ev.source_ip = "10.1.2.3";
+            ev.user_agent = user_agent;
+            ev.session_id = "corr-1";
+            ev.principal_class = "agent";
+            return ev;
+        };
+        d.write_gate.resolve_session = [this](const httplib::Request&) -> std::optional<auth::Session> {
+            return session;
+        };
+        d.service_scope_denied_fn = [this](const std::string& securable) {
+            scope_counted.push_back(securable);
+        };
+        d.metrics = &metrics;
+        d.ports = ports();
+        return d;
+    }
+
+    routes::Ports ports() {
+        routes::Ports p;
+        p.precheck = [this](const FileSearchJobRunner::JobSpec&, const std::vector<std::string>&, bool,
+                            const std::string&) {
+            calls.push_back("precheck");
+            return precheck_answer;
+        };
+        p.create = [this](const FileSearchJobRunner::JobSpec&, const std::vector<std::string>& ids,
+                          bool confirm, const std::string& creator, const std::string& approval_id,
+                          const FileSearchJobRunner::Origin& origin) {
+            calls.push_back("create");
+            creates.push_back({creator, approval_id, confirm, ids, origin});
+            return create_answer;
+        };
+        p.cancel = [this](const std::string& id, const std::string&, const FileSearchJobRunner::Origin&) {
+            calls.push_back("cancel");
+            cancels.push_back(id);
+            return cancel_answer;
+        };
+        p.view = [this](const std::string& id, const std::string&) {
+            calls.push_back("view");
+            views.push_back(id);
+            return view_answer;
+        };
+        p.find_started = [this](const std::string&, const std::string&) {
+            calls.push_back("find_started");
+            return started_answer;
+        };
+        p.spend = [this](const std::string& approval_id, const std::string& consumed_by,
+                         const ConsumePrecondition& check) {
+            calls.push_back("spend");
+            spends.emplace_back(approval_id, consumed_by);
+            precondition = check;
+            return spend_answer;
+        };
+        p.pending_count_for = [this](const std::string&) {
+            calls.push_back("pending_count_for");
+            return pending_answer;
+        };
+        p.mint = [this](const std::string& submitted_by, const std::string& subject) {
+            calls.push_back("mint");
+            mints.emplace_back(submitted_by, subject);
+            return mint_answer;
+        };
+        return p;
+    }
+
+    Rig() { routes::register_file_search_job_routes(sink, deps()); }
+
+    std::unique_ptr<httplib::Response> post(const json& body, const std::string& path = kCreatePath,
+                                            const std::unordered_map<std::string, std::string>& headers = {}) {
+        return sink.dispatch("POST", path, body.dump(), "application/json", headers);
+    }
+    std::unique_ptr<httplib::Response> get(const std::string& path = kStatusPath) { return sink.Get(path); }
+
+    double refused(const char* reason) {
+        return metrics.counter(ie::kApprovalRefusedMetric, {{"reason", reason}}).value();
+    }
+};
+
+json body_of(const httplib::Response& res) { return json::parse(res.body); }
+
+std::string reason_of(const httplib::Response& res) {
+    const auto body = body_of(res);
+    return body.at("error").value("reason", std::string());
+}
+
+/// A body with the correlation id (the one field that differs between two identical answers) removed.
+std::string without_correlation_id(const httplib::Response& res) {
+    auto body = body_of(res);
+    body.at("error").erase("correlation_id");
+    return body.dump();
+}
+
+bool has_header(const httplib::Response& res, const char* name) { return res.has_header(name); }
+
+/// The three requests of the surface, by name.
+struct Route {
+    const char* name;
+    std::function<std::unique_ptr<httplib::Response>(Rig&)> call;
+    const char* verb;
+};
+const std::vector<Route>& all_routes() {
+    static const std::vector<Route> table{
+        {"create", [](Rig& r) { return r.post(create_body()); }, "file_search_job.create"},
+        {"status", [](Rig& r) { return r.get(); }, "file_search_job.view"},
+        {"cancel", [](Rig& r) { return r.post(json::object(), kCancelPath); }, "file_search_job.cancel"},
+    };
+    return table;
+}
+
+} // namespace
+
+TEST_CASE("file search job routes: an unauthenticated request is 401 and calls no port",
+          "[file_search_job][routes]") {
+    for (const auto& route : all_routes()) {
+        Rig rig;
+        rig.authenticated = false;
+        INFO(route.name);
+        CHECK(route.call(rig)->status == 401);
+        CHECK(rig.calls.empty());
+        CHECK(rig.perm_asked.empty());
+    }
+}
+
+TEST_CASE("file search job routes: a caller without Execution:Execute is refused and calls no port",
+          "[file_search_job][routes]") {
+    for (const auto& route : all_routes()) {
+        Rig rig;
+        rig.perm_admits = false;
+        INFO(route.name);
+        CHECK(route.call(rig)->status == 403);
+        CHECK(rig.perm_asked == std::vector<std::string>{"Execution:Execute"});
+        CHECK(rig.calls.empty());
+    }
+}
+
+TEST_CASE("file search job routes: a route with an unwired dependency or port answers 503, never 200",
+          "[file_search_job][routes]") {
+    const auto status_of = [](const routes::Deps& deps, const Route& route) {
+        TestRouteSink sink;
+        routes::register_file_search_job_routes(sink, deps);
+        if (std::string_view(route.name) == "status")
+            return sink.Get(kStatusPath)->status;
+        return sink.Post(std::string(route.name) == "create" ? kCreatePath : kCancelPath,
+                         create_body().dump())
+            ->status;
+    };
+    for (const auto& route : all_routes()) {
+        INFO(route.name);
+        // Nothing wired at all.
+        CHECK(status_of(routes::Deps{}, route) == 503);
+        // Everything but the ports, the origin source, and the session-bound row writer.
+        Rig rig;
+        auto no_ports = rig.deps();
+        no_ports.ports = {};
+        CHECK(status_of(no_ports, route) == 503);
+        auto no_origin = rig.deps();
+        no_origin.event_for_session = nullptr;
+        CHECK(status_of(no_origin, route) == 503);
+        auto no_audit = rig.deps();
+        no_audit.audit_as_session = nullptr;
+        CHECK(status_of(no_audit, route) == 503);
+        CHECK(rig.calls.empty());
+    }
+    // Each port the create sequence uses is needed by it, one by one.
+    for (const char* missing : {"precheck", "create", "find_started", "spend", "pending_count_for", "mint"}) {
+        Rig rig;
+        auto deps = rig.deps();
+        if (std::string_view(missing) == "precheck") deps.ports.precheck = nullptr;
+        if (std::string_view(missing) == "create") deps.ports.create = nullptr;
+        if (std::string_view(missing) == "find_started") deps.ports.find_started = nullptr;
+        if (std::string_view(missing) == "spend") deps.ports.spend = nullptr;
+        if (std::string_view(missing) == "pending_count_for") deps.ports.pending_count_for = nullptr;
+        if (std::string_view(missing) == "mint") deps.ports.mint = nullptr;
+        TestRouteSink sink;
+        routes::register_file_search_job_routes(sink, deps);
+        INFO(missing);
+        const auto res = sink.Post(kCreatePath, create_body().dump());
+        CHECK(res->status == 503);
+        CHECK(reason_of(*res) == "unavailable");
+        CHECK(body_of(*res).at("error").at("retry_after_ms").is_null()); // a wiring defect has no hint
+        CHECK_FALSE(has_header(*res, "Retry-After"));
+        CHECK(rig.calls.empty());
+    }
+}
+
+TEST_CASE("file search job routes: a service-scoped session is refused by the route itself, with an "
+          "admitting permission stub",
+          "[file_search_job][routes]") {
+    static_assert(yuzu::server::authz::kServiceScopeGlobalSafe.empty());
+    for (const auto& route : all_routes()) {
+        Rig rig;
+        rig.session.token_scope_service = "payments";
+        INFO(route.name);
+        const auto res = route.call(rig);
+        CHECK(res->status == 403);
+        CHECK(rig.perm_asked.empty()); // refused before the permission gate, which would have admitted
+        CHECK(rig.calls.empty());
+        REQUIRE(rig.audit.size() == 1);
+        CHECK(rig.audit.front().action == route.verb);
+        CHECK(rig.audit.front().result == "denied");
+        CHECK(rig.audit.front().session == "alice");
+        CHECK(rig.scope_counted.size() == 1);
+    }
+}
+
+TEST_CASE("file search job routes: an engine session is refused by the route itself, the one control "
+          "before the unbound mint",
+          "[file_search_job][routes]") {
+    for (const auto& route : all_routes()) {
+        Rig rig;
+        rig.session.principal_kind = "engine";
+        rig.session.auth_source = "engine_token";
+        INFO(route.name);
+        // The mint arm would reach the approval store if the route let an engine through.
+        rig.create_answer = std::unexpected(std::string("creator_not_administrator"));
+        const auto res = route.call(rig);
+        CHECK(res->status == 403);
+        CHECK(rig.perm_asked.empty()); // refused before the permission gate, which would have admitted
+        CHECK(rig.calls.empty());      // no precheck, no count, no mint, no lookup, no spend, no create
+        REQUIRE(rig.audit.size() == 1);
+        CHECK(rig.audit.front().action == route.verb);
+        CHECK(rig.audit.front().result == "denied");
+        CHECK(rig.audit.front().detail == "engine_session_denied");
+        CHECK(rig.audit.front().session == "alice");
+    }
+}
+
+TEST_CASE("file search job routes: a second resolution that names another user is 401",
+          "[file_search_job][routes]") {
+    for (const auto& route : all_routes()) {
+        Rig rig;
+        rig.second = token_session("mallory");
+        INFO(route.name);
+        const auto res = route.call(rig);
+        CHECK(res->status == 401);
+        CHECK(reason_of(*res) == "principal_changed");
+        CHECK(rig.calls.empty());
+        REQUIRE(rig.audit.size() == 1);
+        CHECK(rig.audit.front().action == route.verb);
+        CHECK(rig.audit.front().result == "denied");
+        // The row names the principal the request was gated as, never the second resolution.
+        CHECK(rig.audit.front().session == "alice");
+    }
+}
+
+TEST_CASE("file search job routes: a cookie POST must name this site; a token POST and a GET are not "
+          "gated",
+          "[file_search_job][routes]") {
+    struct Post {
+        const char* endpoint;
+        const char* path;
+        json body;
+    };
+    for (const auto& post : {Post{"file_search_job.create", kCreatePath, create_body()},
+                             Post{"file_search_job.cancel", kCancelPath, json::object()}}) {
+        INFO(post.endpoint);
+        Rig rig;
+        rig.session.auth_source = "local"; // a cookie session
+        const auto no_origin = rig.post(post.body, post.path);
+        CHECK(no_origin->status == 403);
+        const auto foreign = rig.post(post.body, post.path,
+                                      {{"Host", "yuzu.example"}, {"Origin", "https://evil.example"}});
+        CHECK(foreign->status == 403);
+        CHECK(rig.calls.empty());
+        REQUIRE(rig.audit.size() == 2);
+        for (const auto& row : rig.audit) {
+            CHECK(row.action == "csrf.denied");
+            CHECK(row.target_id == post.endpoint);
+            CHECK(row.session == "alice");
+        }
+        // This site's own Origin is admitted.
+        const auto own = rig.post(post.body, post.path,
+                                  {{"Host", "yuzu.example"}, {"Origin", "http://yuzu.example"}});
+        CHECK(own->status != 403);
+        CHECK_FALSE(rig.calls.empty());
+
+        // A bearer token is not riding a cookie.
+        Rig token_rig;
+        CHECK(token_rig.post(post.body, post.path)->status != 403);
+        CHECK_FALSE(token_rig.calls.empty());
+    }
+    Rig rig;
+    rig.session.auth_source = "local";
+    CHECK(rig.get()->status == 200); // the status read is not a write
+}
+
+TEST_CASE("file search job routes: a refused body writes no audit row and calls no port",
+          "[file_search_job][routes]") {
+    Rig rig;
+    for (const char* text : {"", "not json", "[1,2]", "{\"root\":", R"({"root":5})",
+                             R"({"root":"/srv","pattern":"*","agent_ids":["a"],"scope":"x"})"}) {
+        const auto res = rig.sink.Post(kCreatePath, text);
+        INFO(text);
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "invalid_request");
+    }
+    CHECK(rig.audit.empty());
+    CHECK(rig.calls.empty());
+    // A body that is not JSON answers one fixed message, never the parser's own text.
+    const auto garbage = rig.sink.Post(kCreatePath, "{\"root\": tru}");
+    CHECK(body_of(*garbage).at("error").at("message") == "request body must be a JSON object");
+}
+
+TEST_CASE("file search job routes: create by an administrator calls create once, with the built Origin",
+          "[file_search_job][routes]") {
+    Rig rig;
+    rig.session.role = auth::Role::user;
+    rig.user_agent = std::string(300, 'u');
+    auto body = create_body();
+    body["confirm"] = true;
+    const auto res = rig.post(body);
+    CHECK(res->status == 202);
+    CHECK(body_of(*res).at("data") == json{{"status", "started"}, {"job_id", "job-1"}});
+    CHECK(rig.calls == std::vector<std::string>{"create"});
+    REQUIRE(rig.creates.size() == 1);
+    const auto& call = rig.creates.front();
+    CHECK(call.creator == "alice");
+    CHECK(call.approval_id.empty());
+    CHECK(call.confirm);
+    CHECK(call.ids == std::vector<std::string>{"a1", "a2"});
+    // The Origin: the effective role, the source address, the session correlator and the class; a
+    // 300-byte User-Agent reaches the port cut to 256.
+    CHECK(call.origin.principal_role == auth::role_to_string(auth::effective_role(rig.session)));
+    CHECK(call.origin.source_ip == "10.1.2.3");
+    CHECK(call.origin.session_id == "corr-1");
+    CHECK(call.origin.principal_class == "agent");
+    CHECK(call.origin.user_agent == std::string(256, 'u'));
+    CHECK(rig.audit.empty()); // the runner writes the create rows; the route writes none of its own
+}
+
+TEST_CASE("file search job routes: the approval mint refuses by its bounds and counts each refusal",
+          "[file_search_job][routes]") {
+    const auto mint_rig = [] {
+        auto rig = std::make_unique<Rig>();
+        rig->create_answer = std::unexpected(std::string("creator_not_administrator"));
+        return rig;
+    };
+    SECTION("an unreadable pending count is a retryable 503 and mints nothing") {
+        auto rig = mint_rig();
+        rig->pending_answer = std::unexpected(StoreReadError{.message = "down"});
+        const auto res = rig->post(create_body());
+        CHECK(res->status == 503);
+        CHECK(reason_of(*res) == "approval_unavailable");
+        CHECK(body_of(*res).at("error").at("retry_after_ms") == 5000);
+        CHECK(res->get_header_value("Retry-After") == "5");
+        CHECK(rig->mints.empty());
+        CHECK(rig->refused("approval_unavailable") == 1.0);
+        REQUIRE(rig->audit.size() == 1);
+        CHECK(rig->audit.front().action == "file_search_job.create");
+        CHECK(rig->audit.front().result == "failure");
+    }
+    SECTION("a full per-account bound is a 429 with no retry hint and mints nothing") {
+        auto rig = mint_rig();
+        CHECK(ie::kSubmitterPendingCap == 25);
+        rig->pending_answer = 25;
+        const auto res = rig->post(create_body());
+        CHECK(res->status == 429);
+        CHECK(reason_of(*res) == "approval_cap_reached");
+        CHECK(body_of(*res).at("error").at("retry_after_ms").is_null());
+        CHECK_FALSE(has_header(*res, "Retry-After"));
+        CHECK(rig->mints.empty());
+        CHECK(rig->refused("approval_cap_reached") == 1.0);
+        REQUIRE(rig->audit.size() == 1);
+        CHECK(rig->audit.front().result == "denied");
+        CHECK(rig->audit.front().session == "alice"); // written for the session the request was gated as
+    }
+    SECTION("a full global queue is a 503 with no retry hint") {
+        auto rig = mint_rig();
+        rig->mint_answer = std::unexpected(SubmitError{SubmitFailure::kQueueFull, "full"});
+        const auto res = rig->post(create_body());
+        CHECK(res->status == 503);
+        CHECK(reason_of(*res) == "approval_queue_full");
+        CHECK(body_of(*res).at("error").at("retry_after_ms").is_null());
+        CHECK_FALSE(has_header(*res, "Retry-After"));
+        CHECK(rig->refused("approval_queue_full") == 1.0);
+        REQUIRE(rig->audit.size() == 2); // the attempt, then the refusal
+        CHECK(rig->audit.front().result == "attempted");
+        CHECK(rig->audit.back().result == "denied");
+    }
+    SECTION("any other store error is a 500") {
+        auto rig = mint_rig();
+        rig->mint_answer = std::unexpected(SubmitError{SubmitFailure::kStoreError, "db"});
+        const auto res = rig->post(create_body());
+        CHECK(res->status == 500);
+        CHECK(reason_of(*res) == "approval_submit_failed");
+        CHECK(rig->refused("approval_submit_failed") == 1.0);
+        REQUIRE(rig->audit.size() == 2); // the attempt, then the failure
+        CHECK(rig->audit.front().result == "attempted");
+        CHECK(rig->audit.back().result == "failure");
+    }
+    SECTION("a minted approval is a 202 with its id, and one row naming only the head of the id") {
+        auto rig = mint_rig();
+        rig->pending_answer = 24; // one below the bound
+        const auto res = rig->post(create_body());
+        CHECK(res->status == 202);
+        CHECK(body_of(*res).at("data") ==
+              json{{"status", "pending_approval"}, {"approval_id", "A1B2C3D4E5F6G7H8"}});
+        // create asked first, then the precheck (the subject), then the count, then the mint.
+        CHECK(rig->calls == std::vector<std::string>{"create", "precheck", "pending_count_for", "mint"});
+        REQUIRE(rig->mints.size() == 1);
+        CHECK(rig->mints.front() == std::pair<std::string, std::string>{"alice", "subject-1"});
+        REQUIRE(rig->audit.size() == 2);
+        const auto& attempt = rig->audit.front();
+        CHECK(attempt.action == "file_search_job.create");
+        CHECK(attempt.result == "attempted");
+        CHECK(attempt.detail == "step=approval_mint targets=2");
+        CHECK(attempt.after_calls == 3); // written after create, precheck and the count, before the mint
+        const auto& pending = rig->audit.back();
+        CHECK(pending.action == "file_search_job.create");
+        CHECK(pending.result == "pending");
+        CHECK(pending.session == "alice");
+        CHECK(pending.after_calls == 4); // written after the mint
+        CHECK(pending.detail.find("approval=A1B2C3D4") != std::string::npos);
+        CHECK(pending.detail.find("E5F6") == std::string::npos);
+        CHECK(rig->refused("approval_cap_reached") == 0.0);
+    }
+    SECTION("an attempt row that does not persist mints nothing and answers 503 audit_unavailable") {
+        auto rig = mint_rig();
+        rig->audit_ok = false;
+        const auto res = rig->post(create_body());
+        CHECK(res->status == 503);
+        CHECK(reason_of(*res) == "audit_unavailable");
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(rig->mints.empty());
+        CHECK(rig->calls == std::vector<std::string>{"create", "precheck", "pending_count_for"});
+        REQUIRE(rig->audit.size() == 1);
+        CHECK(rig->audit.front().result == "attempted");
+    }
+    SECTION("a pending row that does not persist is flagged and the request still answers 202") {
+        auto rig = mint_rig();
+        rig->audit_fails_on = "pending";
+        const auto res = rig->post(create_body());
+        CHECK(res->status == 202);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(rig->mints.size() == 1);
+    }
+    SECTION("the bound is a soft one: the route holds nothing between the count and the mint") {
+        // Two requests of one account each read a count of 24, below the bound, and both mint: the
+        // interleaving the docs describe, forced through the ports.
+        auto rig = mint_rig();
+        rig->pending_answer = 24;
+        CHECK(rig->post(create_body())->status == 202);
+        CHECK(rig->post(create_body())->status == 202);
+        CHECK(rig->mints.size() == 2);
+    }
+}
+
+TEST_CASE("file search job routes: a request naming an approval checks, then spends, then creates",
+          "[file_search_job][routes]") {
+    auto body = create_body();
+    body["approval_id"] = "tok-1";
+    SECTION("the order is precheck, find_started, spend, create, and the spend is by the caller") {
+        Rig rig;
+        const auto res = rig.post(body);
+        CHECK(res->status == 202);
+        CHECK(body_of(*res).at("data") == json{{"status", "started"}, {"job_id", "job-1"}});
+        CHECK(rig.calls == std::vector<std::string>{"precheck", "find_started", "spend", "create"});
+        REQUIRE(rig.spends.size() == 1);
+        CHECK(rig.spends.front() == std::pair<std::string, std::string>{"tok-1", "alice"});
+        REQUIRE(rig.creates.size() == 1);
+        CHECK(rig.creates.front().approval_id == "tok-1");
+        // One attempt row, written after the lookup and before the spend, naming the head of the id.
+        REQUIRE(rig.audit.size() == 1);
+        CHECK(rig.audit.front().action == "file_search_job.create");
+        CHECK(rig.audit.front().result == "attempted");
+        CHECK(rig.audit.front().detail == "step=approval_spend approval=tok-1");
+        CHECK(rig.audit.front().session == "alice");
+        CHECK(rig.audit.front().after_calls == 2);
+    }
+    SECTION("an attempt row that does not persist spends nothing, creates nothing and answers 503") {
+        Rig rig;
+        rig.audit_ok = false;
+        const auto res = rig.post(body);
+        CHECK(res->status == 503);
+        CHECK(reason_of(*res) == "audit_unavailable");
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(rig.calls == std::vector<std::string>{"precheck", "find_started"});
+        CHECK(rig.spends.empty());
+        CHECK(rig.creates.empty());
+    }
+    SECTION("a precheck that cannot answer is a 503 and nothing is spent") {
+        Rig rig;
+        rig.precheck_answer = std::unexpected(std::string("unavailable"));
+        const auto res = rig.post(body);
+        CHECK(res->status == 503);
+        CHECK(rig.calls == std::vector<std::string>{"precheck"});
+    }
+    SECTION("a precheck refusal skips the spend, and create answers its own token") {
+        Rig rig;
+        rig.precheck_answer = std::unexpected(std::string("invalid_root"));
+        rig.create_answer = std::unexpected(std::string("invalid_root"));
+        const auto res = rig.post(body);
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "invalid_root");
+        CHECK(rig.calls == std::vector<std::string>{"precheck", "create"});
+        CHECK(rig.spends.empty());
+        CHECK(rig.audit.empty()); // nothing is spent, so no attempt is written
+    }
+    SECTION("a ticket that already started the same job answers that job and spends nothing") {
+        Rig rig;
+        FileSearchJobStore::JobRow job;
+        job.job_id = "job-9";
+        job.root = "/srv";
+        job.pattern = "*.log";
+        job.kinds = "files";
+        job.total = 2;
+        job.targets_sha256 = std::string(64, 'a');
+        rig.precheck_answer = fsj::approval_subject("/srv", "*.log", "files", 2, job.targets_sha256);
+        rig.started_answer = job;
+        const auto res = rig.post(body);
+        CHECK(res->status == 202);
+        CHECK(body_of(*res).at("data") == json{{"status", "joined"}, {"job_id", "job-9"}});
+        CHECK(rig.calls == std::vector<std::string>{"precheck", "find_started"});
+        CHECK(rig.audit.empty()); // a joined answer writes no row
+
+        // A job of the same ticket for another request is not joined.
+        Rig other;
+        job.root = "/other";
+        other.precheck_answer = fsj::approval_subject("/srv", "*.log", "files", 2, job.targets_sha256);
+        other.started_answer = job;
+        CHECK(other.post(body)->status == 202);
+        CHECK(other.calls == std::vector<std::string>{"precheck", "find_started", "spend", "create"});
+    }
+    SECTION("a lookup that cannot answer is a 503 and nothing is spent") {
+        Rig rig;
+        rig.started_answer = std::unexpected(std::string("down"));
+        const auto res = rig.post(body);
+        CHECK(res->status == 503);
+        CHECK(rig.calls == std::vector<std::string>{"precheck", "find_started"});
+    }
+    SECTION("a spend the store cannot answer is a 503 and create is not called") {
+        Rig rig;
+        rig.spend_answer = std::unexpected(ConsumeError{.kind = ConsumeFailure::kStoreError});
+        const auto res = rig.post(body);
+        CHECK(res->status == 503);
+        CHECK(reason_of(*res) == "approval_unavailable");
+        CHECK(rig.calls == std::vector<std::string>{"precheck", "find_started", "spend"});
+    }
+    SECTION("every other refusal of the spend still reaches create, whose answer is returned") {
+        for (const auto kind : {ConsumeFailure::kNotConsumable, ConsumeFailure::kPrecondition,
+                                ConsumeFailure::kForeignOrigin, ConsumeFailure::kForeignSubmitter,
+                                ConsumeFailure::kExpired}) {
+            Rig rig;
+            rig.spend_answer = std::unexpected(ConsumeError{.kind = kind});
+            rig.create_answer = std::unexpected(std::string("approval_refused"));
+            const auto res = rig.post(body);
+            INFO(static_cast<int>(kind));
+            CHECK(res->status == 403);
+            CHECK(reason_of(*res) == "approval_refused");
+            CHECK(rig.calls == std::vector<std::string>{"precheck", "find_started", "spend", "create"});
+        }
+    }
+    SECTION("the request-match precondition passes the approved subject and refuses anything else") {
+        Rig rig;
+        REQUIRE(rig.post(body)->status == 202);
+        REQUIRE(rig.precondition);
+        Approval row;
+        row.definition_id = std::string(fsj::kApprovalDefinitionId);
+        row.scope_expression = "subject-1";
+        CHECK(rig.precondition(row).has_value());
+
+        Approval other_definition = row;
+        other_definition.definition_id = "SECRET-DEFINITION";
+        const auto a = rig.precondition(other_definition);
+        REQUIRE_FALSE(a.has_value());
+        Approval other_subject = row;
+        other_subject.scope_expression = "SECRET-SCOPE";
+        const auto b = rig.precondition(other_subject);
+        REQUIRE_FALSE(b.has_value());
+        // The message echoes no field of the row it read.
+        for (const auto& message : {a.error(), b.error()}) {
+            CHECK(message == "the approval does not match this job request");
+            CHECK(message.find("SECRET") == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("file search job routes: every runner token is answered as the table says",
+          "[file_search_job][routes]") {
+    for (const auto& r : api::kRefusals) {
+        if (r.token == "creator_not_administrator")
+            continue; // asks for an approval; its arm is tested above
+        Rig rig;
+        rig.create_answer = std::unexpected(std::string(r.token));
+        INFO(r.token);
+        const auto res = rig.post(create_body());
+        CHECK(res->status == r.http);
+        CHECK(reason_of(*res) == r.token);
+        CHECK(has_header(*res, "Retry-After") == r.retryable);
+        CHECK(body_of(*res).at("error").at("retry_after_ms").is_null() == !r.retryable);
+        CHECK(has_header(*res, "Sec-Audit-Failed") == r.audit_failed);
+        CHECK(body_of(*res).at("error").value("permission", std::string()) == r.permission);
+    }
+    // A token the table does not know is a 500 with no hint.
+    Rig rig;
+    rig.create_answer = std::unexpected(std::string("something_else"));
+    const auto res = rig.post(create_body());
+    CHECK(res->status == 500);
+    CHECK_FALSE(has_header(*res, "Retry-After"));
+    CHECK(body_of(*res).at("error").at("retry_after_ms").is_null());
+}
+
+TEST_CASE("file search job routes: cancel answers its result and its refusals",
+          "[file_search_job][routes]") {
+    Rig rig;
+    const auto changed = rig.post(json::object(), kCancelPath);
+    CHECK(changed->status == 200);
+    CHECK(body_of(*changed).at("data") ==
+          json{{"job_id", "job-1"}, {"status", "cancelled"}, {"reason", "cancelled"}, {"changed", true}});
+    CHECK(rig.cancels == std::vector<std::string>{"job-1"});
+
+    rig.cancel_answer = FileSearchJobRunner::CancelResult{"complete", "", false};
+    const auto unchanged = rig.post(json::object(), kCancelPath);
+    CHECK(unchanged->status == 200);
+    CHECK(body_of(*unchanged).at("data") ==
+          json{{"job_id", "job-1"}, {"status", "complete"}, {"reason", ""}, {"changed", false}});
+
+    rig.cancel_answer = std::unexpected(std::string("not_found"));
+    CHECK(rig.post(json::object(), kCancelPath)->status == 404);
+    rig.cancel_answer = std::unexpected(std::string("unavailable"));
+    const auto unavailable = rig.post(json::object(), kCancelPath);
+    CHECK(unavailable->status == 503);
+    CHECK(unavailable->get_header_value("Retry-After") == "5");
+    rig.cancel_answer = std::unexpected(std::string("audit_unavailable"));
+    const auto audit_down = rig.post(json::object(), kCancelPath);
+    CHECK(audit_down->status == 503);
+    CHECK(audit_down->get_header_value("Sec-Audit-Failed") == "true");
+}
+
+TEST_CASE("file search job routes: status answers the job body, and an unknown id and a foreign id "
+          "are the same 404",
+          "[file_search_job][routes]") {
+    Rig rig;
+    rig.view_answer->job.job_id = "job-1";
+    rig.view_answer->job.status = "running";
+    rig.view_answer->devices.in_flight = 3;
+    const auto ok = rig.get();
+    CHECK(ok->status == 200);
+    CHECK(body_of(*ok).at("data").at("status") == "running");
+    CHECK(body_of(*ok).at("data").at("devices").at("in_flight") == 3);
+    CHECK(rig.audit.empty()); // a read writes no row
+
+    rig.view_answer = std::unexpected(std::string("unavailable"));
+    CHECK(rig.get()->status == 503);
+
+    // The ports answer the same token for an id nobody owns and for another creator's id, and the
+    // two answers, of the status and of the cancel alike, are byte for byte one.
+    rig.view_answer = std::unexpected(std::string("not_found"));
+    rig.cancel_answer = std::unexpected(std::string("not_found"));
+    const auto unknown = rig.get("/api/v1/file-search/jobs/unknown-id");
+    const auto foreign = rig.get("/api/v1/file-search/jobs/foreign-id");
+    const auto cancel_unknown = rig.post(json::object(), "/api/v1/file-search/jobs/unknown-id/cancel");
+    const auto cancel_foreign = rig.post(json::object(), "/api/v1/file-search/jobs/foreign-id/cancel");
+    CHECK(unknown->status == 404);
+    CHECK(without_correlation_id(*unknown) == without_correlation_id(*foreign));
+    CHECK(without_correlation_id(*unknown) == without_correlation_id(*cancel_unknown));
+    CHECK(without_correlation_id(*cancel_unknown) == without_correlation_id(*cancel_foreign));
+}
+
+TEST_CASE("file search job routes: the four approval-mint tokens are the shared refusal reasons",
+          "[file_search_job][routes]") {
+    for (const auto reason : ie::kApprovalRefusedReasons)
+        CHECK(api::refusal_for(reason).token == reason);
+}
+
+namespace {
+
+/// The text of a file of the server's own source directory.
+std::string server_source(const char* file) {
+#ifndef YUZU_SERVER_SRC_DIR
+#error "YUZU_SERVER_SRC_DIR must be injected by tests/meson.build."
+#endif
+    std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / file, std::ios::binary);
+    REQUIRE(in.is_open());
+    std::string source{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    REQUIRE(source.size() > 1000);
+    return source;
+}
+
+} // namespace
+
+TEST_CASE("file search job routes: the route source asks no role, builds no caller and intersects "
+          "no visibility",
+          "[file_search_job][routes]") {
+    const std::string source = server_source("file_search_job_routes.cpp");
+    for (const char* forbidden : {"Role::admin", "admin_for", "DispatchCaller{", "filter_to_scope"})
+        CHECK(source.find(forbidden) == std::string::npos);
+}
+
+// The status route says its job row and device counts are one snapshot. That holds by the SHAPE of
+// `get_job_view`: one statement, so one snapshot, which no sequential case can show (a read of two
+// statements passes it too). This pins the shape and proves nothing about concurrency.
+TEST_CASE("file search job store: get_job_view reads its row and its counts in one statement",
+          "[file_search_job][routes]") {
+    const std::string source = server_source("file_search_job_store.cpp");
+    const std::string head = "FileSearchJobStore::get_job_view(";
+    const auto start = source.find(head);
+    REQUIRE(start != std::string::npos);
+    REQUIRE(source.find(head, start + head.size()) == std::string::npos); // one definition
+    const auto end = source.find("\n}\n", start); // a function ends at the first column-0 brace
+    REQUIRE(end != std::string::npos);
+    const std::string body = source.substr(start, end - start);
+    std::size_t statements = 0;
+    for (auto at = body.find("pg::exec_params("); at != std::string::npos;
+         at = body.find("pg::exec_params(", at + 1))
+        ++statements;
+    CHECK(statements == 1);
+}

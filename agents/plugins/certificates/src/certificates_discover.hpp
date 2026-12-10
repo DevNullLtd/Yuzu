@@ -89,12 +89,12 @@ namespace st = ::yuzu::shared::sealed_token;
 
 // ---- vocabulary ----
 
-inline constexpr std::array<std::string_view, 6> kSourceKinds = {"machine", "user",       "service",
-                                                                 "policy",  "enterprise", "trust"};
+inline constexpr std::array<std::string_view, 7> kSourceKinds = {"machine", "user",  "service", "policy",
+                                                                 "enterprise", "trust", "firmware"};
 
 /// The one source kind of `scan` (certificates_scan.hpp): a root holds files of mixed formats, the format is the
 /// property `container.format`. `source_kinds` is a closed vocabulary per action: `discover` refuses `file` and
-/// `scan` refuses the six above (both answer `bad_source_kinds`), so neither silently reads nothing.
+/// `scan` refuses the seven above (both answer `bad_source_kinds`), so neither silently reads nothing.
 inline constexpr std::array<std::string_view, 1> kScanSourceKinds = {"file"};
 
 /// The states of a coverage row, and every reason a shell may give one. Closed: a token not in these tables
@@ -250,7 +250,7 @@ namespace detail {
 } // namespace detail
 
 /// Reads and validates the parameters. `get(name)` returns the parameter's text, empty when it is absent.
-/// `vocabulary` is the action's `source_kinds` vocabulary (discover's six by default, `kScanSourceKinds` for scan).
+/// `vocabulary` is the action's `source_kinds` vocabulary (discover's seven by default, `kScanSourceKinds` for scan).
 [[nodiscard]] inline Request parse_request(const ParamFn& get, std::span<const std::string_view> vocabulary = kSourceKinds) {
     Request r;
     r.cursor = get("cursor");
@@ -622,6 +622,17 @@ struct WipeOnExit {
 struct WipeBytesOnExit {
     std::vector<unsigned char>& buffer;
     ~WipeBytesOnExit() { OPENSSL_cleanse(buffer.data(), buffer.size()); }
+};
+
+/// The same for the decoded body of every block of a PEM scan (a certification request's body can hold a challenge
+/// password): wiped when the scan is done with, whichever way the loop over its blocks leaves it.
+struct WipePemBodiesOnExit {
+    sc::PemScan& scan;
+    ~WipePemBodiesOnExit() {
+        for (sc::PemBlock& block : scan.blocks)
+            if (block.der)
+                OPENSSL_cleanse(block.der->data(), block.der->size());
+    }
 };
 
 /// Parses `bytes` and wipes them, whatever the file held and however the parser ends (a throw included): the buffer a

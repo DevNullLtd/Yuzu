@@ -1457,7 +1457,7 @@ New action in `filesystem` plugin: `hash_directory`.
 
 Extend `interaction` plugin: `survey` action.
 - Multi-question form: text input, single-choice, multi-choice, rating scale
-- Windows: WinForms-style dialog. Linux: zenity --forms. macOS: osascript
+- Windows: WinForms-style dialog. Linux: zenity --forms. macOS: a native form in the user-session helper
 - Unique survey name prevents repeat display. Response validity period.
 - Returns: structured JSON response with question_id → answer mapping
 

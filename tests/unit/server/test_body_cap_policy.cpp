@@ -280,6 +280,12 @@ constexpr ExpectedResolution kExpected[] = {
     // execute_instruction). requires_measurable like the /mcp/ row; segment-boundary probe below.
     {"POST",   "/api/v1/commands",                                     4u * 1024 * 1024, true,  "commands"},
     {"POST",   "/api/v1/commandsevil",                                 4u * 1024 * 1024, false, "default"},
+    // body_cap_policy.hpp file_search_jobs row - the file search job routes (create, status, cancel).
+    // ANY method, requires_measurable like the commands row; the lookalike is the default.
+    {"POST",   "/api/v1/file-search/jobs",                             4u * 1024 * 1024, true,  "file_search_jobs"},
+    {"GET",    "/api/v1/file-search/jobs/abc123",                      4u * 1024 * 1024, true,  "file_search_jobs"},
+    {"POST",   "/api/v1/file-search/jobs/abc123/cancel",               4u * 1024 * 1024, true,  "file_search_jobs"},
+    {"POST",   "/api/v1/file-search/jobsevil",                         4u * 1024 * 1024, false, "default"},
     // #2146 batch C: the v1 instruction authoring twins resolve to the catch-all default. Import is
     // deliberately 4 MiB here against the legacy route's 16 MiB (owner ruling; the MCP twin is
     // capped at 4 MiB by its transport); the lookalike proves a sibling is not caught by a prefix.
@@ -307,6 +313,7 @@ constexpr ExpectedResolution kExpected[] = {
 constexpr std::string_view kExpectedPathClasses[] = {
     "mcp",
     "commands",
+    "file_search_jobs",
     "bundles",
     "ota_upload",
     "json_to_csv_export",
@@ -513,7 +520,8 @@ TEST_CASE("kBodyCapTable: the row count is locked", "[body_cap]") {
     // + result_sets(1: POST /api/v1/result-sets, the 200000-value budget of device_ids).
     // + workflow_execute(1: POST under /api/workflows/, the execute subtree, 4 MiB and 30000 values).
     // + upload_commit(1: POST under /api/v1/uploads/, the commit's small JSON body, 4 KiB).
-    CHECK(std::size(kBodyCapTable) == 47);
+    // + file_search_jobs(1: the file search job routes, 4 MiB and 12000 values).
+    CHECK(std::size(kBodyCapTable) == 48);
 }
 
 // The dex_score_policy_form row is derived from the document's own limits (body_cap_policy.hpp),
@@ -626,6 +634,9 @@ TEST_CASE("resolve_body_cap: requires_measurable is ON for /mcp/ and upload_sess
     CHECK(resolve_body_cap("GET", "/api/v1/dex/score-policy").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/settings/dex-scoring/save").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/inventory/removals/epoch-bump").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/file-search/jobs").requires_measurable);
+    CHECK(resolve_body_cap("GET", "/api/v1/file-search/jobs/abc123").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/file-search/jobs/abc123/cancel").requires_measurable);
     // The bodyless feed read stays on the catch-all, which does not require one.
     CHECK_FALSE(resolve_body_cap("GET", "/api/v1/inventory/removals").requires_measurable);
 
@@ -1449,6 +1460,7 @@ TEST_CASE("resolve_body_cap: the JSON value budgets of the named classes",
     CHECK(resolve_body_cap("POST", "/api/v1/result-sets/from-echo-query").max_json_values ==
           kJsonValuesOff); // its own small row
     CHECK(resolve_body_cap("POST", "/api/v1/commands").max_json_values == 30'000);
+    CHECK(resolve_body_cap("POST", "/api/v1/file-search/jobs").max_json_values == 12'000);
     CHECK(resolve_body_cap("POST", "/api/v1/bundles").max_json_values == 5'000);
     CHECK(resolve_body_cap("POST", "/api/nvd/match").max_json_values == 600'000);
     CHECK(resolve_body_cap("POST", "/api/v1/result-sets/rs_abc/pin").max_json_values ==
@@ -1467,6 +1479,47 @@ TEST_CASE("resolve_body_cap: the JSON value budgets of the named classes",
     CHECK(resolve_body_cap("POST", "/api/workflows/wf_abc/execute").max_body_bytes ==
           4u * 1024 * 1024);
     CHECK(resolve_body_cap("POST", "/api/no/such/route").max_json_values == kJsonValuesDefault);
+}
+
+TEST_CASE("evaluate_body_cap: the file search job routes refuse a length-less or oversize body and "
+          "admit the largest request",
+          "[body_cap]") {
+    constexpr std::string_view kCreate = "/api/v1/file-search/jobs";
+    constexpr std::string_view kStatus = "/api/v1/file-search/jobs/abc123";
+    constexpr std::string_view kCancel = "/api/v1/file-search/jobs/abc123/cancel";
+    constexpr std::uint64_t kCap = 4u * 1024 * 1024;
+    const auto decide = [](std::string_view method, std::string_view path, bool has_length,
+                           std::uint64_t length, std::string_view transfer_encoding = {}) {
+        return evaluate_body_cap(method, path, has_length, length, transfer_encoding, {},
+                                 transfer_encoding == "chunked");
+    };
+
+    // A POST with no Content-Length, and any chunked request, is 411: the create, and the cancel,
+    // which carries no body but still says so.
+    for (const auto path : {kCreate, kCancel}) {
+        INFO(path);
+        const auto length_less = decide("POST", path, false, 0);
+        CHECK(length_less.refuse);
+        CHECK(length_less.status == 411);
+        CHECK(length_less.path_class == "file_search_jobs");
+        CHECK(decide("POST", path, false, 0, "chunked").status == 411);
+        CHECK_FALSE(decide("POST", path, true, 0).refuse);
+    }
+    // The bodyless status GET needs no Content-Length, and is refused only when a body is framed.
+    CHECK_FALSE(decide("GET", kStatus, false, 0).refuse);
+    CHECK(decide("GET", kStatus, false, 0, "chunked").status == 411);
+    CHECK(decide("GET", kStatus, true, kCap + 1).status == 413);
+
+    // The cap is 4 MiB: over it is 413, at it is admitted, and so is the largest legal create body
+    // (10000 ids of 256 bytes, each quoted and comma-joined, with the other keys and a margin).
+    const auto over = decide("POST", kCreate, true, kCap + 1);
+    CHECK(over.refuse);
+    CHECK(over.status == 413);
+    CHECK(over.reason == "over_cap");
+    CHECK_FALSE(decide("POST", kCreate, true, kCap).refuse);
+    constexpr std::uint64_t kLargestRequest = 10'000u * (256 + 3) + 4'096 + 128 + 128 + 1'024;
+    CHECK(kLargestRequest < kCap);
+    CHECK_FALSE(decide("POST", kCreate, true, kLargestRequest).refuse);
 }
 
 // The upload commit POST parses a `{"sha256": ...}` body with nlohmann::json; the `/api/v1/uploads`

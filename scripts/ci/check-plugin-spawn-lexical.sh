@@ -80,8 +80,11 @@
 #     run_session_task, register_session_task and the two `_for_test` seams of
 #     win_session_task.hpp (run_session_task_for_test, run_named_session_task_for_test: the second
 #     runs the real runner under a caller-chosen task name, and ADR-3008 lets no plugin call a
-#     `_for_test` seam);
-#   * string-literal words `asuser` and `runuser` (launchctl asuser, runuser);
+#     `_for_test` seam); on macOS kick_session_helper (the launchctl start of the helper) and the
+#     XPC and Mach lookups that open a service endpoint (xpc_connection_create_mach_service,
+#     xpc_connection_create, bootstrap_look_up);
+#   * string-literal words `asuser`, `runuser` and `kickstart` (launchctl asuser, runuser, the
+#     launchctl verb that starts the helper);
 #   * raw Unix-domain socket spellings, as a bare identifier (no call needed to create one):
 #     AF_UNIX, AF_LOCAL, PF_UNIX, PF_LOCAL and sockaddr_un. The existing plugin clients of an
 #     OS-owned socket (the firewall snapshot broker, the CUPS socket, the container-runtime
@@ -506,11 +509,13 @@ SESSION_CALL_RE = re.compile("|".join([
     r"DuplicateTokenEx", r"LogonUser(?:Ex)?[AW]?", r"CreateNamedPipe[AW]?", r"WTSSendMessage[AW]?",
     r"RunEx", r"run_session_task", r"register_session_task", r"run_session_task_for_test",
     r"run_named_session_task_for_test",
+    r"kick_session_helper", r"xpc_connection_create_mach_service", r"xpc_connection_create",
+    r"bootstrap_look_up",
 ]))
 # A raw Unix-domain socket needs no call to be named: the address family or the address type is
 # the whole decision, so these count as bare identifiers.
 SESSION_SOCKET_TOKENS = frozenset({"AF_UNIX", "AF_LOCAL", "PF_UNIX", "PF_LOCAL", "sockaddr_un"})
-SESSION_WORD_RE = re.compile(r"\b(?:asuser|runuser)\b")
+SESSION_WORD_RE = re.compile(r"\b(?:asuser|runuser|kickstart)\b")
 
 
 def find_session_primitives(text):
@@ -540,6 +545,13 @@ SESSION_BRIDGE_ALLOWLIST = {
     "agents/core/src/win_session_task.cpp": None,
     "agents/core/src/win_session_task.hpp": None,
     "agents/core/src/main.cpp": frozenset({"register_session_task"}),
+    # macOS: the trigger is the one file that runs launchctl for the helper, the backend is the one
+    # file that opens the Mach service and calls the trigger, and the rules header spells the
+    # launchctl verb in the command line it builds.
+    "agents/core/src/mac_session_trigger.cpp": None,
+    "agents/core/src/mac_session_trigger.hpp": None,
+    "agents/core/src/session_bridge_mac.mm": None,
+    "agents/core/src/session_bridge_mac_rules.hpp": frozenset({"kickstart"}),
 }
 # Pre-existing sites, frozen by file AND token (a new token in the same file still fails). None is
 # session IPC: each reads an OS-owned service through a client the file already shipped.
@@ -1199,18 +1211,33 @@ def run_selftest():
         sess_tokens = ["WTSQueryUserToken", "ImpersonateNamedPipeClient", "ImpersonateLoggedOnUser",
                        "DuplicateTokenEx", "LogonUserA", "LogonUserW", "LogonUserExA", "LogonUserExW",
                        "CreateNamedPipeA", "CreateNamedPipeW", "WTSSendMessageA", "WTSSendMessageW",
-                       "RunEx", "run_session_task", "register_session_task"]
+                       "RunEx", "run_session_task", "register_session_task", "kick_session_helper",
+                       "xpc_connection_create_mach_service", "xpc_connection_create",
+                       "bootstrap_look_up"]
         sess_dir = os.path.join(tmp, "session_family", "agents", "plugins", "fixture_plugin", "src")
         os.makedirs(sess_dir)
         with open(os.path.join(sess_dir, "fixture_plugin.cpp"), "w") as f:
             f.write("".join(f"void probe{i}() {{ {t}(0); }}\n" for i, t in enumerate(sess_tokens)))
             f.write('const char* a = "asuser";\nconst char* b = "/usr/sbin/runuser -u x";\n')
+            f.write('const char* k = "kickstart";\n')
             f.write("int s1 = socket(AF_UNIX, 1, 0);\nint s2 = socket(AF_LOCAL, 1, 0);\n"
                     "int s3 = socket(PF_UNIX, 1, 0);\nsockaddr_un addr;\n")
         sess_found = {tok for _r, _l, tok in scan_session(os.path.join(tmp, "session_family"), {})}
-        for expected in sess_tokens + ["asuser", "runuser", "AF_UNIX", "AF_LOCAL", "PF_UNIX", "sockaddr_un"]:
+        for expected in sess_tokens + ["asuser", "runuser", "kickstart", "AF_UNIX", "AF_LOCAL", "PF_UNIX",
+                                       "sockaddr_un"]:
             if expected not in sess_found:
                 print(f"SELFTEST FAILED: session-family probe `{expected}` was NOT flagged: {sorted(sess_found)}")
+                return 1
+
+        # A name split across two lines by a backslash-newline is one name.
+        split_dir = os.path.join(tmp, "session_split", "agents", "plugins", "fixture_plugin", "src")
+        os.makedirs(split_dir)
+        with open(os.path.join(split_dir, "fixture_plugin.cpp"), "w") as f:
+            f.write("void s() { kick_session_hel\\\nper(0); xpc_connection_create_mach_serv\\\nice(0); }\n")
+        split_found = {tok for _r, _l, tok in scan_session(os.path.join(tmp, "session_split"), {})}
+        for expected in ("kick_session_helper", "xpc_connection_create_mach_service"):
+            if expected not in split_found:
+                print(f"SELFTEST FAILED: the split spelling of `{expected}` was NOT flagged: {sorted(split_found)}")
                 return 1
 
         # The same primitives in the bridge's own files pass; main.cpp passes only for the one token
@@ -1222,6 +1249,10 @@ def run_selftest():
             "agents/core/src/main.cpp": "void c() { register_session_task(0); }\n",
             "agents/plugins/printing/src/printing_plugin.cpp": "void d() { cli.set_address_family(AF_UNIX); }\n",
             "agents/shared/macos_console_user.hpp": 'const char* e = "asuser";\n',
+            "agents/core/src/mac_session_trigger.cpp": "void t() { kick_session_helper(1, d); }\n",
+            "agents/core/src/session_bridge_mac.mm":
+                "void u() { xpc_connection_create_mach_service(n, q, 1); kick_session_helper(1, d); }\n",
+            "agents/core/src/session_bridge_mac_rules.hpp": 'const char* k = "kickstart";\n',
         }.items():
             os.makedirs(os.path.join(ok_root, os.path.dirname(rel)), exist_ok=True)
             with open(os.path.join(ok_root, rel), "w") as f:
@@ -1234,6 +1265,13 @@ def run_selftest():
             ("agents/core/src/main.cpp", "void c() { CreateNamedPipeW(0); }\n", "CreateNamedPipeW"),
             ("agents/plugins/printing/src/printing_plugin.cpp", "void d() { sockaddr_un a; }\n", "sockaddr_un"),
             ("agents/core/src/session_helper.cpp", "void h() { LogonUserW(0); }\n", "LogonUserW"),
+            ("agents/core/src/session_bridge_mac_rules.hpp", "void x() { kick_session_helper(1, d); }\n",
+             "kick_session_helper"),
+            ("agents/core/src/session_bridge.cpp", 'const char* k = "kickstart";\n', "kickstart"),
+            ("agents/shared/macos_console_user.hpp", 'const char* e = "kickstart";\n', "kickstart"),
+            ("agents/plugins/printing/src/printing_plugin.cpp",
+             "void m() { xpc_connection_create_mach_service(n, q, 0); }\n",
+             "xpc_connection_create_mach_service"),
             ("agents/plugins/printing/src/printing_plugin.cpp",
              "void e() { run_session_task_for_test(d, f); }\n", "run_session_task_for_test"),
             ("agents/plugins/printing/src/printing_plugin.cpp",

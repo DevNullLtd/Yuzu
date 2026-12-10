@@ -13,7 +13,7 @@
  * that read nothing fails the case instead of passing it.
  *
  * MUTATION NOTES (each case FAILS if the named rule is removed):
- *  - kinds: discover accepting `file`, or scan accepting one of discover's six, fails [kinds].
+ *  - kinds: discover accepting `file`, or scan accepting one of discover's seven, fails [kinds].
  *  - admit: a skipped name that is opened, an unsupported name that is read, or a read that ignores the depth
  *    fails [admit].
  *  - integrity: no second read, a second read keyed on size instead of the chunk-call count, or a mismatch that
@@ -38,6 +38,12 @@
  *    fails [mount_table].
  *  - stop and throw: a sniff cut by the deadline that reads as a clean miss, or a throw from the reader or the parser
  *    of one file that ends the slice instead of being that file's gap, fails [stop][throw].
+ *  - relatives: an extension of a relative of the certificate (.crl .csr .req .p10 .stl .tsr .tst .ocsp .cvcert .cvc)
+ *    missing from the tier 1 table, a relative file that no kind claims or that two kinds claim, a PEM block of a CRL or
+ *    a request that is not an object, an unknown PEM label that is decoded, a trust list or a timestamp token whose
+ *    carried certificates are lost, a bare relatives-extension file inside .ssh that is opened, an unaccepted relatives
+ *    file that is a clean answer, or a certification request that has `bytes` rows (or whose challenge password is in
+ *    any row) fails [relatives] and [csr_bytes].
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -49,6 +55,9 @@
 #include <base64.hpp>
 
 #include "cert_corpus_fixtures.hpp"
+#include "cert_request_fixtures.hpp"
+#include "cert_revocation_fixtures.hpp"
+#include "cert_signed_relatives_fixtures.hpp"
 #include "certificates_keystore_fixtures.hpp"
 #include "cert_ssh_openpgp_fixtures.hpp"
 #include "certificates_operator_password_fixtures.hpp"
@@ -83,6 +92,9 @@ namespace sc = yuzu::shared::cert;
 namespace corpus = yuzu::test::certcorpus;
 namespace fx = yuzu::test::certkeystore;
 namespace op = yuzu::test::certopw;
+namespace rv = yuzu::test::revocation_fixtures;
+namespace rq = yuzu::test::certrequest;
+namespace sg = yuzu::test::signed_relatives;
 
 namespace {
 
@@ -250,6 +262,8 @@ TEST_CASE("scan request: source_kinds is a closed vocabulary per action, never a
     // the negatives
     CHECK(request_with({{"source_kinds", "file"}}, cd::kSourceKinds).error == "bad_source_kinds");
     CHECK(request_with({{"source_kinds", "trust"}}, cd::kScanSourceKinds).error == "bad_source_kinds");
+    CHECK(request_with({{"source_kinds", "firmware"}}, cd::kScanSourceKinds).error == "bad_source_kinds"); // scan reads no firmware
+    CHECK(request_with({{"source_kinds", "firmware"}}, cd::kSourceKinds).error.empty());
     CHECK(request_with({{"source_kinds", "file,machine"}}, cd::kScanSourceKinds).error == "bad_source_kinds");
 }
 
@@ -948,6 +962,10 @@ TEST_CASE("scan candidates: the name alone decides what is opened", "[certificat
         {"x.provisionprofile", A::read}, {"keys.json", A::sniff},
         {"cert8.db", A::unsupported}, {"x.kdb", A::unsupported},    {"x.bcfks", A::unsupported}, {"x.uber", A::unsupported},
         {"x.sst", A::unsupported},    {"X.SST", A::unsupported},
+        {"x.crl", A::read},           {"X.CRL", A::read},           {"x.csr", A::read},          {"x.req", A::read},
+        {"x.p10", A::read},           {"x.stl", A::read},           {"x.tsr", A::read},          {"x.tst", A::read},
+        {"x.ocsp", A::read},          {"x.cvcert", A::read},        {"x.cvc", A::read},          {"x.ac", A::skip},
+        {"x.crl.bak", A::skip},       {"x.crls", A::skip},
         {"nginx.conf", A::sniff},     {"a.cnf", A::sniff},          {"a.cfg", A::sniff},         {"a.config", A::sniff},
         {"a.ini", A::sniff},          {"a.yaml", A::sniff},         {"a.yml", A::sniff},         {"a.json", A::sniff},
         {"a.xml", A::sniff},          {"a.properties", A::sniff},   {"a.ovpn", A::sniff},        {"notes.txt", A::sniff},
@@ -959,6 +977,9 @@ TEST_CASE("scan candidates: the name alone decides what is opened", "[certificat
     };
     for (const auto& [name, want] : table)
         CHECK(scan::candidate(name) == want);
+    // the relatives of the certificate are the last ten tier 1 extensions and nothing else changed
+    CHECK(scan::kTier1Extensions.size() == 25);
+    CHECK(scan::kRelativeExtensions.size() == 10);
 }
 
 TEST_CASE("scan candidates: a key file, an unlisted extension and a non-regular entry never reach the reader",
@@ -4082,4 +4103,498 @@ TEST_CASE("scan plan: a mount table that cannot be read fails every root and bot
         CHECK_FALSE(c.ok);
         CHECK(c.failure.reason == "read_failed");
     }
+}
+
+// ---- the relatives of the certificate: a revocation list, a request, an attribute certificate, an OCSP response, a
+// trust list, a timestamp token and a card verifiable certificate, read from the files that hold them ----
+
+namespace {
+
+/// A card verifiable certificate (BSI TR-03110): 0x7F21 { 0x7F4E { profile, authority, key, holder, role, effective,
+/// expiry }, signature }, the default object of test_cert_cvc.cpp (also the one of test_certificates_relatives.cpp).
+const std::string kCvcHex =
+    "7f2181e77f4e81a05f290100420f4445544553544356434130303030317f494f060a04007f00070202020203864104040404040404040404"
+    "040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404045f"
+    "200f4445544553545445524d30303030317f4c12060904007f000703010202530500000000035f25060205000100015f2406030500010001"
+    "5f37405a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    "5a5a5a5a5a5a5a5a5a5a5a";
+
+std::string str_of(const std::vector<unsigned char>& b) {
+    return std::string(b.begin(), b.end());
+}
+
+std::string pem_labelled(const std::string& label, const std::string& der) {
+    const std::string b64 = yuzu::shared::base64_encode(der);
+    std::string out = "-----BEGIN " + label + "-----\n";
+    for (std::size_t i = 0; i < b64.size(); i += 64)
+        out += b64.substr(i, 64) + "\n";
+    return out + "-----END " + label + "-----\n";
+}
+
+/// One object of each relative kind: the name its file is found under, the container.format the scan names, and one
+/// field every object of the kind has.
+struct RelativeFile {
+    sc::Kind kind;
+    const char* file;
+    const char* format;
+    const char* key;
+    std::string bytes;
+};
+
+std::vector<RelativeFile> relative_files() {
+    return {
+        {sc::Kind::crl, "a.crl", "der", "crl.entries", str_of(rv::from_hex(rv::kCrlHex))},
+        {sc::Kind::csr, "b.csr", "der", "csr.version", str_of(rq::from_hex(rq::kRealCsrHex))},
+        // an attribute certificate has no extension of its own: it is a .der file, or a PEM block
+        {sc::Kind::attr_cert, "c.der", "der", "ac.serial", str_of(rq::attr_cert())},
+        {sc::Kind::ocsp_response, "d.ocsp", "der", "ocsp.responses", str_of(rv::from_hex(rv::kOcspHex))},
+        // a trust list and a timestamp token are SignedData: the PKCS#7 reader frames them, so their format is pkcs7
+        {sc::Kind::ctl, "e.stl", "pkcs7", "ctl.entries", str_of(sg::ctl_token())},
+        {sc::Kind::timestamp_token, "f.tsr", "pkcs7", "tst.serial", str_of(sg::tst_token())},
+        {sc::Kind::cvc, "g.cvc", "der", "cvc.profile", str_of(rq::from_hex(kCvcHex))},
+    };
+}
+
+/// A SignedData of `econtent_type` that carries the certificate `cert` (a trust list or a timestamp token with its signer's
+/// certificate), written as sg::signed_data writes one.
+std::string signed_with_certificate(std::string_view econtent_type, const sg::Bytes& econtent, const std::string& cert) {
+    const sg::Bytes encap = sg::sequence(sg::cat({sg::oid(econtent_type), sg::tlv(0xA0, econtent)}));
+    const sg::Bytes carried(cert.begin(), cert.end());
+    const sg::Bytes sd = sg::sequence(sg::cat({sg::integer({3}), sg::tlv(0x31, sg::algorithm("2.16.840.1.101.3.4.2.1")), encap,
+                                               sg::tlv(0xA0, carried), sg::tlv(0x31, sg::Bytes{})}));
+    return str_of(sg::sequence(sg::cat({sg::oid("1.2.840.113549.1.7.2"), sg::tlv(0xA0, sd)})));
+}
+
+bool has_row(const Slice& s, const std::string& prefix) {
+    return std::ranges::any_of(s.rows, [&](const std::string& r) { return r.starts_with(prefix); });
+}
+
+/// A `prop` row of the object `id` whose key is `key` and whose value is `value`.
+bool has_prop_row(const Slice& s, const std::string& id, const std::string& key, const std::string& value) {
+    return std::ranges::any_of(s.rows, [&](const std::string& r) {
+        const auto c = split_columns(r);
+        return c[0] == "prop" && c.size() > 5 && c[1] == id && c[3] == key && c[5] == value;
+    });
+}
+
+std::string format_of(const cd::FileObject& o) {
+    for (const auto& p : o.props)
+        if (p.key == "container.format")
+            return p.value;
+    return {};
+}
+
+std::string bytes_of_object(const cd::FileObject& o) {
+    return std::string(o.der.begin(), o.der.end());
+}
+
+} // namespace
+
+TEST_CASE("scan relatives: one file of each kind is found by a scan root, with its kind, a decoded field, the file times and its bytes",
+          "[certificates_scan][relatives]") {
+    FakeTree tree;
+    for (const RelativeFile& f : relative_files())
+        tree.files[std::string("/r/") + f.file] = f.bytes;
+    const Slice slice = run_slice_rows(one_root(tree), request_with({}, cd::kScanSourceKinds));
+    REQUIRE(slice.exit_code == 0);
+    CHECK(slice.trailer.starts_with("discover|ok|"));
+    const auto coverage = coverage_of(slice);
+    REQUIRE(coverage.size() == 1);
+    CHECK(coverage[0].first == "complete"); // every file was accepted: no gap on the root
+    for (const RelativeFile& f : relative_files()) {
+        INFO(f.file);
+        const std::string id = id_of(f.bytes);
+        CHECK(has_row(slice, "cert|" + id + "|" + std::string(sc::kind_name(f.kind)) + "|ok|"));
+        CHECK(has_row(slice, "field|" + id + "|" + f.key + "|"));
+        CHECK(has_row(slice, "occ|" + id + "|"));
+        CHECK(any_row_has(slice, std::string("|/r/") + f.file + "|"));
+        CHECK(has_prop_row(slice, id, "container.format", f.format));
+        // every kind but a request is delivered whole in its `bytes` rows; a request has none
+        const std::string bytes_row =
+            "bytes|" + id + "|0|" + std::to_string(f.bytes.size()) + "|" + yuzu::shared::base64_encode(f.bytes);
+        CHECK(any_row_has(slice, bytes_row) == (f.kind != sc::Kind::csr));
+    }
+    // the file times of the occurrence, as for every file the scan reads
+    CHECK(any_row_has(slice, "|file.modified|"));
+    CHECK(any_row_has(slice, "|file.changed|"));
+}
+
+TEST_CASE("scan relatives: a request, bare or in a PEM block, has no bytes rows and its challenge password is in no row",
+          "[certificates_scan][relatives][csr_bytes]") {
+    const std::string csr = str_of(rq::from_hex(rq::kRealCsrHex));
+    const std::string crl = str_of(rv::from_hex(rv::kCrlHex));
+    REQUIRE(csr.find(rq::kChallengeSentinel) != std::string::npos); // the bytes do hold the password in clear
+    FakeTree tree;
+    tree.files["/r/a.csr"] = csr;
+    tree.files["/r/b.pem"] = pem_labelled("CERTIFICATE REQUEST", csr);
+    tree.files["/r/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex)) + pem_labelled("X509 CRL", crl) + pem_labelled("NEW CERTIFICATE REQUEST", csr);
+    tree.files["/r/d.crl"] = crl; // the control: the same run writes a CRL's bytes
+    const Slice slice = run_slice_rows(one_root(tree), request_with({}, cd::kScanSourceKinds));
+    REQUIRE(slice.exit_code == 0);
+    const std::string csr_id = id_of(csr);
+    const std::string crl_id = id_of(crl);
+    // the request is found three times (a bare file, a PEM block, a block beside a certificate) and written: a cert row of
+    // kind csr and its decoded data points
+    CHECK(std::ranges::count_if(slice.rows, [&](const std::string& r) { return r.starts_with("occ|" + csr_id + "|"); }) == 3);
+    CHECK(has_row(slice, "cert|" + csr_id + "|csr|ok|"));
+    CHECK(has_row(slice, "field|" + csr_id + "|csr.attributes|"));
+    // no bytes row for it, and the password in no row in clear, as UTF-16BE, as hex or inside the base64 of the request
+    CHECK_FALSE(has_row(slice, "bytes|" + csr_id + "|"));
+    for (const std::string& form : password_forms(rq::kChallengeSentinel.c_str()))
+        CHECK_FALSE(any_row_has(slice, form));
+    CHECK_FALSE(any_row_has(slice, yuzu::shared::base64_encode(csr)));
+    // the control: the CRL, found in a bare file and in a PEM block, is written with its bytes
+    CHECK(has_row(slice, "cert|" + crl_id + "|crl|ok|"));
+    CHECK(any_row_has(slice, "bytes|" + crl_id + "|0|" + std::to_string(crl.size()) + "|" + yuzu::shared::base64_encode(crl)));
+}
+
+TEST_CASE("scan relatives: the decoded body of a PEM relative block is zero at its original length once its guard is gone",
+          "[certificates_scan][relatives][wipe]") {
+    const std::string csr = str_of(rq::from_hex(rq::kRealCsrHex));
+    REQUIRE(csr.find(rq::kChallengeSentinel) != std::string::npos); // the body holds the challenge password in clear
+    // a request block and a block whose body is not base64 (it has no decoded body, and the guard passes it by)
+    const std::string text = pem_labelled("CERTIFICATE REQUEST", csr) + "-----BEGIN X509 CRL-----\n@@@@\n-----END X509 CRL-----\n";
+    const auto all_zero = [](const std::string& s) {
+        return std::ranges::all_of(s, [](char c) { return c == '\0'; });
+    };
+    sc::PemScan normal = sc::scan_pem_relatives(text);
+    REQUIRE(normal.blocks.size() == 2);
+    REQUIRE(normal.blocks[0].der.has_value());
+    REQUIRE_FALSE(normal.blocks[1].der.has_value());
+    CHECK(*normal.blocks[0].der == csr); // the control: until the guard leaves, the body is there
+    {
+        const cd::WipePemBodiesOnExit guard{normal};
+    }
+    CHECK(normal.blocks[0].der->size() == csr.size()); // wiped in place, never released
+    CHECK(all_zero(*normal.blocks[0].der));
+    // a throw leaves the same way
+    sc::PemScan thrown = sc::scan_pem_relatives(text);
+    REQUIRE(thrown.blocks[0].der.has_value());
+    try {
+        const cd::WipePemBodiesOnExit guard{thrown};
+        throw std::runtime_error("x");
+    } catch (const std::runtime_error&) {
+    }
+    CHECK(thrown.blocks[0].der->size() == csr.size());
+    CHECK(all_zero(*thrown.blocks[0].der));
+}
+
+TEST_CASE("scan relatives: a throw inside the scan zeroes the decoded request body at its original length, with no caller guard",
+          "[certificates_scan][relatives][wipe]") {
+    const std::string csr = str_of(rq::from_hex(rq::kRealCsrHex));
+    REQUIRE(csr.find(rq::kChallengeSentinel) != std::string::npos); // the body holds the challenge password in clear
+    const std::string text = pem_labelled("CERTIFICATE REQUEST", csr) + pem_labelled("X509 CRL", str_of(rv::from_hex(rv::kCrlHex)));
+    sc::PemScan scan;
+    int calls = 0;
+    // the relative-label rule of scan_pem_relatives, throwing on the second block: the request is decoded and held by the scan
+    CHECK_THROWS_AS(sc::detail::scan_pem_labelled_into(scan, text,
+                                                       [&](std::string_view label) {
+                                                           if (++calls == 2)
+                                                               throw std::bad_alloc();
+                                                           return sc::relative_pem_kind(label).has_value();
+                                                       }),
+                    std::bad_alloc);
+    REQUIRE(scan.blocks.size() == 1);
+    REQUIRE(scan.blocks[0].der.has_value());
+    CHECK(scan.blocks[0].der->size() == csr.size()); // zeroed in place, never released
+    CHECK(std::ranges::all_of(*scan.blocks[0].der, [](char c) { return c == '\0'; }));
+}
+
+TEST_CASE("scan relatives: a PEM file with a certificate, a CRL block and a request block gives three objects of three kinds; another label is only counted",
+          "[certificates_scan][relatives][pem]") {
+    const std::string leaf = raw_of(corpus::kRsaLeafHex);
+    const std::string crl = str_of(rv::from_hex(rv::kCrlHex));
+    const std::string csr = str_of(rq::from_hex(rq::kRealCsrHex));
+    const std::string cert_block = pem_of(leaf);
+    const std::string crl_block = pem_labelled("X509 CRL", crl);
+    const std::string other_block = pem_labelled("DH PARAMETERS", "the bytes of a block of a label no reader decodes");
+    const std::string csr_block = pem_labelled("CERTIFICATE REQUEST", csr);
+    FakeTree tree;
+    tree.files["/r/all.pem"] = cert_block + crl_block + other_block + csr_block;
+    const Walked w = scan_walk(tree);
+    CHECK(w.gaps.empty()); // the unknown label is counted, not a gap and not an object
+    REQUIRE(w.items.size() == 3);
+    // the certificate blocks first, then the relatives in the order of the file; the offset is the BEGIN line of the block
+    CHECK(w.items[0].kind == sc::Kind::x509);
+    CHECK(w.items[0].id == id_of(leaf));
+    CHECK(w.items[0].occ.offset == 0);
+    CHECK(w.items[1].kind == sc::Kind::crl);
+    CHECK(w.items[1].id == id_of(crl));
+    CHECK(w.items[1].occ.offset == cert_block.size());
+    CHECK(w.items[2].kind == sc::Kind::csr);
+    CHECK(w.items[2].id == id_of(csr));
+    CHECK(w.items[2].occ.offset == cert_block.size() + crl_block.size() + other_block.size());
+    for (const auto& i : w.items)
+        CHECK(prop_values(i, "container.format") == std::vector<std::string>{"pem"});
+    // the bytes of a block are the decoded body, never the text
+    CHECK(std::string(w.items[1].bytes.begin(), w.items[1].bytes.end()) == crl);
+    CHECK(std::string(w.items[2].bytes.begin(), w.items[2].bytes.end()) == csr);
+
+    // the control: a file of a label no reader decodes gives nothing at all
+    FakeTree only_other;
+    only_other.files["/r/dh.pem"] = other_block;
+    const Walked o = scan_walk(only_other);
+    CHECK(o.items.empty());
+    CHECK(o.gaps.empty());
+    // the attribute certificate block and the NEW CERTIFICATE REQUEST label are read as well
+    FakeTree labels;
+    labels.files["/r/ac.pem"] = pem_labelled("ATTRIBUTE CERTIFICATE", str_of(rq::attr_cert()));
+    labels.files["/r/new.pem"] = pem_labelled("NEW CERTIFICATE REQUEST", csr);
+    const Walked l = scan_walk(labels);
+    REQUIRE(l.items.size() == 2);
+    CHECK(l.items[0].kind == sc::Kind::attr_cert);
+    CHECK(l.items[1].kind == sc::Kind::csr);
+}
+
+TEST_CASE("scan relatives: a trust list or a timestamp token gives its own object first and the certificates it carries after",
+          "[certificates_scan][relatives][pkcs7]") {
+    const std::string leaf = raw_of(corpus::kRsaLeafHex);
+    struct Case {
+        const char* file;
+        sc::Kind kind;
+        std::string bytes;
+    };
+    const std::vector<Case> cases = {
+        {"t.stl", sc::Kind::ctl, signed_with_certificate(sg::kOidCtl, sg::ctl_body(3), leaf)},
+        {"t.tsr", sc::Kind::timestamp_token, signed_with_certificate(sg::kOidTstInfo, sg::tlv(0x04, sg::tst_body()), leaf)},
+    };
+    for (const Case& c : cases) {
+        INFO(c.file);
+        FakeTree tree;
+        tree.files[std::string("/r/") + c.file] = c.bytes;
+        const Walked w = scan_walk(tree);
+        CHECK(w.gaps.empty());
+        REQUIRE(w.items.size() == 2);
+        CHECK(w.items[0].kind == c.kind);
+        CHECK(w.items[0].id == id_of(c.bytes)); // the whole file, as the token is
+        CHECK(w.items[1].kind == sc::Kind::x509);
+        CHECK(w.items[1].id == id_of(leaf)); // the carried certificate, as the file holds it
+        for (const auto& i : w.items)
+            CHECK(prop_values(i, "container.format") == std::vector<std::string>{"pkcs7"});
+    }
+    // the control: a SignedData of plain data that carries a certificate (a .p7b) is its certificate alone, no token
+    FakeTree bundle;
+    bundle.files["/r/bundle.p7b"] = str_of(rq::from_hex(sg::kOpensslCmsDataHex));
+    const Walked b = scan_walk(bundle);
+    REQUIRE(b.items.size() == 1);
+    CHECK(b.items[0].kind == sc::Kind::x509);
+    CHECK(prop_values(b.items[0], "container.format") == std::vector<std::string>{"pkcs7"});
+}
+
+TEST_CASE("scan relatives: every relative file is accepted by exactly one kind, and a certificate, a PKCS#7 bundle and a PKCS#12 store each keep their own kind",
+          "[certificates_scan][relatives][matrix]") {
+    for (const RelativeFile& f : relative_files()) {
+        // the file under its own name, and under the neutral name of a DER file
+        for (const char* name : {f.file, "x.der"}) {
+            INFO(f.file << " read as " << name);
+            CHECK(scan::sniff_magic(f.bytes) == (f.kind == sc::Kind::cvc ? scan::Magic::cvc : scan::Magic::der));
+            std::string bytes = f.bytes;
+            const cd::ParsedFile parsed = scan::parse_scan_file(name, bytes);
+            CHECK(parsed.gaps.empty());
+            REQUIRE(parsed.objects.size() == 1);
+            CHECK(parsed.objects[0].kind == f.kind);
+            CHECK(bytes_of_object(parsed.objects[0]) == f.bytes);
+            CHECK(format_of(parsed.objects[0]) == f.format);
+        }
+    }
+    // the control: an X.509 certificate, a PKCS#7 bundle of certificates and a PKCS#12 store are certificates, never a relative
+    std::string leaf = raw_of(corpus::kRsaLeafHex);
+    const cd::ParsedFile cert = scan::parse_scan_file("x.der", leaf);
+    REQUIRE(cert.objects.size() == 1);
+    CHECK(cert.objects[0].kind == sc::Kind::x509);
+    CHECK(format_of(cert.objects[0]) == "der");
+    std::string p7 = str_of(rq::from_hex(sg::kOpensslCmsDataHex));
+    const cd::ParsedFile bundle = scan::parse_scan_file("x.p7b", p7);
+    REQUIRE(bundle.objects.size() == 1);
+    CHECK(bundle.objects[0].kind == sc::Kind::x509);
+    CHECK(format_of(bundle.objects[0]) == "pkcs7");
+    std::string p12 = fx::kP12ModernKey;
+    const cd::ParsedFile store = scan::parse_scan_file("x.p12", p12);
+    REQUIRE_FALSE(store.objects.empty());
+    for (const cd::FileObject& o : store.objects) {
+        CHECK(o.kind == sc::Kind::x509);
+        CHECK(format_of(o) == "pkcs12");
+    }
+}
+
+TEST_CASE("scan relatives: a revocation list or an OCSP response with a value over the bound is partial with unreadable_file, never a cut value",
+          "[certificates_scan][relatives][gaps][over_bound]") {
+    // an issuer, a key identifier or a responder over kMaxPropBytes refuses the object: the file is a gap, not an object
+    rv::CrlParts big_issuer;
+    big_issuer.issuer = rv::name(std::string(sc::kMaxPropBytes, 'A'));
+    rv::OcspParts big_responder;
+    big_responder.responder = rv::explicit_tag(1, rv::name(std::string(sc::kMaxPropBytes, 'A')));
+    FakeTree tree;
+    tree.files["/r/big.crl"] = str_of(rv::crl(big_issuer));
+    tree.files["/r/big.ocsp"] = str_of(rv::ocsp_response(rv::basic_ocsp(big_responder)));
+    const Slice slice = run_slice_rows(one_root(tree), request_with({}, cd::kScanSourceKinds));
+    REQUIRE(slice.exit_code == 0);
+    const auto coverage = coverage_of(slice);
+    REQUIRE(coverage.size() == 1);
+    CHECK(has_coverage(coverage, "partial", "unreadable_file"));
+    CHECK_FALSE(has_row(slice, "cert|"));
+    CHECK_FALSE(any_row_has(slice, "over_bound"));
+    // each file alone is the gap
+    for (const char* name : {"big.crl", "big.ocsp"}) {
+        INFO(name);
+        FakeTree one;
+        one.files[std::string("/r/") + name] = tree.files[std::string("/r/") + name];
+        const Walked w = scan_walk(one);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "unreadable_file"));
+    }
+}
+
+TEST_CASE("scan relatives: a file named for a relative that no decoder accepts is partial with unreadable_file, never a clean answer",
+          "[certificates_scan][relatives][gaps]") {
+    const std::string crl = str_of(rv::from_hex(rv::kCrlHex));
+    FakeTree tree;
+    tree.files["/r/text.crl"] = "this is no revocation list\n";
+    tree.files["/r/cut.csr"] = crl.substr(0, crl.size() - 10); // a DER SEQUENCE that overruns its bytes
+    tree.files["/r/cut.cvc"] = std::string("\x7F\x21\x03" "abc", 6); // the tag of a card verifiable certificate and no object
+    tree.files["/r/body.crl"] = "-----BEGIN X509 CRL-----\n!!! not base64 !!!\n-----END X509 CRL-----\n";
+    tree.files["/r/other.crl"] = pem_labelled("DH PARAMETERS", "no reader decodes this"); // a block of no relative's label
+    const Slice slice = run_slice_rows(one_root(tree), request_with({}, cd::kScanSourceKinds));
+    REQUIRE(slice.exit_code == 0);
+    CHECK(slice.trailer.find("coverage=partial") != std::string::npos);
+    const auto coverage = coverage_of(slice);
+    REQUIRE(coverage.size() == 1);
+    CHECK(has_coverage(coverage, "partial", "unreadable_file"));
+    CHECK_FALSE(any_row_has(slice, "format_unsupported")); // the name says what the file is: it is unreadable, not a format the build lacks
+    CHECK_FALSE(has_row(slice, "cert|"));                  // and nothing of the five files is an object
+    // each file alone is the gap, so none of the five is a clean answer hiding behind another's
+    for (const char* name : {"text.crl", "cut.csr", "cut.cvc", "body.crl", "other.crl"}) {
+        INFO(name);
+        FakeTree one;
+        one.files[std::string("/r/") + name] = tree.files[std::string("/r/") + name];
+        const Walked w = scan_walk(one);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "unreadable_file"));
+    }
+    // the same bytes under a name that promises no relative are not read as one: a tier 1 name unread is unsupported, a tier 2 name says nothing
+    FakeTree tier1;
+    tier1.files["/r/text.der"] = "this is no revocation list\n";
+    CHECK(has_gap(scan_walk(tier1), "unsupported", "format_unsupported"));
+    // an object over the bound that no decoder accepts says so
+    std::string big(sc::kMaxObjectBytes + 1, '\0');
+    big[0] = 0x30;
+    big[1] = static_cast<char>(0x84);
+    const std::size_t content = big.size() - 6;
+    for (int i = 0; i < 4; ++i)
+        big[2 + static_cast<std::size_t>(i)] = static_cast<char>((content >> (8 * (3 - i))) & 0xFF);
+    const cd::ParsedFile over = scan::parse_scan_file("big.crl", big);
+    CHECK(over.objects.empty());
+    REQUIRE(over.gaps.size() == 1);
+    CHECK(over.gaps[0].state == "partial");
+    CHECK(over.gaps[0].reason == "over_object_bound");
+}
+
+TEST_CASE("scan relatives: a status-only OCSP response (a short-form DER length) is read by its name, never by a sniff",
+          "[certificates_scan][relatives][short_form]") {
+    // OCSPResponseStatus other than successful and the unused value: the whole response is five bytes, `30 03 0a 01 <status>`
+    const unsigned char kStatuses[] = {1, 2, 3, 5, 6};
+    FakeTree tree;
+    for (const unsigned char status : kStatuses) {
+        INFO(static_cast<int>(status));
+        const std::string bytes = str_of(rv::ocsp_status_only(status));
+        REQUIRE(bytes.size() == 5);
+        // the control: the sniff stays narrow, so the same bytes under a tier 2 name are no hit
+        CHECK(scan::sniff_magic(bytes) == scan::Magic::none);
+        CHECK_FALSE(scan::sniff_hit(bytes));
+        std::string copy = bytes;
+        const cd::ParsedFile parsed = scan::parse_scan_file("answer.ocsp", copy);
+        REQUIRE(parsed.objects.size() == 1);
+        CHECK(parsed.objects[0].kind == sc::Kind::ocsp_response);
+        CHECK(format_of(parsed.objects[0]) == "der");
+        CHECK(parsed.gaps.empty());
+        tree.files["/r/status" + std::to_string(status) + ".ocsp"] = bytes;
+    }
+    // a scan root reads the five files and answers complete
+    const Slice slice = run_slice_rows(one_root(tree), request_with({}, cd::kScanSourceKinds));
+    REQUIRE(slice.exit_code == 0);
+    const auto coverage = coverage_of(slice);
+    REQUIRE(coverage.size() == 1);
+    CHECK(coverage[0].first == "complete");
+    for (const unsigned char status : kStatuses)
+        CHECK(has_row(slice, "cert|" + id_of(str_of(rv::ocsp_status_only(status))) + "|ocsp_response|ok|"));
+    // the same bytes under a tier 2 name are opened for the sniff and no further, and say nothing
+    FakeTree tier2;
+    tier2.files["/r/notes.txt"] = str_of(rv::ocsp_status_only(3));
+    const Walked w = scan_walk(tier2);
+    CHECK(tier2.reads["/r/notes.txt"] == 1);
+    CHECK(w.items.empty());
+    CHECK(w.gaps.empty());
+    // a short-form SEQUENCE that no decoder accepts under a relative's name stays a gap: the status 0 with no responseBytes
+    // and the unused status 4
+    for (const unsigned char status : {0, 4}) {
+        INFO(static_cast<int>(status));
+        std::string bad = str_of(rv::ocsp_status_only(status));
+        const cd::ParsedFile parsed = scan::parse_scan_file("answer.ocsp", bad);
+        CHECK(parsed.objects.empty());
+        REQUIRE(parsed.gaps.size() == 1);
+        CHECK(parsed.gaps[0].state == "partial");
+        CHECK(parsed.gaps[0].reason == "unreadable_file");
+    }
+}
+
+TEST_CASE("scan key directories: a relatives-extension file inside .ssh is not opened",
+          "[certificates_scan][relatives][ssh][roots]") {
+    const std::string pub = key_line_of("ed25519") + "\n";
+    const std::string crl = str_of(rv::from_hex(rv::kCrlHex));
+    const char* const names[] = {"x.crl", "x.csr", "x.req", "x.p10", "x.stl", "x.tsr", "x.tst", "x.ocsp", "x.cvcert", "x.cvc"};
+    // the dedicated root of a user's .ssh, and a key directory met below a general root, read the same names and no others
+    FakeTree dedicated;
+    dedicated.files["/home/alice/.ssh/known_hosts"] = "h.example.org " + pub; // the control: a named file is delivered
+    own(dedicated, "/home/alice/.ssh/known_hosts");
+    FakeTree general;
+    general.files["/opt/app/.ssh/known_hosts"] = "h.example.org " + pub;
+    own_dir(general, "/opt/app/.ssh", kAliceUid);
+    own(general, "/opt/app/.ssh/known_hosts", kAliceUid, 1);
+    for (const char* name : names) {
+        dedicated.files[std::string("/home/alice/.ssh/") + name] = crl;
+        own(dedicated, std::string("/home/alice/.ssh/") + name);
+        general.files[std::string("/opt/app/.ssh/") + name] = crl;
+        own(general, std::string("/opt/app/.ssh/") + name, kAliceUid, 1);
+    }
+    const Walked d = walk_all(scan::scan_source(kSshRoot, dedicated.leg(), nullptr).read);
+    CHECK(d.items.size() == 1);
+    CHECK(dedicated.reads.size() == 1);
+    CHECK_FALSE(has_gap(d, "unsupported", "format_unsupported"));
+    CHECK_FALSE(has_gap(d, "partial", "unreadable_file"));
+    const Walked g = walk_all(scan::scan_source({"/opt", 4}, general.leg(), nullptr).read);
+    CHECK(g.items.size() == 1);
+    CHECK(general.reads.size() == 1);
+    CHECK_FALSE(has_gap(g, "unsupported", "format_unsupported"));
+    CHECK_FALSE(has_gap(g, "partial", "unreadable_file"));
+    for (const char* name : names) {
+        CHECK_FALSE(dedicated.reads.contains(std::string("/home/alice/.ssh/") + name));
+        CHECK_FALSE(general.reads.contains(std::string("/opt/app/.ssh/") + name));
+    }
+    // the control: the same list beside the key directory, not inside it, is read
+    FakeTree beside;
+    beside.files["/opt/app/x.crl"] = crl;
+    const Walked b = walk_all(scan::scan_source({"/opt", 4}, beside.leg(), nullptr).read);
+    REQUIRE(b.items.size() == 1);
+    CHECK(b.items[0].kind == sc::Kind::crl);
+}
+
+TEST_CASE("scan sniff: a card verifiable certificate is a hit by its tag, and no PEM relative makes a tier 2 file a hit",
+          "[certificates_scan][relatives][sniff]") {
+    const std::string cvc = str_of(rq::from_hex(kCvcHex));
+    CHECK(scan::sniff_magic(cvc) == scan::Magic::cvc);
+    CHECK(scan::sniff_hit(cvc));
+    CHECK(scan::sniff_magic(cvc.substr(1)) != scan::Magic::cvc); // the tag is the first two bytes
+    // a tier 2 file that holds only a CRL or a request block is no hit: the relatives are found by their names and by
+    // the certificate blocks' company, never by opening a configuration file
+    CHECK_FALSE(scan::sniff_hit(pem_labelled("X509 CRL", "a body")));
+    CHECK_FALSE(scan::sniff_hit(pem_labelled("CERTIFICATE REQUEST", "a body")));
+    CHECK(scan::sniff_hit(pem_of(raw_of(corpus::kRsaLeafHex)))); // the control: a certificate block is
+    FakeTree tree;
+    tree.files["/r/notes.txt"] = pem_labelled("X509 CRL", str_of(rv::from_hex(rv::kCrlHex)));
+    tree.files["/r/card.txt"] = cvc; // the control: a tier 2 file that starts with the tag is read whole and is the object
+    const Walked w = scan_walk(tree);
+    CHECK(tree.reads["/r/notes.txt"] == 1); // the sniff, and nothing more
+    REQUIRE(w.items.size() == 1);
+    CHECK(w.items[0].kind == sc::Kind::cvc);
+    CHECK(w.gaps.empty());
 }

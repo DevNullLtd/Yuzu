@@ -118,7 +118,6 @@ YUZU_EXPORT std::string device_ci_canonical_blob(const CiRecord& rec);
 // Level vocabulary: `ok` | `constrained` | `unavailable` | `permission_denied`.
 // Reason tokens the agent authors: `agent:action_absent` (an older plugin answered `unknown
 // action`), `agent:rc=<n>`, `agent:truncated`, `agent:plugin_not_loaded`,
-// `agent:windows_volumes_unbounded` (the Windows `volumes` probe is not run on the sync thread),
 // `agent:mount_points_redacted` (a mount point under a user profile or a /Volumes label was
 // replaced), and the cap disclosure `agent_cap:<kept>/<total>`; otherwise the plugin's own typed
 // provenance / status-row token passes through verbatim (e.g. `linux:planned`).
@@ -158,15 +157,6 @@ struct CiActionResult {
     std::string provenance; ///< typed provenance the plugin declared ("" when none)
     std::string captured;
 };
-
-/// The `volumes` outcome on a Windows host: `unavailable` with `agent:windows_volumes_unbounded` and
-/// no capture. The Windows `volumes` leg issues synchronous `DeviceIoControl` calls with no
-/// deadline (disk_actions_win.cpp, "BOUNDING"), and the sync thread is joined on reconnect and on
-/// shutdown. A worker bounds the WAIT, not the call: a wedged `DeviceIoControl` would hold
-/// `disk_actions` busy for the life of the process and make every stop a hard exit. Until those
-/// calls have a bound the daily record reports the section instead of running it; the
-/// operator-triggered `volumes` dispatch still runs the leg.
-YUZU_EXPORT CiActionResult windows_volumes_deferred_result();
 
 /// Replace every entry of a comma-separated mount-point list that sits under a user profile
 /// (`/Users`, `/home`, `/Documents and Settings`) or under `/Volumes` (the label is user-chosen)
@@ -296,8 +286,12 @@ inline constexpr std::chrono::seconds kDeviceCiSectionLimit{60};
 /// installed_software source shares (one single-flight flag per plugin). A section whose action
 /// answers with a failure keeps its typed status; a section whose worker timed out, found its
 /// plugin busy or could not start skips the cycle (`collect` returns `std::nullopt`), because the
-/// server replaces a device's stored values with what a report says. `runner`, when set, replaces
-/// the real bounded call (a test seam; production passes none).
+/// server replaces a device's stored values with what a report says. So does a section whose
+/// answer's provenance ends in a bounded cause (`<source>:deadline_exceeded`, `:call_in_progress`
+/// or `:abandoned_call_pending`, as forward_bounded_failure writes it): the plugin's own bounded
+/// read did not complete, and the stored record stands (ADR-3008 D4). All seven section actions
+/// are dispatched on every OS. `runner`, when set, replaces the real bounded call (a test seam;
+/// production passes none).
 YUZU_EXPORT SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
                                              const YuzuPluginDescriptor* device_identity,
                                              const YuzuPluginDescriptor* os_info,

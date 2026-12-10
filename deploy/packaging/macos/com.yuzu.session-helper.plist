@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.yuzu.session-helper</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/yuzu-session-helper</string>
+    </array>
+
+    <!-- Loaded in each GUI login session and never started by launchd on its
+         own: the agent starts it with `launchctl kickstart -k` when a call
+         needs the signed-in user (no RunAtLoad, no KeepAlive). -->
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+
+    <!-- A kickstart that replaces a running instance waits out this interval
+         (the default is 10 s); the agent's connect wait is sized for 1 s. -->
+    <key>ThrottleInterval</key>
+    <integer>1</integer>
+</dict>
+</plist>

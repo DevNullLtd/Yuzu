@@ -3,7 +3,13 @@
 #include <string>
 #include <string_view>
 
-// The reserved `mcp.` and `guardian.` definition-id namespaces (#2442, #6062).
+// The reserved `mcp.`, `guardian.` and `file_search_job.` definition-id namespaces (#2442,
+// #6062).
+//
+// `file_search_job.` is reserved by the same mechanism for file search job approvals
+// (ApprovalOrigin::kFileSearchJob), minted under `file_search_job.create`. The recorded origin
+// is what redemption trusts; the prefix keeps an authored instruction definition from
+// populating that ticket namespace from the instruction editor.
 //
 // `guardian.` (#6062, four-eyes MVP PR2) is reserved by the SAME mechanism, for the
 // same reason: Guardian rule-deploy approvals (ApprovalOrigin::kGuardianDeploy) are
@@ -51,6 +57,9 @@ inline constexpr std::string_view kMcpDefinitionPrefix = "mcp.";
 /// Definition-id prefix reserved for Guardian rule-deploy approval tickets (#6062).
 inline constexpr std::string_view kGuardianDefinitionPrefix = "guardian.";
 
+/// Definition-id prefix reserved for file search job approval tickets.
+inline constexpr std::string_view kFileSearchJobDefinitionPrefix = "file_search_job.";
+
 /// True iff `id` is under the MCP prefix specifically. The Approvals page keys its
 /// "MCP" tag, its tool-name display and its "re-call the tool" note off this, NOT off
 /// `is_reserved_definition_id`: a `guardian.` ticket is reserved but is not an MCP
@@ -63,7 +72,8 @@ inline constexpr std::string_view kGuardianDefinitionPrefix = "guardian.";
 /// ids are compared byte-for-byte everywhere else, so `MCP.` is a different id,
 /// and treating it as reserved here would refuse an id nothing else conflates.
 [[nodiscard]] inline bool is_reserved_definition_id(std::string_view id) {
-    return is_mcp_definition_id(id) || id.starts_with(kGuardianDefinitionPrefix);
+    return is_mcp_definition_id(id) || id.starts_with(kGuardianDefinitionPrefix) ||
+           id.starts_with(kFileSearchJobDefinitionPrefix);
 }
 
 /// THE denial messages, shared by both authoring sites. One rule reads as one denial
@@ -77,6 +87,9 @@ inline constexpr std::string_view kReservedDefinitionIdError =
 inline constexpr std::string_view kReservedGuardianDefinitionIdError =
     "definition id may not use the reserved 'guardian.' prefix (reserved for Guardian "
     "deploy approvals)";
+inline constexpr std::string_view kReservedFileSearchJobDefinitionIdError =
+    "definition id may not use the reserved 'file_search_job.' prefix (reserved for file search "
+    "job approvals)";
 
 /// The denial message for `id`, or an empty view when `id` is not reserved. Both
 /// authoring sites call THIS (not the constants), so which prefix fired can never
@@ -86,6 +99,8 @@ inline constexpr std::string_view kReservedGuardianDefinitionIdError =
         return kReservedDefinitionIdError;
     if (id.starts_with(kGuardianDefinitionPrefix))
         return kReservedGuardianDefinitionIdError;
+    if (id.starts_with(kFileSearchJobDefinitionPrefix))
+        return kReservedFileSearchJobDefinitionIdError;
     return {};
 }
 

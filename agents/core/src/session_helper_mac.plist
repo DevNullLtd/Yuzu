@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.yuzu.session-helper</string>
+    <key>CFBundleName</key>
+    <string>Yuzu Session Helper</string>
+    <key>CFBundleExecutable</key>
+    <string>yuzu-session-helper</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <!-- No Dock icon and no menu bar: the helper only shows the panels a plugin asks for. -->
+    <key>LSUIElement</key>
+    <true/>
+</dict>
+</plist>

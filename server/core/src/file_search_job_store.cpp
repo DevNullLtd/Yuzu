@@ -162,6 +162,9 @@ constexpr const char* kJobCols =
     "job_id, created_by, root, pattern, kinds, confirmed, status, reason, total, created_at_ms, "
     "canary_deadline_ms, deadline_at_ms, completed_at_ms, approval_id, targets_sha256";
 
+/// The number of columns `kJobCols` names, and `read_job` reads.
+constexpr int kJobColCount = 15;
+
 FileSearchJobStore::JobRow read_job(PGresult* res, int i) {
     FileSearchJobStore::JobRow j;
     int c = 0;
@@ -360,7 +363,7 @@ FileSearchJobStore::create_job(const JobRow& job, const std::vector<std::string>
 }
 
 std::expected<std::optional<FileSearchJobStore::JobRow>, std::string>
-FileSearchJobStore::read_one_job(const char* op, const std::string& job_id,
+FileSearchJobStore::read_one_job(const char* op, const char* key_column, const std::string& key,
                                  const std::string* created_by) {
     if (!open_) {
         note_degrade(Dir::read, kReasonNotOpen);
@@ -371,9 +374,9 @@ FileSearchJobStore::read_one_job(const char* op, const std::string& job_id,
         note_degrade(Dir::read, kReasonPoolTimeout);
         return std::unexpected("pool acquire timeout");
     }
-    std::string sql = std::string("SELECT ") + kJobCols +
-                      " FROM file_search_job_store.jobs WHERE job_id = $1";
-    std::vector<std::string> params{job_id};
+    std::string sql = std::string("SELECT ") + kJobCols + " FROM file_search_job_store.jobs WHERE " +
+                      key_column + " = $1";
+    std::vector<std::string> params{key};
     if (created_by != nullptr) {
         sql += " AND created_by = $2";
         params.push_back(*created_by);
@@ -388,12 +391,65 @@ FileSearchJobStore::read_one_job(const char* op, const std::string& job_id,
 
 std::expected<std::optional<FileSearchJobStore::JobRow>, std::string>
 FileSearchJobStore::get_job_checked(const std::string& job_id, const std::string& created_by) {
-    return read_one_job("get_job_checked", job_id, &created_by);
+    return read_one_job("get_job_checked", "job_id", job_id, &created_by);
+}
+
+std::expected<std::optional<FileSearchJobStore::JobRow>, std::string>
+FileSearchJobStore::get_job_by_approval(const std::string& approval_id,
+                                        const std::string& created_by) {
+    // '' is what every job an administrator ran on that role stores: matching it would answer
+    // that administrator's job for any request that names no approval.
+    if (approval_id.empty())
+        return std::optional<JobRow>{std::nullopt};
+    return read_one_job("get_job_by_approval", "approval_id", approval_id, &created_by);
 }
 
 std::expected<std::optional<FileSearchJobStore::JobRow>, std::string>
 FileSearchJobStore::get_job(const std::string& job_id) {
-    return read_one_job("get_job", job_id, nullptr);
+    return read_one_job("get_job", "job_id", job_id, nullptr);
+}
+
+std::expected<std::optional<FileSearchJobStore::JobView>, std::string>
+FileSearchJobStore::get_job_view(const std::string& job_id) {
+    if (!open_) {
+        note_degrade(Dir::read, kReasonNotOpen);
+        return std::unexpected("file search job store not open");
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        note_degrade(Dir::read, kReasonPoolTimeout);
+        return std::unexpected("pool acquire timeout");
+    }
+    // ONE statement, so the row and the counts are one snapshot. The ungrouped aggregate is always
+    // one row, so a job with no device rows reads all zero and an unknown id matches no job row.
+    const std::string sql =
+        std::string("SELECT ") + kJobCols +
+        ", c.n_pending, c.n_in_flight, c.n_done, c.n_capped, c.n_unknown, c.n_failed"
+        " FROM file_search_job_store.jobs,"
+        " (SELECT count(*) FILTER (WHERE state = 'pending') AS n_pending,"
+        "         count(*) FILTER (WHERE state = 'in_flight') AS n_in_flight,"
+        "         count(*) FILTER (WHERE state = 'done') AS n_done,"
+        "         count(*) FILTER (WHERE state = 'capped') AS n_capped,"
+        "         count(*) FILTER (WHERE state = 'unknown') AS n_unknown,"
+        "         count(*) FILTER (WHERE state = 'failed') AS n_failed"
+        "  FROM file_search_job_store.job_device WHERE job_id = $1) c"
+        " WHERE job_id = $1";
+    const std::vector<std::string> params{job_id};
+    pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), params);
+    if (!checked(Dir::read, "get_job_view", res))
+        return std::unexpected("query failed");
+    if (PQntuples(res.get()) == 0)
+        return std::optional<JobView>{std::nullopt};
+    JobView v;
+    v.job = read_job(res.get(), 0);
+    int c = kJobColCount; // the counts follow the job's own columns
+    v.devices.pending = to_int(PQgetvalue(res.get(), 0, c++));
+    v.devices.in_flight = to_int(PQgetvalue(res.get(), 0, c++));
+    v.devices.done = to_int(PQgetvalue(res.get(), 0, c++));
+    v.devices.capped = to_int(PQgetvalue(res.get(), 0, c++));
+    v.devices.unknown = to_int(PQgetvalue(res.get(), 0, c++));
+    v.devices.failed = to_int(PQgetvalue(res.get(), 0, c++));
+    return std::optional<JobView>{std::move(v)};
 }
 
 std::expected<std::vector<FileSearchJobStore::JobRow>, FileSearchJobStore::StoreReadError>

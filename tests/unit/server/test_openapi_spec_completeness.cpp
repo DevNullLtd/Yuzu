@@ -46,6 +46,7 @@
 #include "dex_read_model.hpp" // the scope tokens and the basis/coverage the builder can emit
 #include "dex_score_policy_json.hpp" // the serializer the DexScorePolicyDocument schema mirrors
 #include "dex_score_policy_writer.hpp" // dex_score_policy_in_force_json: the data envelope's keys
+#include "file_search_job_api.hpp"      // the refusal table and the id-list bound the file search job text restates
 #include "guaranteed_state_store.hpp" // kUnrepresentedPendingIdCap: the cap the maxItems literals mirror
 #include "guardian_backend_fleet_tags.hpp" // #2240: the closed backend token table the device enum mirrors
 #include "license_store.hpp"
@@ -1147,6 +1148,127 @@ TEST_CASE("openapi_spec_json(): POST /hardware/sync documents the fan-out reques
         REQUIRE(op["responses"][code].contains("content"));
         CHECK(op["responses"][code]["content"]["application/json"]["schema"]["$ref"] ==
               "#/components/schemas/A4ErrorEnvelope");
+    }
+}
+
+TEST_CASE("openapi_spec_json(): the file search job operations are typed, closed and bounded",
+          "[openapi][file_search_job]") {
+    namespace fsja = yuzu::server::file_search_job_api;
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const auto& paths = spec["paths"];
+
+    // The three paths and methods exist, with their operationIds, and nothing else under them.
+    REQUIRE(paths.contains("/file-search/jobs"));
+    REQUIRE(paths.contains("/file-search/jobs/{id}"));
+    REQUIRE(paths.contains("/file-search/jobs/{id}/cancel"));
+    CHECK(paths["/file-search/jobs"].size() == 1);
+    CHECK(paths["/file-search/jobs/{id}"].size() == 1);
+    CHECK(paths["/file-search/jobs/{id}/cancel"].size() == 1);
+    REQUIRE(paths["/file-search/jobs"].contains("post"));
+    REQUIRE(paths["/file-search/jobs/{id}"].contains("get"));
+    REQUIRE(paths["/file-search/jobs/{id}/cancel"].contains("post"));
+    const auto& create = paths["/file-search/jobs"]["post"];
+    const auto& status = paths["/file-search/jobs/{id}"]["get"];
+    const auto& cancel = paths["/file-search/jobs/{id}/cancel"]["post"];
+    CHECK(create["operationId"] == "postFileSearchJobs");
+    CHECK(status["operationId"] == "getFileSearchJobsById");
+    CHECK(cancel["operationId"] == "postFileSearchJobsByIdCancel");
+
+    // The create request is closed and bounded, in the schema and not in prose alone.
+    const auto& body = create["requestBody"]["content"]["application/json"]["schema"];
+    CHECK(create["requestBody"]["required"] == true);
+    CHECK(body["additionalProperties"] == false);
+    CHECK(body["required"] == json::array({"root", "pattern", "agent_ids"}));
+    const auto& props = body["properties"];
+    CHECK(props.size() == 6);
+    CHECK(props["root"]["maxLength"] == 4096);
+    CHECK(props["pattern"]["maxLength"] == 128);
+    CHECK(props["kinds"]["enum"] == json::array({"files", "directories", "both"}));
+    CHECK(props["agent_ids"]["type"] == "array");
+    CHECK(props["agent_ids"]["maxItems"] == fsja::kMaxJobTargets);
+    CHECK(props["agent_ids"]["items"]["maxLength"] == 256);
+    CHECK(props["confirm"]["type"] == "boolean");
+    CHECK(props["approval_id"]["minLength"] == 1);
+    CHECK(props["approval_id"]["maxLength"] == 128);
+
+    // Each operation's status set is pinned as a literal, no more and no fewer; 411, 413 and 415
+    // are the pre-routing body-cap stage's answers, so they are listed wherever it can give them.
+    const auto statuses = [](const json& op) {
+        std::set<std::string> keys;
+        for (auto it = op["responses"].begin(); it != op["responses"].end(); ++it)
+            keys.insert(it.key());
+        return keys;
+    };
+    CHECK(statuses(create) ==
+          std::set<std::string>{"202", "400", "401", "403", "411", "413", "415", "429", "500", "503"});
+    CHECK(statuses(status) ==
+          std::set<std::string>{"200", "401", "403", "404", "411", "413", "415", "500", "503"});
+    CHECK(statuses(cancel) ==
+          std::set<std::string>{"200", "401", "403", "404", "411", "413", "415", "500", "503"});
+
+    // The success answers are typed, and every error status is the A4 envelope.
+    for (const json* op : {&create, &status, &cancel}) {
+        for (auto it = (*op)["responses"].begin(); it != (*op)["responses"].end(); ++it) {
+            INFO((*op)["operationId"] << " " << it.key());
+            REQUIRE(it.value().contains("content"));
+            const auto& schema = it.value()["content"]["application/json"]["schema"];
+            if (it.key()[0] == '2')
+                CHECK(schema["required"] == json::array({"data", "meta"}));
+            else
+                CHECK(schema["$ref"] == "#/components/schemas/A4ErrorEnvelope");
+        }
+    }
+    const auto& accepted = create["responses"]["202"]["content"]["application/json"]["schema"];
+    CHECK(accepted["properties"]["data"]["properties"]["status"]["enum"] ==
+          json::array({"started", "joined", "pending_approval"}));
+    CHECK(accepted["properties"]["data"]["properties"].contains("job_id"));
+    CHECK(accepted["properties"]["data"]["properties"].contains("approval_id"));
+    const auto& job = status["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["data"];
+    for (const char* field : {"job_id", "status", "reason", "root", "pattern", "kinds", "total",
+                              "created_at_ms", "deadline_at_ms", "completed_at_ms", "devices"})
+        CHECK(job["properties"].contains(field));
+    CHECK(job["properties"]["devices"]["properties"].size() == 6);
+    CHECK(job["properties"]["completed_at_ms"]["type"] == json::array({"integer", "null"}));
+
+    // A 503 declares its Retry-After; the create 429 names its reason and declares none.
+    for (const json* op : {&create, &status, &cancel}) {
+        REQUIRE((*op)["responses"]["503"].contains("headers"));
+        CHECK((*op)["responses"]["503"]["headers"]["Retry-After"]["schema"]["type"] == "integer");
+    }
+    CHECK(create["responses"]["429"].value("description", "").find("approval_cap_reached") != std::string::npos);
+    CHECK_FALSE(create["responses"]["429"].contains("headers"));
+    CHECK(create["responses"]["503"]["headers"].contains("Sec-Audit-Failed"));
+    CHECK(cancel["responses"]["503"]["headers"].contains("Sec-Audit-Failed"));
+    CHECK_FALSE(status["responses"]["503"]["headers"].contains("Sec-Audit-Failed"));
+
+    // The descriptions carry every reason token the table answers, and the sentences a client acts on.
+    const std::string create_text = create.value("description", "");
+    const std::string status_text = status.value("description", "");
+    const std::string cancel_text = cancel.value("description", "");
+    const std::string all_text = create_text + status_text + cancel_text;
+    for (const auto& refusal : fsja::kRefusals)
+        CHECK(all_text.find(std::string(refusal.token)) != std::string::npos);
+    CHECK(all_text.find("invalid_request") != std::string::npos);
+    CHECK(all_text.find("principal_changed") != std::string::npos);
+    for (const char* sentence :
+         {"Execution:Execute, checked as a GLOBAL grant", "STORED role",
+          "a temporary elevation does not count", "A request without an approval_id is not idempotent",
+          "joined with the same job_id", "soft bound of about 25", "concurrent requests from one account can exceed it",
+          "a different person must approve it", "More than 100 distinct devices need confirm: true"})
+        CHECK(create_text.find(sentence) != std::string::npos);
+    for (const char* sentence :
+         {"STORED role", "complete means every device settled", "not that every device answered",
+          "decide on status and never on the counts", "no device pending or in flight",
+          "does not check Forensics:Read", "writes no audit row"})
+        CHECK(status_text.find(sentence) != std::string::npos);
+    for (const char* sentence : {"Stops new claims", "may still be sent", "job_cancelled", "needs Content-Length",
+                                 "STORED role", "changed false"})
+        CHECK(cancel_text.find(sentence) != std::string::npos);
+    // No text says the per-account bound is a hard limit.
+    for (const auto* text : {&create_text, &status_text, &cancel_text}) {
+        CHECK(text->find("hard limit") == std::string::npos);
+        CHECK(text->find("never exceed") == std::string::npos);
     }
 }
 
@@ -2499,7 +2621,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"bc27392b4bae1405\"";
+    static const std::string kOperationIdChecksum = "\"961c36453a0f0068\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -2741,6 +2863,17 @@ TEST_CASE("openapi documents: the corrected success schemas match their handlers
          {"rule_id", "name", "yaml_source", "spec_json", "version", "enabled", "enforcement_mode",
           "severity", "os_target", "scope_expr", "created_at", "updated_at", "created_by",
           "updated_by"},
+         true,
+         "",
+         {}},
+        // baseline_summary_json (15 fields) through the list envelope; the pagination object
+        // carries `truncated` as well as total, start and page_size.
+        {"/guaranteed-state/baselines",
+         kList,
+         true,
+         {"baseline_id", "name", "description", "lifecycle", "deployed_by", "created_by",
+          "updated_by", "deployed_at", "created_at", "updated_at", "member_count", "drifted",
+          "snapshot_state", "include_group_count", "exclude_group_count"},
          true,
          "",
          {}},
@@ -3303,6 +3436,23 @@ TEST_CASE("openapi documents: the response status set of the hand-checked operat
         // handler publishes itself); 503 (decision cannot be confirmed, epoch unreadable, attempted
         // audit row, store failure).
         {"/inventory/removals/epoch-bump", "post", {"200", "400", "401", "403", "411", "413", "503"}},
+        // FileSearchJob routes (file_search_job_routes.cpp, sink.Post("/api/v1/file-search/jobs")):
+        // 202 (started, joined, pending_approval); 400 (a body the parse refuses, or a refusal of the
+        // runner's shape and targets checks); 401 (auth_fn, a changed principal); 403 (service-scoped
+        // token, engine session, Execution:Execute, a cross-site cookie write, Forensics:Read, an
+        // approval that cannot be used); 411 and 413 (the pre-routing body cap of a class that requires a
+        // measurable body); 415 (a Content-Encoding the same stage refuses); 429 (the per-account bound
+        // on pending approvals); 500 (the approval could not be created, an unknown token); 503 (a
+        // store, the audit log, the approval queue).
+        {"/file-search/jobs", "post", {"202", "400", "401", "403", "411", "413", "415", "429", "500", "503"}},
+        // sink.Get(.../jobs/([A-Za-z0-9_-]{1,128})): 200; 401; 403; 404 (an unknown id and a foreign id,
+        // one answer); 411, 413 and 415 (the pre-routing stage answers a GET that frames a body, or
+        // carries a Content-Encoding, under the same class); 500 (an unknown token); 503 (a store
+        // fault, never zero counts). A GET has no 400 and no 429.
+        {"/file-search/jobs/{id}", "get", {"200", "401", "403", "404", "411", "413", "415", "500", "503"}},
+        // sink.Post(.../jobs/([A-Za-z0-9_-]{1,128})/cancel): 200 (changed or not); 401; 403; 404; 411
+        // (a POST with no Content-Length), 413 and 415 (the same stage); 500 (an unknown token); 503.
+        {"/file-search/jobs/{id}/cancel", "post", {"200", "401", "403", "404", "411", "413", "415", "500", "503"}},
         // register_routes(): sink.Post("/api/v1/quarantine"): 201; 400 (body, whitelist, dispatch
         // check cannot classify); 401 (auth_fn); 403 (scoped gate, dispatch check); 500 (gate or
         // authorizer not wired); 503 (store not open, store fault, attempt audit unavailable).
@@ -3905,4 +4055,62 @@ TEST_CASE("openapi_spec_json(): the compliance schemas and the status table decl
     const auto& with_guides = yuzu::server::openapi_spec_with_guides_json();
     CHECK(with_guides.find("[\"blocked\", \"Policy evaluation refused to dispatch") !=
           std::string::npos);
+}
+
+// The Baseline detail schema is an allOf (the summary plus the detail members), so the generic
+// response-pin table cannot read its properties; pin its keys against the handler here.
+TEST_CASE("openapi documents: the Guardian Baseline detail schema names every key the handler writes",
+          "[openapi][structure][envelope][guardian_baseline]") {
+    using json = nlohmann::json;
+    const std::set<std::string> summary_keys = {
+        "baseline_id", "name", "description", "lifecycle", "deployed_by", "created_by",
+        "updated_by", "deployed_at", "created_at", "updated_at", "member_count", "drifted",
+        "snapshot_state", "include_group_count", "exclude_group_count"};
+    for (const bool with_guides : {false, true}) {
+        INFO("form: " << form_name(with_guides));
+        const json spec = json::parse(document_text(with_guides));
+        const json& get =
+            spec["paths"].at("/guaranteed-state/baselines/{baseline_id}").at("get");
+        CHECK(get.at("operationId") == "getGuaranteedStateBaselinesByBaselineId");
+        const json& schema = get.at("responses")
+                                 .at("200")
+                                 .at("content")
+                                 .at("application/json")
+                                 .at("schema");
+        CHECK(key_set(schema.at("properties")) == std::set<std::string>{"data", "meta"});
+        const json detail = resolve_ref(spec, schema.at("properties").at("data"));
+        REQUIRE(detail.contains("allOf"));
+        REQUIRE(detail["allOf"].size() == 2);
+        const json summary = resolve_ref(spec, detail["allOf"][0]);
+        CHECK(key_set(summary.at("properties")) == summary_keys);
+        const json& extra = detail["allOf"][1];
+        CHECK(key_set(extra.at("properties")) ==
+              std::set<std::string>{"members", "deployed_snapshot_members", "assignment", "census",
+                                    "census_basis", "census_member_set"});
+        const json member = extra["properties"]["members"].at("items");
+        CHECK(key_set(member.at("properties")) ==
+              std::set<std::string>{"rule_id", "name", "severity", "enforcement_mode",
+                                    "rule_resolved", "census"});
+        const json census = resolve_ref(spec, member["properties"].at("census"));
+        CHECK(key_set(census.at("properties")) ==
+              std::set<std::string>{"compliant", "drifted", "errored", "unknown", "uncertain",
+                                    "total"});
+        CHECK(key_set(extra["properties"]["assignment"].at("properties")) ==
+              std::set<std::string>{"include_groups", "exclude_groups"});
+        CHECK(extra["properties"]["census_basis"].at("enum") == json::array({"raw"}));
+        CHECK(extra["properties"]["census_member_set"].at("enum") == json::array({"live"}));
+        CHECK(summary.at("properties")["snapshot_state"].at("enum") ==
+              json::array({"ok", "none", "unreadable"}));
+        // The list route's pagination object carries the truncation flag.
+        const json& list = spec["paths"]
+                               .at("/guaranteed-state/baselines")
+                               .at("get")
+                               .at("responses")
+                               .at("200")
+                               .at("content")
+                               .at("application/json")
+                               .at("schema");
+        CHECK(key_set(list["properties"]["pagination"].at("properties")) ==
+              std::set<std::string>{"total", "start", "page_size", "truncated"});
+    }
 }

@@ -7,6 +7,7 @@
 %% so this is the upper end of the core set; no per-plugin yuzu.plugin.* tags.
 %% Five Guardian keys were added for #7658 (the three Spark runtime catch counters and
 %% yuzu.guardian_rules_skipped / yuzu.guardian_rules_rebuilt_unhealthy), in sorted position.
+%% Six File verification keys were added for #7658 (yuzu.spark_file_*), in sorted position.
 {tags, [
     {<<"yuzu.agent_version">>, <<"0.14.0">>},
     {<<"yuzu.arch">>, <<"x86_64">>},
@@ -105,6 +106,12 @@
     {<<"yuzu.spark_consumer_errors">>, <<"0">>},
     {<<"yuzu.spark_disabled">>, <<"0">>},
     {<<"yuzu.spark_disarm_unwatch_failures">>, <<"0">>},
+    {<<"yuzu.spark_file_path_lost_stuck">>, <<"0">>},
+    {<<"yuzu.spark_file_verify_launch_failed">>, <<"0">>},
+    {<<"yuzu.spark_file_verify_launched">>, <<"0">>},
+    {<<"yuzu.spark_file_verify_refused">>, <<"0">>},
+    {<<"yuzu.spark_file_verify_starved">>, <<"0">>},
+    {<<"yuzu.spark_file_verify_unverifiable">>, <<"0">>},
     {<<"yuzu.spark_mechs">>, <<"file,process,registry">>},
     {<<"yuzu.spark_queued_dropped">>, <<"0">>},
     {<<"yuzu.spark_running">>, <<"1">>},

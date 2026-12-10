@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Best-effort lexical tripwire: both production `arming_check` lambdas in
-server/core/src/server.cpp (ScheduleRunner and CommandOutboxDelivery) must FORWARD their
-`parameters` argument to `schedule_arming_permitted` (sg10). A lambda that drops it (or passes
+"""Best-effort lexical tripwire: all three production `arming_check` lambdas in
+server/core/src/server.cpp (ScheduleRunner, CommandOutboxDelivery and the file search job runner) must
+FORWARD their `parameters` argument to `schedule_arming_permitted` (sg10). A lambda that drops it (or passes
 `{}`) judges the row's default securable and silently re-opens the parameter-escalation bypass
 (windows_updates.patch_connectivity + `targets` needs Infrastructure:Read). The behavioural proof is
 tests/unit/server/test_arming_param_escalation.cpp; this pins the wiring the unit tests cannot see.
@@ -16,7 +16,7 @@ SERVER = pathlib.Path(__file__).resolve().parent.parent / "server/core/src/serve
 
 LAMBDA = re.compile(r"\.arming_check\s*=\s*\[this\]\s*\(([^)]*)\)\s*->\s*(?:yuzu::server::)?ArmingResult\s*\{(.*?)\n\s*\}[,;]", re.S)
 CALL = re.compile(r"\bschedule_arming\s*\(([^;]*?)\)\s*;", re.S)
-# The ONE production call of the shared rule, inside ServerImpl::schedule_arming (both lambdas go through it).
+# The ONE production call of the shared rule, inside ServerImpl::schedule_arming (all three lambdas go through it).
 PERMITTED = re.compile(r"schedule_arming_permitted\(\s*capability_registry_,\s*rbac_store_\.get\(\),\s*principal,\s*plugin,\s*action,\s*parameters,")
 
 
@@ -30,8 +30,8 @@ def check(source):
     src = strip_comments(source)
     defects = []
     lambdas = LAMBDA.findall(src)
-    if len(lambdas) != 2:
-        defects.append(f"expected exactly 2 `.arming_check = [this](...) -> ArmingResult` lambdas, found {len(lambdas)}")
+    if len(lambdas) != 3:
+        defects.append(f"expected exactly 3 `.arming_check = [this](...) -> ArmingResult` lambdas, found {len(lambdas)}")
     for sig, body in lambdas:
         sig_n = " ".join(sig.split())
         if "const std::unordered_map<std::string, std::string>& parameters" not in sig_n:
@@ -114,7 +114,7 @@ def main():
         return 1
     if selftest(source):
         return 1
-    print("arming parameter wiring lexical gate OK (2 lambdas forward `parameters`)")
+    print("arming parameter wiring lexical gate OK (3 lambdas forward `parameters`)")
     return 0
 
 

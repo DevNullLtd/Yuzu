@@ -64,6 +64,7 @@
 #include "../../../server/core/src/discovery_routes.hpp"
 #include "../../../server/core/src/execution_routes.hpp"
 #include "../../../server/core/src/file_retrieval_routes.hpp"
+#include "../../../server/core/src/file_search_job_routes.hpp"
 #include "../../../server/core/src/guardian_routes.hpp"
 #include "../../../server/core/src/hardware_routes.hpp"
 #include "../../../server/core/src/http_route_sink.hpp"
@@ -183,6 +184,10 @@ const std::vector<OwnerRoutes>& register_every_constructible_owner() {
                 return true;
             };
             register_file_retrieval_routes(s, std::move(deps));
+        }));
+        v.push_back(register_owner("file_search_job", [](auto& s) {
+            file_search_job_routes::register_file_search_job_routes(
+                s, file_search_job_routes::Deps{});
         }));
         v.push_back(register_owner("instruction_fragment", [](auto& s) {
             instruction_fragment::register_instruction_fragment_routes(

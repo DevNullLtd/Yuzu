@@ -13,10 +13,10 @@
           "support": "supported"
         },
         "macos": {
-          "fallback": "no reachable GUI session under a headless/root LaunchDaemon",
-          "mechanism": "osascript",
-          "rung": "3",
-          "support": "constrained"
+          "fallback": "runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it",
+          "mechanism": "user_session_bridge+native_form",
+          "rung": "1",
+          "support": "supported"
         },
         "windows": {
           "fallback": "runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent",
@@ -39,10 +39,10 @@
           "support": "supported"
         },
         "macos": {
-          "fallback": "no reachable GUI session under a headless/root LaunchDaemon",
-          "mechanism": "osascript",
-          "rung": "3",
-          "support": "constrained"
+          "fallback": "runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it",
+          "mechanism": "user_session_bridge+native_form",
+          "rung": "1",
+          "support": "supported"
         },
         "windows": {
           "fallback": "runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent",
@@ -65,10 +65,10 @@
           "support": "supported"
         },
         "macos": {
-          "fallback": "no reachable GUI session under a headless/root LaunchDaemon",
-          "mechanism": "osascript",
-          "rung": "3",
-          "support": "constrained"
+          "fallback": "runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it",
+          "mechanism": "user_session_bridge+native_panel",
+          "rung": "1",
+          "support": "supported"
         },
         "windows": {
           "fallback": "runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent; can be suppressed by the user's notification settings",
@@ -117,10 +117,10 @@
           "support": "supported"
         },
         "macos": {
-          "fallback": "no reachable GUI session under a headless/root LaunchDaemon",
-          "mechanism": "osascript",
-          "rung": "3",
-          "support": "constrained"
+          "fallback": "runs in the console user's session; not_reachable when nobody is signed in on the console, when the session helper is not installed, or when this build carries no signing identity for it",
+          "mechanism": "user_session_bridge+native_form",
+          "rung": "1",
+          "support": "supported"
         },
         "windows": {
           "fallback": "runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent",
@@ -144,9 +144,9 @@
         },
         "macos": {
           "fallback": "",
-          "mechanism": "user_session_bridge",
+          "mechanism": "agent_store",
           "rung": "1",
-          "support": "planned"
+          "support": "supported"
         },
         "windows": {
           "fallback": "",
@@ -170,9 +170,9 @@
         },
         "macos": {
           "fallback": "",
-          "mechanism": "user_session_bridge",
+          "mechanism": "agent_store",
           "rung": "1",
-          "support": "planned"
+          "support": "supported"
         },
         "windows": {
           "fallback": "",
@@ -184,9 +184,9 @@
     }
   ],
   "caveats": [
-    "**No sample shows a real dialog.** All three captures run through the capture harness with zero parameters and no session bridge. On macOS and Linux every dialog action fails validation before it reaches a platform leg; on Windows the four dialog actions answer `status|not_reachable` (provenance `bridge:no_backend`) because the harness has no bridge to hand them to. `response`, `cancelled`, `answer_0`, `question_count`, `dnd_duration_minutes`, `dnd_expires_at` and the `user`, `session`, `stream_id` and `trail` rows have no observed real value in this repo; see Data contract for what populates them.",
-    "**Only Windows has a bridge, and the macOS capture is not the production posture.** Linux and macOS use the plugin's own legs (a daemon with no GUI session answers `not_reachable` or `unavailable`), and `survey_result` and `survey_cancel` are `planned` there. The macOS capture runs as an interactive user (euid 501), not as the root LaunchDaemon the plugin ships under, so it cannot show the constrained \"no reachable GUI session\" path the descriptor declares.",
-    "**Honest status is a hard invariant, not a bug to \"fix\".** Every dialog leg treats a refused session, a missing task, a non-zero exit, a runner failure or an unreachable GUI session as `not_reachable`, `unavailable` or `error`, never a fabricated button. An undelivered dialog must never report `response|ok`; do not reintroduce a catch-all \"unrecognized output means ok\" branch on any platform.",
+    "**No sample shows a real dialog.** All three captures run through the capture harness with zero parameters and no session bridge. On Linux every dialog action fails validation before it reaches a platform leg; on Windows and macOS the four dialog actions answer `status|not_reachable` (provenance `bridge:no_backend`) because the harness has no bridge to hand them to. `response`, `cancelled`, `answer_0`, `question_count`, `dnd_duration_minutes`, `dnd_expires_at` and the `user`, `session`, `stream_id` and `trail` rows have no observed real value in this repo; see Data contract for what populates them.",
+    "**Windows and macOS have a bridge; Linux does not.** Linux uses the plugin's own legs (a daemon with no GUI session answers `not_reachable` or `unavailable`), and `survey_result` and `survey_cancel` are `planned` there. The macOS capture runs through the harness, which has no bridge, so it shows `bridge:no_backend`; on a real Mac the four dialog actions reach a user only through the helper and LaunchAgent the package installs, in a build that carries a signing identity (`docs/user-session-bridge.md` section 3.2). On macOS the panels taking mouse and keyboard input, VoiceOver and fast user switching have not been run on a real Mac by the author of the change that added the leg (section 15 of that guide lists the rows).",
+    "**Honest status is a hard invariant, not a bug to \"fix\".** Every dialog leg treats a refused session, a missing task or helper, a non-zero exit, a runner failure or an unreachable GUI session as `not_reachable`, `unavailable` or `error`, never a fabricated button. An undelivered dialog must never report `response|ok`; do not reintroduce a catch-all \"unrecognized output means ok\" branch on any platform.",
     "**The bridge's trust limits are accepted and are in its guide.** A process of the same user in the same session can connect to the helper's pipe first, read the call and forge an answer for that user; the agent stamps `user|` and `session|` itself so the forgery is still attributed to that user's own account. Several users signed in at once, sign-out and sign-in, a reboot with a survey open and DPI scales other than the test host's are proved by unit tests only (`docs/user-session-bridge.md`, \"Trust limits\" and \"What is proven\").",
     "**`executeRoles` differs per action.** `notify`, `set_dnd`, `survey_result` and `survey_cancel` allow `endpoint-operator`; `message_box`/`input`/`survey` are `endpoint-admin`-only. `survey_cancel` and `survey_result` need no approval, `survey_cancel` returns its rows only to a caller with `Forensics:Read`, and a server kill switch for `survey` stops new surveys but not pending ones, which `survey_cancel` withdraws. Do not assume one roles line covers every action of this plugin."
   ],
@@ -196,7 +196,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Shows a text input dialog on the endpoint desktop. On Windows it is a native form shown in each signed-in user's session through the agent's user-session bridge (no PowerShell; it needs the installer-registered task and helper; an answer is cut at 1,024 characters), on Linux it uses zenity --entry, and on macOS osascript 'display dialog' with default answer. Returns the text entered by the user, or indicates cancellation. On Windows an OK with no text returns an empty response row, not a cancellation.",
+      "description": "Shows a text input dialog on the endpoint desktop. On Windows it is a native form shown in each signed-in user's session through the agent's user-session bridge (no PowerShell; it needs the installer-registered task and helper; an answer is cut at 1,024 characters). On macOS it is a native AppKit panel shown in the console user's session through the same bridge (it needs the session helper and its LaunchAgent that the package installs; the answer is cut at the same length). On Linux it uses zenity --entry. Returns the text entered by the user, or indicates cancellation. On Windows and macOS an OK with no text returns an empty response row, not a cancellation.",
       "display_name": "Text Input Dialog",
       "execute_roles": [
         "endpoint-admin"
@@ -216,7 +216,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Shows a message box dialog on the endpoint desktop. On Windows it is a native form shown in each signed-in user's session through the agent's user-session bridge (always on top without taking the keyboard; it needs the installer-registered task and helper), on Linux it uses zenity, and on macOS osascript 'display dialog'. On success returns which button the user clicked in the `response` column (ok, cancel, yes, or no); the dialog blocks until the user responds or its time is up (a Windows form answers status|unavailable|dialog timed out). On macOS, when the agent cannot reach a desktop session (it runs as a GUI-less root LaunchDaemon, or the user is not logged in), it reports `status|not_reachable` instead of a fabricated button.",
+      "description": "Shows a message box dialog on the endpoint desktop. On Windows it is a native form shown in each signed-in user's session through the agent's user-session bridge (always on top without taking the keyboard; it needs the installer-registered task and helper). On macOS it is a native AppKit panel shown in the console user's session through the same bridge (floating, and it takes the keyboard when the user clicks into it; it needs the session helper and its LaunchAgent that the package installs). On Linux it uses zenity. On success returns which button the user clicked in the `response` column (ok, cancel, yes, or no); the dialog blocks until the user responds or its time is up (a form answers status|unavailable|dialog timed out). When nobody is signed in (macOS: on the console) or the helper cannot be started, it reports `status|not_reachable` instead of a fabricated button.",
       "display_name": "Message Box Dialog",
       "execute_roles": [
         "endpoint-admin"
@@ -236,7 +236,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Shows a desktop notification/toast on the endpoint. On Windows it runs in each signed-in user's session through the agent's user-session bridge (a Shell_NotifyIconW balloon; it needs the installer-registered task and helper, and answers status|not_reachable when nobody is signed in or either is absent), on Linux uses notify-send, and on macOS uses osascript 'display notification'. Supports info, warning, and error severity levels.",
+      "description": "Shows a desktop notification/toast on the endpoint. On Windows it runs in each signed-in user's session through the agent's user-session bridge (a Shell_NotifyIconW balloon; it needs the installer-registered task and helper, and answers status|not_reachable when nobody is signed in or either is absent). On macOS it runs in the console user's session through the same bridge (a transient panel in the corner of the screen that takes no click and no key; it needs the session helper and its LaunchAgent that the package installs, and answers status|not_reachable when nobody is signed in on the console or the helper cannot be started). On Linux it uses notify-send. Supports info, warning, and error severity levels (the macOS panel does not change with the level).",
       "display_name": "Desktop Notification",
       "execute_roles": [
         "endpoint-admin",
@@ -278,7 +278,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Shows a multi-question survey form on the endpoint desktop. On Windows it is one native form shown in each signed-in user's session through the agent's user-session bridge (text inputs, check boxes and drop-down lists; it needs the installer-registered task and helper; at most 20 questions, 32 choices per question, and an answer is cut at 500 characters). On Linux uses sequential zenity dialogs. On macOS uses sequential osascript dialogs (display dialog, choose from list). Supports three question types: text (free-form input), yesno (boolean checkbox/question), and choice (pick from a list). Returns numbered answer fields and a question_count. If the user cancels at any point, cancelled=true is returned. Respects Do Not Disturb mode — if DND is active, the survey is suppressed. On Windows, answer_window_minutes makes the call return status|pending at once with a stream_id: the form stays on screen for each user signed in at that moment (and a named user at next sign-in), is shown again after a sign-out, a crash or a restart until the window ends, and the answers are read with device.interaction.survey_result and withdrawn with device.interaction.survey_cancel. Reading the answers needs Forensics:Read.",
+      "description": "Shows a multi-question survey form on the endpoint desktop. On Windows it is one native form shown in each signed-in user's session through the agent's user-session bridge (text inputs, check boxes and drop-down lists; it needs the installer-registered task and helper; at most 20 questions, 32 choices per question, and an answer is cut at 500 characters). On macOS it is one native AppKit panel shown in the console user's session through the same bridge (text fields, check boxes and pop-up lists, with the same limits; it needs the session helper and its LaunchAgent that the package installs). On Linux it uses sequential zenity dialogs. Supports three question types: text (free-form input), yesno (boolean checkbox/question), and choice (pick from a list). Returns numbered answer fields and a question_count. If the user cancels at any point, cancelled=true is returned. Respects Do Not Disturb mode — if DND is active, the survey is suppressed. On Windows and macOS, answer_window_minutes makes the call return status|pending at once with a stream_id: the form stays on screen for each user signed in at that moment (and a named user at next sign-in; on macOS a user who signs in is reached within five minutes), is shown again after a sign-out, a crash or a restart until the window ends, and the answers are read with device.interaction.survey_result and withdrawn with device.interaction.survey_cancel. Reading the answers needs Forensics:Read.",
       "display_name": "User Survey",
       "execute_roles": [
         "endpoint-admin"
@@ -298,7 +298,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Withdraws an answer-later survey (device.interaction.survey sent with answer_window_minutes): every user who has not answered becomes cancelled, their forms close within seconds and are not shown again, and answers already collected are kept until the 30-day purge. Select the survey by stream_id (the handle the survey call returned, one per device) or by survey_command_id (the command id of the survey dispatch, which reaches every device it was sent to); give exactly one. Cancelling a survey that is complete, expired or already cancelled changes nothing and reports cancelled_members 0, and a device that holds no such survey answers state|not_found and succeeds. It needs no approval and no read permission: it closes forms and deletes nothing. Windows only; other platforms answer an error.",
+      "description": "Withdraws an answer-later survey (device.interaction.survey sent with answer_window_minutes): every user who has not answered becomes cancelled, their forms close within seconds and are not shown again, and answers already collected are kept until the 30-day purge. Select the survey by stream_id (the handle the survey call returned, one per device) or by survey_command_id (the command id of the survey dispatch, which reaches every device it was sent to); give exactly one. Cancelling a survey that is complete, expired or already cancelled changes nothing and reports cancelled_members 0, and a device that holds no such survey answers state|not_found and succeeds. It needs no approval and no read permission: it closes forms and deletes nothing. Windows and macOS only; Linux answers an error.",
       "display_name": "Cancel User Survey",
       "execute_roles": [
         "endpoint-admin",
@@ -319,7 +319,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Reads what a device holds for an answer-later survey (device.interaction.survey sent with answer_window_minutes): the state of the survey (pending, complete, expired or cancelled), and for each user the survey was shown to, whether that user answered, declined or was suppressed (Do Not Disturb), the answers, and a short trail of when the form was shown, shown again or closed. Select the survey by stream_id (the handle the survey call returned, one per device) or by survey_command_id (the command id of the survey dispatch, which reaches every device it was sent to, so one read covers a fleet); give exactly one. A device that holds no such survey answers state|not_found and succeeds, so a fleet read is not a wall of failures. Answers name the account that gave them and are personal data: the stored result is readable only with Forensics:Read. Windows only; other platforms answer an error.",
+      "description": "Reads what a device holds for an answer-later survey (device.interaction.survey sent with answer_window_minutes): the state of the survey (pending, complete, expired or cancelled), and for each user the survey was shown to, whether that user answered, declined or was suppressed (Do Not Disturb), the answers, and a short trail of when the form was shown, shown again or closed. Select the survey by stream_id (the handle the survey call returned, one per device) or by survey_command_id (the command id of the survey dispatch, which reaches every device it was sent to, so one read covers a fleet); give exactly one. A device that holds no such survey answers state|not_found and succeeds, so a fleet read is not a wall of failures. Answers name the account that gave them and are personal data: the stored result is readable only with Forensics:Read. Windows and macOS only; Linux answers an error.",
       "display_name": "User Survey Result",
       "execute_roles": [
         "endpoint-admin",
@@ -337,13 +337,13 @@
     }
   ],
   "description": "Desktop user interaction — notifications, message boxes, input dialogs, surveys, DND",
-  "how_it_works": "On Windows, `notify`, `message_box`, `input` and `survey` run in each signed-in user's session, not in the agent: the agent starts `yuzu-session-helper.exe` there through the installer-registered task `YuzuSessionHelper`, sends the call over a private pipe, and the helper runs this plugin's own code as that user (the user-session bridge; `docs/user-session-bridge.md` has the design and the trust limits). `message_box`, `input` and `survey` are one native window (always on top without taking the keyboard, laid out for the monitor's DPI, complete from the keyboard); `notify` is a tray balloon. Every call's rows start with the agent-written `user|` and `session|` rows naming who was reached; nobody signed in, or no task, answers `status|not_reachable`. For a plain-English overview of how user sessions are used (what the person sees, what is stored, what to check when it does not work), see `docs/user-session-overview.md`.\nA `survey` sent with `answer_window_minutes` (1 to 1440) is answer-later: the agent stores it, answers `status|pending` with a `stream_id`, asks each user signed in at that moment until the window ends (again after a sign-out, a crash or a restart) and keeps the record for 30 days. The agent core, not this plugin, serves `survey_result` (read one survey by `stream_id` or by the dispatch's `survey_command_id`) and `survey_cancel` (withdraw it, keeping the answers already given) from that record.\n`set_dnd` is a local KV flag with no OS call; `notify` and `survey` check it first and answer `status|suppressed` while it is on, and the helper reads it afresh on every call. Every dialog action validates its required parameters before any platform leg, so a missing `title` never shows or spawns anything.\nOn Linux and macOS nothing changes: the legs still go through the bounded argv runner to `notify-send`/`zenity` and `osascript`, with no shell, and `survey_result` and `survey_cancel` are planned there. The plugin never fabricates an outcome: a refused session, a form that timed out or a failed spawn is an honest `status|not_reachable`, `status|unavailable` or `status|error` line, never a guessed button or cancellation. It is deliberately not a general scripting surface.",
+  "how_it_works": "On Windows, `notify`, `message_box`, `input` and `survey` run in each signed-in user's session, not in the agent: the agent starts `yuzu-session-helper.exe` there through the installer-registered task `YuzuSessionHelper`, sends the call over a private pipe, and the helper runs this plugin's own code as that user (the user-session bridge; `docs/user-session-bridge.md` has the design and the trust limits). `message_box`, `input` and `survey` are one native window (always on top without taking the keyboard, laid out for the monitor's DPI, complete from the keyboard); `notify` is a tray balloon. Every call's rows start with the agent-written `user|` and `session|` rows naming who was reached; nobody signed in, or no task, answers `status|not_reachable`.\nOn macOS the same four actions run in the console user's session: the agent asks launchd to start `yuzu-session-helper` there (`launchctl kickstart -k`, loading the package's LaunchAgent once when the job is not loaded), the helper dials the agent's Mach service, and the agent admits it only when its code meets the code-signing requirement compiled into the build (a release's Team ID; a build with no identity refuses every helper). `message_box`, `input` and `survey` are one native AppKit panel (floating, shown without taking the keyboard, drawn from the same form model as Windows, with Return for the default button and Esc to decline); `notify` is a transient panel in the corner of the screen that takes no click and no key. The helper runs `[NSApp run]` on its main thread, which is what delivers mouse and keyboard events to a panel. Nobody signed in on the console, a package without the helper, or a build with no signing identity answers `status|not_reachable`. For a plain-English overview of how user sessions are used (what the person sees, what is stored, what to check when it does not work), see `docs/user-session-overview.md`.\nA `survey` sent with `answer_window_minutes` (1 to 1440) is answer-later: the agent stores it, answers `status|pending` with a `stream_id`, asks each user signed in at that moment until the window ends (again after a sign-out, a crash or a restart; on macOS a user who signs in later is reached within five minutes) and keeps the record for 30 days. The agent core, not this plugin, serves `survey_result` (read one survey by `stream_id` or by the dispatch's `survey_command_id`) and `survey_cancel` (withdraw it, keeping the answers already given) from that record.\n`set_dnd` is a local KV flag with no OS call; `notify` and `survey` check it first and answer `status|suppressed` while it is on, and the helper reads it afresh on every call. Every dialog action validates its required parameters before any platform leg, so a missing `title` never shows or spawns anything.\nOn Windows and macOS a title over 256 UTF-16 units, or a message, prompt or question prompt over 4,096, is refused with a `status|error` row before any form is drawn; Linux applies no such bound (its legs never call the form model's validation).\nOn Linux the legs go through the bounded argv runner to `notify-send`/`zenity`, with no shell, and `survey_result` and `survey_cancel` are planned there. The plugin never fabricates an outcome: a refused session, a form that timed out or a failed spawn is an honest `status|not_reachable`, `status|unavailable` or `status|error` line, never a guessed button or cancellation. It is deliberately not a general scripting surface.",
   "inputs": [
     {
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.input",
-      "description": "Dialog title text",
+      "description": "Dialog title text. On Windows and macOS a title over 256 UTF-16 units is refused with a status|error row; Linux applies no such bound.\n",
       "name": "title",
       "required": true,
       "type": "string"
@@ -352,7 +352,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.input",
-      "description": "Prompt text shown above the input field",
+      "description": "Prompt text shown above the input field. On Windows and macOS a prompt over 4,096 UTF-16 units is refused with a status|error row; Linux applies no such bound.\n",
       "name": "prompt",
       "required": true,
       "type": "string"
@@ -370,7 +370,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.input",
-      "description": "Windows only: reach only the signed-in account with this name, as the device names it (usually DOMAIN\\name, compared without regard to ASCII case). Omit to reach every active session. An account that is not signed in is answered status|not_reachable. Ignored on Linux and macOS.\n",
+      "description": "Windows and macOS: reach only the signed-in account with this name, as the device names it (Windows: usually DOMAIN\\name; macOS: the short account name), compared without regard to ASCII case. Omit to reach every active session (macOS: the console user's). An account that is not signed in is answered status|not_reachable. Ignored on Linux.\n",
       "name": "session_user",
       "required": false,
       "type": "string"
@@ -379,7 +379,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.message_box",
-      "description": "Dialog title text",
+      "description": "Dialog title text. On Windows and macOS a title over 256 UTF-16 units is refused with a status|error row; Linux applies no such bound.\n",
       "name": "title",
       "required": true,
       "type": "string"
@@ -388,7 +388,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.message_box",
-      "description": "Dialog body text",
+      "description": "Dialog body text. On Windows and macOS a message over 4,096 UTF-16 units is refused with a status|error row; Linux applies no such bound.\n",
       "name": "message",
       "required": true,
       "type": "string"
@@ -406,7 +406,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.message_box",
-      "description": "Windows only: reach only the signed-in account with this name, as the device names it (usually DOMAIN\\name, compared without regard to ASCII case). Omit to reach every active session. An account that is not signed in is answered status|not_reachable. Ignored on Linux and macOS.\n",
+      "description": "Windows and macOS: reach only the signed-in account with this name, as the device names it (Windows: usually DOMAIN\\name; macOS: the short account name), compared without regard to ASCII case. Omit to reach every active session (macOS: the console user's). An account that is not signed in is answered status|not_reachable. Ignored on Linux.\n",
       "name": "session_user",
       "required": false,
       "type": "string"
@@ -442,7 +442,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.notify",
-      "description": "Windows only: reach only the signed-in account with this name, as the device names it (usually DOMAIN\\name, compared without regard to ASCII case). Omit to reach every active session. An account that is not signed in is answered status|not_reachable. Ignored on Linux and macOS.\n",
+      "description": "Windows and macOS: reach only the signed-in account with this name, as the device names it (Windows: usually DOMAIN\\name; macOS: the short account name), compared without regard to ASCII case. Omit to reach every active session (macOS: the console user's). An account that is not signed in is answered status|not_reachable. Ignored on Linux.\n",
       "name": "session_user",
       "required": false,
       "type": "string"
@@ -469,7 +469,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.survey",
-      "description": "Survey window title",
+      "description": "Survey window title. On Windows and macOS a title over 256 UTF-16 units is refused with a status|error row; Linux applies no such bound.\n",
       "name": "title",
       "required": true,
       "type": "string"
@@ -478,7 +478,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.survey",
-      "description": "JSON array of question objects. Each object has: prompt (string), type (text|yesno|choice), and choices (array of strings, required when type=choice). Example: [{\"prompt\":\"Your name?\",\"type\":\"text\"},\n {\"prompt\":\"Agree?\",\"type\":\"yesno\"},\n {\"prompt\":\"Department\",\"type\":\"choice\",\"choices\":[\"IT\",\"HR\",\"Eng\"]}]\n",
+      "description": "JSON array of question objects. Each object has: prompt (string), type (text|yesno|choice), and choices (array of strings, required when type=choice). Example: [{\"prompt\":\"Your name?\",\"type\":\"text\"},\n {\"prompt\":\"Agree?\",\"type\":\"yesno\"},\n {\"prompt\":\"Department\",\"type\":\"choice\",\"choices\":[\"IT\",\"HR\",\"Eng\"]}]\nOn Windows and macOS a question prompt over 4,096 UTF-16 units is refused with a status|error row; Linux applies no such bound.\n",
       "name": "questions",
       "required": true,
       "type": "string"
@@ -490,7 +490,7 @@
       },
       "default": null,
       "definition_id": "device.interaction.survey",
-      "description": "Windows only: answer later. The number of minutes (1 to 1440) the survey stays open; the call returns status|pending at once and the answers are read with device.interaction.survey_result. Omit to wait for the answer in the call. At most 16 surveys are open on a device at once, and a device holds at most 500 surveys and 32 MiB; a survey over a limit is refused with the limit named.\n",
+      "description": "Windows and macOS: answer later. The number of minutes (1 to 1440) the survey stays open; the call returns status|pending at once and the answers are read with device.interaction.survey_result. Omit to wait for the answer in the call. At most 16 surveys are open on a device at once, and a device holds at most 500 surveys and 32 MiB; a survey over a limit is refused with the limit named.\n",
       "name": "answer_window_minutes",
       "required": false,
       "type": "int32"
@@ -499,7 +499,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.survey",
-      "description": "Windows only: reach only the signed-in account with this name, as the device names it (usually DOMAIN\\name, compared without regard to ASCII case). Omit to reach every active session. Without answer_window_minutes, an account that is not signed in is answered status|not_reachable; with it, the named account is kept and asked at its next sign-in inside the window, and the call answers status|pending. Ignored on Linux and macOS.\n",
+      "description": "Windows and macOS: reach only the signed-in account with this name, as the device names it (Windows: usually DOMAIN\\name; macOS: the short account name), compared without regard to ASCII case. Omit to reach every active session (macOS: the console user's). Without answer_window_minutes, an account that is not signed in is answered status|not_reachable; with it, the named account is kept and asked at its next sign-in inside the window (macOS: within five minutes of it), and the call answers status|pending. Ignored on Linux.\n",
       "name": "session_user",
       "required": false,
       "type": "string"
@@ -554,34 +554,36 @@
     "gathered": true,
     "mutating": true
   },
-  "leg_hash": "78ede327808b",
+  "leg_hash": "0c4a37a8c7f5",
   "manifest_version": 1,
   "name": "interaction",
   "outputs": [
     {
       "columns": [
         {
-          "description": "Windows: the account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (usually DOMAIN\\name).",
+          "description": "Windows and macOS: the account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (Windows: usually DOMAIN\\name; macOS: the short account name).",
           "example": "CORP\\alice",
           "name": "user",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "string",
           "values": null
         },
         {
-          "description": "Windows: the id of the session named by the user row before it. Values: integer.",
+          "description": "Windows and macOS: the id of the session named by the user row before it (macOS: the audit session id). Values: integer.",
           "example": "2",
           "name": "session",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "int32",
           "values": null
         },
         {
-          "description": "The text the operator/user entered and confirmed (empty on Windows when OK was pressed with no text). Absent when the dialog was cancelled or could not be shown. Values: free text.",
+          "description": "The text the operator/user entered and confirmed (empty on Windows and macOS when OK was pressed with no text). Absent when the dialog was cancelled or could not be shown. Values: free text.",
           "example": "-",
           "name": "response",
           "platforms": [
@@ -593,7 +595,7 @@
           "values": null
         },
         {
-          "description": "true when the user dismissed the dialog without entering text (Escape, Cancel, or AppleScript error -128); omitted otherwise.\n",
+          "description": "true when the user dismissed the dialog without entering text (Escape, Cancel, or the close box); omitted otherwise.\n",
           "example": "true",
           "name": "cancelled",
           "platforms": [
@@ -605,7 +607,7 @@
           "values": null
         },
         {
-          "description": "Set instead of response/cancelled when the dialog never ran: a validation failure (every platform), not_reachable (Windows: nobody signed in, or the installer task is absent), an unavailable/failed dialog on Windows (including a form that reached its time), macOS, or Linux, busy (Windows: four calls already run on that helper, try again later), or timeout (Windows: the call was sent and its time ran out, and the form may have been seen). Values: not_reachable, busy, timeout, error|<reason>, unavailable|<reason>.",
+          "description": "Set instead of response/cancelled when the dialog never ran: a validation failure (every platform), not_reachable (Windows: nobody signed in, or the installer task is absent; macOS: nobody signed in on the console, the session helper is not installed, or this build carries no signing identity for it), an unavailable/failed dialog on Windows or macOS (including a form that reached its time) or Linux, busy (Windows and macOS: four calls already run on that helper, try again later), or timeout (Windows and macOS: the call was sent and its time ran out, and the form may have been seen). Values: not_reachable, busy, timeout, error|<reason>, unavailable|<reason>.",
           "example": "error|missing required parameter: title",
           "name": "status",
           "platforms": [
@@ -622,21 +624,23 @@
     {
       "columns": [
         {
-          "description": "Windows: the account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (usually DOMAIN\\name).",
+          "description": "Windows and macOS: the account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (Windows: usually DOMAIN\\name; macOS: the short account name).",
           "example": "CORP\\alice",
           "name": "user",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "string",
           "values": null
         },
         {
-          "description": "Windows: the id of the session named by the user row before it. Values: integer.",
+          "description": "Windows and macOS: the id of the session named by the user row before it (macOS: the audit session id). Values: integer.",
           "example": "2",
           "name": "session",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "int32",
           "values": null
@@ -654,7 +658,7 @@
           "values": null
         },
         {
-          "description": "Set when no button could be returned: a validation failure (missing title/message or a bad buttons value — every platform), the not_reachable sentinel (macOS: no GUI session; Windows: nobody signed in, or the installer task is absent), a Linux zenity delivery failure, a Windows form that reached its time, busy (Windows: four calls already run on that helper, try again later), or timeout (Windows: the call was sent and its time ran out, and the form may have been seen). Empty on a normal button-press response. Values: not_reachable, busy, timeout, error|<reason>, unavailable|<reason>.",
+          "description": "Set when no button could be returned: a validation failure (missing title/message or a bad buttons value — every platform), the not_reachable sentinel (Windows: nobody signed in, or the installer task is absent; macOS: nobody signed in on the console, the session helper is not installed, or this build carries no signing identity for it), a Linux zenity delivery failure, a Windows or macOS form that reached its time, busy (Windows and macOS: four calls already run on that helper, try again later), or timeout (Windows and macOS: the call was sent and its time ran out, and the form may have been seen). Empty on a normal button-press response. Values: not_reachable, busy, timeout, error|<reason>, unavailable|<reason>.",
           "example": "error|missing required parameter: title",
           "name": "status",
           "platforms": [
@@ -671,27 +675,29 @@
     {
       "columns": [
         {
-          "description": "Windows: the account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (usually DOMAIN\\name).",
+          "description": "Windows and macOS: the account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (Windows: usually DOMAIN\\name; macOS: the short account name).",
           "example": "CORP\\alice",
           "name": "user",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "string",
           "values": null
         },
         {
-          "description": "Windows: the id of the session named by the user row before it. Values: integer.",
+          "description": "Windows and macOS: the id of the session named by the user row before it (macOS: the audit session id). Values: integer.",
           "example": "2",
           "name": "session",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "int32",
           "values": null
         },
         {
-          "description": "Outcome of the notification attempt: ok (shown, or handed to the OS successfully), suppressed|<reason> (Do Not Disturb was active), error|<reason> (missing/invalid parameter, an unsupported platform, or on Windows a notification icon the system refused), not_reachable (Windows: nobody signed in, or the installer task is absent), busy (Windows: four calls already run on that helper, try again later), timeout (Windows: the call was sent and its time ran out, and the notification may have been seen), or unavailable|<reason> (macOS/Linux: no reachable GUI session). Values: ok, suppressed|<reason>, error|<reason>, not_reachable, busy, timeout, unavailable|<reason> (reason is free text).",
+          "description": "Outcome of the notification attempt: ok (shown, or handed to the OS successfully), suppressed|<reason> (Do Not Disturb was active), error|<reason> (missing/invalid parameter, an unsupported platform, or on Windows and macOS a notification the system could not show), not_reachable (Windows: nobody signed in, or the installer task is absent; macOS: nobody signed in on the console, the session helper is not installed, or this build carries no signing identity for it), busy (Windows and macOS: four calls already run on that helper, try again later), timeout (Windows and macOS: the call was sent and its time ran out, and the notification may have been seen), or unavailable|<reason> (Linux: no reachable GUI session). Values: ok, suppressed|<reason>, error|<reason>, not_reachable, busy, timeout, unavailable|<reason> (reason is free text).",
           "example": "error|missing required parameter: title",
           "name": "status",
           "platforms": [
@@ -761,47 +767,51 @@
     {
       "columns": [
         {
-          "description": "Windows: the account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (usually DOMAIN\\name).",
+          "description": "Windows and macOS: the account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (Windows: usually DOMAIN\\name; macOS: the short account name).",
           "example": "CORP\\alice",
           "name": "user",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "string",
           "values": null
         },
         {
-          "description": "Windows: the id of the session named by the user row before it. Values: integer.",
+          "description": "Windows and macOS: the id of the session named by the user row before it (macOS: the audit session id). Values: integer.",
           "example": "2",
           "name": "session",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "int32",
           "values": null
         },
         {
-          "description": "Windows, with answer_window_minutes: the handle of the answer-later survey on this device, 32 lower-case hex digits, returned with status|pending. Values: 32 hex digits.",
+          "description": "Windows and macOS, with answer_window_minutes: the handle of the answer-later survey on this device, 32 lower-case hex digits, returned with status|pending. Values: 32 hex digits.",
           "example": "0123456789abcdef0123456789abcdef",
           "name": "stream_id",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "string",
           "values": null
         },
         {
-          "description": "Windows, with answer_window_minutes: when the answer window ends, in Unix epoch seconds, returned with status|pending. Values: epoch seconds.",
+          "description": "Windows and macOS, with answer_window_minutes: when the answer window ends, in Unix epoch seconds, returned with status|pending. Values: epoch seconds.",
           "example": "1764000000",
           "name": "expires_at",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "int64",
           "values": null
         },
         {
-          "description": "true when the user dismissed the survey (Cancel, Escape, or AppleScript error -128) before answering every question.\n",
+          "description": "true when the user dismissed the survey (Cancel, Escape, or the close box) before answering every question.\n",
           "example": "true",
           "name": "cancelled",
           "platforms": [
@@ -885,7 +895,7 @@
           "values": null
         },
         {
-          "description": "Set instead of cancelled/answers when the survey never completed or has not been answered yet: pending (Windows, with answer_window_minutes), a validation failure (every platform, e.g. missing title or unparseable questions), a suppressed Do Not Disturb, not_reachable (Windows: nobody signed in, or the installer task is absent), an undeliverable/unrecognized-response dialog (on Windows including a form that reached its time), busy (Windows: four calls already run on that helper, try again later), or timeout (Windows: the call was sent and its time ran out, and the form may have been seen). Values: pending, suppressed|<reason>, error|<reason>, not_reachable, busy, timeout, unavailable|<reason>.",
+          "description": "Set instead of cancelled/answers when the survey never completed or has not been answered yet: pending (Windows and macOS, with answer_window_minutes), a validation failure (every platform, e.g. missing title or unparseable questions), a suppressed Do Not Disturb, not_reachable (Windows: nobody signed in, or the installer task is absent; macOS: nobody signed in on the console, the session helper is not installed, or this build carries no signing identity for it), an undeliverable dialog (on Windows and macOS including a form that reached its time), busy (Windows and macOS: four calls already run on that helper, try again later), or timeout (Windows and macOS: the call was sent and its time ran out, and the form may have been seen). Values: pending, suppressed|<reason>, error|<reason>, not_reachable, busy, timeout, unavailable|<reason>.",
           "example": "error|missing required parameter: title",
           "name": "status",
           "platforms": [
@@ -906,7 +916,8 @@
           "example": "0123456789abcdef0123456789abcdef",
           "name": "stream_id",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "string",
           "values": null
@@ -916,7 +927,8 @@
           "example": "cancelled",
           "name": "state",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "string",
           "values": null
@@ -926,7 +938,8 @@
           "example": "1",
           "name": "cancelled_members",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "int32",
           "values": null
@@ -941,7 +954,8 @@
           "example": "0123456789abcdef0123456789abcdef",
           "name": "stream_id",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "string",
           "values": null
@@ -951,7 +965,8 @@
           "example": "pending",
           "name": "state",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "string",
           "values": null
@@ -961,17 +976,19 @@
           "example": "1764000000",
           "name": "expires_at",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "int64",
           "values": null
         },
         {
-          "description": "One row per user the survey was sent to; the rows after it, up to the next user row, are that user's. Values: account name (usually DOMAIN\\name).",
+          "description": "One row per user the survey was sent to; the rows after it, up to the next user row, are that user's. Values: account name (Windows: usually DOMAIN\\name; macOS: the short account name).",
           "example": "CORP\\alice",
           "name": "user",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "string",
           "values": null
@@ -981,7 +998,8 @@
           "example": "answered",
           "name": "status",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "string",
           "values": null
@@ -991,7 +1009,8 @@
           "example": "false",
           "name": "cancelled",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "bool",
           "values": null
@@ -1001,7 +1020,8 @@
           "example": "3",
           "name": "question_count",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "int32",
           "values": null
@@ -1011,7 +1031,8 @@
           "example": "-",
           "name": "answer_0",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "string",
           "values": null
@@ -1021,7 +1042,8 @@
           "example": "-",
           "name": "gap",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "string",
           "values": null
@@ -1031,7 +1053,8 @@
           "example": "-",
           "name": "trail",
           "platforms": [
-            "windows"
+            "windows",
+            "darwin"
           ],
           "type": "string",
           "values": null
@@ -1055,11 +1078,11 @@
       "runs_as": "The agent service account (LocalSystem today, #1442); the helper runs as each signed-in user, placed there by Task Scheduler"
     },
     {
-      "grant": "None, but no LaunchDaemon has a reachable Aqua/GUI session by design; the bridge has no macOS backend yet",
-      "if_refused": "`status|unavailable|no reachable GUI session` (`notify`) or `status|not_reachable` (`message_box`/`input`/`survey`)",
-      "measured": "2026-09-07, bare-metal, as euid 501 (jsmith), an interactive logged-in user, **not** the production root-daemon posture",
+      "grant": "The package's `yuzu-session-helper` and its LaunchAgent `/Library/LaunchAgents/com.yuzu.session-helper.plist`, and a build carrying the release's signing identity. No privilege is added to the agent: it already runs as root, which `launchctl kickstart` into another user's login session needs (`docs/agent-privilege-model.md`)",
+      "if_refused": "`status|not_reachable` when nobody is signed in on the console, the helper or its LaunchAgent is not installed, the build carries no signing identity, launchd does not start the helper or no helper connects in time",
+      "measured": "Stand-in measurements of the start, the peer check and the event loop on one Mac with one signed-in account; the shipped helper on a real Mac is recorded in the pull request that added this leg, with what was not run (`docs/user-session-bridge.md` section 15)",
       "os": "macOS",
-      "runs_as": "root (shipped LaunchDaemon has no `UserName` key)"
+      "runs_as": "root (shipped LaunchDaemon has no `UserName` key); the helper runs as each signed-in console user, placed there by launchd"
     },
     {
       "grant": "None; the plugin checks `DISPLAY`/`WAYLAND_DISPLAY` before ever spawning; the bridge has no Linux backend yet",
@@ -1117,7 +1140,7 @@
       "completeness": "`PARTIAL`",
       "provenance": "`subprocess_runner:spawn_error`",
       "status": "`UNAVAILABLE`",
-      "when": "The dialog child process (osascript/zenity/notify-send) could not be spawned at all."
+      "when": "The dialog child process (zenity/notify-send) could not be spawned at all."
     },
     {
       "completeness": "`PARTIAL`",
@@ -1263,7 +1286,7 @@
       "stamp": {
         "date": "2026-12-03",
         "host_class": "vm",
-        "leg_hash": "78ede327808b",
+        "leg_hash": "0c4a37a8c7f5",
         "os": "linux",
         "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 0"
@@ -1277,13 +1300,13 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|missing required parameter: title"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1293,13 +1316,13 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|missing required parameter: title"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1309,13 +1332,13 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|missing required parameter: title"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1325,13 +1348,13 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|missing required parameter: title"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1357,13 +1380,13 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|answer-later surveys are not available on this OS"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1373,21 +1396,21 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|answer-later surveys are not available on this OS"
+            "status|not_reachable"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-12-03",
+        "date": "2026-12-09",
         "host_class": "bare-metal",
-        "leg_hash": "78ede327808b",
+        "leg_hash": "0c4a37a8c7f5",
         "os": "macos",
         "os_version": "macOS 27.2.1 arm64",
         "privilege": "euid 501"
@@ -1511,7 +1534,7 @@
       "stamp": {
         "date": "2026-12-03",
         "host_class": "bare-metal",
-        "leg_hash": "78ede327808b",
+        "leg_hash": "0c4a37a8c7f5",
         "os": "windows",
         "os_version": "Windows 10.0.26200 x86_64",
         "privilege": "interactive user (elevated)"
@@ -1588,6 +1611,7 @@
       "server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp"
     ],
     "changelog": [
+      "changelog.d/2026-12-08-interaction-macos-user-session-bridge.added.md",
       "changelog.d/3211-interaction-user-session-bridge.added.md",
       "changelog.d/3211-interaction-user-session-bridge.changed.md",
       "changelog.d/9345-interaction-set-dnd-one-value.fixed.md"
@@ -1596,7 +1620,9 @@
       "content/definitions/interaction.yaml"
     ],
     "plugin": [
+      "agents/plugins/interaction/src/interaction_form_mac.mm",
       "agents/plugins/interaction/src/interaction_form_model.hpp",
+      "agents/plugins/interaction/src/interaction_form_run.hpp",
       "agents/plugins/interaction/src/interaction_form_win.cpp",
       "agents/plugins/interaction/src/interaction_parsers.hpp",
       "agents/plugins/interaction/src/interaction_plugin.cpp"

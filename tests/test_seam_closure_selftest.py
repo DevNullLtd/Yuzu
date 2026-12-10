@@ -155,6 +155,8 @@ EXPECTED_FAMILIES = {
     "guardian": {
         "tus": [
             "server/core/src/guardian_types.hpp",
+            "server/core/src/guardian_baseline_model.hpp",
+            "server/core/src/guardian_baseline_model.cpp",
             "server/core/src/guardian_api.hpp",
             "server/core/src/guardian_api_local.hpp",
         ],

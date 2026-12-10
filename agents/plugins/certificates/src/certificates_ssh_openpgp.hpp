@@ -2,7 +2,9 @@
 // of an object by its kind; the parsers that read one key file (SSH key lines, an OpenPGP keyring, a GnuPG keybox) into
 // file objects and coverage gaps; the admit rules of the key directories; and the tables and source builders of
 // discover's machine key directories. The decoders themselves are pure and live in agents/shared (cert_x509.hpp,
-// cert_ssh.hpp over cert_ssh_blob.hpp, cert_openpgp.hpp, cert_keybox.hpp, and cert_jwk.hpp for a JSON Web Key); this header adapts them to the slice driver
+// cert_ssh.hpp over cert_ssh_blob.hpp, cert_openpgp.hpp, cert_keybox.hpp, cert_jwk.hpp for a JSON Web Key, and the
+// relatives of the certificate: cert_revocation.hpp, cert_request.hpp, cert_cvc.hpp, cert_signed_relatives.hpp); this
+// header adapts them to the slice driver
 // (certificates_discover.hpp), which carries each object's kind from the source that found it to the decode.
 //
 // PRIVACY AND TOTALITY of what these kinds return are stated where they are decided: the decoders' header banners
@@ -12,9 +14,13 @@
 
 #include "certificates_discover.hpp"
 
+#include <cert_cvc.hpp>
 #include <cert_jwk.hpp>
 #include <cert_keybox.hpp>
 #include <cert_openpgp.hpp>
+#include <cert_request.hpp>
+#include <cert_revocation.hpp>
+#include <cert_signed_relatives.hpp>
 #include <cert_ssh.hpp>
 #include <cert_x509.hpp>
 
@@ -34,9 +40,14 @@ namespace yuzu::certificates_ssh_openpgp {
 namespace sc = ::yuzu::shared::cert;
 namespace cd = ::yuzu::certificates_discover;
 
-/// The decode of one object: the decoder of its kind. SHA-1 for an OpenPGP fingerprint is libcrypto's, injected.
+/// The decode of one object: the decoder of its kind. SHA-1 for an OpenPGP fingerprint is libcrypto's, injected. The
+/// decoders of the relative kinds leave `kind` to the caller: it is stamped here, the one place a kind picks a decoder.
 [[nodiscard]] inline sc::ObjectRecord decode_object(sc::Kind kind, std::span<const unsigned char> bytes,
                                                     std::optional<std::int64_t> as_of) {
+    const auto stamped = [kind](sc::ObjectRecord rec) {
+        rec.kind = kind;
+        return rec;
+    };
     switch (kind) {
     case sc::Kind::x509:
         return ::yuzu::certificates_x509::decode_x509(bytes, as_of);
@@ -47,6 +58,20 @@ namespace cd = ::yuzu::certificates_discover;
         return sc::decode_openpgp(bytes, [](std::span<const unsigned char> d) {
             return ::yuzu::certificates_x509::detail::digest_hex(EVP_sha1(), d);
         });
+    case sc::Kind::crl:
+        return stamped(sc::decode_crl(bytes));
+    case sc::Kind::ctl:
+        return stamped(sc::decode_ctl(bytes));
+    case sc::Kind::csr:
+        return stamped(sc::decode_csr(bytes));
+    case sc::Kind::attr_cert:
+        return stamped(sc::decode_attr_cert(bytes));
+    case sc::Kind::ocsp_response:
+        return stamped(sc::decode_ocsp_response(bytes));
+    case sc::Kind::timestamp_token:
+        return stamped(sc::decode_timestamp_token(bytes));
+    case sc::Kind::cvc:
+        return stamped(sc::decode_cvc(bytes));
     case sc::Kind::jwk: {
         sc::ObjectRecord rec = sc::jwk::decode_jwk(bytes); // leaves the kind to the caller
         rec.kind = sc::Kind::jwk;

@@ -846,6 +846,7 @@ yuzu_server_core_lib = static_library(
     'src/guardian_schema_registry.cpp',
     'src/guardian_form_render.cpp',
     'src/guardian_model.cpp',
+    'src/guardian_baseline_model.cpp', # pure shared Baseline read model (GuardianApi baseline reads)
     'src/guardian_api.cpp', # ADR-0031 WS-A4: the ninth per-family in-process API seam
     'src/dex_alert_router.cpp',
     'src/dex_blast_radius.cpp',
@@ -914,6 +915,7 @@ yuzu_server_core_lib = static_library(
     'src/preflight_runner.cpp',
     'src/file_search_job_store.cpp',
     'src/file_search_job_runner.cpp',
+    'src/file_search_job_routes.cpp', # file search job REST routes (create with approval mint and spend, status, cancel)
     'src/verify_api.cpp', # ADR-0031 WS-A4: the second per-family in-process API seam
     'src/dex_api.cpp', # ADR-0031 WS-A4: the fifth per-family in-process API seam (DEX signals)
     'src/dex_perf_api.cpp', # ADR-0031 WS-A4: the sixth per-family in-process API seam (DEX app-perf-over-time)

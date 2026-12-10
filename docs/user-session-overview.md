@@ -9,8 +9,7 @@ This page is deliberately short on detail. The engineering guide,
 review checklist for plugin authors. Where this page and the guide differ on a detail, the guide and
 the code win.
 
-Status: written for the Windows leg as first built (November 2026). macOS and Linux have no bridge
-backend yet (section 9).
+Status: the Windows and macOS legs are built. Linux has no bridge backend (section 9).
 
 ## 1. What it is
 
@@ -19,7 +18,7 @@ backend yet (section 9).
 - It does this by starting a small helper program inside that person's own session, only when there
   is something to show, and by treating everything the helper sends back as untrusted.
 - Today one plugin uses it, `interaction` (notifications, message boxes, input prompts and surveys),
-  and only on Windows.
+  on Windows and macOS.
 
 ## 2. Why it exists
 
@@ -30,7 +29,9 @@ backend yet (section 9).
   not do this: the agent never holds a user's sign-in token and never runs a command as a user.
 - So the agent asks Windows to start a helper inside the person's own session, as that person. The
   helper draws the form and hands the answer back.
-- The same idea is planned for macOS and Linux, each with its own way of starting the helper.
+- macOS does the same in its own way: the agent asks launchd, the macOS service manager, to start the
+  helper in the signed-in person's graphical session, and the helper connects back to the agent. Linux
+  is planned, with its own way of starting the helper.
 
 ## 3. The parts
 
@@ -66,6 +67,8 @@ backend yet (section 9).
 | Scheduled task `YuzuSessionHelper` | Registered by the installer. Has no schedule; Windows runs it only when the agent asks, for one session at a time. |
 | Helper program `yuzu-session-helper.exe` | Installed next to the agent. Runs as the signed-in person. Draws the form, returns the answer, leaves when idle. |
 | Private pipe | A one-off connection between the agent and one helper. Only the agent and that one person's account can use it. |
+| On macOS: the helper `yuzu-session-helper` and its LaunchAgent | The package installs both. The LaunchAgent is a launchd job description with no schedule: launchd loads it in each person's session and runs it only when the agent asks. |
+| On macOS: the agent's Mach service | A named channel the agent listens on. The helper connects to it, and the agent lets in only a helper signed with Yuzu's own signing identity, from the person it is waiting for. |
 
 ## 4. What happens, step by step
 
@@ -164,6 +167,16 @@ How a form behaves:
   time left (the call's time left, less 5 seconds), and a form that would stay up under 2 seconds is
   not shown.
 - Signing out closes it.
+- **On macOS** the same actions appear as native macOS panels, drawn by the helper in the signed-in
+  person's session. A message box, input prompt or survey is a floating panel in system colours that
+  appears without taking the keyboard from the program the person is using; they click or Tab into it
+  to answer. Return presses the default button and Esc declines (Cancel). The time limits, the
+  question limits and what closing means are the same as above, and the title, message and prompt text
+  have limits too (256 characters for a title, 4,096 for a message or prompt). `notify` is a small
+  panel in the corner of the screen for 5 seconds that takes no click and no key; it is not a
+  Notification Center banner, and it looks the same for information, warning and error. Each label
+  comes before its control, in the order a screen reader reads, and the panels are built for the
+  keyboard; the keyboard and VoiceOver checks on a real Mac are listed in section 9.
 - **Do Not Disturb** (`set_dnd`, optionally for a number of minutes) holds back `notify` and `survey`
   on that device. A message box or an input prompt is still shown.
 - Limits: 20 questions per survey; 32 choices per question, each up to 255 characters (counted in
@@ -194,18 +207,22 @@ What is proven, and what is not yet:
 | Several people signed in at once, sign-out and sign-in, a reboot with a survey open, other screen scalings | Unit tests only | Not yet exercised |
 | 500 surveys within 32 MiB are held, read and refused correctly | A unit test on the real store, in memory | Not applicable |
 | The time limits of the three bounded Windows calls (account lookup, starting the task, registering it) | Sized by rule (ADR-3008) from the worst healthy time over ten runs | Stand-in readings over ten runs on a Windows 11 ARM64 host (emulated x64): registering the task 99 ms against 30 s, starting it 53 ms against 10 s, the account lookup 2.2 ms against 5 s; the agent does not log these calls' own times |
+| **macOS:** a panel is on top, not focused, takes mouse and keyboard input, and is read by VoiceOver | The form model, the layout and the answer rules are unit-tested on every OS; the panel itself is macOS code, and a stand-in program showed that events reach a panel only under the application's own event loop, which the helper runs | Not run on a real Mac by the author of this change |
+| **macOS:** the helper's private memory is at or under 10 MB, idle and with a form on screen | It is the target | A stand-in program with the helper's main-thread shape, built release, read 7.4 MB idle and 16 MB with one panel shown on one Mac: over the target with a panel. The reading of the shipped helper is in the pull request |
+| **macOS:** the agent starts the helper in a person's session and the helper connects | Unit tests of the rules and the channel state; stand-in programs for the launchd calls | Measured on one Mac with one signed-in account: starting a stopped job took about 28 ms to the helper's first message, replacing a running one about 1 second. Not measured for another user's session or under fast user switching |
 | A second standard user cannot read `kv_store.db`, where surveys are stored (section 7) | Not tested by the bridge's own tests; the file protection comes from the agent's key-value store | The file access lists were read on a Windows 11 host and allow only the system, administrators and the agent's service account; a read by a second standard user could not be started there and **has not been run** |
 
 The readings above come from one Windows 11 ARM64 virtual machine running the x64 debug build under
 emulation, so memory, wake-up and timing figures are not native readings. The pull request that
 introduced the bridge records the whole run. When a native reading exists, copy it into this table and
-change its row.
+change its row. The macOS figures come from one Mac with one signed-in account, measured with stand-in
+programs and not with the shipped helper.
 
 ## 7. What is stored, where, and who may read it
 
 | Where | What | For how long |
 |---|---|---|
-| The device: the agent's local store (`kv_store.db`, in the agent's data directory) | For an answer-later survey: the survey as sent (title and questions), each person's account name and Windows account id, their outcome, their answers, and a delivery trail. | 30 days after the window ends, then deleted. A copy of the store that the agent moves aside is not covered (below). |
+| The device: the agent's local store (`kv_store.db`, in the agent's data directory) | For an answer-later survey: the survey as sent (title and questions), each person's account name and account id (on macOS, the account key `uid:<number>`), their outcome, their answers, and a delivery trail. | 30 days after the window ends, then deleted. A copy of the store that the agent moves aside is not covered (below). |
 | The server: the response store | The rows an ask-now call or `survey_result` returned: answers and account names. | The response retention, 90 days by default (`--response-retention-days`). |
 
 - **Not kept anywhere else.** The answer of an ask-now call is not kept on the device. The agent's
@@ -335,18 +352,29 @@ Who may do what through Yuzu:
 
 | Capability | Windows | macOS | Linux |
 |---|---|---|---|
-| The bridge itself (routing, helper, store) | Built | Planned, its own change | Planned, its own change |
-| Helper program and scheduled task | Built; the installer sets them up | Not built | Not built |
-| `notify` | Through the helper (balloon) | The plugin's own leg (osascript); cannot reach a screen from a root service | The plugin's own leg (notify-send); needs a display the service often lacks |
-| `message_box`, `input`, `survey` (ask now) | Through the helper, native form | The plugin's own leg (osascript), as above | The plugin's own leg (zenity), as above |
-| Answer-later survey, `survey_result`, `survey_cancel` | Built | Planned | Planned |
+| The bridge itself (routing, helper, store) | Built | Built | Planned, its own change |
+| Helper program and how it starts | Built; the installer registers a scheduled task | Built; the package installs the helper and a LaunchAgent | Not built |
+| `notify` | Through the helper (balloon) | Through the helper (a transient panel) | The plugin's own leg (notify-send); needs a display the service often lacks |
+| `message_box`, `input`, `survey` (ask now) | Through the helper, native form | Through the helper, native AppKit panel | The plugin's own leg (zenity), as above |
+| Answer-later survey, `survey_result`, `survey_cancel` | Built | Built; a person who signs in later is reached within five minutes | Planned |
 | `set_dnd` | Works | Works | Works |
 
 - **Built on Windows:** the bridge and its helper, the native forms, answer-later surveys, result
   and cancel, the installer step and `yuzu-agent --register-session-task` and
   `--unregister-session-task` for a manual install.
-- **macOS and Linux:** their dialogs run the plugin's own legs (osascript; zenity and
-  notify-send). Their bridge backends are planned, each in its own change.
+- **Built on macOS:** the same set, through the macOS package: it installs `yuzu-session-helper` and
+  its LaunchAgent, and the uninstaller removes them and stops the job in every signed-in person's
+  session. The person reached is the one signed in on the console (the screen in front of the
+  keyboard); a person whose session is in the background under fast user switching is not asked.
+  The agent only accepts a helper signed with Yuzu's release identity: a build made without that
+  identity refuses every helper, so the four actions answer `status|not_reachable` on macOS until the
+  release carries it (`macos:peer_identity_unset`). The macOS package that ships as the bundle lane
+  has no helper, so the release ships the loose-lane package.
+- **Not checked on a real Mac by the author of this change:** fast user switching, two sessions of
+  one user, a second user's helper, the keyboard and VoiceOver rows, and the signing and notarization
+  of a release (measured on one Mac with stand-in programs, and by unit tests).
+- **Linux:** its dialogs run the plugin's own legs (zenity and notify-send). Its bridge backend is
+  planned, in its own change.
 - **Plugins using the bridge:** `interaction`. Other plugins are not built. ADR-3003 names the
   macOS Wi-Fi scan and macOS location as possible users. The foreground-application usage plugin
   needs a helper that stays running, which this on-demand design does not give, and needs its own
@@ -364,7 +392,12 @@ Common ones:
 
 | Token | What it means | Check first |
 |---|---|---|
-| `bridge:no_session` | Nobody is signed in with an active session. | Is someone signed in? A disconnected session (a closed remote-desktop window, say) is not asked. |
+| `bridge:no_session` | Nobody is signed in with an active session. | Is someone signed in? A disconnected session (a closed remote-desktop window, say) is not asked. On macOS: is a person signed in at the console, with the login finished? |
+| `macos:peer_identity_unset` | The agent was built without Yuzu's signing identity, so it refuses every helper. | Is this a release build made with the signing secrets? A development build passes its own identity (a build option). |
+| `macos:helper_not_installed` | The helper's LaunchAgent file is not in `/Library/LaunchAgents`. | Install the macOS package again; check `ls -l /Library/LaunchAgents/com.yuzu.session-helper.plist`. |
+| `macos:no_gui_session`, `macos:bootstrap_failed`, `macos:trigger_failed`, `macos:trigger:deadline_exceeded` | launchd did not start the helper in that person's session. | `launchctl print gui/<uid>/com.yuzu.session-helper` for the signed-in user; the agent log names the failing step. |
+| `macos:no_user_key` | The agent could not turn the person's account key into a user id, so it cannot tell whose session to start the helper in. | The agent log for the command; the key should read `uid:` and a number. Report it if it repeats. |
+| `macos:helper_connect_timeout`, `macos:mach_service_unavailable`, `macos:start_in_progress` | The helper was started but did not connect in time, the agent cannot listen on its channel, or another start for that person is still waiting. | Retry once. Check that the agent's definition in `/Library/LaunchDaemons/com.yuzu.agent.plist` carries the `MachServices` entry `com.yuzu.agent.session-bridge`. |
 | `windows:session_task_missing` | The scheduled task is not registered. | Is task `YuzuSessionHelper` in Task Scheduler (`schtasks /Query /TN YuzuSessionHelper`)? If not, re-run the installer, or run `yuzu-agent.exe --register-session-task` as an administrator. Is `yuzu-session-helper.exe` next to `yuzu-agent.exe`? |
 | `windows:session_task_run_failed:...`, `windows:session_task:...`, `windows:helper_connect_timeout`, `windows:start_timeout`, `bridge:start_timeout` | Windows did not start the helper, or it did not connect in time. | The task and the helper file as above; whether the device was heavily loaded. |
 | `bridge:sid_unresolved`, `windows:no_user_sid` | Someone is signed in but their account could not be identified. | The account lookup can need a domain controller, so check the device can reach it; see #8787. |
@@ -374,7 +407,7 @@ Common ones:
 | `bridge:call_timeout`, `bridge:channel_closed`, `bridge:helper_idle_exit`, `bridge:busy`, `bridge:store_unavailable` | The helper was reached but the call did not finish. | Retry once. Do not retry in a loop: the form is shown to a person. |
 | `bridge:released` | The agent lost its link to the server while the call waited, so it stopped waiting (the form may have been seen). | Retry once, when the agent is back. |
 | `bridge:plugin_not_loaded` | The helper started but did not load the plugin the call is for, so nothing was sent. | Is the plugin file readable by the user, unchanged since the agent started, and not blocked? The agent log names the plugin the helper did not load. |
-| `bridge:no_backend` | This operating system has no bridge backend. It also means the bridge did not start, or has stopped, on an OS that has one. | On macOS and Linux this is not expected today: no plugin asks for the bridge there yet, so their dialogs never route here. On Windows read the agent log: `session bridge not started: ...` says why. |
+| `bridge:no_backend` | This operating system has no bridge backend. It also means the bridge did not start, or has stopped, on an OS that has one. | On Linux this is not expected today: no plugin asks for the bridge there yet, so their dialogs never route here. On Windows read the agent log: `session bridge not started: ...` says why. |
 | `bridge:store_full` | A survey was refused: 16 open, 500 kept or 32 MiB. | Cancel or wait for old surveys; the refusal names the limit. |
 
 Other things you may see:
@@ -400,12 +433,14 @@ Where to look:
   scrapable today, so the log is the practical source.
 - **Windows.** Task Scheduler for the task; Task Manager for `yuzu-session-helper.exe` (present only
   while there is work, and for up to a minute after).
+- **macOS.** `launchctl print gui/<uid>/com.yuzu.session-helper` for the job, Activity Monitor for
+  `yuzu-session-helper` (present only while there is work, and for up to a minute after).
 
 Known gaps, each tracked:
 
 | Issue | Gap |
 |---|---|
-| #8934 | Agent self-update places neither the task nor the helper; a Windows agent whose files come only from self-update answers `status\|not_reachable`. |
+| #8934 | Agent self-update places neither the task nor the helper; a Windows agent whose files come only from self-update answers `status\|not_reachable`. The same holds for the macOS helper and its LaunchAgent. |
 | #8935 | A standing collector (one that watches continuously) needs an operator enable and disable and kept agent state. Not built. |
 | #8936 | `interaction` results sit entirely behind the global `Forensics:Read`; there is no per-action or per-group read. |
 | #8937 | Forms ignore presentation mode, screen sharing and quiet hours. Only Do Not Disturb holds one back. |
@@ -418,10 +453,11 @@ Known gaps, each tracked:
 | Term | Meaning |
 |---|---|
 | Agent (agent daemon) | The Yuzu background program on each managed device. |
-| Session | One signed-in person's desktop on a Windows device. Two people signed in at once are in two sessions. |
+| Session | One signed-in person's desktop on a Windows or macOS device. Two people signed in at once are in two sessions (on macOS, only the one on the console is asked). |
 | Service | A program Windows runs in the background with no desktop. The agent is one. |
-| Helper | `yuzu-session-helper.exe`: a small program the agent starts inside a person's session to show a form. |
+| Helper | `yuzu-session-helper.exe` (Windows) or `yuzu-session-helper` (macOS): a small program the agent starts inside a person's session to show a form. |
 | Scheduled task | A Windows Task Scheduler entry. `YuzuSessionHelper` has no schedule; the agent runs it on demand. |
+| LaunchAgent | A macOS launchd job description for a signed-in person's session. `com.yuzu.session-helper` has no schedule; the agent starts it on demand. |
 | Pipe | A private connection between two programs on one device. |
 | Plugin | A module the agent loads to do one kind of work. `interaction` is the one that shows forms. |
 | Session action | A plugin action that must run in a person's session. A plugin declares it; the agent never runs it in its own process. |
