@@ -3,6 +3,7 @@
 #include <yuzu/agent/detached_signature.hpp>
 
 #include <yuzu/agent/file_hash.hpp> // sha256_from_fd / sha256_from_handle (#807, extracted)
+#include <yuzu/agent/scoped_fd.hpp>
 
 #include "session_bridge_route.hpp" // session_declarations / validate_session_declarations
 
@@ -375,9 +376,21 @@ PluginHandle::~PluginHandle() {
 }
 
 std::expected<PluginHandle, LoadError> PluginHandle::load(const std::filesystem::path& so_path) {
+    return load_via(so_path, so_path, /*never_unmap=*/false);
+}
+
+std::expected<PluginHandle, LoadError>
+PluginHandle::load_via(const std::filesystem::path& so_path,
+                       const std::filesystem::path& dlopen_path, bool never_unmap) {
     spdlog::debug("Loading plugin: {}", so_path.string());
 
-    void* handle = YUZU_DLOPEN(so_path);
+#ifdef _WIN32
+    (void)never_unmap; // a library held by a handle is not unmapped under its users here
+    void* handle = YUZU_DLOPEN(dlopen_path);
+#else
+    void* handle =
+        dlopen(dlopen_path.c_str(), RTLD_LAZY | RTLD_LOCAL | (never_unmap ? RTLD_NODELETE : 0));
+#endif
     if (!handle) {
 #ifdef _WIN32
         auto err = GetLastError();
@@ -450,7 +463,16 @@ std::expected<PluginHandle, LoadError> PluginHandle::load(const std::filesystem:
 // stays loaded independently. A process makes one load pass.
 struct PluginLoader::LoadState {
     std::unordered_set<std::string> seen_names;
-    std::vector<int> linux_fd_keepalive; // POSIX-only; empty on macOS, no fd flow there
+    std::vector<int> linux_fd_keepalive; // Linux only
+#ifndef _WIN32
+    // macOS held-descriptor load: the descriptors a pass has loaded through, kept for the same
+    // reason as the Linux keepalive (a recycled fd number must not name a loaded file's path).
+    std::vector<ScopedFd> held_fds;
+#endif
+    /// Set by load_listed only: a file is loaded through the descriptor its hash was taken from,
+    /// never through its path, and is never unmapped (macOS).
+    bool held_fd_only{false};
+    const std::function<void()>* after_hash{nullptr}; ///< load_listed_for_test: runs before the load
 
 #ifdef __linux__
     LoadState() = default;
@@ -479,10 +501,9 @@ void PluginLoader::load_file(const std::filesystem::path& file,
     // did three independent path resolutions, each racy against a writer
     // in the plugin directory. We now hash via the held fd, and on Linux
     // load via `/proc/self/fd/N` so dlopen sees the same inode the hash
-    // covered. On macOS there is no /proc/self/fd → dlopen bridge, so we
-    // close the fd and fall back to a path-based dlopen; the race window
-    // narrows (no separate symlink stat) but is not fully eliminated.
-    // Documented residual on darwin.
+    // covered. On macOS a listed load goes through `/dev/fd/N` the same way;
+    // scan() there loads by path, so its race window narrows (no separate
+    // symlink stat) but is not fully eliminated. Documented residual on darwin.
     //
     // Windows (cross-platform-debt closure): CreateFileW with
     // FILE_SHARE_READ only (no SHARE_WRITE, no SHARE_DELETE) — while we
@@ -628,6 +649,9 @@ void PluginLoader::load_file(const std::filesystem::path& file,
     const int held_fd = guard.fd; // stays open until this function returns, or in the keepalive
 #endif
 
+    if (state.after_hash != nullptr && *state.after_hash)
+        (*state.after_hash)();
+
 #ifdef _WIN32
     // Symlinks were refused at handle-open time via FILE_FLAG_OPEN_REPARSE_POINT
     // + FILE_ATTRIBUTE_REPARSE_POINT check — no separate is_symlink stat
@@ -653,14 +677,26 @@ void PluginLoader::load_file(const std::filesystem::path& file,
     state.linux_fd_keepalive.push_back(guard.fd);
     guard.fd = -1;
 #else
-    // macOS: no /proc/self/fd. Fall back to path-based dlopen. The
-    // residual race window is from the moment of the held-fd hash
-    // through dlopen's internal open. The fd holds the original inode
-    // open, so a writer who replaces the path entry can rotate the
-    // inode but cannot remove ours from disk while we hold it — that
-    // narrows but does not eliminate the race. Tracked as follow-up
-    // for a Darwin-specific fix (likely via private dyld API).
-    auto loaded = PluginHandle::load(file);
+    // macOS: no /proc/self/fd, but dyld loads `/dev/fd/N` from the held inode.
+    //
+    // A listed load (the session helper's only load) goes through the descriptor the hash was
+    // taken from, so a swap of the path after the hash check loads nothing else; there is no
+    // fallback to the path, and a failed load is a LoadError. The image is never unmapped: the
+    // helper's plugin queues blocks to the main queue and owns AppKit objects that the main
+    // thread may run or release after the plugin's shutdown call.
+    //
+    // scan() keeps the path load: the residual race window runs from the held-fd hash through
+    // dlopen's own open (the fd keeps the original inode alive, so a writer can rotate the path
+    // entry but not remove our inode).
+    const auto load_by_descriptor = [&] {
+        std::filesystem::path fd_path{"/dev/fd/"};
+        fd_path += std::to_string(guard.fd);
+        auto held = PluginHandle::load_via(file, fd_path, /*never_unmap=*/true);
+        state.held_fds.emplace_back(guard.fd); // the pass owns it from here
+        guard.fd = -1;
+        return held;
+    };
+    auto loaded = state.held_fd_only ? load_by_descriptor() : PluginHandle::load(file);
 #endif
     if (loaded) {
         // The descriptor name is plugin-self-declared and crosses the C ABI
@@ -791,8 +827,22 @@ PluginLoader::scan(const std::filesystem::path& plugin_dir,
 }
 
 PluginLoader::ScanResult PluginLoader::load_listed(std::span<const ListedPlugin> listed) {
+    return load_listed_hooked(listed, nullptr);
+}
+
+PluginLoader::ScanResult
+PluginLoader::load_listed_for_test(std::span<const ListedPlugin> listed,
+                                   const std::function<void()>& after_hash) {
+    return load_listed_hooked(listed, &after_hash);
+}
+
+PluginLoader::ScanResult
+PluginLoader::load_listed_hooked(std::span<const ListedPlugin> listed,
+                                 const std::function<void()>* after_hash) {
     ScanResult result;
     LoadState state;
+    state.held_fd_only = true;
+    state.after_hash = after_hash;
     for (const auto& item : listed) {
         std::error_code ec;
         if (!item.path.is_absolute() || item.path.extension() != YUZU_SO_EXT) {
