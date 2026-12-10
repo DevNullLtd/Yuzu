@@ -2593,6 +2593,9 @@ TEST_CASE("from-inventory-query: an oversized name is refused with 400, never "
 // real InventoryStore far enough to exercise the narrowing loop at all.
 // Mirrors the equivalent test already added for preview_scope_targets
 // (test_rest_scope_v1_routes.cpp).
+// Kills: the store call's scope argument replaced by nullopt (applied alone to production: the
+// store then returns both seeded devices and device_count reads 2, not 1). The scope reaching the
+// store is asserted through the produced membership, not a count of rows read.
 TEST_CASE("from-inventory-query: matched membership is confined to the caller's "
           "fleet_read_fn scope, never the whole fleet",
           "[pg][result_set][async][inventory][security]") {

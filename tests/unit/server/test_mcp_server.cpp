@@ -49570,6 +49570,9 @@ TEST_CASE("MCP reevaluate_result_set: an unsupported source_kind is refused as "
 // every prior test above either left the gate unconfined or never wired a
 // real InventoryStore far enough to exercise the narrowing loop at all.
 // Mirrors the equivalent REST-side test (test_rest_result_sets_async.cpp).
+// Kills: the store call's scope argument replaced by nullopt (applied alone to production: the
+// store then returns both seeded devices and device_count reads 2, not 1). The scope reaching the
+// store is asserted through the produced membership, not a count of rows read.
 TEST_CASE("MCP create_result_set_from_inventory_query: matched membership is confined to "
           "the caller's fleet_read_fn scope, never the whole fleet",
           "[pg][mcp][integration][result-sets][security]") {
@@ -70209,8 +70212,13 @@ bool inv_body_has_foreign(const std::string& body) {
 }
 } // namespace
 
-// Kills: passing std::nullopt instead of the gate scope to the store (each tool); stacking
-// perm_fn in front of the gate; dropping `scope_basis`.
+// Kills (each mutation was applied alone to production, this case went red, then it was reverted):
+//   - list_inventory_tables with the scope replaced by nullopt: the per-plugin agent_count check
+//     (one agent each) fails.
+//   - get_agent_inventory with the scope replaced by nullopt: the out-of-scope named device
+//     returns its rows instead of an empty page identical to an absent device.
+// Also kills: nullopt on query_inventory; stacking perm_fn in front of the gate; dropping
+// `scope_basis`.
 TEST_CASE("MCP inventory tools (real gate): a group-only caller reads exactly its own devices",
           "[pg][mcp][integration][security][confinement][inventory]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
@@ -70262,7 +70270,8 @@ TEST_CASE("MCP inventory tools (real gate): a group-only caller reads exactly it
 }
 
 // Kills: moving the confinement from the store query to a post-filter (the page would be short:
-// the three foreign rows sort ahead of bob's).
+// the three foreign rows sort ahead of bob's), and query_inventory with the scope replaced by
+// nullopt.
 TEST_CASE("MCP inventory tools (real gate): a confined page is FULL and the pages concatenate to "
           "exactly the caller's rows",
           "[pg][mcp][integration][security][confinement][inventory]") {

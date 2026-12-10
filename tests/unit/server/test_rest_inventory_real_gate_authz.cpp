@@ -316,8 +316,14 @@ TEST_CASE("inventory REST (real gate): a global Inventory:Read caller reads the 
           Keys{"alice-agent", "bob-agent", "bob-agent-2", "carl-agent"});
 }
 
-// Kills: (3) nullopt scope on any handler; (6) dropping the in-scope pushdown for a named device;
-// an empty-set short circuit flipped to nullopt (a confined caller would read the fleet).
+// Kills (each mutation was applied alone to production, this case went red, then it was reverted):
+//   - GET /api/v1/inventory/tables with the scope replaced by nullopt: the per-plugin
+//     agent_count check (hw 2 / net 1) fails.
+//   - GET /api/v1/inventory/{agent}/{plugin} with the scope replaced by nullopt: the out-of-scope
+//     named device answers 200 instead of the same 404 as an absent one.
+//   - POST /api/v1/inventory/evaluate with the scope replaced by nullopt: the group-only caller
+//     matches foreign devices, and a named foreign device is no longer empty.
+// An empty-set short circuit flipped to nullopt is killed by the erin case below.
 TEST_CASE("inventory REST (real gate): a group-only caller reads exactly its own devices on all "
           "four routes",
           "[inventory_reads][authz][pg][security]") {
@@ -398,7 +404,9 @@ TEST_CASE("inventory REST (real gate): a confined page is FULL after confinement
     CHECK(keys_of(p2.j) == Keys{"bob-agent/hw"});
 }
 
-// Kills: (7) the empty-set short circuit flipped to nullopt (erin would read the fleet).
+// Kills: the empty-set short circuit flipped to nullopt, and the scope replaced by nullopt on
+// tables, evaluate or the single read (each applied alone: erin's empty `tables` and `evaluate`
+// and her 404 on the single read go red, because the nullopt reads the whole fleet).
 TEST_CASE("inventory REST (real gate): a caller whose group has no members reads nothing, never "
           "the fleet and never a 403",
           "[inventory_reads][authz][pg][security]") {
@@ -432,9 +440,11 @@ TEST_CASE("inventory REST (real gate): no grant at all is a 403 on all four rout
     }
 }
 
-// Kills: (4) removing the deny-first call (the gate would ADMIT a narrowed token and answer 200);
-// moving it after the gate (gate_calls would be non-zero); a swapped argument order in the call
-// (the row would carry the wrong action or target_type).
+// Kills: removing the deny-first call from POST /api/v1/inventory/evaluate (applied alone: the
+// evaluate refusal becomes a 200, because the gate ADMITS a narrowed token); the same removal on
+// query, tables or the single read; moving the call after the gate (gate_calls would be
+// non-zero); a swapped argument order in the call (the row would carry the wrong action or
+// target_type, both asserted below for all four routes).
 TEST_CASE("inventory REST (real gate): a service-scoped token is refused deny-first on all four "
           "routes and each refusal is one inventory.generic.access_denied row",
           "[inventory_reads][authz][audit][pg][security]") {
