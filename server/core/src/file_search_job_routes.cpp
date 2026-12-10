@@ -3,8 +3,10 @@
 #include "body_cap_policy.hpp" // resolve_body_cap (the pre-routing twin of the request's bounds)
 #include "file_search_job_api.hpp"
 #include "file_search_job_rules.hpp"
+#include "forensics_read_audit.hpp" // ForensicsSurface
 #include "http_route_sink.hpp"
 #include "instruction_execute.hpp"   // kSubmitterPendingCap and the approval-refused tokens
+#include "model_param_helpers.hpp"    // to_params
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial / ensure_correlation_id
 #include "rest_admin_session_denials.hpp"
 #include "rest_audit.hpp" // detail::emit_behavioral_audit
@@ -30,6 +32,9 @@ namespace ie = instruction_execute;
 constexpr const char* kCreateVerb = "file_search_job.create";
 constexpr const char* kCancelVerb = "file_search_job.cancel";
 constexpr const char* kViewVerb = "file_search_job.view";
+constexpr const char* kResultsVerb = "file_search_job.results";
+/// One increment per answer of the results route, at its three exits (see `handle_results`).
+constexpr const char* kResultsMetric = "yuzu_file_search_job_results_total";
 constexpr const char* kTargetType = "FileSearchJob";
 /// The most bytes of a request's User-Agent a job's rows carry.
 constexpr std::size_t kMaxUserAgentBytes = 256;
@@ -354,6 +359,51 @@ void handle_status(const Deps& d, const httplib::Request& req, httplib::Response
     send_data(res, 200, api::status_json(*view));
 }
 
+/// Counts one answer of the results route. A null registry (a harness) counts nothing.
+void count_results(const Deps& d, std::string_view result) {
+    if (d.metrics != nullptr)
+        d.metrics->counter(kResultsMetric, {{"result", std::string(result)}}).increment();
+}
+
+void handle_results(const Deps& d, const httplib::Request& req, httplib::Response& res) {
+    detail::ensure_correlation_id(res);
+    if (!wired(d) || !d.forensics_visibility_fn || !d.ports.results) {
+        count_results(d, "unavailable");
+        return send_unconfigured(res);
+    }
+    const std::string id = req.matches[1].str();
+    // A refusal of the gate (authentication, a service-scoped token, an engine principal,
+    // Execution:Execute, a changed principal) is shared with the other routes and counts nothing here.
+    const auto session = admit(d, req, res, kResultsVerb, false, id);
+    if (!session)
+        return;
+    const auto query = api::parse_results_query(model_detail::to_params(req.params));
+    if (!query) {
+        count_results(d, "invalid_request");
+        res.status = 400;
+        res.set_content(detail::a4_denial(res, 400, query.error(), {.reason = "invalid_request"}),
+                        "application/json");
+        return;
+    }
+    // The route decides no authority: the resolver's answer, whichever of its three, reaches the
+    // runner, which reads no row without a grant.
+    const ForensicsVisibility visible = d.forensics_visibility_fn(req);
+    const auto page = d.ports.results(id, session->username, visible, *query, ForensicsSurface::kRest,
+                                      make_origin(d, req, *session));
+    if (!page) {
+        count_results(d, page.error());
+        return send_token(res, page.error());
+    }
+    count_results(d, "served");
+    // The same dump the size measure (`results_fit`) makes: stored text is data, and text that is
+    // not valid UTF-8 is served with the replacement character, not as a 500.
+    res.status = 200;
+    res.set_content(nlohmann::json{{"data", api::results_json(id, page->entries, page->more)},
+                                   {"meta", {{"api_version", "v1"}}}}
+                        .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+                    "application/json");
+}
+
 void handle_cancel(const Deps& d, const httplib::Request& req, httplib::Response& res) {
     detail::ensure_correlation_id(res);
     if (!wired(d) || !d.ports.cancel)
@@ -392,6 +442,11 @@ Ports make_ports(FileSearchJobRunner* runner, FileSearchJobStore* store, Approva
                             const FileSearchJobRunner::Origin& origin) {
             return runner->cancel(job_id, actor, origin);
         };
+        p.results = [runner](const std::string& job_id, const std::string& actor,
+                             const ForensicsVisibility& reader, const ResultsRequest& request,
+                             ForensicsSurface surface, const FileSearchJobRunner::Origin& origin) {
+            return runner->results(job_id, actor, reader, request, surface, origin);
+        };
         p.view = [runner](const std::string& job_id, const std::string& actor) {
             return runner->view(job_id, actor);
         };
@@ -427,6 +482,10 @@ void register_file_search_job_routes(HttpRouteSink& sink, Deps deps) {
     sink.Get(R"(/api/v1/file-search/jobs/([A-Za-z0-9_-]{1,128}))",
              [shared](const httplib::Request& req, httplib::Response& res) {
                  handle_status(*shared, req, res);
+             });
+    sink.Get(R"(/api/v1/file-search/jobs/([A-Za-z0-9_-]{1,128})/results)",
+             [shared](const httplib::Request& req, httplib::Response& res) {
+                 handle_results(*shared, req, res);
              });
     sink.Post(R"(/api/v1/file-search/jobs/([A-Za-z0-9_-]{1,128})/cancel)",
               [shared](const httplib::Request& req, httplib::Response& res) {

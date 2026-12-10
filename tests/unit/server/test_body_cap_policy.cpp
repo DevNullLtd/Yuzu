@@ -280,11 +280,12 @@ constexpr ExpectedResolution kExpected[] = {
     // execute_instruction). requires_measurable like the /mcp/ row; segment-boundary probe below.
     {"POST",   "/api/v1/commands",                                     4u * 1024 * 1024, true,  "commands"},
     {"POST",   "/api/v1/commandsevil",                                 4u * 1024 * 1024, false, "default"},
-    // body_cap_policy.hpp file_search_jobs row - the file search job routes (create, status, cancel).
+    // body_cap_policy.hpp file_search_jobs row - the file search job routes (create, status, cancel, results).
     // ANY method, requires_measurable like the commands row; the lookalike is the default.
     {"POST",   "/api/v1/file-search/jobs",                             4u * 1024 * 1024, true,  "file_search_jobs"},
     {"GET",    "/api/v1/file-search/jobs/abc123",                      4u * 1024 * 1024, true,  "file_search_jobs"},
     {"POST",   "/api/v1/file-search/jobs/abc123/cancel",               4u * 1024 * 1024, true,  "file_search_jobs"},
+    {"GET",    "/api/v1/file-search/jobs/abc123/results",              4u * 1024 * 1024, true,  "file_search_jobs"},
     {"POST",   "/api/v1/file-search/jobsevil",                         4u * 1024 * 1024, false, "default"},
     // #2146 batch C: the v1 instruction authoring twins resolve to the catch-all default. Import is
     // deliberately 4 MiB here against the legacy route's 16 MiB (owner ruling; the MCP twin is
