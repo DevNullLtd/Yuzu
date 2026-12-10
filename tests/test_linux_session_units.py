@@ -25,7 +25,7 @@ a real host. This test reads the constants from the rules header and pins the un
     reach each signed-in user's own manager with `runuser -u <name> -- env XDG_RUNTIME_DIR=/run/user/<uid>
     systemctl --user ...` (never `-M`, which needs systemd 248), skip uid 0, run in the agent package only,
     and end every step in `|| true`; the release archive carries the helper; the .deb and .rpm smoke tests
-    check it, its owner, its units and its link, and run it with no daemon.
+    check it, its owner, its units, the service unit's two keys and its link, and run it with no daemon.
 
 `--selftest` mutates the real files in memory, one rule at a time, and requires the test to name each one.
 
@@ -165,6 +165,8 @@ def packaging_requirements(path_unit: str, service_unit: str) -> list[tuple[str,
     for smoke in (f'HELPER={helper}',
                   'stat -c %U:%G "$HELPER")" = root:root',
                   f'test -f "{USER_UNIT_DIR}/$USER_UNIT"',
+                  f"grep -qxF 'StartLimitIntervalSec=0' {USER_UNIT_DIR}/{service_unit}",
+                  f"grep -qxF 'ExecStopPost=/bin/sleep 1' {USER_UNIT_DIR}/{service_unit}",
                   f'readlink {USER_UNIT_DIR}/paths.target.wants/{path_unit})" = ../{path_unit}',
                   f'runs "{HELPER_PROGRAM} with no daemon" timeout 30 "$HELPER"'):
         req.append((PRE_RELEASE_YML, "all", smoke, f"each package smoke test checking the helper: {smoke.split()[0]}", 2))
@@ -411,6 +413,10 @@ def selftest() -> int:
            "`--user -M` in the spec's %preun was NOT named")
     expect(named(mutated(RPM_SPEC, lambda t: t.replace('[ "$1" -eq 0 ] && [ -d /run/systemd/system ]', "[ -d /run/systemd/system ]", 1)),
                  "must sit under"), "the %preun loop running on upgrade was NOT named")
+
+    for key in ("StartLimitIntervalSec=0", "ExecStopPost=/bin/sleep 1"):
+        expect(named(mutated(PRE_RELEASE_YML, lambda t, k=key: t.replace(f"grep -qxF '{k}'", "true", 1)),
+                     PRE_RELEASE_YML, key), f"a package smoke test with no {key} check was NOT named")
 
     gone = {k: v for k, v in base.items() if not k.endswith(".path")}
     expect(named(gone, "exactly the files"), "the path unit file gone was NOT named")

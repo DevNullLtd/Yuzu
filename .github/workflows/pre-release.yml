@@ -438,6 +438,11 @@ jobs:
               test -f "/usr/lib/systemd/user/$USER_UNIT" \
                 || { echo "FAIL: no $USER_UNIT in /usr/lib/systemd/user"; exit 1; }
             done
+            # The two keys that bound how often a helper that dies before it dials is started.
+            grep -qxF 'StartLimitIntervalSec=0' /usr/lib/systemd/user/yuzu-session-helper.service \
+              || { echo "FAIL: yuzu-session-helper.service does not switch the start limit off"; exit 1; }
+            grep -qxF 'ExecStopPost=/bin/sleep 1' /usr/lib/systemd/user/yuzu-session-helper.service \
+              || { echo "FAIL: yuzu-session-helper.service does not hold its stop"; exit 1; }
             [ "$(readlink /usr/lib/systemd/user/paths.target.wants/yuzu-session-helper.path)" = ../yuzu-session-helper.path ] \
               || { echo "FAIL: yuzu-session-helper.path is not linked into paths.target.wants"; exit 1; }
             echo 'PASS: the session helper and its user units are installed'
@@ -623,6 +628,11 @@ jobs:
               test -f "/usr/lib/systemd/user/$USER_UNIT" \
                 || { echo "FAIL: no $USER_UNIT in /usr/lib/systemd/user"; exit 1; }
             done
+            # The two keys that bound how often a helper that dies before it dials is started.
+            grep -qxF 'StartLimitIntervalSec=0' /usr/lib/systemd/user/yuzu-session-helper.service \
+              || { echo "FAIL: yuzu-session-helper.service does not switch the start limit off"; exit 1; }
+            grep -qxF 'ExecStopPost=/bin/sleep 1' /usr/lib/systemd/user/yuzu-session-helper.service \
+              || { echo "FAIL: yuzu-session-helper.service does not hold its stop"; exit 1; }
             [ "$(readlink /usr/lib/systemd/user/paths.target.wants/yuzu-session-helper.path)" = ../yuzu-session-helper.path ] \
               || { echo "FAIL: yuzu-session-helper.path is not linked into paths.target.wants"; exit 1; }
             echo 'PASS: the session helper and its user units are installed'
