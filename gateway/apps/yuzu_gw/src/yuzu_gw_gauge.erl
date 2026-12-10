@@ -38,6 +38,7 @@
 
 -export([start_link/0]).
 -export([compute_scheduler_util/2, normal_schedulers/2, sampled_processes/0]).
+-export([sample_upstream_endpoints/0]).  %% for testing
 
 %% gen_server callbacks
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
@@ -172,8 +173,9 @@ code_change(_OldVsn, State, _Extra) ->
 
 %% Whether each upstream endpoint has a connection up, and how many are usable
 %% (#5648). The connections are the channel's, whose changes are not events the
-%% upstream process sees, so they are sampled. The upstream not running is no
-%% endpoint to report.
+%% upstream process sees, so they are sampled. With the upstream process NOT running
+%% nothing is usable and no endpoint has a connection this gateway can use: that is
+%% reported as 0 (a gauge left at its last value would read 1 while /readyz is 503).
 sample_upstream_endpoints() ->
     try yuzu_gw_upstream:endpoint_states() of
         States ->
@@ -184,7 +186,11 @@ sample_upstream_endpoints() ->
             telemetry:execute([yuzu, gw, upstream, usable_endpoints],
                               #{count => length([U || #{usable := U} <- States, U])}, #{})
     catch
-        _:_ -> ok
+        _:_ ->
+            Labels = try yuzu_gw_upstream:endpoint_labels() catch _:_ -> [] end,
+            [telemetry:execute([yuzu, gw, upstream, endpoint_connection], #{up => 0},
+                               #{endpoint => Label}) || Label <- Labels],
+            telemetry:execute([yuzu, gw, upstream, usable_endpoints], #{count => 0}, #{})
     end.
 
 emit_scheduler_util(PrevSched) ->

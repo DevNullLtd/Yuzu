@@ -482,6 +482,7 @@
 %% their states for /readyz and the gauges, the endpoints a caller that sends no
 %% breaker result (the heartbeat flush) should avoid, and the endpoint labels.
 -export([endpoint_states/0, avoid_set/0, endpoint_labels/0]).
+-export([do_rpc/6]).  %% for testing (the failover and avoid rules of one call)
 -export([classify_tls_error/1]).  %% for testing (R-3 TLS-error classifier)
 -export([call_timeout/0]).        %% for testing (upstream_call_timeout_ms validation)
 %% The streams the lanes other than the permit pools can hold open on the
@@ -749,13 +750,16 @@
 %%   targets  the endpoints the call was allowed to use
 %%   snap     each endpoint's generation before the call (the fence)
 %%   probe    the endpoint whose probe token the call holds, or `undefined'
-%%   earlier  failed attempts made before this one, oldest first (failover)
+%%   token    the value the call stored in that token (release is a compare-and-swap
+%%            on it, so a call never frees a newer holder's token)
+%% (A failed first attempt of a failover is charged at once, before the retry is
+%% made: failover/7.)
 -type rpc_info() :: #{ep := none | skip | pos_integer(),
                       targets := [pos_integer()],
                       snap := #{pos_integer() => integer()},
                       probe := undefined | pos_integer(),
                       avoid => [pos_integer()],
-                      earlier => [{term(), rpc_info()}]}.
+                      token => integer()}.
 %% What a notification worker reports: an rpc_result, with an OK answer of
 %% acknowledged=false told apart as `unacknowledged' (ack_result/1): the
 %% server answered but did not record the notice.
@@ -802,7 +806,8 @@
                           %% (#5648), so a probe that ends with no result is still charged
                           %% to the right breaker.
                           ep    => pos_integer(),
-                          snap  => #{pos_integer() => integer()}}.
+                          snap  => #{pos_integer() => integer()},
+                          token => integer()}.
 
 %% One endpoint's breaker (#5648). The generation is bumped on every entry into
 %% half_open, like the aggregate's.
@@ -1026,8 +1031,10 @@ notify_settled(AgentId, SessionId, StreamHomeId, Ack) ->
 %% permit, with the options and errors of proxy_register/2.
 -spec reregister_session(map(), binary(), map()) -> {ok, term()} | {error, term()}.
 reregister_session(RegisterReq, SessionId, Opts) when is_binary(SessionId), SessionId =/= <<>> ->
-    %% A re-presentation of a session the server holds is a no-op there, and a
-    %% stale one is FAILED_PRECONDITION: safe to retry once on another endpoint.
+    %% A re-presentation of a session the server holds is a no-op there: safe to
+    %% retry once on another endpoint when the first attempt fails in a way that counts
+    %% against a breaker. A stale session is answered FAILED_PRECONDITION, a request
+    %% fault: not charged to any breaker and never retried.
     proxied_call('ProxyRegister', register, RegisterReq,
                  Opts#{metadata => #{<<"x-yuzu-session-id">> => SessionId}, failover => true}).
 
@@ -1348,7 +1355,8 @@ ep_state_atom(?CB_HALF_OPEN) -> half_open;
 ep_state_atom(_)             -> closed.
 
 %% The probe token of endpoint E, taken by compare-and-swap: free when 0 or when
-%% its holder's time has passed. `true' for the one caller that took it.
+%% its holder's time has passed. `{true, Value}' for the one caller that took it,
+%% Value being what it stored (its own expiry), which only it may release.
 take_probe_token(E, HoldMs) ->
     case persistent_term:get(?EP_CELL, undefined) of
         undefined ->
@@ -1356,12 +1364,30 @@ take_probe_token(E, HoldMs) ->
         Cell ->
             Now = erlang:monotonic_time(millisecond),
             Cur = atomics:get(Cell, ?EP_TOKEN(E)),
-            (Cur =:= 0 orelse Cur =< Now)
-                andalso atomics:compare_exchange(Cell, ?EP_TOKEN(E), Cur, Now + HoldMs) =:= ok
+            Value = Now + HoldMs,
+            case (Cur =:= 0 orelse Cur =< Now)
+                     andalso atomics:compare_exchange(Cell, ?EP_TOKEN(E), Cur, Value) =:= ok of
+                true  -> {true, Value};
+                false -> false
+            end
     end.
 
-release_probe(undefined) -> ok;
-release_probe(E)         -> ep_cell_put(?EP_TOKEN(E), 0).
+%% Give a token back, but only if it still holds the value this caller stored: a
+%% token that expired and was taken again by a newer probe is not freed by the
+%% late result of the older one.
+release_probe(undefined, _Value) -> ok;
+release_probe(E, Value) ->
+    case persistent_term:get(?EP_CELL, undefined) of
+        undefined -> ok;
+        Cell      -> _ = atomics:compare_exchange(Cell, ?EP_TOKEN(E), Value, 0), ok
+    end.
+
+%% The token a call's info says it holds.
+release_info(#{probe := Probe} = Info) -> release_probe(Probe, maps:get(token, Info, 0));
+release_info(_) -> ok.
+
+%% The endpoint left half_open: whatever token there was means nothing now.
+clear_probe(E) -> ep_cell_put(?EP_TOKEN(E), 0).
 
 publish_breaker(closed)    -> cell_put(?CELL_CB, ?CB_CLOSED);
 publish_breaker(open)      -> cell_put(?CELL_CB, ?CB_OPEN);
@@ -1501,11 +1527,9 @@ permitted_call(Method, Class, Request, Deadline, Metadata, Failover) ->
                     case do_rpc(Method, Request, Class, Metadata, min(rpc_timeout(), Left),
                                 Mode) of
                         {{error, too_many_streams}, Info} ->
-                            %% Not charged (nothing was sent), but a failed first attempt
-                            %% of a failover was.
-                            [gen_server:cast(?SERVER, {rpc_result, Gen, R, I})
-                             || {R, I} <- maps:get(earlier, Info, [])],
-                            release_probe(maps:get(probe, Info)),
+                            %% Not charged (nothing was sent); a failed first attempt of a
+                            %% failover was charged when it failed (failover/7).
+                            release_info(Info),
                             stream_limit;
                         {Result, Info} ->
                             report_attempts(Gen, Result, Info),
@@ -1514,15 +1538,13 @@ permitted_call(Method, Class, Request, Deadline, Metadata, Failover) ->
             end
     end.
 
-%% Hand every attempt of a call to this process, each with its own endpoint and
-%% fence: the failed attempts that came before (failover), oldest first, then the
-%% last. A call that was not made (`skip') has nothing to charge.
+%% Hand the call's last attempt to this process with its endpoint and fence (a
+%% failed first attempt of a failover was handed over before the retry). A call that
+%% was not made (`skip') has nothing to charge.
 report_attempts(Gen, Result, Info) ->
-    Earlier = maps:get(earlier, Info, []),
-    [gen_server:cast(?SERVER, {rpc_result, Gen, R, I}) || {R, I} <- Earlier],
     case maps:get(ep, Info) of
         skip -> ok;
-        _    -> gen_server:cast(?SERVER, {rpc_result, Gen, Result, maps:remove(earlier, Info)})
+        _    -> gen_server:cast(?SERVER, {rpc_result, Gen, Result, Info})
     end.
 
 %%%===================================================================
@@ -2290,16 +2312,15 @@ stored_request(_SessionId, _Req) ->
 replay_send(AgentId, Pid, SessionId, RegisterReq, Snap) ->
     {Result, Info} = do_rpc_replay('ProxyRegister', RegisterReq, register, SessionId, Snap),
     %% A replay is idempotent, so a failed attempt was retried once on another
-    %% closed endpoint (do_rpc/6); the failed one is charged here, ahead of the
-    %% outcome that carries the last.
-    [gen_server:cast(?SERVER, {rpc_result, 0, R, I}) || {R, I} <- maps:get(earlier, Info, [])],
-    with_info(replay_sent(AgentId, Pid, SessionId, Result), maps:remove(earlier, Info)).
+    %% closed endpoint (do_rpc/6), which charged the failed one before the retry; the
+    %% outcome carries the last.
+    with_info(replay_sent(AgentId, Pid, SessionId, Result), Info).
 
 %% The outcome of a replay with the call's endpoint info appended (a result that
 %% is not `{sent, ...}' has no breaker verdict to carry).
 with_info({sent, Kind, BreakerResult}, Info) -> {sent, Kind, BreakerResult, Info};
 with_info(Other, Info) ->
-    release_probe(maps:get(probe, Info)),
+    release_info(Info),
     Other.
 
 replay_sent(AgentId, Pid, SessionId, Result) ->
@@ -2492,13 +2513,18 @@ settle_upgraded(#state{eps = Eps} = State) when map_size(Eps) =:= 0 ->
     %% A state from before the per-endpoint breakers (#5648): one endpoint, the
     %% breaker it already had (the aggregate fields are its state), and the
     %% endpoint cells this version reads.
+    %% Endpoint 1 carries the breaker the process already had; every other endpoint
+    %% of the channel starts closed, so the endpoint cell and the channel agree on
+    %% the count and no result names an endpoint this state lacks.
     Labels = endpoint_labels(),
     Ep1 = #ep{label = hd(Labels), cb_state = State#state.cb_state,
               cb_failures = State#state.cb_failures, cb_gen = State#state.cb_gen,
               cb_cur_timeout = State#state.cb_cur_timeout, cb_timer = State#state.cb_timer},
-    ok = init_ep_cell(lists:sublist(Labels, 1)),
-    ok = publish_all_endpoints(State#state{eps = #{1 => Ep1}}),
-    settle_upgraded(State#state{eps = #{1 => Ep1}});
+    NewEps = (initial_eps(Labels, State#state.cb_base_timeout))#{1 => Ep1},
+    ok = init_ep_cell(Labels),
+    Upgraded = State#state{eps = NewEps},
+    ok = publish_all_endpoints(Upgraded),
+    settle_upgraded(Upgraded);
 settle_upgraded(#state{unacked_max_ms = Max, unacked_slow_max_ms = SlowMax,
                        unacked_slow_after_ms = SlowAfter, notify_unacked = Unacked} = State) ->
     Now = erlang:monotonic_time(millisecond),
@@ -2758,7 +2784,7 @@ is_breaker_failure(_) -> false.
 %% passes its fence (ep_counts/4); a result that does not is dropped. The probe
 %% token the call held is released whatever happens.
 -spec charge_info(term(), rpc_info(), any | closed | half_open, #state{}) -> #state{}.
-charge_info(Result, #{ep := Ep, targets := Targets, snap := Snap, probe := Probe}, Require,
+charge_info(Result, #{ep := Ep, targets := Targets, snap := Snap, probe := Probe} = Info, Require,
             State0) ->
     Charged = case Ep of
                   skip -> [];
@@ -2771,7 +2797,7 @@ charge_info(Result, #{ep := Ep, targets := Targets, snap := Snap, probe := Probe
                                     false -> S
                                 end
                         end, State0, Charged),
-    release_probe(Probe),
+    release_probe(Probe, maps:get(token, Info, 0)),
     State.
 
 %% The fence of one endpoint: it exists, it is in the state the caller needs (any
@@ -2868,7 +2894,7 @@ update_ep(E, Fun, #state{eps = Eps, cb_state = OldAgg} = State) ->
     New = Fun(Old),
     publish_ep(E, New),
     %% A probe token only means something while the endpoint is half_open.
-    _ = New#ep.cb_state =/= half_open andalso release_probe(E),
+    _ = New#ep.cb_state =/= half_open andalso clear_probe(E),
     _ = New#ep.cb_state =/= Old#ep.cb_state andalso emit_endpoint_state(New),
     sync_aggregate(OldAgg, State#state{eps = Eps#{E := New}}).
 
@@ -2998,22 +3024,22 @@ drain(#state{cb_state = half_open, notify_probe = undefined, notify_pids = Pids}
     %% already, and nothing is sent until it is decided.
     case probe_ticket(State) of
         none     -> State;
-        {ok, PE} -> drain_probe(PE, State)
+        {ok, PE, Token} -> drain_probe(PE, Token, State)
     end;
 drain(State) ->
     State.
 
-drain_probe(PE, #state{notify_pending = Pending} = State) ->
+drain_probe(PE, Token, #state{notify_pending = Pending} = State) ->
     case yuzu_gw_notify_queue:take(Pending) of
         empty ->
             %% Nothing held: a due resend is the probe, so a breaker that
             %% half-opened with only refused notices waiting is still decided.
             case take_ready_unacked(State) of
-                {none, State1}        -> release_probe(token_of(PE, State1)), State1;
-                {Key, Event, State1} -> start_probe(Key, Event, true, PE, State1)
+                {none, State1}        -> release_probe(token_of(PE, State1), Token), State1;
+                {Key, Event, State1} -> start_probe(Key, Event, true, PE, Token, State1)
             end;
         {Key, Event, Pending1} ->
-            start_probe(Key, Event, false, PE,
+            start_probe(Key, Event, false, PE, Token,
                         mark_unacked_taken(Key, State#state{notify_pending = Pending1}))
     end.
 
@@ -3022,7 +3048,7 @@ drain_probe(PE, #state{notify_pending = Pending} = State) ->
 %% token (every call passes while half_open, as ever).
 probe_ticket(#state{eps = Eps, notify_probe_timeout_ms = Timeout}) when map_size(Eps) =:= 1 ->
     _ = Timeout,
-    {ok, 1};
+    {ok, 1, 0};
 probe_ticket(#state{eps = Eps, notify_probe_timeout_ms = Timeout}) ->
     Candidates = [E || {E, #ep{cb_state = half_open}} <- lists:sort(maps:to_list(Eps))],
     first_token(Candidates, Timeout + ?PROBE_TOKEN_SLACK_MS).
@@ -3030,8 +3056,8 @@ probe_ticket(#state{eps = Eps, notify_probe_timeout_ms = Timeout}) ->
 first_token([], _Hold) -> none;
 first_token([E | Rest], Hold) ->
     case take_probe_token(E, Hold) of
-        true  -> {ok, E};
-        false -> first_token(Rest, Hold)
+        {true, Value} -> {ok, E, Value};
+        false         -> first_token(Rest, Hold)
     end.
 
 %% The token to give back for a probe endpoint that took none (one endpoint).
@@ -3107,13 +3133,13 @@ spawn_notify(Key, {AgentId, Notification} = Ev, #state{notify_pids = Pids, cb_ge
 %% (send before exit, so the result reaches the mailbox before the 'DOWN'). The
 %% message carries the result only, never the event. It goes to endpoint PE, the
 %% one whose probe token the caller took.
-start_probe(Key, {AgentId, Notification} = Event, IsResend, PE,
+start_probe(Key, {AgentId, Notification} = Event, IsResend, PE, Token,
             #state{notify_pids = Pids, notify_unacked_pids = UPids, cb_gen = Gen,
                    notify_probe_timeout_ms = ProbeTimeout, eps = Eps} = State) ->
     Server = self(),
     Snap = snap_of(State),
     Plan = #{avoid => [E || E <- maps:keys(Eps), E =/= PE], targets => [PE], snap => Snap,
-             probe => case map_size(Eps) of 1 -> undefined; _ -> PE end},
+             probe => case map_size(Eps) of 1 -> undefined; _ -> PE end, token => Token},
     {Pid, MonRef} = spawn_monitor(fun() ->
         {R, Info} = do_rpc('NotifyStreamStatus', Notification, notify_stream, #{},
                            ?DEFAULT_RPC_TIMEOUT_MS, #{plan => Plan, failover => none}),
@@ -3139,12 +3165,13 @@ start_probe(Key, {AgentId, Notification} = Event, IsResend, PE,
                 notify_unacked_pids = UPids1,
                 notify_probe = #{pid => Pid, mref => MonRef, timer => Timer,
                                  gen => Gen, key => Key, event => Event,
-                                 ep => PE, snap => Snap}}.
+                                 ep => PE, snap => Snap, token => Token}}.
 
 %% What a probe that ended without a result is charged with: the endpoint it was
 %% sent to, under the generations it was fenced with.
-probe_info(#{ep := E, snap := Snap}) ->
-    #{ep => E, targets => [E], snap => Snap, probe => E, avoid => []};
+probe_info(#{ep := E, snap := Snap} = Probe) ->
+    #{ep => E, targets => [E], snap => Snap, probe => E, avoid => [],
+      token => maps:get(token, Probe, 0)};
 probe_info(_Probe) ->
     undefined.
 
@@ -3252,8 +3279,7 @@ resolve_probe(Gen, Result, Info,
             charge_info(Result, Info, half_open, State2)
     end.
 
-release_probe_of(#{probe := Probe}) -> release_probe(Probe);
-release_probe_of(_) -> ok.
+release_probe_of(Info) -> release_info(Info).
 
 %% A retired probe's event: its resend slot and retry-set entry go too.
 retire_probe_event(Pid, Key, Outcome, State) ->
@@ -4274,7 +4300,8 @@ do_rpc_replay(Method, Request, Tag, SessionId, Snap) ->
 do_rpc(Method, Request, Tag, Metadata, Timeout, Mode) ->
     case plan_for(Mode, Timeout) of
         circuit_open ->
-            {{error, circuit_open}, #{ep => skip, targets => [], snap => #{}, probe => undefined}};
+            {{error, circuit_open}, #{ep => skip, targets => [], snap => #{}, probe => undefined,
+                                      token => 0}};
         Plan ->
             Out = do_rpc_planned(Method, Request, Tag, Metadata, Timeout, Plan),
             failover(Method, Request, Tag, Metadata, Timeout, Mode, Out)
@@ -4283,7 +4310,15 @@ do_rpc(Method, Request, Tag, Metadata, Timeout, Mode) ->
 plan_for(#{plan := Plan}, _Timeout) ->
     Plan;
 plan_for(Mode, Timeout) ->
-    case call_plan(maps:get(probe, Mode, false), Timeout) of
+    %% A live call (no failover) may take a half_open endpoint's probe only when no
+    %% endpoint is closed: while one is, only an idempotent call, which fails over
+    %% when the probe fails, spends its attempt on a possibly hung endpoint.
+    Probe = case {maps:get(probe, Mode, false), maps:get(failover, Mode, none)} of
+                {true, none} -> any_if_none_closed;
+                {true, _}    -> true;
+                {false, _}   -> false
+            end,
+    case call_plan(Probe, Timeout) of
         circuit_open -> circuit_open;
         Plan         -> case Mode of
                             #{snap := Snap} -> Plan#{snap := Snap};
@@ -4305,9 +4340,11 @@ call_plan(Probe, Timeout) ->
             All = [E || {E, _, _} <- Eps],
             Closed = [E || {E, closed, _} <- Eps],
             Half = [E || {E, half_open, _} <- Eps],
-            case Probe andalso first_token(Half, Timeout + ?PROBE_TOKEN_SLACK_MS) of
-                {ok, PE} ->
-                    #{avoid => All -- [PE], targets => [PE], snap => Snap, probe => PE};
+            MayProbe = Probe =:= true orelse (Probe =:= any_if_none_closed andalso Closed =:= []),
+            case MayProbe andalso first_token(Half, Timeout + ?PROBE_TOKEN_SLACK_MS) of
+                {ok, PE, Token} ->
+                    #{avoid => All -- [PE], targets => [PE], snap => Snap, probe => PE,
+                      token => Token};
                 _ when Closed =:= [] ->
                     circuit_open;
                 _ ->
@@ -4322,7 +4359,7 @@ call_plan(Probe, Timeout) ->
 
 %% One failover (see do_rpc/6): after a failure that counts against the breaker,
 %% the call is made once more on another closed endpoint, if time is left. The
-%% failed attempt goes into `earlier' (oldest first) so the caller charges both.
+%% failed attempt is handed to the breaker before the retry is made.
 failover(Method, Request, Tag, Metadata, Timeout, #{failover := {until, Deadline}} = Mode,
          {Result, Info} = Out) ->
     case is_breaker_failure(Result) andalso failover_endpoint(Info) of
@@ -4330,12 +4367,13 @@ failover(Method, Request, Tag, Metadata, Timeout, #{failover := {until, Deadline
             Left = Deadline - erlang:monotonic_time(millisecond),
             case Left >= ?MIN_USEFUL_MS of
                 true ->
+                    %% The failed attempt is charged NOW, not with the retry's result:
+                    %% a probe token it holds is released at once, and the endpoint's
+                    %% breaker does not wait a whole retry to hear of it.
+                    gen_server:cast(?SERVER, {rpc_result, 0, Result, Info}),
                     Plan = #{avoid => All -- [Target], targets => [Target],
                              snap => maps:get(snap, Mode, Snap), probe => undefined},
-                    {Result2, Info2} = do_rpc_planned(Method, Request, Tag, Metadata,
-                                                      min(Timeout, Left), Plan),
-                    {Result2, Info2#{earlier => maps:get(earlier, Info, []) ++
-                                         [{Result, maps:remove(earlier, Info)}]}};
+                    do_rpc_planned(Method, Request, Tag, Metadata, min(Timeout, Left), Plan);
                 false ->
                     Out
             end;
@@ -4390,14 +4428,17 @@ do_rpc_planned(Method, Request, Tag, Metadata, Timeout, Plan) ->
                   {rpc_exception, remote, Class, redact_why(Why)}
           end,
     %% The endpoint the client answers with on every result shape; a result
-    %% without one (an old-shape mock) is endpoint 1, and an exception names none.
+    %% without one (an old-shape mock) is endpoint 1. An exception out of the client
+    %% names none, so it is charged to every endpoint the call was allowed to use (the
+    %% attempted endpoint is not known to this process once the client has raised).
     {Ep, Result} = case Raw of
                        {endpoint, E, R}       -> {E, R};
                        {rpc_exception, _, _, _} -> {none, Raw};
                        Other                  -> {1, Other}
                    end,
     Info = #{ep => Ep, targets => maps:get(targets, Plan), snap => maps:get(snap, Plan),
-             probe => maps:get(probe, Plan), avoid => maps:get(avoid, Plan, [])},
+             probe => maps:get(probe, Plan), avoid => maps:get(avoid, Plan, []),
+             token => maps:get(token, Plan, 0)},
     {classify_rpc(Method, Tag, Result, StartTime), Info}.
 
 classify_rpc(Method, Tag, Result, StartTime) ->

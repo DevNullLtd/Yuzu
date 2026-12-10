@@ -699,7 +699,12 @@ call_await(Name, Request, Timeout) ->
         exit:_            -> last_error(Name)
     end.
 
-%% The endpoint of the slot that holds Pid (1 if it has just gone).
+%% The endpoint of the slot that holds Pid. If the slot has just gone (the connection
+%% was lost between the pick and this read) the endpoint is taken to be 1, which can
+%% attribute that one call to the wrong endpoint of a pair; the call's result then
+%% fails with a lost connection like any other, and the next pick is correct. Only
+%% a pick that avoids nothing takes this path (an avoiding pick is answered with the
+%% endpoint by the channel itself).
 endpoint_of_pid(Name, Pid, Count) ->
     case ets:select(Name, [{{{slot, '$1'}, Pid, '_'}, [], ['$1']}]) of
         [Id | _] -> endpoint_of(Id, Count);

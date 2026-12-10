@@ -914,9 +914,13 @@ metric_specs() ->
         {gauge, [
             {name, yuzu_gw_upstream_usable_endpoints},
             {labels, []},
-            {help, "Upstream endpoints this gateway can use now: breaker not open and, with "
-                   "several endpoints, a connection up. 0 means /readyz is not ready because "
-                   "no server replica is usable. Sampled every telemetry_gauge_interval_ms"}]},
+            {help, "Upstream endpoints /readyz counts as usable now: breaker not open (a "
+                   "half_open endpoint counts, it is about to be probed) and, with several "
+                   "endpoints, a connection up. Sampled every telemetry_gauge_interval_ms "
+                   "(10 s by default); 0 when the upstream process is not running. Not the "
+                   "alert signal: a half_open endpoint reads usable, see "
+                   "YuzuGatewayNoUsableUpstream, which reads the endpoint state and "
+                   "connection gauges"}]},
         {counter, [
             {name, yuzu_gw_cluster_events_total},
             {labels, [event, node]},
