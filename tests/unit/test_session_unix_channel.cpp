@@ -56,12 +56,13 @@ std::string text_of(std::span<const std::byte> b, std::size_t n) {
 
 Clock::time_point soon() { return Clock::now() + 5s; }
 
-/// Sends until a send waits for room: the socket buffer is finite on every kernel.
+/// Sends until a send finds no room: the socket buffer is finite on every kernel. A send whose deadline has
+/// passed answers timeout only when there is no room at once, so no clock decides that the buffer is full.
 ChannelStatus fill(UnixChannel& channel) {
     const std::vector<std::byte> chunk(64 * 1024, std::byte{0x5a});
     ChannelStatus last = ChannelStatus::ok;
     for (int i = 0; i < 4096 && last == ChannelStatus::ok; ++i)
-        last = channel.send(chunk, Clock::now() + 50ms);
+        last = channel.send(chunk, Clock::now());
     return last;
 }
 
@@ -147,7 +148,9 @@ TEST_CASE("unix channel: send returns at the deadline when the peer stops readin
           "[session_bridge][unix_channel]") {
     auto [a, b] = make_pair_of_channels();
     yuzu::test::must_return_within(60s, "send to a peer that does not read", [&] {
-        CHECK(fill(*a) == ChannelStatus::timeout);
+        REQUIRE(fill(*a) == ChannelStatus::timeout);
+        const std::vector<std::byte> chunk(64 * 1024, std::byte{0x5a});
+        CHECK(a->send(chunk, Clock::now() + 50ms) == ChannelStatus::timeout); // waits, then returns
     });
 }
 
