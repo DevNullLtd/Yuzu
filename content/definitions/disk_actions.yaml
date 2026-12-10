@@ -346,7 +346,9 @@ metadata:
     naming its physical store partitions (containers on external disks and disk
     images are omitted). It is constrained with
     macos:topology:apfs_store_uncovered when a listed APFS partition is the store
-    of no reported container, with macos:topology:non_apfs_set_unread when an
+    of no reported container or a container that is not reported has a whole
+    listed disk as a store, with macos:topology:no_partitions when the disk list
+    holds no partition, with macos:topology:non_apfs_set_unread when an
     AppleRAID or CoreStorage partition is present (that set is not read), and with
     macos:diskutil_apfs_list:<cause> or macos:diskutil_list:<cause> when a read
     failed. Linux and Windows do not read it yet: every dispatch answers one

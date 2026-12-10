@@ -269,12 +269,14 @@ metadata:
     Lists installed memory DIMMs with slot locator, capacity in MB,
     memory type (DDR3/DDR4/DDR5), and speed in MHz. Uses
     Win32_PhysicalMemory on Windows, dmidecode on Linux (falls back to
-    /proc/meminfo total). macOS answers one total row (sysctlbyname(3) hw.memsize,
-    with type and manufacturer from system_profiler SPMemoryDataType) and is always
-    constrained: macos:per_dimm_api:absent when both reads answered (macOS has no
-    public per-DIMM API), macos:system_profiler_memory:<cause> when the type and
-    manufacturer could not be read, macos:sysctl_hw_memsize:unread when the total
-    could not.
+    /proc/meminfo total). macOS answers one total row (sysctlbyname(3) hw.memsize)
+    and is always constrained. Type and manufacturer are read where
+    system_profiler SPMemoryDataType reports those two top-level fields (measured
+    on one Apple Silicon host): macos:per_dimm_api:absent when both were read
+    (macOS has no public per-DIMM API), macos:system_profiler_memory:<cause> when
+    either was not (a field not reported reads unknown for type, - for
+    manufacturer), macos:sysctl_hw_memsize:unread when the total could not be
+    read.
   tags: [hardware, inventory, memory]
 
 spec:
