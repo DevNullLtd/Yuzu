@@ -602,7 +602,7 @@ PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
          r"int sent=0;yuzu::server::DispatchRecordLatch record_latch\{\"operator Guardian push\"\};"
          r"for\(const auto&aid:targets\)\{.{0,1500}?build_classified_command\("
          r"yuzu::server::DispatchCaller\{\.system=true\},\"__guard__\",\"push_rules\",push_command_id,"
-         r"\{\},push\.SerializeAsString\(\),0,0,\{\},\{\},&record_latch\);", 1,
+         r"\{\},\*push_payload,0,0,\{\},\{\},&record_latch\);", 1,
          "the operator Guardian push declares its latch immediately before the per-target loop, "
          "inside the scope of that one push, and hands it to every per-target dispatch"),
         ("prov-no-old-record-api",

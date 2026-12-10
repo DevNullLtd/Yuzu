@@ -5278,6 +5278,31 @@ public:
                          {{"reason", "depth_exceeded"}});
         metrics_.counter("yuzu_guardian_push_rule_excluded_total",
                          {{"reason", "invalid_rule_id"}});
+        // A push the server withheld because its serialized size is over the limit the agent can
+        // receive (kGuardianPushMaxBytes). The push is never truncated: the agent keeps the rules
+        // it has. The size of every push built is observed in yuzu_guardian_push_bytes.
+        metrics_.describe("yuzu_guardian_push_refused_total",
+                          "Guardian pushes withheld by the server, by reason (too_large: the "
+                          "serialized push is over the size limit; nothing was sent and the "
+                          "agent keeps its current rules)",
+                          "counter");
+        metrics_.counter("yuzu_guardian_push_refused_total", {{"reason", "too_large"}});
+        metrics_.describe("yuzu_guardian_push_bytes",
+                          "Serialized size in bytes of every Guardian push built, sent or "
+                          "withheld",
+                          "histogram");
+        (void)metrics_.histogram("yuzu_guardian_push_bytes", guardian::push_bytes_buckets());
+        // An enabled rule delivered in a push that no agent can arm (no structured spec, or an
+        // unknown type or mismatched pair stored before authoring refused them). Delivery is
+        // unchanged; the series says how many such rows each push carried.
+        metrics_.describe("yuzu_guardian_push_rule_unarmable_total",
+                          "Enabled Guardian rules delivered in a push that no agent can arm, by "
+                          "reason (no_structured_spec, unarmable_spec)",
+                          "counter");
+        metrics_.counter("yuzu_guardian_push_rule_unarmable_total",
+                         {{"reason", "no_structured_spec"}});
+        metrics_.counter("yuzu_guardian_push_rule_unarmable_total",
+                         {{"reason", "unarmable_spec"}});
         // T12 (design doc §7): engine-credential overlap-pair rotation sweep.
         // Deliberately a bounded `reason` label set (currently one value,
         // "successor_unused") and NOT `event="security"` — this is an
@@ -7602,10 +7627,12 @@ public:
                               "(a store read failed, re-push aborted, incl. the route directory), "
                               "no_session, sent_remote (queued through the route directory "
                               "for the cluster owning the agent's session), undelivered "
-                              "(no delivery path, nothing queued)",
+                              "(no delivery path, nothing queued), push_too_large (the rule set "
+                              "in scope for the agent serializes to more than the push size "
+                              "limit; nothing sent, the agent keeps its rules)",
                               "counter");
             for (auto result : {"sent", "rate_limited", "shed", "degraded", "no_session",
-                                "sent_remote", "undelivered"})
+                                "sent_remote", "undelivered", "push_too_large"})
                 metrics_.counter("yuzu_server_guardian_reconciles_total", {{"result", result}});
             metrics_.describe("yuzu_server_guardian_reconcile_invalidated_total",
                               "Guardian heartbeat reconciles withheld because a rule or policy "
@@ -8558,8 +8585,15 @@ public:
             mgmt_group_store_->set_rbac_enabled_probe(
                 [this]() { return rbac_enforcement_in_effect(rbac_store_.get()); });
             // Ensure root "All Devices" group exists
-            auto root = mgmt_group_store_->get_group(ManagementGroupStore::kRootGroupId);
-            if (!root) {
+            // get_group_checked: a degraded read must not be taken for an absent root and
+            // answered with a create attempt (which cannot succeed on the same degraded pool).
+            const auto root_read =
+                mgmt_group_store_->get_group_checked(ManagementGroupStore::kRootGroupId);
+            if (!root_read) {
+                spdlog::warn("Root management group 'All Devices' could not be read; not "
+                             "creating it: {}",
+                             ::yuzu::log_key_token(root_read.error()));
+            } else if (!*root_read) {
                 ManagementGroup g;
                 g.id = ManagementGroupStore::kRootGroupId;
                 g.name = "All Devices";
@@ -8571,8 +8605,8 @@ public:
                 if (r)
                     spdlog::info("Auto-created root management group 'All Devices'");
                 else
-                    // A degraded read looks like an absent root: warn, so the boot collection
-                    // settings sweep's later guard decline is explained (#7274).
+                    // Warn, so the boot collection settings sweep's later guard decline is
+                    // explained (#7274).
                     spdlog::warn("Root management group 'All Devices' is absent and could not be "
                                  "created: {}",
                                  ::yuzu::log_key_token(r.error()));
@@ -9751,11 +9785,17 @@ public:
             mgmt_group_store_->is_open() && !startup_failed_) {
             collection_settings_orphan_owner_ =
                 std::make_unique<CollectionSettingsOrphanOwner>(*pg_pool_, &metrics_);
-            if (!mgmt_group_store_->get_group(ManagementGroupStore::kRootGroupId))
+            const auto sweep_root_read =
+                mgmt_group_store_->get_group_checked(ManagementGroupStore::kRootGroupId);
+            if (!sweep_root_read)
+                // A root that cannot be read makes the boot sweep's guard decline too.
+                spdlog::warn("Root management group 'All Devices' could not be read at the "
+                             "collection settings boot sweep; the sweep will decline: {}",
+                             ::yuzu::log_key_token(sweep_root_read.error()));
+            else if (!*sweep_root_read)
                 // An absent root here means the boot sweep's guard declines (guard_declined).
                 spdlog::warn("Root management group 'All Devices' is absent at the collection "
-                             "settings boot sweep; the sweep will decline (a degraded read looks "
-                             "the same as an absent root)");
+                             "settings boot sweep; the sweep will decline");
             (void)collection_settings_orphan_owner_->sweep_at_boot();
         }
 
@@ -22592,11 +22632,17 @@ private:
         // The dashboard scope-selector's group list (id + name only). NO per-group
         // member count: that would be an N+1 get_members() over the store on every
         // render (UP-7); the selector needs names, not counts.
-        DexRoutes::GroupListFn dex_group_list_fn = [this]() -> std::vector<DexGroupOption> {
+        // list_groups_checked: nullopt on a degraded read, so the page says the groups could
+        // not be read instead of omitting the selector as if none were defined.
+        DexRoutes::GroupListFn dex_group_list_fn =
+            [this]() -> std::optional<std::vector<DexGroupOption>> {
             std::vector<DexGroupOption> out;
             if (!mgmt_group_store_)
                 return out;
-            for (const auto& g : mgmt_group_store_->list_groups())
+            const auto groups = mgmt_group_store_->list_groups_checked();
+            if (!groups)
+                return std::nullopt;
+            for (const auto& g : *groups)
                 out.push_back({g.id, g.name});
             return out;
         };
@@ -24292,18 +24338,26 @@ private:
         preflight_routes_ = std::make_unique<PreflightRoutes>();
         preflight_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, devices_fn,
-            [this]() -> std::vector<std::pair<std::string, std::string>> {
+            [this]() -> std::optional<std::vector<std::pair<std::string, std::string>>> {
                 std::vector<std::pair<std::string, std::string>> out;
-                if (mgmt_group_store_)
-                    for (const auto& g : mgmt_group_store_->list_groups())
-                        out.emplace_back(g.id, g.name);
+                if (!mgmt_group_store_)
+                    return out;
+                const auto groups = mgmt_group_store_->list_groups_checked();
+                if (!groups)
+                    return std::nullopt;
+                for (const auto& g : *groups)
+                    out.emplace_back(g.id, g.name);
                 return out;
             },
-            [this](const std::string& group_id) -> std::vector<std::string> {
+            [this](const std::string& group_id) -> std::optional<std::vector<std::string>> {
                 std::vector<std::string> out;
-                if (mgmt_group_store_)
-                    for (const auto& m : mgmt_group_store_->get_members(group_id))
-                        out.push_back(m.agent_id);
+                if (!mgmt_group_store_)
+                    return out;
+                const auto members = mgmt_group_store_->get_members_checked(group_id);
+                if (!members)
+                    return std::nullopt; // a degraded read is not an empty cohort
+                for (const auto& m : *members)
+                    out.push_back(m.agent_id);
                 return out;
             },
             // 6-param dispatch: execution_id carried so re-dispatched checks union
@@ -24333,11 +24387,15 @@ private:
         verify_routes_ = std::make_unique<VerifyRoutes>();
         verify_routes_->register_routes(
             *web_server_, auth_fn, perm_fn,
-            [this]() -> std::vector<std::pair<std::string, std::string>> {
+            [this]() -> std::optional<std::vector<std::pair<std::string, std::string>>> {
                 std::vector<std::pair<std::string, std::string>> out;
-                if (mgmt_group_store_)
-                    for (const auto& g : mgmt_group_store_->list_groups())
-                        out.emplace_back(g.id, g.name);
+                if (!mgmt_group_store_)
+                    return out;
+                const auto groups = mgmt_group_store_->list_groups_checked();
+                if (!groups)
+                    return std::nullopt;
+                for (const auto& g : *groups)
+                    out.emplace_back(g.id, g.name);
                 return out;
             },
             audit_fn, verify_api);
@@ -26313,6 +26371,7 @@ private:
                 // Build and send a per-agent FILTERED push (M4 / #1209): each agent
                 // receives only the enabled rules that target its OS and name it in
                 // scope, so a Linux box is no longer handed Windows registry guards.
+                std::size_t oversize_skipped = 0; // agents withheld for the push size limit
                 int sent = 0;
                 // #4990: one dispatch record is written per target below. A degraded record store
                 // costs this loop ONE short wait (the first failed write trips the latch and the
@@ -26327,6 +26386,15 @@ private:
                         [&](const std::string& expr) { return agent_in_scope(aid, expr); },
                         full_sync, generation, emit_verdicts, &metrics_);
 
+                    // A push over the size limit is withheld whole for this agent (never a
+                    // narrowed full_sync, which would disarm the rules it dropped); the agent
+                    // keeps the rules it has. Counted in yuzu_guardian_push_refused_total.
+                    const auto push_payload = guardian::serialize_push_bounded(
+                        push, kGuardianPushMaxBytes, &metrics_);
+                    if (!push_payload) {
+                        ++oversize_skipped;
+                        continue;
+                    }
                     // Unique per push (random suffix) so two pushes in the same second
                     // can't collide on the agent's replay-dedup set (hp-F2/cons-S1).
                     const auto push_command_id =
@@ -26339,7 +26407,7 @@ private:
                     // `system_reserved` (capdecls::core_dispatch_capabilities.hpp).
                     auto classified = build_classified_command(
                         yuzu::server::DispatchCaller{.system = true}, "__guard__", "push_rules",
-                        push_command_id, /*parameters=*/{}, push.SerializeAsString(),
+                        push_command_id, /*parameters=*/{}, *push_payload,
                         /*stagger_seconds=*/0, /*delay_seconds=*/0, /*target_arm=*/{},
                         /*execution_id=*/{}, &record_latch);
                     // #881: system_reserved internal push (__guard__.push_rules),
@@ -26356,6 +26424,11 @@ private:
                             .increment();
                     }
                 }
+                if (oversize_skipped > 0)
+                    spdlog::warn("Guardian push: {} agent(s) skipped because their rule set is "
+                                 "over the push size limit ({} bytes); they keep the rules they "
+                                 "have (see yuzu_guardian_push_refused_total)",
+                                 oversize_skipped, kGuardianPushMaxBytes);
                 metrics_.gauge("yuzu_server_guardian_policy_generation")
                     .set(static_cast<double>(generation));
                 // Drain gw_pending_ so the push reaches gateway-connected agents.
