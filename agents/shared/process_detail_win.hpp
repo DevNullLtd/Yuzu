@@ -1,0 +1,278 @@
+#pragma once
+
+/**
+ * process_detail_win.hpp -- the Windows side of the process listing: a walker of the
+ * SystemProcessInformation buffer and the settling of the handle-only facts. Everything outside the
+ * `_WIN32` block is portable and tested with fixture buffers on every host.
+ *
+ * One snapshot entry gives name, pid, parent, session, create time, kernel and user time, working
+ * set, private bytes (PrivatePageCount), thread and handle counts and all-transfer I/O bytes. Only
+ * integrity, elevation and architecture need a handle, and they are attached only when that handle's
+ * creation time equals the entry's. Process state, controlling terminal and uids are `unsupported`.
+ * The offsets are the x64 layout.
+ */
+
+#include <binary_header_pe.hpp> // utf16_to_utf8
+#include <process_detail.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace yuzu::shared {
+
+// ── the snapshot walk ───────────────────────────────────────────────────────
+
+/// x64 SYSTEM_PROCESS_INFORMATION offsets.
+namespace sysproc {
+inline constexpr std::size_t kNextEntryOffset = 0, kNumberOfThreads = 4, kCreateTime = 32,
+                             kUserTime = 40, kKernelTime = 48, kImageNameLength = 56,
+                             kImageNameBuffer = 64, kUniqueProcessId = 80, kParentProcessId = 88,
+                             kHandleCount = 96, kSessionId = 100, kWorkingSetSize = 144,
+                             kPrivatePageCount = 200, kReadTransferCount = 232,
+                             kWriteTransferCount = 240, kHeaderSize = 256;
+} // namespace sysproc
+
+struct SysProcRow {
+    std::uint32_t pid{0}, ppid{0}, threads{0}, handles{0}, session{0};
+    std::int64_t create_time_100ns{0};
+    std::uint64_t cpu_100ns{0}, working_set{0}, private_bytes{0}, io_read_bytes{0},
+        io_write_bytes{0};
+    std::u16string name;
+};
+
+/// Exactly one of these ends every walk.
+enum class WalkEnd {
+    malformed,   ///< the buffer is empty or an entry does not fit it
+    end_of_list, ///< the last entry was read
+    row_cap      ///< the row cap is full and a further entry exists
+};
+
+struct SysProcWalk {
+    std::vector<SysProcRow> rows;
+    WalkEnd end{WalkEnd::malformed};
+};
+
+namespace detail {
+template <typename T> T load_at(std::span<const unsigned char> buf, std::size_t off) {
+    T value{};
+    std::memcpy(&value, buf.data() + off, sizeof value);
+    return value;
+}
+} // namespace detail
+
+/// `base_address` is the address the kernel saw for `buf`: the name pointers in it are absolute.
+inline SysProcWalk parse_system_process_buffer(std::span<const unsigned char> buf,
+                                               std::uint64_t base_address, std::size_t max_rows) {
+    using detail::load_at;
+    SysProcWalk out;
+    std::size_t off = 0;
+    while (off < buf.size() && buf.size() - off >= sysproc::kHeaderSize) {
+        if (out.rows.size() >= max_rows) {
+            out.end = WalkEnd::row_cap;
+            return out;
+        }
+        const auto entry = buf.subspan(off);
+        SysProcRow row;
+        row.pid = static_cast<std::uint32_t>(
+            load_at<std::uint64_t>(entry, sysproc::kUniqueProcessId));
+        row.ppid = static_cast<std::uint32_t>(
+            load_at<std::uint64_t>(entry, sysproc::kParentProcessId));
+        row.threads = load_at<std::uint32_t>(entry, sysproc::kNumberOfThreads);
+        row.handles = load_at<std::uint32_t>(entry, sysproc::kHandleCount);
+        row.session = load_at<std::uint32_t>(entry, sysproc::kSessionId);
+        row.create_time_100ns = load_at<std::int64_t>(entry, sysproc::kCreateTime);
+        row.cpu_100ns = load_at<std::uint64_t>(entry, sysproc::kKernelTime) +
+                        load_at<std::uint64_t>(entry, sysproc::kUserTime);
+        row.working_set = load_at<std::uint64_t>(entry, sysproc::kWorkingSetSize);
+        row.private_bytes = load_at<std::uint64_t>(entry, sysproc::kPrivatePageCount);
+        row.io_read_bytes = load_at<std::uint64_t>(entry, sysproc::kReadTransferCount);
+        row.io_write_bytes = load_at<std::uint64_t>(entry, sysproc::kWriteTransferCount);
+
+        // The name is copied only when its whole (pointer, length) span lies inside the buffer.
+        const auto length = load_at<std::uint16_t>(entry, sysproc::kImageNameLength);
+        const auto pointer = load_at<std::uint64_t>(entry, sysproc::kImageNameBuffer);
+        if (length != 0 && length % 2 == 0 && pointer >= base_address && length <= buf.size() &&
+            pointer - base_address <= buf.size() - length) {
+            row.name.resize(length / 2);
+            std::memcpy(row.name.data(), buf.data() + (pointer - base_address), length);
+        }
+        out.rows.push_back(std::move(row));
+
+        const std::size_t next = load_at<std::uint32_t>(entry, sysproc::kNextEntryOffset);
+        if (next == 0) {
+            out.end = WalkEnd::end_of_list;
+            return out;
+        }
+        if (next < sysproc::kHeaderSize || next > buf.size() - off)
+            return out;
+        off += next;
+    }
+    return out;
+}
+
+// ── handle facts and the list ───────────────────────────────────────────────
+
+/// What the handle reads of one pid answered. Every *_err is that call's own GetLastError
+/// (0 = success).
+struct WinHandleFacts {
+    std::uint32_t open_err{0};
+    std::uint32_t times_err{0};
+    std::uint64_t creation_filetime{0};
+    std::uint32_t token_err{0};
+    std::uint32_t integrity_err{0};
+    std::uint32_t integrity_rid{0};
+    std::uint32_t elevation_err{0};
+    bool elevated{false};
+    std::uint32_t wow64_err{0};
+    std::uint16_t process_machine{0};
+    std::uint16_t native_machine{0};
+};
+
+inline constexpr std::uint16_t kMachineUnknown = 0, kMachineI386 = 0x014c, kMachineArmNt = 0x01c4,
+                               kMachineAmd64 = 0x8664, kMachineArm64 = 0xAA64;
+inline constexpr std::uint32_t kWinAccessDenied = 5, kWinInvalidParameter = 87;
+inline constexpr int kWinInvalidData = 13;
+
+constexpr FieldCause win_cause(std::uint32_t err) {
+    return err == kWinAccessDenied ? FieldCause::permission_denied : FieldCause::unreadable;
+}
+
+/// IsWow64Process2 answers the process machine only for a WoW64 process. An x64 or x86 host runs
+/// every other process natively; an ARM64 host also runs x64 under emulation, so it is unknown.
+inline ProcArch windows_arch(std::uint16_t process_machine, std::uint16_t native_machine) {
+    std::uint16_t machine = process_machine;
+    if (machine == kMachineUnknown &&
+        (native_machine == kMachineAmd64 || native_machine == kMachineI386))
+        machine = native_machine;
+    switch (machine) {
+    case kMachineI386:
+        return ProcArch::x86;
+    case kMachineAmd64:
+        return ProcArch::x64;
+    case kMachineArm64:
+        return ProcArch::arm64;
+    case kMachineArmNt:
+        return ProcArch::arm;
+    default:
+        return ProcArch::unknown;
+    }
+}
+
+/// FILETIME (100 ns since 1601) to Unix milliseconds; a time before 1970 has no value.
+inline Field<std::int64_t> filetime_to_unix_ms(std::int64_t filetime) {
+    constexpr std::int64_t kEpochDelta = 116'444'736'000'000'000;
+    Field<std::int64_t> out;
+    if (filetime >= kEpochDelta)
+        out = (filetime - kEpochDelta) / 10'000;
+    return out;
+}
+
+/// One row from a snapshot entry and its handle facts (`facts` is null when none were read).
+inline void settle_windows_row(const SysProcRow& entry, const WinHandleFacts* facts,
+                               ProcessDetail& row, ProcAccessTally& tally) {
+    row = ProcessDetail{};
+    row.pid = entry.pid;
+    row.name = proc_perf::sanitize_comm(binary_header::utf16_to_utf8(entry.name));
+    row.ppid = entry.ppid;
+    if (entry.create_time_100ns != 0) {
+        row.start_token = static_cast<std::uint64_t>(entry.create_time_100ns);
+        row.start_unix_ms = filetime_to_unix_ms(entry.create_time_100ns);
+    }
+    row.cpu_time_100ns = entry.cpu_100ns;
+    row.resident_bytes = entry.working_set;
+    row.private_bytes = entry.private_bytes;
+    row.threads = entry.threads;
+    row.handles = entry.handles;
+    row.io_read_bytes = entry.io_read_bytes;
+    row.io_write_bytes = entry.io_write_bytes;
+    row.session_id = entry.session;
+    row.state = std::unexpected(FieldCause::unsupported);
+    row.controlling_tty = std::unexpected(FieldCause::unsupported);
+    row.real_uid = std::unexpected(FieldCause::unsupported);
+    row.effective_uid = std::unexpected(FieldCause::unsupported);
+
+    if (facts == nullptr || entry.create_time_100ns == 0)
+        return; // integrity, elevation and architecture stay unreadable
+
+    const auto all_three = [&row](FieldCause cause) {
+        row.integrity_rid = std::unexpected(cause);
+        row.elevated = std::unexpected(cause);
+        row.arch = std::unexpected(cause);
+    };
+    // One failed call: its cause, and one refusal when the OS denied it.
+    const auto failed = [&tally](std::uint32_t err) {
+        const FieldCause cause = win_cause(err);
+        note_cause(tally, cause);
+        return cause;
+    };
+
+    if (facts->open_err != 0) {
+        all_three(facts->open_err == kWinInvalidParameter ? FieldCause::exited
+                                                          : failed(facts->open_err));
+        return;
+    }
+    if (facts->times_err != 0) { // identity not established: no handle value is attached
+        all_three(failed(facts->times_err));
+        return;
+    }
+    if (facts->creation_filetime != static_cast<std::uint64_t>(entry.create_time_100ns)) {
+        all_three(FieldCause::exited); // the listed process is gone; this handle is another one
+        return;
+    }
+    if (facts->token_err != 0) {
+        const FieldCause cause = failed(facts->token_err);
+        row.integrity_rid = std::unexpected(cause);
+        row.elevated = std::unexpected(cause);
+    } else {
+        if (facts->integrity_err != 0)
+            row.integrity_rid = std::unexpected(failed(facts->integrity_err));
+        else
+            row.integrity_rid = facts->integrity_rid;
+        if (facts->elevation_err != 0)
+            row.elevated = std::unexpected(failed(facts->elevation_err));
+        else
+            row.elevated = facts->elevated;
+    }
+    if (facts->wow64_err != 0)
+        row.arch = std::unexpected(failed(facts->wow64_err));
+    else
+        row.arch = windows_arch(facts->process_machine, facts->native_machine);
+}
+
+/// The list over a walk: `facts` is called once for each row that has a create time. A malformed
+/// walk answers not listed with NO rows; the row cap keeps its rows and sets `truncated`.
+inline ProcessDetailList
+assemble_windows_list(const SysProcWalk& walk,
+                      const std::function<WinHandleFacts(std::uint32_t pid)>& facts) {
+    ProcessDetailList out;
+    if (walk.end == WalkEnd::malformed) {
+        out.list_error = kWinInvalidData;
+        return out;
+    }
+    out.listed = true;
+    out.truncated = walk.end == WalkEnd::row_cap;
+    ProcAccessTally tally;
+    out.rows.reserve(walk.rows.size());
+    for (const SysProcRow& entry : walk.rows) {
+        if (entry.pid == 0)
+            continue; // the Idle entry is not a process
+        ProcessDetail row;
+        if (entry.create_time_100ns != 0) {
+            const WinHandleFacts read = facts(entry.pid);
+            settle_windows_row(entry, &read, row, tally);
+        } else {
+            settle_windows_row(entry, nullptr, row, tally);
+        }
+        out.rows.push_back(std::move(row));
+    }
+    out.refused = tally.refused;
+    return out;
+}
+
+} // namespace yuzu::shared
