@@ -143,6 +143,17 @@ const std::string& typed_sources_param() {
     return param;
 }
 
+// The agent-scope restriction as ONE `text[]` bind parameter (so libpq's 65,535-parameter ceiling is
+// irrelevant at any set size). `pg::to_text_array` quotes and escapes every element, so a hostile id
+// round-trips as data. The views borrow `ids`, which the caller keeps alive across the call.
+std::string agent_scope_param(const std::vector<std::string>& ids) {
+    std::vector<std::string_view> views;
+    views.reserve(ids.size());
+    for (const auto& id : ids)
+        views.emplace_back(id);
+    return pg::to_text_array(views);
+}
+
 // ── Read-degrade observability (shared yuzu_inventory_read_degrade_total) ────
 
 struct DegradeSampler {
@@ -268,7 +279,8 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
 
 // ── List tables (authoritative read) ─────────────────────────────────────────
 
-std::optional<std::vector<InventoryTable>> InventoryStore::list_tables() const {
+std::optional<std::vector<InventoryTable>>
+InventoryStore::list_tables(const InventoryAgentScope& scope) const {
     if (!open_) {
         static DegradeSampler sampler;
         if (const auto d = note_read_degrade(metrics_, kReasonStoreNotOpen, sampler); d.should_log)
@@ -285,13 +297,25 @@ std::optional<std::vector<InventoryTable>> InventoryStore::list_tables() const {
                 pool_.last_error(), d.occurrence);
         return std::nullopt;
     }
-    pg::PgResult res =
-        pg::exec_params(lease.get(),
-                        "SELECT plugin, COUNT(DISTINCT agent_id) AS agent_count, "
-                        "MAX(collected_at) AS last_collected "
-                        "FROM inventory_store.inventory_data WHERE plugin <> ALL($1::text[]) "
-                        "GROUP BY plugin ORDER BY plugin",
-                        std::vector<std::string>{typed_sources_param()});
+    // Engaged-and-empty is deny-all. Checked after the open and lease checks, so a closed or
+    // saturated store is still a degrade and never reads as "no tables".
+    if (scope && scope->empty())
+        return std::vector<InventoryTable>{};
+    std::vector<std::string> params;
+    params.push_back(typed_sources_param());
+    std::string where = " WHERE plugin <> ALL($1::text[])";
+    if (scope) {
+        where += " AND agent_id = ANY($2::text[])";
+        params.push_back(agent_scope_param(*scope));
+    }
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        ("SELECT plugin, COUNT(DISTINCT agent_id) AS agent_count, "
+         "MAX(collected_at) AS last_collected "
+         "FROM inventory_store.inventory_data" +
+         where + " GROUP BY plugin ORDER BY plugin")
+            .c_str(),
+        params);
     if (res.status() != PGRES_TUPLES_OK) {
         static DegradeSampler sampler;
         if (const auto d = note_read_degrade(metrics_, kReasonQueryError, sampler); d.should_log)
@@ -315,7 +339,8 @@ std::optional<std::vector<InventoryTable>> InventoryStore::list_tables() const {
 // ── Get single record (authoritative, three-state) ──────────────────────────
 
 std::expected<std::optional<InventoryRecord>, InventoryReadError>
-InventoryStore::get(const std::string& agent_id, const std::string& plugin) const {
+InventoryStore::get(const std::string& agent_id, const std::string& plugin,
+                    const InventoryAgentScope& scope) const {
     if (!open_) {
         static DegradeSampler sampler;
         if (const auto d = note_read_degrade(metrics_, kReasonStoreNotOpen, sampler); d.should_log)
@@ -331,12 +356,19 @@ InventoryStore::get(const std::string& agent_id, const std::string& plugin) cons
                          pool_.last_error(), d.occurrence);
         return std::unexpected(InventoryReadError::kDegraded);
     }
-    pg::PgResult res =
-        pg::exec_params(lease.get(),
-                        "SELECT agent_id, plugin, data_json, collected_at "
-                        "FROM inventory_store.inventory_data WHERE agent_id = $1 AND plugin = $2 "
-                        "AND plugin <> ALL($3::text[])",
-                        std::vector<std::string>{agent_id, plugin, typed_sources_param()});
+    // Out of scope reads as genuinely absent; engaged-and-empty is deny-all (after the open and
+    // lease checks, so a degraded store is still a degrade).
+    if (scope && scope->empty())
+        return std::optional<InventoryRecord>{std::nullopt};
+    std::vector<std::string> params{agent_id, plugin, typed_sources_param()};
+    std::string sql = "SELECT agent_id, plugin, data_json, collected_at "
+                      "FROM inventory_store.inventory_data WHERE agent_id = $1 AND plugin = $2 "
+                      "AND plugin <> ALL($3::text[])";
+    if (scope) {
+        sql += " AND agent_id = ANY($4::text[])";
+        params.push_back(agent_scope_param(*scope));
+    }
+    pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), params);
     if (res.status() != PGRES_TUPLES_OK) {
         static DegradeSampler sampler;
         if (const auto d = note_read_degrade(metrics_, kReasonQueryError, sampler); d.should_log)
@@ -357,10 +389,13 @@ InventoryStore::get(const std::string& agent_id, const std::string& plugin) cons
 
 // ── Query (authoritative read) ───────────────────────────────────────────────
 
-std::optional<std::vector<InventoryRecord>> InventoryStore::query(const InventoryQuery& q,
-                                                                  bool* truncated) const {
+std::optional<std::vector<InventoryRecord>>
+InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope, bool* truncated,
+                      InventoryPageInfo* page) const {
     if (truncated)
         *truncated = false;
+    if (page)
+        *page = InventoryPageInfo{};
     if (!open_) {
         static DegradeSampler sampler;
         if (const auto d = note_read_degrade(metrics_, kReasonStoreNotOpen, sampler); d.should_log)
@@ -376,6 +411,11 @@ std::optional<std::vector<InventoryRecord>> InventoryStore::query(const Inventor
                          pool_.last_error(), d.occurrence);
         return std::nullopt;
     }
+
+    // Engaged-and-empty is deny-all: no SQL, no truncation, an empty page. It sits AFTER the open
+    // and lease checks so a closed or saturated store is still a degrade, never an empty answer.
+    if (scope && scope->empty())
+        return std::vector<InventoryRecord>{};
 
     int limit = q.limit > 0 ? q.limit : 100;
     if (limit > kQueryRowCap)
@@ -393,6 +433,10 @@ std::optional<std::vector<InventoryRecord>> InventoryStore::query(const Inventor
     if (!q.plugin.empty()) {
         where += " AND plugin = $" + std::to_string(++p);
         params.push_back(q.plugin);
+    }
+    if (scope) {
+        where += " AND agent_id = ANY($" + std::to_string(++p) + "::text[])";
+        params.push_back(agent_scope_param(*scope));
     }
     if (q.since) {
         where += " AND collected_at >= $" + std::to_string(++p) + "::bigint";
@@ -469,6 +513,12 @@ std::optional<std::vector<InventoryRecord>> InventoryStore::query(const Inventor
     // breadcrumb (expected/routine pagination-adjacent truncation).
     const bool row_truncated = candidate_count == limit;
     const bool byte_truncated = bounded_count < candidate_count;
+    if (page) {
+        page->row_limit_reached = row_truncated;
+        page->byte_capped = byte_truncated;
+        page->candidate_rows = candidate_count;
+        page->returned_rows = static_cast<std::int64_t>(out.size());
+    }
     if (row_truncated || byte_truncated) {
         if (truncated)
             *truncated = true; // governance M1: in-process signal, see header
@@ -493,11 +543,12 @@ std::optional<std::vector<InventoryRecord>> InventoryStore::query(const Inventor
 // ── Get agent inventory (delegates to query) ─────────────────────────────────
 
 std::optional<std::vector<InventoryRecord>>
-InventoryStore::get_agent_inventory(const std::string& agent_id, bool* truncated) const {
+InventoryStore::get_agent_inventory(const std::string& agent_id, const InventoryAgentScope& scope,
+                                    bool* truncated, InventoryPageInfo* page) const {
     InventoryQuery q;
     q.agent_id = agent_id;
     q.limit = 1000;
-    return query(q, truncated);
+    return query(q, scope, truncated, page);
 }
 
 // ── Delete agent ──────────────────────────────────────────────────────────────

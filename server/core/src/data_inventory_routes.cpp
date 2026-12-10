@@ -26,7 +26,7 @@ void register_data_inventory_routes(HttpRouteSink& sink, Deps deps) {
                 "application/json");
             return;
         }
-        auto tables = deps.store->list_tables();
+        auto tables = deps.store->list_tables(std::nullopt);
         if (!tables) {
             res.status = 503;
             res.set_content(
@@ -58,7 +58,7 @@ void register_data_inventory_routes(HttpRouteSink& sink, Deps deps) {
         }
         auto agent_id = req.matches[1].str();
         auto plugin = req.matches[2].str();
-        auto record = deps.store->get(agent_id, plugin);
+        auto record = deps.store->get(agent_id, plugin, std::nullopt);
         if (!record.has_value()) {
             res.status = 503;
             res.set_content(
@@ -155,7 +155,7 @@ void register_data_inventory_routes(HttpRouteSink& sink, Deps deps) {
         }
 
         bool inventory_truncated = false;
-        auto records = deps.store->query(q, &inventory_truncated);
+        auto records = deps.store->query(q, std::nullopt, &inventory_truncated);
         if (!records) {
             res.status = 503;
             res.set_content(

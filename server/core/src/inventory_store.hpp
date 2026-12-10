@@ -87,6 +87,34 @@ struct InventoryTable {
     int64_t last_collected{0};   // Most recent collection timestamp
 };
 
+/// Which agents a generic read may see, REQUIRED (no default) on every `InventoryStore` read so a
+/// caller that forgets it fails to compile (precedent: `ResponseTierFilter` on the response store).
+///   std::nullopt        no restriction: every agent's rows (the caller's gate has already admitted
+///                       an unrestricted read, or the read is not on behalf of an operator).
+///   present, non-empty  only rows whose `agent_id` is in the set.
+///   present, EMPTY      deny-all: nothing is returned. It is never an unrestricted fallthrough.
+/// The restriction is pushed into the SQL `WHERE` (`agent_id = ANY($n::text[])`, one bind
+/// parameter), so ORDER BY, LIMIT and OFFSET, the aggregate byte cap and the truncation signals are
+/// all computed over the permitted rows only: a page is as full as the permitted rows allow, and a
+/// row outside the set can neither consume a page slot nor truncate a page. It intersects with an
+/// `InventoryQuery::agent_id` filter and never widens it.
+using InventoryAgentScope = std::optional<std::vector<std::string>>;
+
+/// Facts about the page a `query` returned, so a caller can compute the next OFFSET itself. A page
+/// may hold fewer rows than were selected (the aggregate byte cap), so `offset + limit` is not the
+/// next page's start: it is `offset + returned_rows`.
+struct InventoryPageInfo {
+    /// The selected page reached the effective row limit, so more rows MAY exist (this is also
+    /// true when the permitted set holds exactly `limit` rows, the exact-at-cap false positive).
+    bool row_limit_reached{false};
+    /// The aggregate payload budget dropped rows from the tail of the selected page.
+    bool byte_capped{false};
+    /// Rows the page selected before the byte cap applied (<= the effective limit).
+    std::int64_t candidate_rows{0};
+    /// Rows actually returned (== the returned vector's size).
+    std::int64_t returned_rows{0};
+};
+
 struct InventoryQuery {
     std::string agent_id;   // Filter by agent (empty = all)
     std::string plugin;     // Filter by plugin (empty = all)
@@ -151,14 +179,21 @@ public:
     /// List available inventory "tables" (distinct plugins with agent
     /// counts). AUTHORITATIVE read: `std::nullopt` on a store/pool/query
     /// degrade, NEVER a silent empty. An empty value = no plugins reported.
-    /// Typed sources are excluded (see the file comment).
-    [[nodiscard]] std::optional<std::vector<InventoryTable>> list_tables() const;
+    /// Typed sources are excluded (see the file comment). `scope` restricts which agents
+    /// contribute (see `InventoryAgentScope`): `agent_count` and `last_collected` are computed over
+    /// the permitted agents' rows only, a plugin with no permitted row is absent, and an empty
+    /// set returns an empty list (still `std::nullopt`, never empty, on a degrade).
+    [[nodiscard]] std::optional<std::vector<InventoryTable>>
+    list_tables(const InventoryAgentScope& scope) const;
 
     /// Get inventory data for a specific agent+plugin. AUTHORITATIVE read:
     /// see `InventoryReadError` above for the three-state contract (degrade
-    /// vs genuinely-absent vs found). A typed source's row reads as absent.
+    /// vs genuinely-absent vs found). A typed source's row reads as absent, and so does a row of
+    /// an agent outside `scope` (see `InventoryAgentScope`): out of scope is indistinguishable
+    /// from absent.
     [[nodiscard]] std::expected<std::optional<InventoryRecord>, InventoryReadError>
-    get(const std::string& agent_id, const std::string& plugin) const;
+    get(const std::string& agent_id, const std::string& plugin,
+        const InventoryAgentScope& scope) const;
 
     /// Query inventory across agents with filters; typed sources are
     /// excluded (see the file comment). AUTHORITATIVE read:
@@ -174,14 +209,22 @@ public:
     /// rather than materialise a silently-incomplete set; the metric alone
     /// cannot reach that decision point. Cap ceiling + exact-at-cap false
     /// positive tracked in #2633 (keyset pagination / limit+1 probe).
+    /// `scope` restricts which agents' rows are visible (see `InventoryAgentScope`); an engaged,
+    /// empty set returns an empty vector and runs no SQL, but only after the open and lease checks,
+    /// so a closed or saturated store is still a degrade. Ordering is the total order
+    /// `collected_at DESC, agent_id, plugin`, so successive OFFSETs page deterministically.
+    /// `page` (optional) receives the page facts a caller needs for the next OFFSET.
     [[nodiscard]] std::optional<std::vector<InventoryRecord>>
-    query(const InventoryQuery& q, bool* truncated = nullptr) const;
+    query(const InventoryQuery& q, const InventoryAgentScope& scope, bool* truncated = nullptr,
+          InventoryPageInfo* page = nullptr) const;
 
     /// Get all inventory records for a specific agent. AUTHORITATIVE read:
     /// same nullopt-on-degrade and optional truncation contract as `query`
-    /// (this delegates to it).
+    /// (this delegates to it). An agent outside `scope` yields an empty vector, the same answer
+    /// as an agent with no rows.
     [[nodiscard]] std::optional<std::vector<InventoryRecord>>
-    get_agent_inventory(const std::string& agent_id, bool* truncated = nullptr) const;
+    get_agent_inventory(const std::string& agent_id, const InventoryAgentScope& scope,
+                        bool* truncated = nullptr, InventoryPageInfo* page = nullptr) const;
 
     /// Delete inventory data for an agent from PostgreSQL. Idempotent; returns
     /// false if the delete fails so the decommission cascade can retry and

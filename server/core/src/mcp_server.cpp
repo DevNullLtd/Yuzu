@@ -15312,7 +15312,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 iq.plugin = param_str(args, "plugin");
                 iq.limit = std::min(param_int32(args, "limit", 100), 1000);
                 bool inventory_truncated = false;
-                auto records = inventory_store->query(iq, &inventory_truncated);
+                auto records = inventory_store->query(iq, std::nullopt, &inventory_truncated);
                 if (!records) {
                     mcp_audit("failure", "inventory store degraded; query");
                     res.set_content(
@@ -15363,7 +15363,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                auto tables = inventory_store->list_tables();
+                auto tables = inventory_store->list_tables(std::nullopt);
                 if (!tables) {
                     mcp_audit("failure", "inventory store degraded; list tables");
                     res.set_content(
@@ -15413,7 +15413,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (refuse_unsafe_agent_id(agent_id)) // the success row below carries the id
                     return;
                 bool inventory_truncated = false;
-                auto records = inventory_store->get_agent_inventory(agent_id, &inventory_truncated);
+                auto records = inventory_store->get_agent_inventory(agent_id, std::nullopt,
+                                                                    &inventory_truncated);
                 if (!records) {
                     mcp_audit("failure", "inventory store degraded; get agent");
                     res.set_content(
@@ -19464,7 +19465,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 InventoryQuery iq;
                 iq.limit = 5000;
                 bool inv_truncated = false;
-                auto records_raw = inventory_store->query(iq, &inv_truncated);
+                auto records_raw = inventory_store->query(iq, std::nullopt, &inv_truncated);
                 if (!records_raw) {
                     (void)audit_fn(req, "result_set.create", "failure", "ResultSet", "",
                                    "reason=store_degraded source_kind=inventory_query");

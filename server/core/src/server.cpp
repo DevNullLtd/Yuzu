@@ -24253,7 +24253,7 @@ private:
                         [this]() -> std::optional<std::vector<yuzu::server::device_data::SourceRow>> {
                         if (!inventory_store_ || !inventory_store_->is_open())
                             return std::nullopt;
-                        auto tables = inventory_store_->list_tables();
+                        auto tables = inventory_store_->list_tables(std::nullopt);
                         if (!tables)
                             return std::nullopt;
                         std::vector<yuzu::server::device_data::SourceRow> out;

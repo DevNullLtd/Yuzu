@@ -27,6 +27,7 @@
 
 #include <libpq-fe.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -35,6 +36,8 @@
 #include <string_view>
 #include <vector>
 
+using yuzu::server::InventoryAgentScope;
+using yuzu::server::InventoryPageInfo;
 using yuzu::server::InventoryQuery;
 using yuzu::server::InventoryRecord;
 using yuzu::server::InventoryStore;
@@ -113,6 +116,38 @@ std::int64_t test_now_secs() {
         .count();
 }
 
+// "agent/plugin" keys of a result, in returned order: exact-set assertions compare these lists,
+// never a count.
+std::vector<std::string> keys_of(const std::vector<InventoryRecord>& rows) {
+    std::vector<std::string> out;
+    out.reserve(rows.size());
+    for (const auto& r : rows)
+        out.push_back(r.agent_id + "/" + r.plugin);
+    return out;
+}
+
+InventoryAgentScope scope_of(std::initializer_list<const char*> ids) {
+    std::vector<std::string> v;
+    for (const char* id : ids)
+        v.emplace_back(id);
+    return v;
+}
+
+// One row with a `bytes`-long blob, written in SQL so a multi-MiB fixture never crosses the
+// upsert path.
+void seed_blob(PgPool& pool, const std::string& agent, const std::string& plugin, int bytes,
+               std::int64_t collected_at) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto res = pg::exec_params(lease.get(),
+                               "INSERT INTO inventory_store.inventory_data "
+                               "(agent_id, plugin, data_json, collected_at) "
+                               "VALUES ($1, $2, repeat('x', $3::int), $4::bigint)",
+                               std::vector<std::string>{agent, plugin, std::to_string(bytes),
+                                                        std::to_string(collected_at)});
+    REQUIRE(res.status() == PGRES_COMMAND_OK);
+}
+
 } // namespace
 
 TEST_CASE("InventoryStore degrades (not empty) on a broken pool", "[inventory]") {
@@ -122,24 +157,32 @@ TEST_CASE("InventoryStore degrades (not empty) on a broken pool", "[inventory]")
     InventoryStore store{pool};
     REQUIRE(!store.is_open());
 
-    CHECK(!store.list_tables().has_value());
-    CHECK(!store.query({}).has_value());
-    CHECK(!store.get_agent_inventory("a").has_value());
+    CHECK(!store.list_tables(std::nullopt).has_value());
+    CHECK(!store.query({}, std::nullopt).has_value());
+    CHECK(!store.get_agent_inventory("a", std::nullopt).has_value());
     CHECK(!store.count().has_value());
+
+    // An engaged, EMPTY scope (deny-all) on a store that never opened is still a degrade: the
+    // empty-set short circuit must not turn a failure into a quiet empty answer.
+    const yuzu::server::InventoryAgentScope deny_all = std::vector<std::string>{};
+    CHECK(!store.list_tables(deny_all).has_value());
+    CHECK(!store.query({}, deny_all).has_value());
+    CHECK(!store.get_agent_inventory("a", deny_all).has_value());
+    CHECK(!store.get("a", "p", deny_all).has_value());
 
     // Governance M1: the `truncated` out-param must be reset on the early
     // degrade return, not left at whatever the caller pre-set it to — a
     // stale `true` here would wrongly tell a from-inventory-query caller
     // "capped, refuse to materialise" on top of the already-reported degrade.
     bool truncated = true;
-    CHECK(!store.query({}, &truncated).has_value());
+    CHECK(!store.query({}, std::nullopt, &truncated).has_value());
     CHECK_FALSE(truncated);
-    auto g = store.get("a", "p");
+    auto g = store.get("a", "p", std::nullopt);
     CHECK(!g.has_value());
     CHECK(g.error() == yuzu::server::InventoryReadError::kDegraded);
     // A typed source name on a broken store is a degrade too, never "absent": the
     // read filter must not turn a failure into a quiet 404 (chaos CH-3).
-    auto typed = store.get("a", "device_ci");
+    auto typed = store.get("a", "device_ci", std::nullopt);
     CHECK(!typed.has_value());
     CHECK(typed.error() == yuzu::server::InventoryReadError::kDegraded);
     CHECK_FALSE(store.delete_agent("a"));       // ingest/delete: fail-soft, false, no crash
@@ -156,7 +199,7 @@ TEST_CASE("InventoryStore degrades (not empty) on a broken pool", "[inventory]")
     CHECK_FALSE(failed.cause.empty());
     CHECK(purge_metrics.counter("yuzu_inventory_typed_purge_failures_total").value() == 1.0);
     CHECK(purge_metrics.counter("yuzu_inventory_typed_purge_rows_total").value() == 0.0);
-    CHECK(!store.get_agent_inventory("a").has_value());
+    CHECK(!store.get_agent_inventory("a", std::nullopt).has_value());
     store.upsert("a", "p", "{}", 1);            // fail-soft: does not throw
 }
 
@@ -168,20 +211,20 @@ TEST_CASE("InventoryStore upsert/get/query/list_tables/count round-trip", "[pg][
     store.upsert("agent-2", "hardware_info", R"({"n":3})", 2000);
 
     SECTION("get: found, absent, degrade-free") {
-        auto found = store.get("agent-1", "hardware_info");
+        auto found = store.get("agent-1", "hardware_info", std::nullopt);
         REQUIRE(found.has_value());
         REQUIRE(found->has_value());
         CHECK((*found)->data_json == R"({"n":1})");
         CHECK((*found)->collected_at == 1000);
 
-        auto absent = store.get("agent-1", "no-such-plugin");
+        auto absent = store.get("agent-1", "no-such-plugin", std::nullopt);
         REQUIRE(absent.has_value());      // not a degrade
         CHECK_FALSE(absent->has_value()); // genuinely no row
     }
 
     SECTION("upsert replaces an existing (agent_id, plugin) row") {
         store.upsert("agent-1", "hardware_info", R"({"n":99})", 5000);
-        auto found = store.get("agent-1", "hardware_info");
+        auto found = store.get("agent-1", "hardware_info", std::nullopt);
         REQUIRE(found.has_value());
         REQUIRE(found->has_value());
         CHECK((*found)->data_json == R"({"n":99})");
@@ -191,13 +234,13 @@ TEST_CASE("InventoryStore upsert/get/query/list_tables/count round-trip", "[pg][
     SECTION("query filters by agent_id and plugin") {
         InventoryQuery q;
         q.agent_id = "agent-1";
-        auto by_agent = store.query(q);
+        auto by_agent = store.query(q, std::nullopt);
         REQUIRE(by_agent.has_value());
         CHECK(by_agent->size() == 2);
 
         InventoryQuery q2;
         q2.plugin = "hardware_info";
-        auto by_plugin = store.query(q2);
+        auto by_plugin = store.query(q2, std::nullopt);
         REQUIRE(by_plugin.has_value());
         CHECK(by_plugin->size() == 2);
     }
@@ -205,7 +248,7 @@ TEST_CASE("InventoryStore upsert/get/query/list_tables/count round-trip", "[pg][
     SECTION("since and until are presence-tracked: since 0 matches unset, until 0 matches nothing "
             "(#4644)") {
         const auto rows = [&store](const InventoryQuery& q) {
-            auto r = store.query(q);
+            auto r = store.query(q, std::nullopt);
             REQUIRE(r.has_value());
             return r->size();
         };
@@ -230,13 +273,13 @@ TEST_CASE("InventoryStore upsert/get/query/list_tables/count round-trip", "[pg][
     }
 
     SECTION("get_agent_inventory returns all of one agent's rows") {
-        auto rows = store.get_agent_inventory("agent-1");
+        auto rows = store.get_agent_inventory("agent-1", std::nullopt);
         REQUIRE(rows.has_value());
         CHECK(rows->size() == 2);
     }
 
     SECTION("list_tables aggregates per-plugin agent counts") {
-        auto tables = store.list_tables();
+        auto tables = store.list_tables(std::nullopt);
         REQUIRE(tables.has_value());
         bool found_installed = false;
         for (const auto& t : *tables) {
@@ -257,10 +300,10 @@ TEST_CASE("InventoryStore upsert/get/query/list_tables/count round-trip", "[pg][
     SECTION("upsert rejects a blank agent_id/plugin (GDPR orphan guard, IS5/UP-7)") {
         store.upsert("", "hardware_info", R"({"x":1})", 1000);
         store.upsert("agent-blank-plugin", "  ", R"({"x":1})", 1000);
-        auto blank_id = store.get("", "hardware_info");
+        auto blank_id = store.get("", "hardware_info", std::nullopt);
         REQUIRE(blank_id.has_value());
         CHECK_FALSE(blank_id->has_value()); // never written
-        auto blank_plugin = store.get_agent_inventory("agent-blank-plugin");
+        auto blank_plugin = store.get_agent_inventory("agent-blank-plugin", std::nullopt);
         REQUIRE(blank_plugin.has_value());
         CHECK(blank_plugin->empty());
     }
@@ -268,7 +311,7 @@ TEST_CASE("InventoryStore upsert/get/query/list_tables/count round-trip", "[pg][
     SECTION("upsert never lets an older report overwrite a newer row (stale guard, IS6/UP-8)") {
         // agent-1/installed_software is already seeded at collected_at=1000.
         store.upsert("agent-1", "hardware_info", R"({"n":"older"})", 500); // older: rejected
-        auto after_older = store.get("agent-1", "hardware_info");
+        auto after_older = store.get("agent-1", "hardware_info", std::nullopt);
         REQUIRE(after_older.has_value());
         REQUIRE(after_older->has_value());
         CHECK((*after_older)->data_json == R"({"n":1})");
@@ -276,13 +319,13 @@ TEST_CASE("InventoryStore upsert/get/query/list_tables/count round-trip", "[pg][
 
         store.upsert("agent-1", "hardware_info", R"({"n":"same-instant"})",
                      1000); // equal: still updates
-        auto after_equal = store.get("agent-1", "hardware_info");
+        auto after_equal = store.get("agent-1", "hardware_info", std::nullopt);
         REQUIRE(after_equal.has_value());
         REQUIRE(after_equal->has_value());
         CHECK((*after_equal)->data_json == R"({"n":"same-instant"})");
 
         store.upsert("agent-1", "hardware_info", R"({"n":"newer"})", 2000); // newer: updates
-        auto after_newer = store.get("agent-1", "hardware_info");
+        auto after_newer = store.get("agent-1", "hardware_info", std::nullopt);
         REQUIRE(after_newer.has_value());
         REQUIRE(after_newer->has_value());
         CHECK((*after_newer)->data_json == R"({"n":"newer"})");
@@ -291,12 +334,12 @@ TEST_CASE("InventoryStore upsert/get/query/list_tables/count round-trip", "[pg][
 
     SECTION("delete_agent: empty-id guard, commit status, idempotent") {
         CHECK_FALSE(store.delete_agent(""));
-        auto still_there = store.get_agent_inventory("agent-1");
+        auto still_there = store.get_agent_inventory("agent-1", std::nullopt);
         REQUIRE(still_there.has_value());
         CHECK(still_there->size() == 2);
 
         CHECK(store.delete_agent("agent-1"));
-        auto gone = store.get_agent_inventory("agent-1");
+        auto gone = store.get_agent_inventory("agent-1", std::nullopt);
         REQUIRE(gone.has_value());
         CHECK(gone->empty());
 
@@ -304,7 +347,7 @@ TEST_CASE("InventoryStore upsert/get/query/list_tables/count round-trip", "[pg][
         CHECK(store.delete_agent("agent-1"));
 
         // The bystander is untouched.
-        auto bystander = store.get_agent_inventory("agent-2");
+        auto bystander = store.get_agent_inventory("agent-2", std::nullopt);
         REQUIRE(bystander.has_value());
         CHECK(bystander->size() == 1);
     }
@@ -504,23 +547,23 @@ TEST_CASE("InventoryStore reads never return a typed source's stray row (ADR-007
 
     SECTION("get reads a typed source as absent, not degraded") {
         for (const auto typed : yuzu::server::kTypedInventorySources) {
-            auto row = store.get("agent-1", std::string(typed));
+            auto row = store.get("agent-1", std::string(typed), std::nullopt);
             REQUIRE(row.has_value());
             CHECK_FALSE(row->has_value());
         }
-        auto generic = store.get("agent-1", "hardware_info");
+        auto generic = store.get("agent-1", "hardware_info", std::nullopt);
         REQUIRE(generic.has_value());
         CHECK(generic->has_value());
     }
     SECTION("query and get_agent_inventory return only the generic row") {
-        auto rows = store.get_agent_inventory("agent-1");
+        auto rows = store.get_agent_inventory("agent-1", std::nullopt);
         REQUIRE(rows.has_value());
         REQUIRE(rows->size() == 1);
         CHECK(rows->front().plugin == "hardware_info");
 
         InventoryQuery q;
         q.plugin = "certificate_inventory"; // asking for it by name does not reach it
-        auto named = store.query(q);
+        auto named = store.query(q, std::nullopt);
         REQUIRE(named.has_value());
         CHECK(named->empty());
     }
@@ -532,7 +575,7 @@ TEST_CASE("InventoryStore reads never return a typed source's stray row (ADR-007
         // limit and flag truncation (#2633's exact-at-cap rule).
         q.limit = 2;
         bool truncated = true;
-        auto rows = store.query(q, &truncated);
+        auto rows = store.query(q, std::nullopt, &truncated);
         REQUIRE(rows.has_value());
         REQUIRE(rows->size() == 1);
         CHECK(rows->front().plugin == "hardware_info");
@@ -559,7 +602,7 @@ TEST_CASE("InventoryStore reads never return a typed source's stray row (ADR-007
         CHECK(raw_row_count(pool, "hardware_info") == 0);
     }
     SECTION("list_tables and count leave typed sources out") {
-        auto tables = store.list_tables();
+        auto tables = store.list_tables(std::nullopt);
         REQUIRE(tables.has_value());
         REQUIRE(tables->size() == 1);
         CHECK(tables->front().plugin == "hardware_info");
@@ -582,14 +625,14 @@ TEST_CASE("InventoryStore upsert clamps a far-future collected_at to server rece
 
     // Read via both single-record `get` and the list-shaped
     // `get_agent_inventory` — the clamp must hold on both read paths.
-    auto found = store.get("agent-clamp", "hardware_info");
+    auto found = store.get("agent-clamp", "hardware_info", std::nullopt);
     REQUIRE(found.has_value());
     REQUIRE(found->has_value());
     CHECK((*found)->data_json == R"({"n":1})");
     CHECK((*found)->collected_at >= now_before);
     CHECK((*found)->collected_at <= now_after); // clamped, NOT the far-future value supplied
 
-    auto rows = store.get_agent_inventory("agent-clamp");
+    auto rows = store.get_agent_inventory("agent-clamp", std::nullopt);
     REQUIRE(rows.has_value());
     REQUIRE(rows->size() == 1);
     CHECK(rows->front().collected_at <= now_after);
@@ -600,7 +643,7 @@ TEST_CASE("InventoryStore upsert clamps a far-future collected_at to server rece
     // stored value). With the clamp, an honest report at ~now for the same
     // (agent, plugin) must still land.
     store.upsert("agent-clamp", "hardware_info", R"({"n":2})", 0 /* now */);
-    auto landed = store.get("agent-clamp", "hardware_info");
+    auto landed = store.get("agent-clamp", "hardware_info", std::nullopt);
     REQUIRE(landed.has_value());
     REQUIRE(landed->has_value());
     CHECK((*landed)->data_json == R"({"n":2})"); // lands — the regression net for the freeze bug
@@ -616,7 +659,7 @@ TEST_CASE("InventoryStore upsert: an older report after a fresh one is suppresse
     store.upsert("agent-stale", "hardware_info", R"({"n":"fresh"})", 10'000); // T
     store.upsert("agent-stale", "hardware_info", R"({"n":"older"})", 9'900); // T-100: rejected
 
-    auto row = store.get("agent-stale", "hardware_info");
+    auto row = store.get("agent-stale", "hardware_info", std::nullopt);
     REQUIRE(row.has_value());
     REQUIRE(row->has_value());
     CHECK((*row)->data_json == R"({"n":"fresh"})"); // unchanged
@@ -638,7 +681,7 @@ TEST_CASE("InventoryStore query: the truncated out-param signals a capped read (
         InventoryQuery q;
         q.limit = 2;
         bool truncated = false;
-        auto rows = store.query(q, &truncated);
+        auto rows = store.query(q, std::nullopt, &truncated);
         REQUIRE(rows.has_value());
         CHECK(rows->size() == 2);
         CHECK(truncated);
@@ -648,7 +691,7 @@ TEST_CASE("InventoryStore query: the truncated out-param signals a capped read (
         InventoryQuery q;
         q.limit = 5;
         bool truncated = true; // pre-set true to prove query() resets it, not just leaves it
-        auto rows = store.query(q, &truncated);
+        auto rows = store.query(q, std::nullopt, &truncated);
         REQUIRE(rows.has_value());
         CHECK(rows->size() == 3);
         CHECK_FALSE(truncated);
@@ -673,7 +716,7 @@ TEST_CASE("InventoryStore query: aggregate blob bytes are bounded before libpq m
     InventoryQuery q;
     q.limit = 10;
     bool truncated = false;
-    auto rows = store.query(q, &truncated);
+    auto rows = store.query(q, std::nullopt, &truncated);
     REQUIRE(rows.has_value());
     CHECK(truncated);
     CHECK(rows->size() == 2);
@@ -774,4 +817,336 @@ TEST_CASE("InventoryStore migration upgrades published v2 and repairs the incomp
 
     seed_historical_schema(3);
     require_upgrade();
+}
+
+// ── Agent scope pushdown (the visible-set argument) ──────────────────────────
+
+TEST_CASE("InventoryStore scope: nullopt reads everything, an engaged empty set reads nothing",
+          "[pg][inventory][inventory_scope]") {
+    INVENTORY_SHARED(store, pool);
+    store.upsert("agent-a", "hardware_info", R"({"n":1})", 1000);
+    store.upsert("agent-a", "network_config", R"({"n":2})", 1001);
+    store.upsert("agent-b", "hardware_info", R"({"n":3})", 1002);
+
+    const InventoryAgentScope none = std::nullopt;
+    const InventoryAgentScope deny_all = std::vector<std::string>{};
+
+    SECTION("nullopt is unrestricted on every read") {
+        auto all = store.query({}, none);
+        REQUIRE(all.has_value());
+        CHECK(keys_of(*all) == std::vector<std::string>{"agent-b/hardware_info",
+                                                        "agent-a/network_config",
+                                                        "agent-a/hardware_info"});
+        auto agent = store.get_agent_inventory("agent-a", none);
+        REQUIRE(agent.has_value());
+        CHECK(agent->size() == 2);
+        auto one = store.get("agent-a", "hardware_info", none);
+        REQUIRE(one.has_value());
+        CHECK(one->has_value());
+        auto tables = store.list_tables(none);
+        REQUIRE(tables.has_value());
+        CHECK(tables->size() == 2);
+    }
+
+    SECTION("an engaged empty set is deny-all on every read, never an unrestricted fallthrough") {
+        bool truncated = true;
+        InventoryPageInfo page;
+        page.returned_rows = 99;
+        auto all = store.query({}, deny_all, &truncated, &page);
+        REQUIRE(all.has_value()); // an empty answer, not a degrade
+        CHECK(all->empty());
+        CHECK_FALSE(truncated);
+        CHECK(page.returned_rows == 0);
+        CHECK(page.candidate_rows == 0);
+        CHECK_FALSE(page.row_limit_reached);
+        CHECK_FALSE(page.byte_capped);
+
+        auto agent = store.get_agent_inventory("agent-a", deny_all);
+        REQUIRE(agent.has_value());
+        CHECK(agent->empty());
+
+        auto one = store.get("agent-a", "hardware_info", deny_all);
+        REQUIRE(one.has_value()); // not a degrade
+        CHECK_FALSE(one->has_value());
+
+        auto tables = store.list_tables(deny_all);
+        REQUIRE(tables.has_value());
+        CHECK(tables->empty());
+    }
+}
+
+TEST_CASE("InventoryStore scope: a subset returns exactly its agents' rows",
+          "[pg][inventory][inventory_scope]") {
+    INVENTORY_SHARED(store, pool);
+    store.upsert("agent-a", "hardware_info", R"({"n":1})", 1000);
+    store.upsert("agent-a", "network_config", R"({"n":2})", 1001);
+    store.upsert("agent-b", "hardware_info", R"({"n":3})", 1002);
+    store.upsert("agent-c", "hardware_info", R"({"n":4})", 1003);
+
+    SECTION("query returns exactly the in-scope (agent, plugin) list, newest first") {
+        auto rows = store.query({}, scope_of({"agent-a", "agent-c"}));
+        REQUIRE(rows.has_value());
+        CHECK(keys_of(*rows) == std::vector<std::string>{"agent-c/hardware_info",
+                                                         "agent-a/network_config",
+                                                         "agent-a/hardware_info"});
+    }
+    SECTION("a scope id with no rows, and an id outside the data, contribute nothing") {
+        auto rows = store.query({}, scope_of({"agent-b", "no-such-agent"}));
+        REQUIRE(rows.has_value());
+        CHECK(keys_of(*rows) == std::vector<std::string>{"agent-b/hardware_info"});
+    }
+    SECTION("a named agent outside the set gives nothing: the scope intersects, never widens") {
+        InventoryQuery q;
+        q.agent_id = "agent-b";
+        auto rows = store.query(q, scope_of({"agent-a"}));
+        REQUIRE(rows.has_value());
+        CHECK(rows->empty());
+        auto inside = store.query(q, scope_of({"agent-a", "agent-b"}));
+        REQUIRE(inside.has_value());
+        CHECK(keys_of(*inside) == std::vector<std::string>{"agent-b/hardware_info"});
+    }
+    SECTION("get_agent_inventory and get read an out-of-scope agent as absent") {
+        auto out = store.get_agent_inventory("agent-b", scope_of({"agent-a"}));
+        REQUIRE(out.has_value());
+        CHECK(out->empty());
+        auto in = store.get_agent_inventory("agent-a", scope_of({"agent-a"}));
+        REQUIRE(in.has_value());
+        CHECK(in->size() == 2);
+
+        auto absent = store.get("agent-b", "hardware_info", scope_of({"agent-a"}));
+        REQUIRE(absent.has_value());
+        CHECK_FALSE(absent->has_value());
+        auto found = store.get("agent-b", "hardware_info", scope_of({"agent-b"}));
+        REQUIRE(found.has_value());
+        REQUIRE(found->has_value());
+        CHECK((*found)->data_json == R"({"n":3})");
+    }
+    SECTION("list_tables counts only in-scope agents and takes last_collected from them") {
+        // agent-c has the newest hardware_info row (1003) and is the only one that would show it.
+        auto tables = store.list_tables(scope_of({"agent-a", "agent-b"}));
+        REQUIRE(tables.has_value());
+        REQUIRE(tables->size() == 2);
+        CHECK(tables->at(0).plugin == "hardware_info");
+        CHECK(tables->at(0).agent_count == 2);
+        CHECK(tables->at(0).last_collected == 1002);
+        CHECK(tables->at(1).plugin == "network_config");
+        CHECK(tables->at(1).agent_count == 1);
+        CHECK(tables->at(1).last_collected == 1001);
+
+        auto only_c = store.list_tables(scope_of({"agent-c"}));
+        REQUIRE(only_c.has_value());
+        REQUIRE(only_c->size() == 1); // network_config has no in-scope agent, so it is absent
+        CHECK(only_c->front().plugin == "hardware_info");
+        CHECK(only_c->front().agent_count == 1);
+
+        auto everyone = store.list_tables(std::nullopt);
+        REQUIRE(everyone.has_value());
+        CHECK(everyone->at(0).agent_count == 3);
+        CHECK(everyone->at(0).last_collected == 1003);
+    }
+}
+
+TEST_CASE("InventoryStore scope: typed sources stay excluded under a scope",
+          "[pg][inventory][inventory_scope]") {
+    INVENTORY_SHARED(store, pool);
+    for (const auto typed : yuzu::server::kTypedInventorySources)
+        store.upsert("agent-1", std::string(typed), R"({"stray":true})", 1000);
+    store.upsert("agent-1", "hardware_info", R"({"n":1})", 1000);
+
+    const auto scope = scope_of({"agent-1"});
+    auto rows = store.query({}, scope);
+    REQUIRE(rows.has_value());
+    CHECK(keys_of(*rows) == std::vector<std::string>{"agent-1/hardware_info"});
+    auto agent = store.get_agent_inventory("agent-1", scope);
+    REQUIRE(agent.has_value());
+    CHECK(keys_of(*agent) == std::vector<std::string>{"agent-1/hardware_info"});
+    for (const auto typed : yuzu::server::kTypedInventorySources) {
+        auto one = store.get("agent-1", std::string(typed), scope);
+        REQUIRE(one.has_value());
+        CHECK_FALSE(one->has_value());
+    }
+    auto tables = store.list_tables(scope);
+    REQUIRE(tables.has_value());
+    REQUIRE(tables->size() == 1);
+    CHECK(tables->front().plugin == "hardware_info");
+}
+
+TEST_CASE("InventoryStore scope: hostile ids round-trip as data and a very large set works",
+          "[pg][inventory][inventory_scope]") {
+    INVENTORY_SHARED(store, pool);
+    const std::vector<std::string> hostile{R"(a"b)", R"(c\d)", "e,f", "{g}", "h'i", "j k", R"(l\")"};
+    for (std::size_t i = 0; i < hostile.size(); ++i)
+        store.upsert(hostile[i], "hardware_info", R"({"n":1})", 1000 + static_cast<int64_t>(i));
+    store.upsert("plain-agent", "hardware_info", R"({"n":2})", 5000);
+
+    SECTION("every hostile id is matched exactly, and none matches another") {
+        auto rows = store.query({}, InventoryAgentScope{hostile});
+        REQUIRE(rows.has_value());
+        std::vector<std::string> got;
+        for (const auto& r : *rows)
+            got.push_back(r.agent_id);
+        auto want = hostile;
+        std::sort(got.begin(), got.end());
+        std::sort(want.begin(), want.end());
+        CHECK(got == want);
+
+        auto one = store.query({}, scope_of({R"(a"b)"}));
+        REQUIRE(one.has_value());
+        REQUIRE(one->size() == 1);
+        CHECK(one->front().agent_id == R"(a"b)");
+    }
+    SECTION("a set of 12,000 ids (above the software store's 10,000 ceiling) is one parameter") {
+        std::vector<std::string> big;
+        big.reserve(12000);
+        for (int i = 0; i < 11998; ++i)
+            big.push_back("ghost-agent-" + std::to_string(i));
+        big.push_back("plain-agent");
+        big.push_back(R"(c\d)");
+        auto rows = store.query({}, InventoryAgentScope{big});
+        REQUIRE(rows.has_value());
+        CHECK(keys_of(*rows) ==
+              std::vector<std::string>{"plain-agent/hardware_info", R"(c\d/hardware_info)"});
+    }
+}
+
+TEST_CASE("InventoryStore scope: OFFSET paging applies after confinement and is deterministic",
+          "[pg][inventory][inventory_scope]") {
+    INVENTORY_SHARED(store, pool);
+
+    // 5 visible agents x 2 plugins, with two equal collected_at values to exercise the
+    // agent/plugin tie-break; 20 NEWER foreign rows that a post-filter would spend page slots on.
+    struct Seed {
+        std::string agent, plugin;
+        std::int64_t at;
+    };
+    std::vector<Seed> visible;
+    for (int i = 1; i <= 5; ++i) {
+        const std::string a = "vis-" + std::to_string(i);
+        visible.push_back({a, "hardware_info", 1000 + 2 * i});
+        visible.push_back({a, "network_config", 1001 + 2 * i});
+    }
+    visible[2].at = visible[0].at; // vis-2/hardware_info ties vis-1/hardware_info
+    for (const auto& v : visible)
+        store.upsert(v.agent, v.plugin, R"({"v":1})", v.at);
+    for (int i = 1; i <= 10; ++i) {
+        store.upsert("foreign-" + std::to_string(i), "hardware_info", R"({"f":1})", 2000 + i);
+        store.upsert("foreign-" + std::to_string(i), "network_config", R"({"f":1})", 3000 + i);
+    }
+
+    auto expected = visible;
+    std::sort(expected.begin(), expected.end(), [](const Seed& x, const Seed& y) {
+        if (x.at != y.at)
+            return x.at > y.at;
+        if (x.agent != y.agent)
+            return x.agent < y.agent;
+        return x.plugin < y.plugin;
+    });
+    std::vector<std::string> expected_keys;
+    for (const auto& e : expected)
+        expected_keys.push_back(e.agent + "/" + e.plugin);
+
+    const auto scope = scope_of({"vis-1", "vis-2", "vis-3", "vis-4", "vis-5"});
+    std::vector<std::string> concatenated;
+    std::vector<std::size_t> page_sizes;
+    std::vector<bool> row_limit_flags;
+    int offset = 0;
+    for (int guard = 0; guard < 5; ++guard) {
+        InventoryQuery q;
+        q.limit = 4;
+        q.offset = offset;
+        bool truncated = false;
+        InventoryPageInfo page;
+        auto rows = store.query(q, scope, &truncated, &page);
+        REQUIRE(rows.has_value());
+        page_sizes.push_back(rows->size());
+        row_limit_flags.push_back(truncated);
+        CHECK(page.returned_rows == static_cast<std::int64_t>(rows->size()));
+        CHECK(page.row_limit_reached == truncated);
+        CHECK_FALSE(page.byte_capped);
+        for (const auto& k : keys_of(*rows))
+            concatenated.push_back(k);
+        if (rows->empty())
+            break;
+        offset += static_cast<int>(page.returned_rows);
+    }
+    // Pages of 4, 4, 2 (then an empty one): confinement happens before LIMIT/OFFSET, so no page is
+    // short because foreign rows consumed its slots.
+    CHECK(page_sizes == std::vector<std::size_t>{4, 4, 2, 0});
+    CHECK(row_limit_flags == std::vector<bool>{true, true, false, false});
+    CHECK(concatenated == expected_keys);
+
+    // The same query repeated returns the same page: the order is total.
+    InventoryQuery again;
+    again.limit = 4;
+    again.offset = 4;
+    auto first = store.query(again, scope);
+    auto second = store.query(again, scope);
+    REQUIRE(first.has_value());
+    REQUIRE(second.has_value());
+    CHECK(keys_of(*first) == keys_of(*second));
+    CHECK(keys_of(*first) ==
+          std::vector<std::string>(expected_keys.begin() + 4, expected_keys.begin() + 8));
+}
+
+TEST_CASE("InventoryStore scope: the byte cap is computed over permitted rows and reported",
+          "[pg][inventory][inventory_scope]") {
+    INVENTORY_SHARED(store, pool);
+    constexpr int kMiB = 1024 * 1024;
+    // A foreign 9 MiB row (over the 8 MiB payload budget on its own), newest of all.
+    seed_blob(pool, "foreign-big", "custom_large", 9 * kMiB, 9000);
+    // Three visible 3 MiB rows: two fit the budget, the third does not.
+    seed_blob(pool, "vis-1", "custom_large", 3 * kMiB, 1003);
+    seed_blob(pool, "vis-2", "custom_large", 3 * kMiB, 1002);
+    seed_blob(pool, "vis-3", "custom_large", 3 * kMiB, 1001);
+    // And one small visible row whose neighbour is the foreign giant.
+    store.upsert("vis-small", "hardware_info", R"({"n":1})", 500);
+
+    SECTION("a foreign giant row neither truncates nor shrinks a confined page") {
+        bool truncated = true;
+        InventoryPageInfo page;
+        auto rows = store.query({}, scope_of({"vis-small"}), &truncated, &page);
+        REQUIRE(rows.has_value());
+        CHECK(keys_of(*rows) == std::vector<std::string>{"vis-small/hardware_info"});
+        CHECK_FALSE(truncated);
+        CHECK_FALSE(page.byte_capped);
+        CHECK(page.returned_rows == 1);
+    }
+    SECTION("an unscoped read of the same table loses the page to the giant row") {
+        // The control: it is the confinement that keeps the foreign row out of the page.
+        bool truncated = false;
+        InventoryPageInfo page;
+        auto rows = store.query({}, std::nullopt, &truncated, &page);
+        REQUIRE(rows.has_value());
+        CHECK(rows->empty());
+        CHECK(truncated);
+        CHECK(page.byte_capped);
+        CHECK(page.candidate_rows > 0);
+        CHECK(page.returned_rows == 0);
+    }
+    SECTION("a byte-capped page reports it, and OFFSET + returned_rows resumes after its last row") {
+        const auto scope = scope_of({"vis-1", "vis-2", "vis-3", "vis-small"});
+        bool truncated = false;
+        InventoryPageInfo page;
+        InventoryQuery q;
+        q.limit = 10;
+        auto first = store.query(q, scope, &truncated, &page);
+        REQUIRE(first.has_value());
+        CHECK(truncated);
+        CHECK(page.byte_capped);
+        CHECK_FALSE(page.row_limit_reached); // 4 selected of a limit of 10
+        CHECK(page.candidate_rows == 4);
+        CHECK(page.returned_rows == 2); // the cap dropped two rows from the tail of the page
+        CHECK(keys_of(*first) ==
+              std::vector<std::string>{"vis-1/custom_large", "vis-2/custom_large"});
+
+        // The next page starts at offset + returned_rows (2), not at offset + limit.
+        q.offset = static_cast<int>(page.returned_rows);
+        InventoryPageInfo next;
+        auto second = store.query(q, scope, &truncated, &next);
+        REQUIRE(second.has_value());
+        CHECK(keys_of(*second) ==
+              std::vector<std::string>{"vis-3/custom_large", "vis-small/hardware_info"});
+        CHECK_FALSE(next.byte_capped);
+        CHECK_FALSE(truncated);
+    }
 }

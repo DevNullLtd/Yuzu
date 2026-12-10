@@ -2316,7 +2316,7 @@ TEST_CASE("ProxyInventory: device_ci is NOT double-stored into the generic Inven
     // ADR-0070 D12 (slice-2 PR 2a-1): certificate_inventory is reserved as typed
     // before its seam exists, so the gateway drops it rather than storing it here.
     CHECK_FALSE(generic_row_exists(pool, "agent-gw-inv", "certificate_inventory"));
-    auto custom_row = inv.get("agent-gw-inv", "custom_source");
+    auto custom_row = inv.get("agent-gw-inv", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic source still works
 }
@@ -2365,7 +2365,7 @@ TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the gene
     REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
 
     CHECK_FALSE(generic_row_exists(pool, "agent-gw-lic", "software_licensing")); // not stored
-    auto custom_row = inv.get("agent-gw-lic", "custom_source");
+    auto custom_row = inv.get("agent-gw-lic", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic source still works
 }
@@ -2513,7 +2513,7 @@ TEST_CASE("ProxyInventory: app_usage is NOT double-stored into the generic Inven
     CHECK(rows->size() == 1);
     // ...but the generic store never sees it.
     CHECK_FALSE(generic_row_exists(pool, "agent-gw-usage-mixed", "app_usage")); // not stored
-    auto custom_row = inv.get("agent-gw-usage-mixed", "custom_source");
+    auto custom_row = inv.get("agent-gw-usage-mixed", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic source still works
 }
@@ -2627,7 +2627,7 @@ TEST_CASE("ProxyInventory (gateway): certificate_inventory reaches the typed sto
     REQUIRE(certs.row_counts("agent-gw-cert").has_value());
     CHECK(certs.row_counts("agent-gw-cert")->cert_fact == 1);
     CHECK_FALSE(generic_row_exists(pool, "agent-gw-cert", "certificate_inventory"));
-    auto custom_row = inv.get("agent-gw-cert", "custom_source");
+    auto custom_row = inv.get("agent-gw-cert", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic sources still work
 
@@ -2669,7 +2669,7 @@ TEST_CASE("ProxyInventory: over-cap source maps are rejected before generic writ
     REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
     CHECK(ack.received());
 
-    auto rows = inv.get_agent_inventory("agent-gw-source-cap");
+    auto rows = inv.get_agent_inventory("agent-gw-source-cap", std::nullopt);
     REQUIRE(rows.has_value());
     CHECK(rows->empty());
     CHECK(h.metrics
@@ -2718,11 +2718,11 @@ TEST_CASE("ProxyInventory: a per-source blob nesting past kMcpMaxJsonDepth is re
     REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
     CHECK(ack.received()); // overall report still acked
 
-    auto poisoned_row = inv.get("agent-gw-depth", "poisoned_source");
+    auto poisoned_row = inv.get("agent-gw-depth", "poisoned_source", std::nullopt);
     REQUIRE(poisoned_row.has_value()); // not degraded
     CHECK_FALSE(poisoned_row->has_value()); // rejected, never stored
 
-    auto healthy_row = inv.get("agent-gw-depth", "healthy_source");
+    auto healthy_row = inv.get("agent-gw-depth", "healthy_source", std::nullopt);
     REQUIRE(healthy_row.has_value());
     REQUIRE(healthy_row->has_value());
     CHECK((*healthy_row)->data_json == R"({"k":1})"); // healthy sibling stored correctly

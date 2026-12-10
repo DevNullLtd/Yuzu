@@ -12834,7 +12834,7 @@ void RestApiV1::register_routes(
             return;
         }
 
-        auto tables = inventory_store->list_tables();
+        auto tables = inventory_store->list_tables(std::nullopt);
         if (!tables) {
             res.status = 503;
             res.set_content(detail::a4_error(res, "inventory store degraded"), "application/json");
@@ -13282,7 +13282,7 @@ void RestApiV1::register_routes(
                  auto agent_id = req.matches[1].str();
                  auto plugin = req.matches[2].str();
 
-                 auto record = inventory_store->get(agent_id, plugin);
+                 auto record = inventory_store->get(agent_id, plugin, std::nullopt);
                  if (!record.has_value()) {
                      res.status = 503;
                      res.set_content(detail::a4_error(res, "inventory store degraded"),
@@ -13346,7 +13346,7 @@ void RestApiV1::register_routes(
         }
 
         bool inventory_truncated = false;
-        auto records = inventory_store->query(q, &inventory_truncated);
+        auto records = inventory_store->query(q, std::nullopt, &inventory_truncated);
         if (!records) {
             res.status = 503;
             res.set_content(detail::a4_error(res, "inventory store degraded"), "application/json");
@@ -16057,7 +16057,7 @@ void RestApiV1::register_routes(
                           iq.agent_id = eval_req.agent_id;
                       iq.limit = 5000;
                       bool inv_truncated = false;
-                      auto records_raw = inventory_store->query(iq, &inv_truncated);
+                      auto records_raw = inventory_store->query(iq, std::nullopt, &inv_truncated);
                       if (!records_raw) {
                           res.status = 503;
                           res.set_content(detail::a4_error(res, "inventory store degraded"),
@@ -17396,7 +17396,7 @@ void RestApiV1::register_routes(
                       InventoryQuery iq;
                       iq.limit = 5000;
                       bool inv_truncated = false;
-                      auto records_raw = inventory_store->query(iq, &inv_truncated);
+                      auto records_raw = inventory_store->query(iq, std::nullopt, &inv_truncated);
                       if (!records_raw) {
                           audit_failure("store_degraded");
                           rs_err(res, 503, "inventory store degraded");
