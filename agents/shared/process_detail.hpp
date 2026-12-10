@@ -21,6 +21,10 @@
  * is refused for other accounts' processes, so those rows are all permission_denied. A zombie
  * answers "no such process" to the task read and is counted in `exited`, not listed.
  *
+ * Windows sources are in process_detail_win.hpp: one system snapshot (io = every transfer) and
+ * limited handle reads for integrity, elevation and arch. state, controlling_tty and the uids are
+ * `unsupported`.
+ *
  * Identity: Linux reads stat first and again last; macOS puts its reads between two rusage calls and
  * compares the monotonic start stamps. A closing read that fails is never reported as torn: gone
  * drops the row, anything else keeps it with that cause in every field. Only two readable start
