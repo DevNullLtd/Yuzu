@@ -533,6 +533,38 @@ TEST_CASE("enumerate_proc_pids: a readdir that fails part-way leaves no listing"
     CHECK(list.rows.empty());
 }
 
+TEST_CASE("count_fd_names: the names, the cap and a failed readdir", "[process_detail][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_pd_fds_"};
+    for (const char* name : {"0", "1", "2"})
+        std::filesystem::create_directories(tmp.path / name);
+    const auto count = [&tmp](std::size_t cap) {
+        const auto dir = yuzu::shared::open_dir_no_follow(tmp.path.string());
+        REQUIRE(dir.opened());
+        return yuzu::shared::count_fd_names(dir.dir.get(), cap);
+    };
+    const FdCount all = count(10);
+    CHECK(all.count == 3);
+    CHECK_FALSE(all.capped);
+    CHECK_FALSE(all.enumeration_error);
+    const FdCount capped = count(2);
+    CHECK(capped.count == 2);
+    CHECK(capped.capped);
+
+    const auto dir = yuzu::shared::open_dir_no_follow(tmp.path.string());
+    REQUIRE(dir.opened());
+    dirent first{};
+    std::snprintf(first.d_name, sizeof first.d_name, "0");
+    int calls = 0;
+    const FdCount failed =
+        yuzu::shared::count_fd_names(dir.dir.get(), 10, [&](DIR*) -> dirent* {
+            if (calls++ == 0)
+                return &first;
+            errno = EIO;
+            return nullptr;
+        });
+    CHECK(failed.enumeration_error);
+}
+
 TEST_CASE("bind_proc_dir: a planted link is refused", "[process_detail][agent]") {
     yuzu::test::TempDir tmp{"yuzu_test_pd_link_"};
     std::filesystem::create_directories(tmp.path / "fd");

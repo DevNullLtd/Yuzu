@@ -482,6 +482,24 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
 
 #if !defined(_WIN32)
 
+/// The names of an open fd/ stream, counted up to `cap` and never opened: the route when the
+/// directory reports no size.
+template <typename ReadDirFn = detail::DefaultReadDirFn>
+FdCount count_fd_names(DIR* fds, std::size_t cap,
+                       ReadDirFn&& readdir_fn = &detail::default_readdir) {
+    FdCount out;
+    const auto walk = walk_dir_capped(
+        fds, cap,
+        [&out](const dirent*) {
+            ++out.count;
+            return true;
+        },
+        readdir_fn);
+    out.capped = walk.truncated;
+    out.enumeration_error = walk.enumeration_error;
+    return out;
+}
+
 /// The source over an open /proc/<pid> directory: every read is relative to that descriptor and
 /// follows no link, so a recycled pid or a planted link cannot redirect it.
 inline LinuxProcSource bind_proc_dir(int pid_dirfd) {
@@ -496,25 +514,14 @@ inline LinuxProcSource bind_proc_dir(int pid_dirfd) {
         return RawRead{error, file.err, std::move(file.data)};
     };
     source.count_fds = [pid_dirfd] {
-        FdCount out;
         const DirOpen fds = open_dir_no_follow_at(pid_dirfd, "fd");
-        if (!fds.opened()) {
-            out.err = fds.err;
-            return out;
-        }
+        if (!fds.opened())
+            return FdCount{.err = fds.err};
         // Linux 6.2 and later report the number of open descriptors as the directory's size.
         struct stat st {};
-        if (::fstat(fds.dir.fd(), &st) == 0 && st.st_size > 0) {
-            out.count = static_cast<std::uint64_t>(st.st_size);
-            return out;
-        }
-        const auto walk = walk_dir_capped(fds.dir.get(), kFdCountCap, [&out](const dirent*) {
-            ++out.count;
-            return true;
-        });
-        out.capped = walk.truncated;
-        out.enumeration_error = walk.enumeration_error;
-        return out;
+        if (::fstat(fds.dir.fd(), &st) == 0 && st.st_size > 0)
+            return FdCount{.count = static_cast<std::uint64_t>(st.st_size)};
+        return count_fd_names(fds.dir.get(), kFdCountCap);
     };
     return source;
 }
