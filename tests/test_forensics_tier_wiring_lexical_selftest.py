@@ -68,6 +68,18 @@ def main() -> int:
         found = ids(g.problems_canonical(mutated))
         expect(rid in found, f"{rid}: deleting its statement was NOT detected")
 
+    # The file search job results route's resolver bound to another callable is not the wiring.
+    m = re.search(r"file_search_job_routes::Deps\{.{0,2500}?\.metrics=&metrics_,(?P<k>\.forensics_visibility_fn="
+                  r"forensics_visibility_fn),\.ports=", t, re.S)
+    if m:
+        a_, b_ = m.span("k")
+        for what, repl in (("a null callable", ".forensics_visibility_fn=nullptr"),
+                           ("another callable", ".forensics_visibility_fn=other_fn")):
+            expect("file-search-job-results-fn" in ids(g.problems_canonical(t[:a_] + repl + t[b_:])),
+                   f"file-search-job-results-fn: {what} was NOT detected")
+    else:
+        expect(False, "file-search-job-results-fn: pattern no longer matches the real source (stale pattern)")
+
     # An exact row must name a counted row, or its exactness is silently lost.
     expect(g.COUNTED_EXACT <= {r[0] for r in g.COUNTED},
            "COUNTED_EXACT names a row that is not in COUNTED")
