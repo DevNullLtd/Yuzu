@@ -2470,7 +2470,7 @@ until the reporting agent restarts — the shipped **counter** alert templates
 (disabled until rung 2) use `increase(...[15m]) > 0` instead. `_unsupported` (F7,
 #2298 rung 2) is the other gauge exception: a **live current gauge**, not a
 counter - it can legally decrease, so it must never be alerted on with
-`increase()`/latching logic; see its own row below. Four rules ship
+`increase()`/latching logic; see its own row below. Five rules ship
 **active** today, all in `docs/prometheus/yuzu-alerts.yml`. In group `yuzu-fleet-spark-rung1`:
 `YuzuSparkBootFailed` on `_failed` (a per-sweep state gauge,
 latch-free; warning severity, 30m hold) and `YuzuGuardianBaselineUnpersisted` on
@@ -2478,7 +2478,10 @@ latch-free; warning severity, 30m hold) and `YuzuGuardianBaselineUnpersisted` on
 "Guardian baseline-persistence fleet gauges" below). In group `yuzu-fleet-spark-mechanism`:
 `YuzuSparkFileMechanismInert` and `YuzuSparkRegistryMechanismInert`, which compare `_reporting`
 with the `file` and `registry` series of `_mechanisms` (Windows only; warning, 10m hold; meaning
-and limits in [Guaranteed State](guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows)).
+and limits in [Guaranteed State](guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows)),
+and `YuzuSparkRegistryVerifyLaneSaturated`, which reads only the Registry verification lane maximum
+(Windows only; warning, 15m hold; a sample rule that is not calibrated; see
+[Spark Registry verification fleet gauges](#spark-registry-verification-fleet-gauges-7658)).
 
 **Staged-rollout example:** these series only exist for agents that have been
 upgraded to a spark-capable (rung-1+) build. During a phased agent rollout of a
@@ -3683,7 +3686,8 @@ verdict: a key-name read that could not be completed or was never made (no handl
 a held key that was deleted, or an Ancestor-mode probe that returned no result (the probe can expire
 before it reaches a name query). `..._commit_name_missing` counts agents that committed a non-root
 watch which recorded no canonical key name: for such a watch the comparison of the held name against a
-recorded name is unavailable; it moves whether or not the path check is on.
+recorded name is unavailable. The in-process counter moves whether or not the path check is on, but it
+is shipped, and so counted here, only when the check is configured.
 `..._verify_strike_faults` counts agents that had a watch faulted at the strike threshold, which is
 3 strikes in a row (`kRegVerifyUnverifiableFaultStreak`). A strike is an undecided result, except that
 a deleted held key that is the only indecision is excused once per handle (it neither counts nor
@@ -3727,6 +3731,17 @@ per core replica (take the maximum across replicas, not the sum).
 | `yuzu_fleet_agents_spark_registry_verify_reporting{os}` | gauge | Agents **of that OS** with a heartbeat in the last 90 s whose latest heartbeat carried a valid `yuzu.spark_registry_verify_launched` tag (`0` or `1`) and the seven other verification tags: agents with the Registry path check configured (interval above 0) that have committed at least one Registry watch since the agent process started, including agents whose Registry watches have since all been removed. An agent reporting `0` in the marker tag is counted. Not the agents watching now and not the agents being checked. Published every sweep, `0` included, for each `os` with at least one agent heard from in the last 90 s, and absent for an `os` with none |
 | `yuzu_fleet_agents_spark_registry_verify_tag_rejected{os}` | gauge | Agents **of that OS** whose latest heartbeat carried at least one of the eight tags but not a valid complete set, or a value the server refused. Invalid, incomplete or out-of-contract telemetry, not proof of forgery. An agent whose whole tag map was removed in transit (see "Heartbeat tag limit" below) is NOT counted here; it leaves `_reporting`. Zeros in the counts are a clean reading only where this is `0`, and `0` does not show that every expected agent reported. Published every sweep, `0` included, for each `os` seen |
 
+**Replicas.** Every gauge here is computed by one core replica from the agents it has heard from in the
+last 90 s. The supported topology is one replica, and a gateway reaches one replica through its single
+upstream connection by default, so with one replica "sum across replicas" is just the total. With more
+than one replica a count can be added across replicas, but an agent that moves from one replica to
+another is counted by both for up to 90 s, so a sum can over-count briefly; for the lane gauge take the
+maximum across replicas, never the sum. Never alert on a sum of replicas.
+
+**Small cohorts.** In an `os` with a single reporting agent the maximum, or a count of `1`, describes
+that one device's machine-level counters. There is no user, process or key-path attribution in any of
+these tags, and the gauges name no agent.
+
 **Population and aging.** The per-`os` buckets are built from the current sweep only. An `os` with at
 least one agent heard from in the last 90 s publishes both meta gauges (`0` included) whether or not any
 of its agents carries the set; its seven counts exist only while its `_reporting` is above `0`; its
@@ -3769,14 +3784,15 @@ reporting" is not an alert candidate. The counts are for graphs and for a person
 alert reads the lane maximum**, because it is the one continuous live reading in the set:
 
 **`YuzuSparkRegistryVerifyLaneSaturated`** (warning, in `docs/prometheus/yuzu-alerts.yml`). It fires when
-the largest verification-lane occupancy any one Windows agent reported stays at the lane cap (4) for 15
-minutes. Its gap policy is the one the two Spark mechanism alerts beside it use: the last computed
+the largest verification-lane occupancy any one Windows agent reported stays at or above the lane cap (4)
+for 15 minutes. Its gap policy is the one the two Spark mechanism alerts beside it use: the last computed
 fleet maximum is carried across missing evaluations for under 5 minutes, then the hold must be met, and
 a computed value below 4 replaces the carried one at the next one-minute step. It is a **sample rule,
-not calibrated**: 4 is the code's lane cap, and the 5 minute carry and 15 minute hold copy the sibling
-rules' scale and are **not derived from fleet data**. Nothing arms a Registry watch in a release today,
-so it can fire only on a forged heartbeat; before the Registry path check is enabled at scale (R3 PR-B)
-the threshold and the hold must be re-derived from measured fleet data (#9603). Its limits:
+not calibrated**: 4 is the code's lane cap. The 5 minute carry is the sibling rules' scale and the 15
+minute hold is **longer** than their 10 minutes; neither is **derived from fleet data**. Nothing arms a Registry watch in a release today,
+so it can fire only on a forged heartbeat; before the Registry path check is enabled at scale the
+threshold and the hold must be re-derived from measured fleet data (#9603). It is a monitoring signal,
+not control evidence. Its limits:
 
 - It is a fleet **maximum**, agent-reported, and cannot identify one stuck agent: a maximum at the cap
   on every sample can be one agent whose opens are stuck or different agents taking the cap in turn.
@@ -3794,6 +3810,12 @@ search the Windows agent logs for the Registry verification warnings
 recorded for ...`, and the other warning lines listed in `guaranteed-state.md`). The refusal row and the
 lane maximum are the two exported signals for refused launches. A resolved alert is not proof of
 repair.
+
+The one setting that changes lane pressure is `--spark-registry-path-verify-interval` (environment
+`YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL`): raise it, or set it to `0` to switch the Registry path
+check off. It is a startup option, so it takes an agent restart, and it acts per endpoint, so it cannot be
+targeted from the alert (the alert names no agent). For help interpreting a persistent firing, ask the Yuzu
+maintainers through the project's issue tracker.
 
 **When `..._tag_rejected` stays above 0.** The gauge counts agents per `os` and cannot name one; the
 server logs nothing per rejected agent. First compare `..._verify_reporting{os}` with
@@ -3986,7 +4008,7 @@ two rows are new in rung 9c PR-3, and the rows after them were added by #5403, #
 | `yuzu.spark_file_verify_launch_failed` | File verification launches that failed to start a worker thread. Cumulative, saturated, shipped with the set. | Counted as agents above 0. The launch is retried. |
 | `yuzu.spark_file_path_lost_stuck` | Watched directories lost whose cancelled read had not drained after 30 s. Cumulative, saturated, shipped with the set. | Counted as agents above 0. The watch stays faulted until the read drains. |
 | `yuzu.spark_file_verify_starved` | Due periodic File identity checks not launched for three intervals. Cumulative, saturated, shipped with the set. | Counted as agents above 0. |
-| `yuzu.spark_registry_verify_launched` | A **latched witness**, exactly `0` or `1` (#7658): `1` once the agent has launched at least one periodic Registry path check since the process started (chain event checks are not counted). **Presence-gated**: all eight `yuzu.spark_registry_*` verification tags ship together, **including `0`**, only when the Registry path check is configured (interval above 0) AND the Registry mechanism has committed at least one watch since the agent started, and none ship before. This is the **presence tag**: the agent writes it last, and the server counts an agent only if all eight are present and this one is exactly `0` or `1`. | The server counts agents with `1` (`yuzu_fleet_agents_spark_registry_verify_launched{os}`, see "Spark Registry verification fleet gauges"). `0` is not a fault and can last indefinitely on a healthy agent. A diagnostic, not control evidence. |
+| `yuzu.spark_registry_verify_launched` | A **latched witness**, exactly `0` or `1` (#7658): `1` once the agent has launched at least one periodic Registry path check since the process started (chain event checks are not counted). **Presence-gated**: all eight verification tags (the `yuzu.spark_registry_verify_*` tags and `yuzu.spark_registry_commit_name_missing`; four legacy keys, `watch_rejected`, `quarantined`, `slow_op` and `unsupported`, share the `yuzu.spark_registry_` prefix) ship together, **including `0`**, only when the Registry path check is configured (interval above 0) AND the Registry mechanism has committed at least one watch since the agent started, and none ship before. This is the **presence tag**: the agent writes it last, and the server counts an agent only if all eight are present and this one is exactly `0` or `1`. | The server counts agents with `1` (`yuzu_fleet_agents_spark_registry_verify_launched{os}`, see "Spark Registry verification fleet gauges"). `0` is not a fault and can last indefinitely on a healthy agent. A diagnostic, not control evidence. |
 | `yuzu.spark_registry_verify_admission_rejected` | Registry verification launches refused (the lane was at its cap, or a worker thread could not be started), periodic and chain event. Cumulative for the agent process, saturated at 1,000,000,000, shipped with the set above. | Counted as agents above 0. Routine on a loaded agent: above 0 is not a fault and 0 is not required; endpoint incidence only. |
 | `yuzu.spark_registry_verify_lost` | Registry verifications (periodic or chain event) that found a watched key's path lost (path level only: the path now names only an ancestor key; the name-check lost verdict is not exported). Cumulative, saturated, shipped with the set. | Counted as agents above 0. |
 | `yuzu.spark_registry_verify_undecided` | Registry verifications (periodic or chain event) whose probe could not decide. Cumulative, saturated, shipped with the set. | Counted as agents above 0. A watch faults on its third strike in a row, and an undecided result is a strike (exceptions under `verify_strike_faults`). |

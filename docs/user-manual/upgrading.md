@@ -9276,12 +9276,12 @@ Before upgrading any component:
     **absent**: absent means not measured, never clean. A `0` count is reassuring only where `..._verify_reporting` is above `0` and `..._verify_tag_rejected` is `0`;
     do not write `or vector(0)` around a count or the maximum. `os="unknown"` has no match in `yuzu_fleet_agents_by_os`. When the last agent of an `os` ages out, all ten series
     for it disappear at the next sweep. The family is a diagnostic, not evidence that Guardian or the Registry mechanism is enforcing.
-  - **No agent-upgrade effect today.** An agent ships the eight `yuzu.spark_registry_*` tags only when the Registry path check is configured (interval above 0) and its Registry
+  - **No agent-upgrade effect today.** An agent ships the eight verification tags (the `yuzu.spark_registry_verify_*` tags and `yuzu.spark_registry_commit_name_missing`) only when the Registry path check is configured (interval above 0) and its Registry
     mechanism has committed a watch, and no released agent arms a Registry watch, so upgrading agents changes nothing on the wire. The tags carry no user, process or key-path
     identity.
   - **One alert rule ships with them, and it is not calibrated.** `YuzuSparkRegistryVerifyLaneSaturated` (warning, in `docs/prometheus/yuzu-alerts.yml`) reads only the lane maximum and
-    fires when the largest verification-lane occupancy any one Windows agent reports stays at the lane cap (4) for 15 minutes. Its threshold and hold are not derived from fleet data and
-    must be re-derived before the Registry path check is enabled at scale; until then it can fire only on a forged heartbeat. No alert reads a count.
+    fires when the largest verification-lane occupancy any one Windows agent reports stays at or above the lane cap (4) for 15 minutes. Its threshold and hold are not derived from fleet data and
+    must be re-derived before the Registry path check is enabled at scale; until then it can fire only on a forged heartbeat. No alert reads a count. No action is needed on upgrade.
   - **Mixed versions.** An older server ignores the unknown tags and an older agent ships none, so either way the fleet reads as not measured. Upgrading the server first is advisable,
     but not required. Rolling the server back only removes the ten families. With several core replicas the gauges are per replica; sum the counts in a query, never in an alert, and
     take the maximum, not the sum, of the lane gauge.

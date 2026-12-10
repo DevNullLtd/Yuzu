@@ -51,7 +51,8 @@ namespace yuzu::agent {
 // The set is closed, value domains included: row 0 is only "0" or "1" (a latched witness that
 // periodic identity checks have launched, never a per-beat counter), rows 1 to 5 are counts
 // saturated at kSparkVerifyWireCeiling. None collides with the composed legacy keys
-// `yuzu.spark_<type>_{watch_rejected,quarantined,slow_op}` written by the loop below.
+// `yuzu.spark_<type>_{watch_rejected,quarantined,slow_op}` written by the loop below, or with
+// `yuzu.spark_<type>_unsupported` written by guardian_unsupported_heartbeat.hpp.
 inline constexpr char kSparkFileVerifyLaunchedTag[] = "yuzu.spark_file_verify_launched"; // row 0
 inline constexpr char kSparkFileVerifyUnverifiableTag[] = "yuzu.spark_file_verify_unverifiable";
 inline constexpr char kSparkFileVerifyRefusedTag[] = "yuzu.spark_file_verify_refused";
@@ -97,7 +98,10 @@ void emit_spark_file_verify_tags(TagMap& tags, const std::optional<SparkFileVeri
 // sent as a plain decimal and NOT saturated (the server keeps its fleet maximum and rejects, never
 // clamps, a value above its ceiling). Row 0 is only "0" or "1" (a latched witness that periodic
 // path checks have launched, never a per-beat counter). None collides with the composed legacy
-// keys `yuzu.spark_<type>_{watch_rejected,quarantined,slow_op}` written by the loop below.
+// keys `yuzu.spark_<type>_{watch_rejected,quarantined,slow_op}` written by the loop below, or with
+// `yuzu.spark_<type>_unsupported` written by guardian_unsupported_heartbeat.hpp. Note that the
+// four legacy Registry keys share the `yuzu.spark_registry_` prefix with these eight tags, so a
+// prefix match is not a way to select the verification set.
 inline constexpr char kSparkRegistryVerifyLaunchedTag[] =
     "yuzu.spark_registry_verify_launched"; // row 0
 inline constexpr char kSparkRegistryVerifyAdmissionRejectedTag[] =

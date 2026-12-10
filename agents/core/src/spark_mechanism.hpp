@@ -199,7 +199,10 @@ struct SparkRegistryVerifyStats {
     std::uint64_t verify_name_undecided_total{0};
     /// Commits of a non-root watch that recorded no canonical name.
     std::uint64_t commit_name_missing_total{0};
-    /// Threshold-triggered strike faults (the third consecutive undecided result).
+    /// Threshold-triggered strike faults: the third consecutive undecided result, or the third
+    /// decided chain event strike on a non-root watch with no recorded name (the unnamed-watch
+    /// ladder also reaches kRegVerifyUnverifiableFaultStreak, and decided results between those
+    /// strikes do not reset it).
     std::uint64_t verify_strike_faults_total{0};
     /// Workers parked or running on the verification lane now. A gauge, normally 0 to the lane cap.
     std::uint64_t verify_workers_active{0};
@@ -213,7 +216,7 @@ static_assert(sizeof(SparkRegistryVerifyStats) == 8 * sizeof(std::uint64_t),
 /// SparkEngineStats' mech_* fields by SparkEngine::stats() and surfaced the
 /// same way (agent heartbeat status_tags — no /metrics endpoint). Every field
 /// defaults to 0, so a mechanism with nothing to report (the cross-platform
-/// test fake, spark_service today) needs no code — only
+/// test fake, spark_service today) needs no code; only
 /// spark_file.cpp's teardown-quarantine machinery and its `file_verify` values, and
 /// spark_registry's `registry_verify` values (#7658), have anything to say yet.
 ///
@@ -1411,7 +1414,8 @@ struct RegistryMechanismDebugCounters {
     /// "exactly this many results were judged" proves it per watch (a Faulted or Recovered event, a
     /// committed name, a `warns_claimed_*` edge) and not from a mechanism-wide count.
     /// Threshold-triggered fault transitions: a watch whose third consecutive undecided
-    /// verification result was turned into a fault. Counted when the transition is decided, so a
+    /// verification result, or whose third unnamed-watch chain event strike (decided results
+    /// between those strikes do not reset it), was turned into a fault. Counted when the transition is decided, so a
     /// fault whose dispatch later fails is still counted (see `fault_failed`). Also surfaced
     /// (#7658).
     std::uint64_t verify_strike_faults{0};

@@ -10,7 +10,13 @@
 /// upward server -> agent include edge, so only the TEST target carries the agent include path.
 ///
 /// CLOSED SET: never add, remove, reorder or re-mean a row, value domains included. The wire row
-/// order is the `SparkRegistryVerifyStats` field order.
+/// order is the `SparkRegistryVerifyStats` field order. ROLLOUT ORDER if a ninth key is ever added
+/// anyway: a server that reads nine keys sees an old agent's eight as a PARTIAL set (some tag
+/// present, the set not complete), counts it in `_tag_rejected` and in no count, so the agents
+/// must be rolled first (a server older than the agents ignores the unknown key). The eight
+/// verification tags share the `yuzu.spark_registry_` prefix with four legacy keys
+/// (`watch_rejected`, `quarantined`, `slow_op`, `unsupported`), so select them by name, never by
+/// prefix.
 ///
 /// WHAT THE ROWS ARE. Row 0 (`yuzu.spark_registry_verify_launched`) is the presence row and a
 /// latched 0/1 witness: it is "1" once the agent has launched at least one PERIODIC path check
@@ -182,7 +188,8 @@ inline constexpr const char* kSparkRegistryVerifyReportingGauge =
 inline constexpr const char* kSparkRegistryVerifyReportingHelp =
     "Agents of that os with a heartbeat in the last 90 s whose latest heartbeat carried a "
     "valid yuzu.spark_registry_verify_launched tag (0 or 1) AND the seven other "
-    "yuzu.spark_registry_* verification tags. These are agents with the Registry path check "
+    "verification tags (the other yuzu.spark_registry_verify_* tags and "
+    "yuzu.spark_registry_commit_name_missing). These are agents with the Registry path check "
     "configured (interval above 0) that have committed at least one Registry watch since the "
     "agent process started, including agents whose Registry watches have since all been "
     "removed. An agent reporting 0 in the presence row is counted here. Not the agents "

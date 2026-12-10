@@ -1725,7 +1725,8 @@ public:
     ///
     /// `path_verify` seeds the periodic path verification interval (zero = OFF, the
     /// default every factory passes unless the operator opted in). Stored in the body,
-    /// not the initializer list: path_verify_ms_ is declared last among the members.
+    /// not the initializer list: path_verify_ms_ is declared after the lanes (registry_engaged_
+    /// and chain_enabled_ follow it), so it is not among the initialisers.
     WindowsRegistryMechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
                              std::chrono::milliseconds path_verify)
         : probe_lane_(f3_counter, kProbeLaneCap),
@@ -3064,7 +3065,8 @@ private:
         // #7658: a watch has now COMMITTED (the one commit chokepoint: watch(), the sweeper's
         // retry and the sweeper's re-arm all reach it), so stats().registry_verify engages once
         // the path check is also configured. Under mu_, one relaxed atomic store: no OS call, no
-        // emit(), no fault(), no allocation (it runs on watch()'s caller thread). A fresh
+        // emit(), no fault(), no allocation. commit_locked runs on whichever thread holds mu_:
+        // watch()'s caller, or the sweeper thread for its retry and its re-arm. A fresh
         // establishment that failed returned above and never reaches this line. Never reset: not
         // by the last unwatch(), not by stop() (which is sticky).
         registry_engaged_.store(true, std::memory_order_relaxed);
