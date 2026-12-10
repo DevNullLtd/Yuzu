@@ -295,9 +295,10 @@ status|topology|unsupported|linux:planned
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/disk_actions/src/disk_actions_legs.hpp` · `agents/plugins/disk_actions/src/disk_actions_linux.cpp` · `agents/plugins/disk_actions/src/disk_actions_macos.cpp` · `agents/plugins/disk_actions/src/disk_actions_parsers.hpp` · `agents/plugins/disk_actions/src/disk_actions_partitions.hpp` · `agents/plugins/disk_actions/src/disk_actions_plugin.cpp` · `agents/plugins/disk_actions/src/disk_actions_win.cpp`
+- Plugin: `agents/plugins/disk_actions/src/disk_actions_legs.hpp` · `agents/plugins/disk_actions/src/disk_actions_linux.cpp` · `agents/plugins/disk_actions/src/disk_actions_macos.cpp` · `agents/plugins/disk_actions/src/disk_actions_parsers.hpp` · `agents/plugins/disk_actions/src/disk_actions_partitions.hpp` · `agents/plugins/disk_actions/src/disk_actions_plugin.cpp` · `agents/plugins/disk_actions/src/disk_actions_volumes_win.hpp` · `agents/plugins/disk_actions/src/disk_actions_win.cpp`
 - Definitions: `content/definitions/disk_actions.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_disk_actions.hpp`
-- Tests: `tests/test_disk_actions_definition.py` · `tests/unit/test_disk_actions_local_dispatcher.cpp` · `tests/unit/test_disk_actions_partitions.cpp`
+- Tests: `tests/test_disk_actions_definition.py` · `tests/unit/test_disk_actions_local_dispatcher.cpp` · `tests/unit/test_disk_actions_partitions.cpp` · `tests/unit/test_disk_actions_volumes_win.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
+- Changelog: `changelog.d/2026-12-09-disk_actions-windows-volumes-daily-record.changed.md`
 <!-- END GENERATED -->
