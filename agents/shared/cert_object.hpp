@@ -15,7 +15,8 @@
  * `scan_pem_relatives` is the same framing for the four labels of the relatives of the certificate (X509 CRL,
  * CERTIFICATE REQUEST, NEW CERTIFICATE REQUEST, ATTRIBUTE CERTIFICATE, named by `relative_pem_kind`): it frames
  * those blocks and counts every other label, certificate labels included, in `other_blocks`; `scan_pem` itself
- * frames no label but its three.
+ * frames no label but its three. A throw that ends a scan zeroes every decoded body the scan holds; a scan that
+ * returns hands its bodies to the caller, which wipes them when it is done.
  *
  * IDENTITY. `object_id` is the SHA-256 of an object's exact bytes, 64 lowercase hex digits. The identity
  * of one place an object sits is `occ_id`: the first 16 bytes of SHA-256 over the object id and the fields
@@ -34,6 +35,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <span>
 #include <string>
@@ -193,6 +195,22 @@ struct WipeTextOnExit {
     }
 };
 
+/// Zeroes the decoded body of every block of a scan when a throw ends the scan that fills it (a certification request's
+/// body can hold a challenge password). A scan that returns hands its bodies to the caller, which wipes them when it is
+/// done: the destructor then does nothing.
+struct WipePemBodiesOnThrow {
+    PemScan& scan;
+    int in_flight{std::uncaught_exceptions()};
+    ~WipePemBodiesOnThrow() {
+        if (std::uncaught_exceptions() == in_flight)
+            return;
+        for (PemBlock& block : scan.blocks)
+            if (block.der) {
+                const WipeTextOnExit wipe_body{*block.der};
+            }
+    }
+};
+
 inline constexpr std::string_view kPemBegin = "-----BEGIN ";
 inline constexpr std::string_view kPemEnd = "-----END ";
 inline constexpr std::string_view kPemDashes = "-----";
@@ -212,10 +230,11 @@ inline constexpr std::size_t kMaxPemLabel = 64;
     return std::string_view::npos;
 }
 
-/// The framing of `scan_pem`, for the labels `accept` names: every other label is counted in `other_blocks`.
+/// The framing of `scan_pem`, for the labels `accept` names, into `scan`: every other label is counted in `other_blocks`.
+/// A block is framed in place, so a decoded body is only ever held by `scan`, which the guard covers.
 template <class Accept>
-[[nodiscard]] PemScan scan_pem_labelled(std::string_view text, Accept accept) {
-    PemScan scan;
+void scan_pem_labelled_into(PemScan& scan, std::string_view text, Accept accept) {
+    const WipePemBodiesOnThrow wipe_bodies{scan}; // the decoded bodies: a throw from anything below
     std::size_t at = detail::next_begin(text, 0);
     while (at != std::string_view::npos) {
         const std::size_t after_begin = at + detail::kPemBegin.size();
@@ -232,7 +251,7 @@ template <class Accept>
             at = next;
             continue;
         }
-        PemBlock block;
+        PemBlock& block = scan.blocks.emplace_back();
         block.label = std::string(label);
         block.offset = at;
         const std::size_t body_start = dashes + detail::kPemDashes.size();
@@ -240,7 +259,6 @@ template <class Accept>
         const std::size_t end = text.substr(0, limit).find(end_marker, body_start);
         if (end == std::string_view::npos) {
             block.length = limit - at; // malformed: no END before the next BEGIN
-            scan.blocks.push_back(std::move(block));
             at = next;
             continue;
         }
@@ -255,9 +273,15 @@ template <class Accept>
         }
         if (auto decoded = base64_decode(stripped); decoded && !decoded->empty())
             block.der = std::move(*decoded);
-        scan.blocks.push_back(std::move(block));
         at = detail::next_begin(text, end + end_marker.size());
     }
+}
+
+/// The framing of `scan_pem`, for the labels `accept` names: every other label is counted in `other_blocks`.
+template <class Accept>
+[[nodiscard]] PemScan scan_pem_labelled(std::string_view text, Accept accept) {
+    PemScan scan;
+    scan_pem_labelled_into(scan, text, accept);
     return scan;
 }
 

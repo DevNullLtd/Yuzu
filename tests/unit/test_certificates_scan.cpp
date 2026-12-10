@@ -4217,6 +4217,27 @@ TEST_CASE("scan relatives: the decoded body of a PEM relative block is zero at i
     CHECK(all_zero(*thrown.blocks[0].der));
 }
 
+TEST_CASE("scan relatives: a throw inside the scan zeroes the decoded request body at its original length, with no caller guard",
+          "[certificates_scan][relatives][wipe]") {
+    const std::string csr = str_of(rq::from_hex(rq::kRealCsrHex));
+    REQUIRE(csr.find(rq::kChallengeSentinel) != std::string::npos); // the body holds the challenge password in clear
+    const std::string text = pem_labelled("CERTIFICATE REQUEST", csr) + pem_labelled("X509 CRL", str_of(rv::from_hex(rv::kCrlHex)));
+    sc::PemScan scan;
+    int calls = 0;
+    // the relative-label rule of scan_pem_relatives, throwing on the second block: the request is decoded and held by the scan
+    CHECK_THROWS_AS(sc::detail::scan_pem_labelled_into(scan, text,
+                                                       [&](std::string_view label) {
+                                                           if (++calls == 2)
+                                                               throw std::bad_alloc();
+                                                           return sc::relative_pem_kind(label).has_value();
+                                                       }),
+                    std::bad_alloc);
+    REQUIRE(scan.blocks.size() == 1);
+    REQUIRE(scan.blocks[0].der.has_value());
+    CHECK(scan.blocks[0].der->size() == csr.size()); // zeroed in place, never released
+    CHECK(std::ranges::all_of(*scan.blocks[0].der, [](char c) { return c == '\0'; }));
+}
+
 TEST_CASE("scan relatives: a PEM file with a certificate, a CRL block and a request block gives three objects of three kinds; another label is only counted",
           "[certificates_scan][relatives][pem]") {
     const std::string leaf = raw_of(corpus::kRsaLeafHex);

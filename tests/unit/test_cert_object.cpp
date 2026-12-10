@@ -16,6 +16,8 @@
  *    decoding a body of another label, fails the relatives case; scan_pem framing anything but its three certificate
  *    labels fails the same case's control (and the mixed key and certificate case).
  *  - the base64 text of a PEM body: dropping the zeroing in WipeTextOnExit fails the guard case.
+ *  - the decoded PEM bodies of a scan a throw ends: dropping the guard line of scan_pem_labelled_into, or framing a
+ *    block in a local that is pushed after its body is decoded, fails the throw case (a body stays readable).
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -26,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -393,4 +396,43 @@ TEST_CASE("cert_object: the guard of a PEM body's base64 text zeroes it in place
         CHECK(text->size() == filled.size()); // zeroed in place, never released
         CHECK(all_zero(*text));
     }
+}
+
+TEST_CASE("cert_object: a throw that ends a PEM scan zeroes every body the scan has decoded, at its original length",
+          "[cert_object][wipe]") {
+    const std::array<std::string, 3> bodies = {std::string(40, 'P'), std::string(90, 'Q'), std::string(200, 'R')};
+    const std::string text = pem("X509 CRL", bodies[0]) + pem("CERTIFICATE REQUEST", bodies[1]) + pem("ATTRIBUTE CERTIFICATE", bodies[2]);
+    const auto all_zero = [](const std::string& s) {
+        return std::ranges::all_of(s, [](char c) { return c == '\0'; });
+    };
+    // the third argument of the scan throws on its Nth label: the blocks before it are decoded and sit in the scan
+    const auto scan_throwing_at = [&](int throw_at, cert::PemScan& scan) {
+        int calls = 0;
+        try {
+            cert::detail::scan_pem_labelled_into(scan, text, [&](std::string_view) {
+                if (++calls == throw_at)
+                    throw std::bad_alloc();
+                return true;
+            });
+        } catch (const std::bad_alloc&) {
+            return true;
+        }
+        return false;
+    };
+    for (int throw_at = 1; throw_at <= 3; ++throw_at) {
+        cert::PemScan scan;
+        REQUIRE(scan_throwing_at(throw_at, scan));
+        REQUIRE(scan.blocks.size() == static_cast<std::size_t>(throw_at - 1));
+        for (std::size_t i = 0; i < scan.blocks.size(); ++i) {
+            REQUIRE(scan.blocks[i].der.has_value());
+            CHECK(scan.blocks[i].der->size() == bodies[i].size()); // zeroed in place, never released
+            CHECK(all_zero(*scan.blocks[i].der));
+        }
+    }
+    // the control: a scan that returns hands its bodies to the caller, untouched
+    cert::PemScan kept;
+    REQUIRE_FALSE(scan_throwing_at(4, kept));
+    REQUIRE(kept.blocks.size() == bodies.size());
+    for (std::size_t i = 0; i < bodies.size(); ++i)
+        CHECK(kept.blocks[i].der == bodies[i]);
 }
