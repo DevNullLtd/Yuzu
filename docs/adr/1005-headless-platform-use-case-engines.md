@@ -2760,52 +2760,6 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        owed"). Wire reference: `docs/user-manual/rest-api.md`; audit rows:
        `docs/user-manual/audit-log.md`.
      - Recorded by the change author; ADR-owner acceptance pending.
-   - **2026-12-09 - the Guardian Baseline list and detail reads are served on
-     REST and MCP, and the rows `get.fragments-guardian-baselines` and
-     `get.fragments-guardian-baseline-param-page` flip to twinned.** The two rows
-     move from `planned:#3266` to `twinned` (REST twins `GET
-     /api/v1/guaranteed-state/baselines` and `GET
-     /api/v1/guaranteed-state/baselines/{baseline_id}`, MCP twins
-     `list_guardian_baselines` and `get_guardian_baseline`). They were not the
-     generic `planned:#2146` placeholder, so `BASELINE_UNTWINNED` goes 197 to 195
-     and `BASELINE_GENERIC_PLANNED` stays 66. The mutating Baseline fragment
-     (`post.fragments-guardian-baselines`) is not part of this change and keeps
-     its row.
-     - **Gate.** Both reads need a global `GuaranteedState:Read` grant. A
-       management-group-confined grant and a service-scoped token are refused:
-       a Baseline is fleet-wide configuration and its detail tallies every
-       device's verdicts. The MCP tools carry no `ServiceScopeClass`, so they
-       stay `denied` for a service-scoped token, and `kServiceScopeGlobalSafe`
-       does not change.
-     - **Audit.** Opening one Baseline's detail is audited as
-       `guaranteed_state.baseline.view` before any not-found answer, fail-closed
-       on REST (`503` with `Sec-Audit-Failed: true`) and set-and-proceed on MCP
-       (`audit_persisted:false`). The list is not audited (on MCP it writes only the
-       generic `mcp.list_guardian_baselines` row). Permitted reads of the
-       dashboard Baseline fragments are not audited today (a pre-existing
-       posture, not an owner ruling); the page's recent-events list shows a
-       12-character `agent_id` prefix, and a service-scoped denial on those
-       fragments is audited as `guaranteed_state.fragment.access_denied`. A
-       degraded-store read (`503`) and a malformed id write no
-       `guaranteed_state.baseline.view` row; on MCP every read that reaches the
-       store and resolves is audited. A service-scoped denial writes
-       `guaranteed_state.baseline.read` on REST only; on MCP the refusal is the
-       generic `mcp.<tool>` row with result `denied`.
-     - **The census is raw.** The detail reports each member's stored per-device
-       verdicts as they are (`census_basis` is `raw`) with no offline folding and
-       no not-implemented accounting, so it can differ from the dashboard
-       percentage, and it is a per-Guard census across every device that has
-       reported (not limited to the Baseline's assigned groups) over the LIVE
-       members (`census_member_set` is `live`); the three dashboard renderers
-       share one model and one drift rule but keep their own percentage rule.
-     - **`snapshot_state`.** `ok` is a deployed Baseline with a readable array
-       of strings, `none` a Baseline that is not deployed, and `unreadable` a
-       deployed one whose stored snapshot is empty, not JSON, not an array, or
-       has a non-string element; it reports `drifted: true` on the API and on
-       every dashboard surface. Wire reference: `docs/user-manual/rest-api.md`,
-       `docs/user-manual/mcp.md`, `docs/user-manual/guaranteed-state.md`; audit
-       rows: `docs/user-manual/audit-log.md`.
-     - Recorded by the change author; ADR-owner acceptance pending.
 
 ## Interim rules (until the named follow-ups ship)
 
