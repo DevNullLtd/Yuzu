@@ -900,6 +900,56 @@ TEST_CASE("carried ranged: the objects of every signature region together are at
     }
 }
 
+TEST_CASE("carried ranged: one image's reads share a running budget of 16 MiB and 4,096 calls",
+          "[certificates_carried][ranged]") {
+    cd::FileLeg leg; // answers every range in full, so only the reader's own running budget can end a read
+    leg.read_chunk = [](const std::string&, std::uint64_t, std::size_t n) {
+        cd::rd::Chunk c;
+        c.status = cd::rd::ReadStatus::ok;
+        c.bytes.assign(n, 'x');
+        return c;
+    };
+    leg.now = [] { return std::chrono::steady_clock::time_point{}; };
+    const std::string path = "/r/app.exe";
+    const cd::rd::FileStamp stamp{};
+    const auto deadline = std::chrono::steady_clock::time_point::max();
+    std::string out;
+    SECTION("bytes: reads that add up to 16 MiB are served and the next byte is partial walk_budget") {
+        cd::detail::RangeReader r(leg, path, stamp, deadline);
+        CHECK(r.read_into(0, cd::kFileWindowBytes / 2, out));
+        CHECK(r.read_into(0, cd::kFileWindowBytes / 2, out));
+        CHECK(r.stop() == cd::detail::RangeStop::none);
+        std::string refused;
+        CHECK_FALSE(r.read_into(0, 1, refused));
+        CHECK(r.stop() == cd::detail::RangeStop::budget);
+        CHECK(refused.empty());
+        const cd::SourceStatus gap = cd::detail::range_gap(r);
+        CHECK(gap.state == "partial");
+        CHECK(gap.reason == "walk_budget");
+    }
+    SECTION("bytes: one read past what is left is refused whole, whatever came before") {
+        cd::detail::RangeReader r(leg, path, stamp, deadline);
+        CHECK(r.read_into(0, 10, out));
+        CHECK_FALSE(r.read_into(0, cd::kFileWindowBytes - 9, out));
+        CHECK(r.stop() == cd::detail::RangeStop::budget);
+    }
+    SECTION("calls: 4,096 reads are served and the 4,097th is partial walk_budget") {
+        cd::detail::RangeReader r(leg, path, stamp, deadline);
+        for (std::size_t i = 0; i < 4096; ++i)
+            REQUIRE(r.read_into(i, 1, out));
+        CHECK(r.stop() == cd::detail::RangeStop::none);
+        CHECK_FALSE(r.read_into(4096, 1, out));
+        CHECK(r.stop() == cd::detail::RangeStop::budget);
+        CHECK(cd::detail::range_gap(r).reason == "walk_budget");
+    }
+    SECTION("once a read ended short every later read answers nothing") {
+        cd::detail::RangeReader r(leg, path, stamp, deadline);
+        CHECK_FALSE(r.read_into(0, cd::kFileWindowBytes + 1, out));
+        CHECK_FALSE(r.read_into(0, 1, out));
+        CHECK(r.stop() == cd::detail::RangeStop::budget);
+    }
+}
+
 TEST_CASE("carried ranged: a signature blob over the cap is partial over_object_bound and is never read",
           "[certificates_carried][ranged]") {
     const Image img = build_pe(Bytes(sc::kMaxObjectBytes + 1024, 's'), 0);
