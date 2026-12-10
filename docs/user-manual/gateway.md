@@ -1822,7 +1822,7 @@ it; the gateway then refuses the call itself (`too_many_streams`), and on the
 stream-status lane, which does not retry, that counts against the circuit breaker.
 At the shipped sizes (48 register and 8 inventory permits plus the 61 reserved
 streams: 117) this stays below the C++ server's default limit of 128 per connection,
-so it can only bite against a lowered server limit or a larger pool. Several endpoints
+so it can only bite against a lowered server limit or raised permit settings. Several endpoints
 are the shape ADR-2002 section 7g designs for, but a second server replica is not
 supported (see "Several core replicas" under [What happens when the server restarts](#what-happens-when-the-server-restarts)),
 so a deployment runs one server replica and keeps `pool_size` 1 and one endpoint. A second, smaller window exists even with one
@@ -4685,9 +4685,12 @@ What the server now does on any replica (ADR-2002 section 7g, Update 2026-12-02,
 awaiting the project lead's ratification): a `ProxyRegister` replay of a session the
 replica already holds as live is a no-op that keeps placement, and a
 `BatchHeartbeat` lists a session that the replica holds but cannot deliver to, so the
-gateway replays it. The gateway starts a full replay only on the response's
+gateway replays it. The gateway's verdict trigger for a full replay is the response's
 `directory_unknown_session_count` (the route directory does not know the session), not
-on the number of ids listed, because a replica that merely lacks a local entry lists a
+the number of ids listed; a count above zero is necessary but not sufficient (the
+listing must be truncated or the count must reach half the batch and a floor, and a
+cooldown applies), and the gateway has two other triggers, loss of its held
+notifications and a manual one. The count is used because a replica that merely lacks a local entry lists a
 session the directory knows (#9214).
 
 What is still open with several upstream servers (a channel with several endpoints, or
@@ -4711,8 +4714,11 @@ What is still open with several upstream servers (a channel with several endpoin
   plausibly grows with fleet size.
 - The no-op skips the device-token revoke sweep, the root-group add, the agent-online
   publish and the client-leaf signer, because the identity did not change (#9199, #5685).
-- The gateway has ONE circuit breaker. With several upstream servers, a hung or
-  failing server can open it and stop the gateway using the healthy one. Per-endpoint
+- The gateway has ONE circuit breaker, counting consecutive failed calls over all of
+  the channel's connections. With several upstream servers, failures on one server
+  can open it and stop the gateway using the healthy one (successes from the healthy
+  one reset the count, so how likely this is depends on the failure rate and the
+  call timeouts). Per-endpoint
   breakers and failover are tracked in #5648 and are not built.
 
 The durable cross-replica session lookup (WS-5, #4246 item 3, ADR-2002 section 7f)

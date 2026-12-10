@@ -910,8 +910,8 @@ warn_multi_connection(Channels) ->
                     "shape ADR-2002 7g designs for, but a second server replica is not "
                     "supported. Behind a layer-4 VIP or with several endpoints, one gateway's "
                     "calls reach different replicas, so the registration reconcile converges "
-                    "only probabilistically, and the gateway has one circuit breaker, so one "
-                    "hung server can open it for all. Keep one connection per gateway "
+                    "only probabilistically, and the gateway has one circuit breaker, so failures "
+                    "on one server can open it for all. Keep one connection per gateway "
                     "(docs/user-manual/gateway.md 'Several core replicas').",
                     [N, Size * length(Es), Size, length(Es)])
      || #{name := N, pool_size := Size, endpoints := Es} <- Channels, Size * length(Es) > 1],

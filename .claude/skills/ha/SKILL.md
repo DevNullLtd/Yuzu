@@ -67,7 +67,7 @@ three-model adversarial review's strongest, unanimous finding:
 > is done: its failover items for a deployment with more than one gateway node
 > (including slice 13.7, the server's management plane still reaching the fleet when the
 > addressed gateway node dies, #7062), and its rollout item for any fleet that still connects
-> directly, AND #5649 (the registration reconcile on two server replicas; its WS-9 scenario exists since 2026-12-08 but the run count, settle time and window are the script's unratified lab default, awaiting the project lead) and #5648 (a per-endpoint
+> directly, AND #5649 (the registration reconcile on two server replicas; its WS-9 scenario exists since 2026-12-08; see the matrix stamp of 2026-12-10) and #5648 (a per-endpoint
 > circuit breaker; not built) are done, as item (2) of the 2026-11-04 decision in the matrix defines it.** (The WS-11 and WS-13 clauses were added 2026-10-13, the WS-13 wording
 > was changed 2026-11-02, and the scope was settled 2026-11-04 (#6920, the project lead):
 > agent failover answers losing a GATEWAY node, not a server replica; #5648 and #5649 are
