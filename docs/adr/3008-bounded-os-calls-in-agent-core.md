@@ -230,6 +230,8 @@ Measurement for `read_file_content_chunk` on Linux (2026-12-03, the kingsley WSL
 
 A cold file, and a network or spinning disk, are not covered by these figures; D6 needs the deadline at least four times the worst healthy read on a real host, so a host that measures a chunk over 1,250 ms raises the constant.
 
+Measurement for `read_volumes` (2026-12-10, one Windows 11 host, an elevated administrator token, MSVC debug build, idle, three fixed volumes, one with a drive letter, none removable, none on a network and none unreadable; a throwaway test case in a scratch tree, not committed): ten consecutive calls each answered Completed with all three volumes. The calls took 0.274 ms at the fastest, 0.286 ms at the median and 0.834 ms at the slowest, the slowest being the first (cold) call. `kVolumesDeadline` is 15,000 ms, about 17,985 times the slowest, so D6's four-times rule holds with a wide margin. The three `volume` rows of the device record were 96, 91 and 92 bytes against the server's 144-byte row budget. The figures cover a healthy host with three volumes only: a host with many volumes, a removable or network volume, a slow disk, a non-administrator service account (where a volume open can be refused) and a wedged device are not measured, and a host whose healthy walk exceeds 3,750 ms raises the constant.
+
 ### D7. Not covered; stays in #3925
 
 - File reads on dead network mounts (including a `read_file_content_chunk` of a path on a mount nothing
