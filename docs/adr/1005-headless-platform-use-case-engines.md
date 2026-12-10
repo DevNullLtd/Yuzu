@@ -2766,8 +2766,11 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      is owed, tracked by #10065, and recorded as an exception.** The route
      serves a page of the stored match rows of a job and the verdict of each
      device. It is the one reader of those rows, and it is audited: a served
-     page writes one `response.forensics.read` row, and a refusal writes one
-     `file_search_job.results` row. The exception and its revisit date were
+     page writes one `response.forensics.read` row, and a refusal for a missing
+     Forensics grant, a caller who is neither the creator nor an administrator,
+     a check that could not be answered, a service-scoped token, an engine
+     principal or a changed principal writes a `file_search_job.results` row
+     (`docs/user-manual/audit-log.md`). The exception and its revisit date were
      ruled for this change on 2026-12-10, and this entry records that ruling.
      - **A dated exception.** The v1-keyed row
        `get.api-v1-file-search-jobs-param-results` in
