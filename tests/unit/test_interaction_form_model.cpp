@@ -7,11 +7,16 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "interaction_form_model.hpp"
+#include "interaction_form_run.hpp"
+#include "test_helpers.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <future>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace yuzu::interaction;
@@ -120,6 +125,38 @@ TEST_CASE("validate_form names the limit it refuses on", "[interaction][form]") 
                       s += "\xF0\x9F\x98\x80";
                   return s;
               }())).has_value());
+    }
+    SECTION("a title, a message and the prompts are bounded in UTF-16 units") {
+        auto message = message_of(FormButtons::ok);
+        message.title.assign(256, 'x');
+        message.body.assign(4096, 'x');
+        CHECK_FALSE(validate_form(message).has_value());
+        message.title.assign(257, 'x');
+        CHECK(validate_form(message) == "status|error|title is too long (limit 256)");
+        message.title.assign(256, 'x');
+        message.body.assign(4097, 'x');
+        CHECK(validate_form(message) == "status|error|message is too long (limit 4096)");
+
+        auto input = input_of("");
+        input.body.assign(4096, 'x');
+        CHECK_FALSE(validate_form(input).has_value());
+        input.body.assign(4097, 'x');
+        CHECK(validate_form(input) == "status|error|prompt is too long (limit 4096)");
+
+        auto survey = survey_of(2);
+        survey.questions[1].prompt.assign(4096, 'x');
+        CHECK_FALSE(validate_form(survey).has_value());
+        survey.questions[1].prompt.assign(4097, 'x');
+        CHECK(validate_form(survey) == "status|error|a question prompt is too long (limit 4096)");
+
+        // A four-byte character is two units: 128 of them fill a 256-unit title, 129 do not.
+        auto wide = message_of(FormButtons::ok);
+        wide.title.clear();
+        for (int i = 0; i < 128; ++i)
+            wide.title += "\xF0\x9F\x98\x80";
+        CHECK_FALSE(validate_form(wide).has_value());
+        wide.title += "\xF0\x9F\x98\x80";
+        CHECK(validate_form(wide) == "status|error|title is too long (limit 256)");
     }
     SECTION("a choice question with no choices is drawn as text") {
         FormQuestion q{"Pick", QuestionType::choice, {}};
@@ -448,4 +485,124 @@ TEST_CASE("form_wait: the fixed time, or what the call has left less the margin"
     // A form that is not shown ends as a timeout, with its status row.
     const auto out = call_outcome(survey_of(1), answered(FormEnd::timed_out));
     CHECK(out.rows == std::vector<std::string>{"status|unavailable|dialog timed out"});
+}
+
+// ── FormRun: the settle-once state of a form drawn on another thread ─────────
+
+namespace {
+/// A bound no passing test reaches: a wait that runs to it has failed.
+std::chrono::steady_clock::time_point test_bound() { return std::chrono::steady_clock::now() + 30s; }
+/// A deadline a wait that nothing releases runs to: the deadline is the answer under test.
+std::chrono::steady_clock::time_point soon() { return std::chrono::steady_clock::now() + 20ms; }
+} // namespace
+
+TEST_CASE("FormRun: the first settle wins and a later one changes nothing", "[interaction][form_run]") {
+    FormRun run;
+    const auto first = run.settle(answered(FormEnd::submitted, {"a"}, FormButton::ok));
+    CHECK(first.end == FormEnd::submitted);
+    // A later button, cancel or timeout settle answers what the run ended with, not what it was given.
+    for (const auto end : {FormEnd::dismissed, FormEnd::cancelled, FormEnd::timed_out}) {
+        const auto later = run.settle(answered(end));
+        CHECK(later.end == FormEnd::submitted);
+        CHECK(later.answers == std::vector<std::string>{"a"});
+    }
+    const auto seen = run.wait_settled(soon());
+    REQUIRE(seen.has_value());
+    CHECK(seen->end == FormEnd::submitted);
+    CHECK(seen->button == FormButton::ok);
+}
+
+TEST_CASE("FormRun: may_create is false once settled, so a late create block makes no panel",
+          "[interaction][form_run]") {
+    FormRun run;
+    CHECK(run.may_create());
+    (void)run.settle(answered(FormEnd::timed_out));
+    CHECK_FALSE(run.may_create());
+    (void)run.settle(answered(FormEnd::submitted)); // nothing un-settles it
+    CHECK_FALSE(run.may_create());
+}
+
+TEST_CASE("cut_to_utf16_units cuts on a character boundary and never keeps half a supplementary character",
+          "[interaction][form_model]") {
+    SECTION("text within the limit is returned whole") {
+        CHECK(cut_to_utf16_units("hello", 5) == "hello");
+        CHECK(cut_to_utf16_units("hello", 99) == "hello");
+        CHECK(cut_to_utf16_units("", 0).empty());
+    }
+    SECTION("ascii is cut at the unit count") {
+        CHECK(cut_to_utf16_units("hello", 3) == "hel");
+        CHECK(cut_to_utf16_units("hello", 0).empty());
+    }
+    SECTION("a character of the basic plane is one unit however many bytes it takes") {
+        const std::string text = "a\xC3\xA9\xE2\x82\xAC" "b"; // a, e-acute (2 bytes), euro (3 bytes), b
+        CHECK(cut_to_utf16_units(text, 3) == "a\xC3\xA9\xE2\x82\xAC");
+        CHECK(cut_to_utf16_units(text, 2) == "a\xC3\xA9");
+    }
+    SECTION("a supplementary character is two units and goes whole when one unit is left") {
+        const std::string text = "ab\xF0\x9F\x98\x80" "c"; // a, b, a grinning face (4 bytes, 2 units), c
+        CHECK(cut_to_utf16_units(text, 4) == "ab\xF0\x9F\x98\x80");
+        CHECK(cut_to_utf16_units(text, 3) == "ab");
+        CHECK(cut_to_utf16_units(text, 2) == "ab");
+        for (std::size_t limit = 0; limit <= 6; ++limit)
+            CHECK(utf16_units(cut_to_utf16_units(text, limit)) <= limit);
+    }
+}
+
+TEST_CASE("FormRun: wait_settled answers at the deadline, and a settle from another thread releases it",
+          "[interaction][form_run]") {
+    FormRun run;
+    CHECK_FALSE(run.wait_settled(soon()).has_value()); // nothing settles: the deadline is the answer
+
+    std::thread canceller{[&run] { (void)run.settle(answered(FormEnd::cancelled)); }};
+    const auto seen = run.wait_settled(test_bound()); // a wait that reaches the bound is a failure
+    canceller.join();
+    REQUIRE(seen.has_value());
+    CHECK(seen->end == FormEnd::cancelled);
+}
+
+TEST_CASE("FormRun: wait_closed answers after mark_closed and at its bound without it",
+          "[interaction][form_run]") {
+    FormRun run;
+    CHECK_FALSE(run.wait_closed(soon()));
+    run.mark_closed();
+    run.mark_closed(); // idempotent
+    CHECK(run.wait_closed(soon()));
+}
+
+TEST_CASE("FormRun: a block that runs after the worker has returned still owns the state",
+          "[interaction][form_run]") {
+    auto run = std::make_shared<FormRun>();
+    const std::weak_ptr<FormRun> watcher = run;
+    std::promise<void> go;
+    std::shared_future<void> gate = go.get_future().share();
+    std::promise<bool> settled_late;
+    auto result = settled_late.get_future();
+    // The queued block: it holds the run as the main-queue blocks do.
+    std::thread block{[run, gate, &settled_late] {
+        gate.wait();
+        const auto ended = run->settle(answered(FormEnd::dismissed));
+        run->mark_closed();
+        settled_late.set_value(ended.end == FormEnd::dismissed);
+    }};
+    bool gate_open = false;
+    const auto open_gate = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            go.set_value();
+        }
+    };
+    // Declared after the thread, so it runs first on every exit: a failing REQUIRE below must neither
+    // destroy a joinable thread nor leave the block waiting on the gate.
+    yuzu::test::ScopeExit release_block{[&] {
+        open_gate();
+        if (block.joinable())
+            block.join();
+    }};
+    run.reset(); // the worker returns: its reference goes
+    CHECK_FALSE(watcher.expired()); // the block's reference keeps the state alive
+    open_gate();
+    REQUIRE(result.wait_until(test_bound()) == std::future_status::ready);
+    CHECK(result.get());
+    block.join();
+    CHECK(watcher.expired()); // and releases it when the block is done
 }

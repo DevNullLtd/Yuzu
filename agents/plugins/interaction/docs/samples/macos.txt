@@ -1,22 +1,22 @@
-captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-03 · euid 501 · leg-hash 78ede327808b
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-09 · euid 501 · leg-hash 0c4a37a8c7f5
 == action=notify
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN / 
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=message_box
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN / 
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=input
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN / 
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=survey
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN / 
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=set_dnd
@@ -25,12 +25,12 @@ status|error|do-not-disturb setting could not be stored
 [rc] 1
 
 == action=survey_result
-status|error|answer-later surveys are not available on this OS
-[result_status] UNDECLARED / UNKNOWN / 
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=survey_cancel
-status|error|answer-later surveys are not available on this OS
-[result_status] UNDECLARED / UNKNOWN / 
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
