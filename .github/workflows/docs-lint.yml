@@ -42,15 +42,19 @@ jobs:
   # succeeded, so each gate still blocks merge exactly as when they shared one
   # job. The shards exist for run time: run one after another, the gates came to
   # about 260s of a 300s budget and timed out once runners slowed (b893248cc8 cut
-  # it into three; #8380 added the fourth once the wiring shard reached the same
-  # point, cancelled at its limit on about one run in six in early December 2026).
+  # it into three; #8380 added the fourth once dev's wiring shard, which carries
+  # more gates than main's, reached the same point, cancelled at its limit on about
+  # one run in six on dev in early December 2026; main's finished in each run
+  # sampled from 11-28 to 12-05).
   #
   # BUDGET: every shard has `timeout-minutes: 10` as a backstop, and is kept to
   # under about half of it on a normal run. Measured on dev's green runs of
   # 2026-12-06 to 12-08 (63 to 95 per shard), the two wiring shards estimated by
   # moving each run's measured step times (#8380): changelog-docs median 147 s
   # (max 199), wiring-tripwires about 136 s (max about 200), wiring-selftests
-  # about 132 s (max about 256), release-packaging 172 s (max 219). When a shard's
+  # about 132 s (max about 256), release-packaging 172 s (max 219). Main's two
+  # wiring shards hold fewer gates and are not yet measured in this shape:
+  # re-baseline them from main's first green runs before relying on these figures. When a shard's
   # typical run passes about 300 s, move steps to another shard or add one: do
   # not raise the limit again first. Per-step durations come from
   # `gh api repos/<owner>/<repo>/actions/runs/<id>/jobs` (the steps'
@@ -199,8 +203,8 @@ jobs:
     runs-on: ubuntu-24.04
     # The heaviest gates of this shard (the source-mutating self-tests of the file search source
     # and Forensics tier gates; dev also moved four gates main does not have) moved to
-    # `docs-lint-wiring-selftests` below (#8380): at 3m20s to 5m+ this shard was cancelled at its
-    # limit on loaded runners. See the BUDGET note above the shards.
+    # `docs-lint-wiring-selftests` below (#8380): on dev, at 3m20s to 5m+ this shard was cancelled
+    # at its limit on loaded runners. See the BUDGET note above the shards.
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

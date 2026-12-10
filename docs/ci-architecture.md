@@ -894,7 +894,9 @@ checks out shallow because none of its steps reads git history; main has two of 
 file_search source and Forensics tier gates), and its hotfix moved those two.
 Measured on dev's green runs of 2026-12-06 to 12-08, the medians are about 147 s (changelog-docs),
 136 s (wiring-tripwires), 132 s (wiring-selftests) and 172 s (release-packaging), the two wiring
-figures estimated from each run's measured step times. When a shard's typical run passes about
+figures estimated from each run's measured step times. Main's two wiring shards hold fewer gates
+and are not yet measured in this shape; re-baseline them from main's first green runs before relying on
+these figures there. When a shard's typical run passes about
 5 minutes, move steps or add a shard rather than raising the limit again; the workflow's `BUDGET`
 comment above the shards says how to measure per-step times.
 
