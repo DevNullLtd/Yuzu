@@ -1922,6 +1922,44 @@ still waits. A `Subscribe` is never refused for this bound (its `Register` was
 already accepted by the server), so the number can pass the bound by the
 registrations admitted just below it.
 
+What is counted, and for how long. A session being started is counted from the
+moment its `Subscribe` asks for it until its registration is decided, and it
+stays counted for as long as that `Subscribe` is still waiting, however long
+that is: while the supervisor or the registry is held up, the sessions waiting
+for it keep the bound met and new `Register` calls stay refused. A session
+whose `Subscribe` stream has ended (its agent gave up) is no longer waited
+for: it leaves the count when the gateway reaches it and finds the stream gone
+(`yuzu_gw_agent_stale_starts_total`), and, for the bound, no later than about
+two minutes after it was asked for. So during a long stall the gateway takes
+new registrations again only as agents abandon the sessions they were waiting
+for, and only as many as were abandoned; it does not reopen for sessions that
+are still waited for. The number itself is exported as
+`yuzu_gw_owner_starts_in_flight`.
+
+What the bound does not do. It does not promise that a registration it let
+through is served: an agent that gives up before its turn has its session
+dropped, as above. It is one number for the whole gateway, not a limit per
+agent or per connection (the per-connection session cap below is separate, and
+a session being started holds one of its connection's slots). It limits the
+sessions that wait to be registered in this gateway and announced to the
+server, not the `Register` calls the server is asked to serve: the upstream
+call permits limit those. And it is not what refuses a fleet that only
+reconnects fast, as the next paragraph says.
+
+The bound is a guard for the case where one of those two processes stops or
+stalls; it is not a throttle. A fleet that only reconnects fast, with both
+processes running, keeps a few hundred sessions being started, more when TLS
+handshakes take all of the gateway's CPUs, and stayed below the default in
+fleet tests; what refuses it first, if anything does, is the register queue to
+the server
+(`upstream_register_queue_max`, under "Upstream call permits"), which this
+setting does not change. The value mostly sets how much is waiting for the
+registry when a held supervisor resumes, not how long the fleet takes to return: lower it only if
+the registry falls behind at that moment
+(`yuzu_gw_process_mailbox_len{process="registry"}`). With the bound off (0),
+nothing limits the starts that queue while the supervisor is held, and the
+registry is far further behind when it resumes. Leave the bound on.
+
 A refused `Register` tells the agent how long to stay away
 (`register_retry_hint_ms`). An agent that reads the field waits at least that
 long before it registers again, and adds its own random spread; an agent that

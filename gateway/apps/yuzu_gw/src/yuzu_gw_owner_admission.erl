@@ -107,6 +107,15 @@
 -define(CONNS, yuzu_gw_owner_start_conns).
 -define(STAMP_KEY, {?MODULE, stale_sweep_stamp}).
 
+%% The default. A gateway that is keeping up holds a few hundred starts in
+%% flight, and more with TLS when the handshakes take all of its CPUs, still
+%% below this in fleet tests, so 4000 does not refuse a healthy gateway; and it is
+%% small enough that the starts which waited behind a held supervisor do not
+%% put the registry far behind when the supervisor resumes (at twice this the
+%% registry's queue was several times longer in the same test). The bound is a
+%% guard for a supervisor that stops or stalls: a fleet that only reconnects
+%% fast stayed below it in fleet tests, and what refuses such a fleet first, if
+%% anything does, is the upstream regulator's register queue.
 -define(DEFAULT_BACKLOG_MAX, 4000).
 -define(BACKLOG_MAX_LIMIT, 1000000).
 %% A start record older than this whose handler is dead is removed by the
