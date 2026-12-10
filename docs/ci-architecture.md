@@ -1757,9 +1757,8 @@ files are attached first and then the job fails):
   red, so Pre-release QA does not start, and a hand dispatch of `pre-release.yml` stops at the
   missing bundle tag before it scans the six published images (#9806). A bundle result other than
   `success`, `failure` or `cancelled` attaches nothing. The check takes the green attempt to be the
-  highest one the job downloaded; a download that does not list it (artifact listing can lag a
-  finalized upload, and a pattern download that matches nothing still succeeds) makes the job read
-  an older attempt, so it can then pass while `:X.Y.Z` names the green attempt's digest, or refuse
+  highest one the job downloaded; a partial listing that leaves it out (artifact listing can lag a
+  finalized upload) makes the job read an older attempt, so it can then pass while `:X.Y.Z` names the green attempt's digest, or refuse
   with this message for a green attempt that did tag (a residual, not yet closed).
 
 Do not attach the report by hand: a hand upload has no signed checksum list. If the bundle job never
@@ -1825,15 +1824,17 @@ that an accidental edit cannot let a gated job report success while its tag move
 its failure excused. It is a lexical check of the workflow text:
 
 - the Tag step carries only `name`, `id`, `env`, `run` and `timeout-minutes` (so no `if:`,
-  `continue-on-error`, `shell:` or `working-directory:`), and its `env` sets no `BASH_ENV` or
-  `ENV`;
+  `continue-on-error`, `shell:` or `working-directory:`);
 - its run ends with an unindented `exec scripts/ci/image-publish.sh tag ...` line, has no control
   flow before that line, and has no `||`, `set +e`, `set +o` or `trap`;
 - the job carries no job-level `if:`, `continue-on-error` or `defaults:`, and the workflow sets no
-  `defaults:`.
+  `defaults:`;
+- no `env` of the Tag step, the job or the workflow sets `BASH_ENV` or `ENV` (a file bash sources
+  before the run).
 
-A disguised script still passes it (an unterminated heredoc or quote, a trailing line
-continuation, a function or alias shadowing `exec`), as the limits below say of every check here.
+A disguised script still passes it, for example an unterminated heredoc or quote, a trailing line
+continuation, a function or alias shadowing `exec`, or a `BASH_ENV` an earlier step writes to
+`$GITHUB_ENV`, as the limits below say of every check here.
 
 At run time the release job's artifact check refuses an image before the release whose journals
 have no `tagged` attempt, and `attach-bundle-gate-report` refuses a green bundle job whose latest

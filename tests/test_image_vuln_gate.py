@@ -4039,7 +4039,8 @@ class AttachBundleReport(unittest.TestCase):
                     self.assertIn("docker-publish-agent-bundle succeeded while its latest attempt (2) did not "
                                   "end 'tagged': ", r.stdout)
                     self.assertIn("an attempt stopped while moving the bundle's tag (above), so the tag may name "
-                                  "that attempt's image or none" if upto == "tagging" else "no attempt published",
+                                  "the image of an attempt that ends 'tagging', or none" if upto == "tagging"
+                                  else "no attempt published",
                                   r.stdout)
                     # No re-run advice anywhere in the step's log, image-publish.sh's own
                     # annotation on stderr included (g8-sg-1).
@@ -4117,7 +4118,8 @@ class AttachBundleReport(unittest.TestCase):
         r = self.run_attach(bundle="success")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("latest attempt (4) did not end 'tagged': an attempt above attempt 2 stopped while "
-                      "moving the bundle's tag (above), so the tag may name either digest", r.stdout)
+                      "moving the bundle's tag (above), so the tag may name attempt 2's image or that of an attempt "
+                      "that ends 'tagging'", r.stdout)
         self.assertNotIn("re-run docker-publish-agent-bundle", r.stdout + r.stderr)
         self.assertNotIn("Re-run the job", r.stdout + r.stderr)
         names = set(self.assets())

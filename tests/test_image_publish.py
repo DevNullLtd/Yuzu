@@ -860,7 +860,8 @@ class GreenBundleWithoutATag(unittest.TestCase):
             r = run_attach(rig)
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("latest attempt (1) did not end 'tagged': an attempt stopped while moving the bundle's "
-                          "tag (above), so the tag may name that attempt's image or none", r.stdout)
+                          "tag (above), so the tag may name the image of an attempt that ends 'tagging', or none",
+                          r.stdout)
             self.assertNotIn("re-run docker-publish-agent-bundle", r.stdout + r.stderr)
             self.assertNotIn("Re-run the job", r.stdout + r.stderr)
 
@@ -914,9 +915,13 @@ def tag_step_errors(text):
     jobs = wf["jobs"]
     if "defaults" in wf:
         errs.append("the workflow sets `defaults` (a `run.shell` there reaches every Tag step)")
+    errs += [f"the workflow's env sets `{k}` (a file bash sources first)"
+             for k in sorted(set(wf.get("env") or {}) & SOURCED_ENV)]
     for job in sorted(j for w, j in tivg.GATED_PUSH_JOBS if w == "release.yml"):
         spec = jobs[job]
         errs += [f"{job}: the job carries `{k}`" for k in ("if", "continue-on-error", "defaults") if k in spec]
+        errs += [f"{job}: the job's env sets `{k}` (a file bash sources first)"
+                 for k in sorted(set(spec.get("env") or {}) & SOURCED_ENV)]
         tags = [st for st in spec.get("steps") or [] if isinstance(st, dict) and TAG_MOVER.search(str(st.get("run", "")))]
         if len(tags) != 1:
             errs.append(f"{job}: {len(tags)} steps run image-publish.sh tag, not one")
@@ -926,7 +931,7 @@ def tag_step_errors(text):
             errs += [f"{job}: its Tag step carries `{k}`" for k in sorted(set(st) - TAG_STEP_KEYS)]
             env = st.get("env") or {}
             errs += [f"{job}: its Tag step's env sets `{k}` (a file bash sources first)"
-                     for k in sorted(set(env) & {"BASH_ENV", "ENV"})]
+                     for k in sorted(set(env) & SOURCED_ENV)]
             run = str(st["run"])
             if TAG_EXCUSE.search(run):
                 errs.append(f"{job}: its Tag step's run can excuse a failure (`||`, `set +e`, `set +o` or `trap`)")
@@ -944,6 +949,7 @@ def tag_step_errors(text):
 # Accidental edits, not disguised scripts (the #9273 ruling): extend the key
 # allowlist deliberately, never to get a new shape past it.
 TAG_STEP_KEYS = {"name", "id", "env", "run", "timeout-minutes"}
+SOURCED_ENV = {"BASH_ENV", "ENV"}
 TAG_EXCUSE = re.compile(r"\|\||\bset\s+\+[a-z]*e|\bset\s+\+o\b|\btrap\b")
 TAG_LAST = re.compile(r"exec scripts/ci/image-publish\.sh tag [^;&|#]*")
 TAG_FLOW = re.compile(r"^\s*(?:if|then|elif|else|fi|case|esac|while|until|for|do|done|exit|return|exec)\b|&&|;",
@@ -989,6 +995,8 @@ class TagStepCannotBeSkipped(unittest.TestCase):
                 "BASH_ENV in its env": (lines[:s + 1] + ["        env:", "          BASH_ENV: /tmp/x"]
                                         + [ln for ln in lines[s + 1:e] if ln != "        env:"] + lines[e:],
                                         "Tag step's env sets `BASH_ENV`"),
+                "job-level BASH_ENV": (lines[:head + 1] + ["    env:", "      BASH_ENV: /tmp/x"] + lines[head + 1:],
+                                       "the job's env sets `BASH_ENV`"),
                 "job-level continue-on-error": (lines[:head + 1] + ["    continue-on-error: true"] + lines[head + 1:],
                                                 "the job carries `continue-on-error`"),
                 "job-level if:": (lines[:head + 1] + ["    if: false"] + lines[head + 1:], "the job carries `if`"),
@@ -1024,6 +1032,8 @@ class TagStepCannotBeSkipped(unittest.TestCase):
         mutant = text.replace("\njobs:\n", "\ndefaults:\n  run:\n    shell: bash -c 'exit 0' {0}\njobs:\n", 1)
         self.assertIn("the workflow sets `defaults` (a `run.shell` there reaches every Tag step)",
                       tag_step_errors(mutant))
+        mutant = text.replace("\njobs:\n", "\nenv:\n  BASH_ENV: /tmp/x\njobs:\n", 1)
+        self.assertIn("the workflow's env sets `BASH_ENV` (a file bash sources first)", tag_step_errors(mutant))
 
 
 def cross_run_violations(release_text=None, scripts=None):

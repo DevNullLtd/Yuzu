@@ -3374,17 +3374,18 @@ jobs:
           # A green bundle job's attempt is the highest one here: its gate
           # report upload has no continue-on-error, so a green attempt always
           # uploaded one (assuming the download listed it: a listing that
-          # misses it is a residual, docs/ci-architecture.md). That attempt not ending `tagged` means its Tag step
-          # was skipped or its failure hidden, and the release would go green
-          # without the bundle image of that attempt (#9727). Decided before
-          # the exit-3 branch below: its remedy, re-running the bundle job, is
-          # forbidden once that job has succeeded.
+          # misses it is a residual, docs/ci-architecture.md). That attempt
+          # not ending `tagged` means its Tag step was skipped or its failure
+          # hidden, and the release would go green without the bundle image
+          # of that attempt (#9727). Decided before the exit-3 branch below:
+          # its remedy, re-running the bundle job, is forbidden once that job
+          # has succeeded.
           latest="${attempts[${#attempts[@]}-1]}"
           if [ "$BUNDLE_RESULT" = success ] && [ "$published" != "$latest" ]; then
             if [ "$prc" = 3 ] && [ "$published" = none ]; then
-              now="an attempt stopped while moving the bundle's tag (above), so the tag may name that attempt's image or none"
+              now="an attempt stopped while moving the bundle's tag (above), so the tag may name the image of an attempt that ends 'tagging', or none"
             elif [ "$prc" = 3 ]; then
-              now="an attempt above attempt $published stopped while moving the bundle's tag (above), so the tag may name either digest"
+              now="an attempt above attempt $published stopped while moving the bundle's tag (above), so the tag may name attempt $published's image or that of an attempt that ends 'tagging'"
             elif [ "$published" = none ]; then
               now="no attempt published $name, so $GITHUB_REF_NAME has no bundle image"
             else
