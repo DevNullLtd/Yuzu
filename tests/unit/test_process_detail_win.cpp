@@ -160,7 +160,9 @@ TEST_CASE("walk: a next offset inside the header or past the buffer is malformed
 
 TEST_CASE("walk: a name outside the buffer or of odd length is empty and the row is kept",
           "[process_detail][agent]") {
-    for (const std::uint64_t pointer : {kBase - 2, kBase + 100'000}) {
+    // The last pointer lies inside the buffer, and its length runs past the end.
+    for (const std::uint64_t pointer :
+         {kBase - 2, kBase + 100'000, kBase + sp::kHeaderSize + 8}) {
         auto buf = snapshot({{.pid = 1, .name = u"x.exe"}});
         put<std::uint64_t>(buf, sp::kImageNameBuffer, pointer);
         const auto w = walk(buf);
