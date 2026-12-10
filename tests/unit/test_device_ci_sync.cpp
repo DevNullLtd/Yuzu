@@ -1452,13 +1452,14 @@ TEST_CASE("device_ci collect(): a volumes answer carrying a bounded cause skips 
         reset_ci_fakes();
         g_ci[4].typed["volumes"] = {YUZU_RESULT_STATUS_CONSTRAINED,
                                     std::string{"windows:volumes:"} + cause};
-        CHECK_FALSE(collect_ci().has_value());
+        auto source = make_ci(&kCiHw, true, std::make_shared<CollectorWorkers>());
+        CHECK_FALSE(source.collect().has_value());
         CHECK(dispatched("volumes"));
         CHECK_FALSE(dispatched("partitions")); // the cycle ended at volumes
         CHECK_FALSE(dispatched("topology"));
 
-        reset_ci_fakes(); // the cause cleared: the same source collects the healthy value
-        const auto again = collect_ci();
+        reset_ci_fakes(); // the cause cleared: the SAME source collects the healthy value
+        const auto again = source.collect();
         REQUIRE(again.has_value());
         CHECK(*again == *base);
     }
