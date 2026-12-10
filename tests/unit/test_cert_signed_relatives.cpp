@@ -4,7 +4,7 @@
  * openssl-written SignedData and the byte builders of tests/unit/cert_signed_relatives_fixtures.hpp.
  *
  * Each case names, in the comment above it, the line of cert_cms.hpp whose removal turns it red. The walk checks an
- * input twice over (a structure pass over the whole token, then the member-by-member read), so a sweep of faults can
+ * input twice over (the member-by-member read, and a structure pass over the parts it holds), so a sweep of faults can
  * be refused by two or three guards at once. A sweep says so, and the cases that isolate each guard are named
  * beside it.
  */
@@ -103,11 +103,12 @@ Bytes huge_length() {
 
 } // namespace
 
-// Pins, per section: the OCTET STRING branch of C6 (`out.econtent = d::content_of(der, *content)`) in the data, the
-// TSTInfo and the OCTET STRING trust-list sections; the SEQUENCE branch (`out.econtent = der.subspan(...)`) in the
-// trust-list section; `if (er.empty()) return out;` in the detached section; `(void)r.next_if(d::kContext, 0)` in
-// the openssl section, whose certificate sits in a `[0]`. The last section is refused by the content-type compare
-// and again by the shape of its content (an OCTET STRING where a SEQUENCE belongs); the next case isolates the compare.
+// Pins, per section: the OCTET STRING branch of the eContent read (`out.econtent = d::content_of(der, *inner)`) in
+// the data, the TSTInfo and the OCTET STRING trust-list sections; the SEQUENCE branch (`out.econtent = whole(der,
+// *inner)`) in the trust-list section; the `if` on `e.next_if(d::kContext, 0)` in the detached section;
+// `s.next_if(d::kContext, 0)` in the openssl section, whose certificate sits in a `[0]`. The last section is refused
+// by the content-type compare and again by the shape of its content (an OCTET STRING where a SEQUENCE belongs); the
+// next case isolates the compare.
 TEST_CASE("read_signed_data: the type and the exact content bytes of each sort", "[cert][cms]") {
     SECTION("an openssl SignedData over data") {
         const Bytes der = from_hex(fx::kOpensslCmsDataHex);
@@ -136,7 +137,7 @@ TEST_CASE("read_signed_data: the type and the exact content bytes of each sort",
         CHECK(Bytes(content.begin(), content.end()) == body);
     }
     SECTION("a trust list in an OCTET STRING: the same bytes as the SEQUENCE form") {
-        // C6: both forms hand over bytes that start at the content's own outer tag
+        // both forms hand over bytes that start at the content's own outer tag
         const Bytes der = fx::signed_data(fx::kOidCtl, fx::octets(fx::ctl_body(3)));
         const auto sd = cms::read_signed_data(span_of(der));
         REQUIRE(sd);
@@ -158,7 +159,7 @@ TEST_CASE("read_signed_data: the type and the exact content bytes of each sort",
     }
 }
 
-// Pins `*type_text != "1.2.840.113549.1.7.2"`. The two tokens differ only in the ContentInfo's own type, so that
+// Pins `*content_oid != kOidSignedData`. The two tokens differ only in the ContentInfo's own type, so that
 // compare is the one line that refuses the second.
 TEST_CASE("read_signed_data: a SignedData under another content type is refused", "[cert][cms]") {
     const Bytes content = fx::tlv(0x04, fx::tst_body());
@@ -168,8 +169,8 @@ TEST_CASE("read_signed_data: a SignedData under another content type is refused"
     CHECK_FALSE(cms::read_signed_data(span_of(data_type)));
 }
 
-// A sweep (C1 and C2 together). Every proper prefix is refused by three overlapping guards: the bound test of
-// der::read, the structure pass, and `!info` / `info->end() != der.size()`. No single deletion turns it red, so it
+// A sweep. Every proper prefix is refused by three overlapping guards: the bound tests of read_ber and der::read,
+// the structure pass, and `!ci` / `ci->next != der.size()`. No single deletion turns it red, so it
 // names none; the cases below isolate the guards one at a time.
 TEST_CASE("hostile: every proper prefix is refused by the walk", "[cert][cms][hostile]") {
     for (const Bytes& full : sweep_tokens()) {
@@ -181,10 +182,8 @@ TEST_CASE("hostile: every proper prefix is refused by the walk", "[cert][cms][ho
 }
 
 TEST_CASE("hostile: framing faults of the walk", "[cert][cms][hostile]") {
-    // A lone 0x00 is a header with no length octet: it does not read, so the structure pass refuses it before
-    // `info->end() != der.size()` is reached, and deleting that guard leaves this section green. The whole trailing
-    // TLV (05 00, a NULL) reads and passes the structure pass: it is the input that turns red when
-    // `info->end() != der.size()` is deleted.
+    // A lone 0x00 and a whole trailing TLV (05 00, a NULL) both sit after the ContentInfo, which nothing else looks
+    // at: `ci->next != der.size()` refuses them, and both sections turn red when it is deleted.
     SECTION("a lone trailing byte") {
         Bytes ctl = fx::ctl_token();
         ctl.push_back(0x00);
@@ -201,7 +200,7 @@ TEST_CASE("hostile: framing faults of the walk", "[cert][cms][hostile]") {
         CHECK_FALSE(cms::read_signed_data(span_of(fx::cat({ctl, Bytes{0x05, 0x00}}))));
         CHECK_FALSE(cms::read_signed_data(span_of(fx::cat({tst, Bytes{0x05, 0x00}}))));
     }
-    // Pins `!info->is_universal(d::kSequence) || !info->constructed`: 0x31 and 0xA0 (constructed, not a SEQUENCE)
+    // Pins `!is_seq(*ci)`: 0x31 and 0xA0 (constructed, not a SEQUENCE)
     // turn red when the SEQUENCE test is deleted, 0x10 (a primitive SEQUENCE) when the `constructed` test is; 0x04
     // and 0x02 fail both tests. The control is the same token with its own tag.
     SECTION("wrong outer tag") {
@@ -233,7 +232,7 @@ TEST_CASE("hostile: framing faults of the walk", "[cert][cms][hostile]") {
         open.resize(open.size() - 2);
         CHECK_FALSE(cms::read_signed_data(span_of(open)));
     }
-    // Pins `!type->is_universal(d::kOid)`. The first token is the control; the second is the same bytes with the
+    // Pins the `!t.is_universal(d::kOid)` term of `oid_text`. The first token is the control; the second is the same bytes with the
     // content type's tag changed to OCTET STRING, so its nine content octets still spell signedData and only the tag
     // test refuses it. The third has a type that is no OID at all and an empty `[0]`: several guards refuse it.
     SECTION("a content type that is not an OID") {
@@ -248,8 +247,8 @@ TEST_CASE("hostile: framing faults of the walk", "[cert][cms][hostile]") {
         const Bytes der = fx::sequence(fx::cat({fx::octets(Bytes{0x2A}), fx::tlv(0xA0, Bytes{})}));
         CHECK_FALSE(cms::read_signed_data(span_of(der)));
     }
-    // Each is one valid SignedData with one member wrong. The first pins the `signers` test (signerInfos missing),
-    // the second `digests->is_universal(d::kSet)`; nothing else in either token is wrong.
+    // Each is one valid SignedData with one member wrong. The first pins the `!infos` test (signerInfos missing),
+    // the second `digest_algs->is_universal(d::kSet)`; nothing else in either token is wrong.
     SECTION("a SignedData member out of its place or missing") {
         const Bytes encap = fx::sequence(fx::oid("1.2.840.113549.1.7.1"));
         const Bytes no_signers = fx::sequence(fx::cat({fx::integer({3}), fx::tlv(0x31, Bytes{}), encap}));
@@ -259,8 +258,9 @@ TEST_CASE("hostile: framing faults of the walk", "[cert][cms][hostile]") {
         const Bytes b = fx::sequence(fx::cat({fx::oid("1.2.840.113549.1.7.2"), fx::tlv(0xA0, wrong_set)}));
         CHECK_FALSE(cms::read_signed_data(span_of(b)));
     }
-    // Pins, in order: the final `else return std::nullopt` of the eContent branches (an INTEGER), `!cr.empty()`
-    // (two OCTET STRINGs), and the `!content->constructed` term of the OCTET STRING branch (a constructed one).
+    // Pins, in order: the final `else return std::nullopt` of the eContent branches (an INTEGER),
+    // `!inner_reader.empty()` (two OCTET STRINGs), and the `!inner->constructed` term of the OCTET STRING branch (a
+    // constructed one).
     SECTION("an eContent that is neither an OCTET STRING nor a SEQUENCE") {
         const Bytes der = fx::signed_data("1.2.840.113549.1.7.1", fx::integer({1}));
         CHECK_FALSE(cms::read_signed_data(span_of(der)));
@@ -271,7 +271,7 @@ TEST_CASE("hostile: framing faults of the walk", "[cert][cms][hostile]") {
     }
 }
 
-// Pins `check_structure(der, 0, der.size()).ok` at the top of read_signed_data: the member reads never enter the
+// Pins `shape_ok(der, *encap)` in read_level: the member reads never enter the
 // SEQUENCE-form eContent, so only the structure pass sees its depth. The control is the same shape, shallow.
 TEST_CASE("hostile: nesting past the depth cap", "[cert][cms][hostile]") {
     const Bytes shallow = fx::signed_data(fx::kOidCtl, nested(10));
@@ -282,9 +282,9 @@ TEST_CASE("hostile: nesting past the depth cap", "[cert][cms][hostile]") {
     }
 }
 
-// The first assertion pins `check_structure(der, 0, der.size()).ok` again: the raised length sits inside the
+// The first assertion pins `shape_ok(der, *encap)` again: the raised length sits inside the
 // SEQUENCE-form eContent, which the member reads never enter, so only the structure pass refuses it. The second is a
-// sweep (der::read's bound test, `info->end() != der.size()` and the structure pass overlap).
+// sweep (der::read's bound test, `ci->next != der.size()` and the structure pass overlap).
 TEST_CASE("hostile: an oversized count or length", "[cert][cms][hostile]") {
     const Bytes overrun = overrunning_entries();
     CHECK_FALSE(cms::read_signed_data(span_of(overrun)));
@@ -461,7 +461,7 @@ TEST_CASE("hostile: every proper prefix is refused by each decoder", "[cert][cms
     }
 }
 
-// The decoders' half of the framing faults. The whole trailing TLV pins the walk's `info->end() != der.size()` for
+// The decoders' half of the framing faults. The whole trailing TLV pins the walk's `ci->next != der.size()` for
 // both decoders: with that guard deleted each decoder accepts its own token followed by `05 00` (the control is the
 // token alone). The other sections are the decoders' half of the walk's sweeps and claim no decoder line.
 TEST_CASE("hostile: framing faults, as the decoders see them", "[cert][cms][hostile]") {
@@ -555,7 +555,7 @@ TEST_CASE("hostile: an oversized count or length, as the decoders see it", "[cer
 // Each assertion is one fault in an otherwise valid body, and the control above it is accepted. The decoder test
 // each one pins, in order. Trust list: `o->is_universal(d::kOid)` in the usage loop; `!this_time` (no time member);
 // the calendar test of `parse_time` (30 February); `detail::read_algid` (an algorithm with no OID); `!e->is_universal(
-// d::kSequence)` (an entry that is no SEQUENCE); `!r.empty()` after the last member; the walk's `!cr.empty()` (two
+// d::kSequence)` (an entry that is no SEQUENCE); `!r.empty()` after the last member; the walk's `!inner_reader.empty()` (two
 // roots); `!usage` (an empty body). Timestamp: `small_int(...) != 1` (version 2); `!policy->is_universal(d::kOid)`;
 // `!hashed` (an imprint with no hash); `gen->tag != d::kGenTime` (a UTCTime); `!r.empty()` after the last member (an
 // unknown one); `content.empty()` in `sr_integer_hex` (an empty serial); `!name` (a tsa with no name).
@@ -634,7 +634,7 @@ TEST_CASE("hostile: the content's own structure, inside an OCTET STRING", "[cert
     }
 }
 
-// Pins C6's OCTET STRING branch of the walk (`out.econtent = d::content_of(der, *content)`) as the decoder sees it:
+// Pins the OCTET STRING branch of the walk (`out.econtent = d::content_of(der, *inner)`) as the decoder sees it:
 // the bytes handed over start at the trust list's own outer tag, so sr_content reads a SEQUENCE and the spans are
 // offsets into the whole token. The SEQUENCE form is the control.
 TEST_CASE("decode_ctl: a trust list in an OCTET STRING decodes as the SEQUENCE form does", "[cert][cms][ctl]") {
