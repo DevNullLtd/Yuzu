@@ -19315,6 +19315,40 @@ SparkFileVerifyStats file_verify_stats(ISparkMechanism& mech) {
     return *fv;
 }
 
+/// #7658 PR 3: the surfaced Registry verification set, read ONCE from stats(). Requires it engaged
+/// (the path check configured AND a watch committed).
+SparkRegistryVerifyStats registry_verify_stats(ISparkMechanism& mech) {
+    const auto rv = mech.stats().registry_verify;
+    REQUIRE(rv.has_value());
+    return *rv;
+}
+
+/// One surfaced read SANDWICHED between two debug-counter reads of the same Registry mechanism.
+/// The seven cumulative fields only grow, so a correctly wired surfaced value satisfies
+/// `lo <= surfaced <= hi` whatever the mechanism does between the three reads. NEVER assert
+/// equality between the surfaced value and a debug value while the counter can still move. The
+/// debug reads take the mechanism lock; the surfaced read takes none (that is what is under test),
+/// so the three are taken in this order and never nested.
+struct RegistryVerifySample {
+    RegistryMechanismDebugCounters lo;
+    SparkRegistryVerifyStats surfaced;
+    RegistryMechanismDebugCounters hi;
+};
+RegistryVerifySample registry_verify_sample(ISparkMechanism& mech) {
+    const auto lo = registry_debug_counters_for_test(mech);
+    REQUIRE(lo.has_value());
+    const auto surfaced = registry_verify_stats(mech);
+    const auto hi = registry_debug_counters_for_test(mech);
+    REQUIRE(hi.has_value());
+    return RegistryVerifySample{*lo, surfaced, *hi};
+}
+/// True when the surfaced cumulative field lies between the two debug reads of ITS OWN twin field.
+[[nodiscard]] bool registry_twin_between(const RegistryVerifySample& s,
+                                         std::uint64_t RegistryMechanismDebugCounters::*debug,
+                                         std::uint64_t SparkRegistryVerifyStats::*surfaced) {
+    return (s.lo.*debug) <= (s.surfaced.*surfaced) && (s.surfaced.*surfaced) <= (s.hi.*debug);
+}
+
 /// After the watched path is repaired: wait for the watch to be healthy with Notification
 /// coverage again, then for every resync fire STAGED SO FAR since this call to have been
 /// delivered, then make one real change and require it to fire. What the barrier does and does
@@ -25804,6 +25838,9 @@ TEST_CASE("Registry spark (real mechanism): the production factory default opens
     const auto c1 = h.counters();
     CHECK(c1.path_verify_ms == 0); // the effective interval itself, not only its silence
     CHECK(c1.verify_launched == 0);
+    // #7658 PR 3: three watches have committed, but the periodic check is configured off (the
+    // factory default), so the verification set is "not measured": nullopt, never a measured zero.
+    CHECK_FALSE(h.raw->stats().registry_verify.has_value());
     CHECK(c1.probe_launched == c0.probe_launched); // no probe of any kind after establishment
     for (std::size_t i = 0; i < keys.size(); ++i) {
         INFO("key " << keys[i]);
@@ -25815,6 +25852,14 @@ TEST_CASE("Registry spark (real mechanism): the production factory default opens
     // the opens happen, so the zero above was not a harness that cannot see them.
     h.apply(ctl(20ms));
     REQUIRE(eventually([&] { return h.counters().verify_launched >= keys.size(); }, kDeafBound));
+    {
+        // #7658 PR 3: with the interval on the set is engaged (the commits above already latched
+        // it), and its witness counter lies between two reads of its own debug twin.
+        const auto smp = registry_verify_sample(*h.raw);
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_launched,
+                                    &SparkRegistryVerifyStats::verify_launched_total));
+        CHECK(smp.surfaced.verify_launched_total >= keys.size());
+    }
 
     // Rate bound: over a window W each key is opened at most W/I times, plus the
     // verification already due when the control was applied and one in flight (slack).
@@ -25847,10 +25892,33 @@ TEST_CASE("Registry spark (real mechanism): an operator-enabled interval detects
           "[spark][mechanism][windows][5719]") {
     RegRenameRig rig("deaf5719_optin");
     REQUIRE(rig.ok);
+    {
+        // #7658 PR 3: with the opt-in interval ON, the verification set is still "not measured"
+        // until a watch registration COMMITS: a mechanism never started, one started but holding no
+        // watch, a started one handed another type's parameters, and a refused hive all stay
+        // nullopt (none of them reaches commit_locked).
+        auto idle = make_registry_mechanism(nullptr, clamp_registry_path_verify(1));
+        REQUIRE(idle != nullptr);
+        CHECK_FALSE(idle->stats().registry_verify.has_value());
+        const auto reg = registry_spec("HKCU", "Software\\Yuzu\\yuzu_test_7658_unstarted");
+        CHECK_FALSE(idle->watch(spark_key(reg), reg.params).has_value()); // not started: refused
+        CHECK_FALSE(idle->stats().registry_verify.has_value());
+        idle->start([](const std::string&, SparkData) {},
+                    [](const std::string&, bool, std::string_view) {});
+        CHECK_FALSE(idle->stats().registry_verify.has_value()); // started, nothing watched
+        const auto other = file_spec("yuzu_test_7658_not_a_registry_watch");
+        CHECK_FALSE(idle->watch(spark_key(other), other.params).has_value()); // wrong parameters
+        const auto bad_hive = registry_spec("NOT_A_HIVE", "yuzu_test_7658");
+        CHECK_FALSE(idle->watch(spark_key(bad_hive), bad_hive.params).has_value());
+        CHECK_FALSE(idle->stats().registry_verify.has_value());
+        idle->stop();
+    }
     auto f3 = std::make_shared<std::atomic<std::size_t>>(0);
     RegVerifyHarness h({rig.child}, pre_chain(rename_controls(0ms)), [&] {
         return make_registry_mechanism(f3, clamp_registry_path_verify(1));
     });
+    // #7658 PR 3: the watch committed and the opt-in interval is on, so the set is engaged.
+    CHECK(h.raw->stats().registry_verify.has_value());
     const auto rsyn_pre = h.counters().synthetic_fires;
     REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
     REQUIRE(rig.original_path_gone());
@@ -25860,10 +25928,27 @@ TEST_CASE("Registry spark (real mechanism): an operator-enabled interval detects
     std::this_thread::sleep_for(1500ms);
     CHECK(h.counters().verify_launched == 0);
     CHECK(h.engine.stats().armed_faulted == 0);
+    {
+        // #7658 PR 3: no periodic launch yet, so the surfaced witness counter lies between two
+        // reads of a debug twin that is still 0 (a sandwich, not an equality of two live samples).
+        const auto smp = registry_verify_sample(*h.raw);
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_launched,
+                                    &SparkRegistryVerifyStats::verify_launched_total));
+    }
 
     CHECK(eventually([&] { return h.engine.stats().armed_faulted == 1; }, kDeafBound * 2));
     CHECK(h.counters().verify_launched >= 1);
     CHECK(h.counters().verify_lost >= 1);
+    {
+        // #7658 PR 3: the surfaced twins of the two counters just read, each on its own row.
+        const auto smp = registry_verify_sample(*h.raw);
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_launched,
+                                    &SparkRegistryVerifyStats::verify_launched_total));
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_lost,
+                                    &SparkRegistryVerifyStats::verify_lost_total));
+        CHECK(smp.surfaced.verify_launched_total >= 1);
+        CHECK(smp.surfaced.verify_lost_total >= 1);
+    }
     CHECK(eventually([&] { return h.counters().synthetic_fires > rsyn_pre; }, kDeafBound));
     h.engine.stop();
 }
@@ -26023,6 +26108,19 @@ TEST_CASE("Registry spark (real mechanism): three consecutive undecidable verifi
     CHECK(h.counters().verify_strike_faults == 1);
     CHECK(h.counters().verify_lost == 0);
     CHECK(h.counters().verify_name_lost == 0);
+    {
+        // #7658 PR 3: the surfaced twins, each on its own row. The three results are settled here
+        // (the watch is Deferred until its retry), and the sandwich is exact either way.
+        const auto smp = registry_verify_sample(*h.raw);
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_undecided,
+                                    &SparkRegistryVerifyStats::verify_undecided_total));
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_strike_faults,
+                                    &SparkRegistryVerifyStats::verify_strike_faults_total));
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_lost,
+                                    &SparkRegistryVerifyStats::verify_lost_total));
+        CHECK(smp.surfaced.verify_undecided_total >= 3);
+        CHECK(smp.surfaced.verify_strike_faults_total >= 1);
+    }
 
     // The old 300 ms steady-state window, inverted: no verification can run while the watch is
     // Deferred, so it stays visibly faulted until the retry (2 s here) and the counter holds.
@@ -26407,6 +26505,10 @@ TEST_CASE("Registry spark (real mechanism): a name capture that fails never fail
     CHECK(c.verify_launched == 0);
     CHECK(c.commit_name_recorded == 0);
     CHECK(c.commit_name_missing >= 1);
+    // #7658 PR 3: the counter above is above 0 and a watch committed, but the periodic check is
+    // configured off, so the surfaced verification set is "not measured" (nullopt), never a
+    // measured zero and never the counter's value.
+    CHECK_FALSE(h.raw->stats().registry_verify.has_value());
     const auto recorded = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
     REQUIRE(recorded.has_value()); // the watch exists ...
     CHECK(recorded->empty());      // ... and recorded no name
@@ -27237,8 +27339,15 @@ TEST_CASE("Registry spark (real mechanism): a name past the 64 KiB cap is a prov
         return c;
     };
     RegVerifyHarness h({rig.child}, ctl(60s));
-    if (mode == 2)
+    if (mode == 2) {
         REQUIRE(h.counters().commit_name_missing >= 1);
+        // #7658 PR 3: the surfaced twin of the commit that recorded no name (the interval is on and
+        // the watch committed, so the set is engaged).
+        const auto smp = registry_verify_sample(*h.raw);
+        CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::commit_name_missing,
+                                    &SparkRegistryVerifyStats::commit_name_missing_total));
+        CHECK(smp.surfaced.commit_name_missing_total >= 1);
+    }
     if (mode == 1) {
         names.set_default(rig.child, /*held=*/false, overflow);
     } else {
@@ -27264,6 +27373,20 @@ TEST_CASE("Registry spark (real mechanism): a name past the 64 KiB cap is a prov
         CHECK(h.counters().verify_name_undecided == 5);
         CHECK(h.counters().verify_strike_faults == 1);
         CHECK(h.counters().verify_name_lost == 0);
+        {
+            // #7658 PR 3: the surfaced twins. The path decided at every result, so the path-level
+            // undecided count is its own row and stays 0 beside the name-level one.
+            const auto smp = registry_verify_sample(*h.raw);
+            CHECK(registry_twin_between(
+                smp, &RegistryMechanismDebugCounters::verify_name_undecided,
+                &SparkRegistryVerifyStats::verify_name_undecided_total));
+            CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_strike_faults,
+                                        &SparkRegistryVerifyStats::verify_strike_faults_total));
+            CHECK(registry_twin_between(smp, &RegistryMechanismDebugCounters::verify_undecided,
+                                        &SparkRegistryVerifyStats::verify_undecided_total));
+            CHECK(smp.surfaced.verify_name_undecided_total >= 5);
+            CHECK(smp.surfaced.verify_strike_faults_total >= 1);
+        }
     } else {
         h.apply(ctl(20ms));
         CHECK(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
@@ -31685,6 +31808,15 @@ TEST_CASE("Registry mechanism (Windows): verifications run on their own lane: 16
         CHECK(c.probe_admission_rejected == base.probe_admission_rejected);
         CHECK(c.probe_launch_failed == base.probe_launch_failed);
     }
+    {
+        // #7658 PR 3: the surfaced refusal count. Deferred watches keep retrying, so the debug
+        // twin can still grow: a sandwich, never an equality of two live samples.
+        const auto smp = registry_verify_sample(*h.raw);
+        CHECK(registry_twin_between(smp,
+                                    &RegistryMechanismDebugCounters::verify_admission_rejected,
+                                    &SparkRegistryVerifyStats::verify_admission_rejected_total));
+        CHECK(smp.surfaced.verify_admission_rejected_total >= kWatches - kVerifyCap);
+    }
 
     // The probe lane is free, so a new watch arms while the four verification slots stay taken.
     auto consumer = h.engine.register_consumer("w25_late", h.got.handler());
@@ -31698,6 +31830,9 @@ TEST_CASE("Registry mechanism (Windows): verifications run on their own lane: 16
     {
         const auto c = h.counters();
         CHECK(c.verify_workers_active == kVerifyCap); // the four are still parked
+        // #7658 PR 3: the surfaced lane gauge reads the same lane. This state is held (the four
+        // workers are parked behind the gate until it is released below), so the value is exact.
+        CHECK(registry_verify_stats(*h.raw).verify_workers_active == kVerifyCap);
         CHECK(c.probe_admission_rejected == base.probe_admission_rejected); // the arm was admitted
         CHECK(c.probe_launch_failed == base.probe_launch_failed);
     }
