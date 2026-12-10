@@ -712,9 +712,50 @@ it already knew. Same host as above.
 and replays only what the server's heartbeat verdict says it does not know (see
 "What starts a full replay" in `docs/user-manual/gateway.md`). The agents whose
 calls were on the closed connection retry by their own rule (2 s), which is the
-2.3 s. A real server restart still replays everyone: `server_crash` after the
-change replayed all 450 held sessions in 6.8 s at 500 agents and all 4,500 in
-13.2 s at 5,000 (13.3 s before it), 24 in flight, no `DISCONNECTED` lost.
+2.3 s. A real server restart is a different path now: the figures that stood here
+(450 sessions in 6.8 s at 500 agents, 4,500 in 13.2 s at 5,000) were measured
+while a restart still made the gateway replay everyone, and are superseded by
+the re-run below.
+
+### `server_crash` re-run after the trigger change (#9693, 2026-12-10)
+
+Three runs of `YUZU_GW_SCALE_AGENTS=5000 rebar3 ct --dir apps/yuzu_gw/test/ct
+--suite yuzu_gw_scale_SUITE --case server_crash` on one 32-core, 122 GB Linux
+host (AMD Ryzen AI Max+ 395), defaults otherwise (5 s outage, 10% of agents
+flapped, agent heartbeat 30 s). Runs: 3. Agents: 5,000.
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| 4,500 held sessions replayed, last one after the new server started | 34.8 s | 35.6 s | 35.6 s |
+| replays in flight at once (peak) | 24 | 24 | 24 |
+| replays started by a heartbeat verdict | 30 | 30 | 30 |
+| full replays started (`server_lost_state`) | 0 | 0 | 0 |
+| `DISCONNECTED` raised in the outage / lost | 500 / 0 | 500 / 0 | 500 / 0 |
+| sessions the new server listed as unknown over the run | 6,172 | 6,174 | 6,175 |
+| all 5,000 live and converged | yes | yes | yes |
+
+The last session was replayed about 35 s after the restart, 40 s after the
+kill: a little over one 30 s heartbeat interval, against 13.2 s before the
+trigger change. Until its replay a session has no route at the new server, so
+that is how long the last agents could not be sent a command; agents replayed
+earlier were dispatchable earlier (the suite records when the last replay
+arrived, not the spread). Every invariant held; no run needed a second
+heartbeat interval.
+
+What the stub models: the fake server (`yuzu_gw_scale_upstream`) answers each
+`BatchHeartbeat` by listing, up to 4,096 ids with the truncated flag, the
+sessions in the batch it does not hold, and never sets
+`directory_unknown_session_count`. A restarted fake therefore behaves as a
+server whose database survived: every session is listed but none is
+directory-unknown, so recovery is by targeted replay only, which is the path
+the run exercised (30 heartbeat-triggered replays, no full replay). What it
+cannot show: the real server's Postgres directory lookups and their latency,
+the real `ProxyRegister` cost, command dispatch (the suite counts a session as
+recovered when its replay reaches the server, not when a command is delivered),
+and more than one gateway or server replica. Heartbeat phases are set by the
+fixture's agents, spread across the 30 s interval. No alert covers a slow
+recovery yet. This is a measurement, not a service level.
+
 
 ## Crash reports on a planned stop
 

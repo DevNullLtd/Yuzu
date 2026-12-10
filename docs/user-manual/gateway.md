@@ -3981,11 +3981,17 @@ example), every agent is unknown, so the first verdict that reaches the server
 starts the full replay. A server restart with the database intact is different:
 its sessions are known to the directory but have no local entry, so they are only
 listed, and the gateway replays the listed ones (up to 4096 per verdict),
-never every agent at once. The figure below was measured in the scale suite's
-`server_crash` case before the full-replay trigger became the directory-unknown
-count (#9214) and has not been measured again: at 5,000 agents the replay of
-4,500 sessions finished 13.2 s after the new server started (13.3 s before that
-earlier change), with the breaker open during the outage.
+never every agent at once. Measured again in the scale suite's
+`server_crash` case after that change (2026-12-10, three runs, 5,000 agents, one
+32-core Linux host, a fake server that lists unknown sessions and never reports
+directory-unknown ones, so recovery is by targeted replay only): the last of the
+4,500 held sessions was replayed 34.8, 35.6 and 35.6 s after the new server
+started, 24 in flight, no full replay, no `DISCONNECTED` lost, with the breaker
+open during the outage. That is a little over one 30 s heartbeat interval, against
+13.2 s before the trigger change: until its replay, an agent cannot be sent a
+command. The fake server has no Postgres, no command dispatch and one replica, so
+the figure shows the gateway's replay path, not a real server's recovery time.
+Details: `docs/testing/gateway-scale-tests.md`.
 
 The gateway-side counters move as follows: `yuzu_gw_registration_replay_triggered_total{trigger="heartbeat"}`
 rises by one each time a verdict queued at least one agent,
