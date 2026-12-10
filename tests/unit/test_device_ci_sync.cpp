@@ -1479,6 +1479,8 @@ TEST_CASE("device_ci collect(): a diskutil deadline skips the cycle, another fai
         auto source = make_ci(&kCiHw, true, std::make_shared<CollectorWorkers>());
         CHECK_FALSE(source.collect().has_value());
         CHECK(dispatched(action));
+        if (std::string_view{action} == "partitions")
+            CHECK_FALSE(dispatched("topology")); // the cycle ended at partitions
 
         reset_ci_fakes(); // the cause cleared: the SAME source collects the healthy value
         const auto again = source.collect();
