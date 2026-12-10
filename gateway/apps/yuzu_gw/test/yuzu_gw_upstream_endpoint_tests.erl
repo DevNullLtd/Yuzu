@@ -73,6 +73,8 @@ real_channel_test_() ->
       {timeout, 60, fun idle_probe_to_a_hung_endpoint_reopens_it/0}},
      {"the heartbeat flush avoids nothing when the only closed endpoint has no connection",
       {timeout, 60, fun flush_avoids_nothing_when_the_closed_endpoint_is_down/0}},
+     {"the planned stop's last gasp sends a held notice even when every endpoint is open",
+      {timeout, 60, fun last_gasp_sends_with_no_closed_endpoint/0}},
      {"a guardian forward is dropped, counted, while no endpoint is closed",
       {timeout, 60, fun guardian_forward_dropped_with_no_closed_endpoint/0}},
      {"the heartbeat flush avoids an endpoint whose breaker is open and takes no probe",
@@ -261,6 +263,23 @@ flush_avoids_nothing_when_the_closed_endpoint_is_down() ->
         ok = drive_until(fun() -> state(2) =:= open end, fun reg/0),
         ?assertEqual(closed, state(1)),
         ?assertEqual([], yuzu_gw_upstream:avoid_set())
+    end).
+
+%% Both endpoints hung and open: a held notice is not sent while the breakers stay open, but the
+%% last gasp is the only chance to send it and must not answer circuit_open without a send.
+last_gasp_sends_with_no_closed_endpoint() ->
+    with_world(#{threshold => 1}, fun() ->
+        set_mode(a, hang), set_mode(b, hang),
+        ok = drive_until(fun() -> lists:all(fun(S) -> S =:= open end, states()) end, fun reg/0),
+        yuzu_gw_upstream:notify_stream_status(<<"agent-gasp">>, <<"s-gasp">>, connected,
+                                              <<"10.0.0.1">>, <<"home-1">>),
+        _ = yuzu_gw_upstream:circuit_state(),
+        ?assertEqual(0, rpc_calls(a, notify) + rpc_calls(b, notify)),
+        set_mode(a, ok), set_mode(b, ok),
+        ok = yuzu_gw_upstream:begin_stop(),
+        Result = yuzu_gw_upstream:last_gasp(erlang:monotonic_time(millisecond) + 5000),
+        ?assertMatch(#{sent := 1}, Result),
+        ?assertEqual(1, rpc_calls(a, notify) + rpc_calls(b, notify))
     end).
 
 guardian_forward_dropped_with_no_closed_endpoint() ->

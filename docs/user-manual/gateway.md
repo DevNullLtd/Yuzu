@@ -450,7 +450,7 @@ from those two settings, not an observed figure. Plan for these requirements:
   fleet, `/readyz` stayed 200 and the circuit breaker never opened in 400 s, and on one server replica
   every dispatch probe was still delivered, so a probe does not rule it out either. Expected from
   the code, not yet measured: `yuzu_gw_upstream_rpc_errors_total{rpc_name="batch_heartbeat"}` rising (about once
-  a second if the server refuses connections, about once every 6 s if the path silently drops them) and the
+  a second if the server refuses connections, about once every 6 s if the path silently drops them; with several upstream endpoints a half-open replica adds about one probe error per 10 to 30 s) and the
   gateway log line `BatchHeartbeat failed`; the same counter rises when the server itself is down, so
   compare gateways. The agent log will not show it. First restore the node's path to the server: in the spike
   agents were routable again 2 to 6 s after the path returned. If that cannot be done soon and other gateway nodes can take
@@ -2455,7 +2455,8 @@ connections to one endpoint share its breaker.
 **Routing.** A call asks the client to avoid every endpoint whose breaker is not closed. There is
 no fallback to an avoided endpoint. An endpoint that is half open is probed by one call at a time
 (a token per endpoint taken by compare-and-swap, held until the probe is decided or its deadline
-passes); every other call goes to a closed endpoint. While an endpoint is closed only an
+passes), or, when no call can be its probe, by the gateway's own idle probe (see "Reading a hung
+server"); every other call goes to a closed endpoint. While an endpoint is closed only an
 idempotent call (the three under Failover) may be the probe, so a live registration is never spent
 on a possibly hung endpoint; with no endpoint closed any call may. With no endpoint closed and no
 probe token free, the call is refused with `circuit_open`.
@@ -2467,8 +2468,14 @@ attempt fails in a way that counts against a breaker: a re-presented `ProxyRegis
 failed attempt is charged to its endpoint before the retry is made. A **live** `ProxyRegister` (it mints a session and can
 spend a single-use enrollment token), `NotifyStreamStatus` (ordered pairs, with their own held
 store and resend) and `ForwardGuardianMessage` (best effort) are never retried; they still avoid
-endpoints that are not closed. The heartbeat flush passes the same avoid list and never takes a
-probe, because a flush that round-robins onto a hung endpoint stalls every other chunk by its
+endpoints that are not closed, except that the **last gasp of a planned stop** (the final send of
+held stream-status notices) avoids no endpoint: it is the only chance to send them, so it sends
+even when no endpoint is closed. A guardian forward is dropped and counted (`circuit_open`) while
+no endpoint is closed and the aggregate breaker is half open, as it is while open. A queued
+registration replay that finds no endpoint it may use waits and asks again, within the replay
+deadline, while any endpoint is not open (it is not consumed as failed); with every endpoint open
+it fails at once. The heartbeat flush passes the same avoid list, but only while a closed endpoint
+that has a connection exists (with none, it avoids nothing), and never takes a probe, because a flush that round-robins onto a hung endpoint stalls every other chunk by its
 timeout and starves the healthy replica's lease renewals.
 
 **The aggregate.** What the rest of the gateway reads as "the breaker" (`circuit_state/0`, the
@@ -2515,7 +2522,7 @@ yuzu_gw_upstream_endpoint_connection_up) == 0`.
 and, with several endpoints, a connection of it is up: a half-open endpoint counts, because it is
 about to be probed. The alert asks for a **closed** and connected endpoint, because a hung pair
 cycles open and half open (one RPC timeout) and would read usable for part of every cycle, resetting
-the alert's hold for ever, and because a half-open endpoint nothing probes stays half open and would
+the alert's hold for ever, and because a half-open endpoint that answers no probe stays half open and would
 read usable for ever. So `/readyz` can answer ready while the alert fires, and the gauge is not the
 alert signal.
 
@@ -2541,7 +2548,7 @@ endpoint with no connection, so its breaker stays closed (state 0) and no rpc er
 `yuzu_gw_upstream_endpoint_connection_up` 0 (and `connected: false` in the `/readyz` body) shows it,
 and no alert fires for it while another endpoint serves; alert on `connection_up == 0` for
 `for: 5m` yourself if you want to know (not shipped: a low-severity rule on every restart of a
-replica would be noise). A **half-open** endpoint is probed by a call that reports its result (an idempotent call that can fail over, or a notification) and, when nothing is waiting to be sent, by an empty `BatchHeartbeat` the gateway sends to that endpoint alone (the server answers it and changes nothing). One probe is out at a time; a failed probe reopens the endpoint with the longer timeout and the next half-open cycle probes again, so a recovered replica closes on a quiet fleet without waiting for traffic. The heartbeat flush never takes a probe, and avoids an endpoint that is not closed only while a closed endpoint with a connection exists.
+replica would be noise). A **half-open** endpoint is probed by a call that reports its result (an idempotent call that can fail over, or a notification) and, when no call is waiting to probe it, by an empty `BatchHeartbeat` the gateway sends to that endpoint alone (the server ingests nothing: it renews no lease, reads no session directory and writes no presence, but the server counts it as one `BatchHeartbeat` call). One probe is out at a time; a failed probe reopens the endpoint with the longer timeout and the next half-open cycle probes again, so a recovered replica closes on a quiet fleet without waiting for traffic. The probe proves that the server answers and passes its peer check, not that its database is healthy: a replica that answers it but fails real calls closes, then opens again after the failure threshold (`YuzuGatewayUpstreamCircuitOpened` flags that as flapping). A probe that fails is counted under `yuzu_gw_upstream_rpc_errors_total{rpc_name="batch_heartbeat"}`, the label the heartbeat flush uses, so on a gateway with a hung replica that series gains about one error per half-open cycle (10 to 30 s) on top of the flush's own. The heartbeat flush never takes a probe, and avoids an endpoint that is not closed only while a closed endpoint with a connection exists. `upstream_idle_probe` set to `false` turns the idle probe off.
 
 **How it is checked.** The eunit module `yuzu_gw_upstream_endpoint_tests` runs two real listeners
 behind a real channel and the real upstream process: one hung endpoint, one dead endpoint, dead

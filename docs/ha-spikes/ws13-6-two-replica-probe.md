@@ -304,8 +304,9 @@ unpaused. Lab run, one host: it advances #5648 and lifts no gate.
 |---|---|---|---|---|
 | 1 | `43bf5d67b8` | 3 | 0 | the script looked only for the state gauge reading open (sampled every 10 s) and missed it |
 | 2 | `43bf5d67b8`, script fixed to read the open-transitions counter | 3 | 0 | run 1: the recovered endpoint stayed half open 180 s after the unpause, because nothing probed it (see below); runs 2 and 3: no registration reached the hung replica, so nothing was exercised |
-| 3 | idle probe added, registration waves added | 3 | 0 | only the two desync counters, then required flat inside the recovery window |
-| 4 | idle probe, desync counters reported not gated | 3 | **3** | |
+| 3 | idle probe added (gateway image from the working tree of `43bf5d67b8` plus the then-uncommitted fix, tag `s5648b-43bf5d67b8-wip`), registration waves added | 3 | 0 | the breaker checks passed in all three; the run failed only because `unknown_session` and `replay_no_delivery_path` were still required flat inside the 180 s recovery window, and they rise and drain over minutes |
+| 4 | same image as attempt 3 (built before commit `da7b73aa7b`; that commit holds the same code plus later fixes), desync counters reported, not gated | 3 | **3** | the pass is under changed conditions: the open check reads the counter, registration waves were added, and the two desync counters were demoted from gated to reported. Under the original conditions no attempt passed |
+| 5 | gateway image built from the final working tree (`da7b73aa7b` plus the governance fixes: idle-probe pacing and re-drive tick, replay wait, last-gasp avoidance), tag `s5648c-da7b73aa7b-wip2`; same conditions as attempt 4 | 3 | **3** | hung endpoint opened 5 or 6 times per gateway per run, healthy endpoint 0, non-heartbeat errors +18, +22, +21 |
 
 Finding of attempt 2: with one endpoint closed, the aggregate breaker is closed, so the half-open probe path never ran for a
 half-open endpoint beside it, and every other caller avoids that endpoint: on a quiet fleet a recovered replica stayed half

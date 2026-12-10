@@ -420,6 +420,9 @@
 %%%   upstream_rpc_timeout_ms             - longest one proxied call or replay
 %%%                                          may take (default 5000, valid
 %%%                                          100..60000)
+%%%   upstream_idle_probe                 - with several endpoints, probe a half_open
+%%%                                          endpoint with an empty BatchHeartbeat
+%%%                                          when no call does (default true)
 %%%   upstream_{register,replay,inventory}_concurrency,
 %%%   upstream_{register,inventory}_queue_max - permits and wait queues, see
 %%%                                          yuzu_gw_upstream_regulator
@@ -517,6 +520,8 @@
 -define(MIN_CALL_TIMEOUT_MS, 100).
 -define(MAX_CALL_TIMEOUT_MS, 300000).
 -define(DEFAULT_RPC_TIMEOUT_MS, 5000).
+%% The pause before an idle probe that reached no server reports, so it cannot repeat at the speed of a local refusal.
+-define(IDLE_PROBE_PAUSE_MS, 1000).
 -define(MAX_RPC_TIMEOUT_MS, 60000).
 %% Kept back from a caller's deadline for its answer to travel back to the agent,
 %% so the upstream RPC always ends before the agent stops waiting.
@@ -1153,8 +1158,8 @@ endpoint_states() ->
 
 %% @doc The endpoints a caller that sends no breaker result (the heartbeat
 %% flush) should avoid: every endpoint whose breaker is not closed, as long as
-%% one is closed (with none closed it avoids nothing, as it never did while the
-%% breaker was open). Always empty with one endpoint. Never takes a probe.
+%% one is closed AND has a connection (with no such endpoint it avoids nothing,
+%% as it never did while the breaker was open). Always empty with one endpoint. Never takes a probe.
 -spec avoid_set() -> [pos_integer()].
 avoid_set() ->
     case ep_view() of
@@ -1895,10 +1900,11 @@ handle_cast({forward_guardian_message, AgentId, ResponseFrame},
     %% With several endpoints an aggregate half_open means no endpoint is closed, and a
     %% forward never takes a probe, so it would be counted accepted and then refused: drop
     %% it here, counted, as for open. With one endpoint every call passes while half_open.
-    case case CbState of
-             half_open when map_size(State#state.eps) > 1 -> open;
-             _ -> CbState
-         end of
+    GateState = case CbState of
+                    half_open when map_size(State#state.eps) > 1 -> open;
+                    _                                            -> CbState
+                end,
+    case GateState of
         open ->
             logger:debug("Dropping guardian message for ~s (circuit open)",
                          [yuzu_gw_env:log_text(AgentId)]),
@@ -2053,6 +2059,8 @@ handle_info(notify_hwm_tick, #state{notify_pending = Pending, notify_hwm_cur = C
     emit_notify_held(State1),
     {noreply, State1};
 
+handle_info(idle_probe_tick, State) ->
+    {noreply, settle(State)};
 handle_info(circuit_half_open, State) ->
     %% The timer message of a build with one breaker: endpoint 1.
     handle_info({circuit_half_open, 1}, State);
@@ -2348,8 +2356,16 @@ replay_sent(AgentId, Pid, SessionId, Result) ->
             %% again like a stream limit, bounded by the replay deadline, instead of
             %% consuming the entry as failed. With one endpoint it is a failure, as ever.
             case ep_view() of
-                {N, _} when N > 1 -> stream_limit;
-                _                 -> {sent, failed, Result}
+                {N, Eps} when N > 1 ->
+                    %% Wait only while an endpoint is not open (closed, or half_open with its
+                    %% probe out): with every endpoint open nothing will decide soon, and a
+                    %% replay that slept to its deadline would hold a slot for nothing.
+                    case lists:any(fun({_, St, _}) -> St =/= open end, Eps) of
+                        true  -> stream_limit;
+                        false -> {sent, failed, Result}
+                    end;
+                _ ->
+                    {sent, failed, Result}
             end;
         {error, too_many_streams} ->
             %% Not sent: the connection is at the server's stream limit
@@ -3106,11 +3122,29 @@ start_idle_probe(PE, Token, #state{eps = Eps} = State) ->
     Gen = State#state.cb_gen,
     Timeout = rpc_timeout(),
     spawn(fun() ->
-        {R, Info} = do_rpc('BatchHeartbeat', #{heartbeats => [], gateway_node => <<>>},
-                           batch_heartbeat, #{}, Timeout,
-                           #{plan => Plan, failover => none}),
+        {R0, Info} = do_rpc('BatchHeartbeat', #{heartbeats => [], gateway_node => <<>>},
+                            batch_heartbeat, #{}, Timeout,
+                            #{plan => Plan, failover => none}),
+        %% Whatever the server answered, it ANSWERED: a status that blames the request (the
+        %% breaker neither counts it a failure nor a success) is read as a success here, or a
+        %% half_open endpoint that answers every probe that way would be probed again at once,
+        %% for ever. A call that never reached a server (a local refusal, an encode fault) is
+        %% no answer: it is reported after a pause, so it cannot loop at the speed of a local
+        %% refusal.
+        R = case R0 of
+                {ok, _}                  -> R0;
+                {local_error, _}         -> timer:sleep(?IDLE_PROBE_PAUSE_MS), R0;
+                {error, too_many_streams} -> timer:sleep(?IDLE_PROBE_PAUSE_MS), R0;
+                _ -> case is_breaker_failure(R0) of
+                         true  -> R0;
+                         false -> {ok, #{}}
+                     end
+            end,
         gen_server:cast(?SERVER, {rpc_result, Gen, R, Info})
     end),
+    %% Nothing else runs drain on a quiet fleet: if the worker never reports (it was killed),
+    %% this wakes the process once the probe's token has expired, and the endpoint is probed again.
+    _ = erlang:send_after(Timeout + ?PROBE_TOKEN_SLACK_MS + ?IDLE_PROBE_PAUSE_MS, self(), idle_probe_tick),
     State.
 
 %% The endpoint a half_open probe is sent to, with its probe token taken: the

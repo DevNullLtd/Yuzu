@@ -1648,10 +1648,11 @@ groups:
         # half_open series of EVERY configured endpoint at 0 when the gateway
         # starts, so the FIRST open of an endpoint is a 0 -> 1 step that
         # increase() sees (an unseeded first open is invisible to it).
-        # Known gap: a half_open breaker that nothing probes (an idle gateway: no
-        # registration, no held notification) makes no transition, so clause 1
-        # clears 5 minutes after the last open while the breaker is still not
-        # closed; yuzu_gw_upstream_endpoint_state still reads 2 there.
+        # Known gap, only with upstream_idle_probe=false or an endpoint that answers no
+        # probe (the gateway probes a half_open endpoint with an empty BatchHeartbeat
+        # when no call does): a half_open breaker that nothing decides makes no
+        # transition, so clause 1 clears 5 minutes after the last open while the
+        # breaker is still not closed; yuzu_gw_upstream_endpoint_state still reads 2.
         # INITIAL thresholds, to be tuned on a real deployment.
         expr: |
           (
@@ -1687,7 +1688,8 @@ groups:
             charged, so its breaker stays closed and only connection_up 0 shows it. For
             a server that is reachable but failing, read
             yuzu_gw_upstream_rpc_errors_total by code (16 = the server refuses
-            this gateway's certificate, 14 = unavailable, 4 = deadline) and
+            this gateway's certificate, 14 = unavailable, 4 = the server answered
+            deadline exceeded; a client timeout is code="timeout" above) and
             yuzu_gw_upstream_tls_handshake_failures_total by kind, and on the
             server yuzu_server_gateway_peer_denied_total by reason, to tell a
             network or certificate problem from a server that is up but failing;
