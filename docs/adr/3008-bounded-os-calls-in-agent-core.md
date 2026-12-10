@@ -137,7 +137,8 @@ covers the wait for the slot and the call together.
 - `bounded_wait.hpp` is superseded for plugin use. Agent-core and test binaries remain valid
   callers. Existing plugin-local sites are frozen by `tests/test_bounded_os_call_lexical.py` until
   each moves. The gate also refuses the listed direct Windows calls (`OpenFileById` among them), any
-  spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL` or `FSCTL_GET_NTFS_VOLUME_DATA`, a
+  spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL`, `FSCTL_GET_NTFS_VOLUME_DATA` or
+  `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, a
   direct include of the driver, a `_for_test` seam in plugin sources and any spelling of
   `read_file_content_chunk` in a plugin (its allow-list names three files, all in the certificates plugin:
   `certificates_file_leg.hpp`, the POSIX leg the `discover` and `scan` shells share, and
