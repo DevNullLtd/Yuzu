@@ -9281,10 +9281,10 @@ Before upgrading any component:
     identity.
   - **One alert rule ships with them, and it is not calibrated.** `YuzuSparkRegistryVerifyLaneSaturated` (warning, in `docs/prometheus/yuzu-alerts.yml`) reads only the lane maximum and
     fires when the largest verification-lane occupancy any one Windows agent reports stays at or above the lane cap (4) for 15 minutes. Its threshold and hold are not derived from fleet data and
-    must be re-derived before the Registry path check is enabled at scale; until then it can fire only on a forged heartbeat. No alert reads a count. No action is needed on upgrade.
+    must be re-derived before the Registry path check is enabled at scale; until then it can fire only on a forged heartbeat. No alert reads a count, and the alert reads only the lane maximum, so a stopped health sweep leaves it on a stale reading (the freshness gauge shows it; no shipped alert reads that gauge yet). No action is needed on upgrade.
   - **Mixed versions.** An older server ignores the unknown tags and an older agent ships none, so either way the fleet reads as not measured. Upgrading the server first is advisable,
-    but not required. Rolling the server back only removes the ten families. With several core replicas the gauges are per replica; sum the counts in a query, never in an alert, and
-    take the maximum, not the sum, of the lane gauge.
+    but not required. Rolling the server back only removes the ten families. With several core replicas the gauges are per replica; a sum of the counts in a query is a plain total with one replica, and a replica move can double count for up to 90 s;
+    never sum in an alert, and take the maximum, not the sum, of the lane gauge.
   - **Heartbeat tag limit.** An engaged Windows agent carries eight more heartbeat tags. A heartbeat over the gateway's limit (more than 512 status tags) loses every status tag with no
     `..._tag_rejected` increment; see [Metrics](metrics.md#spark-registry-verification-fleet-gauges-7658) and #10044.
   - See [Metrics](metrics.md#spark-registry-verification-fleet-gauges-7658).

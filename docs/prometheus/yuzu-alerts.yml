@@ -8283,10 +8283,11 @@ groups:
             the cap shorter than a minute, a gap of 5 minutes or more in the gauge restarts the 15
             minute hold, and a server restart can resolve the alert or reset the hold. One agent can
             raise this alert. It is a sample rule and a monitoring signal, not control evidence.
-            The one setting that changes lane pressure is the agent option
-            --spark-registry-path-verify-interval: raise it, or set it to 0 to switch the Registry
-            path check off (an agent restart is needed, it acts per endpoint, and it cannot be
-            targeted from this alert). To interpret a persistent firing, ask the Yuzu maintainers
+            Setting the agent option --spark-registry-path-verify-interval to 0 is the only way to
+            remove lane pressure: it turns the periodic check off together with the ancestor event
+            chain. Raising it reduces only the periodic checks, and the number of Registry watches
+            also drives occupancy (an agent restart is needed, it acts per endpoint, and it cannot
+            be targeted from this alert). To interpret a persistent firing, ask the Yuzu maintainers
             through the project's issue tracker.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#spark-registry-verification-fleet-gauges-7658"
 

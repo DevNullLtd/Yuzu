@@ -3063,12 +3063,14 @@ private:
             return;
         }
         // #7658: a watch has now COMMITTED (the one commit chokepoint: watch(), the sweeper's
-        // retry and the sweeper's re-arm all reach it), so stats().registry_verify engages once
-        // the path check is also configured. Under mu_, one relaxed atomic store: no OS call, no
-        // emit(), no fault(), no allocation. commit_locked runs on whichever thread holds mu_:
-        // watch()'s caller, or the sweeper thread for its retry and its re-arm. A fresh
-        // establishment that failed returned above and never reaches this line. Never reset: not
-        // by the last unwatch(), not by stop() (which is sticky).
+        // retry, the sweeper's re-arm and the ancestor re-commit on the verification path all
+        // reach it), so stats().registry_verify engages once the path check is also configured.
+        // Under mu_, one relaxed atomic store: no OS call, no emit(), no fault(), no allocation.
+        // commit_locked runs on whichever thread holds mu_: watch()'s caller, or the sweeper
+        // thread for its retry, its re-arm and the ancestor re-commit on the verification path
+        // (resolve_ancestor_verify_locked). A fresh establishment that failed returned above and
+        // never reaches this line. Never reset: not by the last unwatch(), not by stop() (which
+        // is sticky).
         registry_engaged_.store(true, std::memory_order_relaxed);
         // Retire the superseded key/event (closing a real key signals the OLD event, which is
         // exactly why each probe brings its own) - off-lock. A superseded or retired

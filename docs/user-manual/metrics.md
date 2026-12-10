@@ -3733,10 +3733,11 @@ per core replica (take the maximum across replicas, not the sum).
 
 **Replicas.** Every gauge here is computed by one core replica from the agents it has heard from in the
 last 90 s. The supported topology is one replica, and a gateway reaches one replica through its single
-upstream connection by default, so with one replica "sum across replicas" is just the total. With more
-than one replica a count can be added across replicas, but an agent that moves from one replica to
-another is counted by both for up to 90 s, so a sum can over-count briefly; for the lane gauge take the
-maximum across replicas, never the sum. Never alert on a sum of replicas.
+upstream connection by default, so with one replica "sum across replicas" is just the total. That holds
+per gateway: gateways behind a layer-4 VIP can land on different replicas, so a fleet can still span
+replicas. Counts sum across replicas, but an agent that moves from one replica to another is counted by
+both for up to 90 s, so a sum can over-count briefly; for the lane gauge take the maximum across
+replicas, never the sum. Never alert on a sum of replicas.
 
 **Small cohorts.** In an `os` with a single reporting agent the maximum, or a count of `1`, describes
 that one device's machine-level counters. There is no user, process or key-path attribution in any of
@@ -3801,6 +3802,11 @@ not control evidence. Its limits:
   in the gauge restarts the hold; after a server restart the gauge rebuilds as agents report back and a
   lower maximum computed first can resolve a firing alert or restart the hold.
 - Refusals are routine on a loaded agent, so firing is not a fault by itself.
+- It reads only the lane maximum. If the health sweep stops publishing (a throw earlier in the
+  roll-up), the maximum holds its last value, so the alert can keep firing (or stay silent) on a stale
+  reading until a sweep succeeds. The freshness gauge
+  `yuzu_fleet_health_sweep_last_success_timestamp_seconds` shows it, but no shipped alert reads that
+  gauge yet (a freshness guard is a follow-up).
 
 **What to do when it fires.** Read `yuzu_fleet_spark_registry_verify_workers_active_max{os="windows"}`
 and the refusal row `yuzu_fleet_agents_spark_registry_verify_admission_rejected{os="windows"}` against
@@ -3811,10 +3817,12 @@ recorded for ...`, and the other warning lines listed in `guaranteed-state.md`).
 lane maximum are the two exported signals for refused launches. A resolved alert is not proof of
 repair.
 
-The one setting that changes lane pressure is `--spark-registry-path-verify-interval` (environment
-`YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL`): raise it, or set it to `0` to switch the Registry path
-check off. It is a startup option, so it takes an agent restart, and it acts per endpoint, so it cannot be
-targeted from the alert (the alert names no agent). For help interpreting a persistent firing, ask the Yuzu
+Setting `--spark-registry-path-verify-interval` (environment
+`YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL`) to `0` is the only way to remove lane pressure: it
+turns the periodic check off together with the ancestor event chain. Raising it reduces only the
+periodic checks, and the number of Registry watches also drives occupancy. It is a startup option, so
+it takes an agent restart, and it acts per endpoint, so it cannot be targeted from the alert (the alert
+names no agent). For help interpreting a persistent firing, ask the Yuzu
 maintainers through the project's issue tracker.
 
 **When `..._tag_rejected` stays above 0.** The gauge counts agents per `os` and cannot name one; the

@@ -1415,9 +1415,9 @@ struct RegistryMechanismDebugCounters {
     /// committed name, a `warns_claimed_*` edge) and not from a mechanism-wide count.
     /// Threshold-triggered fault transitions: a watch whose third consecutive undecided
     /// verification result, or whose third unnamed-watch chain event strike (decided results
-    /// between those strikes do not reset it), was turned into a fault. Counted when the transition is decided, so a
-    /// fault whose dispatch later fails is still counted (see `fault_failed`). Also surfaced
-    /// (#7658).
+    /// between those strikes do not reset it), was turned into a fault. Counted when the
+    /// transition is decided, so a fault whose dispatch later fails is still counted (see
+    /// `fault_failed`). Also surfaced (#7658).
     std::uint64_t verify_strike_faults{0};
     /// Verification results excused because the held key answered "deleted" and that was the only
     /// indecision, once per installed handle (a second such answer on the same handle is a strike).

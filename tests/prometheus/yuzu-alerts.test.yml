@@ -10200,7 +10200,9 @@ tests:
   # and keeps firing: a stale gauge holds the alert exactly as a live one would. The second expression records
   # how old the frozen timestamp is (1800 s at minute 30), the signal a freshness guard would read. A guard on
   # that timestamp is a follow-up, NOT part of this rule; when it lands this case changes and RV17 must go
-  # with it, never be edited quietly to green.
+  # with it, never be edited quietly to green. The author of a guard must also seed a FRESH last-success
+  # series into RV1-RV16, not only change RV17: those cases carry no such series, so a guard would
+  # silence every one of them.
   - interval: 1m
     name: spark registry verify lane saturated - a frozen sweep holds the alert (known limit)
     input_series:
