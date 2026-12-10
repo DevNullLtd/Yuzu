@@ -46,7 +46,7 @@ jobs:
   # point, cancelled at its limit on about one run in six in early December 2026).
   #
   # BUDGET: every shard has `timeout-minutes: 10` as a backstop, and is kept to
-  # under about half of it on a normal run. Measured on the green runs of
+  # under about half of it on a normal run. Measured on dev's green runs of
   # 2026-12-06 to 12-08 (63 to 95 per shard), the two wiring shards estimated by
   # moving each run's measured step times (#8380): changelog-docs median 147 s
   # (max 199), wiring-tripwires about 136 s (max about 200), wiring-selftests
@@ -197,10 +197,10 @@ jobs:
   docs-lint-wiring-tripwires:
     name: Docs lint (wiring tripwires)
     runs-on: ubuntu-24.04
-    # The heaviest gates of this shard (the source-mutating self-tests of the file search source,
-    # Forensics tier, live and bundle service-token ceiling, record owner and poll owner gates)
-    # moved to `docs-lint-wiring-selftests` below (#8380): at 3m20s to 5m+ this shard was cancelled
-    # at its limit on loaded runners. See the BUDGET note above the shards.
+    # The heaviest gates of this shard (the source-mutating self-tests of the file search source
+    # and Forensics tier gates; dev also moved four gates main does not have) moved to
+    # `docs-lint-wiring-selftests` below (#8380): at 3m20s to 5m+ this shard was cancelled at its
+    # limit on loaded runners. See the BUDGET note above the shards.
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

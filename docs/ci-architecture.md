@@ -887,10 +887,12 @@ as long as `needs:` and the aggregator's expected-shard set change together.
 Every shard has `timeout-minutes: 10` as a backstop. The real margin is the load: each shard is
 kept to about half its limit on a normal run. Before #8380 the shards had 5 minutes, and the
 wiring-tripwires shard, which ran 3 to 5+ minutes, was cancelled at that limit on about one run in six
-in early December 2026; 6ca9b445f9 then raised that shard alone to 8 minutes. #8380 moved
-six of its heaviest gates, with their self-tests (which mutate the real sources in memory), into
-`docs-lint-wiring-selftests`, which checks out shallow because none of its steps reads git history.
-Measured on the green runs of 2026-12-06 to 12-08, the medians are about 147 s (changelog-docs),
+in early December 2026 (on dev, which carries more wiring gates than main; dev's 6ca9b445f9 then
+raised that shard alone to 8 minutes). On dev, #8380 moved six of its heaviest gates, with their
+self-tests (which mutate the real sources in memory), into `docs-lint-wiring-selftests`, which
+checks out shallow because none of its steps reads git history; main has two of the six (the
+file_search source and Forensics tier gates), and its hotfix moved those two.
+Measured on dev's green runs of 2026-12-06 to 12-08, the medians are about 147 s (changelog-docs),
 136 s (wiring-tripwires), 132 s (wiring-selftests) and 172 s (release-packaging), the two wiring
 figures estimated from each run's measured step times. When a shard's typical run passes about
 5 minutes, move steps or add a shard rather than raising the limit again; the workflow's `BUDGET`
