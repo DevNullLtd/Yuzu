@@ -6269,9 +6269,11 @@ tests:
             value: 1
 
   # YuzuGatewayProcessBacklogged. CASE A -- the registry holds 20,000 messages
-  # from minute 0: firing at 11m with its process label; the router at 50 stays
-  # quiet. CASE B (g2) -- a reconnect herd: 50,000 for 5 minutes, then drained:
-  # never fires. RED if `for:` were under 5m or the threshold dropped.
+  # from minute 0: nothing firing at 2m, firing at 4m with its process label; the
+  # router at 50 stays quiet. CASE B (g2) -- a reconnect herd: 50,000 at minutes
+  # 0 to 2, drained from minute 3: never fires. RED if `for:` were 2m or less
+  # (both instances would be firing at 2m), if it were over 4m (nothing would be
+  # firing at 4m), or if the threshold dropped to 50 or below.
   - interval: 1m
     name: gateway process backlogged - sustained fires for that process, a drained burst does not
     input_series:
@@ -6280,16 +6282,19 @@ tests:
       - series: 'yuzu_gw_process_mailbox_len{job="yuzu-gateway",instance="g1",process="router"}'
         values: "50x20"
       - series: 'yuzu_gw_process_mailbox_len{job="yuzu-gateway",instance="g2",process="registry"}'
-        values: "50000x4 0x16"
+        values: "50000x2 0x17"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", alertstate="firing"}'
-        eval_time: 9m
+        eval_time: 2m
         exp_samples: []
       - expr: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", alertstate="firing"}'
-        eval_time: 11m
+        eval_time: 4m
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", alertstate="firing", instance="g1", job="yuzu-gateway", process="registry", severity="warning"}'
             value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", instance="g2"}'
+        eval_time: 3m
+        exp_samples: []
       - expr: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", instance="g2"}'
         eval_time: 15m
         exp_samples: []

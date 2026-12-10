@@ -17,5 +17,8 @@
   refusal carries a retry delay in the trailer field
   `x-yuzu-retry-after-ms` (setting `register_retry_hint_ms`, default 5000 ms,
   longer the further the gateway is behind, 0 = not sent); no agent daemon
-  reads the field yet, and one that does not is unaffected. See "Bound on
-  agent sessions being started" in `docs/user-manual/gateway.md`.
+  reads the field yet, and one that does not is unaffected. The alert
+  `YuzuGatewayProcessBacklogged` (a gateway process with more than 10,000
+  queued messages, in `docs/prometheus/yuzu-alerts.yml`) now fires after 3
+  minutes, not 10. See "Bound on agent sessions being started" in
+  `docs/user-manual/gateway.md`.
