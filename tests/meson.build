@@ -486,6 +486,7 @@ agent_test_exe = executable(
                                               # same pattern as test_users_posix_actions.cpp
     'unit/test_interaction_parsers.cpp',
     'unit/test_interaction_form_model.cpp',  # interaction native forms: the pure model (validation, layout at a DPI, scroll, answer cleaning, outcome rows, deadlines), every OS
+    'unit/test_interaction_form_tools.cpp',  # interaction Linux dialogs: the pure rules of the zenity and notify-send legs (environment, display test, command lines, what each ending means, a form run against a scripted runner), every OS
     'unit/test_session_bridge_wire.cpp',   # user-session bridge: frame codec, helper-row checks against the server's parser, payload budgets
     'unit/test_session_bridge_route.cpp',  # user-session bridge: pure declaration, routing, targeting and aggregation decisions
     'unit/test_session_bridge.cpp',        # user-session bridge: the daemon side over a scripted backend and pipe (no process, pipe or file)

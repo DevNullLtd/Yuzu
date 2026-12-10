@@ -408,6 +408,9 @@ struct FormAnswers {
     FormEnd end{FormEnd::unavailable};
     FormButton button{FormButton::none}; ///< a message's button
     std::vector<std::string> answers;    ///< an input's one answer, or a survey's, one per question
+    /// Why the form could not be shown, as the provenance token to report (`unavailable` only). Empty:
+    /// the window could not be made.
+    std::string unavailable_cause;
 };
 
 struct FormWait {
@@ -481,10 +484,11 @@ namespace detail {
     return out;
 }
 
-/// The answer for a form that could not be shown, however that came about.
-[[nodiscard]] inline CallOutcome could_not_show() {
+/// The answer for a form that could not be shown, however that came about. `cause` is the provenance
+/// token of why, or empty when the window could not be made.
+[[nodiscard]] inline CallOutcome could_not_show(std::string_view cause = {}) {
     return not_answered("status|unavailable|dialog could not be shown", YUZU_RESULT_STATUS_UNAVAILABLE,
-                        "interaction:window_create_failed");
+                        cause.empty() ? std::string{"interaction:window_create_failed"} : std::string{cause});
 }
 
 [[nodiscard]] inline std::string_view button_word(FormButton b) {
@@ -520,7 +524,7 @@ namespace detail {
         return not_answered("status|unavailable|dialog cancelled", YUZU_RESULT_STATUS_CONSTRAINED,
                             "interaction:dialog_cancelled");
     case FormEnd::unavailable:
-        return detail::could_not_show();
+        return detail::could_not_show(answers.unavailable_cause);
     case FormEnd::submitted:
     case FormEnd::dismissed:
         break;
