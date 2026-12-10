@@ -35,33 +35,32 @@ flowchart LR
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `baseboard` | ✅ supported · rung 1 · GetSystemFirmwareTable('RSMB') SMBIOS type 2 via the shared SMBIOS walker | 🟡 planned · rung 1 · no public source on Apple hardware; a later change declares it unsupported | 🟡 planned · rung 1 · /sys/class/dmi/id/board_{vendor,name,serial} + SMBIOS type 2 |
+| `baseboard` | ✅ supported · rung 1 · GetSystemFirmwareTable('RSMB') SMBIOS type 2 via the shared SMBIOS walker | ⛔ unsupported | 🟡 planned · rung 1 · /sys/class/dmi/id/board_{vendor,name,serial} + SMBIOS type 2 |
 | `bios` | ✅ supported · rung 1 · WMI Win32_BIOS | ✅ supported · rung 2 · run_bounded_subprocess(system_profiler SPHardwareDataType) + native parser (hardware_macos_bios.hpp) | ✅ supported · rung 1 · /sys/class/dmi/id/bios_vendor + bios_version + bios_date |
-| `chassis` | ✅ supported · rung 1 · GetSystemFirmwareTable('RSMB') SMBIOS type 3 via the shared SMBIOS walker | 🟡 planned · rung 1 · no public source on Apple hardware; a later change declares it unsupported | 🟡 planned · rung 1 · /sys/class/dmi/id/chassis_{type,serial,asset_tag} + SMBIOS type 3 |
+| `chassis` | ✅ supported · rung 1 · GetSystemFirmwareTable('RSMB') SMBIOS type 3 via the shared SMBIOS walker | ⛔ unsupported | 🟡 planned · rung 1 · /sys/class/dmi/id/chassis_{type,serial,asset_tag} + SMBIOS type 3 |
 | `disks` | ✅ supported · rung 1 · WMI Win32_DiskDrive; bus and media from IOCTL_STORAGE_QUERY_PROPERTY on a zero-access drive handle | ✅ supported · rung 2 · run_bounded_subprocess(system_profiler SPStorageDataType SPNVMeDataType SPSerialATADataType -json) + native parser (hardware_disks_macos.hpp) | ✅ supported · rung 1 · /sys/block/*/{size,device/model} native walk |
 | `drivers` | ✅ supported · rung 1 · WMI Win32_PnPSignedDriver | ⛔ unsupported | ✅ supported · rung 1 · /proc/modules |
 | `drivers_inventory` | ✅ supported · rung 1 · WMI Win32_PnPSignedDriver (DeviceName, DriverVersion, DriverDate, DriverProviderName, DeviceClass, Signer, IsSigned, InfName, HardWareID), bounded | ⛔ unsupported | ✅ supported · rung 1 · /proc/modules + /sys/module/<m>/{version,taint} bounded no-follow reads |
-| `machine_id` | ✅ supported · rung 1 · HMAC-SHA256 (fixed public label) of the registry MachineGuid | 🟡 planned · rung 1 · no public source beyond the hardware UUID `system` already reports; a later change declares it unsupported | 🟡 planned · rung 1 · keyed hash of /etc/machine-id |
+| `machine_id` | ✅ supported · rung 1 · HMAC-SHA256 (fixed public label) of the registry MachineGuid | ⛔ unsupported | 🟡 planned · rung 1 · keyed hash of /etc/machine-id |
 | `manufacturer` | ✅ supported · rung 1 · WMI Win32_ComputerSystem.Manufacturer | ✅ supported · rung 1 · sysctlbyname(hw.manufacturer) | ✅ supported · rung 1 · /sys/class/dmi/id/sys_vendor |
-| `memory` | ✅ supported · rung 1 · WMI Win32_PhysicalMemory | 🟡 constrained · rung 1 · sysctlbyname(hw.memsize) | 🟡 constrained · rung 2 · run_bounded_subprocess(dmidecode -t memory) |
+| `memory` | ✅ supported · rung 1 · WMI Win32_PhysicalMemory | 🟡 constrained · rung 2 · sysctlbyname(hw.memsize) + run_bounded_subprocess(system_profiler SPMemoryDataType -json) | 🟡 constrained · rung 2 · run_bounded_subprocess(dmidecode -t memory) |
 | `model` | ✅ supported · rung 1 · WMI Win32_ComputerSystem.Model | ✅ supported · rung 1 · sysctlbyname(hw.model) | ✅ supported · rung 1 · /sys/class/dmi/id/product_name |
-| `processors` | ✅ supported · rung 1 · WMI Win32_Processor | ✅ supported · rung 1 · sysctlbyname(machdep.cpu.*, hw.*cpu*) | ✅ supported · rung 1 · /proc/cpuinfo |
-| `swap` | ✅ supported · rung 1 · WMI Win32_PageFileUsage + Win32_PageFileSetting | 🟡 planned · rung 1 · sysctlbyname(vm.swapusage) | 🟡 planned · rung 1 · /proc/swaps |
+| `processors` | ✅ supported · rung 1 · WMI Win32_Processor | ✅ supported · rung 1 · sysctlbyname(machdep.cpu.*, hw.*cpu*, hw.packages) | ✅ supported · rung 1 · /proc/cpuinfo |
+| `swap` | ✅ supported · rung 1 · WMI Win32_PageFileUsage + Win32_PageFileSetting | ✅ supported · rung 1 · sysctlbyname(vm.swapusage) | 🟡 planned · rung 1 · /proc/swaps |
 | `system` | ✅ supported · rung 1 · WMI Win32_BIOS.SerialNumber + Win32_ComputerSystemProduct.UUID | ✅ supported · rung 1 · IOServiceGetMatchingService(IOPlatformExpertDevice) + IORegistryEntryCreateCFProperty(kIOPlatformSerialNumberKey/kIOPlatformUUIDKey) | ✅ supported · rung 1 · /sys/class/dmi/id/product_serial + product_uuid |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
-- **`baseboard` / macOS** — not read yet: one unsupported status row, macos:planned
+- **`baseboard` / macOS** — no public SMBIOS API on macOS: one unsupported status row, macos:public_smbios_api:absent
 - **`baseboard` / Linux** — not read yet: one unsupported status row, linux:planned
-- **`chassis` / macOS** — not read yet: one unsupported status row, macos:planned
+- **`chassis` / macOS** — no public SMBIOS API on macOS: one unsupported status row, macos:public_smbios_api:absent
 - **`chassis` / Linux** — not read yet: one unsupported status row, linux:planned
 - **`drivers_inventory` / macOS** — no public kext/dext enumeration API
 - **`drivers_inventory` / Linux** — signed state is derived from the per-module taint flag E only; signer, INF, hardware id and date have no Linux source
-- **`machine_id` / macOS** — not read yet: one unsupported status row, macos:planned
+- **`machine_id` / macOS** — no OS machine identifier beyond the hardware UUID `system` already reports: one unsupported status row, macos:os_machine_id:absent
 - **`machine_id` / Linux** — not read yet: one unsupported status row, linux:planned
-- **`memory` / macOS** — aggregate total only, no per-DIMM breakdown (macOS has no public per-DIMM API)
+- **`memory` / macOS** — one aggregate row: total, memory type and manufacturer; no per-DIMM breakdown (macOS has no public per-DIMM API)
 - **`memory` / Linux** — falls back to the aggregate MemTotal from /proc/meminfo (no per-DIMM detail) when dmidecode is unavailable or unprivileged
-- **`swap` / macOS** — not read yet: one unsupported status row, macos:planned
 - **`swap` / Linux** — not read yet: one unsupported status row, linux:planned
 <!-- END GENERATED -->
 
@@ -97,7 +96,7 @@ Pipe-delimited rows, one per record via `write_output()`. Scalar actions (`manuf
 | `row_kind` | string | `status` `baseboard` | Windows, Linux, macOS | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), baseboard (one per record read). |
 | `vendor` | string | - | Windows, Linux, macOS | `ASUSTeK COMPUTER INC.` | Baseboard vendor, or "-" when absent. Status rows: the action name. |
 | `product` | string | - | Windows, Linux, macOS | `PRIME B450M-A` | Baseboard product name, or "-" when absent. Status rows: the level (supported, constrained or unsupported). |
-| `serial` | string | - | Windows, Linux, macOS | `-` | Baseboard serial number, or "-" when absent. Status rows: the reason token (<os>:planned until the leg lands, a failure token on a degraded read, or "-"). |
+| `serial` | string | - | Windows, Linux, macOS | `-` | Baseboard serial number, or "-" when absent. Status rows: the reason token (linux:planned until the Linux leg lands, an absent-source or failure token, or "-"). |
 | `source` | string | - | Windows, Linux, macOS | `/sys/class/dmi/id` | Where the value was read from, or "-" when absent. Absent on status rows. |
 
 **`device.hardware.bios` — `bios_vendor|bios_version|bios_date`**
@@ -115,7 +114,7 @@ Pipe-delimited rows, one per record via `write_output()`. Scalar actions (`manuf
 | `row_kind` | string | `status` `chassis` | Windows, Linux, macOS | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), chassis (one per record read). |
 | `type` | string | - | Windows, Linux, macOS | `Desktop` | Chassis type (SMBIOS type 3), or "-" when absent. Status rows: the action name. |
 | `serial` | string | - | Windows, Linux, macOS | `-` | Chassis serial number, or "-" when absent. Status rows: the level (supported, constrained or unsupported). |
-| `asset_tag` | string | - | Windows, Linux, macOS | `-` | Chassis asset tag, or "-" when absent. Status rows: the reason token (<os>:planned until the leg lands, a failure token on a degraded read, or "-"). |
+| `asset_tag` | string | - | Windows, Linux, macOS | `-` | Chassis asset tag, or "-" when absent. Status rows: the reason token (linux:planned until the Linux leg lands, an absent-source or failure token, or "-"). |
 | `source` | string | - | Windows, Linux, macOS | `/sys/class/dmi/id` | Where the value was read from, or "-" when absent. Absent on status rows. |
 
 **`device.hardware.disks` — `index|model|size_gb|media_type|interface`**
@@ -161,7 +160,7 @@ Pipe-delimited rows, one per record via `write_output()`. Scalar actions (`manuf
 | `row_kind` | string | `status` `machine_id` | Windows, Linux, macOS | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), machine_id (one per record read). |
 | `hash_hex` | string | - | Windows, Linux, macOS | `-` | Keyed hash of the machine identifier, hex, or "-" when absent. Status rows: the action name. |
 | `algorithm` | string | - | Windows, Linux, macOS | `-` | Name of the keyed hash used, or "-" when absent. Status rows: the level (supported, constrained or unsupported). |
-| `source` | string | - | Windows, Linux, macOS | `/etc/machine-id` | Where the identifier was read from, or "-" when absent. Status rows: the reason token (<os>:planned until the leg lands, a failure token on a degraded read, or "-"). |
+| `source` | string | - | Windows, Linux, macOS | `/etc/machine-id` | Where the identifier was read from, or "-" when absent. Status rows: the reason token (linux:planned until the Linux leg lands, an absent-source or failure token, or "-"). |
 
 **`device.hardware.manufacturer` — `manufacturer`**
 
@@ -175,9 +174,9 @@ Pipe-delimited rows, one per record via `write_output()`. Scalar actions (`manuf
 |---|---|---|---|---|---|
 | `slot` | string | - | Windows, Linux | `DIMM_A2` | DIMM locator on Windows/Linux dmidecode, or the fixed literal "total" for an aggregate-only row (macOS always, Linux when dmidecode is unavailable or unprivileged). Values: free text locator, or the literal "total". |
 | `size_mb` | int64 | - | Windows, Linux, macOS | `8192` | Module capacity in MB, or the aggregate total in MB on an aggregate-only row. Values: integer. |
-| `type` | string | - | Windows, Linux | `DDR4` | Memory type (DDR2/DDR3/DDR4/DDR5); "unknown" on every aggregate-only row (macOS, and the Linux /proc/meminfo fallback carry no type). Values: DDR2, DDR3, DDR4, DDR5, or the sentinel "unknown". |
+| `type` | string | - | Windows, Linux, macOS | `DDR4` | Memory type (DDR2/DDR3/DDR4/DDR5 on Windows and Linux dmidecode; the system_profiler dimm_type string, e.g. LPDDR5, on macOS); "unknown" when unread, and on the Linux /proc/meminfo fallback. Values: a memory type name, or the sentinel "unknown". |
 | `speed_mhz` | int32 | - | Windows, Linux | `3600` | Module speed in MHz; 0 on every aggregate-only row. Values: integer, or 0 on an aggregate-only row. |
-| `manufacturer` | string | - | Windows, Linux | `Micron Technology` | DIMM manufacturer string as the module reports it; "-" when it reports filler or nothing, and on Linux until its leg reads it. Windows reads Win32_PhysicalMemory.Manufacturer. Values: free text, or "-". |
+| `manufacturer` | string | - | Windows, Linux, macOS | `Micron Technology` | DIMM manufacturer string as the module reports it; "-" when it reports filler or nothing, and on Linux until its leg reads it. Windows reads Win32_PhysicalMemory.Manufacturer; macOS reads the system_profiler dimm_manufacturer string. Values: free text, or "-". |
 | `part_number` | string | - | Windows, Linux | `CT32G56C46S5.C8BA` | DIMM part number, right-trimmed; "-" when the module reports filler or nothing, and on Linux until its leg reads it. Windows reads Win32_PhysicalMemory.PartNumber. Values: free text, or "-". |
 | `serial` | string | - | Windows, Linux | `0A1B2C3D` | DIMM serial number as the module reports it; "-" when it reports filler or nothing, and on Linux until its leg reads it. Windows reads Win32_PhysicalMemory.SerialNumber. Values: free text, or "-". |
 
@@ -191,7 +190,7 @@ Pipe-delimited rows, one per record via `write_output()`. Scalar actions (`manuf
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `index` | int32 | - | Windows, Linux, macOS | `0` | Physical socket index (Linux DMI "physical id"; always 0 on macOS; enumeration order on Windows). Values: integer, 0-based. |
+| `index` | int32 | - | Windows, Linux, macOS | `0` | Physical socket index (Linux DMI "physical id"; processor package order on macOS; enumeration order on Windows). Values: integer, 0-based. |
 | `model` | string | - | Windows, Linux, macOS | `AMD Ryzen 9 5900X 12-Core Processor` | CPU brand/model string, or "unknown" when no CPU rows were found. Values: free text, or the sentinel "unknown". |
 | `cores` | int32 | - | Windows, Linux, macOS | `12` | Physical core count for this socket. Values: integer. |
 | `threads` | int32 | - | Windows, Linux, macOS | `24` | Logical thread count for this socket. Values: integer. |
@@ -206,7 +205,7 @@ Pipe-delimited rows, one per record via `write_output()`. Scalar actions (`manuf
 | `row_kind` | string | `status` `swap` | Windows, Linux, macOS | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), swap (one per record read). |
 | `device` | string | - | Windows, Linux, macOS | `/dev/sda3` | Swap device or page-file path, or "-" when absent. Backslashes are written as "/" (the plugin row escape), so C:\pagefile.sys reads C:/pagefile.sys. Status rows: the action name. |
 | `total_mb` | string | - | Windows, Linux, macOS | `8192` | Total size in MB, or "-" when unread. Status rows: the level (supported, constrained or unsupported). |
-| `used_mb` | string | - | Windows, Linux, macOS | `512` | Used size in MB, or "-" when unread. Status rows: the reason token (<os>:planned until the leg lands, a failure token on a degraded read, or "-"). |
+| `used_mb` | string | - | Windows, Linux, macOS | `512` | Used size in MB, or "-" when unread. Status rows: the reason token (linux:planned until the Linux leg lands, an absent-source or failure token, or "-"). |
 | `source` | string | - | Windows, Linux, macOS | `/proc/swaps` | Where the value was read from, or "-" when absent. Absent on status rows. |
 
 **`device.hardware.system` — `serial|system_uuid`**
@@ -249,7 +248,7 @@ The provenance of a constrained `drivers_inventory` result is the same token lis
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-03 · NT SERVICE virtual service account (not an administrator); serial numbers, UUID and machine-id hash replaced with synthetic values; the drivers_inventory block was captured 2026-11-04 as an interactive user (elevated) with the computer-device GUID and peripheral BLE addresses redacted; the disks block was captured 2026-11-27 under the same virtual service account, on a host with a different drive · leg-hash fb22eb119f13
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-03 · NT SERVICE virtual service account (not an administrator); serial numbers, UUID and machine-id hash replaced with synthetic values; the drivers_inventory block was captured 2026-11-04 as an interactive user (elevated) with the computer-device GUID and peripheral BLE addresses redacted; the disks block was captured 2026-11-27 under the same virtual service account, on a host with a different drive · leg-hash 84d76679f289
 
 ```
 == action=manufacturer
@@ -336,7 +335,7 @@ machine_id|40ac51d528153ea3962cfd69f25d3a9d8c918da8e824fc223d5c96a1c1a2b51c|hmac
 [result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 27.0.1 arm64 · bare-metal · 2026-11-03 · euid 501; serial and UUID replaced with synthetic values · leg-hash fb22eb119f13
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; serial and UUID replaced with synthetic values · leg-hash 84d76679f289
 
 ```
 == action=manufacturer
@@ -344,25 +343,25 @@ manufacturer|Apple Inc.
 [result_status] UNDECLARED / UNKNOWN
 
 == action=model
-model|Mac17,8
+model|Mac16,10
 [result_status] UNDECLARED / UNKNOWN
 
 == action=bios
 bios_vendor|Apple
-bios_version|20457.1.29
+bios_version|20457.41.3
 bios_date|N/A
 [result_status] UNDECLARED / UNKNOWN
 
 == action=processors
-cpu|0|Apple M5 Pro|18|18|0|-|-
+cpu|0|Apple M4|10|10|0|-|-
 [result_status] UNDECLARED / UNKNOWN
 
 == action=memory
-dimm|total|24576|unknown|0|-|-|-
-[result_status] UNDECLARED / UNKNOWN
+dimm|total|32768|LPDDR5|0|Micron|-|-
+[result_status] CONSTRAINED / PARTIAL / macos:per_dimm_api:absent
 
 == action=disks
-disk|0|APPLE SSD AP1024Z|931|SSD|NVMe
+disk|0|APPLE SSD AP0512Z|465|SSD|NVMe
 [result_status] UNDECLARED / UNKNOWN
 
 == action=drivers
@@ -375,27 +374,28 @@ system_uuid|00000000-0000-0000-0000-000000000001
 [result_status] UNDECLARED / UNKNOWN
 
 == action=chassis
-status|chassis|unsupported|macos:planned
-[result_status] UNAVAILABLE / UNKNOWN / macos:planned
+status|chassis|unsupported|macos:public_smbios_api:absent
+[result_status] UNAVAILABLE / UNKNOWN / macos:public_smbios_api:absent
 
 == action=baseboard
-status|baseboard|unsupported|macos:planned
-[result_status] UNAVAILABLE / UNKNOWN / macos:planned
+status|baseboard|unsupported|macos:public_smbios_api:absent
+[result_status] UNAVAILABLE / UNKNOWN / macos:public_smbios_api:absent
 
 == action=swap
-status|swap|unsupported|macos:planned
-[result_status] UNAVAILABLE / UNKNOWN / macos:planned
+status|swap|supported|-
+swap|/System/Volumes/VM/swapfile|4096|3044|sysctl
+[result_status] OK / FULL
 
 == action=machine_id
-status|machine_id|unsupported|macos:planned
-[result_status] UNAVAILABLE / UNKNOWN / macos:planned
+status|machine_id|unsupported|macos:os_machine_id:absent
+[result_status] UNAVAILABLE / UNKNOWN / macos:os_machine_id:absent
 
 == action=drivers_inventory
 status|drivers_inventory|unsupported|macos:no_enumeration_api
 [result_status] UNAVAILABLE / PARTIAL / macos:no_enumeration_api
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · bare-metal · 2026-11-03 · euid 1000; the drivers_inventory block was captured 2026-11-04 on a vm as euid 0 · leg-hash fb22eb119f13
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · bare-metal · 2026-11-03 · euid 1000; the drivers_inventory block was captured 2026-11-04 on a vm as euid 0 · leg-hash 84d76679f289
 
 ```
 == action=manufacturer
@@ -491,9 +491,9 @@ driver_inv|tun|-|-|kernel|module|-|-|-|-
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/hardware/src/hardware_disks_macos.hpp` · `agents/plugins/hardware/src/hardware_disks_win.hpp` · `agents/plugins/hardware/src/hardware_drivers_inventory.hpp` · `agents/plugins/hardware/src/hardware_estate_emit.hpp` · `agents/plugins/hardware/src/hardware_estate_legs.hpp` · `agents/plugins/hardware/src/hardware_estate_parsers.hpp` · `agents/plugins/hardware/src/hardware_estate_win.cpp` · `agents/plugins/hardware/src/hardware_estate_win.hpp` · `agents/plugins/hardware/src/hardware_linux_parsers.hpp` · `agents/plugins/hardware/src/hardware_macos_bios.hpp` · `agents/plugins/hardware/src/hardware_plugin.cpp` · `agents/plugins/hardware/src/hardware_wmi_rows.hpp`
+- Plugin: `agents/plugins/hardware/src/hardware_disks_macos.hpp` · `agents/plugins/hardware/src/hardware_disks_win.hpp` · `agents/plugins/hardware/src/hardware_drivers_inventory.hpp` · `agents/plugins/hardware/src/hardware_estate_emit.hpp` · `agents/plugins/hardware/src/hardware_estate_legs.hpp` · `agents/plugins/hardware/src/hardware_estate_parsers.hpp` · `agents/plugins/hardware/src/hardware_estate_win.cpp` · `agents/plugins/hardware/src/hardware_estate_win.hpp` · `agents/plugins/hardware/src/hardware_linux_parsers.hpp` · `agents/plugins/hardware/src/hardware_macos_bios.hpp` · `agents/plugins/hardware/src/hardware_macos_estate.hpp` · `agents/plugins/hardware/src/hardware_plugin.cpp` · `agents/plugins/hardware/src/hardware_wmi_rows.hpp`
 - Definitions: `content/definitions/hardware.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
-- Tests: `tests/test_hardware_definition.py` · `tests/unit/server/test_hardware_ci_read_cap_pg.cpp` · `tests/unit/server/test_hardware_list_model.cpp` · `tests/unit/server/test_hardware_routes.cpp` · `tests/unit/server/test_hardware_sync_routes.cpp` · `tests/unit/server/test_hardware_ui.cpp` · `tests/unit/test_hardware_device_identity_posix_actions.cpp` · `tests/unit/test_hardware_disks_macos.cpp` · `tests/unit/test_hardware_disks_win.cpp` · `tests/unit/test_hardware_drivers_inventory.cpp` · `tests/unit/test_hardware_estate_parsers.cpp` · `tests/unit/test_hardware_linux_parsers.cpp` · `tests/unit/test_hardware_local_dispatcher.cpp` · `tests/unit/test_hardware_macos_bios.cpp`
+- Tests: `tests/test_hardware_definition.py` · `tests/unit/server/test_hardware_ci_read_cap_pg.cpp` · `tests/unit/server/test_hardware_list_model.cpp` · `tests/unit/server/test_hardware_routes.cpp` · `tests/unit/server/test_hardware_sync_routes.cpp` · `tests/unit/server/test_hardware_ui.cpp` · `tests/unit/test_hardware_device_identity_posix_actions.cpp` · `tests/unit/test_hardware_disks_macos.cpp` · `tests/unit/test_hardware_disks_win.cpp` · `tests/unit/test_hardware_drivers_inventory.cpp` · `tests/unit/test_hardware_estate_parsers.cpp` · `tests/unit/test_hardware_linux_parsers.cpp` · `tests/unit/test_hardware_local_dispatcher.cpp` · `tests/unit/test_hardware_macos_bios.cpp` · `tests/unit/test_hardware_macos_estate.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
 <!-- END GENERATED -->

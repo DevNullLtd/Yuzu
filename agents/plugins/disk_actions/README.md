@@ -6,7 +6,7 @@
 | **What it does** | Reports physical drive health and the mapping between drives and the logical volumes they back |
 | **Version** | 1.0.0 |
 | **Kind** | Collector · read-only · on-demand |
-| **Platforms** | Windows ✅ · macOS 🟡 constrained · Linux 🟡 planned |
+| **Platforms** | Windows ✅ · macOS ✅ · Linux 🟡 planned |
 | **Actions** | `partitions` (definition `crossplatform.storage.partitions`) · `smart` (definition `crossplatform.storage.smart`) · `topology` (definition `crossplatform.storage.topology`) · `volumes` (definition `crossplatform.storage.volumes`) |
 | **Security** | securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
 | **Roles** | execute: endpoint-admin, endpoint-operator · author: content-author |
@@ -88,21 +88,21 @@ On Windows the physical drive comes from the volume's disk extents, so a spanned
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `partitions` | 🟡 constrained · rung 1 · WMI Win32_DiskPartition + Win32_LogicalDiskToPartition + Win32_LogicalDisk (bounded) | 🟡 planned · rung 1 · diskutil list + getmntinfo | 🟡 planned · rung 1 · /proc/self/mountinfo + /sys/block/*/<part> |
+| `partitions` | 🟡 constrained · rung 1 · WMI Win32_DiskPartition + Win32_LogicalDiskToPartition + Win32_LogicalDisk (bounded) | ✅ supported · rung 2 · run_bounded_subprocess(diskutil list -plist internal physical) | 🟡 planned · rung 1 · /proc/self/mountinfo + /sys/block/*/<part> |
 | `smart` | ✅ supported · rung 1 · IOCTL_STORAGE_QUERY_PROPERTY (StorageDeviceProperty + StorageDeviceSeekPenaltyProperty + StorageDeviceProtocolSpecificProperty, NVMe log page 0x02) | 🟡 constrained · rung 1 · IOKit IOBlockStorageDevice device characteristics | ⛔ unsupported |
-| `topology` | 🟡 planned · rung 1 · no source ruled; stays planned | 🟡 planned · rung 1 · diskutil apfs list | 🟡 planned · rung 1 · /sys/block/dm-*/dm/{name,uuid}, md*/md, slaves |
+| `topology` | 🟡 planned · rung 1 · no source ruled; stays planned | ✅ supported · rung 2 · run_bounded_subprocess(diskutil apfs list -plist; diskutil list -plist internal physical) | 🟡 planned · rung 1 · /sys/block/dm-*/dm/{name,uuid}, md*/md, slaves |
 | `volumes` | 🟡 constrained · rung 1 · FindFirstVolumeW + IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS + GetVolumePathNamesForVolumeNameW | 🟡 constrained · rung 1 · IOKit IOMedia provider walk + getmntinfo_r_np(3) MNT_NOWAIT | ⛔ unsupported |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
 - **`partitions` / Windows** — one row per partition Windows exposes through Win32_DiskPartition, with its drive letters; the 16 MiB Microsoft Reserved partition is not listed by that class, and a volume mounted on a folder rather than a drive letter shows no mount point
-- **`partitions` / macOS** — not read yet: one unsupported status row, macos:planned
+- **`partitions` / macOS** — one row per partition of an internal physical disk; external disks and disk images are not listed, and a partition that backs an APFS container shows no mount point (the volumes inside it are mounted from the synthesized disk, which `volumes` reports)
 - **`partitions` / Linux** — not read yet: one unsupported status row, linux:planned
 - **`smart` / Windows** — the device handle is opened with zero access rights, which an unprivileged service account may do; wear and spare figures come from the NVMe SMART/Health log and are therefore reported only for NVMe devices, with SATA and USB drives reporting identity and media type but 'unknown' health
 - **`smart` / macOS** — reports device identity (model, medium type) and whether the device advertises NVMe SMART, but NOT the health attributes themselves: wear, available spare and the critical-warning flag are reachable only through Apple's private IONVMeSMARTUserClient selector interface, which is undocumented and version-fragile, so health reports 'unknown' on this platform rather than a guess
 - **`smart` / Linux** — not implemented in this change: no mechanism could be bound, because every Linux host available for the spike exposed virtualised disks only (WSL2 reports four 'Virtual Disk' SCSI nodes and no /dev/nvme* character devices), and shipping an NVME_IOCTL_ADMIN_CMD path written from documentation but never exercised is exactly how a dead leg reaches production. Binding it needs a Linux host with real storage, or a VM with disk passthrough; neither was reachable when this shipped
 - **`topology` / Windows** — not read yet: one unsupported status row, windows:planned
-- **`topology` / macOS** — not read yet: one unsupported status row, macos:planned
+- **`topology` / macOS** — one row per APFS container on internal physical disks; containers on external disks or disk images are omitted, and an AppleRAID or CoreStorage partition makes the answer constrained (macos:topology:non_apfs_set_unread) because its set is not read
 - **`topology` / Linux** — not read yet: one unsupported status row, linux:planned
 - **`volumes` / Windows** — maps volumes to the physical drives backing them; a volume spanning several drives (a spanned or striped dynamic volume) reports every drive it touches, and a volume with no assigned drive letter or mount point reports '-' for mount points rather than being omitted
 - **`volumes` / macOS** — one row per IOMedia object, keyed on that object's BSD name, carrying the physical whole disk that backs it and any mount points it serves; the physical disk is resolved by walking the IOKit provider chain, so a volume inside a synthesized APFS container correctly reports the underlying drive rather than the container; a media object that maps nothing -- a whole disk serving no mount point -- is omitted, because this action carries only the physical-to-logical join and such a row has no join to carry
@@ -137,12 +137,12 @@ Pipe-delimited rows, one per drive, volume or partition. Field 0 is a literal di
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
 | `row_kind` | string | `status` `partition` | Windows, Linux, macOS | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), partition (one per record read). |
-| `disk` | string | - | Windows, Linux, macOS | `disk0` | Physical disk the partition belongs to (Windows: PhysicalDrive<N>, the spelling smart and volumes use). Status rows: the action name. |
-| `partition` | string | - | Windows, Linux, macOS | `disk0s2` | Partition identifier (Windows: the provider's DeviceID, e.g. "Disk #0, Partition #1", 0-based). Status rows: the level (supported, constrained or unsupported). |
-| `size_bytes` | string | - | Windows, Linux, macOS | `494384795648` | Partition size in bytes, or "-" when unread. Status rows: the reason token(s), comma-separated (windows:partitions:..., or <os>:planned), or "-" when clean. |
-| `type` | string | - | Windows, Linux, macOS | `apfs` | Partition type or filesystem hint, or "-" (Windows: the Win32_DiskPartition.Type string, e.g. "GPT: Basic Data"). Absent on status rows. |
-| `mount_points` | string | - | Windows, Linux, macOS | `/` | Comma-separated mount points or drive letters, or "-". On Windows "-" means no drive letter was mapped, unless detail says mount_points_unread or mount_points_partial, in which case the mapping could not be fully read or trusted (including a local fixed drive letter no partition was associated with). Windows shows drive letters only (a folder mount shows "-"). Absent on status rows. |
-| `detail` | string | - | Windows, Linux, macOS | `-` | Free text, or "-" (Windows: the fixed token wmi, wmi,mount_points_unread or wmi,mount_points_partial). Absent on status rows. |
+| `disk` | string | - | Windows, Linux, macOS | `disk0` | Physical disk the partition belongs to (Windows: PhysicalDrive<N>; macOS: disk<N>; the spelling smart and volumes use). Status rows: the action name. |
+| `partition` | string | - | Windows, Linux, macOS | `disk0s2` | Partition identifier (Windows: the provider's DeviceID, e.g. "Disk #0, Partition #1", 0-based; macOS: disk<N>s<M>). Status rows: the level (supported, constrained or unsupported). |
+| `size_bytes` | string | - | Windows, Linux, macOS | `494384795648` | Partition size in bytes, or "-" when unread. Status rows: the reason token(s), comma-separated (windows:partitions:..., macos:partitions:..., macos:diskutil_list:<cause> or linux:planned), or "-" when clean. |
+| `type` | string | - | Windows, Linux, macOS | `apfs` | Partition type or filesystem hint, or "-" (Windows: the Win32_DiskPartition.Type string, e.g. "GPT: Basic Data"; macOS: the diskutil content type, e.g. "Apple_APFS"). Absent on status rows. |
+| `mount_points` | string | - | Windows, Linux, macOS | `/` | Comma-separated mount points or drive letters, or "-". On Windows "-" means no drive letter was mapped, unless detail says mount_points_unread or mount_points_partial, in which case the mapping could not be fully read or trusted (including a local fixed drive letter no partition was associated with). Windows shows drive letters only (a folder mount shows "-"). On macOS a partition that backs an APFS container shows "-": its volumes are mounted from the synthesized disk, which volumes reports. Absent on status rows. |
+| `detail` | string | - | Windows, Linux, macOS | `-` | Free text, or "-" (Windows: the fixed token wmi, wmi,mount_points_unread or wmi,mount_points_partial; macOS: diskutil). Absent on status rows. |
 
 **`crossplatform.storage.smart` — `device|model|bus|media|health|pct_used|spare_pct|detail`**
 
@@ -163,10 +163,10 @@ Pipe-delimited rows, one per drive, volume or partition. Field 0 is a literal di
 |---|---|---|---|---|---|
 | `row_kind` | string | `status` `topology` | Windows, Linux, macOS | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), topology (one per record read). |
 | `kind` | string | - | Windows, Linux, macOS | `lvm_vg` | Layer kind. Values: lvm_vg, lvm_lv, md, multipath, apfs_container. Status rows: the action name. |
-| `name` | string | - | Windows, Linux, macOS | `vg0` | Layer name. Status rows: the level (unsupported). |
-| `uuid` | string | - | Windows, Linux, macOS | `-` | Layer UUID, or "-". Status rows: the reason token (<os>:planned). |
+| `name` | string | - | Windows, Linux, macOS | `vg0` | Layer name (macOS: the container reference, disk<N>). Status rows: the level (supported, constrained or unsupported). |
+| `uuid` | string | - | Windows, Linux, macOS | `-` | Layer UUID, or "-". Status rows: the reason token(s), comma-separated, or "-" when clean. |
 | `members` | string | - | Windows, Linux, macOS | `sda2,sdb2` | Comma-separated member devices, or "-". Absent on status rows. |
-| `detail` | string | - | Windows, Linux, macOS | `-` | Free text, or "-". Absent on status rows. |
+| `detail` | string | - | Windows, Linux, macOS | `-` | Free text, or "-" (macOS: diskutil). Absent on status rows. |
 
 **`crossplatform.storage.volumes` — `volume|mount_points|device|fstype|total_bytes|detail`**
 
@@ -204,7 +204,7 @@ Surfaced as `plugin_result_status` on the command response.
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-04 · NT SERVICE virtual service account (not an administrator) · leg-hash a036c570424f
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-04 · NT SERVICE virtual service account (not an administrator) · leg-hash 03bebc1cb945
 
 ```
 == action=smart
@@ -229,41 +229,46 @@ status|topology|unsupported|windows:planned
 [result_status] UNAVAILABLE / UNKNOWN / windows:planned
 ```
 
-**macOS** — captured: macos macOS 27.0.1 arm64 · bare-metal · 2026-11-04 · euid 501 · leg-hash a036c570424f
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; volume labels and container UUIDs replaced with synthetic values · leg-hash 03bebc1cb945
 
 ```
 == action=smart
-smart|disk0|APPLE SSD AP1024Z|nvme|ssd|unknown|-|-|device advertises SMART; health attributes are not read on macOS (they require Apple's private IONVMeSMARTUserClient interface)
-smart|-|Built In SDXC Reader|unknown|unknown|unknown|-|-|device does not advertise SMART capability
+smart|disk0|APPLE SSD AP0512Z|nvme|ssd|unknown|-|-|device advertises SMART; health attributes are not read on macOS (they require Apple's private IONVMeSMARTUserClient interface)
 smart|disk4|Disk Image|virtual|unknown|unknown|-|-|device does not advertise SMART capability
-[result_status] CONSTRAINED / PARTIAL / macos:iokit:no_bsd_name
+[result_status] CONSTRAINED / PARTIAL / macos:iokit:health_unread
 
 == action=volumes
-volume|disk0s1|-|disk0|-|576716800|-
-volume|disk0s2|-|disk0|-|994610155520|-
+volume|disk0s1|-|disk0|-|524288000|-
+volume|disk0s2|-|disk0|-|494384795648|-
 volume|disk0s3|-|disk0|-|5368664064|-
-volume|disk1|-|disk0|-|576716800|-
-volume|disk3|-|disk0|-|994610155520|-
+volume|disk1|-|disk0|-|524288000|-
+volume|disk3|-|disk0|-|494384795648|-
 volume|disk2|-|disk0|-|5368664064|-
-volume|disk5|-|disk4|-|16000000000000|-
-volume|disk1s1|/System/Volumes/iSCPreboot|disk0|apfs|576716800|-
-volume|disk1s2|/System/Volumes/xarts|disk0|apfs|576716800|-
-volume|disk1s3|/System/Volumes/Hardware|disk0|apfs|576716800|-
-volume|disk1s4|-|disk0|-|576716800|-
+volume|disk1s1|/System/Volumes/iSCPreboot|disk0|apfs|524288000|-
+volume|disk1s2|/System/Volumes/xarts|disk0|apfs|524288000|-
+volume|disk1s3|/System/Volumes/Hardware|disk0|apfs|524288000|-
+volume|disk1s4|-|disk0|-|524288000|-
 volume|disk2s1|-|disk0|-|5368664064|-
+volume|disk2s2|-|disk0|-|5368664064|-
 … 12 of 21 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=partitions
-status|partitions|unsupported|macos:planned
-[result_status] UNAVAILABLE / UNKNOWN / macos:planned
+status|partitions|supported|-
+partition|disk0|disk0s1|524288000|Apple_APFS_ISC|-|diskutil
+partition|disk0|disk0s2|494384795648|Apple_APFS|-|diskutil
+partition|disk0|disk0s3|5368664064|Apple_APFS_Recovery|-|diskutil
+[result_status] UNDECLARED / UNKNOWN
 
 == action=topology
-status|topology|unsupported|macos:planned
-[result_status] UNAVAILABLE / UNKNOWN / macos:planned
+status|topology|supported|-
+topology|apfs_container|disk1|00000000-0000-4000-8000-000000000001|disk0s1|diskutil
+topology|apfs_container|disk2|00000000-0000-4000-8000-000000000002|disk0s3|diskutil
+topology|apfs_container|disk3|00000000-0000-4000-8000-000000000003|disk0s2|diskutil
+[result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · bare-metal · 2026-11-04 · euid 1000 (unprivileged) · leg-hash a036c570424f
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · bare-metal · 2026-11-04 · euid 1000 (unprivileged) · leg-hash 03bebc1cb945
 
 ```
 == action=smart
@@ -295,10 +300,10 @@ status|topology|unsupported|linux:planned
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/disk_actions/src/disk_actions_legs.hpp` · `agents/plugins/disk_actions/src/disk_actions_linux.cpp` · `agents/plugins/disk_actions/src/disk_actions_macos.cpp` · `agents/plugins/disk_actions/src/disk_actions_parsers.hpp` · `agents/plugins/disk_actions/src/disk_actions_partitions.hpp` · `agents/plugins/disk_actions/src/disk_actions_plugin.cpp` · `agents/plugins/disk_actions/src/disk_actions_volumes_win.hpp` · `agents/plugins/disk_actions/src/disk_actions_win.cpp`
+- Plugin: `agents/plugins/disk_actions/src/disk_actions_legs.hpp` · `agents/plugins/disk_actions/src/disk_actions_linux.cpp` · `agents/plugins/disk_actions/src/disk_actions_macos.cpp` · `agents/plugins/disk_actions/src/disk_actions_macos_parsers.hpp` · `agents/plugins/disk_actions/src/disk_actions_macos_plist.hpp` · `agents/plugins/disk_actions/src/disk_actions_parsers.hpp` · `agents/plugins/disk_actions/src/disk_actions_partitions.hpp` · `agents/plugins/disk_actions/src/disk_actions_plugin.cpp` · `agents/plugins/disk_actions/src/disk_actions_volumes_win.hpp` · `agents/plugins/disk_actions/src/disk_actions_win.cpp`
 - Definitions: `content/definitions/disk_actions.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_disk_actions.hpp`
-- Tests: `tests/test_disk_actions_definition.py` · `tests/unit/test_disk_actions_local_dispatcher.cpp` · `tests/unit/test_disk_actions_partitions.cpp` · `tests/unit/test_disk_actions_volumes_win.cpp`
+- Tests: `tests/test_disk_actions_definition.py` · `tests/unit/test_disk_actions_local_dispatcher.cpp` · `tests/unit/test_disk_actions_macos_parsers.cpp` · `tests/unit/test_disk_actions_partitions.cpp` · `tests/unit/test_disk_actions_volumes_win.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
 - Changelog: `changelog.d/2026-12-09-disk_actions-windows-volumes-daily-record.changed.md`
 <!-- END GENERATED -->

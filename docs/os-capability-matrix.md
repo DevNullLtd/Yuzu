@@ -365,10 +365,10 @@ implementation is.
 | disk_actions | volumes | macos | constrained | 1 | IOKit IOMedia provider walk + getmntinfo_r_np(3) MNT_NOWAIT | one row per IOMedia object, keyed on that object's BSD name, carrying the physical whole disk that backs it and any mount points it serves; the physical disk is resolved by walking the IOKit provider chain, so a volume inside a synthesized APFS container correctly reports the underlying drive rather than the container; a media object that maps nothing -- a whole disk serving no mount point -- is omitted, because this action carries only the physical-to-logical join and such a row has no join to carry |
 | disk_actions | volumes | windows | constrained | 1 | FindFirstVolumeW + IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS + GetVolumePathNamesForVolumeNameW | maps volumes to the physical drives backing them; a volume spanning several drives (a spanned or striped dynamic volume) reports every drive it touches, and a volume with no assigned drive letter or mount point reports '-' for mount points rather than being omitted |
 | disk_actions | partitions | linux | planned | 1 | /proc/self/mountinfo + /sys/block/*/<part> | not read yet: one unsupported status row, linux:planned |
-| disk_actions | partitions | macos | planned | 1 | diskutil list + getmntinfo | not read yet: one unsupported status row, macos:planned |
+| disk_actions | partitions | macos | supported | 2 | run_bounded_subprocess(diskutil list -plist internal physical) | one row per partition of an internal physical disk; external disks and disk images are not listed, and a partition that backs an APFS container shows no mount point (the volumes inside it are mounted from the synthesized disk, which `volumes` reports) |
 | disk_actions | partitions | windows | constrained | 1 | WMI Win32_DiskPartition + Win32_LogicalDiskToPartition + Win32_LogicalDisk (bounded) | one row per partition Windows exposes through Win32_DiskPartition, with its drive letters; the 16 MiB Microsoft Reserved partition is not listed by that class, and a volume mounted on a folder rather than a drive letter shows no mount point |
 | disk_actions | topology | linux | planned | 1 | /sys/block/dm-*/dm/{name,uuid}, md*/md, slaves | not read yet: one unsupported status row, linux:planned |
-| disk_actions | topology | macos | planned | 1 | diskutil apfs list | not read yet: one unsupported status row, macos:planned |
+| disk_actions | topology | macos | supported | 2 | run_bounded_subprocess(diskutil apfs list -plist; diskutil list -plist internal physical) | one row per APFS container on internal physical disks; containers on external disks or disk images are omitted, and an AppleRAID or CoreStorage partition makes the answer constrained (macos:topology:non_apfs_set_unread) because its set is not read |
 | disk_actions | topology | windows | planned | 1 | no source ruled; stays planned | not read yet: one unsupported status row, windows:planned |
 | disk_space | free | linux | supported | 1 | statvfs(2) | - |
 | disk_space | free | macos | supported | 1 | statfs(2) | - |
@@ -533,10 +533,10 @@ implementation is.
 | hardware | bios | macos | supported | 2 | run_bounded_subprocess(system_profiler SPHardwareDataType) + native parser (hardware_macos_bios.hpp) | - |
 | hardware | bios | windows | supported | 1 | WMI Win32_BIOS | - |
 | hardware | processors | linux | supported | 1 | /proc/cpuinfo | - |
-| hardware | processors | macos | supported | 1 | sysctlbyname(machdep.cpu.*, hw.*cpu*) | - |
+| hardware | processors | macos | supported | 1 | sysctlbyname(machdep.cpu.*, hw.*cpu*, hw.packages) | - |
 | hardware | processors | windows | supported | 1 | WMI Win32_Processor | - |
 | hardware | memory | linux | constrained | 2 | run_bounded_subprocess(dmidecode -t memory) | falls back to the aggregate MemTotal from /proc/meminfo (no per-DIMM detail) when dmidecode is unavailable or unprivileged |
-| hardware | memory | macos | constrained | 1 | sysctlbyname(hw.memsize) | aggregate total only, no per-DIMM breakdown (macOS has no public per-DIMM API) |
+| hardware | memory | macos | constrained | 2 | sysctlbyname(hw.memsize) + run_bounded_subprocess(system_profiler SPMemoryDataType -json) | one aggregate row: total, memory type and manufacturer; no per-DIMM breakdown (macOS has no public per-DIMM API) |
 | hardware | memory | windows | supported | 1 | WMI Win32_PhysicalMemory | - |
 | hardware | disks | linux | supported | 1 | /sys/block/*/{size,device/model} native walk | - |
 | hardware | disks | macos | supported | 2 | run_bounded_subprocess(system_profiler SPStorageDataType SPNVMeDataType SPSerialATADataType -json) + native parser (hardware_disks_macos.hpp) | - |
@@ -551,16 +551,16 @@ implementation is.
 | hardware | system | macos | supported | 1 | IOServiceGetMatchingService(IOPlatformExpertDevice) + IORegistryEntryCreateCFProperty(kIOPlatformSerialNumberKey/kIOPlatformUUIDKey) | - |
 | hardware | system | windows | supported | 1 | WMI Win32_BIOS.SerialNumber + Win32_ComputerSystemProduct.UUID | - |
 | hardware | chassis | linux | planned | 1 | /sys/class/dmi/id/chassis_{type,serial,asset_tag} + SMBIOS type 3 | not read yet: one unsupported status row, linux:planned |
-| hardware | chassis | macos | planned | 1 | no public source on Apple hardware; a later change declares it unsupported | not read yet: one unsupported status row, macos:planned |
+| hardware | chassis | macos | unsupported | - | - | no public SMBIOS API on macOS: one unsupported status row, macos:public_smbios_api:absent |
 | hardware | chassis | windows | supported | 1 | GetSystemFirmwareTable('RSMB') SMBIOS type 3 via the shared SMBIOS walker | - |
 | hardware | baseboard | linux | planned | 1 | /sys/class/dmi/id/board_{vendor,name,serial} + SMBIOS type 2 | not read yet: one unsupported status row, linux:planned |
-| hardware | baseboard | macos | planned | 1 | no public source on Apple hardware; a later change declares it unsupported | not read yet: one unsupported status row, macos:planned |
+| hardware | baseboard | macos | unsupported | - | - | no public SMBIOS API on macOS: one unsupported status row, macos:public_smbios_api:absent |
 | hardware | baseboard | windows | supported | 1 | GetSystemFirmwareTable('RSMB') SMBIOS type 2 via the shared SMBIOS walker | - |
 | hardware | swap | linux | planned | 1 | /proc/swaps | not read yet: one unsupported status row, linux:planned |
-| hardware | swap | macos | planned | 1 | sysctlbyname(vm.swapusage) | not read yet: one unsupported status row, macos:planned |
+| hardware | swap | macos | supported | 1 | sysctlbyname(vm.swapusage) | - |
 | hardware | swap | windows | supported | 1 | WMI Win32_PageFileUsage + Win32_PageFileSetting | - |
 | hardware | machine_id | linux | planned | 1 | keyed hash of /etc/machine-id | not read yet: one unsupported status row, linux:planned |
-| hardware | machine_id | macos | planned | 1 | no public source beyond the hardware UUID `system` already reports; a later change declares it unsupported | not read yet: one unsupported status row, macos:planned |
+| hardware | machine_id | macos | unsupported | - | - | no OS machine identifier beyond the hardware UUID `system` already reports: one unsupported status row, macos:os_machine_id:absent |
 | hardware | machine_id | windows | supported | 1 | HMAC-SHA256 (fixed public label) of the registry MachineGuid | - |
 | http_client | download | linux | supported | 1 | cpp-httplib (native sockets) | - |
 | http_client | download | macos | supported | 1 | cpp-httplib (native sockets) | - |
