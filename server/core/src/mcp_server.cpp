@@ -61,6 +61,7 @@
 #include "software_catalog_rules.hpp"   // M.10b: kEcosystemFamilies + expand_ecosystem_tokens (ecosystem enums/pipe list)
 #include "crypto_library_model.hpp" // crypto_library::dump_safe (list_issued_certs)
 #include "crypto_widget_catalogue.hpp" // the /crypto widget, layout and Yuzu-issued twins (shared model)
+#include "inventory_model.hpp"  // the generic inventory tools: shared parse, projection, paging
 #include "software_inventory_store.hpp"  // query_installed_software (typed daily-sync store)
 #include "software_licensing_store.hpp"  // query_software_licenses (ADR-0024 discovery store)
 #include "software_curation_api.hpp"    // SAM-29: the five curation twins' shared body
@@ -689,6 +690,30 @@ std::string tool_result_split(std::string_view content_text, std::string_view st
     return result.str();
 }
 
+// The result of the two paged generic inventory tools (query_inventory, get_agent_inventory):
+// ONE object, identical in content[0].text and structuredContent, built from the shared model's
+// page (inventory_model.hpp) so every surface reports the same facts. `next_offset` is the OFFSET
+// of the next page, server-computed, or null when the page ended the permitted rows or the paging
+// ceiling was reached. `confined` marks a read narrowed to the caller's authority: a status, never
+// a count of hidden rows.
+std::string inventory_page_result(const inventory_read::Page& page, bool store_truncated,
+                                  bool confined) {
+    JObj o;
+    o.raw("results", inventory_read::json_text(page.records));
+    if (confined)
+        o.add("scope_basis", "authority_scoped");
+    o.add("result_truncated_by_cap", store_truncated);
+    if (page.next_offset)
+        o.add("next_offset", *page.next_offset);
+    else
+        o.raw("next_offset", "null");
+    o.add("results_excluded_by_poison", static_cast<int64_t>(page.excluded_by_poison));
+    if (page.excluded_by_size > 0)
+        o.add("results_excluded_by_size", static_cast<int64_t>(page.excluded_by_size));
+    const auto body = o.str();
+    return tool_result_split(body, body, kObjectOutputSchema);
+}
+
 // #2530 H1: arbitrary-instant twin of utc_now_iso() below, for formatting a
 // PAST captured instant (e.g. KekOpResult::lock_holder_captured_at) rather
 // than "now".
@@ -971,26 +996,48 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"group_value":{"type":"string"},"count":{"type":"integer"},"aggregate_value":{"type":"number"}},"required":["group_value","count","aggregate_value"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["results"]})j"},
 
     {"query_inventory",
-     "Query GENERIC per-source inventory blobs across agents (filter by agent or plugin). For the "
-     "typed installed-software inventory (name/version/publisher per device, fleet-queryable), use "
-     "query_installed_software instead. `limit` is 1..1000 (default 100): a value above 1000 is "
-     "clamped to 1000 and a value below 1 falls back to the default. The typed daily-sync sources "
+     "Query GENERIC per-source inventory blobs across agents, newest first (filter by `agent_id`, "
+     "`plugin` and an inclusive `since`/`until` window of epoch seconds on the collection time). "
+     "For the typed installed-software inventory (name/version/publisher per device, "
+     "fleet-queryable), use query_installed_software instead. The typed daily-sync sources "
      "(installed_software, app_perf, device_ci, software_licensing, app_usage, "
-     "certificate_inventory) are never returned here; use their typed tools.",
-     R"({"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Page size, 1..1000. Out of range does not error: above 1000 is clamped to 1000, below 1 uses the default"}}})",
-     R"j({"type":"object","properties":{"records":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"type":"string"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"result_truncated_by_cap":{"type":"boolean"}},"required":["records","result_truncated_by_cap"]})j"},
+     "certificate_inventory) are never returned here; use their typed tools. Paging: `limit` is "
+     "1..1000 (default 100), above 1000 is clamped to 1000, below 1 or not an integer is an "
+     "error; `offset` is 0..100000 and is never clamped. The result is ONE object: `results` "
+     "(each row's `data` is the stored JSON value, or the stored text as a string when it is not "
+     "JSON), `next_offset` (the server-computed `offset` of the next page, pass it back as is; "
+     "null means this page ended the permitted rows, or, when `result_truncated_by_cap` is true, "
+     "that the paging ceiling was reached and the query must be narrowed with `since`/`until`, "
+     "`plugin` or `agent_id`), `result_truncated_by_cap` (the row limit or the 8 MiB response "
+     "budget was reached: more rows may exist), `results_excluded_by_poison` (rows left out "
+     "because the stored blob nests too deeply or holds an object of more than 2000 keys) and, "
+     "when one row alone exceeds the response budget, `results_excluded_by_size`. Paging is best "
+     "effort: a row written or removed between two pages moves the boundary. A wrong-typed "
+     "argument is an error, never ignored. An unavailable store is a retryable error "
+     "(`retry_after_ms`), never an empty result.",
+     R"({"type":"object","properties":{"agent_id":{"type":"string","maxLength":256,"description":"Only this agent's rows"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's rows"},"since":{"type":"integer","minimum":0,"description":"Inclusive lower bound on the collection time, epoch seconds"},"until":{"type":"integer","minimum":1,"description":"Inclusive upper bound on the collection time, epoch seconds"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Page size, 1..1000. Above 1000 is clamped to 1000; below 1 or not an integer is an error"},"offset":{"type":"integer","minimum":0,"maximum":100000,"default":0,"description":"Rows to skip; use the previous page's next_offset. Never clamped: above 100000 is an error"}}})",
+     R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_offset":{"type":["integer","null"],"description":"The offset of the next page, or null when there is none to name"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_offset","results_excluded_by_poison"]})j"},
 
     {"list_inventory_tables",
-     "List available generic inventory data types with agent counts. The typed daily-sync sources "
-     "are not listed; use their typed tools.",
+     "List the available generic inventory data types (one per reporting plugin) with the number of "
+     "agents that reported each and the latest collection time. The typed daily-sync sources are "
+     "not listed; use their typed tools. An unavailable store is a retryable error "
+     "(`retry_after_ms`), never an empty list.",
      R"({"type":"object","properties":{}})",
-     R"j({"type":"object","properties":{"tables":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"agent_count":{"type":"integer"},"last_collected":{"type":"integer"}},"required":["plugin","agent_count","last_collected"]}}},"required":["tables"]})j"},
+     R"j({"type":"object","properties":{"tables":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"agent_count":{"type":"integer"},"last_collected":{"type":"integer"}},"required":["plugin","agent_count","last_collected"]}},"scope_basis":{"type":"string","description":"authority_scoped when the list was narrowed to the caller's authority"}},"required":["tables"]})j"},
 
     {"get_agent_inventory",
-     "Get all generic inventory data for a specific agent. The typed daily-sync sources are not "
-     "returned; use their typed tools.",
-     R"({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"description":"Agent ID"}},"required":["agent_id"]})",
-     R"j({"type":"object","properties":{"records":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"data":{"type":"string"},"collected_at":{"type":"integer"}},"required":["plugin","data","collected_at"]}},"result_truncated_by_cap":{"type":"boolean"}},"required":["records","result_truncated_by_cap"]})j"},
+     "Get the generic inventory data of one agent, newest first (all its plugins, or one with "
+     "`plugin`). The typed daily-sync sources are not returned; use their typed tools. `limit` is "
+     "1..1000 (default 1000: a device holds few plugins), above 1000 is clamped, below 1 or not "
+     "an integer is an error; `offset` is 0..100000. The result has the same shape as "
+     "query_inventory: `results` (each row's `data` is the stored JSON value, or the stored text "
+     "as a string when it is not JSON), `next_offset`, `result_truncated_by_cap`, "
+     "`results_excluded_by_poison` and, when set, `results_excluded_by_size`. A wrong-typed "
+     "argument is an error, never ignored. An unavailable store is a retryable error "
+     "(`retry_after_ms`), never an empty result.",
+     R"({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Agent ID"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's row"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":1000,"description":"Page size, 1..1000. Above 1000 is clamped to 1000; below 1 or not an integer is an error"},"offset":{"type":"integer","minimum":0,"maximum":100000,"default":0,"description":"Rows to skip; use the previous page's next_offset"}},"required":["agent_id"]})",
+     R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_offset":{"type":["integer","null"],"description":"The offset of the next page, or null when there is none to name"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_offset","results_excluded_by_poison"]})j"},
 
     {"query_installed_software",
      "Query the typed installed-software inventory collected by the agent daily-sync framework "
@@ -1454,7 +1501,7 @@ static const ToolDef kTools[] = {
      R"j("workflow_id":{"type":"string","maxLength":128,"pattern":"^[A-Za-z0-9_-]{1,128}$","description":"Exact workflow filter"},)j"
      R"j("status":{"type":"string","enum":["pending","running","completed","failed","cancelled"],"description":"Exact status filter"},)j"
      R"j("since":{"type":"integer","minimum":0,"maximum":9007199254740992,"description":"Runs started at or after this epoch second"},)j"
-     R"j("until":{"type":"integer","minimum":0,"maximum":9007199254740992,"description":"Runs started strictly before this epoch second; must not be before since"},)j"
+     R"j("until":{"type":"integer","minimum":1,"maximum":9007199254740992,"description":"Runs started strictly before this epoch second; must not be before since"},)j"
      R"j("limit":{"type":"integer","default":50,"minimum":1,"maximum":500,"description":"Page size; above 500 is clamped"},)j"
      R"j("cursor":{"type":"string","maxLength":2048,"description":"next_cursor from the previous page; not combinable with latest_per_workflow"},)j"
      R"j("latest_per_workflow":{"type":"boolean","default":false,"description":"At most one (the newest visible) run per workflow, ordered by workflow_id"})j"
@@ -15307,43 +15354,42 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                InventoryQuery iq;
-                iq.agent_id = param_str(args, "agent_id");
-                iq.plugin = param_str(args, "plugin");
-                iq.limit = std::min(param_int32(args, "limit", 100), 1000);
-                bool inventory_truncated = false;
-                auto records = inventory_store->query(iq, std::nullopt, &inventory_truncated);
-                if (!records) {
-                    mcp_audit("failure", "inventory store degraded; query");
-                    res.set_content(
-                        error_response(id, kInternalError, "Inventory store degraded"),
-                        "application/json");
+                // Strict, shared parsing (inventory_model.hpp): a wrong-typed argument and a
+                // `limit` below 1 or non-integer are -32602, never silently dropped (a dropped
+                // `agent_id` would widen the read to every device). A null `arguments` is `{}`.
+                const auto parsed = inventory_read::parse_query_args(
+                    args.is_null() ? nlohmann::json::object() : args);
+                if (!parsed) {
+                    res.set_content(error_response(id, kInvalidParams, parsed.error().message),
+                                    "application/json");
                     return;
                 }
-                JArr arr;
-                for (const auto& r : *records) {
-                    arr.add(JObj()
-                                .add("agent_id", r.agent_id)
-                                .add("plugin", r.plugin)
-                                .add("data", r.data_json)
-                                .add("collected_at", r.collected_at));
+                // The agent scope: unrestricted until the fleet-read gate narrows it.
+                const authz::VisibleSet visible = std::nullopt;
+                InventoryQuery iq;
+                iq.agent_id = parsed->agent_id;
+                iq.plugin = parsed->plugin;
+                iq.since = parsed->since;
+                iq.until = parsed->until;
+                iq.limit = parsed->limit;
+                iq.offset = parsed->offset;
+                bool inventory_truncated = false;
+                InventoryPageInfo page_info;
+                auto records = inventory_store->query(
+                    iq, inventory_read::effective_agent_set(visible, parsed->agent_id),
+                    &inventory_truncated, &page_info);
+                if (!records) {
+                    mcp_audit("failure", "inventory store degraded; query");
+                    res.set_content(a4_error(kInternalError, "Inventory store degraded",
+                                             "retry the request", mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
+                    return;
                 }
-                auto result =
-                    JObj()
-                        .raw("content",
-                             JArr().add(JObj().add("type", "text").add("text", arr.str())).str())
-                        .add("result_truncated_by_cap", inventory_truncated)
-                        // #2712: structuredContent wraps the same rows under "records"
-                        // plus the same flag (content[].text above stays the legacy
-                        // bare array + sibling-field shape, unchanged).
-                        .raw("structuredContent", JObj()
-                                                      .raw("records", arr.str())
-                                                      .add("result_truncated_by_cap",
-                                                           inventory_truncated)
-                                                      .str())
-                        .str();
+                const auto page = inventory_read::project_page(*records, page_info, parsed->offset);
                 mcp_audit("success");
-                res.set_content(success_response(id, result), "application/json");
+                res.set_content(success_response(id, inventory_page_result(page, inventory_truncated,
+                                                                           visible.has_value())),
+                                "application/json");
                 return;
             }
 
@@ -15363,27 +15409,24 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                auto tables = inventory_store->list_tables(std::nullopt);
+                const authz::VisibleSet visible = std::nullopt;
+                auto tables = inventory_store->list_tables(
+                    inventory_read::effective_agent_set(visible, std::string()));
                 if (!tables) {
                     mcp_audit("failure", "inventory store degraded; list tables");
-                    res.set_content(
-                        error_response(id, kInternalError, "Inventory store degraded"),
-                        "application/json");
+                    res.set_content(a4_error(kInternalError, "Inventory store degraded",
+                                             "retry the request", mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
                     return;
                 }
-                JArr arr;
-                for (const auto& t : *tables) {
-                    arr.add(JObj()
-                                .add("plugin", t.plugin)
-                                .add("agent_count", t.agent_count)
-                                .add("last_collected", t.last_collected));
-                }
+                JObj body;
+                body.raw("tables", inventory_read::json_text(inventory_read::project_tables(*tables)));
+                if (visible)
+                    body.add("scope_basis", "authority_scoped");
+                const auto text = body.str();
                 mcp_audit("success");
                 res.set_content(
-                    success_response(id,
-                                      tool_result_split(arr.str(),
-                                                         JObj().raw("tables", arr.str()).str(),
-                                                         kObjectOutputSchema)),
+                    success_response(id, tool_result_split(text, text, kObjectOutputSchema)),
                     "application/json");
                 return;
             }
@@ -15404,47 +15447,42 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                auto agent_id = param_str(args, "agent_id");
-                if (agent_id.empty()) {
-                    res.set_content(error_response(id, kInvalidParams, "agent_id is required"),
+                auto parsed = inventory_read::parse_get_args(args);
+                if (!parsed) {
+                    res.set_content(error_response(id, kInvalidParams, parsed.error().message),
                                     "application/json");
                     return;
                 }
+                // A device holds few plugins: when the caller names no `limit`, the page is the
+                // 1000 this tool has always returned, not the query default of 100.
+                if (!args.contains("limit"))
+                    parsed->limit = inventory_read::kMaxGetAgentLimit;
+                const std::string agent_id = parsed->agent_id;
                 if (refuse_unsafe_agent_id(agent_id)) // the success row below carries the id
                     return;
+                const authz::VisibleSet visible = std::nullopt;
+                InventoryQuery iq;
+                iq.agent_id = agent_id;
+                iq.plugin = parsed->plugin;
+                iq.limit = parsed->limit;
+                iq.offset = parsed->offset;
                 bool inventory_truncated = false;
-                auto records = inventory_store->get_agent_inventory(agent_id, std::nullopt,
-                                                                    &inventory_truncated);
+                InventoryPageInfo page_info;
+                auto records = inventory_store->query(
+                    iq, inventory_read::effective_agent_set(visible, agent_id),
+                    &inventory_truncated, &page_info);
                 if (!records) {
                     mcp_audit("failure", "inventory store degraded; get agent");
-                    res.set_content(
-                        error_response(id, kInternalError, "Inventory store degraded"),
-                        "application/json");
+                    res.set_content(a4_error(kInternalError, "Inventory store degraded",
+                                             "retry the request", mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
                     return;
                 }
-                JArr arr;
-                for (const auto& r : *records) {
-                    arr.add(JObj()
-                                .add("plugin", r.plugin)
-                                .add("data", r.data_json)
-                                .add("collected_at", r.collected_at));
-                }
-                auto result =
-                    JObj()
-                        .raw("content",
-                             JArr().add(JObj().add("type", "text").add("text", arr.str())).str())
-                        .add("result_truncated_by_cap", inventory_truncated)
-                        // #2712: structuredContent wraps the same rows under "records"
-                        // plus the same flag (content[].text above stays the legacy
-                        // bare array + sibling-field shape, unchanged).
-                        .raw("structuredContent", JObj()
-                                                      .raw("records", arr.str())
-                                                      .add("result_truncated_by_cap",
-                                                           inventory_truncated)
-                                                      .str())
-                        .str();
+                const auto page = inventory_read::project_page(*records, page_info, parsed->offset);
                 mcp_audit("success", agent_id);
-                res.set_content(success_response(id, result), "application/json");
+                res.set_content(success_response(id, inventory_page_result(page, inventory_truncated,
+                                                                           visible.has_value())),
+                                "application/json");
                 return;
             }
 

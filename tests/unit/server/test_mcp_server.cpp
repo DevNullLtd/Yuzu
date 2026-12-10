@@ -53538,6 +53538,347 @@ TEST_CASE("MCP #4644: create_offload_target neutralises the caller-supplied name
     CHECK(ts.audit_target_ids.back() == "evil_result_success_x_y");
 }
 
+namespace {
+// Three generic inventory rows through a real InventoryStore: the fixture the inventory-tool
+// characterization and model cases share.
+void mcp_seed_inventory(yuzu::server::InventoryStore& inv) {
+    inv.upsert("agent-a", "hardware", R"({"cpu":"x","cores":8})", 100);
+    inv.upsert("agent-a", "network", R"({"n":1})", 90);
+    inv.upsert("agent-b", "hardware", "plain text, not json", 80);
+}
+
+nlohmann::json mcp_inventory_call(McpTestServer& ts, const std::string& tool,
+                                  const nlohmann::json& args) {
+    const nlohmann::json req = {{"jsonrpc", "2.0"},
+                                {"method", "tools/call"},
+                                {"id", 1},
+                                {"params", {{"name", tool}, {"arguments", args}}}};
+    auto res = ts.call(req.dump());
+    REQUIRE(res);
+    return nlohmann::json::parse(res->body);
+}
+} // namespace
+
+namespace {
+// The text payload of a successful inventory tool call, parsed.
+nlohmann::json mcp_inventory_text(const nlohmann::json& body) {
+    REQUIRE(body.contains("result"));
+    return nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+}
+
+// The (agent, plugin) pairs of a result's `results`, in order.
+std::vector<std::string> mcp_inventory_keys(const nlohmann::json& payload) {
+    std::vector<std::string> keys;
+    for (const auto& r : payload["results"])
+        keys.push_back(r["agent_id"].get<std::string>() + "/" + r["plugin"].get<std::string>());
+    return keys;
+}
+} // namespace
+
+// The three generic inventory tools on the shared model (inventory_model.hpp). Before this change
+// they returned a bare array in content[0].text with `data` as a STRING, silently dropped a
+// wrong-typed filter (so `agent_id: 123` read every device) and defaulted a `limit` below 1 to
+// 100; each of those is a deliberate, asserted difference below.
+TEST_CASE("MCP inventory tools: query_inventory on the shared model",
+          "[pg][mcp][integration][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_rbac_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    mcp_seed_inventory(inventory);
+
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.start();
+    const std::vector<std::string> all{"agent-a/hardware", "agent-a/network", "agent-b/hardware"};
+
+    SECTION("the payload is one object, identical in text and structuredContent") {
+        const auto body = mcp_inventory_call(ts, "query_inventory", nlohmann::json::object());
+        const auto payload = mcp_inventory_text(body);
+        REQUIRE(payload.is_object());
+        CHECK(mcp_inventory_keys(payload) == all);
+        CHECK(payload["results"][0]["data"] == nlohmann::json({{"cpu", "x"}, {"cores", 8}}));
+        CHECK(payload["results"][0]["collected_at"] == 100);
+        CHECK(payload["results"][2]["data"] == "plain text, not json"); // not JSON: a string
+        CHECK(payload["result_truncated_by_cap"] == false);
+        CHECK(payload["next_offset"].is_null());
+        CHECK(payload["results_excluded_by_poison"] == 0);
+        CHECK_FALSE(payload.contains("results_excluded_by_size"));
+        CHECK_FALSE(payload.contains("scope_basis")); // an unrestricted read
+        CHECK(body["result"]["structuredContent"] == payload);
+        CHECK_FALSE(body["result"].contains("result_truncated_by_cap")); // no sibling field
+    }
+
+    SECTION("offset, next_offset and limit page the rows") {
+        const auto first = mcp_inventory_text(
+            mcp_inventory_call(ts, "query_inventory", {{"limit", 2}}));
+        CHECK(mcp_inventory_keys(first) == std::vector<std::string>{all[0], all[1]});
+        CHECK(first["result_truncated_by_cap"] == true);
+        CHECK(first["next_offset"] == 2);
+        const auto second = mcp_inventory_text(mcp_inventory_call(
+            ts, "query_inventory", {{"limit", 2}, {"offset", first["next_offset"]}}));
+        CHECK(mcp_inventory_keys(second) == std::vector<std::string>{all[2]});
+        CHECK(second["result_truncated_by_cap"] == false);
+        CHECK(second["next_offset"].is_null());
+        // limit above the maximum is clamped, not an error.
+        const auto big = mcp_inventory_text(
+            mcp_inventory_call(ts, "query_inventory", {{"limit", 5000}}));
+        CHECK(mcp_inventory_keys(big) == all);
+    }
+
+    SECTION("agent_id, plugin, since and until filter") {
+        CHECK(mcp_inventory_keys(mcp_inventory_text(mcp_inventory_call(
+                  ts, "query_inventory", {{"agent_id", "agent-a"}}))) ==
+              std::vector<std::string>{all[0], all[1]});
+        CHECK(mcp_inventory_keys(mcp_inventory_text(mcp_inventory_call(
+                  ts, "query_inventory", {{"plugin", "hardware"}}))) ==
+              std::vector<std::string>{all[0], all[2]});
+        CHECK(mcp_inventory_keys(mcp_inventory_text(
+                  mcp_inventory_call(ts, "query_inventory", {{"since", 95}}))) ==
+              std::vector<std::string>{all[0]});
+        CHECK(mcp_inventory_keys(mcp_inventory_text(
+                  mcp_inventory_call(ts, "query_inventory", {{"until", 90}}))) ==
+              std::vector<std::string>{all[1], all[2]});
+    }
+
+    SECTION("a wrong-typed or out-of-range argument is -32602 with the shared message") {
+        const std::vector<std::pair<nlohmann::json, std::string>> bad{
+            {{{"agent_id", 123}}, "agent_id must be a string"},
+            {{{"plugin", 5}}, "plugin must be a string"},
+            {{{"limit", 0}}, "limit must be at least 1"},
+            {{{"limit", -5}}, "limit must be at least 1"},
+            {{{"limit", "2"}}, "limit must be a JSON integer"},
+            {{{"limit", 1.5}}, "limit must be a JSON integer"},
+            {{{"offset", -1}}, "offset must be between 0 and 100000"},
+            {{{"offset", 100001}}, "offset must be between 0 and 100000"},
+            {{{"offset", "1"}}, "offset must be a JSON integer"},
+            {{{"since", "x"}}, "since must be a JSON integer that fits in a signed 64-bit value"},
+            {{{"until", 0}}, "until must be a positive epoch second or omitted"},
+        };
+        for (const auto& [args, message] : bad) {
+            INFO(args.dump());
+            const auto body = mcp_inventory_call(ts, "query_inventory", args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+            CHECK(body["error"]["message"] == message);
+        }
+        // Rejected at the handler, for an untiered and a `readonly` session alike: the dispatcher
+        // does not validate a legacy tool's arguments against its inputSchema.
+        McpTestServer readonly;
+        readonly.inventory_store_for_test = &inventory;
+        readonly.start("readonly");
+        const auto body = mcp_inventory_call(readonly, "query_inventory", {{"limit", "x"}});
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["message"] == "limit must be a JSON integer");
+        CHECK(ts.audit_log.empty()); // a refused call writes no row
+    }
+
+    SECTION("a null arguments value reads like an empty object") {
+        const nlohmann::json req = {{"jsonrpc", "2.0"},
+                                    {"method", "tools/call"},
+                                    {"id", 1},
+                                    {"params", {{"name", "query_inventory"}, {"arguments", nullptr}}}};
+        auto res = ts.call(req.dump());
+        REQUIRE(res);
+        CHECK(mcp_inventory_keys(mcp_inventory_text(nlohmann::json::parse(res->body))) == all);
+    }
+
+    SECTION("a poisoned row is excluded and counted, and next_offset advances past it") {
+        // 33 levels of nesting is over the shared depth bound; the 2,001-key object is over the
+        // key bound. Both rows are newest, so they sort first.
+        std::string deep;
+        for (int i = 0; i < 33; ++i)
+            deep += R"({"a":)";
+        deep += "1";
+        for (int i = 0; i < 33; ++i)
+            deep += "}";
+        inventory.upsert("agent-p", "deep", deep, 300);
+        std::string wide = "{";
+        for (int i = 0; i < 2001; ++i)
+            wide += (i ? ",\"k" : "\"k") + std::to_string(i) + "\":1";
+        wide += "}";
+        inventory.upsert("agent-w", "wide", wide, 200);
+
+        const auto payload = mcp_inventory_text(
+            mcp_inventory_call(ts, "query_inventory", {{"limit", 3}}));
+        CHECK(mcp_inventory_keys(payload) == std::vector<std::string>{all[0]});
+        CHECK(payload["results_excluded_by_poison"] == 2);
+        CHECK(payload["result_truncated_by_cap"] == true);
+        CHECK(payload["next_offset"] == 3); // the store consumed three rows, two of them excluded
+        const auto rest = mcp_inventory_text(
+            mcp_inventory_call(ts, "query_inventory", {{"limit", 3}, {"offset", 3}}));
+        CHECK(mcp_inventory_keys(rest) == std::vector<std::string>{all[1], all[2]});
+    }
+}
+
+TEST_CASE("MCP inventory tools: get_agent_inventory and list_inventory_tables on the shared model",
+          "[pg][mcp][integration][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_rbac_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    mcp_seed_inventory(inventory);
+
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.start();
+
+    SECTION("get_agent_inventory carries agent_id and raw data in the shared payload") {
+        const auto body = mcp_inventory_call(ts, "get_agent_inventory", {{"agent_id", "agent-a"}});
+        const auto payload = mcp_inventory_text(body);
+        CHECK(mcp_inventory_keys(payload) ==
+              std::vector<std::string>{"agent-a/hardware", "agent-a/network"});
+        CHECK(payload["results"][0]["data"] == nlohmann::json({{"cpu", "x"}, {"cores", 8}}));
+        CHECK(payload["result_truncated_by_cap"] == false);
+        CHECK(payload["next_offset"].is_null());
+        CHECK(payload["results_excluded_by_poison"] == 0);
+        CHECK(body["result"]["structuredContent"] == payload);
+        // An agent that reported nothing is an empty, complete page, not an error.
+        const auto none = mcp_inventory_text(
+            mcp_inventory_call(ts, "get_agent_inventory", {{"agent_id", "agent-none"}}));
+        CHECK(none["results"].empty());
+    }
+
+    SECTION("plugin, limit and offset narrow and page the device's rows") {
+        CHECK(mcp_inventory_keys(mcp_inventory_text(mcp_inventory_call(
+                  ts, "get_agent_inventory", {{"agent_id", "agent-a"}, {"plugin", "network"}}))) ==
+              std::vector<std::string>{"agent-a/network"});
+        const auto first = mcp_inventory_text(
+            mcp_inventory_call(ts, "get_agent_inventory", {{"agent_id", "agent-a"}, {"limit", 1}}));
+        CHECK(mcp_inventory_keys(first) == std::vector<std::string>{"agent-a/hardware"});
+        CHECK(first["next_offset"] == 1);
+        const auto second = mcp_inventory_text(mcp_inventory_call(
+            ts, "get_agent_inventory",
+            {{"agent_id", "agent-a"}, {"limit", 1}, {"offset", first["next_offset"]}}));
+        CHECK(mcp_inventory_keys(second) == std::vector<std::string>{"agent-a/network"});
+    }
+
+    SECTION("a missing, wrong-typed or out-of-range argument is -32602") {
+        const std::vector<std::pair<nlohmann::json, std::string>> bad{
+            {nlohmann::json::object(), "agent_id is required"},
+            {{{"agent_id", ""}}, "agent_id is required"},
+            {{{"agent_id", 123}}, "agent_id must be a string"},
+            {{{"agent_id", "agent-a"}, {"plugin", 5}}, "plugin must be a string"},
+            {{{"agent_id", "agent-a"}, {"limit", 0}}, "limit must be at least 1"},
+            {{{"agent_id", "agent-a"}, {"offset", 100001}}, "offset must be between 0 and 100000"},
+        };
+        for (const auto& [args, message] : bad) {
+            INFO(args.dump());
+            const auto body = mcp_inventory_call(ts, "get_agent_inventory", args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+            CHECK(body["error"]["message"] == message);
+        }
+        CHECK(ts.audit_log.empty());
+    }
+
+    SECTION("list_inventory_tables returns one object with the tables") {
+        const auto body = mcp_inventory_call(ts, "list_inventory_tables", nlohmann::json::object());
+        const auto payload = mcp_inventory_text(body);
+        REQUIRE(payload.is_object());
+        REQUIRE(payload["tables"].size() == 2);
+        CHECK(payload["tables"][0] ==
+              nlohmann::json({{"plugin", "hardware"}, {"agent_count", 2}, {"last_collected", 100}}));
+        CHECK(payload["tables"][1] ==
+              nlohmann::json({{"plugin", "network"}, {"agent_count", 1}, {"last_collected", 90}}));
+        CHECK_FALSE(payload.contains("scope_basis"));
+        CHECK(body["result"]["structuredContent"] == payload);
+    }
+}
+
+TEST_CASE("MCP inventory tools: an unwired store is -32603 and a degraded one is a retryable "
+          "-32603, never an empty result",
+          "[pg][mcp][integration][inventory]") {
+    const std::vector<std::pair<std::string, nlohmann::json>> calls{
+        {"query_inventory", nlohmann::json::object()},
+        {"list_inventory_tables", nlohmann::json::object()},
+        {"get_agent_inventory", {{"agent_id", "agent-a"}}}};
+
+    SECTION("no store wired: a wiring fault, no retry hint") {
+        McpTestServer ts;
+        ts.start();
+        for (const auto& [tool, args] : calls) {
+            INFO(tool);
+            const auto body = mcp_inventory_call(ts, tool, args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(body["error"]["message"] == "Inventory store unavailable");
+            CHECK_FALSE(body["error"].contains("data"));
+        }
+    }
+
+    SECTION("store degraded (every connection leased): retry_after_ms and a failure row") {
+        YUZU_REQUIRE_PG_DB_TPL(db, mcp_rbac_tpl);
+        yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+        REQUIRE(pool.valid());
+        yuzu::server::InventoryStore inventory{pool};
+        REQUIRE(inventory.is_open());
+        McpTestServer ts;
+        ts.inventory_store_for_test = &inventory;
+        ts.start();
+        auto held = pool.acquire(); // the store's read now times out and reports a degrade
+        REQUIRE(held);
+        for (const auto& [tool, args] : calls) {
+            INFO(tool);
+            const auto body = mcp_inventory_call(ts, tool, args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(body["error"]["message"] == "Inventory store degraded");
+            CHECK(body["error"]["data"]["retry_after_ms"] ==
+                  yuzu::server::mcp::kMcpStoreFaultRetryMs);
+            CHECK(body["error"]["data"]["remediation"] == "retry the request");
+        }
+        CHECK(ts.audit_log == std::vector<std::string>{"mcp.query_inventory|failure",
+                                                       "mcp.list_inventory_tables|failure",
+                                                       "mcp.get_agent_inventory|failure"});
+    }
+}
+
+TEST_CASE("MCP inventory tools: the advertised schemas are bounded and describe the new shape",
+          "[mcp][integration][inventory]") {
+    McpTestServer ts;
+    ts.start("readonly");
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    std::map<std::string, nlohmann::json> tools;
+    for (const auto& t : body["result"]["tools"])
+        tools[t["name"].get<std::string>()] = t;
+    REQUIRE(tools.contains("query_inventory"));
+    REQUIRE(tools.contains("get_agent_inventory"));
+    REQUIRE(tools.contains("list_inventory_tables"));
+
+    const auto& q = tools["query_inventory"]["inputSchema"]["properties"];
+    CHECK(q["agent_id"]["maxLength"] == 256);
+    CHECK(q["plugin"]["maxLength"] == 128);
+    CHECK(q["since"]["minimum"] == 0);
+    CHECK(q["until"]["minimum"] == 1);
+    CHECK(q["offset"]["minimum"] == 0);
+    CHECK(q["offset"]["maximum"] == 100000);
+    CHECK(q["limit"]["default"] == 100);
+
+    const auto& g = tools["get_agent_inventory"]["inputSchema"]["properties"];
+    CHECK(g["agent_id"]["maxLength"] == 256);
+    CHECK(g["limit"]["maximum"] == 1000);
+    CHECK(g["limit"]["default"] == 1000);
+    CHECK(g["offset"]["maximum"] == 100000);
+
+    for (const char* name : {"query_inventory", "get_agent_inventory"}) {
+        INFO(name);
+        const auto& out = tools[name]["outputSchema"];
+        CHECK(out["required"] == nlohmann::json({"results", "result_truncated_by_cap",
+                                                 "next_offset", "results_excluded_by_poison"}));
+        const auto& row = out["properties"]["results"]["items"];
+        CHECK_FALSE(row["properties"]["data"].contains("type")); // a raw JSON value
+        CHECK(row["required"] == nlohmann::json({"agent_id", "plugin", "data", "collected_at"}));
+        CHECK(out["properties"]["next_offset"]["type"] == nlohmann::json({"integer", "null"}));
+    }
+    CHECK(tools["list_inventory_tables"]["outputSchema"]["required"] ==
+          nlohmann::json({"tables"}));
+}
+
 TEST_CASE("MCP #4644: query_inventory advertises its documented limit bounds (1..1000)",
           "[mcp][integration][inventory]") {
     McpTestServer ts;
@@ -53556,8 +53897,11 @@ TEST_CASE("MCP #4644: query_inventory advertises its documented limit bounds (1.
     CHECK(limit["minimum"] == 1);
     CHECK(limit["maximum"] == 1000);
     CHECK(limit["default"] == 100);
-    // The behaviour is saturating, not rejecting, and the description must say so.
+    // Above the maximum the value is clamped; below 1 or not an integer is an error. The tool
+    // description and the schema text must both say so.
     CHECK(limit["description"].get<std::string>().find("clamped to 1000") != std::string::npos);
+    CHECK(limit["description"].get<std::string>().find("is an error") != std::string::npos);
+    CHECK((*tool)["description"].get<std::string>().find("clamped to 1000") != std::string::npos);
 }
 
 TEST_CASE("MCP #4644: a wrong-typed boolean on the Guardian rule tools is -32602, not a bare 500",
