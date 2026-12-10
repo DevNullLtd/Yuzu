@@ -38,7 +38,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - Tell the people who will be asked. The form shows only the sender's words and says nothing about who reads the answer or for how long: an answer is stored against the person's account (on the device for 30 days after the window, possibly longer in a copy of the store that is moved aside; on the server for the response retention, 90 days by default). Someone allowed to run scripts on the device can read the device copy without `Forensics:Read` ([bridge guide, section 9](../user-session-bridge.md#9-storage-capacity-and-retention)). For an EU workforce, treat a survey or an input prompt as a works-council co-determination trigger (see the *DEX per-application sampling* upgrade note in [Server Administration](server-admin.md#upgrade-notes)).
 - A survey form open while the installer runs is closed when the helper is ended and, for an answer-later survey, is shown again once the agent is back; a call's form simply ends.
 
-**Scope of this note.** A supported deployment starts from a fresh database (see "Deployment contract (hard cutover)" in the Forensics section of this page). The bridge has no Linux or macOS backend yet: `interaction` on those systems runs the plugin's own legs (osascript, zenity and notify-send), and `survey_result` and `survey_cancel` are planned there. Several users signed in at once, sign-out and sign-in, a reboot with a survey open and DPI scales other than the test host's are proved by unit tests only.
+**Scope of this note.** A supported deployment starts from a fresh database (see "Deployment contract (hard cutover)" in the Forensics section of this page). The bridge has Windows and macOS backends and no Linux backend: `interaction` on Linux runs the plugin's own legs (zenity and notify-send), and `survey_result` and `survey_cancel` are planned there. On macOS the four dialog actions run in the console user's session through the helper and LaunchAgent the loose-lane package installs, and answer `status|not_reachable` in a build that carries no signing identity (every helper is refused until the release is built with one). Several users signed in at once, sign-out and sign-in, a reboot with a survey open, fast user switching on macOS and DPI scales other than the test host's are proved by unit tests only.
 ## ⚠️ Breaking: a `service` tag write no longer creates a `Service: <value>` management group (#6352)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
@@ -9250,6 +9250,22 @@ Before upgrading any component:
     absent for a counted event.
   - See [Metrics](metrics.md#guardian-spark-fault-counter-fleet-gauges-7658) and
     [Guaranteed State](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only).
+- [ ] **New Spark File verification fleet gauges (auto-on; eight new `{os}` fleet gauge families on the server and six new agent heartbeat tags, #7658):** on server upgrade, the server
+  publishes `yuzu_fleet_agents_spark_file_verify_launched{os}`, `..._verify_unverifiable{os}`, `..._verify_refused{os}`, `..._verify_launch_failed{os}`,
+  `yuzu_fleet_agents_spark_file_path_lost_stuck{os}`, `..._verify_starved{os}` and the two meta gauges `yuzu_fleet_agents_spark_file_verify_reporting{os}`
+  and `yuzu_fleet_agents_spark_file_verify_tag_rejected{os}`.
+  - **What you will see on every fleet, including an all-legacy one.** The two meta gauges publish **`0` for each `os` with an agent heard from in the last 90 s**: that `0`
+    means no agent reports the verification tags, which is neither a sign that anything is wrong nor a measurement of anything. The six counts stay
+    **absent**: absent means not measured, never clean. A `0` count is reassuring only where `..._verify_reporting` is above `0` and
+    `..._verify_tag_rejected` is `0`; do not write `or vector(0)` around a count. `os="unknown"` has no match in `yuzu_fleet_agents_by_os`. When the
+    last agent of an `os` ages out, all eight series for it disappear at the next sweep. The family is a diagnostic, not evidence that Guardian or the File mechanism is enforcing.
+  - **No agent-upgrade effect today.** An agent ships the six `yuzu.spark_file_*` tags only once its File mechanism has accepted a watch registration, and
+    no released agent has the File mechanism on the live path, so upgrading agents changes nothing on the wire. The tags carry no user, process or path
+    identity. No alert rule ships with them.
+  - **Mixed versions.** An older server ignores the unknown tags and an older agent ships none, so either way the fleet reads as not measured. Upgrading the
+    server first is advisable, but not required. Rolling the server back only removes the eight families. With several
+    core replicas the gauges are per replica; sum them in a query, never in an alert.
+  - See [Metrics](metrics.md#spark-file-verification-fleet-gauges-7658).
 - [ ] **Changed agent signal handling (Linux/macOS):** graceful shutdown now runs
   on a dedicated watcher thread (fixes an abort/hang class on `SIGTERM`), and a
   **second** `SIGTERM`/`SIGINT` immediately hard-exits the agent (exit 1) —
