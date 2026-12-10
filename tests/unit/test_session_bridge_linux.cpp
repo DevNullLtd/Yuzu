@@ -472,4 +472,104 @@ TEST_CASE("linux backend: list_sessions gives the display session of each graphi
     CHECK(backend->list_sessions(Clock::now() - 1s).state == ListingState::unavailable);
 }
 
+// ── The helper's dial ────────────────────────────────────────────────────────
+
+namespace {
+
+/// A listening socket at `path`, as the daemon's rendezvous makes one (the directory is the caller's).
+ScopedFd listen_at(const std::string& path) {
+    ScopedFd listener{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    REQUIRE(listener);
+    const auto addr = address_of(path);
+    REQUIRE(::bind(listener.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    REQUIRE(::chmod(path.c_str(), 0666) == 0);
+    REQUIRE(::listen(listener.get(), 8) == 0);
+    return listener;
+}
+
+/// A directory the helper may trust: nobody but its owner can write in it.
+void trusted(const Dir& dir) {
+    REQUIRE(::chmod(dir.path().c_str(), 0755) == 0);
+}
+
+HelperDial refusal(const std::expected<ScopedFd, HelperDial>& dialed) {
+    return dialed ? HelperDial::connected : dialed.error();
+}
+
+} // namespace
+
+TEST_CASE("linux backend: dial_rendezvous finds nobody listening with no directory, no socket or no listener",
+          "[session_bridge][linux_backend]") {
+    const Dir dir;
+    trusted(dir);
+    CHECK(refusal(dial_rendezvous(dir.path() + "/absent", kUid, 5s)) == HelperDial::nobody_listening);
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s)) == HelperDial::nobody_listening);
+    {
+        // A name left behind by a daemon that stopped: bound, never listening, so the connect is refused.
+        ScopedFd stale{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+        REQUIRE(stale);
+        const auto addr = address_of(dir.socket(kUid));
+        REQUIRE(::bind(stale.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    }
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s)) == HelperDial::nobody_listening);
+}
+
+TEST_CASE("linux backend: dial_rendezvous connects to the listener of the directory's owner",
+          "[session_bridge][linux_backend]") {
+    const Dir dir;
+    trusted(dir);
+    const ScopedFd listener = listen_at(dir.socket(kUid));
+    auto dialed = dial_rendezvous(dir.path(), kUid, 5s);
+    REQUIRE(dialed.has_value());
+
+    // The two ends are one stream: what the helper sends, the daemon's accepted end reads.
+    ScopedFd accepted{::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC)};
+    REQUIRE(accepted);
+    UnixChannel helper{std::move(*dialed), std::nullopt};
+    UnixChannel daemon{std::move(accepted), 7U};
+    const auto hello = bytes_of("hi");
+    REQUIRE(helper.send(hello, Clock::now() + 5s) == ChannelStatus::ok);
+    std::array<std::byte, 8> buffer{};
+    const auto read = daemon.recv(buffer, Clock::now() + 5s);
+    REQUIRE(read.status == ChannelStatus::ok);
+    CHECK(read.bytes == hello.size());
+}
+
+TEST_CASE("linux backend: dial_rendezvous refuses a directory another user can write in, a link and "
+          "no time",
+          "[session_bridge][linux_backend]") {
+    const Dir dir;
+    const ScopedFd listener = listen_at(dir.socket(kUid));
+
+    REQUIRE(::chmod(dir.path().c_str(), 0775) == 0); // group-writable
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s)) == HelperDial::failed);
+    REQUIRE(::chmod(dir.path().c_str(), 0757) == 0); // other-writable
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s)) == HelperDial::failed);
+
+    trusted(dir);
+    REQUIRE(dial_rendezvous(dir.path(), kUid, 5s).has_value()); // the same listener, once the mode is right
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 0ms)) == HelperDial::failed);
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, -1ms)) == HelperDial::failed);
+
+    // A link to the directory is not the directory: the path is read without following it.
+    yuzu::test::TempDir links{"yuzu_test_linux_bridge_link_"};
+    fs::create_directories(links.path);
+    const fs::path link = links.path / "run";
+    fs::create_symlink(dir.tmp.path, link);
+    CHECK(refusal(dial_rendezvous(link.string(), kUid, 5s)) == HelperDial::failed);
+}
+
+TEST_CASE("linux backend: dial_rendezvous refuses a listener that is not the directory's owner",
+          "[session_bridge][linux_backend]") {
+    if (::geteuid() != 0)
+        SKIP("needs root to make a directory owned by another user");
+    const Dir dir;
+    trusted(dir);
+    const ScopedFd listener = listen_at(dir.socket(kUid)); // this process's uid is 0 ...
+    REQUIRE(::chown(dir.path().c_str(), 65534, 65534) == 0); // ... and the directory is nobody's
+    CHECK(refusal(dial_rendezvous(dir.path(), kUid, 5s)) == HelperDial::failed);
+    REQUIRE(::chown(dir.path().c_str(), 0, 0) == 0);
+    CHECK(dial_rendezvous(dir.path(), kUid, 5s).has_value());
+}
+
 #endif // __linux__

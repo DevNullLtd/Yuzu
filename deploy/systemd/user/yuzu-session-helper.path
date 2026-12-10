@@ -1,0 +1,17 @@
+# Starts the Yuzu user-session helper in this user's own manager when the agent daemon is waiting for it.
+#
+# The daemon publishes one listening socket per start, at /run/yuzu-agent-session/<uid>.sock, and
+# removes it when the start ends, however it ends. This unit watches that user's name: its appearance
+# starts yuzu-session-helper.service (the service of the same name), which dials the socket. The daemon
+# enters no user's session and holds no privilege for it (docs/user-session-bridge.md, "Linux").
+#
+# No [Install]: the packages link this unit into default.target.wants. No start or trigger limit key
+# either: the service's own limit is switched off and its stop is held (see that unit), which bounds how
+# often a helper that dies before it dials is started, in every systemd the agent supports.
+
+[Unit]
+Description=Yuzu agent: start the user-session helper when the agent waits for it
+Documentation=https://github.com/DevNullLtd/Yuzu
+
+[Path]
+PathExists=/run/yuzu-agent-session/%U.sock

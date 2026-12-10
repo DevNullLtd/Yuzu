@@ -48,12 +48,15 @@ collapsed, so wrapping and comment text can neither satisfy nor break a check):
     text of session_bridge_mac_rules.hpp with the Team ID filled), signs it under the identifier
     the requirement names, and passes the option from the notarization Team ID secret.
 
-  * the Linux backend (ADR-3003, Linux Update): the per-start socket's `rendezvous_accept` is spelled
-    only in session_bridge_linux.{hpp,cpp}; SO_PEERCRED and SO_PEERPIDFD appear under agents/core/src
-    only in session_bridge_linux.cpp; start_helper asks the kernel gate (peer_pidfd_supported) before it
-    calls rendezvous_accept; the socket is bound, made mode 0666, put to listen and only then renamed
-    to its published name; probe_peer reads the peer's credential, then its pidfd, then its cgroup, and
-    polls the pidfd after the read, so the pid it read was not reused;
+  * the Linux backend (ADR-3003, Linux Update): the per-start socket's `rendezvous_accept` and the
+    helper's `dial_rendezvous` are spelled only in session_bridge_linux.{hpp,cpp}; SO_PEERCRED and
+    SO_PEERPIDFD appear under agents/core/src only in session_bridge_linux.cpp; start_helper asks the
+    kernel gate (peer_pidfd_supported) before it calls rendezvous_accept; the socket is bound, made mode
+    0666, put to listen and only then renamed to its published name; probe_peer reads the peer's
+    credential, then its pidfd, then its cgroup, and polls the pidfd after the read, so the pid it read
+    was not reused; the helper checks the daemon (the connect, the listener's SO_PEERCRED, then
+    helper_trusts_daemon, all before dial_rendezvous returns the socket) before run_linux_session_helper
+    builds a channel or runs the loop;
 
 A backslash at the end of a line joins it to the next (translation phase 2), so line splices are
 undone before anything is matched: a name split across two lines is one name.
@@ -98,7 +101,7 @@ AUDIT_PID_FILES = ("agents/plugins/echo/src/echo_proc_es.cpp", "agents/plugins/e
 # one is read by the gate whatever its directory.
 _AGENT_WIDE = (PIPE_PID, "xpc_connection_get_pid", "audit_token_to_pid",
                "xpc_connection_send_message_with_reply", "xpc_connection_create", "bootstrap_look_up",
-               "rendezvous_accept")
+               "rendezvous_accept", "dial_rendezvous")
 HINT = (" (this gate pins the user-session bridge's single route and bounded OS calls; if the code "
         "was legitimately restructured, update tests/test_session_route_wiring_lexical.py and "
         "docs/user-session-bridge.md)")
@@ -146,6 +149,7 @@ _PEER_EUID = re.compile(_NOT_ID + r"xpc_connection_get_euid\(")
 _PEER_ASID = re.compile(_NOT_ID + r"xpc_connection_get_asid\(")
 # The Linux backend's ordering rules, over the canonical text of session_bridge_linux.cpp.
 _LINUX_RENDEZVOUS = re.compile(_NOT_ID + r"rendezvous_accept(?![A-Za-z0-9_])")
+_LINUX_DIAL_NAME = re.compile(_NOT_ID + r"dial_rendezvous(?![A-Za-z0-9_])")
 _PEER_CRED = re.compile(_NOT_ID + r"SO_PEERCRED(?![A-Za-z0-9_])")
 _PEER_PIDFD = re.compile(_NOT_ID + r"SO_PEERPIDFD(?![A-Za-z0-9_])")
 _LINUX_START = re.compile(_NOT_ID + r"start_helper\(const SessionTarget&")
@@ -159,6 +163,13 @@ _SOCK_RENAME = re.compile(_NOT_ID + r"::rename\(")
 _PROBE_PEER = re.compile(_NOT_ID + r"PeerFacts probe_peer\(")
 _CGROUP_READ = re.compile(_NOT_ID + r"read_cgroup_of\(")
 _PIDFD_POLL = re.compile(_NOT_ID + r"::poll\(")
+_DIAL_FN = re.compile(_NOT_ID + r"dial_rendezvous\(std::string_view")
+_DIAL_CALL = re.compile(_NOT_ID + r"dial_rendezvous\(")
+_DIAL_CONNECT = re.compile(_NOT_ID + r"::connect\(")
+_DIAL_TRUST = re.compile(_NOT_ID + r"helper_trusts_daemon\(")
+_DIAL_RETURN = re.compile(_NOT_ID + r"return sock;")
+_RUN_LINUX_HELPER = re.compile(_NOT_ID + r"int run_linux_session_helper\(")
+_UNIX_CHANNEL = re.compile(_NOT_ID + r"UnixChannel(?![A-Za-z0-9_])")
 _SHUTDOWN_LOOP = r"for\(auto&handle:plugins_\)\{if\(handle\.descriptor\(\)->shutdown\)"
 # `(?:(?!X).)*?`: any text up to, but never across, X.
 _NOT_LOOP = r"(?:(?!for\(auto&handle:plugins_\)).)*?"
@@ -384,8 +395,9 @@ def linux_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     Linux Update)."""
     found: list[tuple[str, str]] = []
     for path, text in sorted(texts.items()):
-        if _LINUX_RENDEZVOUS.search(text) and path not in (LINUX_BACKEND_HPP, LINUX_BACKEND_CPP):
-            found.append(("linux-rendezvous-only", f"{path} spells rendezvous_accept; only "
+        if (_LINUX_RENDEZVOUS.search(text) or _LINUX_DIAL_NAME.search(text)) and path not in (
+                LINUX_BACKEND_HPP, LINUX_BACKEND_CPP):
+            found.append(("linux-rendezvous-only", f"{path} spells rendezvous_accept or dial_rendezvous; only "
                           f"session_bridge_linux.hpp and session_bridge_linux.cpp may{HINT}"))
         if path.startswith(CORE_SRC + "/") and path != LINUX_BACKEND_CPP and (
                 _PEER_CRED.search(text) or _PEER_PIDFD.search(text)):
@@ -393,9 +405,9 @@ def linux_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
                           f"{CORE_SRC} only {LINUX_BACKEND_CPP} may: the peer is proved there, by the "
                           f"kernel, and nowhere else{HINT}"))
     backend = texts.get(LINUX_BACKEND_CPP, "")
-    if not _LINUX_RENDEZVOUS.search(backend):
-        found.append(("linux-rendezvous-only", f"{LINUX_BACKEND_CPP} does not spell rendezvous_accept: "
-                      f"this pin is stale{HINT}"))
+    if not (_LINUX_RENDEZVOUS.search(backend) and _LINUX_DIAL_NAME.search(backend)):
+        found.append(("linux-rendezvous-only", f"{LINUX_BACKEND_CPP} does not spell both rendezvous_accept "
+                      f"and dial_rendezvous: this pin is stale{HINT}"))
     if not (_PEER_CRED.search(backend) and _PEER_PIDFD.search(backend)):
         found.append(("linux-peer-cred-only", f"{LINUX_BACKEND_CPP} does not spell both SO_PEERCRED and "
                       f"SO_PEERPIDFD: this pin is stale{HINT}"))
@@ -424,6 +436,19 @@ def linux_order_problems(backend: str) -> list[tuple[str, str]]:
         found.append(("linux-peer-pidfd-order", f"{LINUX_BACKEND_CPP}: probe_peer must read the "
                       f"credential, then the pidfd, then the peer's cgroup, and poll the pidfd after the "
                       f"read: without that poll the pid read may have been reused{HINT}"))
+    dial = function_body(backend, _DIAL_FN) or ""
+    at = [_first(dial, r) for r in (_DIAL_CONNECT, _PEER_CRED, _DIAL_TRUST, _DIAL_RETURN)]
+    if not 0 <= at[0] < at[1] < at[2] < at[3]:
+        found.append(("linux-helper-trust-first", f"{LINUX_BACKEND_CPP}: dial_rendezvous must connect, read "
+                      f"the listener's credential and check it with helper_trusts_daemon before it returns "
+                      f"the socket: a helper that serves a listener it has not checked hands its user's "
+                      f"session to whoever bound the name{HINT}"))
+    run = function_body(backend, _RUN_LINUX_HELPER) or ""
+    at = [_first(run, r) for r in (_DIAL_CALL, _UNIX_CHANNEL, _LOOP)]
+    if not 0 <= at[0] < at[1] < at[2]:
+        found.append(("linux-helper-trust-first", f"{LINUX_BACKEND_CPP}: run_linux_session_helper must "
+                      f"dial (dial_rendezvous, which checks the daemon) before it builds a channel or runs "
+                      f"the loop{HINT}"))
     return found
 
 
@@ -842,6 +867,53 @@ def selftest() -> int:
            "linux-peer-pidfd-order: split names, in order, must be read")
     expect(split_probe_late is not None and "linux-peer-pidfd-order" in linux_ids(split_probe_late),
            "linux-peer-pidfd-order: a split poll before the pidfd and the read was NOT detected")
+
+    expect("linux-rendezvous-only" in ids(mutated(base, core_other, lambda t: t + canonical("void a(){dial_rendezvous(d,1,b);}"))),
+           "linux-rendezvous-only: dial_rendezvous in another core file was NOT detected")
+    expect("linux-rendezvous-only" in ids(dict(base, **{plugin: canonical("void a(){dial_rendezvous(d,1,b);}")})),
+           "linux-rendezvous-only: dial_rendezvous in a plugin was NOT detected")
+    expect("linux-rendezvous-only" in ids(mutated(base, LINUX_BACKEND_CPP, lambda t: t.replace("dial_rendezvous", "dial_other"))),
+           "linux-rendezvous-only: dial_rendezvous gone from its file (stale pin) was NOT detected")
+    split_dial = scan_text(plugin, "void a(){dial_rendez\\\nvous(d,1,b);}")
+    expect(split_dial is not None and "linux-rendezvous-only" in ids(dict(base, **{plugin: split_dial})),
+           "linux-rendezvous-only: dial_rendezvous split by a backslash-newline was NOT detected")
+
+    expect("linux-helper-trust-first" in linux_ids(linux_cpp.replace("helper_trusts_daemon(", "helper_trusts(", 1)),
+           "linux-helper-trust-first: the daemon check gone from dial_rendezvous (stale pin) was NOT detected")
+    expect("linux-helper-trust-first" in linux_ids(linux_cpp.replace(
+        "ucred cred{};socklen_t cred_length=sizeof(cred);if(::getsockopt(sock.get()",
+        "return sock;ucred cred{};socklen_t cred_length=sizeof(cred);if(::getsockopt(sock.get()", 1)),
+           "linux-helper-trust-first: the socket returned before the listener was checked was NOT detected")
+    expect("linux-helper-trust-first" in linux_ids(linux_cpp.replace(
+        "const int err=::connect(", "getsockopt(1,1,SO_PEERCRED,0,0);const int err=::connect(", 1)),
+        "linux-helper-trust-first: the credential read before the connect was NOT detected")
+    expect("linux-helper-trust-first" in linux_ids(linux_cpp.replace(
+        "auto dialed=dial_rendezvous(", "UnixChannel early{};auto dialed=dial_rendezvous(", 1)),
+        "linux-helper-trust-first: a channel built before the dial was NOT detected")
+    expect("linux-helper-trust-first" in linux_ids(linux_cpp.replace(
+        "try{auto dialed=", "try{run_session_helper(c,t);auto dialed=", 1)),
+        "linux-helper-trust-first: the loop run before the dial was NOT detected")
+    expect("linux-helper-trust-first" in linux_ids(linux_cpp.replace(
+        "auto dialed=dial_rendezvous(kLinuxRendezvousDir", "auto dialed=other(kLinuxRendezvousDir", 1)),
+        "linux-helper-trust-first: the dial gone from run_linux_session_helper (stale pin) was NOT detected")
+    trust_ok = ("std::expected<ScopedFd, HelperDial> dial_rendezvous(std::string_view dir, std::uint32_t uid, "
+                "std::chrono::milliseconds b) { ::conn\\\nect(s, a, n); getsockopt(s, 1, SO_PEER\\\nCRED, &c, &l); "
+                "if (!helper_trusts_\\\ndaemon(f, c.uid)) return e; return sock; }")
+    trust_late = ("std::expected<ScopedFd, HelperDial> dial_rendezvous(std::string_view dir, std::uint32_t uid, "
+                  "std::chrono::milliseconds b) { ::conn\\\nect(s, a, n); getsockopt(s, 1, SO_PEER\\\nCRED, &c, &l); "
+                  "return sock; if (!helper_trusts_\\\ndaemon(f, c.uid)) return e; }")
+    split_trust_ok, split_trust_late = scan_text(LINUX_BACKEND_CPP, trust_ok), scan_text(LINUX_BACKEND_CPP, trust_late)
+    run_ok = "int run_linux_session_helper(){auto d=dial_rendezvous(a);UnixChannel c{};run_session_helper(c,t);}"
+    expect(split_trust_ok is not None and "linux-helper-trust-first" not in linux_ids(split_trust_ok + run_ok),
+           "linux-helper-trust-first: split names, in order, must be read")
+    expect(split_trust_late is not None and "linux-helper-trust-first" in linux_ids(split_trust_late),
+           "linux-helper-trust-first: a split return before a split daemon check was NOT detected")
+    run_late = ("int run_linux_session_helper() { UnixChannel c{s}; auto d = dial_rend\\\nezvous(a, 1, b); "
+                "run_session_hel\\\nper(c, t); }")
+    split_run_late = scan_text(LINUX_BACKEND_CPP, run_late)
+    expect(split_run_late is not None and "linux-helper-trust-first" in linux_ids(
+        "std::expected<ScopedFd,HelperDial>dial_rendezvous(std::string_view d){::connect(1);SO_PEERCRED;helper_trusts_daemon(1);return sock;}" + split_run_late),
+        "linux-helper-trust-first: a split channel before a split dial was NOT detected")
 
     # ── the development peer identity ──
     options, others = load_adhoc()

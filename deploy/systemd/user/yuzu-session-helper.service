@@ -1,0 +1,31 @@
+# The Yuzu user-session helper, in one user's own systemd manager. Started by yuzu-session-helper.path
+# when the agent daemon publishes that user's socket; it dials the socket, serves the daemon's calls
+# (a form or a notification shown in this user's session) and leaves when it has had nothing to do for a
+# while. It runs as the user, with the user's own privileges and none of the daemon's.
+#
+# PartOf=graphical-session.target stops the helper, and any form it has on screen, when the graphical
+# session ends.
+#
+# StartLimitIntervalSec=0: the default limit (5 starts in 10 s) failed the path unit for a helper that
+# died before it dialled and for five healthy starts in a row (stand-in measurement, systemd 255: 30 of
+# 30 starts served with the limit off). The key exists since systemd 230.
+#
+# ExecStopPost=/bin/sleep 1: the service stays "deactivating" for a second after every exit, however it
+# ended, and the path unit looks at its watched name again only when the service is inactive or failed.
+# A helper that dies before it dials is therefore started at most once a second, never in a tight loop,
+# and a start asked for while the previous helper is leaving is served about a second late. The daemon
+# removes the socket when its start ends, which is what ends the loop. The key is in systemd 239.
+#
+# No Restart=: during an automatic restart the path unit does not act, and a start limit hit would fail
+# it. No KillMode=: a tool the helper started (a dialog) ends with it. No [Install]: the path unit starts
+# this one.
+
+[Unit]
+Description=Yuzu agent: user-session helper
+Documentation=https://github.com/DevNullLtd/Yuzu
+PartOf=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/libexec/yuzu/yuzu-session-helper
+ExecStopPost=/bin/sleep 1

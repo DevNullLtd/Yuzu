@@ -53,6 +53,15 @@ using SessionReader = std::function<LoginSessionsRead(std::chrono::milliseconds)
 rendezvous_accept(std::string_view dir, std::uint32_t uid, std::chrono::steady_clock::time_point until,
                   const PeerProbe& probe);
 
+/// The helper's side: connect to `uid`'s socket in `dir` and prove the listener is the daemon. The directory
+/// is read first (lstat: a link is not a directory), the socket is blocking with a send timeout of `bound`
+/// (which also bounds a connect to a listener whose queue is full), and the listener's uid is read with
+/// SO_PEERCRED on the connected end; the socket is returned only when helper_trusts_daemon accepts both.
+/// `nobody_listening`: no directory, no socket, or a refused connect: the daemon is not waiting.
+/// `failed`: anything else, a listener that is not the daemon's included. `bound` must be positive.
+[[nodiscard]] std::expected<ScopedFd, HelperDial> dial_rendezvous(std::string_view dir, std::uint32_t uid,
+                                                                  std::chrono::milliseconds bound);
+
 /// The backend with its seams: `gate` is asked before any socket is bound, `dir` is where sockets are
 /// published, `unit_dirs` are where the helper's path unit must be installed, `probe` judges each peer
 /// and `read_sessions` lists logind's sessions.

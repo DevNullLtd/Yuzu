@@ -21,6 +21,8 @@
 
 #include "session_bridge_linux.hpp"
 
+#include "hard_exit.hpp"
+#include "session_helper.hpp"
 #include "session_unix_channel.hpp"
 
 #include <spdlog/spdlog.h>
@@ -171,6 +173,12 @@ std::optional<std::string> read_cgroup_of(pid_t pid) {
     }
     return text;
 }
+
+/// What the helper process answers with when its loop does not end cleanly. The argument refusal, 2, is
+/// the program's own (session_helper_linux_main.cpp), as the other helpers'.
+constexpr int kExitDaemonRefused = 3;
+constexpr int kExitProtocolError = 4;
+constexpr int kExitWedged = 5;
 
 // ── The backend ──────────────────────────────────────────────────────────────
 
@@ -348,6 +356,85 @@ std::expected<ScopedFd, std::string> rendezvous_accept(std::string_view dir, std
             spdlog::warn("session bridge: a peer of another user dialled the socket of user {}", uid);
         if (strays > kMaxStrayPeers)
             return std::unexpected{std::string{kLinuxConnectTimeout}};
+    }
+}
+
+std::expected<ScopedFd, HelperDial> dial_rendezvous(std::string_view dir, std::uint32_t uid,
+                                                    std::chrono::milliseconds bound) {
+    const std::string path = rendezvous_path(dir, uid);
+    if (bound.count() <= 0 || !fits_sun_path(path))
+        return std::unexpected{HelperDial::failed};
+    // The directory is read before the connect, and a link is not a directory.
+    struct stat dir_stat{};
+    if (::lstat(std::string{dir}.c_str(), &dir_stat) != 0)
+        return std::unexpected{errno == ENOENT ? HelperDial::nobody_listening : HelperDial::failed};
+    const DirFacts dir_facts{S_ISDIR(dir_stat.st_mode) != 0, static_cast<std::uint32_t>(dir_stat.st_mode & 07777),
+                             static_cast<std::uint32_t>(dir_stat.st_uid)};
+
+    ScopedFd sock{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    if (!sock)
+        return std::unexpected{HelperDial::failed};
+    // A blocking connect to a listener whose queue is full waits for room; the send timeout is the bound
+    // on that wait (a zero timeval would mean no bound, which is why `bound` is positive).
+    timeval timeout{};
+    timeout.tv_sec = static_cast<time_t>(bound.count() / 1000);
+    timeout.tv_usec = static_cast<suseconds_t>((bound.count() % 1000) * 1000);
+    if (::setsockopt(sock.get(), SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0)
+        return std::unexpected{HelperDial::failed};
+
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, path.data(), path.size()); // fits_sun_path checked
+    const int err =
+        ::connect(sock.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0 ? 0 : errno;
+    if (const HelperDial dial = classify_helper_connect(err); dial != HelperDial::connected)
+        return std::unexpected{dial};
+
+    ucred cred{};
+    socklen_t cred_length = sizeof(cred);
+    if (::getsockopt(sock.get(), SOL_SOCKET, SO_PEERCRED, &cred, &cred_length) != 0 ||
+        cred_length != sizeof(cred))
+        return std::unexpected{HelperDial::failed};
+    if (!helper_trusts_daemon(dir_facts, cred.uid))
+        return std::unexpected{HelperDial::failed};
+    return sock;
+}
+
+int run_linux_session_helper() {
+    try {
+        auto dialed = dial_rendezvous(kLinuxRendezvousDir, ::getuid(),
+                                      std::chrono::ceil<std::chrono::milliseconds>(kLinuxHelperConnectBound));
+        if (!dialed) {
+            // Nobody waiting is how a path unit that fired for a start that has ended finds things: it is
+            // not a failure. A listener that is not the daemon is refused, and the unit shows the code.
+            if (dialed.error() == HelperDial::nobody_listening)
+                return 0;
+            spdlog::warn("session helper: the socket of user {} was refused", ::getuid());
+            return kExitDaemonRefused;
+        }
+        UnixChannel channel{std::move(*dialed), std::nullopt};
+        HelperExit ended = run_session_helper(channel, HelperTimes{});
+        int code = 0;
+        switch (ended.end) {
+        case HelperEnd::idle:
+        case HelperEnd::channel_closed:
+            code = 0;
+            break;
+        case HelperEnd::protocol_error:
+            code = kExitProtocolError;
+            break;
+        case HelperEnd::wedged:
+            code = kExitWedged;
+            break;
+        }
+        // A worker still running (a form on screen, a wedged plugin call) cannot be stopped from outside
+        // its own thread, and a std::thread destroyed while joinable ends the process badly. The helper's
+        // whole job is over: end the process, which takes the workers with it (hard_exit.hpp).
+        if (!ended.workers.empty())
+            hard_exit(code);
+        return code;
+    } catch (...) {
+        return kExitProtocolError;
     }
 }
 

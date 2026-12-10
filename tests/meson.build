@@ -6434,6 +6434,24 @@ test('session route wiring lexical selftest',
   timeout: 60,
 )
 
+# The Linux user-session helper's units and the agent unit's runtime directory against the constants in
+# agents/core/src/session_bridge_linux_rules.hpp: the path unit watches the daemon's per-user socket, the
+# service switches its start limit off and holds one second after every exit, each unit has its closed key
+# set, the agent unit makes the directory, and the build installs the helper where the service names it.
+# The self-test mutates the files in memory and requires each mutation to be named.
+test('linux session units',
+  _python3_test,
+  args: [files('test_linux_session_units.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('linux session units selftest',
+  _python3_test,
+  args: [files('test_linux_session_units.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # The certificates discover definition (content/definitions/certificates.yaml): the row_kind-first
 # field_1..field_11 columns pinned to the eleven row shapes agents/shared/cert_rows.hpp writes, every
 # parameter and its bound read from the headers that enforce them (the convenience table included), the

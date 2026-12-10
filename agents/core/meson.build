@@ -198,6 +198,25 @@ if host_machine.system() == 'darwin'
   )
 endif
 
+# The user-session helper on Linux: the program a user's own systemd manager starts (the path and service
+# units in deploy/systemd/user) when the daemon publishes that user's socket. A plain program over
+# yuzu_agent_core; the daemon loads no code into it but the plugin files it names by hash. Installed under
+# libexec/yuzu, where the service unit's ExecStart names it.
+if host_machine.system() == 'linux'
+  yuzu_session_helper_exe = executable(
+    'yuzu-session-helper',
+    files('src/session_helper_linux_main.cpp'),
+    include_directories: [
+      include_directories('include'),
+      include_directories('../../sdk/include'),
+      include_directories('../shared'),
+    ],
+    dependencies: [yuzu_agent_core_dep, spdlog_dep],
+    install: true,
+    install_dir: get_option('libexecdir') / 'yuzu',
+  )
+endif
+
 # The user-session helper (Windows only): the program the installer-registered task starts in a
 # signed-in user's session. A GUI-subsystem stub over yuzu_agent_core.dll; the daemon loads no code
 # into it but the plugin files it names by hash. Plugins draw their forms inside this process, and
