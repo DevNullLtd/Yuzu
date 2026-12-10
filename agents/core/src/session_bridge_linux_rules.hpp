@@ -41,10 +41,10 @@ inline constexpr std::array<std::string_view, 2> kLinuxUserUnitDirs{"/usr/lib/sy
 
 // ── Bounds ───────────────────────────────────────────────────────────────────
 
-/// How long a start waits for the helper to dial in after the socket is published. A helper of a user
-/// whose manager is idle is started within tens of milliseconds (stand-in measurement: 19.9 to 35.1 ms,
-/// n=20, a container with systemd 255 on a 7.0 kernel); the one second hold after every helper exit adds
-/// to a start asked for while the previous helper is leaving.
+/// How long a start waits for the helper to dial in after the socket is published. Stand-in measurements on
+/// systemd 255.4, 249.11, 247.3, 245.4 and 239 (containers on a 7.0 kernel): an idle start connected in a
+/// median 25 to 29 ms (280 ms on 245.4; n=20 each); the one second hold after every helper exit adds to a
+/// start asked for while the previous helper is leaving (at most 1,237 ms after it exits).
 inline constexpr std::chrono::seconds kLinuxConnectBound{10};
 /// How long the helper waits for a connect to the daemon's socket to complete.
 inline constexpr std::chrono::seconds kLinuxHelperConnectBound{5};

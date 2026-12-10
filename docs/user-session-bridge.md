@@ -309,7 +309,10 @@ such line every start answers `linux:peer_not_helper_unit`.
    so the published name never refuses a connect. A path that does not fit a socket address and a
    directory that cannot be written are `linux:rendezvous_unavailable`;
 4. waits up to 10 s, or the call's time left when that is less, for a connection
-   (`linux:helper_connect_timeout` past it); the user's manager starts the helper in the meantime (below);
+   (`linux:helper_connect_timeout` past it); the user's manager starts the helper in the meantime (below).
+   While it waits, every 250 ms it renames the published name back to the staging name and 5 ms later
+   publishes it again, so that a manager that reacts only to a name appearing gets an appearance (below); a
+   rename that fails ends the start, `linux:rendezvous_unavailable`;
 5. runs the peer check (below) on each connection. A peer of another user is dropped, with one warning line
    for the first, and the wait goes on until the bound of step 4; a peer of the expected user that is not
    proved to be the helper ends the start;
@@ -333,16 +336,20 @@ path unit into `paths.target.wants`, so a user's manager watches from its next s
 **The service's two keys.** `StartLimitIntervalSec=0` switches off the default limit of 5 starts in 10 s,
 which failed the path unit for a helper that exits before it dials and for five healthy starts in a row
 (stand-in measurement, systemd 255: 30 of 30 starts served with the limit off). `ExecStopPost=/bin/sleep 1`
-holds the service as deactivating for a second after every exit, however it ended; a path unit looks at its
-watched name again only when its service is inactive or failed (the systemd documentation, not a figure of
-this change), so a helper that dies before it dials is started at most once a second, never in a loop, and
-the loop ends when the daemon removes the socket at its bound: a failed call starts about ten helpers at
-most. That the real unit holds for the second was not run (section 15). The cost is that a call asked for while a helper is leaving is served when that second is over, up to about a second late (a helper's stop, a
-sign-out included, takes the same second). There is no `Restart=` (the path unit does not act during an
-automatic restart, and a restart limit would fail it) and no limit key on the path unit (the key that limits a path unit's triggers is in a later systemd than the
-floor, by its documentation; with no hold, a helper that exits at once reached that limit after about 325
-starts in 6 s in the stand-in). The daemon keeps no retry state, cooldown or per-user failure memory. Both keys are in systemd
-239, the floor; that the units load and hold on a real 239 was not run (section 15).
+holds the service as deactivating for a second after every exit, however it ended, so a helper that dies
+before it dials is started at most once a second, never in a loop, and the loop ends when the daemon removes
+the socket at its bound: a failed call starts about ten helpers at most (stand-in: 8 to 11 starts for a
+socket left in place for 10 s). Systemd versions differ in what a path unit does when its service stops: with
+the socket published once, 255.4 started the helper again, and 239 did not look at the name again, so a call
+made while a helper was leaving was never served (1 of 30 healthy starts in a row). The re-publish of step 4
+covers that. With it, on 255.4, 249.11, 247.3, 245.4 and 239 (stand-in daemon and helper, the packaged unit
+files) 30 of 30 healthy starts in a row were served, and a start asked for while a helper was leaving
+connected 1,043 to 1,237 ms after that helper exited. That second is the cost (a helper's stop, a sign-out
+included, takes it too). There is no `Restart=` (the path unit does not act during an automatic restart, and
+a restart limit would fail it) and no limit key on the path unit (the key that limits a path unit's triggers
+is in a later systemd than the floor, by its documentation; with no hold, a helper that exits at once reached
+that limit after about 325 starts in 6 s in the stand-in). The daemon keeps no retry state, cooldown or
+per-user failure memory.
 
 **The peer check.** Process ids are never read from a frame. Each step reads the kernel, in this order
 (the route gate pins it):
@@ -366,7 +373,8 @@ starts in 6 s in the stand-in). The daemon keeps no retry state, cooldown or per
 
 **What the helper checks of the daemon.** The helper reads the socket directory with `lstat` (a link is not a
 directory): it must be a directory no group or other can write in. It connects (blocking, with a send timeout
-of 5 s that also bounds a full queue) and reads the listener's user id with `SO_PEERCRED` on its own end, which
+of 5 s that also bounds a full queue; a name that is not there is dialled again every 5 ms for 50 ms, because
+the daemon takes it away for 5 ms at a time) and reads the listener's user id with `SO_PEERCRED` on its own end, which
 must be the directory's owner. `/run` is root's, so only systemd making the unit's runtime directory can have
 made that directory under the agent's account: a socket anywhere else, or of another account, is refused.
 The helper takes no argument. Its exit codes are 0 (nobody is listening: no directory, no socket or a refused
@@ -1365,13 +1373,17 @@ clean and dirty pages of `smaps_rollup`), its thread count and the change in its
 context switches over 60 s, idle and with a dialog showing. **No reading of the shipped helper has been
 taken**; the figure for this change is recorded in its pull request, with the host and the build type, and
 a reading over the target is disclosed there and tracked. The deadlines were sized from **stand-in**
-measurements (a container on a 7.0 kernel with systemd 255, a Python program for each end in place of the
-daemon and helper, a real path unit, user managers and logind; one run per row unless a count is given):
-the helper connected 20 to 35 ms after the socket appeared (median 29 ms, 20 runs), a start asked for while a helper was leaving connected 35 ms after that helper exited, and one read of the sessions through
-sd-login answered in a median 0.058 ms (100 runs, two sessions). With the one second hold of section 3.3 a
-healthy start takes about 1.04 s at worst, so the 10 s bound for the helper to dial in is about four
-times that and the 5 s bound of `read_login_sessions` is far above its reading. A kernel below 6.5 and
-systemd 239 were **not measured**: no host of either kind was available.
+measurements (containers on a 7.0 kernel, a Python program for each end in place of the daemon and helper,
+the real unit files, user managers and logind; one run per row unless a count is given). With the re-publish
+and the one second hold of section 3.3, an idle start connected in a median 25 to 29 ms on systemd 255.4,
+249.11, 247.3 and 239 and 280 ms on 245.4 (20 runs each), the worst of 60 randomly spaced starts was 1,076 ms
+on any of the five, and a start asked for while a helper was leaving connected 1,043 to 1,237 ms after that
+helper exited; one read of the sessions through sd-login answered in a median 0.058 ms (255.4, 100 runs, two
+sessions). The 10 s bound for the helper to dial in is about eight times the worst of these and the 5 s bound
+of `read_login_sessions` is far above its reading. With the real `yuzu-session-helper` (a debug build), the
+agent library's own wait driven by a small program in place of the daemon, and a real user manager on systemd
+259, 80 of 80 starts were served (idle median 55 ms, back to back median 1,067 ms). A kernel below 6.5 was
+**not measured**: no host of that kind was available.
 
 ## 15. What is proven, and where
 
@@ -1421,16 +1433,16 @@ systemd 239 were **not measured**: no host of either kind was available.
   `SO_PEERPIDFD` and the `/proc` read, the sd-login and passwd reads, the helper's `main`, and the shell
   that runs `zenity` and `notify-send`. `test_session_bridge_linux.cpp` and `test_linux_login_sessions.cpp`
   run the first four against real sockets, a real pidfd and the host's logind on the Linux leg; the
-  helper's `main` and the tool shell have no test that starts them. The author compiled these files
-  and ran stand-in test programs in a Linux container; the project's own Linux build and the CI legs are
-  what run the suites.
+  helper's `main` and the tool shell have no test that starts them. The author compiled these files, ran the
+  suites that cover them and the starts of section 14 in Linux containers; the CI legs run the whole suites.
+- **Linux, run with stand-in programs only** (containers, not a real host): the unit files, the global mask
+  and the package scripts' loops on systemd 255.4, 249.11, 247.3, 245.4 and 239, the floor (section 3.3).
 - **Linux, real-host rows not run by the change's author:** a desktop session on X11 and on Wayland
-  (whether the user's manager holds the display variables, and a dialog taking input); systemd 239, the
-  floor, with the units and the package scripts; a kernel below 6.5 (the refusal is a unit test with an
-  injected failing call); a cgroup v1 or hybrid host; SELinux enforcing, for the socket, the unit and the tools; `hidepid=2` on
-  `/proc` without `CAP_SYS_PTRACE`; the real unit's one second hold under repeated failed starts; the
-  helper's memory and wake-ups (section 14); the start latency of the real units; and a user whose manager
-  is not reachable at install (served at the next sign-in, unmeasured).
+  (whether the user's manager holds the display variables, and a dialog taking input); the shipped daemon on
+  any host and the shipped helper under a user manager older than systemd 259; a kernel below 6.5 (the refusal
+  is a unit test with an injected failing call); a cgroup v1 or hybrid host; SELinux enforcing, for the socket,
+  the unit and the tools; `hidepid=2` on `/proc` without `CAP_SYS_PTRACE`; the helper's memory and wake-ups
+  (section 14); and a user whose manager is not reachable at install (served at the next sign-in, unmeasured).
 - **Not built:** answer-later surveys on Linux (no stream collector, so `answer_window_minutes` is refused);
   a macOS helper in the bundle-lane package (the release ships the
   loose lane, and the bundle lane delivers no helper); a macOS session-change notification (a waiting
