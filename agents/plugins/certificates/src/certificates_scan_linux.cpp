@@ -23,38 +23,16 @@ constexpr std::size_t kPasswdCap = 4u * 1024 * 1024;
 } // namespace
 
 std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password) {
-    std::vector<cd::Source> plan;
-
     const auto table = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", kMountTableCap);
-    const bool table_ok = table.ok();
-    std::vector<std::string> mounts;
-    if (table_ok)
-        mounts = yuzu::shared::network_mount_points(table.data, /*strict=*/true);
-    const cd::FileLeg leg = cd::paced(cd::make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace);
-
-    // The local users: a size-capped no-follow read of /etc/passwd, with no deadline of its own (uid 0 and from 1000,
-    // at most kMaxScanUsers). A file that cannot be read is one failed source; past the limit, or for a home whose
-    // path cannot be used, the rest is a gap on a source of its own.
-    LocalUsers users;
-    std::optional<cd::Source> users_gap;
-    if (const auto passwd = yuzu::shared::read_file_no_follow("/etc/passwd", kPasswdCap); passwd.ok()) {
-        users = local_user_homes(passwd.data);
-        if (users.truncated || users.dropped != 0)
-            users_gap = status_source("scan:users", {"partial", "walk_budget"}, /*finished_gap=*/true);
-    } else {
-        users_gap = status_source("scan:users", {"inaccessible", "read_failed"});
-    }
-
-    for (const ScanRoot& root : linux_roots(users.users))
-        plan.push_back(table_ok ? scan_source(root, leg, operator_password) : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
-    // The two container stores, always: their ids do not depend on what a store holds (a cursor names the plan), and the
-    // stores' own metadata is read under the leg's mount rule like every other root.
-    for (const LayerStore& store : kLayerStores)
-        plan.push_back(table_ok ? container_layer_source(store, leg)
-                                : status_source(std::string(store.id), {"inaccessible", "read_failed"}));
-    if (users_gap)
-        plan.push_back(std::move(*users_gap));
-    return plan;
+    // The local users: a size-capped no-follow read of /etc/passwd, with no deadline of its own.
+    const auto passwd = yuzu::shared::read_file_no_follow("/etc/passwd", kPasswdCap);
+    const auto text = [](const auto& r) { return r.ok() ? std::optional<std::string>(r.data) : std::nullopt; };
+    return linux_scan_plan(
+        text(table), text(passwd),
+        [&ctx](std::vector<std::string> mounts) {
+            return cd::paced(cd::make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace);
+        },
+        operator_password);
 }
 
 } // namespace yuzu::certificates_scan

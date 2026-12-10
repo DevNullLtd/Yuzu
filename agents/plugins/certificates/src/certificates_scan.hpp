@@ -48,6 +48,7 @@
 
 #include <cert_cms.hpp>
 #include <cert_jwk.hpp>
+#include <network_fstype.hpp>
 
 #include <openssl/crypto.h>
 
@@ -1322,6 +1323,46 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
         return detail::read_layer_store(*run, store, leg, position, max_items, max_bytes);
     };
     return s;
+}
+
+/// The Linux plan over the two tables its shell read, each as text or `nullopt` for a read that failed (ADR-3010 D10a).
+/// Platform-neutral: the shell owns every OS read and `make_leg` builds the leg from the network mounts. A mount table
+/// that cannot be had in full refuses every root and both container stores (`inaccessible` / `read_failed`) rather than
+/// read as "no network mounts"; a passwd that cannot be read is one failed `scan:users` source.
+[[nodiscard]] inline std::vector<cd::Source>
+linux_scan_plan(const std::optional<std::string>& mountinfo, const std::optional<std::string>& passwd,
+                const std::function<cd::FileLeg(std::vector<std::string>)>& make_leg, const char* operator_password) {
+    std::vector<cd::Source> plan;
+
+    const bool table_ok = mountinfo.has_value();
+    std::vector<std::string> mounts;
+    if (table_ok)
+        mounts = yuzu::shared::network_mount_points(*mountinfo, /*strict=*/true);
+    const cd::FileLeg leg = make_leg(std::move(mounts));
+
+    // The local users (uid 0 and from 1000, at most kMaxScanUsers). A file that cannot be read is one failed source;
+    // past the limit, or for a home whose path cannot be used, the rest is a gap on a source of its own.
+    LocalUsers users;
+    std::optional<cd::Source> users_gap;
+    if (passwd) {
+        users = local_user_homes(*passwd);
+        if (users.truncated || users.dropped != 0)
+            users_gap = status_source("scan:users", {"partial", "walk_budget"}, /*finished_gap=*/true);
+    } else {
+        users_gap = status_source("scan:users", {"inaccessible", "read_failed"});
+    }
+
+    for (const ScanRoot& root : linux_roots(users.users))
+        plan.push_back(table_ok ? scan_source(root, leg, operator_password)
+                                : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
+    // The two container stores, always: their ids do not depend on what a store holds (a cursor names the plan), and the
+    // stores' own metadata is read under the leg's mount rule like every other root.
+    for (const LayerStore& store : kLayerStores)
+        plan.push_back(table_ok ? container_layer_source(store, leg)
+                                : status_source(std::string(store.id), {"inaccessible", "read_failed"}));
+    if (users_gap)
+        plan.push_back(std::move(*users_gap));
+    return plan;
 }
 
 /// The sources of this OS, in plan order. Defined by the one shell compiled for it
