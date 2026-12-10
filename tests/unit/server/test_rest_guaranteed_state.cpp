@@ -14034,3 +14034,486 @@ TEST_CASE("REST dex perf-live and procperf-live: every {surface, read, outcome} 
     CHECK(text.find("kind=\"perf\"") == std::string::npos);
     CHECK(text.find("kind=\"procperf\"") == std::string::npos);
 }
+
+// ═════════════════════════════════════════════════════════════════════════
+// Guardian Baseline reads
+// (GET /api/v1/guaranteed-state/baselines and .../baselines/{baseline_id})
+// The real-gate authz cases (a group-confined caller, a real service-scoped token, RBAC off)
+// live in test_rest_guardian_baselines_real_gate_authz.cpp; this harness stands a stub gate.
+// ═════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+constexpr const char* kBlSpecMarker = "BL-SPEC-MARKER";
+constexpr const char* kBlEventMarker = "BL-EVENT-MARKER";
+
+// A deployed Baseline whose live members have drifted from its snapshot, an assignment, and a
+// raw census over two members. Returns the baseline id.
+std::string seed_drift_baseline(RestGsHarness& h) {
+    h.seed_rule("bl-r1", "guard-one", true,
+                std::string(R"({"spark":{"type":"registry-change","params":{"hive":"HKLM"}},)") +
+                    R"("assertion":{"type":"registry-value-equals","params":{"value_name":"Start",)" +
+                    R"("expected":")" + kBlSpecMarker + R"("}},"remediation":{"type":"alert-only"}})");
+    h.seed_rule("bl-r2", "guard-two");
+    // Snapshot = {bl-r1}; live members = {bl-r1, bl-r2}: drifted.
+    const auto bid = h.seed_deployed_baseline("Drifted Baseline", {"bl-r1"});
+    REQUIRE(h.baseline_store->set_members(bid, {"bl-r1", "bl-r2"}).has_value());
+    REQUIRE(h.baseline_store
+                ->set_assignment(bid, {{"g-prod", kAssignInclude}, {"g-jump", kAssignExclude}})
+                .has_value());
+    h.seed_status("bl-e1", "WS-1", "bl-r1", "drift.detected", "2026-06-20T10:00:00Z");
+    h.seed_status("bl-e2", "WS-2", "bl-r1", "guard.compliant", "2026-06-20T10:00:00Z");
+    h.seed_status("bl-e3", "WS-1", "bl-r2", "guard.unhealthy", "2026-06-20T10:00:00Z");
+    // An event whose text must never reach a Baseline read.
+    GuaranteedStateEventRow e;
+    e.event_id = "bl-ev";
+    e.rule_id = "bl-r1";
+    e.agent_id = "WS-3";
+    e.event_type = "guard.compliant";
+    e.severity = "info";
+    e.detail_json = std::string("{\"note\":\"") + kBlEventMarker + "\"}";
+    e.timestamp = "2026-06-21T10:00:00Z";
+    e.agent_ns = yuzu::test::iso8601_to_ns(e.timestamp);
+    REQUIRE(h.store->insert_event(e).has_value());
+    return bid;
+}
+
+} // namespace
+
+TEST_CASE("REST gs.baselines: the list returns configuration rows with the drift flag and group "
+          "counts, and writes no audit row",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    const auto drifted = seed_drift_baseline(h);
+    Baseline draft;
+    draft.name = "A Draft Baseline";
+    REQUIRE(h.baseline_store->create_baseline(draft).has_value());
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    auto j = nlohmann::json::parse(res->body);
+    REQUIRE(j["data"].is_array());
+    REQUIRE(j["data"].size() == 2);
+    // Ordered by name.
+    CHECK(j["data"][0]["name"] == "A Draft Baseline");
+    CHECK(j["data"][0]["lifecycle"] == "draft");
+    CHECK(j["data"][0]["drifted"] == false);
+    CHECK(j["data"][0]["member_count"] == 0);
+    CHECK(j["data"][1]["baseline_id"] == drifted);
+    CHECK(j["data"][1]["lifecycle"] == "deployed");
+    CHECK(j["data"][1]["drifted"] == true);
+    CHECK(j["data"][1]["snapshot_state"] == "ok");
+    CHECK(j["data"][0]["snapshot_state"] == "none");
+    CHECK(j["data"][1]["member_count"] == 2);
+    CHECK(j["data"][1]["include_group_count"] == 1);
+    CHECK(j["data"][1]["exclude_group_count"] == 1);
+    CHECK(j["pagination"]["total"] == 2);
+    CHECK(j["pagination"]["page_size"] == 2);
+    CHECK(j["pagination"]["truncated"] == false);
+    CHECK(j["meta"]["api_version"] == "v1");
+    // Configuration only: no census, no rule spec, no event text.
+    for (const char* leak : {"census", kBlSpecMarker, kBlEventMarker, "spec_json", "WS-1"})
+        CHECK(res->body.find(leak) == std::string::npos);
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("REST gs.baselines: an empty catalogue is a 200 with an empty list",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    auto j = nlohmann::json::parse(res->body);
+    REQUIRE(j["data"].is_array());
+    CHECK(j["data"].empty());
+    CHECK(j["pagination"]["total"] == 0);
+    CHECK(j["pagination"]["truncated"] == false);
+}
+
+TEST_CASE("REST gs.baselines: a list cut at the cap reports the true total and truncated",
+          "[pg][rest][guaranteed_state][baselines]") {
+    auto seam_api = std::make_shared<yuzu::server::test::FnGuardianApi>(
+        yuzu::server::test::FnGuardianApi::ListRulesFn{},
+        yuzu::server::test::FnGuardianApi::GetRuleFn{},
+        yuzu::server::test::FnGuardianApi::StatusFn{},
+        yuzu::server::test::FnGuardianApi::AgentStatusFn{},
+        yuzu::server::test::FnGuardianApi::RuleStatusFn{},
+        yuzu::server::test::FnGuardianApi::DeviceGuardsFn{},
+        yuzu::server::test::FnGuardianApi::DeviceComplianceFn{},
+        yuzu::server::test::FnGuardianApi::ListEventsFn{},
+        []() -> std::expected<yuzu::server::BaselineList, std::string> {
+            yuzu::server::BaselineList l;
+            for (int i = 0; i < 3; ++i) {
+                yuzu::server::BaselineSummary s;
+                s.baseline_id = "00000000000" + std::to_string(i);
+                s.name = "seam-" + std::to_string(i);
+                l.items.push_back(s);
+            }
+            l.total = 501;
+            l.truncated = true;
+            return l;
+        });
+    RestGsHarness h(true, true, true, true, nullptr, true, seam_api);
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    auto j = nlohmann::json::parse(res->body);
+    CHECK(j["data"].size() == 3);
+    CHECK(j["pagination"]["total"] == 501);
+    CHECK(j["pagination"]["page_size"] == 3);
+    CHECK(j["pagination"]["truncated"] == true);
+    CHECK(j["data"][0]["name"] == "seam-0");
+}
+
+TEST_CASE("REST gs.baselines: a degraded list read is a retryable 503, never an empty list",
+          "[pg][rest][guaranteed_state][baselines]") {
+    // The double's list is unwired, which it reports as a degrade.
+    auto seam_api = std::make_shared<yuzu::server::test::FnGuardianApi>();
+    RestGsHarness h(true, true, true, true, nullptr, true, seam_api);
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    auto j = nlohmann::json::parse(res->body);
+    CHECK(j["error"]["retry_after_ms"] == 5000);
+    CHECK_FALSE(j.contains("data"));
+    CHECK(res->body.find("FnGuardianApi") == std::string::npos); // the internal error text
+}
+
+TEST_CASE("REST gs.baselines: a real store fault under the list is a 503",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    seed_drift_baseline(h);
+    yuzu::server::pg::PgConn conn{PQconnectdb(h.bl_db_pg->dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult drop{PQexec(conn.get(), "DROP SCHEMA baseline_store CASCADE")};
+    REQUIRE(drop.ok());
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK_FALSE(nlohmann::json::parse(res->body).contains("data"));
+    auto detail_res = h.sink.Get("/api/v1/guaranteed-state/baselines/abcdefabcdef");
+    REQUIRE(detail_res);
+    CHECK(detail_res->status == 503); // a degrade is never a 404
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("REST gs.baselines/{id}: the detail carries the live members, the enforced snapshot, "
+          "the drift flag, the assignment and a raw per-member census",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    const auto bid = seed_drift_baseline(h);
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    auto j = nlohmann::json::parse(res->body);
+    const auto& d = j["data"];
+    CHECK(d["baseline_id"] == bid);
+    CHECK(d["name"] == "Drifted Baseline");
+    CHECK(d["lifecycle"] == "deployed");
+    CHECK(d["drifted"] == true);
+    CHECK(d["member_count"] == 2);
+    CHECK(d["census_basis"] == "raw");
+    CHECK(d["census_member_set"] == "live");
+    CHECK(d["deployed_snapshot_members"] == nlohmann::json::array({"bl-r1"}));
+    CHECK(d["assignment"]["include_groups"] == nlohmann::json::array({"g-prod"}));
+    CHECK(d["assignment"]["exclude_groups"] == nlohmann::json::array({"g-jump"}));
+    REQUIRE(d["members"].size() == 2);
+    CHECK(d["members"][0]["rule_id"] == "bl-r1");
+    CHECK(d["members"][0]["name"] == "guard-one");
+    CHECK(d["members"][0]["rule_resolved"] == true);
+    CHECK(d["members"][0]["census"]["compliant"] == 2); // WS-2 and WS-3 reported compliant
+    CHECK(d["members"][0]["census"]["drifted"] == 1);
+    CHECK(d["members"][0]["census"]["total"] == 3);
+    CHECK(d["members"][1]["rule_id"] == "bl-r2");
+    CHECK(d["members"][1]["census"]["errored"] == 1);
+    CHECK(d["census"]["total"] == 4);
+    CHECK(d["census"]["compliant"] == 2);
+    CHECK(d["census"]["drifted"] == 1);
+    CHECK(d["census"]["errored"] == 1);
+    // No rule definition and no event text.
+    for (const char* leak : {kBlSpecMarker, kBlEventMarker, "spec_json", "yaml_source",
+                             "detail_json"})
+        CHECK(res->body.find(leak) == std::string::npos);
+    // The device ids behind the census are not named.
+    CHECK(res->body.find("WS-1") == std::string::npos);
+
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == "guaranteed_state.baseline.view");
+    CHECK(h.audit_log[0].result == "success");
+    CHECK(h.audit_log[0].target_type == "GuaranteedState");
+    CHECK(h.audit_log[0].target_id == bid);
+}
+
+TEST_CASE("REST gs.baselines/{id}: a deployed Baseline in sync with its snapshot is not drifted",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    h.seed_rule("bl-r1", "guard-one");
+    h.seed_rule("bl-r2", "guard-two");
+    const auto bid = h.seed_deployed_baseline("In Sync Baseline", {"bl-r1", "bl-r2"});
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    CHECK(d["lifecycle"] == "deployed");
+    CHECK(d["drifted"] == false);
+    CHECK(d["snapshot_state"] == "ok");
+    CHECK(d["deployed_snapshot_members"] == nlohmann::json::array({"bl-r1", "bl-r2"}));
+    CHECK(d["members"].size() == 2);
+    CHECK(d["member_count"] == 2);
+}
+
+TEST_CASE("REST gs.baselines/{id}: a draft Baseline has an empty snapshot, snapshot_state none and "
+          "an empty assignment",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    h.seed_rule("bl-r1", "guard-one");
+    Baseline draft;
+    draft.name = "Draft Baseline";
+    auto bid = h.baseline_store->create_baseline(draft);
+    REQUIRE(bid.has_value());
+    REQUIRE(h.baseline_store->set_members(*bid, {"bl-r1"}).has_value());
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + *bid);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    CHECK(d["lifecycle"] == "draft");
+    CHECK(d["drifted"] == false);
+    CHECK(d["snapshot_state"] == "none");
+    CHECK(d["deployed_snapshot_members"] == nlohmann::json::array());
+    CHECK(d["assignment"]["include_groups"] == nlohmann::json::array());
+    CHECK(d["assignment"]["exclude_groups"] == nlohmann::json::array());
+    CHECK(d["members"].size() == 1);
+}
+
+TEST_CASE("REST gs.baselines/{id}: an unreadable deployed snapshot is drifted with snapshot_state "
+          "unreadable, never a quiet in-sync empty",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    h.seed_rule("bl-r1", "guard-one");
+    const auto bid = h.seed_deployed_baseline("Unreadable Baseline", {"bl-r1"});
+    // Empty snapshot text is unreadable too: enforcement reads it as zero guards.
+    for (const char* bad : {"this is not json", ""}) {
+        INFO("snapshot text: '" << bad << "'");
+        Baseline b = *h.baseline_store->get_baseline(bid);
+        b.deployed_snapshot = bad;
+        REQUIRE(h.baseline_store->update_baseline(b).has_value());
+
+        auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        const auto d = nlohmann::json::parse(res->body)["data"];
+        CHECK(d["lifecycle"] == "deployed");
+        CHECK(d["drifted"] == true);
+        CHECK(d["snapshot_state"] == "unreadable");
+        CHECK(d["deployed_snapshot_members"] == nlohmann::json::array());
+
+        // The list row agrees.
+        auto list = h.sink.Get("/api/v1/guaranteed-state/baselines");
+        REQUIRE(list);
+        const auto lj = nlohmann::json::parse(list->body);
+        REQUIRE(lj["data"].size() == 1);
+        CHECK(lj["data"][0]["snapshot_state"] == "unreadable");
+        CHECK(lj["data"][0]["drifted"] == true);
+    }
+}
+
+TEST_CASE("REST gs.baselines/{id}: an order-uncertain pair and an unrecognised state reach the "
+          "census as uncertain and unknown, and uncertain stays out of the total",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    h.seed_rule("bl-r1", "guard-one");
+    const auto bid = h.seed_deployed_baseline("Census Baseline", {"bl-r1"});
+    // A verdict first seen at 10:00:10, then an EARLIER-stamped one: the row keeps the verdict
+    // and is flagged order_uncertain.
+    h.seed_status("cu-1", "WS-9", "bl-r1", "guard.compliant", "2026-06-20T10:00:10Z");
+    h.seed_status("cu-2", "WS-9", "bl-r1", "drift.detected", "2026-06-20T10:00:00Z");
+    // A stored state the census does not recognise.
+    h.seed_raw_status("WS-8", "bl-r1", "weird-state", "t");
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    REQUIRE(d["members"].size() == 1);
+    const auto& m = d["members"][0]["census"];
+    CHECK(m["compliant"] == 1);
+    CHECK(m["unknown"] == 1);
+    CHECK(m["uncertain"] == 1);
+    CHECK(m["total"] == 2); // uncertain is not a bucket
+    CHECK(d["census"]["compliant"] == 1);
+    CHECK(d["census"]["unknown"] == 1);
+    CHECK(d["census"]["uncertain"] == 1);
+    CHECK(d["census"]["total"] == 2);
+}
+
+TEST_CASE("REST gs.baselines/{id}: a member whose rule left the catalogue is flagged unresolved",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    h.seed_rule("bl-live", "live-guard");
+    const auto bid = h.seed_deployed_baseline("Orphan Baseline", {"bl-live"});
+    // A member id with no catalogue row (deleted behind the Baseline).
+    REQUIRE(h.baseline_store->set_members(bid, {"bl-live", "bl-gone"}).has_value());
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    REQUIRE(d["members"].size() == 2);
+    CHECK(d["members"][0]["rule_id"] == "bl-gone");
+    CHECK(d["members"][0]["rule_resolved"] == false);
+    CHECK(d["members"][0]["name"] == "bl-gone");
+    CHECK(d["members"][1]["rule_resolved"] == true);
+}
+
+TEST_CASE("REST gs.baselines/{id}: an unknown id is a 404 and the audit row exists",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/ffffffffffff");
+    REQUIRE(res);
+    CHECK(res->status == 404);
+    CHECK(nlohmann::json::parse(res->body)["error"]["message"] == "baseline not found");
+    // Audited BEFORE the 404: existence is never revealed without a durable row.
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == "guaranteed_state.baseline.view");
+    CHECK(h.audit_log[0].result == "not_found");
+    CHECK(h.audit_log[0].target_id == "ffffffffffff");
+}
+
+TEST_CASE("REST gs.baselines/{id}: a malformed id is a 400 with no audit row",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    for (const char* bad : {"short", "A1B2C3D4E5F6", "a1b2c3d4e5f6a", "a1b2c3d4e5fg", "bl-s3"}) {
+        INFO(bad);
+        auto res = h.sink.Get(std::string("/api/v1/guaranteed-state/baselines/") + bad);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(nlohmann::json::parse(res->body)["error"]["code"] == 400);
+    }
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("REST gs.baselines/{id}: a degraded detail read is a 503, never a 404, and writes no "
+          "audit row",
+          "[pg][rest][guaranteed_state][baselines]") {
+    // The double's detail read is unwired, which it reports as a degrade.
+    auto seam_api = std::make_shared<yuzu::server::test::FnGuardianApi>();
+    RestGsHarness h(true, true, true, true, nullptr, true, seam_api);
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/abcdefabcdef");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(nlohmann::json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("REST gs.baselines/{id}: an audit write failure is a 503 with Sec-Audit-Failed and no "
+          "body data",
+          "[pg][rest][guaranteed_state][baselines]") {
+    RestGsHarness h;
+    const auto bid = seed_drift_baseline(h);
+    h.audit_succeeds = false;
+
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->has_header("Sec-Audit-Failed"));
+    CHECK(res->body.find("Drifted Baseline") == std::string::npos);
+    CHECK_FALSE(nlohmann::json::parse(res->body).contains("data"));
+
+    // An unknown id fails the same way, so an outage never reveals existence.
+    auto miss = h.sink.Get("/api/v1/guaranteed-state/baselines/ffffffffffff");
+    REQUIRE(miss);
+    CHECK(miss->status == 503);
+    CHECK(miss->has_header("Sec-Audit-Failed"));
+
+    // The list writes no audit row, so the outage does not touch it.
+    auto list = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(list);
+    CHECK(list->status == 200);
+    CHECK_FALSE(list->has_header("Sec-Audit-Failed"));
+}
+
+TEST_CASE("REST gs.baselines: a service-scoped token is refused 403 with no permission named",
+          "[pg][rest][guaranteed_state][baselines][rbac]") {
+    RestGsHarness h;
+    const auto bid = seed_drift_baseline(h);
+    h.session_token_scope_service = "printers";
+
+    for (const std::string path :
+         {std::string("/api/v1/guaranteed-state/baselines"),
+          "/api/v1/guaranteed-state/baselines/" + bid}) {
+        INFO(path);
+        h.audit_log.clear();
+        auto res = h.sink.Get(path);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        const auto j = nlohmann::json::parse(res->body);
+        CHECK_FALSE(j["error"].contains("permission"));
+        CHECK(res->body.find("Drifted Baseline") == std::string::npos);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].action == "guaranteed_state.baseline.read");
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].target_type == "GuaranteedState");
+    }
+}
+
+TEST_CASE("REST gs.baselines: a caller without GuaranteedState:Read is refused before any read or "
+          "audit",
+          "[pg][rest][guaranteed_state][baselines][rbac]") {
+    RestGsHarness h;
+    const auto bid = seed_drift_baseline(h);
+    h.grant_perms = false;
+
+    CHECK(h.sink.Get("/api/v1/guaranteed-state/baselines")->status == 403);
+    auto res = h.sink.Get("/api/v1/guaranteed-state/baselines/" + bid);
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("Drifted Baseline") == std::string::npos);
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("REST gs.baselines (seam-bypass tripwire): both routes answer via GuardianApi, not the "
+          "raw store",
+          "[pg][rest][guaranteed_state][baselines][twins]") {
+    yuzu::server::BaselineDetail seam_detail;
+    seam_detail.summary.baseline_id = "abcdefabcdef";
+    seam_detail.summary.name = "seam-only-baseline";
+    auto seam_api = std::make_shared<yuzu::server::test::FnGuardianApi>(
+        yuzu::server::test::FnGuardianApi::ListRulesFn{},
+        yuzu::server::test::FnGuardianApi::GetRuleFn{},
+        yuzu::server::test::FnGuardianApi::StatusFn{},
+        yuzu::server::test::FnGuardianApi::AgentStatusFn{},
+        yuzu::server::test::FnGuardianApi::RuleStatusFn{},
+        yuzu::server::test::FnGuardianApi::DeviceGuardsFn{},
+        yuzu::server::test::FnGuardianApi::DeviceComplianceFn{},
+        yuzu::server::test::FnGuardianApi::ListEventsFn{},
+        []() -> std::expected<yuzu::server::BaselineList, std::string> {
+            yuzu::server::BaselineList l;
+            yuzu::server::BaselineSummary s;
+            s.baseline_id = "abcdefabcdef";
+            s.name = "seam-only-baseline";
+            l.items.push_back(s);
+            l.total = 1;
+            return l;
+        },
+        [seam_detail](const std::string& id)
+            -> std::expected<std::optional<yuzu::server::BaselineDetail>,
+                             yuzu::server::GuaranteedStateReadError> {
+            if (id == "abcdefabcdef")
+                return seam_detail;
+            return std::optional<yuzu::server::BaselineDetail>{};
+        });
+    RestGsHarness h(true, true, true, true, nullptr, true, seam_api);
+    // Nothing in the real store: a revert to the raw store would answer an empty list and a 404.
+    auto list = h.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(list);
+    CHECK(list->status == 200);
+    CHECK(nlohmann::json::parse(list->body)["data"][0]["name"] == "seam-only-baseline");
+    auto one = h.sink.Get("/api/v1/guaranteed-state/baselines/abcdefabcdef");
+    REQUIRE(one);
+    CHECK(one->status == 200);
+    CHECK(nlohmann::json::parse(one->body)["data"]["name"] == "seam-only-baseline");
+}

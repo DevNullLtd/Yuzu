@@ -10878,6 +10878,668 @@ TEST_CASE("MCP get_guardian_device_compliance (seam-bypass tripwire): answers vi
     CHECK(data["baseline"]["name"] == "SEAM-BASELINE");
 }
 
+// ── Guardian Baseline read twins (list_guardian_baselines / get_guardian_baseline) ─────────────
+// Mirror GET /api/v1/guaranteed-state/baselines and .../baselines/{baseline_id}: global
+// GuaranteedState:Read only, a service-scoped token refused, the detail audited as
+// guaranteed_state.baseline.view BEFORE the not-found answer (set-and-proceed on MCP), the list
+// unaudited apart from the generic per-tool row.
+
+namespace {
+
+constexpr const char* kMcpBlSpecMarker = "MCP-BL-SPEC-MARKER";
+constexpr const char* kMcpBlEventMarker = "MCP-BL-EVENT-MARKER";
+
+// A deployed Baseline whose live members have drifted from its snapshot, an assignment, and a
+// raw census over two members. Returns the baseline id.
+std::string mcp_seed_drift_baseline(GuaranteedStateStore& store, BaselineStore& baselines) {
+    mcp_seed_rule(store, "bl-r1", "guard-one");
+    mcp_seed_rule(store, "bl-r2", "guard-two");
+    Baseline b;
+    b.name = "Drifted Baseline";
+    auto bid = baselines.create_baseline(b);
+    REQUIRE(bid.has_value());
+    // Snapshot = {bl-r1}; live members = {bl-r1, bl-r2}: drifted.
+    REQUIRE(baselines.set_members(*bid, {"bl-r1"}).has_value());
+    Baseline deployed = *baselines.get_baseline(*bid);
+    deployed.deployed_snapshot = nlohmann::json(std::vector<std::string>{"bl-r1"}).dump();
+    deployed.lifecycle = kBaselineDeployed;
+    REQUIRE(baselines.update_baseline(deployed).has_value());
+    REQUIRE(baselines.set_members(*bid, {"bl-r1", "bl-r2"}).has_value());
+    REQUIRE(baselines
+                .set_assignment(*bid, {{"g-prod", kAssignInclude}, {"g-jump", kAssignExclude}})
+                .has_value());
+    mcp_seed_status(store, "bl-e1", "WS-1", "bl-r1", "drift.detected", "2026-06-20T10:00:00Z");
+    mcp_seed_status(store, "bl-e2", "WS-2", "bl-r1", "guard.compliant", "2026-06-20T10:00:00Z");
+    mcp_seed_status(store, "bl-e3", "WS-1", "bl-r2", "guard.unhealthy", "2026-06-20T10:00:00Z");
+    // An event whose text must never reach a Baseline read.
+    GuaranteedStateEventRow e;
+    e.event_id = "bl-ev";
+    e.rule_id = "bl-r1";
+    e.agent_id = "WS-3";
+    e.event_type = "guard.compliant";
+    e.severity = "info";
+    e.detail_json = std::string("{\"note\":\"") + kMcpBlEventMarker + "\"}";
+    e.timestamp = "2026-06-21T10:00:00Z";
+    REQUIRE(store.insert_event(e).has_value());
+    return *bid;
+}
+
+nlohmann::json mcp_baseline_call(McpTestServer& ts, const std::string& tool, int rpc_id,
+                                 const std::string& args_json = {}) {
+    std::string body = R"({"jsonrpc":"2.0","method":"tools/call","id":)" + std::to_string(rpc_id) +
+                       R"(,"params":{"name":")" + tool + "\"";
+    if (!args_json.empty())
+        body += R"(,"arguments":)" + args_json;
+    body += "}}";
+    auto res = ts.call(body);
+    REQUIRE(res);
+    return nlohmann::json::parse(res->body);
+}
+
+nlohmann::json mcp_result_payload(const nlohmann::json& body) {
+    REQUIRE(body.contains("result"));
+    return nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+}
+
+// A seam double answering only the two Baseline reads.
+std::shared_ptr<yuzu::server::test::FnGuardianApi>
+mcp_baseline_seam(yuzu::server::test::FnGuardianApi::ListBaselinesFn list_fn,
+                  yuzu::server::test::FnGuardianApi::GetBaselineDetailFn detail_fn) {
+    return std::make_shared<yuzu::server::test::FnGuardianApi>(
+        yuzu::server::test::FnGuardianApi::ListRulesFn{},
+        yuzu::server::test::FnGuardianApi::GetRuleFn{},
+        yuzu::server::test::FnGuardianApi::StatusFn{},
+        yuzu::server::test::FnGuardianApi::AgentStatusFn{},
+        yuzu::server::test::FnGuardianApi::RuleStatusFn{},
+        yuzu::server::test::FnGuardianApi::DeviceGuardsFn{},
+        yuzu::server::test::FnGuardianApi::DeviceComplianceFn{},
+        yuzu::server::test::FnGuardianApi::ListEventsFn{}, std::move(list_fn),
+        std::move(detail_fn));
+}
+
+} // namespace
+
+TEST_CASE("MCP Guardian: list_guardian_baselines returns configuration rows with the drift flag "
+          "and group counts, and no census, spec or event",
+          "[pg][mcp][integration][guardian][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    const auto drifted = mcp_seed_drift_baseline(store, baseline_store);
+    Baseline draft;
+    draft.name = "A Draft Baseline";
+    REQUIRE(baseline_store.create_baseline(draft).has_value());
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    const auto body = mcp_baseline_call(ts, "list_guardian_baselines", 7001);
+    const auto data = mcp_result_payload(body);
+    REQUIRE(data["baselines"].is_array());
+    REQUIRE(data["baselines"].size() == 2);
+    // Ordered by name.
+    CHECK(data["baselines"][0]["name"] == "A Draft Baseline");
+    CHECK(data["baselines"][0]["lifecycle"] == "draft");
+    CHECK(data["baselines"][0]["drifted"] == false);
+    CHECK(data["baselines"][0]["member_count"] == 0);
+    CHECK(data["baselines"][1]["baseline_id"] == drifted);
+    CHECK(data["baselines"][1]["lifecycle"] == "deployed");
+    CHECK(data["baselines"][1]["drifted"] == true);
+    CHECK(data["baselines"][1]["member_count"] == 2);
+    CHECK(data["baselines"][1]["include_group_count"] == 1);
+    CHECK(data["baselines"][1]["exclude_group_count"] == 1);
+    CHECK(data["total"] == 2);
+    CHECK(data["truncated"] == false);
+    const std::string text = body["result"]["content"][0]["text"].get<std::string>();
+    for (const char* leak : {"census", kMcpBlEventMarker, "spec_json", "WS-1"})
+        CHECK(text.find(leak) == std::string::npos);
+    // The list writes no guaranteed_state.baseline.view row; only the generic per-tool row.
+    CHECK(ts.audit_log.back() == "mcp.list_guardian_baselines|success");
+    for (const auto& row : ts.audit_log)
+        CHECK(row.rfind("guaranteed_state.baseline.view", 0) == std::string::npos);
+}
+
+TEST_CASE("MCP Guardian: list_guardian_baselines on an empty catalogue is an empty list",
+          "[pg][mcp][integration][guardian][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    const auto data = mcp_result_payload(mcp_baseline_call(ts, "list_guardian_baselines", 7002));
+    REQUIRE(data["baselines"].is_array());
+    CHECK(data["baselines"].empty());
+    CHECK(data["total"] == 0);
+    CHECK(data["truncated"] == false);
+}
+
+TEST_CASE("MCP Guardian: a list cut at the cap reports the true total and truncated",
+          "[mcp][guardian][baselines]") {
+    auto seam_api = mcp_baseline_seam(
+        []() -> std::expected<yuzu::server::BaselineList, std::string> {
+            yuzu::server::BaselineList l;
+            for (int i = 0; i < 3; ++i) {
+                yuzu::server::BaselineSummary s;
+                s.baseline_id = "00000000000" + std::to_string(i);
+                s.name = "seam-" + std::to_string(i);
+                l.items.push_back(s);
+            }
+            l.total = 501;
+            l.truncated = true;
+            return l;
+        },
+        {});
+    McpTestServer ts;
+    ts.guardian_api_for_test = seam_api;
+    ts.start("readonly");
+
+    const auto data = mcp_result_payload(mcp_baseline_call(ts, "list_guardian_baselines", 7003));
+    CHECK(data["baselines"].size() == 3);
+    CHECK(data["total"] == 501);
+    CHECK(data["truncated"] == true);
+    CHECK(data["baselines"][0]["name"] == "seam-0");
+}
+
+TEST_CASE("MCP Guardian: a degraded list read is an internal error with retry_after_ms, never an "
+          "empty list",
+          "[mcp][guardian][baselines]") {
+    // The double's list is unwired, which it reports as a degrade.
+    McpTestServer ts;
+    ts.guardian_api_for_test = std::make_shared<yuzu::server::test::FnGuardianApi>();
+    ts.start("readonly");
+
+    const auto body = mcp_baseline_call(ts, "list_guardian_baselines", 7004);
+    REQUIRE(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["data"]["retry_after_ms"].get<int>() == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+    CHECK(body.dump().find("FnGuardianApi") == std::string::npos); // the internal error text
+}
+
+TEST_CASE("MCP Guardian: get_guardian_baseline carries the live members, the enforced snapshot, "
+          "the drift flag, the assignment and a raw per-member census",
+          "[pg][mcp][integration][guardian][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    const auto bid = mcp_seed_drift_baseline(store, baseline_store);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    const auto body = mcp_baseline_call(ts, "get_guardian_baseline", 7005,
+                                        R"({"baseline_id":")" + bid + R"("})");
+    const auto d = mcp_result_payload(body);
+    CHECK(d["baseline_id"] == bid);
+    CHECK(d["name"] == "Drifted Baseline");
+    CHECK(d["lifecycle"] == "deployed");
+    CHECK(d["drifted"] == true);
+    CHECK(d["member_count"] == 2);
+    CHECK(d["census_basis"] == "raw");
+    CHECK(d["census_member_set"] == "live");
+    CHECK(d["snapshot_state"] == "ok");
+    CHECK(d["deployed_snapshot_members"] == nlohmann::json::array({"bl-r1"}));
+    CHECK(d["assignment"]["include_groups"] == nlohmann::json::array({"g-prod"}));
+    CHECK(d["assignment"]["exclude_groups"] == nlohmann::json::array({"g-jump"}));
+    REQUIRE(d["members"].size() == 2);
+    CHECK(d["members"][0]["rule_id"] == "bl-r1");
+    CHECK(d["members"][0]["name"] == "guard-one");
+    CHECK(d["members"][0]["rule_resolved"] == true);
+    // WS-2 and WS-3 (the event seeded last) reported compliant for bl-r1, WS-1 drifted.
+    CHECK(d["members"][0]["census"]["compliant"] == 2);
+    CHECK(d["members"][0]["census"]["drifted"] == 1);
+    CHECK(d["members"][0]["census"]["total"] == 3);
+    CHECK(d["members"][1]["rule_id"] == "bl-r2");
+    CHECK(d["members"][1]["census"]["errored"] == 1);
+    CHECK(d["census"]["total"] == 4);
+    CHECK(d["census"]["compliant"] == 2);
+    CHECK(d["census"]["drifted"] == 1);
+    CHECK(d["census"]["errored"] == 1);
+    CHECK_FALSE(d.contains("audit_persisted"));
+    // No rule definition, no event text and no device id behind the census.
+    const std::string text = body["result"]["content"][0]["text"].get<std::string>();
+    for (const char* leak : {kMcpBlSpecMarker, kMcpBlEventMarker, "spec_json", "yaml_source",
+                             "detail_json", "WS-1", "WS-2", "WS-3", "\"events\""})
+        CHECK(text.find(leak) == std::string::npos);
+    // Audited as guaranteed_state.baseline.view against the Baseline id.
+    CHECK(ts.audit_log.back() == "guaranteed_state.baseline.view|success");
+    CHECK(ts.audit_target_ids.back() == bid);
+    CHECK(ts.audit_target_types.back() == "GuaranteedState");
+}
+
+TEST_CASE("MCP Guardian: get_guardian_baseline flags a member whose rule left the catalogue",
+          "[pg][mcp][integration][guardian][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    mcp_seed_rule(store, "bl-live", "live-guard");
+    Baseline b;
+    b.name = "Orphan Baseline";
+    auto bid = baseline_store.create_baseline(b);
+    REQUIRE(bid.has_value());
+    REQUIRE(baseline_store.set_members(*bid, {"bl-live", "bl-gone"}).has_value());
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    const auto d = mcp_result_payload(mcp_baseline_call(ts, "get_guardian_baseline", 7006,
+                                                        R"({"baseline_id":")" + *bid + R"("})"));
+    REQUIRE(d["members"].size() == 2);
+    CHECK(d["members"][0]["rule_id"] == "bl-gone");
+    CHECK(d["members"][0]["rule_resolved"] == false);
+    CHECK(d["members"][0]["name"] == "bl-gone");
+    CHECK(d["members"][1]["rule_resolved"] == true);
+}
+
+TEST_CASE("MCP Guardian: get_guardian_baseline reports an in-sync deployed Baseline, a draft and "
+          "an unreadable snapshot distinctly",
+          "[pg][mcp][integration][guardian][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    mcp_seed_rule(store, "bl-r1", "guard-one");
+    mcp_seed_rule(store, "bl-r2", "guard-two");
+
+    auto make = [&](const std::string& name, bool deploy, const std::string& snapshot) {
+        Baseline b;
+        b.name = name;
+        auto bid = baseline_store.create_baseline(b);
+        REQUIRE(bid.has_value());
+        REQUIRE(baseline_store.set_members(*bid, {"bl-r1", "bl-r2"}).has_value());
+        if (deploy) {
+            Baseline d = *baseline_store.get_baseline(*bid);
+            d.deployed_snapshot = snapshot;
+            d.lifecycle = kBaselineDeployed;
+            REQUIRE(baseline_store.update_baseline(d).has_value());
+        }
+        return *bid;
+    };
+    const auto in_sync = make("In Sync", true, R"(["bl-r1","bl-r2"])");
+    const auto draft = make("Draft", false, "");
+    const auto unreadable = make("Unreadable", true, "this is not json");
+    // Empty snapshot text is unreadable too (enforcement reads it as zero guards).
+    const auto unreadable_empty = make("Unreadable Empty", true, "");
+
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    const auto detail = [&](const std::string& id, int rpc) {
+        return mcp_result_payload(
+            mcp_baseline_call(ts, "get_guardian_baseline", rpc, R"({"baseline_id":")" + id + R"("})"));
+    };
+    const auto a = detail(in_sync, 7050);
+    CHECK(a["drifted"] == false);
+    CHECK(a["snapshot_state"] == "ok");
+    CHECK(a["deployed_snapshot_members"] == nlohmann::json::array({"bl-r1", "bl-r2"}));
+    CHECK(a["members"].size() == 2);
+
+    const auto b = detail(draft, 7051);
+    CHECK(b["lifecycle"] == "draft");
+    CHECK(b["drifted"] == false);
+    CHECK(b["snapshot_state"] == "none");
+    CHECK(b["deployed_snapshot_members"] == nlohmann::json::array());
+    CHECK(b["assignment"]["include_groups"] == nlohmann::json::array());
+    CHECK(b["assignment"]["exclude_groups"] == nlohmann::json::array());
+
+    const auto c = detail(unreadable, 7052);
+    CHECK(c["lifecycle"] == "deployed");
+    CHECK(c["drifted"] == true);
+    CHECK(c["snapshot_state"] == "unreadable");
+    CHECK(c["deployed_snapshot_members"] == nlohmann::json::array());
+
+    const auto e = detail(unreadable_empty, 7053);
+    CHECK(e["lifecycle"] == "deployed");
+    CHECK(e["drifted"] == true);
+    CHECK(e["snapshot_state"] == "unreadable");
+    CHECK(e["deployed_snapshot_members"] == nlohmann::json::array());
+}
+
+TEST_CASE("MCP Guardian: get_guardian_baseline carries an order-uncertain pair and an "
+          "unrecognised state as uncertain and unknown, with uncertain out of the total",
+          "[pg][mcp][integration][guardian][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    mcp_seed_rule(store, "bl-r1", "guard-one");
+    mcp_seed_deployed_baseline(baseline_store, "Census Baseline", {"bl-r1"});
+    // An earlier-stamped verdict after a later one leaves the row flagged order_uncertain.
+    mcp_seed_status(store, "cu-1", "WS-9", "bl-r1", "guard.compliant", "2026-06-20T10:00:10Z");
+    mcp_seed_status(store, "cu-2", "WS-9", "bl-r1", "drift.detected", "2026-06-20T10:00:00Z");
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{PQexec(
+            conn.get(),
+            "INSERT INTO guaranteed_state_store.guardian_agent_rule_status (agent_id, rule_id, "
+            "state, updated_at) VALUES ('WS-8', 'bl-r1', 'weird-state', 't')")};
+        REQUIRE(r.ok());
+    }
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    std::string id;
+    for (const auto& b : baseline_store.list_baselines())
+        id = b.baseline_id;
+    const auto d = mcp_result_payload(mcp_baseline_call(
+        ts, "get_guardian_baseline", 7053, R"({"baseline_id":")" + id + R"("})"));
+    REQUIRE(d["members"].size() == 1);
+    const auto& m = d["members"][0]["census"];
+    CHECK(m["compliant"] == 1);
+    CHECK(m["unknown"] == 1);
+    CHECK(m["uncertain"] == 1);
+    CHECK(m["total"] == 2);
+    CHECK(d["census"]["compliant"] == 1);
+    CHECK(d["census"]["unknown"] == 1);
+    CHECK(d["census"]["uncertain"] == 1);
+    CHECK(d["census"]["total"] == 2);
+}
+
+TEST_CASE("MCP Guardian: get_guardian_baseline on an unknown id answers not-found after the "
+          "audit row",
+          "[pg][mcp][integration][guardian][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    const auto body = mcp_baseline_call(ts, "get_guardian_baseline", 7007,
+                                        R"({"baseline_id":"ffffffffffff"})");
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK(body["error"]["message"] == "baseline not found");
+    // Audited BEFORE the answer: existence is never revealed without an audit attempt.
+    CHECK(ts.audit_log.back() == "guaranteed_state.baseline.view|not_found");
+    CHECK(ts.audit_target_ids.back() == "ffffffffffff");
+}
+
+TEST_CASE("MCP Guardian: get_guardian_baseline rejects a malformed or missing id with invalid "
+          "params and writes no audit row",
+          "[mcp][guardian][baselines]") {
+    McpTestServer ts; // no store wired: the id check runs before any read
+    ts.start("readonly");
+    const auto audit_before = ts.audit_log.size();
+
+    int rpc_id = 7100;
+    for (const char* bad : {"short", "A1B2C3D4E5F6", "a1b2c3d4e5f6a", "a1b2c3d4e5fg", "bl-s3", ""}) {
+        INFO("baseline_id=" << bad);
+        const auto body = mcp_baseline_call(ts, "get_guardian_baseline", ++rpc_id,
+                                            std::string(R"({"baseline_id":")") + bad + R"("})");
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    }
+    const auto missing = mcp_baseline_call(ts, "get_guardian_baseline", 7199, "{}");
+    REQUIRE(missing.contains("error"));
+    CHECK(missing["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    for (std::size_t i = audit_before; i < ts.audit_log.size(); ++i)
+        CHECK(ts.audit_log[i].rfind("guaranteed_state.baseline.view", 0) == std::string::npos);
+}
+
+TEST_CASE("MCP Guardian: a degraded detail read is an internal error with retry_after_ms, never "
+          "not-found, and writes no audit row",
+          "[mcp][guardian][baselines]") {
+    // The double's detail read is unwired, which it reports as a degrade.
+    McpTestServer ts;
+    ts.guardian_api_for_test = std::make_shared<yuzu::server::test::FnGuardianApi>();
+    ts.start("readonly");
+
+    const auto body = mcp_baseline_call(ts, "get_guardian_baseline", 7008,
+                                        R"({"baseline_id":"abcdefabcdef"})");
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["data"]["retry_after_ms"].get<int>() == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+    CHECK(body["error"]["message"] != "baseline not found");
+    for (const auto& row : ts.audit_log)
+        CHECK(row.rfind("guaranteed_state.baseline.view", 0) == std::string::npos);
+}
+
+TEST_CASE("MCP Guardian: get_guardian_baseline still answers when the audit row cannot persist, "
+          "and says so",
+          "[mcp][guardian][baselines]") {
+    yuzu::server::BaselineDetail seam_detail;
+    seam_detail.summary.baseline_id = "abcdefabcdef";
+    seam_detail.summary.name = "seam-only-baseline";
+    auto seam_api = mcp_baseline_seam(
+        {}, [seam_detail](const std::string& id)
+                -> std::expected<std::optional<yuzu::server::BaselineDetail>,
+                                 yuzu::server::GuaranteedStateReadError> {
+            if (id == "abcdefabcdef")
+                return seam_detail;
+            return std::optional<yuzu::server::BaselineDetail>{};
+        });
+    McpTestServer ts;
+    ts.guardian_api_for_test = seam_api;
+    ts.audit_fail_action_result_ = "guaranteed_state.baseline.view|success";
+    ts.start("readonly");
+
+    // MCP is set-and-proceed (unlike the REST twin, which fails closed with a 503).
+    const auto d = mcp_result_payload(mcp_baseline_call(
+        ts, "get_guardian_baseline", 7009, R"({"baseline_id":"abcdefabcdef"})"));
+    CHECK(d["name"] == "seam-only-baseline");
+    CHECK(d["audit_persisted"] == false);
+    CHECK(ts.audit_log.back() == "guaranteed_state.baseline.view|success");
+}
+
+TEST_CASE("MCP Guardian: an unknown id whose audit row cannot persist is still not-found, and "
+          "the error says the audit was not persisted",
+          "[mcp][guardian][baselines]") {
+    auto seam_api = mcp_baseline_seam(
+        {}, [](const std::string&) -> std::expected<std::optional<yuzu::server::BaselineDetail>,
+                                                    yuzu::server::GuaranteedStateReadError> {
+            return std::optional<yuzu::server::BaselineDetail>{};
+        });
+    McpTestServer ts;
+    ts.guardian_api_for_test = seam_api;
+    ts.audit_fail_action_result_ = "guaranteed_state.baseline.view|not_found";
+    ts.start("readonly");
+
+    const auto body = mcp_baseline_call(ts, "get_guardian_baseline", 7010,
+                                        R"({"baseline_id":"abcdefabcdef"})");
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    const auto msg = body["error"]["message"].get<std::string>();
+    CHECK(msg.find("baseline not found") != std::string::npos);
+    CHECK(msg.find("audit not persisted") != std::string::npos);
+}
+
+TEST_CASE("MCP Guardian: a service-scoped token is refused both Baseline tools before any read "
+          "or Baseline audit row",
+          "[mcp][guardian][baselines][security]") {
+    McpTestServer ts; // no store wired: proves the gate short-circuits first
+    ts.mock_token_scope_service = "printers";
+    ts.start("readonly");
+
+    int rpc_id = 7200;
+    for (const auto& [tool, args] :
+         {std::pair<std::string, std::string>{"list_guardian_baselines", ""},
+          {"get_guardian_baseline", R"({"baseline_id":"abcdefabcdef"})"}}) {
+        INFO(tool);
+        const auto body = mcp_baseline_call(ts, tool, ++rpc_id, args);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+        // No ServiceScopeClass: C8 default-deny refuses it before the handler runs.
+        CHECK(ts.audit_log.back() == "mcp." + tool + "|denied");
+    }
+    // Each refusal left exactly one denial row in the audit log, for both twins.
+    for (const char* tool : {"list_guardian_baselines", "get_guardian_baseline"}) {
+        INFO(tool);
+        CHECK(std::count(ts.audit_log.begin(), ts.audit_log.end(),
+                         std::string("mcp.") + tool + "|denied") == 1);
+    }
+    for (const auto& row : ts.audit_log)
+        CHECK(row.rfind("guaranteed_state.baseline.view", 0) == std::string::npos);
+}
+
+// This case STUBS the permission hook: it pins that both handlers call
+// perm_fn(GuaranteedState, Read) before any read or audit row. That a group-confined grant really
+// fails that call is shown by the real-gate case below.
+TEST_CASE("MCP Guardian: both Baseline tools call perm_fn(GuaranteedState, Read) and stop on a "
+          "refusal, before any read or audit row (stubbed hook)",
+          "[mcp][guardian][baselines][security]") {
+    McpTestServer ts; // no store wired
+    ts.perm_override_for_test = [](const std::string& securable, const std::string& op) {
+        return !(securable == "GuaranteedState" && op == "Read");
+    };
+    ts.start("");
+
+    int rpc_id = 7300;
+    for (const auto& [tool, args] :
+         {std::pair<std::string, std::string>{"list_guardian_baselines", ""},
+          {"get_guardian_baseline", R"({"baseline_id":"abcdefabcdef"})"}}) {
+        INFO(tool);
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                           std::to_string(++rpc_id) + R"(,"params":{"name":")" + tool +
+                           R"(","arguments":)" + (args.empty() ? "{}" : args) + "}}");
+        REQUIRE(res);
+        // perm_fn answers its own 403 (the harness mimics require_permission).
+        CHECK(res->status == 403);
+    }
+    for (const auto& row : ts.audit_log)
+        CHECK(row.rfind("guaranteed_state.baseline.view", 0) == std::string::npos);
+}
+
+TEST_CASE("MCP Guardian: a tier that does not permit the tools refuses both Baseline tools "
+          "before any read or Baseline audit row",
+          "[mcp][guardian][baselines][security]") {
+    McpTestServer ts; // no store wired: proves the tier check short-circuits first
+    ts.start("bogus-tier"); // an unknown tier is denied for every operation
+
+    int rpc_id = 7320;
+    for (const auto& [tool, args] :
+         {std::pair<std::string, std::string>{"list_guardian_baselines", ""},
+          {"get_guardian_baseline", R"({"baseline_id":"abcdefabcdef"})"}}) {
+        INFO(tool);
+        const auto body = mcp_baseline_call(ts, tool, ++rpc_id, args);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kTierDenied);
+    }
+    for (const auto& row : ts.audit_log)
+        CHECK(row.rfind("guaranteed_state.baseline.view", 0) == std::string::npos);
+}
+
+TEST_CASE("MCP Guardian Baseline tools: the tier, annotations and schemas are pinned",
+          "[mcp][guardian][baselines]") {
+    McpTestServer ts;
+    ts.start("readonly");
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":7400})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    nlohmann::json list_tool, get_tool;
+    for (const auto& t : body["result"]["tools"]) {
+        if (t["name"] == "list_guardian_baselines")
+            list_tool = t;
+        if (t["name"] == "get_guardian_baseline")
+            get_tool = t;
+    }
+    REQUIRE_FALSE(list_tool.is_null());
+    REQUIRE_FALSE(get_tool.is_null());
+    for (const auto* t : {&list_tool, &get_tool}) {
+        CHECK((*t)["annotations"]["readOnlyHint"] == true);
+        CHECK((*t)["annotations"]["destructiveHint"] == false);
+        CHECK((*t)["inputSchema"]["additionalProperties"] == false);
+        REQUIRE((*t).contains("outputSchema"));
+    }
+    // A bounded input: the id is exactly 12 lowercase hex and required.
+    CHECK(get_tool["inputSchema"]["required"] == nlohmann::json::array({"baseline_id"}));
+    CHECK(get_tool["inputSchema"]["properties"]["baseline_id"]["pattern"] == "^[0-9a-f]{12}$");
+    CHECK(get_tool["inputSchema"]["properties"]["baseline_id"]["maxLength"] == 12);
+    // The typed outputs name the fields the REST twin returns, and no event/spec/device field.
+    const auto list_out = list_tool["outputSchema"].dump();
+    for (const char* f : {"baselines", "total", "truncated", "drifted", "snapshot_state",
+                          "member_count", "include_group_count"})
+        CHECK(list_out.find(f) != std::string::npos);
+    const auto get_out = get_tool["outputSchema"].dump();
+    for (const char* f : {"members", "deployed_snapshot_members", "assignment", "census",
+                          "census_basis", "census_member_set", "snapshot_state", "rule_resolved",
+                          "audit_persisted"})
+        CHECK(get_out.find(f) != std::string::npos);
+    for (const char* absent : {"spec_json", "yaml_source", "events", "agent_id"})
+        CHECK(get_out.find(absent) == std::string::npos);
+    // The description says the census is raw and the read is audited.
+    const auto desc = get_tool["description"].get<std::string>();
+    CHECK(desc.find("raw") != std::string::npos);
+    CHECK(desc.find("dashboard") != std::string::npos);
+    CHECK(desc.find("guaranteed_state.baseline.view") != std::string::npos);
+}
+
+TEST_CASE("MCP Guardian Baseline tools (seam-bypass tripwire): both answer via the GuardianApi "
+          "seam, not the raw store",
+          "[pg][mcp][integration][guardian][twins][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    // Nothing in the real store: a revert to the raw store would answer an empty list and a
+    // not-found.
+    yuzu::server::BaselineDetail seam_detail;
+    seam_detail.summary.baseline_id = "abcdefabcdef";
+    seam_detail.summary.name = "seam-only-baseline";
+    auto seam_api = mcp_baseline_seam(
+        []() -> std::expected<yuzu::server::BaselineList, std::string> {
+            yuzu::server::BaselineList l;
+            yuzu::server::BaselineSummary s;
+            s.baseline_id = "abcdefabcdef";
+            s.name = "seam-only-baseline";
+            l.items.push_back(s);
+            l.total = 1;
+            return l;
+        },
+        [seam_detail](const std::string& id)
+            -> std::expected<std::optional<yuzu::server::BaselineDetail>,
+                             yuzu::server::GuaranteedStateReadError> {
+            if (id == "abcdefabcdef")
+                return seam_detail;
+            return std::optional<yuzu::server::BaselineDetail>{};
+        });
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.guardian_api_for_test = seam_api;
+    ts.start("readonly");
+
+    const auto list = mcp_result_payload(mcp_baseline_call(ts, "list_guardian_baselines", 7500));
+    REQUIRE(list["baselines"].size() == 1);
+    CHECK(list["baselines"][0]["name"] == "seam-only-baseline");
+    const auto one = mcp_result_payload(mcp_baseline_call(
+        ts, "get_guardian_baseline", 7501, R"({"baseline_id":"abcdefabcdef"})"));
+    CHECK(one["name"] == "seam-only-baseline");
+}
+
 TEST_CASE("MCP list_guardian_events (seam-bypass tripwire): answers via the GuardianApi "
           "seam, not the raw store",
           "[pg][mcp][integration][guardian][twins]") {
@@ -55597,6 +56259,60 @@ TEST_CASE("MCP Guardian: a draft Baseline reports the zero summary, equal to the
     CHECK(seam->calls.load() == 0); // a draft Baseline never reads the store for the summary
 }
 
+// The REST and MCP Baseline reads are two transports over ONE projection: for the same seeded
+// store the parsed JSON is equal once the transport-specific keys are removed.
+TEST_CASE("MCP Guardian: the Baseline list and detail equal the REST data for the same store",
+          "[pg][mcp][integration][guardian][baselines][twins]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    const auto drifted = mcp_seed_drift_baseline(store, baseline_store);
+    mcp_seed_rule(store, "bl-r3", "guard-three");
+    mcp_deploy_baseline(baseline_store, "In Sync", {"bl-r3"});
+    Baseline draft;
+    draft.name = "A Draft";
+    auto draft_id = baseline_store.create_baseline(draft);
+    REQUIRE(draft_id.has_value());
+
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+    GuardianRestTwin rest(&store, &baseline_store);
+
+    // List: MCP {baselines,total,truncated} against REST {data, pagination}.
+    const auto mcp_list = mcp_result_payload(mcp_baseline_call(ts, "list_guardian_baselines", 7600));
+    auto rest_list_res = rest.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(rest_list_res);
+    REQUIRE(rest_list_res->status == 200);
+    const auto rest_list = nlohmann::json::parse(rest_list_res->body);
+    CHECK(mcp_list["baselines"] == rest_list["data"]);
+    CHECK(mcp_list["total"] == rest_list["pagination"]["total"]);
+    CHECK(mcp_list["truncated"] == rest_list["pagination"]["truncated"]);
+    CHECK(mcp_list["baselines"].size() == 3);
+
+    // Detail: every Baseline, the MCP-only key removed.
+    int rpc = 7610;
+    std::vector<std::string> ids{drifted, *draft_id};
+    for (const auto& b : baseline_store.list_baselines())
+        if (b.name == "In Sync")
+            ids.push_back(b.baseline_id);
+    for (const auto& id : ids) {
+        INFO(id);
+        auto mcp_detail = mcp_result_payload(mcp_baseline_call(
+            ts, "get_guardian_baseline", ++rpc, R"({"baseline_id":")" + id + R"("})"));
+        mcp_detail.erase("audit_persisted");
+        const auto rest_detail =
+            rest_twin_data(rest, ("/api/v1/guaranteed-state/baselines/" + id).c_str());
+        CHECK(mcp_detail == rest_detail);
+        CHECK(mcp_detail.contains("snapshot_state"));
+        CHECK(mcp_detail.contains("census_member_set"));
+    }
+}
+
 // On MCP: a flagged represented pair outside the snapshot is not counted in uncertain_guards.
 TEST_CASE("MCP Guardian: a flagged represented pair outside the snapshot is not counted in "
           "uncertain_guards (#7217)",
@@ -63557,6 +64273,81 @@ TEST_CASE("MCP execution tools: past a permit-all permission check a service-sco
     const auto after = r.tracker.get_execution(r.ids.minter_pending);
     REQUIRE(after.has_value());
     CHECK(after->status == before->status);
+}
+
+// The real gates (production session admission, the production permission check over a real
+// RbacStore and ManagementGroupStore): a caller whose GuaranteedState:Read comes only through a
+// management group is refused both tools, a global holder is served, and a service-scoped token is
+// refused by the default-deny. No Baseline audit row is written for a refused caller.
+TEST_CASE("MCP Guardian: over the real gates a group-confined Read caller is refused both Baseline "
+          "tools and a global Read caller is served",
+          "[pg][mcp][guardian][baselines][security][owner_rig]") {
+    YUZU_REQUIRE_PG_DB_TPL(rig_db, yuzu::test::response_execution_authz_tpl);
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    mcp_seed_rule(store, "bl-r1", "guard-one");
+    mcp_deploy_baseline(baseline_store, "Real Gate Baseline", {"bl-r1"});
+    std::string bid;
+    for (const auto& b : baseline_store.list_baselines())
+        bid = b.baseline_id;
+
+    OwnerRig r{rig_db.dsn()};
+    // mina holds GuaranteedState:Read globally; bob holds the same role only through his group.
+    REQUIRE(r.rbac.create_role({"GuardBaselineReaderMcp", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"GuardBaselineReaderMcp", "GuaranteedState", "Read", "allow"})
+                .has_value());
+    REQUIRE(r.rbac.assign_role({"user", "mina", "GuardBaselineReaderMcp"}).has_value());
+    REQUIRE(r.mgmt.assign_role({r.bob_group, "user", "bob", "GuardBaselineReaderMcp"}).has_value());
+    // Positive control: bob's group grant is real (scoped to his device) and is NOT global.
+    CHECK(r.rbac.check_scoped_permission("bob", "GuaranteedState", "Read", "a1", &r.mgmt));
+    CHECK_FALSE(r.rbac.check_permission("bob", "GuaranteedState", "Read"));
+    CHECK(r.rbac.check_permission("mina", "GuaranteedState", "Read"));
+
+    McpTestServer ts;
+    r.wire_mcp(ts);
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    const std::string get_args = R"({"baseline_id":")" + bid + R"("})";
+    // The global holder is served both reads.
+    {
+        auto list = mcp_tool_as(ts, r.creds.mcp_mina, "list_guardian_baselines", "{}");
+        REQUIRE(list);
+        CHECK_FALSE(mcp_is_error(list));
+        CHECK(list->body.find("Real Gate Baseline") != std::string::npos);
+        auto one = mcp_tool_as(ts, r.creds.mcp_mina, "get_guardian_baseline", get_args);
+        REQUIRE(one);
+        CHECK_FALSE(mcp_is_error(one));
+    }
+    const auto views_before = std::count(ts.audit_log.begin(), ts.audit_log.end(),
+                                         "guaranteed_state.baseline.view|success");
+    CHECK(views_before == 1);
+    // The group-only caller is refused both, and nothing of the Baseline is disclosed.
+    for (const auto& [tool, args] : {std::pair<std::string, std::string>{"list_guardian_baselines", "{}"},
+                                     {"get_guardian_baseline", get_args}}) {
+        INFO(tool);
+        auto res = mcp_tool_as(ts, r.creds.mcp_bob, tool, args);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("Real Gate Baseline") == std::string::npos);
+        CHECK(res->body.find("bl-r1") == std::string::npos);
+    }
+    // A service-scoped token is refused by the default-deny whatever its minter holds.
+    for (const auto& [tool, args] : {std::pair<std::string, std::string>{"list_guardian_baselines", "{}"},
+                                     {"get_guardian_baseline", get_args}}) {
+        INFO(tool);
+        auto res = mcp_tool_as(ts, r.creds.mcp_svc_a, tool, args);
+        REQUIRE(mcp_is_error(res));
+        CHECK(res->body.find("Real Gate Baseline") == std::string::npos);
+    }
+    // Only the global holder's read wrote a Baseline view row.
+    CHECK(std::count(ts.audit_log.begin(), ts.audit_log.end(),
+                     "guaranteed_state.baseline.view|success") == views_before);
 }
 
 // #5557: a corrupted service-scoped ENGINE credential gets no unrestricted list_executions.

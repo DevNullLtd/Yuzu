@@ -10,7 +10,7 @@ CLAUDE.md keeps only the load-bearing invariants (embed point, tier-before-RBAC 
 - **Module:** `server/core/src/mcp_server.hpp` / `mcp_server.cpp` — mirrors `RestApiV1` pattern (injected store pointers, same callback signatures).
 - **JSON-RPC helpers:** `mcp_jsonrpc.hpp` (header-only) — parse/build JSON-RPC 2.0 envelopes.
 - **Tier policy:** `mcp_policy.hpp` (header-only) — static allow-lists per tier, checked before RBAC.
-- **Output serialization:** Uses local `JObj`/`JArr` string builders (same pattern as `rest_api_v1.cpp`) to avoid the 56GB nlohmann template bloat. `nlohmann::json` is used for parsing only.
+- **Output serialization:** Uses local `JObj`/`JArr` string builders (same pattern as `rest_api_v1.cpp`) to avoid the 56GB nlohmann template bloat. `nlohmann::json` is used for parsing only, with exceptions: some shared read models, for example the Guardian Baseline projection in `guardian_baseline_model.cpp`, serialise through `nlohmann::ordered_json`, so REST and MCP emit one shape from one translation unit.
 
 ## Security Model
 

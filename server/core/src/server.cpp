@@ -22976,20 +22976,22 @@ private:
                 return engine->find_execution_by_key(caller.principal, idempotency_key);
             };
         // ADR-0031 WS-A4 (ninth family): the Guardian-read API seam — ONE
-        // instance backing 8 of the 9 GET /api/v1/guaranteed-state/* resources
+        // instance backing 10 of the 11 GET /api/v1/guaranteed-state/* resources
         // (all but the store-free `schemas`) and their MCP twins, so the two
         // can never disagree.
         // Constructed UNCONDITIONALLY (never null) — mirrors dex_perf_api's
         // own multi-dependency posture, NOT dex_api's/workflow_api's
-        // store-gated one: seven of the eight methods need ONLY
-        // guaranteed_state_store_, and only device_compliance needs both, so
+        // store-gated one: seven of the ten methods need ONLY
+        // guaranteed_state_store_, `list_baselines` needs ONLY baseline_store_,
+        // and `device_compliance` and `get_baseline_detail` need both, so
         // each backing store pointer is checked INDIVIDUALLY inside the impl
         // (guardian_api.cpp) — a null `guaranteed_state_store_` degrades
-        // every method, a null `baseline_store_` degrades ONLY
-        // device_compliance, exactly matching the pre-seam per-route
-        // `if (!guaranteed_state_store)` guards (never a combined
-        // both-required gate, which would make baseline_store_'s mere
-        // absence 503 the other seven routes too).
+        // every method but `list_baselines`, a null `baseline_store_` degrades
+        // ONLY the three baseline-backed methods (`device_compliance`,
+        // `list_baselines`, `get_baseline_detail`), exactly matching the
+        // pre-seam per-route `if (!guaranteed_state_store)` guards (never a
+        // combined both-required gate, which would make baseline_store_'s
+        // mere absence 503 the other seven routes too).
         // `guaranteed_state_store_`/`baseline_store_` stay wired below too,
         // for the rule/baseline MUTATORS this seam does not cover.
         auto guardian_api = make_local_guardian_api(guaranteed_state_store_.get(),

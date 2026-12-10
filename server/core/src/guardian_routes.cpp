@@ -12,6 +12,8 @@
 #include "guardian_runbook_pointer.hpp"
 #include "baseline_store.hpp"
 #include "http_route_sink.hpp"
+#include "guardian_baseline_model.hpp" // shared drift rule + list summary
+#include "guardian_baseline_store_map.hpp"
 #include "guardian_form_render.hpp"
 #include "guardian_model.hpp" // #4037 — shared per-guard census builder
                               // (guardian_rule_agent_status_rows), so this
@@ -772,7 +774,7 @@ std::string GuardianRoutes::render_status_fragment(const std::string& view) cons
             const std::string life = std::string("<span class=\"gs-cpill") + (deployed ? " on" : "") + "\">" +
                 (deployed ? "&#9679; deployed" : "&#9675; draft") + "</span>";
             const std::string pending =
-                baseline_members_drifted(b)
+                baseline_members_drifted(b.lifecycle, b.deployed_snapshot, members)
                     ? "<span class=\"gs-cpill sev-medium\">changes pending</span>"
                     : "";
 
@@ -1986,22 +1988,6 @@ std::string GuardianRoutes::render_events_fragment(const std::string& type_filte
     return html;
 }
 
-bool GuardianRoutes::baseline_members_drifted(const Baseline& b) const {
-    if (b.lifecycle != kBaselineDeployed || b.deployed_snapshot.empty() || !baseline_store_)
-        return false;
-    auto snap = nlohmann::json::parse(b.deployed_snapshot, nullptr, /*allow_exceptions=*/false);
-    if (!snap.is_array())
-        return false;
-    std::vector<std::string> deployed;
-    for (const auto& e : snap)
-        if (e.is_string())
-            deployed.push_back(e.get<std::string>());
-    std::sort(deployed.begin(), deployed.end());
-    auto current = baseline_store_->get_members(b.baseline_id);  // ORDER BY rule_id
-    std::sort(current.begin(), current.end());                   // defensive
-    return current != deployed;
-}
-
 std::string GuardianRoutes::render_baselines_fragment() const {
     if (!baseline_store_ || !baseline_store_->is_open())
         return empty_state("Baseline store unavailable",
@@ -2016,12 +2002,15 @@ std::string GuardianRoutes::render_baselines_fragment() const {
     std::string html;
     for (const auto& b : baselines) {
         const bool deployed = b.lifecycle == kBaselineDeployed;
-        const bool drifted = baseline_members_drifted(b);
-        const std::size_t members = baseline_store_->member_count(b.baseline_id);
+        const auto live_members = baseline_store_->get_members(b.baseline_id); // ORDER BY rule_id
         const auto assign = baseline_store_->get_assignment(b.baseline_id);
-        int inc = 0, exc = 0;
-        for (const auto& a : assign)
-            (a.disposition == kAssignInclude ? inc : exc)++;
+        const auto summary = build_baseline_summary(
+            baseline_record_from_store(b), live_members,
+            baseline_split_assignment(baseline_group_refs_from_store(assign)));
+        const bool drifted = summary.drifted;
+        const std::size_t members = summary.member_count;
+        const std::size_t inc = summary.include_group_count;
+        const std::size_t exc = summary.exclude_group_count;
         const std::string rid = html_escape(b.baseline_id);
         const std::string target =
             assign.empty() ? std::string("No management groups assigned")
@@ -2212,7 +2201,7 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
          bid + "/delete',{confirm:'Delete this baseline? Guards it uniquely delivers will be removed from "
          "agents on the next reconcile.',go:'/guardian'})\">Delete</button></div></div>";
 
-    if (baseline_members_drifted(*b))
+    if (baseline_members_drifted(b->lifecycle, b->deployed_snapshot, members))
         h += "<div class=\"gp-banner\">Member Guards changed since last deploy &mdash; "
              "<b>Re-deploy</b> to apply to agents.</div>";
 
