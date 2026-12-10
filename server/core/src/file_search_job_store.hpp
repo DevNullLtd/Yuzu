@@ -127,6 +127,22 @@ public:
         int busy{0}; ///< consecutive `busy` answers
     };
 
+    /// A job's device rows counted by state (the six values of the `job_device.state` CHECK).
+    struct DeviceCounts {
+        int pending{0};
+        int in_flight{0};
+        int done{0};
+        int capped{0};
+        int unknown{0};
+        int failed{0};
+    };
+
+    /// A job row and its device counts, read in one statement so both come from one snapshot.
+    struct JobView {
+        JobRow job;
+        DeviceCounts devices;
+    };
+
     /// What one slice's answer does to its device.
     struct DeviceUpdate {
         std::string next_state; ///< pending | done | unknown | failed
@@ -191,11 +207,28 @@ public:
     [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
     get_job_checked(const std::string& job_id, const std::string& created_by);
 
+    /// The job `created_by` made from the approval ticket `approval_id` (`jobs_approval_idx` makes
+    /// that at most one). Owner-scoped like `get_job_checked`: another creator's job reads as absent.
+    /// An empty `approval_id` is no approval and answers an engaged empty optional without a query:
+    /// the column holds '' for every job an administrator ran on that role. `std::unexpected` is a
+    /// store failure, not a miss.
+    [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
+    get_job_by_approval(const std::string& approval_id, const std::string& created_by);
+
     /// Not scoped to an owner: for a caller that has already decided who may see any job (an
     /// administrator). `std::unexpected` is a store failure; an engaged empty optional is no such
     /// job.
     [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
     get_job(const std::string& job_id);
+
+    /// A job and its device counts by state, from ONE statement: `finish_job` moves the job and its
+    /// devices in one transaction, so a second read could pair an active status with the counts that
+    /// transaction wrote. Not scoped to an owner (the caller has decided who may read). A job with
+    /// no device rows reads all zero. `std::unexpected` is a store failure; an engaged empty
+    /// optional is no such job.
+    // ponytail: the count is O(devices of the job) per read; counters on the job row are the upgrade.
+    [[nodiscard]] std::expected<std::optional<JobView>, std::string>
+    get_job_view(const std::string& job_id);
 
     /// Where a walk of the active jobs resumes: the last job it finished.
     struct ActiveCursor {
@@ -313,9 +346,11 @@ private:
     [[nodiscard]] std::optional<std::vector<DeviceRow>>
     read_devices(const char* op, const std::string& sql, const std::vector<std::string>& params);
 
-    /// The body of both single-job reads: one lease, one statement, the row mapping.
+    /// The body of the single-job reads: one lease, one statement, the row mapping. `key_column` is a
+    /// literal column name of `jobs`, never caller text.
     [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
-    read_one_job(const char* op, const std::string& job_id, const std::string* created_by);
+    read_one_job(const char* op, const char* key_column, const std::string& key,
+                 const std::string* created_by);
 
     pg::PgPool& pool_;
     yuzu::MetricsRegistry* metrics_{nullptr};

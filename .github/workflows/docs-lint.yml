@@ -246,6 +246,19 @@ jobs:
       - name: Response store read tripwire self-test (#4990)
         run: python3 -I tests/test_response_store_read_tripwire_selftest.py
 
+      # #7658: the Spark fleet-signal drift gates. Each pins an agent emitter against its server
+      # table, the HELP wording and the docs (metrics.md, the alert files). A docs-only PR skips the
+      # meson docs suite, so a reworded gauge row or an alert reading one of these families would
+      # otherwise reach merge with no check. Each gate runs its own mutation self-tests (3 to 10 s each).
+      - name: Spark File verification surface drift gate (#7658)
+        run: python3 -I tests/test_spark_file_verify_lexical.py
+
+      - name: Spark Guardian fault-counter drift gate (#7658)
+        run: python3 -I tests/test_guardian_spark_fault_fleet_tags_lexical.py
+
+      - name: Spark Guardian baseline-persistence drift gate (#5605)
+        run: python3 -I tests/test_guardian_baseline_fleet_tags_lexical.py
+
       # The stored rows of the file_search plugin stay in the existing Forensics read tier through one
       # catalogue flag: no second tier, no new audit verb, the flag and the plugin name confined to a
       # pinned handful of files. The self-test deletes each required statement in memory and proves the

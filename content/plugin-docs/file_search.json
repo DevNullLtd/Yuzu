@@ -736,6 +736,7 @@
       "tests/test_file_search_read_tier_tripwire.py",
       "tests/test_file_search_source_tripwire.py",
       "tests/unit/server/test_file_search_job_real_stack.cpp",
+      "tests/unit/server/test_file_search_job_routes.cpp",
       "tests/unit/server/test_file_search_job_rules.cpp",
       "tests/unit/server/test_file_search_job_runner.cpp",
       "tests/unit/server/test_file_search_job_store.cpp",
