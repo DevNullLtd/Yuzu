@@ -31,14 +31,16 @@
  * Identity: Linux reads stat first and again last; macOS puts its reads between two rusage calls and
  * compares the monotonic start stamps. A closing read that fails is never reported as torn: gone
  * drops the row, anything else keeps it with that cause in every field. Only two readable start
- * times are compared, and a different one drops the row.
+ * times are compared, and a different one drops the row. A row whose identity could not be read
+ * carries that read's cause in every field, those otherwise `unsupported` included.
  *
  * `listed` is true only when the OS enumeration ran to its end or stopped at the row cap, and it held
- * at least one pid (a real listing holds the caller); otherwise `list_error` says why and there are
- * NO rows. `truncated` is set only by the row cap.
+ * at least one pid (a real listing holds the caller); otherwise `list_error` is set (the errno on
+ * Linux and macOS, always 13 on Windows) and there are NO rows. `truncated` is set only by the row
+ * cap.
  *
- * A /proc mounted with hidepid and no CAP_SYS_PTRACE gives a shorter list with nothing refused
- * (proc_access.hpp): that cannot be flagged.
+ * A /proc mounted with hidepid=2 or above, read without CAP_SYS_PTRACE, gives a shorter list with
+ * nothing refused: that cannot be flagged.
  */
 
 #include <proc_access.hpp>
