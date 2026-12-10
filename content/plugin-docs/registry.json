@@ -2194,6 +2194,7 @@
       "server/core/src/capability_decls/plugin_action_catalogue_a.hpp"
     ],
     "changelog": [
+      "changelog.d/10013-registry-sweeper-spin.fixed.md",
       "changelog.d/7877-registry-ancestor-chain.security.md",
       "changelog.d/7877-registry-emit-delivery-outcome.fixed.md",
       "changelog.d/8188-registry-verify-lane.changed.md",
