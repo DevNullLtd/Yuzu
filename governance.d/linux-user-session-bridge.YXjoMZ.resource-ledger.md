@@ -28,3 +28,5 @@ Added after the review fixes, read from the code at 44c3831c2d.
 
 This supersedes the sentence above the table's end that says no thread is created by the backend: the login-session read runs on the driver's worker thread (row 13). The daemon's wait itself is still a `poll`, and the helper's workers are the existing helper loop's.
 Row 2 also: while a start waits, `path_` moves between the published and the staging name at each re-publish (SBL:176-182) and names the file at every step; the destructor stays the only unlink (SBL:97).
+
+Correction to row 14: the login-session read waits inside its deadline for a read already in flight (`SlotWait::within_deadline`, agents/core/src/win_bounded_run.hpp) and answers busy only when that wait does not get the slot.
