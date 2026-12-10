@@ -59,8 +59,8 @@ inline constexpr SparkCountRow kSparkRegistryVerifyRows[] = {
      "historical latch, not a health state: it shows that a check was launched once, not that "
      "one decided, not that every watch is checked, and nothing about now. An agent reads 0 "
      "here until its first periodic launch, which a healthy agent may not reach (for example "
-     "the periodic check is switched off, the first interval has not elapsed, or every watch "
-     "is on a hive root, which the periodic check never covers). 0 is not a fault. Chain "
+     "the first interval has not elapsed, or every watch is on a hive root, which the "
+     "periodic check never covers). 0 is not a fault. Chain "
      "event checks are not counted here. Counts only agents in "
      "yuzu_fleet_agents_spark_registry_verify_reporting for the same os. Since that agent "
      "process started, not currently. Per core replica (sum across replicas): an agent with "
@@ -85,7 +85,10 @@ inline constexpr SparkCountRow kSparkRegistryVerifyRows[] = {
     {"yuzu.spark_registry_verify_lost",
      "yuzu_fleet_agents_spark_registry_verify_lost",
      "Agents that had a Registry verification (periodic or chain event) find a watched key's "
-     "path lost at least once (heartbeat tag yuzu.spark_registry_verify_lost). Counts only "
+     "path lost at least once (heartbeat tag yuzu.spark_registry_verify_lost). Path level "
+     "only: a watched key whose path now names only an ancestor key. A key that was renamed "
+     "or re-pointed, or a hive that was unloaded, is judged by a name check whose lost "
+     "verdict is not exported. Counts only "
      "agents in yuzu_fleet_agents_spark_registry_verify_reporting for the same os. Since that "
      "agent process started, not currently. Per core replica (sum across replicas): an agent "
      "with no heartbeat for more than 90 s leaves the count. Names no agent, agent-reported, "
