@@ -26,7 +26,11 @@
 ///
 /// Poisoned rows. A stored blob nested deeper than the shared depth bound would make `dump()`
 /// recurse without limit and take the process down, so it is excluded from a projection BEFORE
-/// it is parsed and counted (`excluded_by_poison`); it never appears in `records`.
+/// it is parsed and counted (`excluded_by_poison`); it never appears in `records`. A blob with any
+/// object of more than `kMaxObjectKeys` keys is excluded the same way (parsing it into the
+/// order-preserving `ordered_json` is quadratic in that count), after a cheap non-materialising
+/// pre-pass that builds no tree. Both are blobs the projection cannot serve safely, so both count
+/// in `excluded_by_poison` and advance `next_offset` like any other consumed row.
 
 #include "authz_model.hpp"
 #include "inventory_store.hpp"
@@ -49,6 +53,15 @@ inline constexpr int kMaxQueryLimit = 1000;
 /// Largest page the single-device read serves (a device has few plugins; kept at the 1000 the
 /// store's `get_agent_inventory` has always used). A larger request is clamped.
 inline constexpr int kMaxGetAgentLimit = 1000;
+/// Most keys one JSON object in a stored blob may carry before the row is excluded from a
+/// projection. `ordered_json` keeps an object as a vector of pairs and scans it on every insert, so
+/// parsing one object of n distinct keys costs O(n^2): measured on this tree, a single 2.3 MB object
+/// of 200,000 keys took 20.6 s to parse (the same text parsed into a plain `json` took 36 ms), and
+/// objects of 2,000 keys filling an 8 MiB page (the store's read budget) took 0.84 s in total, against
+/// 6.2 s at 10,000 keys. 2,000 is far above any real inventory object (a plugin report is a few
+/// dozen keys per row; the widest map-like ones, such as environment or registry listings, are
+/// hundreds) and keeps a hostile agent-supplied page at about a second of parse work.
+inline constexpr std::size_t kMaxObjectKeys = 2000;
 /// Largest accepted `offset`; above it is an error, never a clamp. It equals the store's own row
 /// ceiling, so no offset names a position past the most rows a read can address.
 inline constexpr int kMaxOffset = 100000;
@@ -104,7 +117,8 @@ struct Page {
     nlohmann::ordered_json records;
     /// `records.size()`: the rows kept after exclusions.
     std::size_t count{0};
-    /// Rows left out because the stored blob nests deeper than the shared bound.
+    /// Rows left out because the stored blob nests deeper than the shared bound or holds an object
+    /// of more than `kMaxObjectKeys` keys.
     std::size_t excluded_by_poison{0};
     /// Rows left out because one row alone exceeds the store's aggregate byte budget, so it can
     /// never be returned (0 or 1 per page: the page's first row). The page then advances past it.

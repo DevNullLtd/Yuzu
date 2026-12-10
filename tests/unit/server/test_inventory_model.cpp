@@ -41,6 +41,17 @@ std::string nested(int depth) {
     return s;
 }
 
+// `{"k0":1,"k1":1,...}` with `n` distinct keys.
+std::string wide_object(std::size_t n) {
+    std::string s = "{";
+    for (std::size_t i = 0; i < n; ++i) {
+        if (i)
+            s += ",";
+        s += "\"k" + std::to_string(i) + "\":1";
+    }
+    return s + "}";
+}
+
 InventoryPageInfo info(bool row_limit, bool byte_capped, std::int64_t candidates,
                        std::int64_t returned) {
     InventoryPageInfo i;
@@ -429,4 +440,59 @@ TEST_CASE("project_page: an empty permitted set is an empty, complete page", "[i
     CHECK(json_text(page.records) == "[]");
     CHECK_FALSE(page.truncated);
     CHECK_FALSE(page.next_offset.has_value());
+}
+
+// ── key-count bound ─────────────────────────────────────────────────────────
+
+TEST_CASE("project_record: an object at the key bound is kept, one above it is excluded",
+          "[inventory_model]") {
+    const auto at = project_record(rec("a", "p", wide_object(kMaxObjectKeys), 1));
+    REQUIRE(at.has_value());
+    CHECK((*at)["data"].size() == kMaxObjectKeys);
+    CHECK_FALSE(project_record(rec("a", "p", wide_object(kMaxObjectKeys + 1), 1)).has_value());
+}
+
+TEST_CASE("project_record: the key bound is per object, not per blob", "[inventory_model]") {
+    // Two objects, each at the bound, inside an array and a parent object: 4,000+ keys in all.
+    const std::string blob = "{\"x\":" + wide_object(kMaxObjectKeys) + ",\"y\":[" +
+                             wide_object(kMaxObjectKeys) + "]}";
+    CHECK(project_record(rec("a", "p", blob, 1)).has_value());
+    // An oversized object nested below an array is still found.
+    const std::string deep = "[[{\"ok\":1}," + wide_object(kMaxObjectKeys + 1) + "]]";
+    CHECK_FALSE(project_record(rec("a", "p", deep, 1)).has_value());
+}
+
+TEST_CASE("project_record: key text inside strings and invalid JSON do not count",
+          "[inventory_model]") {
+    // A string value full of key-looking text is one string, not keys.
+    std::string noisy = "\"";
+    for (std::size_t i = 0; i < kMaxObjectKeys + 10; ++i)
+        noisy += "\\\"k\\\":1,";
+    noisy += "\"";
+    CHECK(project_record(rec("a", "p", noisy, 1)).has_value());
+    // Text that is not JSON is served as a string, never excluded by the pre-pass.
+    const auto bad = project_record(rec("a", "p", "{not json", 1));
+    REQUIRE(bad.has_value());
+    CHECK((*bad)["data"] == "{not json");
+}
+
+TEST_CASE("project_page: an over-wide row is excluded and next_offset still advances",
+          "[inventory_model]") {
+    const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 5),
+                                            rec("wide", "p", wide_object(kMaxObjectKeys + 1), 4),
+                                            rec("c", "p", wide_object(kMaxObjectKeys), 3)};
+    const auto page = project_page(rows, info(true, false, 3, 3), 10);
+    CHECK(page.count == 2);
+    CHECK(page.excluded_by_poison == 1);
+    REQUIRE(page.records.size() == 2);
+    CHECK(page.records[0]["agent_id"] == "a");
+    CHECK(page.records[1]["agent_id"] == "c");
+    REQUIRE(page.next_offset.has_value());
+    CHECK(*page.next_offset == 13); // the store consumed all three rows, the wide one included
+}
+
+TEST_CASE("project_record: a hostile wide object is bounded in time", "[inventory_model]") {
+    // 200,000 keys parsed into an ordered_json took 20 s before the bound; the pre-pass refuses
+    // it without building the tree. The assertion is the exclusion, not a wall clock.
+    CHECK_FALSE(project_record(rec("a", "p", wide_object(200000), 1)).has_value());
 }

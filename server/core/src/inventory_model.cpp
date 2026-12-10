@@ -6,6 +6,8 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstddef>
+#include <vector>
 
 namespace yuzu::server::inventory_read {
 
@@ -44,11 +46,60 @@ using ordered_json = nlohmann::ordered_json;
     return std::nullopt;
 }
 
-// Project the stored text as a JSON value, or std::nullopt when it nests too deeply. The depth
-// check runs on the raw text BEFORE any parse: a too-deep blob parses cleanly and then dump()
-// would recurse without bound. Text that is not valid JSON becomes a JSON string.
+// A SAX handler that builds nothing and stops at the first object holding more than
+// `kMaxObjectKeys` keys. The depth guard has already run, so the per-object counter stack is at
+// most `kMcpMaxJsonDepth` deep.
+class KeyBoundHandler final : public nlohmann::json::json_sax_t {
+public:
+    [[nodiscard]] bool exceeded() const noexcept { return exceeded_; }
+
+    bool null() override { return true; }
+    bool boolean(bool) override { return true; }
+    bool number_integer(number_integer_t) override { return true; }
+    bool number_unsigned(number_unsigned_t) override { return true; }
+    bool number_float(number_float_t, const string_t&) override { return true; }
+    bool string(string_t&) override { return true; }
+    bool binary(binary_t&) override { return true; }
+    bool start_object(std::size_t) override {
+        counts_.push_back(0);
+        return true;
+    }
+    bool key(string_t&) override {
+        if (++counts_.back() > kMaxObjectKeys) {
+            exceeded_ = true;
+            return false;
+        }
+        return true;
+    }
+    bool end_object() override {
+        counts_.pop_back();
+        return true;
+    }
+    bool start_array(std::size_t) override { return true; }
+    bool end_array() override { return true; }
+    bool parse_error(std::size_t, const std::string&, const nlohmann::json::exception&) override {
+        return false;
+    }
+
+private:
+    std::vector<std::size_t> counts_;
+    bool exceeded_{false};
+};
+
+// True when some object in the stored text has more than `kMaxObjectKeys` keys. Text that is not
+// valid JSON stops the scan early and reports false: it is served as a string, never parsed.
+[[nodiscard]] bool has_oversized_object(const std::string& stored) {
+    KeyBoundHandler handler;
+    (void)nlohmann::json::sax_parse(stored, &handler);
+    return handler.exceeded();
+}
+
+// Project the stored text as a JSON value, or std::nullopt when it cannot be served safely. Both
+// checks run on the raw text BEFORE the tree is built: a too-deep blob parses cleanly and then
+// dump() would recurse without bound, and an object with very many keys makes the order-preserving
+// parse quadratic (see `kMaxObjectKeys`). Text that is not valid JSON becomes a JSON string.
 [[nodiscard]] std::optional<ordered_json> data_value(const std::string& stored) {
-    if (mcp::json_exceeds_depth(stored, mcp::kMcpMaxJsonDepth))
+    if (mcp::json_exceeds_depth(stored, mcp::kMcpMaxJsonDepth) || has_oversized_object(stored))
         return std::nullopt;
     auto parsed = ordered_json::parse(stored, nullptr, /*allow_exceptions=*/false);
     if (parsed.is_discarded())
