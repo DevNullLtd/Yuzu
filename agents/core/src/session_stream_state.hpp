@@ -108,8 +108,10 @@ struct TrailEntry {
 };
 
 struct Member {
-    std::string account;  ///< DOMAIN\name as the daemon resolved it (or as the operator named it)
-    std::string user_sid; ///< empty until a session of this account with a known SID is seen
+    std::string account; ///< DOMAIN\name as the daemon resolved it (or as the operator named it)
+    /// SID or `uid:<decimal>` (SessionTarget::user_key); empty until a session of this account with a known
+    /// key is seen. Stored under the JSON key "user_sid".
+    std::string user_key;
     MemberState state{MemberState::pending};
     std::uint32_t generation{0};
     std::uint32_t attempts{0};
@@ -166,7 +168,7 @@ struct Record {
     for (const auto& m : r.members) {
         json mj;
         mj["account"] = m.account;
-        mj["user_sid"] = m.user_sid;
+        mj["user_sid"] = m.user_key;
         mj["state"] = std::string{name_of(m.state)};
         mj["generation"] = m.generation;
         mj["attempts"] = m.attempts;
@@ -249,11 +251,11 @@ namespace detail {
         for (const auto& mj : members) {
             Member m;
             m.account = mj.at("account").get<std::string>();
-            m.user_sid = mj.at("user_sid").get<std::string>();
+            m.user_key = mj.at("user_sid").get<std::string>();
             const auto state = mj.at("state").get<std::string>();
             const auto it = std::ranges::find(kMemberStateNames, state);
             if (it == kMemberStateNames.end() || !detail::printable_ok(m.account, 256) ||
-                !detail::printable_ok(m.user_sid, 184))
+                !detail::printable_ok(m.user_key, 184))
                 return bad("malformed member");
             m.state = static_cast<MemberState>(it - kMemberStateNames.begin());
             m.generation = mj.at("generation").get<std::uint32_t>();
@@ -442,16 +444,16 @@ struct OpenSet {
     return v >= 1 && v <= 1440 ? std::optional{v} : std::nullopt;
 }
 
-/// Who a survey is for, decided once when it is sent: one member per user (a SID, or an account
-/// when no SID is known), or the one `session_user` (kept even when signed out). Empty result: nobody.
+/// Who a survey is for, decided once when it is sent: one member per user (a user key, or an account
+/// when no key is known), or the one `session_user` (kept even when signed out). Empty result: nobody.
 /// The error is the refusal text.
 [[nodiscard]] inline std::expected<std::vector<Member>, std::string>
 plan_audience(std::span<const SessionTarget> active, std::string_view session_user) {
     std::vector<Member> members;
     const auto known = [&members](const SessionTarget& t) {
         return std::ranges::any_of(members, [&t](const Member& m) {
-            return t.user_sid.empty() ? same_account(m.account, t.account)
-                                      : same_account(m.user_sid, t.user_sid);
+            return t.user_key.empty() ? same_account(m.account, t.account)
+                                      : same_account(m.user_key, t.user_key);
         });
     };
     if (!session_user.empty()) {
@@ -461,11 +463,11 @@ plan_audience(std::span<const SessionTarget> active, std::string_view session_us
         m.account = std::string{session_user};
         const SessionTarget* seen = nullptr;
         for (const auto& t : active)
-            if (same_account(t.account, session_user) && (seen == nullptr || seen->user_sid.empty()))
+            if (same_account(t.account, session_user) && (seen == nullptr || seen->user_key.empty()))
                 seen = &t;
         if (seen != nullptr) {
             m.account = wire::printable_text(seen->account);
-            m.user_sid = seen->user_sid;
+            m.user_key = seen->user_key;
         }
         members.push_back(std::move(m));
         return members;
@@ -473,7 +475,7 @@ plan_audience(std::span<const SessionTarget> active, std::string_view session_us
     for (const auto& t : active) {
         if (known(t))
             continue;
-        members.push_back({.account = wire::printable_text(t.account), .user_sid = t.user_sid});
+        members.push_back({.account = wire::printable_text(t.account), .user_key = t.user_key});
     }
     if (members.size() > kMaxMembers)
         return std::unexpected("too many sessions (limit 32)");
@@ -776,7 +778,7 @@ struct MemberRuntime {
 struct ActiveSession {
     std::uint32_t session_id{0};
     std::string account;
-    std::string user_sid;
+    std::string user_key;
 };
 
 struct Action {
@@ -784,7 +786,7 @@ struct Action {
     Kind kind{Kind::start};
     std::size_t member{0};
     std::uint32_t session_id{0};
-    std::string bind_sid; ///< start: the SID to record for a member that had none
+    std::string bind_key; ///< start: the user key to record for a member that had none
 };
 
 /// A backoff is over; a persisted deadline far past the longest backoff is a clock that moved back.
@@ -849,16 +851,16 @@ struct Action {
             continue;
         const ActiveSession* pick = nullptr;
         for (const auto& s : *sessions) {
-            if (s.user_sid.empty())
-                continue; // no SID, no pipe access rule: such a session starts nothing
-            const bool mine = m.user_sid.empty() ? same_account(s.account, m.account)
-                                                 : same_account(s.user_sid, m.user_sid);
+            if (s.user_key.empty())
+                continue; // no user key, no pipe access rule: such a session starts nothing
+            const bool mine = m.user_key.empty() ? same_account(s.account, m.account)
+                                                 : same_account(s.user_key, m.user_key);
             if (mine && (pick == nullptr || s.session_id < pick->session_id))
                 pick = &s;
         }
         if (pick != nullptr)
             out.push_back({Action::Kind::start, i, pick->session_id,
-                           m.user_sid.empty() ? pick->user_sid : std::string{}});
+                           m.user_key.empty() ? pick->user_key : std::string{}});
     }
     return out;
 }

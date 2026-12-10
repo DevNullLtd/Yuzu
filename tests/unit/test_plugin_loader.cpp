@@ -34,6 +34,10 @@
 #ifndef _WIN32
 #include <sys/stat.h> // mkfifo (the FIFO allowlist test)
 #endif
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h> // mach_vm_region: is an address still mapped
+#endif
 
 namespace fs = std::filesystem;
 
@@ -932,3 +936,73 @@ TEST_CASE("PluginLoader::load_listed loads the listed file only, and only with i
             yuzu::agent::kInvalidSessionDeclarationReason));
     }
 }
+
+TEST_CASE("PluginLoader::load_listed loads the file whose hash was checked, not what the path "
+          "names afterwards",
+          "[plugin_loader][load_listed]") {
+    yuzu::test::TempDir tmp{"yuzu_test_listed_swap_plugin_"};
+    fs::create_directories(tmp.path);
+    const auto listed = stage_fixture("session_fixture_plugin", tmp.path);
+    const auto other = stage_fixture("abi3_fixture_plugin", tmp.path);
+    const auto sha = yuzu::agent::sha256_file(listed);
+    const std::vector<yuzu::agent::ListedPlugin> list{{listed, sha}};
+
+    // Another library renamed over the listed path in the window between the hash check and the
+    // load. Delete the held-descriptor load (macOS) and the swapped library is the one loaded.
+    std::error_code swap_ec;
+    auto result = yuzu::agent::PluginLoader::load_listed_for_test(
+        list, [&] { fs::rename(other, listed, swap_ec); });
+
+#ifdef _WIN32
+    CHECK(swap_ec); // the held handle forbids the rename
+#else
+    CHECK_FALSE(swap_ec); // the path entry names the other library
+#endif
+    REQUIRE(result.errors.empty());
+    REQUIRE(result.loaded.size() == 1);
+    CHECK(std::string_view{result.loaded.front().descriptor()->name} == "session_fixture");
+    CHECK(result.loaded.front().sha256() == sha);
+}
+
+#ifdef __APPLE__
+namespace {
+
+// True while the page holding `address` is mapped in this process (mach_vm_region answers the
+// region at or after the address, so a start above it means the page is gone).
+bool is_mapped(const void* address) {
+    mach_vm_address_t start = reinterpret_cast<mach_vm_address_t>(address);
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &start, &size, VM_REGION_BASIC_INFO_64,
+                       reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS)
+        return false;
+    return start <= reinterpret_cast<mach_vm_address_t>(address);
+}
+
+} // namespace
+
+TEST_CASE("PluginLoader::load_listed on macOS names the real path and never unmaps",
+          "[plugin_loader][load_listed]") {
+    yuzu::test::TempDir tmp{"yuzu_test_listed_mac_plugin_"};
+    fs::create_directories(tmp.path);
+    const auto listed = stage_fixture("session_fixture_plugin", tmp.path);
+    const std::vector<yuzu::agent::ListedPlugin> list{{listed, yuzu::agent::sha256_file(listed)}};
+
+    const void* code = nullptr;
+    {
+        auto result = yuzu::agent::PluginLoader::load_listed(list);
+        REQUIRE(result.errors.empty());
+        REQUIRE(result.loaded.size() == 1);
+        const auto& handle = result.loaded.front();
+        CHECK(handle.source_path() == listed);
+        CHECK(handle.path() == listed.string()); // never /dev/fd/N
+        code = reinterpret_cast<const void*>(handle.descriptor()->shutdown);
+        REQUIRE(code != nullptr);
+        REQUIRE(is_mapped(code));
+    } // the handle is destroyed here: dlclose
+    // Drop RTLD_NODELETE from the listed load and the image is unmapped, so this fails.
+    CHECK(is_mapped(code));
+}
+#endif

@@ -301,7 +301,7 @@ public:
     std::expected<std::unique_ptr<HelperChannel>, StartError>
     start_helper(const SessionTarget& target, SteadyTime until) override {
         const std::string daemon_sid = own_user_sid();
-        const auto sddl = pipe_sddl(daemon_sid, target.user_sid);
+        const auto sddl = pipe_sddl(daemon_sid, target.user_key);
         if (!sddl)
             return start_error("windows:no_user_sid");
 

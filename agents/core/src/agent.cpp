@@ -71,6 +71,8 @@ __declspec(allocate(".CRT$XCB"))
 #include "dex_event.hpp" // SignalObservation -> GuaranteedStateEvent mapping (proto-aware)
 #include "dex_linux_proc.hpp" // A4 Linux heartbeat perf reads (parse_proc_stat / parse_commit_pct)
 #include "dex_perf_breach.hpp" // A4: heartbeat device-utilization tags (perf counter reads)
+#include "clock_offset.hpp"            // heartbeat clock-offset estimate and jump detection
+#include "clock_suspend_inclusive.hpp" // sleep-inclusive monotonic clock for jump detection
 #include "net_quality_sampler.hpp" // slice 4a: heartbeat network-quality facts
 #include "guardian_drift_event.hpp" // guardian_event_refused_by_server
 #include "guardian_spark_send.hpp" // rung 7.7a: OutboxEntry -> GuaranteedStateEvent send mapping
@@ -1382,6 +1384,10 @@ public:
         // EvtSubscribe arms, before start() returns), so we must NOT blind-store the
         // start() result afterwards — that would clobber a false the callback wrote in
         // that window. The disable / not-armed branches clear it explicitly instead.
+        if (cfg_.clock_offset_disable)
+            spdlog::info("clock offset: disabled by --clock-offset-disable / "
+                         "YUZU_AGENT_CLOCK_OFFSET_DISABLE — no clock-offset or clock-jump "
+                         "heartbeat tags");
         dex_health_ = std::make_shared<std::atomic<bool>>(true);
         if (cfg_.dex_disable) {
             dex_health_->store(false, std::memory_order_relaxed);
@@ -3204,6 +3210,62 @@ public:
                         // ratio. Lambda-local so a reconnect re-baselines (a new
                         // session ships no rate until it has ≥2 readings again).
                         netq::RetransWindow hb_net_retrans_window;
+                        // Clock-offset window and jump baseline. Lambda-local so a new
+                        // session starts empty: its responder may be a different
+                        // gateway or server, whose clock the old samples do not describe.
+                        // The age limit grows with a long heartbeat interval, or the
+                        // previous beat's sample would always have expired.
+                        clockoff::ClockOffsetEstimator hb_clock_estimator{
+                            clockoff::max_sample_age_ms(cfg_.heartbeat_interval)};
+                        clockoff::ClockJumpDetector hb_clock_jumps{
+                            clockoff::kSuspendInclusiveClockDrifts};
+                        // Failures of the two contained clock-offset blocks below, one
+                        // counter per block, warned on the 1st and every 100th (the
+                        // Guardian pattern after this).
+                        std::array<std::uint64_t, 2> hb_clock_failures{};
+                        auto hb_clock_contain = [&hb_clock_failures](std::size_t block,
+                                                                     const char* message) noexcept {
+                            const auto n = ++hb_clock_failures[block];
+                            if (n != 1 && n % 100 != 0)
+                                return;
+                            try {
+                                spdlog::warn("{} (failure count {}; logged on the first and "
+                                             "every 100th failure)",
+                                             message, n);
+                            } catch (...) {
+                            }
+                        };
+                        // Feeds one (wall, sleep-inclusive) reading to the step detector.
+                        // Called at the tag build, just before the heartbeat RPC and just
+                        // after it, so a step between any two readings is seen, including
+                        // two opposite steps around one call that would cancel out across
+                        // a whole interval. A step flushes the window; one above 1 s is
+                        // also counted as a jump. Returns true when a step was seen.
+                        auto hb_clock_step = [this, &hb_clock_estimator, &hb_clock_jumps](
+                                                 std::int64_t wall_ms,
+                                                 std::int64_t mono_ms) noexcept -> bool {
+                            const auto step = hb_clock_jumps.observe(wall_ms, mono_ms);
+                            if (!step)
+                                return false;
+                            hb_clock_estimator.flush();
+                            const bool jump = clockoff::is_reported_jump(*step);
+                            if (jump) {
+                                clock_jumps_.fetch_add(1, std::memory_order_relaxed);
+                                clock_last_jump_ms_.store(*step, std::memory_order_relaxed);
+                            }
+                            try {
+                                if (jump)
+                                    spdlog::info("Wall clock jumped by {} ms; clock-offset "
+                                                 "samples discarded",
+                                                 *step);
+                                else
+                                    spdlog::debug("Wall clock stepped by {} ms; clock-offset "
+                                                  "samples discarded",
+                                                  *step);
+                            } catch (...) {
+                            }
+                            return true;
+                        };
                         // #4472 hardening: the Guardian heartbeat emit block below is
                         // split into independently contained groups (the heartbeat loop
                         // has no enclosing try/catch). One failure counter per group,
@@ -3276,6 +3338,46 @@ public:
                                               std::chrono::steady_clock::now() - start_time_)
                                               .count();
                             tags["yuzu.uptime_s"] = std::to_string(uptime);
+                            // Clock offset against the heartbeat responder (clock_offset.hpp):
+                            // check for a wall-clock step since the previous reading (taken
+                            // just after the last heartbeat call; a step flushes
+                            // the window; one above 1 s is also counted as a jump), then report
+                            // the window's estimate from earlier exchanges. Self-reported health
+                            // data only. Contained: the heartbeat loop has no enclosing
+                            // try/catch, and a throw here must not end the heartbeat thread.
+                            if (!cfg_.clock_offset_disable) try {
+                                if (const auto mono = clockoff::suspend_inclusive_now_ms()) {
+                                    const auto wall_ms =
+                                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::system_clock::now().time_since_epoch())
+                                            .count();
+                                    (void)hb_clock_step(static_cast<std::int64_t>(wall_ms), *mono);
+                                    if (const auto est = hb_clock_estimator.estimate(*mono)) {
+                                        tags[clockoff::kClockTagOffsetMs] =
+                                            std::to_string(est->offset_ms);
+                                        tags[clockoff::kClockTagUncertMs] =
+                                            std::to_string(est->uncertainty_ms);
+                                    }
+                                }
+                                if (const auto n = clock_jumps_.load(std::memory_order_relaxed);
+                                    n > 0) {
+                                    tags[clockoff::kClockTagJumps] = std::to_string(n);
+                                    tags[clockoff::kClockTagLastJumpMs] = std::to_string(
+                                        clock_last_jump_ms_.load(std::memory_order_relaxed));
+                                }
+                            } catch (...) {
+                                // Never send half a pair: a throw between two writes would
+                                // leave an offset without its uncertainty. The erase builds
+                                // a key string, so it is contained as well.
+                                try {
+                                    tags.erase(clockoff::kClockTagOffsetMs);
+                                    tags.erase(clockoff::kClockTagUncertMs);
+                                    tags.erase(clockoff::kClockTagJumps);
+                                    tags.erase(clockoff::kClockTagLastJumpMs);
+                                } catch (...) {
+                                }
+                                hb_clock_contain(0, "Clock-offset heartbeat tags omitted this cycle");
+                            }
                             tags["yuzu.commands_executed"] = std::to_string(static_cast<int64_t>(
                                 metrics_.counter("yuzu_agent_commands_executed_total").value()));
                             tags["yuzu.plugins_loaded"] = std::to_string(plugins_.size());
@@ -3932,7 +4034,74 @@ public:
                             }
 
                             pb::HeartbeatResponse resp;
+                            // Clock-offset timing: wall clock at send, round trip on the
+                            // steady clock (a wall-clock step mid-call cannot corrupt it)
+                            // and again on the sleep-inclusive clock (a sleep mid-call,
+                            // which the steady clock hides on Linux, discards
+                            // the sample). Read here rather than reusing `sent_at`, which
+                            // was stamped before the tags above were built.
+                            // Step check first (it may log), so its time is not inside the
+                            // measured exchange: the send-time reads come after it.
+                            if (!cfg_.clock_offset_disable) {
+                                const auto pre_wall_ms =
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count();
+                                if (const auto pre_incl = clockoff::suspend_inclusive_now_ms();
+                                    pre_incl &&
+                                    hb_clock_step(static_cast<std::int64_t>(pre_wall_ms),
+                                                  *pre_incl)) {
+                                    // A step since the tag build: the offset pair in `tags`
+                                    // came from the window that step just flushed, so it does
+                                    // not describe the clock this heartbeat is sent under.
+                                    // Offset first: if the second erase throws, what is left
+                                    // is an uncertainty with no offset, which claims nothing.
+                                    // If the first throws, the stale pair goes out once and
+                                    // the next beat reports from the flushed (empty) window.
+                                    try {
+                                        tags.erase(clockoff::kClockTagOffsetMs);
+                                        tags.erase(clockoff::kClockTagUncertMs);
+                                    } catch (...) {
+                                        hb_clock_contain(0, "Stale clock-offset heartbeat tags "
+                                                            "may not have been removed");
+                                    }
+                                }
+                            }
+                            // Both round-trip brackets start before the wall read, so a
+                            // suspend between them lands inside the brackets and is seen as
+                            // hidden sleep, rather than before them with the wall reading
+                            // already taken.
+                            const auto hb_t1_incl = clockoff::suspend_inclusive_now_ms();
+                            const auto hb_t1_steady = std::chrono::steady_clock::now();
+                            const auto hb_t1_wall_ms =
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
                             auto status = hb_stub->Heartbeat(&ctx, req, &resp);
+                            const auto hb_rtt_ms =
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - hb_t1_steady)
+                                    .count();
+                            if (status.ok() && !cfg_.clock_offset_disable) try {
+                                const auto mono = clockoff::suspend_inclusive_now_ms();
+                                const auto wall_after =
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count();
+                                // A step during the call (seen against the reading taken just
+                                // before it) means the sample mixes two clocks: drop it.
+                                if (hb_t1_incl && mono &&
+                                    !hb_clock_step(static_cast<std::int64_t>(wall_after), *mono)) {
+                                    if (const auto sample = clockoff::make_sample(
+                                            static_cast<std::int64_t>(hb_t1_wall_ms),
+                                            static_cast<std::int64_t>(hb_rtt_ms),
+                                            *mono - *hb_t1_incl,
+                                            resp.server_time().millis_epoch(), *mono))
+                                        hb_clock_estimator.add(*sample);
+                                }
+                            } catch (...) {
+                                hb_clock_contain(1, "Clock-offset sample dropped this cycle");
+                            }
                             if (!status.ok()) {
                                 spdlog::warn("Heartbeat failed: {}", status.error_message());
                                 // Orphan condition (#1894): the Subscribe stream is
@@ -5661,6 +5830,14 @@ private:
     // heartbeat path applies its own escalating cooldown keyed on this counter,
     // which survives across re-registrations and resets on a healthy heartbeat.
     std::atomic<int> forced_rereg_streak_{0};
+    // Clock jumps seen by the heartbeat thread since the agent started, and the
+    // size of the latest (clock_offset.hpp). Members, not heartbeat-lambda
+    // locals, so the count survives a reconnect; only the heartbeat thread
+    // writes or reads them, and heartbeat threads run one at a time (joined
+    // before a respawn). The pair is consistent only for that one reader: a
+    // reader on another thread must not treat the two loads as a snapshot.
+    std::atomic<std::uint64_t> clock_jumps_{0};
+    std::atomic<std::int64_t> clock_last_jump_ms_{0};
     // Set when run() returns due to a fatal STARTUP failure (the #1303 fail-closed
     // TLS posture refused to connect, or an unreadable cert/key) — not a normal
     // stop(). main() maps it to a non-zero exit. Single-threaded: written in run()

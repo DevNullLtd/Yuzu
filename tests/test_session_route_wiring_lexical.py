@@ -20,10 +20,33 @@ collapsed, so wrapping and comment text can neither satisfy nor break a check):
     stop), and there are exactly two such loops: a third is a new shutdown path that needs a stop;
   * the Task Scheduler's RunEx appears only in win_session_task.cpp, and LookupAccountName only in
     win_account_sid.cpp and process_enum.cpp (each on its own bounded driver, ADR-3008);
-  * no session_* or win_* file in agents/core/src calls bounded_call directly (they go through
-    the shared bounded driver);
+  * no session_*, win_* or mac_* file in agents/core/src calls bounded_call directly (they go
+    through the shared bounded driver);
+  * the macOS helper's launchctl start, kick_session_helper, is spelled only in
+    mac_session_trigger.{hpp,cpp} and its one caller, session_bridge_mac.mm, and the launchctl verb
+    `kickstart` only in session_bridge_mac_rules.hpp (the command line it builds);
   * GetNamedPipeClientProcessId appears nowhere under agents/ (R4: the pipe client is identified
-    by its session id and the pipe's access list, never by a process id, which can be reused).
+    by its session id and the pipe's access list, never by a process id, which can be reused); the
+    XPC twins xpc_connection_get_pid and audit_token_to_pid likewise (the macOS peer is proved by
+    the listener's code-signing requirement and the audit session id);
+  * the XPC connection calls (xpc_connection_create_mach_service, xpc_connection_create,
+    bootstrap_look_up) are spelled only in session_bridge_mac.mm; the blocking xpc send
+    (xpc_connection_send_message_with_reply_sync) nowhere under agents/, and the reply-block form
+    only in that file;
+  * every Objective-C block literal in a macOS bridge or form file (agents/core/src/*.mm and
+    agents/plugins/interaction/src/*.mm) starts its body with contained(...): nothing thrown
+    reaches the XPC library or the dispatch queue;
+  * the macOS backend's identity checks keep their order (ADR-3003): the listener's code-signing
+    requirement is set before the listener is activated, start_helper derives the requirement (and
+    answers peer_identity_unset when the build has none) before it makes a listener or runs
+    launchctl, accept_peer reads the peer's user id and audit session id from the public getters,
+    and the helper sends its knock before it runs the loop;
+  * the build option macos_session_peer_identity defaults to the empty string (every helper
+    refused), and no workflow, script or packaging file passes the development value `adhoc`
+    (read after line splices, so a name split by a backslash-newline is one name);
+  * release.yml verifies the signed helper against the very requirement the agent compiles in (the
+    text of session_bridge_mac_rules.hpp with the Team ID filled), signs it under the identifier
+    the requirement names, and passes the option from the notarization Team ID secret.
 
 A backslash at the end of a line joins it to the next (translation phase 2), so line splices are
 undone before anything is matched: a name split across two lines is one name.
@@ -50,7 +73,22 @@ SESSION_HELPER_CPP = f"{CORE_SRC}/session_helper.cpp"
 WIN_SESSION_TASK_CPP = f"{CORE_SRC}/win_session_task.cpp"
 WIN_ACCOUNT_SID_CPP = f"{CORE_SRC}/win_account_sid.cpp"
 PROCESS_ENUM_CPP = f"{CORE_SRC}/process_enum.cpp"
+MAC_TRIGGER_CPP = f"{CORE_SRC}/mac_session_trigger.cpp"
+MAC_TRIGGER_HPP = f"{CORE_SRC}/mac_session_trigger.hpp"
+MAC_BACKEND_MM = f"{CORE_SRC}/session_bridge_mac.mm"
+MAC_RULES_HPP = f"{CORE_SRC}/session_bridge_mac_rules.hpp"
 PIPE_PID = "GetNamedPipeClientProcessId"
+INTERACTION_SRC = "agents/plugins/interaction/src"
+OPTIONS_FILE = "meson.options"
+PEER_OPTION = "macos_session_peer_identity"
+RELEASE_YML = ".github/workflows/release.yml"
+# The one pre-existing reader of an audit token's process id: the echo plugin's Endpoint Security
+# process events (a kernel event's own process, never an XPC peer). Frozen by file.
+AUDIT_PID_FILES = ("agents/plugins/echo/src/echo_proc_es.cpp", "agents/plugins/echo/src/echo_proc_es.hpp")
+# Names a file anywhere under agents/ may not spell outside their sanctioned file: a file that spells
+# one is read by the gate whatever its directory.
+_AGENT_WIDE = (PIPE_PID, "xpc_connection_get_pid", "audit_token_to_pid",
+               "xpc_connection_send_message_with_reply", "xpc_connection_create", "bootstrap_look_up")
 HINT = (" (this gate pins the user-session bridge's single route and bounded OS calls; if the code "
         "was legitimately restructured, update tests/test_session_route_wiring_lexical.py and "
         "docs/user-session-bridge.md)")
@@ -70,7 +108,32 @@ _ROUTE_FN = re.compile(r"int route_execute\(")
 _RUNEX = re.compile(_NOT_ID + r"RunEx(?![A-Za-z0-9_])")
 _LOOKUP = re.compile(_NOT_ID + r"LookupAccountName[A-Za-z0-9_]*")
 _BOUNDED_CALL = re.compile(_NOT_ID + r"bounded_call(?:_ex)?(?:<[^>]*>)?\(")
+_KICK = re.compile(_NOT_ID + r"kick_session_helper(?![A-Za-z0-9_])")
+_KICKSTART_WORD = re.compile(_NOT_ID + r"kickstart(?![A-Za-z0-9_])")
 _PIPE_PID = re.compile(_NOT_ID + PIPE_PID + r"(?![A-Za-z0-9_])")
+_XPC_PID = re.compile(_NOT_ID + r"xpc_connection_get_pid(?![A-Za-z0-9_])")
+_AUDIT_PID = re.compile(_NOT_ID + r"audit_token_to_pid(?![A-Za-z0-9_])")
+_XPC_SYNC = re.compile(_NOT_ID + r"xpc_connection_send_message_with_reply_sync(?![A-Za-z0-9_])")
+_XPC_REPLY = re.compile(_NOT_ID + r"xpc_connection_send_message_with_reply(?![A-Za-z0-9_])")
+_XPC_CREATE = re.compile(
+    _NOT_ID + r"(?:xpc_connection_create_mach_service|xpc_connection_create|bootstrap_look_up)(?![A-Za-z0-9_])")
+# An Objective-C block literal, `^(args){` or `^{`, in the comment-free text (whitespace is gone), whose
+# body does not start with contained(: the first token of a block body is the containment.
+_UNCONTAINED_BLOCK = re.compile(r"\^(?:\([^()]*\))?\{(?!contained\()")
+_ADHOC = re.compile(r"(?<![A-Za-z0-9_])adhoc(?![A-Za-z0-9_])")
+# The macOS backend's identity order, over the canonical text (spaces gone around punctuation).
+_ENSURE_LISTENER = re.compile(_NOT_ID + r"bool ensure_listener\(")
+_START_HELPER = re.compile(_NOT_ID + r"start_helper\(const SessionTarget&")
+_ACCEPT_PEER = re.compile(_NOT_ID + r"void accept_peer\(")
+_RUN_HELPER = re.compile(_NOT_ID + r"int run_mac_session_helper\(")
+_SET_REQUIREMENT = re.compile(_NOT_ID + r"xpc_connection_set_peer_code_signing_requirement\(listener\.get\(\),")
+_LISTENER_ACTIVATE = re.compile(_NOT_ID + r"xpc_connection_activate\(listener\.get\(\)\)")
+_PEER_REQ_CALL = re.compile(_NOT_ID + r"peer_requirement\(")
+_ENSURE_CALL = re.compile(_NOT_ID + r"ensure_listener\(")
+_KNOCK = re.compile(_NOT_ID + r"xpc_connection_send_message\([^;]*xpc_dictionary_create\(nullptr,nullptr,0\)\)")
+_LOOP = re.compile(_NOT_ID + r"run_session_helper\(")
+_PEER_EUID = re.compile(_NOT_ID + r"xpc_connection_get_euid\(")
+_PEER_ASID = re.compile(_NOT_ID + r"xpc_connection_get_asid\(")
 _SHUTDOWN_LOOP = r"for\(auto&handle:plugins_\)\{if\(handle\.descriptor\(\)->shutdown\)"
 # `(?:(?!X).)*?`: any text up to, but never across, X.
 _NOT_LOOP = r"(?:(?!for\(auto&handle:plugins_\)).)*?"
@@ -98,16 +161,19 @@ def splice(raw: str) -> str:
 
 def scan_text(rel: str, raw: str) -> str | None:
     """The canonical text the gate checks for one file, or None when the gate does not read it:
-    a file under agents/core/src, or any file whose spliced text spells the pipe process-id call."""
+    a file under agents/core/src, an Objective-C++ file of the interaction plugin, or any file whose
+    spliced text spells a name the gate keeps out of agents/ (the pipe and XPC process-id calls, the
+    XPC connection calls)."""
     spliced = splice(raw)
-    if rel.startswith(CORE_SRC + "/") or PIPE_PID in spliced:
+    if (rel.startswith(CORE_SRC + "/") or (rel.startswith(INTERACTION_SRC + "/") and rel.endswith(".mm"))
+            or any(name in spliced for name in _AGENT_WIDE)):
         return canonical(spliced)
     return None
 
 
 def load(root: str = REPO_ROOT) -> dict[str, str]:
     """{path relative to the repo: canonical text}: every source under agents/core/src, and any
-    other file under agents/ whose raw text spells the pipe process-id call."""
+    other file under agents/ that scan_text reads."""
     out: dict[str, str] = {}
     for dirpath, _dirs, files in os.walk(os.path.join(root, "agents")):
         for name in files:
@@ -188,9 +254,20 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
             found.append(("lookup-only", f"{path} spells LookupAccountName; only win_account_sid.cpp "
                           f"and process_enum.cpp may{HINT}"))
         base = path.rsplit("/", 1)[-1]
-        if base.startswith(("session_", "win_")) and _BOUNDED_CALL.search(text):
-            found.append(("no-bounded-call", f"{path} calls bounded_call directly; the session and "
-                          f"win_ files use the shared bounded driver (ADR-3008){HINT}"))
+        if base.startswith(("session_", "win_", "mac_")) and _BOUNDED_CALL.search(text):
+            found.append(("no-bounded-call", f"{path} calls bounded_call directly; the session, "
+                          f"win_ and mac_ files use the shared bounded driver (ADR-3008){HINT}"))
+        if _KICK.search(text) and path not in (MAC_TRIGGER_CPP, MAC_TRIGGER_HPP, MAC_BACKEND_MM):
+            found.append(("kick-only", f"{path} spells kick_session_helper; only mac_session_trigger.* "
+                          f"and session_bridge_mac.mm may{HINT}"))
+        if _KICKSTART_WORD.search(text) and path != MAC_RULES_HPP:
+            found.append(("kick-only", f"{path} spells the launchctl verb kickstart; only "
+                          f"session_bridge_mac_rules.hpp (the command line it builds) may{HINT}"))
+    if not _KICK.search(core.get(MAC_TRIGGER_CPP, "")):
+        found.append(("kick-only", f"{MAC_TRIGGER_CPP} does not spell kick_session_helper: this pin is "
+                      f"stale{HINT}"))
+    if not _KICKSTART_WORD.search(core.get(MAC_RULES_HPP, "")):
+        found.append(("kick-only", f"{MAC_RULES_HPP} does not spell kickstart: this pin is stale{HINT}"))
     if not _RUNEX.search(core.get(WIN_SESSION_TASK_CPP, "")):
         found.append(("runex-only", f"{WIN_SESSION_TASK_CPP} does not spell RunEx: this pin is stale{HINT}"))
     if not _LOOKUP.search(core.get(WIN_ACCOUNT_SID_CPP, "")):
@@ -208,7 +285,175 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
         if _PIPE_PID.search(text):
             found.append(("no-pipe-pid", f"{path} spells {PIPE_PID}: the pipe client is identified by "
                           f"its session id and the pipe's access list, never a process id (R4){HINT}"))
+        if _XPC_PID.search(text) or (_AUDIT_PID.search(text) and path not in AUDIT_PID_FILES):
+            found.append(("no-xpc-pid", f"{path} reads a process id from an XPC peer or an audit token: the "
+                          f"macOS peer is proved by the listener's code-signing requirement and its audit "
+                          f"session id, never a process id, which can be reused{HINT}"))
+        if _XPC_SYNC.search(text):
+            found.append(("no-xpc-sync", f"{path} sends an XPC message and blocks for the reply "
+                          f"(xpc_connection_send_message_with_reply_sync): every send is bounded by the "
+                          f"caller's deadline through the reply block{HINT}"))
+        if _XPC_REPLY.search(text) and path != MAC_BACKEND_MM:
+            found.append(("no-xpc-sync", f"{path} spells xpc_connection_send_message_with_reply; only "
+                          f"{MAC_BACKEND_MM} may{HINT}"))
+        if _XPC_CREATE.search(text) and path != MAC_BACKEND_MM:
+            found.append(("mach-service-only", f"{path} makes an XPC connection or looks a Mach service up; "
+                          f"only {MAC_BACKEND_MM} may{HINT}"))
+        if (path.endswith(".mm") and (path.startswith(CORE_SRC + "/") or path.startswith(INTERACTION_SRC + "/"))
+                and _UNCONTAINED_BLOCK.search(text)):
+            found.append(("mac-block-contained", f"{path} has a block literal whose body does not start "
+                          f"with contained(...): an exception thrown in it would reach the XPC library or "
+                          f"the dispatch queue{HINT}"))
+    backend = texts.get(MAC_BACKEND_MM, "")
+    if not _XPC_REPLY.search(backend):
+        found.append(("no-xpc-sync", f"{MAC_BACKEND_MM} does not spell xpc_connection_send_message_with_reply: "
+                      f"this pin is stale{HINT}"))
+    if not _XPC_CREATE.search(backend):
+        found.append(("mach-service-only", f"{MAC_BACKEND_MM} makes no XPC connection: this pin is stale{HINT}"))
+    if "contained(" not in backend:
+        found.append(("mac-block-contained", f"{MAC_BACKEND_MM} never calls contained(): this pin is stale{HINT}"))
+    found += backend_order_problems(backend)
     return found
+
+
+def _first(body: str, pattern: re.Pattern[str]) -> int:
+    """The offset of the first match in `body`, or -1."""
+    m = pattern.search(body)
+    return m.start() if m else -1
+
+
+def backend_order_problems(backend: str) -> list[tuple[str, str]]:
+    """The order of the macOS backend's identity steps (ADR-3003, macOS Update). Each is read inside its own
+    function, so a copy elsewhere in the file cannot satisfy it."""
+    found: list[tuple[str, str]] = []
+    listener = function_body(backend, _ENSURE_LISTENER) or ""
+    set_at, activate_at = _first(listener, _SET_REQUIREMENT), _first(listener, _LISTENER_ACTIVATE)
+    if not 0 <= set_at < activate_at:
+        found.append(("peer-requirement-order", f"{MAC_BACKEND_MM}: ensure_listener must set the listener's "
+                      f"code-signing requirement before it activates the listener: an active listener with "
+                      f"no requirement accepts any peer{HINT}"))
+    start = function_body(backend, _START_HELPER) or ""
+    req_at, listen_at, kick_at = (_first(start, _PEER_REQ_CALL), _first(start, _ENSURE_CALL),
+                                  _first(start, _KICK))
+    if not (0 <= req_at < listen_at and req_at < kick_at) or "kMacPeerIdentityUnset" not in start[req_at:max(listen_at, 0)]:
+        found.append(("start-needs-identity", f"{MAC_BACKEND_MM}: start_helper must derive the peer requirement "
+                      f"and answer kMacPeerIdentityUnset when there is none before it makes a listener or "
+                      f"runs launchctl: a build with no signing identity must never spawn or open XPC{HINT}"))
+    accept = function_body(backend, _ACCEPT_PEER) or ""
+    if not (_PEER_EUID.search(accept) and _PEER_ASID.search(accept)):
+        found.append(("peer-identity-getters", f"{MAC_BACKEND_MM}: accept_peer must read the peer's user id "
+                      f"(xpc_connection_get_euid) and audit session id (xpc_connection_get_asid) from the "
+                      f"public getters: they key the start that expects it and the wrong-session check{HINT}"))
+    helper = function_body(backend, _RUN_HELPER) or ""
+    knock_at, loop_at = _first(helper, _KNOCK), _first(helper, _LOOP)
+    if not 0 <= knock_at < loop_at:
+        found.append(("helper-knock-first", f"{MAC_BACKEND_MM}: run_mac_session_helper must send the empty "
+                      f"dictionary knock before it runs the loop: the daemon sees a peer only at its first "
+                      f"message{HINT}"))
+    return found
+
+
+def option_default(options_text: str) -> str | None:
+    """The default value of the macos_session_peer_identity build option, or None when it is not found."""
+    start = options_text.find(f"option('{PEER_OPTION}'")
+    if start < 0:
+        return None
+    end = options_text.find("\noption(", start + 1)
+    m = re.search(r"value:\s*'([^']*)'", options_text[start:end if end >= 0 else None])
+    return m.group(1) if m else None
+
+
+def adhoc_problems(options_text: str, others: dict[str, str]) -> list[tuple[str, str]]:
+    """The development peer identity never reaches a release: the option's default is empty (every
+    helper refused) and no workflow, script or packaging file in `others` ({path: raw text}) names it."""
+    found: list[tuple[str, str]] = []
+    default = option_default(options_text)
+    if default is None:
+        found.append(("adhoc-peer-off", f"{OPTIONS_FILE} does not define the option {PEER_OPTION} with a "
+                      f"value: this pin is stale{HINT}"))
+    elif default != "":
+        found.append(("adhoc-peer-off", f"{OPTIONS_FILE}: the default of {PEER_OPTION} is {default!r}; it must "
+                      f"be the empty string, which refuses every helper{HINT}"))
+    for path, text in sorted(others.items()):
+        if _ADHOC.search(splice(text)):
+            found.append(("adhoc-peer-off", f"{path} spells `adhoc`, the development-only peer identity: no "
+                          f"workflow, script or packaging file may pass it{HINT}"))
+    return found
+
+
+_ADHOC_DIRS = (".github/workflows", "scripts", "deploy/packaging")
+
+
+def load_adhoc(root: str = REPO_ROOT) -> tuple[str, dict[str, str]]:
+    """(meson.options text, {path: raw text} of every workflow, script and packaging file)."""
+    with open(os.path.join(root, OPTIONS_FILE), encoding="utf-8") as fh:
+        options_text = fh.read()
+    others: dict[str, str] = {}
+    for top in _ADHOC_DIRS:
+        for dirpath, _dirs, files in os.walk(os.path.join(root, top)):
+            for name in files:
+                full = os.path.join(dirpath, name)
+                if os.path.getsize(full) > 4_000_000:
+                    continue
+                with open(full, encoding="utf-8", errors="replace") as fh:
+                    others[os.path.relpath(full, root).replace(os.sep, "/")] = fh.read()
+    return options_text, others
+
+
+_REQ_HEAD = re.compile(r'kMacPeerRequirementHead\s*=\s*((?:"(?:[^"\\]|\\.)*"\s*)+);')
+_REQ_ASSIGN = re.compile(r'^[ \t]*REQUIREMENT="(.*)"[ \t]*$', re.MULTILINE)
+_SIGN_ID = re.compile(r"--identifier\s+(\S+)")
+_TEAM_OPTION = re.compile(r'-D' + PEER_OPTION + r'="\$\{MACOS_TEAM_ID\}"')
+_TEAM_ENV = re.compile(r"MACOS_TEAM_ID:\s*\$\{\{\s*(\S+?)\s*\}\}")  # every step that reads the Team ID
+
+
+def _cxx_literal(text: str, name: str) -> str | None:
+    """The value of `inline constexpr std::string_view <name> = "a" "b";` (adjacent literals joined)."""
+    m = re.search(name + r'\s*=\s*((?:"(?:[^"\\]|\\.)*"\s*)+);', text)
+    if not m:
+        return None
+    return "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1))).replace('\\"', '"')
+
+
+def release_problems(rules_text: str, release_text: str) -> list[tuple[str, str]]:
+    """release.yml proves the signed helper against the requirement the agent compiles in, signs it under
+    the identifier that requirement names, and builds the agent with the same Team ID secret."""
+    found: list[tuple[str, str]] = []
+    head = _cxx_literal(rules_text, "kMacPeerRequirementHead")
+    signing_id = _cxx_literal(rules_text, "kMacHelperSigningId")
+    if head is None or signing_id is None:
+        return [("release-requirement", f"{MAC_RULES_HPP} does not define kMacPeerRequirementHead and "
+                 f"kMacHelperSigningId as string literals: this pin is stale{HINT}")]
+    assign = _REQ_ASSIGN.search(release_text)
+    if not assign:
+        found.append(("release-requirement", f"{RELEASE_YML} has no REQUIREMENT=\"...\" assignment for the "
+                      f"helper's `codesign -R` check: this pin is stale{HINT}"))
+    elif assign.group(1).replace('\\"', '"') != head + '${MACOS_TEAM_ID}"':
+        found.append(("release-requirement", f"{RELEASE_YML}: the requirement it verifies is not the one "
+                      f"{MAC_RULES_HPP} compiles in (kMacPeerRequirementHead plus the Team ID): the agent "
+                      f"would refuse a helper this step passes{HINT}"))
+    if not re.search(r"codesign\s+--verify\s+-R=\"\$\{REQUIREMENT\}\"", release_text):
+        found.append(("release-requirement", f"{RELEASE_YML} never runs `codesign --verify -R` with that "
+                      f"requirement{HINT}"))
+    ids = _SIGN_ID.findall(release_text)
+    if ids != [signing_id]:
+        found.append(("release-requirement", f"{RELEASE_YML} signs with --identifier {ids!r}; the helper's one "
+                      f"identifier is {signing_id!r} (kMacHelperSigningId){HINT}"))
+    team_env = _TEAM_ENV.findall(release_text)
+    if (not _TEAM_OPTION.search(release_text) or len(team_env) < 2
+            or set(team_env) != {"secrets.MACOS_NOTARIZATION_TEAM_ID"}):
+        found.append(("release-requirement", f"{RELEASE_YML} does not pass -D{PEER_OPTION} from "
+                      f"secrets.MACOS_NOTARIZATION_TEAM_ID in both the configure and the sign step: a release "
+                      f"agent would refuse every helper{HINT}"))
+    return found
+
+
+def load_release(root: str = REPO_ROOT) -> tuple[str, str]:
+    """(session_bridge_mac_rules.hpp text, release.yml text)."""
+    with open(os.path.join(root, MAC_RULES_HPP), encoding="utf-8") as fh:
+        rules_text = fh.read()
+    with open(os.path.join(root, RELEASE_YML), encoding="utf-8") as fh:
+        return rules_text, fh.read()
 
 
 def selftest() -> int:
@@ -284,6 +529,23 @@ def selftest() -> int:
     expect("no-bounded-call" not in ids(mutated(base, f"{CORE_SRC}/passwd_lookup.cpp", lambda t: t + canonical("void b(){bounded_call(1,f);}"))),
            "no-bounded-call: a file outside session_ and win_ must not be flagged")
 
+    expect("no-bounded-call" in ids(mutated(base, f"{CORE_SRC}/mac_gui_sessions.cpp", lambda t: t + canonical("void b(){bounded_call(1,f);}"))),
+           "no-bounded-call: a direct bounded_call in a mac_ file was NOT detected")
+
+    expect("kick-only" in ids(mutated(base, core_other, lambda t: t + canonical("void k(){kick_session_helper(1,d);}"))),
+           "kick-only: kick_session_helper in another file was NOT detected")
+    expect("kick-only" in ids(mutated(base, core_other, lambda t: t + canonical('const char*k="kickstart";'))),
+           "kick-only: the launchctl verb in another file was NOT detected")
+    expect("kick-only" in ids(mutated(base, MAC_TRIGGER_CPP, lambda t: t.replace("kick_session_helper", "start_helper"))),
+           "kick-only: kick_session_helper gone from its file (stale pin) was NOT detected")
+    expect("kick-only" in ids(mutated(base, MAC_RULES_HPP, lambda t: t.replace('"kickstart"', '"kick"'))),
+           "kick-only: the verb gone from the rules header (stale pin) was NOT detected")
+    expect("kick-only" not in ids(mutated(base, core_other, lambda t: t + canonical("void k(){kick_session_helper_x(1);}"))),
+           "kick-only: a longer identifier must not count")
+    split_kick = scan_text(core_other, "void k(){kick_session_hel\\\nper(1,d);}")
+    expect(split_kick is not None and "kick-only" in ids(dict(base, **{core_other: base[core_other] + split_kick})),
+           "kick-only: kick_session_helper split by a backslash-newline was NOT detected")
+
     plugin = "agents/plugins/fixture/src/fixture.cpp"
     expect("no-pipe-pid" in ids(dict(base, **{plugin: canonical("void p(){GetNamedPipeClientProcessId(h,&pid);}")})),
            "no-pipe-pid: the pipe process-id call in a plugin was NOT detected")
@@ -301,6 +563,181 @@ def selftest() -> int:
     expect(scan_text(plugin, "int GetNamedPipeClientProce;\nint ssId;") is None,
            "splice: a plain newline must join nothing")
 
+    # ── XPC rules ──
+    expect("no-xpc-pid" in ids(mutated(base, core_other, lambda t: t + canonical("void p(){auto q=xpc_connection_get_pid(c);}"))),
+           "no-xpc-pid: xpc_connection_get_pid in agent core was NOT detected")
+    expect("no-xpc-pid" in ids(dict(base, **{plugin: canonical("void p(){audit_token_to_pid(t);}")})),
+           "no-xpc-pid: audit_token_to_pid in a plugin was NOT detected")
+    expect("no-xpc-pid" not in ids(dict(base, **{plugin: canonical("// xpc_connection_get_pid\nvoid q(){xpc_connection_get_euid(c);}")})),
+           "no-xpc-pid: a comment, or the euid getter, must not count")
+    expect("no-xpc-pid" not in ids(dict(base, **{AUDIT_PID_FILES[0]: canonical("void p(){audit_token_to_pid(t);}")})),
+           "no-xpc-pid: the frozen Endpoint Security file's audit token read must not be flagged")
+    expect("no-xpc-pid" in ids(dict(base, **{AUDIT_PID_FILES[0]: canonical("void p(){xpc_connection_get_pid(c);}")})),
+           "no-xpc-pid: xpc_connection_get_pid in the frozen file was NOT detected")
+    split_xpc_pid = scan_text(plugin, "void p(){xpc_connection_get_\\\npid(c);}")
+    expect(split_xpc_pid is not None and "no-xpc-pid" in ids(dict(base, **{plugin: split_xpc_pid})),
+           "no-xpc-pid: xpc_connection_get_pid split by a backslash-newline was NOT detected")
+
+    expect("no-xpc-sync" in ids(mutated(base, MAC_BACKEND_MM, lambda t: t + canonical("void s(){xpc_connection_send_message_with_reply_sync(c,m);}"))),
+           "no-xpc-sync: the blocking send in the backend file was NOT detected")
+    expect("no-xpc-sync" in ids(dict(base, **{plugin: canonical("void s(){xpc_connection_send_message_with_reply_sync(c,m);}")})),
+           "no-xpc-sync: the blocking send in a plugin was NOT detected")
+    expect("no-xpc-sync" in ids(mutated(base, core_other, lambda t: t + canonical("void s(){xpc_connection_send_message_with_reply(c,m,q,b);}"))),
+           "no-xpc-sync: the reply form outside the backend file was NOT detected")
+    expect("no-xpc-sync" not in ids(base), "no-xpc-sync: the real backend file's reply form must not be flagged")
+    expect("no-xpc-sync" in ids(mutated(base, MAC_BACKEND_MM, lambda t: t.replace("xpc_connection_send_message_with_reply", "xpc_connection_send_message"))),
+           "no-xpc-sync: the reply form gone from its file (stale pin) was NOT detected")
+    split_sync = scan_text(plugin, "void s(){xpc_connection_send_message_with_re\\\nply_sync(c,m);}")
+    expect(split_sync is not None and "no-xpc-sync" in ids(dict(base, **{plugin: split_sync})),
+           "no-xpc-sync: the blocking send split by a backslash-newline was NOT detected")
+
+    expect("mach-service-only" in ids(mutated(base, core_other, lambda t: t + canonical('void m(){xpc_connection_create_mach_service("n",q,0);}'))),
+           "mach-service-only: a Mach service connection in another core file was NOT detected")
+    expect("mach-service-only" in ids(dict(base, **{plugin: canonical("void m(){bootstrap_look_up(p,n,&port);}")})),
+           "mach-service-only: bootstrap_look_up in a plugin was NOT detected")
+    expect("mach-service-only" in ids(dict(base, **{plugin: canonical("void m(){xpc_connection_create(0,q);}")})),
+           "mach-service-only: xpc_connection_create in a plugin was NOT detected")
+    expect("mach-service-only" in ids(mutated(base, MAC_BACKEND_MM, lambda t: t.replace("xpc_connection_create_mach_service", "make_connection"))),
+           "mach-service-only: the call gone from its file (stale pin) was NOT detected")
+    split_create = scan_text(plugin, "void m(){xpc_connection_create_ma\\\nch_service(n,q,0);}")
+    expect(split_create is not None and "mach-service-only" in ids(dict(base, **{plugin: split_create})),
+           "mach-service-only: a Mach service connection split by a backslash-newline was NOT detected")
+
+    form_mm = f"{INTERACTION_SRC}/interaction_form_mac.mm"
+    expect("mac-block-contained" in ids(mutated(base, MAC_BACKEND_MM, lambda t: t + canonical("void b(){dispatch_async(q,^{work();});}"))),
+           "mac-block-contained: a block body without contained() in the backend file was NOT detected")
+    expect("mac-block-contained" in ids(mutated(base, MAC_BACKEND_MM, lambda t: t + canonical("void b(){h(^(xpc_object_t e){work(e);});}"))),
+           "mac-block-contained: a block with parameters and no contained() was NOT detected")
+    expect("mac-block-contained" in ids(dict(base, **{form_mm: canonical("void b(){dispatch_async(q,^{work();});}")})),
+           "mac-block-contained: a block in the interaction form file was NOT detected")
+    expect("mac-block-contained" not in ids(dict(base, **{form_mm: canonical("void b(){dispatch_async(q,^{contained([&]{work();},[&]{});});}")})),
+           "mac-block-contained: a contained block must not be flagged")
+    expect("mac-block-contained" not in ids(dict(base, **{core_other: canonical("void b(){h(^{work();});}")})),
+           "mac-block-contained: a .cpp file is outside this rule")
+    expect("mac-block-contained" not in ids(dict(base, **{f"{CORE_SRC}/other.mm": canonical("int x(int a,int b){return a^b;}")})),
+           "mac-block-contained: an xor must not count as a block")
+    expect("mac-block-contained" in ids(mutated(base, MAC_BACKEND_MM, lambda t: t.replace("contained(", "guarded("))),
+           "mac-block-contained: the backend never calling contained() (stale pin) was NOT detected")
+    split_block = scan_text(MAC_BACKEND_MM, "void b(){h(^\\\n{work();});}")
+    expect(split_block is not None and "mac-block-contained" in ids(dict(base, **{MAC_BACKEND_MM: base[MAC_BACKEND_MM] + split_block})),
+           "mac-block-contained: a block literal split by a backslash-newline was NOT detected")
+
+    # ── the macOS backend's identity order ──
+    backend_ids = lambda t: {rid for rid, _ in backend_order_problems(t)}
+    real_backend = base[MAC_BACKEND_MM]
+    expect(backend_order_problems(real_backend) == [], "the real backend must hold the identity order")
+    setter = "xpc_connection_set_peer_code_signing_requirement("
+    expect("peer-requirement-order" in backend_ids(real_backend.replace(setter, "xpc_connection_set_other(", 1)),
+           "peer-requirement-order: the setter gone from the listener (stale pin) was NOT detected")
+    expect("peer-requirement-order" in backend_ids(
+        real_backend.replace(setter, "xpc_connection_activate(listener.get());" + setter, 1)),
+        "peer-requirement-order: the listener activated before its requirement was set was NOT detected")
+    expect("peer-requirement-order" in backend_ids(real_backend.replace("bool ensure_listener(", "bool make_listener(")),
+           "peer-requirement-order: ensure_listener gone (stale pin) was NOT detected")
+    listener_ok = ("bool ensure_listener(const std::string& r){ xpc_connection_set_peer_code_signing_re\\\nquirement"
+                   "(listener.get(), r.c_str()); xpc_connection_acti\\\nvate(listener.get()); return true; }")
+    listener_late = ("bool ensure_listener(const std::string& r){ xpc_connection_acti\\\nvate(listener.get()); "
+                     "xpc_connection_set_peer_code_signing_re\\\nquirement(listener.get(), r.c_str()); return true; }")
+    split_ok, split_late = scan_text(MAC_BACKEND_MM, listener_ok), scan_text(MAC_BACKEND_MM, listener_late)
+    expect(split_ok is not None and "peer-requirement-order" not in backend_ids(split_ok),
+           "peer-requirement-order: a setter and an activate split by a backslash-newline, in order, must be read")
+    expect(split_late is not None and "peer-requirement-order" in backend_ids(split_late),
+           "peer-requirement-order: a split activate before a split setter was NOT detected")
+
+    expect("start-needs-identity" in backend_ids(real_backend.replace("peer_requirement(", "make_requirement(", 1)),
+           "start-needs-identity: peer_requirement gone from start_helper (stale pin) was NOT detected")
+    expect("start-needs-identity" in backend_ids(real_backend.replace("kMacPeerIdentityUnset", "kMacNoUserKey", 1)),
+           "start-needs-identity: the unset answer gone from start_helper was NOT detected")
+    expect("start-needs-identity" in backend_ids(real_backend.replace(
+        "const auto requirement=peer_requirement(", 'ensure_listener("");const auto requirement=peer_requirement(', 1)),
+        "start-needs-identity: a listener made before the requirement was derived was NOT detected")
+    expect("start-needs-identity" in backend_ids(real_backend.replace(
+        "const auto requirement=peer_requirement(", 'kick_session_helper(0,d);const auto requirement=peer_requirement(', 1)),
+        "start-needs-identity: launchctl run before the requirement was derived was NOT detected")
+    start_ok = ("std::expected<int,int> start_helper(const SessionTarget& t, SteadyTime u) override { "
+                "const auto r = peer_re\\\nquirement(X); if (!r) return start_error(kMacPeerIdentityUnset); "
+                "ensure_li\\\nstener(*r); kick_session_he\\\nlper(1, d); }")
+    start_late = ("std::expected<int,int> start_helper(const SessionTarget& t, SteadyTime u) override { "
+                  "ensure_li\\\nstener(*r); const auto r = peer_re\\\nquirement(X); "
+                  "if (!r) return start_error(kMacPeerIdentityUnset); kick_session_he\\\nlper(1, d); }")
+    split_start_ok, split_start_late = scan_text(MAC_BACKEND_MM, start_ok), scan_text(MAC_BACKEND_MM, start_late)
+    expect(split_start_ok is not None and "start-needs-identity" not in backend_ids(split_start_ok),
+           "start-needs-identity: split names, in order, must be read")
+    expect(split_start_late is not None and "start-needs-identity" in backend_ids(split_start_late),
+           "start-needs-identity: a split listener call before a split requirement was NOT detected")
+
+    expect("peer-identity-getters" in backend_ids(real_backend.replace("xpc_connection_get_euid(", "xpc_connection_get_other(", 1)),
+           "peer-identity-getters: the user id getter gone from accept_peer was NOT detected")
+    expect("peer-identity-getters" in backend_ids(real_backend.replace("xpc_connection_get_asid(", "xpc_connection_get_other(", 1)),
+           "peer-identity-getters: the audit session id getter gone from accept_peer was NOT detected")
+    accept_split = scan_text(MAC_BACKEND_MM, "void accept_peer(int c, int p){ auto u = xpc_connection_get_eu\\\nid(p); "
+                             "auto a = xpc_connection_get_as\\\nid(p); }")
+    expect(accept_split is not None and "peer-identity-getters" not in backend_ids(accept_split),
+           "peer-identity-getters: getters split by a backslash-newline must be read")
+    expect(accept_split is not None and "peer-identity-getters" in backend_ids(
+        accept_split.replace("xpc_connection_get_asid(", "x(")),
+        "peer-identity-getters: a missing getter beside a split one was NOT detected")
+
+    expect("helper-knock-first" in backend_ids(real_backend.replace("xpc_dictionary_create(nullptr,nullptr,0));", "nullptr);", 1)),
+           "helper-knock-first: the knock gone from the helper (stale pin) was NOT detected")
+    expect("helper-knock-first" in backend_ids(real_backend.replace(
+        "xpc_connection_send_message(link.connection->get(),", "run_session_helper(x,y);xpc_connection_send_message(link.connection->get(),", 1)),
+        "helper-knock-first: the loop run before the knock was NOT detected")
+    knock_ok = ("int run_mac_session_helper() { xpc_connection_send_message(c, xpc_dictionary_cre\\\nate(nullptr, nullptr, 0)); "
+                "auto e = run_sess\\\nion_helper(ch, t); return 0; }")
+    knock_late = ("int run_mac_session_helper() { auto e = run_sess\\\nion_helper(ch, t); "
+                  "xpc_connection_send_message(c, xpc_dictionary_cre\\\nate(nullptr, nullptr, 0)); return 0; }")
+    split_knock_ok, split_knock_late = scan_text(MAC_BACKEND_MM, knock_ok), scan_text(MAC_BACKEND_MM, knock_late)
+    expect(split_knock_ok is not None and "helper-knock-first" not in backend_ids(split_knock_ok),
+           "helper-knock-first: split names, in order, must be read")
+    expect(split_knock_late is not None and "helper-knock-first" in backend_ids(split_knock_late),
+           "helper-knock-first: a split loop call before a split knock was NOT detected")
+
+    # ── the development peer identity ──
+    options, others = load_adhoc()
+    expect(adhoc_problems(options, others) == [],
+           "the real tree must pass the adhoc gate: " + "; ".join(m for _, m in adhoc_problems(options, others)))
+    expect(option_default(options) == "", "the option default must read as the empty string")
+    adhoc_ids = lambda o, f: {rid for rid, _ in adhoc_problems(o, f)}
+    expect("adhoc-peer-off" in adhoc_ids(options.replace("value: ''", "value: 'adhoc'", 1), others),
+           "adhoc-peer-off: a non-empty default in meson.options was NOT detected")
+    expect("adhoc-peer-off" in adhoc_ids("option('other', type: 'string', value: '')", others),
+           "adhoc-peer-off: the option gone from meson.options (stale pin) was NOT detected")
+    expect("adhoc-peer-off" in adhoc_ids(options, dict(others, **{".github/workflows/x.yml": "run: meson setup b -D" + PEER_OPTION + "=adhoc"})),
+           "adhoc-peer-off: adhoc in a workflow was NOT detected")
+    expect("adhoc-peer-off" in adhoc_ids(options, dict(others, **{"scripts/x.sh": "meson setup b -D" + PEER_OPTION + "=adhoc"})),
+           "adhoc-peer-off: adhoc in a script was NOT detected")
+    expect("adhoc-peer-off" in adhoc_ids(options, dict(others, **{"deploy/packaging/macos/x.sh": "ID=adhoc"})),
+           "adhoc-peer-off: adhoc in a packaging file was NOT detected")
+    expect("adhoc-peer-off" in adhoc_ids(options, dict(others, **{"scripts/x.sh": "meson setup b -D" + PEER_OPTION + "=ad\\\nhoc"})),
+           "adhoc-peer-off: adhoc split by a backslash-newline in a script was NOT detected")
+    expect("adhoc-peer-off" not in adhoc_ids(options, dict(others, **{"scripts/x.sh": "# an ad hoc check, adhocracy"})),
+           "adhoc-peer-off: 'ad hoc' and a longer word must not count")
+
+    # ── the release requirement ──
+    rules, release = load_release()
+    expect(release_problems(rules, release) == [],
+           "the real tree must pass the release gate: " + "; ".join(m for _, m in release_problems(rules, release)))
+    rel_ids = lambda r, y: {rid for rid, _ in release_problems(r, y)}
+    expect("release-requirement" in rel_ids(rules, release.replace("subject.OU", "subject.CN", 1)),
+           "release-requirement: a changed OU clause in release.yml was NOT detected")
+    expect("release-requirement" in rel_ids(rules.replace("subject.OU", "subject.CN", 1), release),
+           "release-requirement: a changed template in the rules header was NOT detected")
+    expect("release-requirement" in rel_ids(rules, release.replace("and identifier \\\"com.yuzu.session-helper\\\"", "", 1)),
+           "release-requirement: a dropped identifier clause was NOT detected")
+    expect("release-requirement" in rel_ids(rules, release.replace('codesign --verify -R="${REQUIREMENT}"', "true", 1)),
+           "release-requirement: a release that never runs the requirement check was NOT detected")
+    expect("release-requirement" in rel_ids(rules, release.replace("--identifier com.yuzu.session-helper", "--identifier other", 1)),
+           "release-requirement: another signing identifier was NOT detected")
+    expect("release-requirement" in rel_ids(rules, release.replace('-D' + PEER_OPTION + '="${MACOS_TEAM_ID}"', "", 1)),
+           "release-requirement: the option not passed from the Team ID was NOT detected")
+    expect("release-requirement" in rel_ids(rules, release.replace("MACOS_TEAM_ID: ${{ secrets.MACOS_NOTARIZATION_TEAM_ID", "MACOS_TEAM_ID: ${{ secrets.OTHER", 1)),
+           "release-requirement: the Team ID taken from another secret was NOT detected")
+    expect("release-requirement" in rel_ids("", release),
+           "release-requirement: a rules header without the template (stale pin) was NOT detected")
+    expect("release-requirement" in rel_ids(rules, release.replace("REQUIREMENT=", "NEEDED=")),
+           "release-requirement: no REQUIREMENT assignment (stale pin) was NOT detected")
+
     print(f"selftest: {len(failures)} failure(s)")
     return 1 if failures else 0
 
@@ -308,7 +745,7 @@ def selftest() -> int:
 def main() -> int:
     if "--selftest" in sys.argv[1:]:
         return selftest()
-    found = problems(load())
+    found = problems(load()) + adhoc_problems(*load_adhoc()) + release_problems(*load_release())
     for rid, msg in found:
         print(f"FAIL [{rid}]: {msg}", file=sys.stderr)
     if found:
