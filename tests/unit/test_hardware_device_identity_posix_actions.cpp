@@ -31,14 +31,19 @@
 
 #if defined(__APPLE__)
 
+#include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
 
+#include <sys/sysctl.h>
+
 #include <cstdlib>
 #include <filesystem>
+#include <sstream>
 #include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -120,6 +125,20 @@ private:
     std::string prev_;
 };
 
+int sysctl_int(const char* name) {
+    int value = -1;
+    std::size_t len = sizeof value;
+    return ::sysctlbyname(name, &value, &len, nullptr, 0) == 0 ? value : -1;
+}
+
+std::vector<std::string> fields_of(const std::string& row) {
+    std::vector<std::string> out;
+    std::istringstream ss{row};
+    for (std::string field; std::getline(ss, field, '|');)
+        out.push_back(field);
+    return out;
+}
+
 } // namespace
 
 TEST_CASE("hardware plugin: manufacturer reads the real sysctlbyname value",
@@ -169,20 +188,62 @@ TEST_CASE("hardware plugin: processors reads real sysctlbyname CPU data",
     // "cpu|0|unknown|0|0|0" is the honest-failure row emitted when the
     // sysctlbyname reads produced nothing -- unreachable on a real host.
     CHECK(result.captured.find("cpu|0|unknown|0|0|0") == std::string::npos);
+    // One row per package: the rows add up to the host's totals.
+    int cores = 0;
+    int threads = 0;
+    std::istringstream rows{result.captured};
+    for (std::string row; std::getline(rows, row);) {
+        const auto f = fields_of(row);
+        if (f.size() != 8 || f[0] != "cpu")
+            continue;
+        cores += std::stoi(f[3]);
+        threads += std::stoi(f[4]);
+    }
+    CHECK(cores == sysctl_int("hw.physicalcpu"));
+    CHECK(threads == sysctl_int("hw.logicalcpu"));
+    CHECK(result.result_provenance.find("macos:sysctl_hw_packages:unread") == std::string::npos);
 }
 
-TEST_CASE("hardware plugin: memory reads the real hw.memsize total",
+// The one place the real system_profiler acquisition is asserted.
+TEST_CASE("hardware plugin: memory reads the real total, type and manufacturer",
           "[hardware][macos][posix_actions]") {
     auto plugin = load_plugin("hardware");
     if (!plugin) {
         WARN("hardware plugin library not found -- skipping");
         return;
     }
+    ClearedPath cleared_path;
     yuzu::agent::LocalDispatcher dispatcher;
     auto result = dispatcher.run(plugin->descriptor, "memory");
     CHECK(result.rc == 0);
-    CHECK(result.captured.find("dimm|") != std::string::npos);
-    CHECK(result.captured.find("dimm|total|unknown|unknown|0") == std::string::npos);
+    std::string row = result.captured;
+    while (!row.empty() && (row.back() == '\n' || row.back() == '\r'))
+        row.pop_back();
+    const auto f = fields_of(row);
+    REQUIRE(f.size() == 8);
+    CHECK(f[0] == "dimm");
+    CHECK(f[1] == "total");
+    CHECK(f[2] != "unknown");
+    CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+    const std::string& token = result.result_provenance;
+    CHECK_FALSE(yuzu::agent::carries_bounded_cause(token));
+
+    // A loaded host may miss the deadline: the one run failure tolerated here.
+    if (token.ends_with(":timed_out")) {
+        WARN("system_profiler did not answer in time (" << token << ")");
+        return;
+    }
+    if (sysctl_int("hw.optional.arm64") == 1 && sysctl_int("kern.hv_vmm_present") == 0) {
+        CHECK(token == "macos:per_dimm_api:absent");
+        CHECK(f[3] != "unknown");
+        CHECK(f[5] != "-");
+    } else {
+        // Intel or a virtual machine: the aggregate fields may not be there. Every other
+        // token (spawn_error, exit_<n>, terminated, output_truncated, json_unparseable,
+        // hw_memsize unread) is a broken leg.
+        CHECK((token == "macos:per_dimm_api:absent" ||
+               token == "macos:system_profiler_memory:aggregate_fields_absent"));
+    }
 }
 
 TEST_CASE("hardware plugin: system reads real IOKit serial + UUID",

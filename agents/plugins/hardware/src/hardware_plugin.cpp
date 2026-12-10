@@ -12,9 +12,9 @@
  *                    (Windows + Linux; one unsupported status row on macOS).
  *   "system"       — Serial number + system UUID (CMDB correlation key).
  *   "chassis", "baseboard", "swap", "machine_id" — the hardware-estate actions. Windows reads
- *                    them (hardware_estate_win.cpp); Linux and macOS still answer one
- *                    `status|<action>|unsupported|<os>:planned` row until their legs land (the
- *                    dispatch line in dispatch()).
+ *                    them (hardware_estate_win.cpp). macOS reads `swap` and answers the other
+ *                    three `unsupported`, naming the absent source (hardware_macos_estate.hpp).
+ *                    Linux is planned: one `status|<action>|unsupported|linux:planned` row.
  *
  * Output is pipe-delimited, one field per line via write_output():
  *   key|value   (for scalar actions)
@@ -68,8 +68,11 @@
 #include <yuzu/agent/scoped_ioobject.hpp>
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess (Wave 3, ADR-3002)
 
+#include <subprocess_degradation.hpp> // shared run-failure cause (agents/shared)
+
 #include "hardware_disks_macos.hpp"
 #include "hardware_macos_bios.hpp"
+#include "hardware_macos_estate.hpp"
 #endif
 
 #ifdef _WIN32
@@ -155,6 +158,50 @@ std::string io_registry_cf_string(io_object_t entry, CFStringRef key) {
     if (!CFStringGetCString(str, buf.data(), max_size, kCFStringEncodingUTF8))
         return {};
     return std::string(buf.c_str());
+}
+
+/// `processors` / `memory`: their rows carry no status row, so a degraded read is declared through
+/// the typed status, before the rows. A clean read declares nothing.
+int emit_rows_with_status(yuzu::CommandContext& ctx, std::string_view action,
+                          const yuzu::hardware::estate::Report& r) {
+    namespace estate = yuzu::hardware::estate;
+    if (r.outcome != estate::Outcome::ok) {
+        const auto code = estate::result_code_for(r.outcome);
+        ctx.set_result_status(code.status, code.completeness, r.token);
+        if (r.token != estate::kMacosPerDimmAbsent) // every Mac's clean `memory` read
+            spdlog::warn("hardware: {} degraded read ({})", action, r.token);
+    }
+    for (const auto& row : r.rows)
+        ctx.write_output(row);
+    return 0;
+}
+
+constexpr std::chrono::seconds kSpMemoryDeadline{20};
+
+yuzu::hardware::estate::Report build_macos(yuzu::hardware::estate::Kind kind) {
+    namespace estate = yuzu::hardware::estate;
+    if (kind != estate::Kind::swap)
+        return estate::absent_report(kind);
+    std::optional<estate::SwapUsage> usage;
+    if (const auto x = sysctl_value<xsw_usage>("vm.swapusage"))
+        usage = estate::SwapUsage{x->xsu_total, x->xsu_used};
+    return estate::swap_report_macos(usage, sysctl_string("vm.swapfileprefix"));
+}
+
+/// chassis / baseboard / swap / machine_id. Same catch shape as run_windows.
+int run_macos(yuzu::CommandContext& ctx, yuzu::hardware::estate::Kind kind) noexcept {
+    namespace estate = yuzu::hardware::estate;
+    try {
+        return estate::emit_report(ctx, estate::kind_name(kind), build_macos(kind));
+    } catch (...) {
+        try {
+            return estate::emit_report(
+                ctx, estate::kind_name(kind),
+                estate::Report::failure(estate::Outcome::constrained, "macos:internal_error"));
+        } catch (...) {
+            return 1;
+        }
+    }
 }
 #endif
 
@@ -467,17 +514,17 @@ int do_processors(yuzu::CommandContext& ctx) {
 
 #elif defined(__APPLE__)
     auto brand = sysctl_string("machdep.cpu.brand_string");
-    auto cores = sysctl_value<int32_t>("hw.physicalcpu").value_or(0);
-    auto threads = sysctl_value<int32_t>("hw.logicalcpu").value_or(0);
+    const auto packages = sysctl_value<int32_t>("hw.packages");
+    const auto cores = sysctl_value<int32_t>("hw.physicalcpu");
+    const auto threads = sysctl_value<int32_t>("hw.logicalcpu");
     // hw.cpufrequency is absent on Apple Silicon (sysctlbyname fails ==
     // ENOENT), same as the prior `sysctl -n` invocation printing nothing --
     // mhz stays 0.0 in that case, matching the pre-Wave-3 fallback exactly.
     auto freq = sysctl_value<uint64_t>("hw.cpufrequency");
     double mhz = freq ? static_cast<double>(*freq) / 1e6 : 0.0;
-    // machdep.cpu.brand_string is firmware text: format_cpu_row_sampled escapes a pipe (#7040).
-    ctx.write_output(yuzu::hardware::estate::format_cpu_row_sampled(
-        0, brand.empty() ? std::string_view{"unknown"} : std::string_view{brand}, cores, threads,
-        mhz));
+    return emit_rows_with_status(
+        ctx, "processors",
+        yuzu::hardware::estate::cpu_report_macos(brand, packages, cores, threads, mhz));
 
 #elif defined(_WIN32)
     int idx = 0;
@@ -573,12 +620,20 @@ int do_memory(yuzu::CommandContext& ctx) {
     }
 
 #elif defined(__APPLE__)
-    auto mem = sysctl_value<uint64_t>("hw.memsize");
-    if (mem) {
-        ctx.write_output(std::format("dimm|total|{}|unknown|0|-|-|-", *mem / (1024 * 1024)));
-    } else {
-        ctx.write_output("dimm|total|unknown|unknown|0|-|-|-");
-    }
+    const auto mem = sysctl_value<uint64_t>("hw.memsize");
+    // hardware/do_memory#2 — read-only, no operator input; rung 2 (no public memory-type API on
+    // macOS) via the bounded runner (docs/agent-spawn-sink-manifest.md).
+    const auto res = yuzu::agent::run_bounded_subprocess(
+        {"/usr/sbin/system_profiler", "SPMemoryDataType", "-json"},
+        yuzu::agent::SubprocessOptions{.deadline = kSpMemoryDeadline});
+    using yuzu::agent::TerminationReason;
+    const auto why = res.termination_reason;
+    const auto cause = yuzu::shared::subprocess_failure_cause(
+        why == TerminationReason::spawn_error,
+        why == TerminationReason::deadline || why == TerminationReason::cancelled,
+        why == TerminationReason::exited, res.exit_code, res.output_truncated);
+    return emit_rows_with_status(ctx, "memory",
+                                 yuzu::hardware::estate::memory_report_macos(mem, cause, res.output));
 
 #elif defined(_WIN32)
     bool found = false;
@@ -899,12 +954,13 @@ int do_drivers_inventory(yuzu::CommandContext& ctx) {
 // still shell out (no public API answers either question) but now via the
 // bounded runner (rung 2) instead of raw popen (rung 3). "drivers" remains
 // unsupported on macOS (no public per-driver/kext enumeration API). "memory"
-// stays CONSTRAINED on Linux/macOS: both return a value, but only the
-// aggregate total, not full per-DIMM detail, without additional privilege /
-// API surface. The four hardware-estate actions (chassis/baseboard/swap/
-// machine_id) are read on Windows (rung 1, hardware_estate_win.cpp) and still
-// PLANNED on Linux and macOS (rung 1): there a dispatch answers one
-// unsupported status row, `<os>:planned`, and reads nothing.
+// stays CONSTRAINED on Linux/macOS: Linux falls back to an aggregate total without
+// privilege, and macOS has no per-DIMM source, so it reports the total with the type
+// and manufacturer from system_profiler (rung 2). The four hardware-estate actions
+// (chassis/baseboard/swap/machine_id) are read on Windows (rung 1,
+// hardware_estate_win.cpp); macOS reads swap (rung 1) and declares the other three
+// UNSUPPORTED, naming the absent source; Linux is PLANNED (rung 1): there a dispatch
+// answers one unsupported status row, `linux:planned`, and reads nothing.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "manufacturer",
@@ -940,7 +996,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .action      = */ "processors",
         /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "/proc/cpuinfo", nullptr},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "sysctlbyname(machdep.cpu.*, hw.*cpu*)", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctlbyname(machdep.cpu.*, hw.*cpu*, hw.packages)", nullptr},
         /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_Processor", nullptr},
     },
     {
@@ -950,8 +1006,11 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "falls back to the aggregate MemTotal from /proc/meminfo (no per-DIMM detail) when "
          "dmidecode is unavailable or unprivileged"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 1, "sysctlbyname(hw.memsize)",
-         "aggregate total only, no per-DIMM breakdown (macOS has no public per-DIMM API)"},
+        {YUZU_SUPPORT_CONSTRAINED, 2,
+         "sysctlbyname(hw.memsize) + run_bounded_subprocess(system_profiler SPMemoryDataType "
+         "-json)",
+         "one aggregate row: total, memory type and manufacturer; no per-DIMM breakdown (macOS "
+         "has no public per-DIMM API)"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_PhysicalMemory", nullptr},
     },
@@ -1010,9 +1069,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "/sys/class/dmi/id/chassis_{type,serial,asset_tag} + SMBIOS type 3",
          "not read yet: one unsupported status row, linux:planned"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_PLANNED, 1,
-         "no public source on Apple hardware; a later change declares it unsupported",
-         "not read yet: one unsupported status row, macos:planned"},
+        {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr,
+         "no public SMBIOS API on macOS: one unsupported status row, "
+         "macos:public_smbios_api:absent"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "GetSystemFirmwareTable('RSMB') SMBIOS type 3 via the shared SMBIOS walker", nullptr},
@@ -1024,9 +1083,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "/sys/class/dmi/id/board_{vendor,name,serial} + SMBIOS type 2",
          "not read yet: one unsupported status row, linux:planned"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_PLANNED, 1,
-         "no public source on Apple hardware; a later change declares it unsupported",
-         "not read yet: one unsupported status row, macos:planned"},
+        {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr,
+         "no public SMBIOS API on macOS: one unsupported status row, "
+         "macos:public_smbios_api:absent"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "GetSystemFirmwareTable('RSMB') SMBIOS type 2 via the shared SMBIOS walker", nullptr},
@@ -1037,8 +1096,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_PLANNED, 1, "/proc/swaps",
          "not read yet: one unsupported status row, linux:planned"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_PLANNED, 1, "sysctlbyname(vm.swapusage)",
-         "not read yet: one unsupported status row, macos:planned"},
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctlbyname(vm.swapusage)", nullptr},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_PageFileUsage + Win32_PageFileSetting", nullptr},
     },
@@ -1048,10 +1106,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_PLANNED, 1, "keyed hash of /etc/machine-id",
          "not read yet: one unsupported status row, linux:planned"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_PLANNED, 1,
-         "no public source beyond the hardware UUID `system` already reports; a later "
-         "change declares it unsupported",
-         "not read yet: one unsupported status row, macos:planned"},
+        {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr,
+         "no OS machine identifier beyond the hardware UUID `system` already reports: one "
+         "unsupported status row, macos:os_machine_id:absent"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "HMAC-SHA256 (fixed public label) of the registry MachineGuid", nullptr},
@@ -1117,8 +1174,10 @@ private:
         if (action == "system")
             return do_system(ctx);
         if (auto k = yuzu::hardware::estate::parse_kind(action)) {
-#ifdef _WIN32
+#if defined(_WIN32)
             return yuzu::hardware::estate::run_windows(ctx, *k);
+#elif defined(__APPLE__)
+            return run_macos(ctx, *k);
 #else
             return yuzu::shared::report_planned(ctx, yuzu::hardware::estate::kind_name(*k));
 #endif
