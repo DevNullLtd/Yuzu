@@ -8175,7 +8175,7 @@ groups:
   # severity=warning: both inputs are agent-self-reported inside the heartbeat trust boundary.
   # The threshold, window and hold are not derived from fleet data.
   #
-  # YuzuSparkRegistryVerifyLaneSaturated (#7658, cases RV1 to RV15) is a different shape: it reads
+  # YuzuSparkRegistryVerifyLaneSaturated (#7658, cases RV1 to RV16) is a different shape: it reads
   # ONE MAX gauge, yuzu_fleet_spark_registry_verify_workers_active_max (the largest verification
   # lane occupancy any one Windows agent reported), and fires when that fleet maximum stays at the
   # lane cap (4) for 15 minutes. It is the ONLY rule over a Registry verification gauge; no rule
@@ -8280,7 +8280,7 @@ groups:
             minute hold, and a server restart can resolve the alert or reset the hold. One agent can
             raise this alert. It is a sample rule: it is a control only once the rule file is loaded
             and routed.
-          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md"
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#spark-registry-verification-fleet-gauges-7658"
 
   # ── yuzu-guardian-journal - DISABLED, and not only because the journal is inert ──
   #

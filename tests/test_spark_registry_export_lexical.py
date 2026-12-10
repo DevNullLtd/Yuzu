@@ -33,6 +33,11 @@ a later closed set that adds its own functions to the same headers cannot trip i
        row's own ceiling) and publishes through `publish_spark_count_max_set`, whose body clears
        `_reporting` first and sets it LAST, with the MAX set between the counts and `_rejected`;
        server.cpp describes both tables and both meta gauges with their own HELP.
+  R8   docs/user-manual/metrics.md carries a table row for every tag of the closed set and for every
+       gauge (seven count gauges, the lane MAX gauge, both meta gauges), and the heading the lane
+       alert's `runbook_url` anchors to ("### Spark Registry verification fleet gauges (#7658)"
+       exists and is that anchor). A removed or renamed row, a renamed heading and a runbook_url
+       that no longer names the heading's anchor are each a problem.
   R9   The alert allowlist. No rule (alert or record) in docs/prometheus/yuzu-alerts.yml or
        deploy/grafana/yuzu-alerts.yml reads a Registry export gauge (`yuzu_fleet_agents_spark_registry_`
        counts and meta gauges, `yuzu_fleet_spark_registry_` MAX gauges) except the ONE allowlisted
@@ -50,8 +55,7 @@ a later closed set that adds its own functions to the same headers cannot trip i
   R14  Frozen value domains: the lane row is (16, 2) in the table; the agent sends the lane as a
        plain decimal (not saturated), the six counts saturated, and the witness as "1" or "0".
 
-Not here, on purpose: R6 (the chain gauge mirror) and the chain set arrive with their own commits;
-R8 (metrics.md rows) lands with the docs commit.
+Not here, on purpose: R6 (the chain gauge mirror) and the chain set arrive with their own commits.
 
 Stated limits: text matching only. A rename defeats a check until the check is updated. It proves
 no compile and no behaviour on Windows, and shows the SHAPE of each fill, not that any counter
@@ -78,6 +82,7 @@ HELPER_HPP = ROOT / "server" / "core" / "src" / "spark_count_set_fleet_tags.hpp"
 REGISTRY_CPP = ROOT / "server" / "core" / "src" / "agent_registry.cpp"
 SERVER_CPP = ROOT / "server" / "core" / "src" / "server.cpp"
 ASCII_SH = ROOT / "scripts" / "ci" / "check-metrics-help-ascii.sh"
+METRICS_MD = ROOT / "docs" / "user-manual" / "metrics.md"
 TABLE_REL = "server/core/src/spark_registry_verify_fleet_tags.hpp"
 
 # The closed set, in wire row order (row 0 is the presence witness, row 7 the MAX lane gauge).
@@ -135,6 +140,9 @@ ALERTS_YML = ROOT / "docs" / "prometheus" / "yuzu-alerts.yml"
 GRAFANA_ALERTS_YML = ROOT / "deploy" / "grafana" / "yuzu-alerts.yml"
 REGISTRY_EXPORT_GAUGE_RE = re.compile(r"\byuzu_fleet_(?:agents_)?spark_registry_[a-z0-9_]+")
 LANE_GAUGE = "yuzu_fleet_spark_registry_verify_workers_active_max"
+# R8. The manual section the lane alert's runbook_url anchors to (GitHub's anchor of the heading).
+MANUAL_HEADING = "### Spark Registry verification fleet gauges (#7658)"
+MANUAL_ANCHOR = "spark-registry-verification-fleet-gauges-7658"
 ALERT_ALLOWLIST = {
     "YuzuSparkRegistryVerifyLaneSaturated": (
         LANE_GAUGE,
@@ -545,8 +553,35 @@ def alert_problems(out: list) -> None:
         out.append(f"R9: the allowlist has {len(ALERT_ALLOWLIST)} entries, expected exactly 1")
 
 
+def docs_problems(out: list) -> None:
+    """R8: the manual has a row for every tag and gauge of the closed set, and the runbook heading."""
+    md = read(METRICS_MD)
+    counts, maxes = table_rows(read(TABLE_HPP))
+    gauges = [g for _, g in counts] + [g for _, g, _, _ in maxes] + list(META_GAUGES.values())
+    tags = [t for t, _ in counts] + [t for t, *_ in maxes]
+    if len(gauges) != 10 or len(tags) != 8:
+        out.append(f"R8: expected 10 gauges and 8 tags from the table, found {len(gauges)} and {len(tags)} "
+                   "(vacuity: the table rows were not found)")
+    for g in gauges:
+        if not re.search(r"^\| `" + re.escape(g) + r"\{os\}` \|", md, re.M):
+            out.append(f"R8: metrics.md has no table row for gauge {g}")
+    for t in tags:
+        if not re.search(r"^\| `" + re.escape(t) + r"` \|", md, re.M):
+            out.append(f"R8: metrics.md has no table row for tag {t}")
+    if not re.search(r"^" + re.escape(MANUAL_HEADING) + r"\s*$", md, re.M):
+        out.append(f"R8: metrics.md has no heading {MANUAL_HEADING!r} (the lane alert's runbook anchor)")
+    rules_text = read(ALERTS_YML)
+    start = rules_text.find("- alert: YuzuSparkRegistryVerifyLaneSaturated")
+    m = re.search(r'runbook_url:\s*"([^"]+)"', rules_text[start:]) if start >= 0 else None
+    url = m.group(1) if m else ""
+    if not url.endswith("/docs/user-manual/metrics.md#" + MANUAL_ANCHOR):
+        out.append(f"R8: the lane alert's runbook_url {url!r} does not end with "
+                   f"docs/user-manual/metrics.md#{MANUAL_ANCHOR}")
+
+
 def problems() -> list:
     out = []
+    docs_problems(out)
     alert_problems(out)
     agent_stats_problems(out)
     heartbeat_problems(out)
@@ -1046,6 +1081,49 @@ class SparkRegistryExportLexical(unittest.TestCase):
 
     def test_mutation_non_ascii_in_the_helper(self):
         self._expect({HELPER_HPP: lambda s: s + "\n// café\n"}, "R12", "non-ASCII")
+
+    # ---- R8: the manual ----
+    def test_manual_rows_found_what_they_pin(self):
+        md = read(METRICS_MD)
+        self.assertEqual(len(re.findall(r"^\| `yuzu_fleet_(?:agents_)?spark_registry_[a-z_]+\{os\}` \|", md, re.M)), 10)
+        self.assertEqual(len(re.findall(r"^\| `yuzu\.spark_registry_[a-z_]+` \|", md, re.M)), 8)
+
+    def test_mutation_a_count_gauge_row_is_removed_from_the_manual(self):
+        self._expect(self._mutate("| `yuzu_fleet_agents_spark_registry_verify_lost{os}` |", "| `gone{os}` |",
+                                  path=METRICS_MD), "R8", "verify_lost")
+
+    def test_mutation_the_max_gauge_row_is_removed_from_the_manual(self):
+        self._expect(self._mutate("| `" + LANE_GAUGE + "{os}` |", "| `gone{os}` |", path=METRICS_MD),
+                     "R8", LANE_GAUGE)
+
+    def test_mutation_a_meta_gauge_row_is_removed_from_the_manual(self):
+        self._expect(self._mutate("| `yuzu_fleet_agents_spark_registry_verify_tag_rejected{os}` |",
+                                  "| `gone{os}` |", path=METRICS_MD), "R8", "verify_tag_rejected")
+
+    def test_mutation_a_gauge_is_renamed_in_the_manual_only(self):
+        self._expect(self._mutate("| `yuzu_fleet_agents_spark_registry_commit_name_missing{os}` |",
+                                  "| `yuzu_fleet_agents_spark_registry_commit_name_absent{os}` |",
+                                  path=METRICS_MD), "R8", "commit_name_missing")
+
+    def test_mutation_a_tag_row_is_removed_from_the_manual(self):
+        self._expect(self._mutate("| `yuzu.spark_registry_verify_strike_faults` |", "| `gone` |",
+                                  path=METRICS_MD), "R8", "yuzu.spark_registry_verify_strike_faults")
+
+    def test_mutation_the_lane_tag_row_is_removed_from_the_manual(self):
+        self._expect(self._mutate("| `yuzu.spark_registry_verify_workers_active` |", "| `gone` |",
+                                  path=METRICS_MD), "R8", "yuzu.spark_registry_verify_workers_active")
+
+    def test_mutation_the_manual_heading_is_renamed(self):
+        self._expect(self._mutate(MANUAL_HEADING, MANUAL_HEADING.replace("Registry", "Registries"),
+                                  path=METRICS_MD), "R8", "heading")
+
+    def test_mutation_the_runbook_url_names_another_anchor(self):
+        self._expect(self._mutate("metrics.md#" + MANUAL_ANCHOR, "metrics.md#spark-registry-verification",
+                                  path=ALERTS_YML), "R8", "runbook_url")
+
+    def test_mutation_the_runbook_url_loses_its_anchor(self):
+        self._expect(self._mutate("metrics.md#" + MANUAL_ANCHOR, "metrics.md", path=ALERTS_YML),
+                     "R8", "runbook_url")
 
     # ---- R9: the alert allowlist ----
     def _alert_rule_span(self, text, name):
