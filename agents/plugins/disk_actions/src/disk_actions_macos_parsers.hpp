@@ -14,9 +14,11 @@
  *
  * TOPOLOGY COVERAGE. A container is reported only when every one of its stores is a partition of
  * a listed disk (this drops disk-image, simulator and external containers). Every listed
- * partition whose type starts with `Apple_APFS` must then be a store of a reported container, or
- * the section is constrained (`macos:topology:apfs_store_uncovered`): one visible container
- * cannot hide a missing one.
+ * partition whose type starts with `Apple_APFS` must then be a store of a reported container, and
+ * no unreported container may have a whole listed disk as a store, or the section is constrained
+ * (`macos:topology:apfs_store_uncovered`): one visible container cannot hide a missing one. A disk
+ * list with no partition at all gives nothing to judge coverage against and is constrained too
+ * (`macos:topology:no_partitions`).
  */
 #pragma once
 
@@ -138,9 +140,14 @@ build_topology_report(const std::vector<ApfsContainer>& containers,
     }
 
     std::set<std::string_view> listed;
-    for (const auto& disk : disks)
+    std::set<std::string_view> whole_disks;
+    for (const auto& disk : disks) {
+        whole_disks.insert(disk.id);
         for (const auto& p : disk.partitions)
             listed.insert(p.id);
+    }
+    if (listed.empty())
+        acc.add_failure("macos:topology:no_partitions");
 
     std::set<std::string_view> covered;
     std::vector<std::pair<std::uint64_t, std::string>> rows;
@@ -149,8 +156,14 @@ build_topology_report(const std::vector<ApfsContainer>& containers,
         const bool internal = !c.stores.empty() && std::ranges::all_of(c.stores, [&](const auto& s) {
             return listed.contains(s) && impl::parse_slice_id(s).has_value();
         });
-        if (!ref || !internal)
-            continue; // an internal APFS partition it held is reported as uncovered below
+        if (!ref || !internal) {
+            // An internal APFS partition it held is reported as uncovered below. A whole listed
+            // disk as a store has no partition to be found by and no row shape, so say it here.
+            if (std::ranges::any_of(c.stores,
+                                    [&](const auto& s) { return whole_disks.contains(s); }))
+                acc.add_failure("macos:topology:apfs_store_uncovered");
+            continue;
+        }
 
         std::vector<std::string> stores = c.stores;
         std::ranges::sort(stores, {}, [](const std::string& s) {

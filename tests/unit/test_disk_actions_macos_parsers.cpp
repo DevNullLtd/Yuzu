@@ -212,6 +212,30 @@ TEST_CASE("macos topology: a container half off the listed disks leaves its stor
     CHECK(r.data_rows.empty());
 }
 
+TEST_CASE("macos topology: a container on a whole listed disk is uncovered",
+          "[disk_actions][macos_parsers]") {
+    auto disks = boot_disk();
+    disks.push_back({"disk4", {}}); // an APFS container written straight to the disk
+    auto containers = boot_containers();
+    containers.push_back({"disk5", "WHOLE", {"disk4"}});
+    const auto r = build_topology_report(containers, disks, "");
+    CHECK(r.level == partitions::Level::Constrained);
+    CHECK(r.reason == kUncovered);
+    CHECK(r.data_rows.size() == 3); // the boot containers, and no row for disk5
+}
+
+TEST_CASE("macos topology: a disk list with no partition is constrained",
+          "[disk_actions][macos_parsers]") {
+    for (const auto& containers :
+         {std::vector<ApfsContainer>{}, std::vector<ApfsContainer>{boot_containers()[1]}}) {
+        CAPTURE(containers.size());
+        const auto r = build_topology_report(containers, {}, "");
+        CHECK(r.level == partitions::Level::Constrained);
+        CHECK(r.reason == "macos:topology:no_partitions");
+        CHECK(r.data_rows.empty());
+    }
+}
+
 TEST_CASE("macos topology: RAID and CoreStorage partitions are declared unread",
           "[disk_actions][macos_parsers]") {
     for (const char* content : {"Apple_RAID", "Apple_RAID_Offline", "Apple_CoreStorage"}) {
