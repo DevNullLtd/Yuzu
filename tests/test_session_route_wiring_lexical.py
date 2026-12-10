@@ -48,6 +48,13 @@ collapsed, so wrapping and comment text can neither satisfy nor break a check):
     text of session_bridge_mac_rules.hpp with the Team ID filled), signs it under the identifier
     the requirement names, and passes the option from the notarization Team ID secret.
 
+  * the Linux backend (ADR-3003, Linux Update): the per-start socket's `rendezvous_accept` is spelled
+    only in session_bridge_linux.{hpp,cpp}; SO_PEERCRED and SO_PEERPIDFD appear under agents/core/src
+    only in session_bridge_linux.cpp; start_helper asks the kernel gate (peer_pidfd_supported) before it
+    calls rendezvous_accept; the socket is bound, made mode 0666, put to listen and only then renamed
+    to its published name; probe_peer reads the peer's credential, then its pidfd, then its cgroup, and
+    polls the pidfd after the read, so the pid it read was not reused;
+
 A backslash at the end of a line joins it to the next (translation phase 2), so line splices are
 undone before anything is matched: a name split across two lines is one name.
 
@@ -77,6 +84,8 @@ MAC_TRIGGER_CPP = f"{CORE_SRC}/mac_session_trigger.cpp"
 MAC_TRIGGER_HPP = f"{CORE_SRC}/mac_session_trigger.hpp"
 MAC_BACKEND_MM = f"{CORE_SRC}/session_bridge_mac.mm"
 MAC_RULES_HPP = f"{CORE_SRC}/session_bridge_mac_rules.hpp"
+LINUX_BACKEND_CPP = f"{CORE_SRC}/session_bridge_linux.cpp"
+LINUX_BACKEND_HPP = f"{CORE_SRC}/session_bridge_linux.hpp"
 PIPE_PID = "GetNamedPipeClientProcessId"
 INTERACTION_SRC = "agents/plugins/interaction/src"
 OPTIONS_FILE = "meson.options"
@@ -88,7 +97,8 @@ AUDIT_PID_FILES = ("agents/plugins/echo/src/echo_proc_es.cpp", "agents/plugins/e
 # Names a file anywhere under agents/ may not spell outside their sanctioned file: a file that spells
 # one is read by the gate whatever its directory.
 _AGENT_WIDE = (PIPE_PID, "xpc_connection_get_pid", "audit_token_to_pid",
-               "xpc_connection_send_message_with_reply", "xpc_connection_create", "bootstrap_look_up")
+               "xpc_connection_send_message_with_reply", "xpc_connection_create", "bootstrap_look_up",
+               "rendezvous_accept")
 HINT = (" (this gate pins the user-session bridge's single route and bounded OS calls; if the code "
         "was legitimately restructured, update tests/test_session_route_wiring_lexical.py and "
         "docs/user-session-bridge.md)")
@@ -134,6 +144,21 @@ _KNOCK = re.compile(_NOT_ID + r"xpc_connection_send_message\([^;]*xpc_dictionary
 _LOOP = re.compile(_NOT_ID + r"run_session_helper\(")
 _PEER_EUID = re.compile(_NOT_ID + r"xpc_connection_get_euid\(")
 _PEER_ASID = re.compile(_NOT_ID + r"xpc_connection_get_asid\(")
+# The Linux backend's ordering rules, over the canonical text of session_bridge_linux.cpp.
+_LINUX_RENDEZVOUS = re.compile(_NOT_ID + r"rendezvous_accept(?![A-Za-z0-9_])")
+_PEER_CRED = re.compile(_NOT_ID + r"SO_PEERCRED(?![A-Za-z0-9_])")
+_PEER_PIDFD = re.compile(_NOT_ID + r"SO_PEERPIDFD(?![A-Za-z0-9_])")
+_LINUX_START = re.compile(_NOT_ID + r"start_helper\(const SessionTarget&")
+_PIDFD_GATE = re.compile(_NOT_ID + r"peer_pidfd_supported\(")
+_ACCEPT_CALL = re.compile(_NOT_ID + r"rendezvous_accept\(")
+_PUBLISH = re.compile(_NOT_ID + r"std::string publish\(")
+_SOCK_BIND = re.compile(_NOT_ID + r"::bind\(")
+_SOCK_CHMOD = re.compile(_NOT_ID + r"::chmod\(")
+_SOCK_LISTEN = re.compile(_NOT_ID + r"::listen\(")
+_SOCK_RENAME = re.compile(_NOT_ID + r"::rename\(")
+_PROBE_PEER = re.compile(_NOT_ID + r"PeerFacts probe_peer\(")
+_CGROUP_READ = re.compile(_NOT_ID + r"read_cgroup_of\(")
+_PIDFD_POLL = re.compile(_NOT_ID + r"::poll\(")
 _SHUTDOWN_LOOP = r"for\(auto&handle:plugins_\)\{if\(handle\.descriptor\(\)->shutdown\)"
 # `(?:(?!X).)*?`: any text up to, but never across, X.
 _NOT_LOOP = r"(?:(?!for\(auto&handle:plugins_\)).)*?"
@@ -254,9 +279,9 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
             found.append(("lookup-only", f"{path} spells LookupAccountName; only win_account_sid.cpp "
                           f"and process_enum.cpp may{HINT}"))
         base = path.rsplit("/", 1)[-1]
-        if base.startswith(("session_", "win_", "mac_")) and _BOUNDED_CALL.search(text):
+        if base.startswith(("session_", "win_", "mac_", "linux_")) and _BOUNDED_CALL.search(text):
             found.append(("no-bounded-call", f"{path} calls bounded_call directly; the session, "
-                          f"win_ and mac_ files use the shared bounded driver (ADR-3008){HINT}"))
+                          f"win_, mac_ and linux_ files use the shared bounded driver (ADR-3008){HINT}"))
         if _KICK.search(text) and path not in (MAC_TRIGGER_CPP, MAC_TRIGGER_HPP, MAC_BACKEND_MM):
             found.append(("kick-only", f"{path} spells kick_session_helper; only mac_session_trigger.* "
                           f"and session_bridge_mac.mm may{HINT}"))
@@ -313,6 +338,7 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     if "contained(" not in backend:
         found.append(("mac-block-contained", f"{MAC_BACKEND_MM} never calls contained(): this pin is stale{HINT}"))
     found += backend_order_problems(backend)
+    found += linux_problems(texts)
     return found
 
 
@@ -350,6 +376,54 @@ def backend_order_problems(backend: str) -> list[tuple[str, str]]:
         found.append(("helper-knock-first", f"{MAC_BACKEND_MM}: run_mac_session_helper must send the empty "
                       f"dictionary knock before it runs the loop: the daemon sees a peer only at its first "
                       f"message{HINT}"))
+    return found
+
+
+def linux_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
+    """The Linux backend's socket and peer calls stay in their one file, in their order (ADR-3003,
+    Linux Update)."""
+    found: list[tuple[str, str]] = []
+    for path, text in sorted(texts.items()):
+        if _LINUX_RENDEZVOUS.search(text) and path not in (LINUX_BACKEND_HPP, LINUX_BACKEND_CPP):
+            found.append(("linux-rendezvous-only", f"{path} spells rendezvous_accept; only "
+                          f"session_bridge_linux.hpp and session_bridge_linux.cpp may{HINT}"))
+        if path.startswith(CORE_SRC + "/") and path != LINUX_BACKEND_CPP and (
+                _PEER_CRED.search(text) or _PEER_PIDFD.search(text)):
+            found.append(("linux-peer-cred-only", f"{path} spells SO_PEERCRED or SO_PEERPIDFD; under "
+                          f"{CORE_SRC} only {LINUX_BACKEND_CPP} may: the peer is proved there, by the "
+                          f"kernel, and nowhere else{HINT}"))
+    backend = texts.get(LINUX_BACKEND_CPP, "")
+    if not _LINUX_RENDEZVOUS.search(backend):
+        found.append(("linux-rendezvous-only", f"{LINUX_BACKEND_CPP} does not spell rendezvous_accept: "
+                      f"this pin is stale{HINT}"))
+    if not (_PEER_CRED.search(backend) and _PEER_PIDFD.search(backend)):
+        found.append(("linux-peer-cred-only", f"{LINUX_BACKEND_CPP} does not spell both SO_PEERCRED and "
+                      f"SO_PEERPIDFD: this pin is stale{HINT}"))
+    return found + linux_order_problems(backend)
+
+
+def linux_order_problems(backend: str) -> list[tuple[str, str]]:
+    """The order of the Linux backend's steps. Each is read inside its own function, so a copy elsewhere
+    in the file cannot satisfy it."""
+    found: list[tuple[str, str]] = []
+    start = function_body(backend, _LINUX_START) or ""
+    gate_at, accept_at = _first(start, _PIDFD_GATE), _first(start, _ACCEPT_CALL)
+    if not 0 <= gate_at < accept_at:
+        found.append(("linux-gate-first", f"{LINUX_BACKEND_CPP}: start_helper must ask the kernel gate "
+                      f"(peer_pidfd_supported) before it calls rendezvous_accept: a kernel without "
+                      f"SO_PEERPIDFD must bind nothing{HINT}"))
+    publish = function_body(backend, _PUBLISH) or ""
+    at = [_first(publish, r) for r in (_SOCK_BIND, _SOCK_CHMOD, _SOCK_LISTEN, _SOCK_RENAME)]
+    if not 0 <= at[0] < at[1] < at[2] < at[3]:
+        found.append(("linux-socket-order", f"{LINUX_BACKEND_CPP}: the socket must be bound, made mode 0666 "
+                      f"and put to listen before it is renamed to its published name: a published name "
+                      f"that does not listen refuses a connect, and the helper then ends quietly{HINT}"))
+    probe = function_body(backend, _PROBE_PEER) or ""
+    at = [_first(probe, r) for r in (_PEER_CRED, _PEER_PIDFD, _CGROUP_READ, _PIDFD_POLL)]
+    if not 0 <= at[0] < at[1] < at[2] < at[3]:
+        found.append(("linux-peer-pidfd-order", f"{LINUX_BACKEND_CPP}: probe_peer must read the "
+                      f"credential, then the pidfd, then the peer's cgroup, and poll the pidfd after the "
+                      f"read: without that poll the pid read may have been reused{HINT}"))
     return found
 
 
@@ -692,6 +766,82 @@ def selftest() -> int:
            "helper-knock-first: split names, in order, must be read")
     expect(split_knock_late is not None and "helper-knock-first" in backend_ids(split_knock_late),
            "helper-knock-first: a split loop call before a split knock was NOT detected")
+
+    # ── the Linux backend ──
+    linux_cpp = base[LINUX_BACKEND_CPP]
+    linux_ids = lambda t: {rid for rid, _ in linux_order_problems(t)}
+    expect(linux_order_problems(linux_cpp) == [], "the real Linux backend must hold its order")
+    expect("linux-rendezvous-only" in ids(mutated(base, core_other, lambda t: t + canonical("void a(){rendezvous_accept(d,1,u,p);}"))),
+           "linux-rendezvous-only: rendezvous_accept in another core file was NOT detected")
+    expect("linux-rendezvous-only" in ids(dict(base, **{plugin: canonical("void a(){rendezvous_accept(d,1,u,p);}")})),
+           "linux-rendezvous-only: rendezvous_accept in a plugin was NOT detected")
+    expect("linux-rendezvous-only" in ids(mutated(base, LINUX_BACKEND_CPP, lambda t: t.replace("rendezvous_accept", "rendezvous_wait"))),
+           "linux-rendezvous-only: the call gone from its file (stale pin) was NOT detected")
+    expect("linux-rendezvous-only" not in ids(mutated(base, core_other, lambda t: t + canonical("void a(){rendezvous_accept_x(d);}"))),
+           "linux-rendezvous-only: a longer identifier must not count")
+    split_rdv = scan_text(plugin, "void a(){rendezvous_acc\\\nept(d,1,u,p);}")
+    expect(split_rdv is not None and "linux-rendezvous-only" in ids(dict(base, **{plugin: split_rdv})),
+           "linux-rendezvous-only: rendezvous_accept split by a backslash-newline was NOT detected")
+    expect("linux-peer-cred-only" in ids(mutated(base, core_other, lambda t: t + canonical("int a=SO_PEERCRED;"))),
+           "linux-peer-cred-only: SO_PEERCRED in another core file was NOT detected")
+    expect("linux-peer-cred-only" in ids(mutated(base, core_other, lambda t: t + canonical("int a=SO_PEERPIDFD;"))),
+           "linux-peer-cred-only: SO_PEERPIDFD in another core file was NOT detected")
+    expect("linux-peer-cred-only" in ids(mutated(base, LINUX_BACKEND_CPP, lambda t: t.replace("SO_PEERPIDFD", "SO_OTHER"))),
+           "linux-peer-cred-only: SO_PEERPIDFD gone from its file (stale pin) was NOT detected")
+    split_cred = scan_text(core_other, "int a=SO_PEER\\\nCRED;")
+    expect(split_cred is not None and "linux-peer-cred-only" in ids(dict(base, **{core_other: base[core_other] + split_cred})),
+           "linux-peer-cred-only: SO_PEERCRED split by a backslash-newline was NOT detected")
+    expect("no-bounded-call" in ids(mutated(base, f"{CORE_SRC}/linux_login_sessions.cpp", lambda t: t + canonical("void b(){bounded_call(1,f);}"))),
+           "no-bounded-call: a direct bounded_call in a linux_ file was NOT detected")
+
+    expect("linux-gate-first" in linux_ids(linux_cpp.replace("seams_.peer_pidfd_supported()", "seams_.other()", 1)),
+           "linux-gate-first: the gate gone from start_helper (stale pin) was NOT detected")
+    expect("linux-gate-first" in linux_ids(linux_cpp.replace(
+        "if(!seams_.peer_pidfd_supported())", "rendezvous_accept(seams_.dir,0,until,seams_.probe);if(!seams_.peer_pidfd_supported())", 1)),
+        "linux-gate-first: a rendezvous made before the gate was NOT detected")
+    gate_ok = ("std::expected<int,int> start_helper(const SessionTarget& t, SteadyTime u) override { "
+               "if (!seams_.peer_pidfd_sup\\\nported()) return e; auto s = rendezvous_acce\\\npt(d, 1, u, p); }")
+    gate_late = ("std::expected<int,int> start_helper(const SessionTarget& t, SteadyTime u) override { "
+                 "auto s = rendezvous_acce\\\npt(d, 1, u, p); if (!seams_.peer_pidfd_sup\\\nported()) return e; }")
+    split_gate_ok, split_gate_late = scan_text(LINUX_BACKEND_CPP, gate_ok), scan_text(LINUX_BACKEND_CPP, gate_late)
+    expect(split_gate_ok is not None and "linux-gate-first" not in linux_ids(split_gate_ok),
+           "linux-gate-first: split names, in order, must be read")
+    expect(split_gate_late is not None and "linux-gate-first" in linux_ids(split_gate_late),
+           "linux-gate-first: a split accept before a split gate was NOT detected")
+
+    expect("linux-socket-order" in linux_ids(linux_cpp.replace("::chmod(", "::chown(", 1)),
+           "linux-socket-order: the chmod gone from publish (stale pin) was NOT detected")
+    expect("linux-socket-order" in linux_ids(linux_cpp.replace("if(::listen(", "::rename(a,b);if(::listen(", 1)),
+           "linux-socket-order: a rename before the listen was NOT detected")
+    expect("linux-socket-order" in linux_ids(linux_cpp.replace("if(::chmod(", "::listen(a,1);if(::chmod(", 1)),
+           "linux-socket-order: a listen before the chmod was NOT detected")
+    sock_ok = ("std::string publish(const std::string& p) { ::bi\\\nnd(s, a, n); ::chm\\\nod(x, 0666); "
+               "::lis\\\nten(s, 8); ::ren\\\name(x, p); }")
+    sock_late = ("std::string publish(const std::string& p) { ::ren\\\name(x, p); ::bi\\\nnd(s, a, n); "
+                 "::chm\\\nod(x, 0666); ::lis\\\nten(s, 8); }")
+    split_sock_ok, split_sock_late = scan_text(LINUX_BACKEND_CPP, sock_ok), scan_text(LINUX_BACKEND_CPP, sock_late)
+    expect(split_sock_ok is not None and "linux-socket-order" not in linux_ids(split_sock_ok),
+           "linux-socket-order: split names, in order, must be read")
+    expect(split_sock_late is not None and "linux-socket-order" in linux_ids(split_sock_late),
+           "linux-socket-order: a split rename before the bind was NOT detected")
+
+    expect("linux-peer-pidfd-order" in linux_ids(linux_cpp.replace("facts.cgroup=read_cgroup_of(cred.pid);", "", 1)),
+           "linux-peer-pidfd-order: the cgroup read gone from probe_peer (stale pin) was NOT detected")
+    expect("linux-peer-pidfd-order" in linux_ids(linux_cpp.replace(
+        "facts.pidfd_ok=true;", "facts.pidfd_ok=true;::poll(nullptr,0,0);", 1)),
+        "linux-peer-pidfd-order: a pidfd poll before the cgroup read was NOT detected")
+    expect("linux-peer-pidfd-order" in linux_ids(linux_cpp.replace(
+        "facts.cred_ok=true;", "facts.cgroup=read_cgroup_of(1);facts.cred_ok=true;", 1)),
+        "linux-peer-pidfd-order: a cgroup read before the credential and the pidfd was NOT detected")
+    probe_ok = ("PeerFacts probe_peer(int fd) { getsockopt(fd, 1, SO_PEER\\\nCRED, &c, &l); getsockopt(fd, 1, SO_PEERPI\\\nDFD, &r, &l); "
+                "f.cgroup = read_cgro\\\nup_of(c.pid); ::po\\\nll(&p, 1, 0); }")
+    probe_late = ("PeerFacts probe_peer(int fd) { getsockopt(fd, 1, SO_PEER\\\nCRED, &c, &l); ::po\\\nll(&p, 1, 0); "
+                  "getsockopt(fd, 1, SO_PEERPI\\\nDFD, &r, &l); f.cgroup = read_cgro\\\nup_of(c.pid); }")
+    split_probe_ok, split_probe_late = scan_text(LINUX_BACKEND_CPP, probe_ok), scan_text(LINUX_BACKEND_CPP, probe_late)
+    expect(split_probe_ok is not None and "linux-peer-pidfd-order" not in linux_ids(split_probe_ok),
+           "linux-peer-pidfd-order: split names, in order, must be read")
+    expect(split_probe_late is not None and "linux-peer-pidfd-order" in linux_ids(split_probe_late),
+           "linux-peer-pidfd-order: a split poll before the pidfd and the read was NOT detected")
 
     # ── the development peer identity ──
     options, others = load_adhoc()

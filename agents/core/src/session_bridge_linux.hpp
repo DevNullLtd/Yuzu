@@ -1,0 +1,66 @@
+#pragma once
+
+// session_bridge_linux.hpp -- the internal seam of the Linux session backend (session_bridge_linux.cpp),
+// so the unit tests can inject the directory, the kernel gate, the peer probe and the session read. Not
+// a plugin header. Nothing here has a default argument.
+//
+// This file and session_bridge_linux.cpp are the only text under agents/ that names the socket, the
+// peer-credential and the /proc calls of the backend (the lexical gates pin it).
+
+#if defined(__linux__)
+
+#include "linux_login_sessions.hpp"
+#include "session_bridge.hpp"
+#include "session_bridge_linux_rules.hpp"
+
+#include <yuzu/agent/scoped_fd.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace yuzu::agent {
+
+/// What the kernel says of an accepted connection's peer: the credential, the pidfd, and the peer's
+/// control group read while the pidfd shows it alive.
+using PeerProbe = std::function<PeerFacts(int fd)>;
+/// Whether this kernel gives out SO_PEERPIDFD.
+using PidfdGate = std::function<bool()>;
+using SessionReader = std::function<LoginSessionsRead(std::chrono::milliseconds)>;
+
+/// The kernel gate: `getsockopt(SO_PEERPIDFD)` on a socket pair, classified by classify_pidfd_probe. A
+/// feature probe, never a version text: it answers false below Linux 6.5.
+[[nodiscard]] bool peer_pidfd_supported();
+
+/// What the kernel says of the peer of the connected socket `fd`, in the order the route gate pins:
+/// SO_PEERCRED, SO_PEERPIDFD into an owned descriptor, the peer's /proc/<pid>/cgroup, then a zero-timeout
+/// poll of the pidfd, which must still show the process alive (so the pid was not reused for the read).
+/// Every step that fails leaves its field false or empty: classify_peer refuses what is not proved.
+[[nodiscard]] PeerFacts probe_peer(int fd);
+
+/// Publish this start's socket for `uid` in `dir` and wait for the helper to dial it. The socket is bound
+/// under a staging name, made mode 0666, put to listen and then renamed onto rendezvous_path, so the
+/// published name never refuses a connect; it is removed on every outcome, before the listener closes.
+/// Each accepted peer goes to `probe`: a peer of another user is dropped and the wait goes on (at most
+/// kMaxStrayPeers of them); a peer of `uid` that is not proved to be the helper ends the start. The
+/// error is the provenance token of the refusal. `dir` must exist: it is systemd's RuntimeDirectory.
+[[nodiscard]] std::expected<ScopedFd, std::string>
+rendezvous_accept(std::string_view dir, std::uint32_t uid, std::chrono::steady_clock::time_point until,
+                  const PeerProbe& probe);
+
+/// The backend with its seams: `gate` is asked before any socket is bound, `dir` is where sockets are
+/// published, `unit_dirs` are where the helper's path unit must be installed, `probe` judges each peer
+/// and `read_sessions` lists logind's sessions.
+[[nodiscard]] std::unique_ptr<SessionBackend>
+make_linux_session_backend_for_test(PidfdGate gate, std::string dir,
+                                    std::vector<std::string> unit_dirs, PeerProbe probe,
+                                    SessionReader read_sessions);
+
+} // namespace yuzu::agent
+
+#endif // __linux__

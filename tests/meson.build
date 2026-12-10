@@ -496,6 +496,7 @@ agent_test_exe = executable(
     'unit/test_session_bridge_mac_state.cpp',  # user-session bridge, macOS: frame inbox, acknowledgement and peer waiters, contained() (every OS)
     'unit/test_session_bridge_linux_rules.cpp',  # user-session bridge, Linux: the pure rules (paths, session ids, kernel gate, cgroup and peer checks, provenance), every OS
     'unit/test_session_unix_channel.cpp',  # user-session bridge: UnixChannel over a socket pair (POSIX; an empty unit on Windows)
+    'unit/test_session_bridge_linux.cpp',  # user-session bridge, Linux: the rendezvous socket, accept and peer verdicts, the SO_PEERPIDFD probe and the backend's start order (Linux only; an empty unit elsewhere)
     'unit/test_hardware_disks_macos.cpp',
     'unit/test_hardware_disks_win.cpp',  # portable half of the Windows disks leg: tokens, row, the drive read (fake reader or a stub that did not complete), the re-check of its answers and the written answer with its typed status; runs on every host
     'unit/test_certificates_macos.cpp',  # A-1.11 (INT-2 handoff): existed unregistered on the branch;
