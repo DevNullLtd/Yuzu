@@ -2018,7 +2018,9 @@ static const ToolDef kTools[] = {
      "answer; if the audit row cannot persist the read still succeeds and audit_persisted is "
      "false (for an unknown id the error text says the audit was not persisted). Requires GLOBAL GuaranteedState:Read: a management-group-confined grant and a "
      "service-scoped API token are refused. A degraded store is an internal error with "
-     "retry_after_ms, never not-found or a partial detail; an unknown baseline_id is an "
+     "retry_after_ms, never not-found or a partial detail; the same retryable error is also "
+     "answered when the Baseline is edited or re-deployed while the detail is being read (the "
+     "check compares updated_at and deployed_at at one-second resolution); an unknown baseline_id is an "
      "invalid-params error (not found). Mirrors GET "
      "/api/v1/guaranteed-state/baselines/{baseline_id}.",
      R"({"type":"object","properties":{"baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$","minLength":12,"maxLength":12}},"required":["baseline_id"],"additionalProperties":false})",
