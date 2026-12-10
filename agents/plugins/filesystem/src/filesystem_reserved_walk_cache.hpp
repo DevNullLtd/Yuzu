@@ -30,8 +30,10 @@
 #include "filesystem_reserved_paths.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <utility>
@@ -42,8 +44,6 @@
 #include <unistd.h>
 
 #include <cerrno>
-#include <chrono>
-#include <filesystem>
 #include <system_error>
 #endif
 
@@ -66,10 +66,12 @@ struct StatResult {
     ObjId id{};
 };
 
-/// Cap shared with the inline scan in filesystem_plugin.cpp.
+/// THE cap: the inline scan in filesystem_plugin.cpp uses this constant too.
 inline constexpr std::size_t kMaxLinkScanEntries = 20000;
 /// A directory changed this recently at scan time cannot be trusted by its timestamps.
 inline constexpr std::chrono::seconds kRacyWindow{2};
+/// An index older than this is rebuilt whatever its directories' timestamps say.
+inline constexpr std::chrono::seconds kIndexMaxAge{5};
 
 /// The reserved set resolved once, plus the identity of each reserved object.
 struct ResolvedReserved {
@@ -123,11 +125,12 @@ public:
             const StatResult followed = stat_id(p);
             if (followed.kind == StatKind::Error)
                 return {};
-            out += "L:" + target.string() + ":";
-            if (followed.kind == StatKind::Present)
-                out += std::to_string(followed.id.dev) + "/" + std::to_string(followed.id.ino);
-            else
-                out += "dangling";
+            // A dangling chain cannot be fingerprinted hop by hop here, and an intermediate link
+            // retargeted to another absent name would leave this text unchanged: not cacheable.
+            if (followed.kind != StatKind::Present)
+                return {};
+            out += "L:" + target.string() + ":" + std::to_string(followed.id.dev) + "/" +
+                   std::to_string(followed.id.ino);
         } else {
             out += "O:" + std::to_string(st.st_dev) + "/" + std::to_string(st.st_ino);
         }
@@ -169,7 +172,9 @@ struct DirStamp {
 class WalkCache {
 public:
     /// `racy_window` is a parameter so a test can use a short one; production uses kRacyWindow.
-    explicit WalkCache(std::chrono::nanoseconds racy_window = kRacyWindow) : racy_(racy_window) {}
+    explicit WalkCache(std::chrono::nanoseconds racy_window = kRacyWindow,
+                       std::chrono::nanoseconds max_age = kIndexMaxAge)
+        : racy_(racy_window), max_age_(max_age) {}
 
     /// `original` is the configured reserved set (not yet resolved). `resolve` takes a copy of its
     /// entries, appends each one's resolved spelling and returns false when any cannot be resolved
@@ -200,7 +205,11 @@ public:
         e.value.resolved = original;
         ++resolves_;
         if (!resolve(e.value.resolved.files) || !resolve(e.value.resolved.dirs)) {
-            e.value.refused = true;
+            // A refusal is never cached: the next decision resolves again (a transient error must not
+            // refuse the rest of the walk), and this one refuses.
+            refused_ = ResolvedReserved{};
+            refused_.refused = true;
+            return &refused_;
         } else {
             for (const auto& f : e.value.resolved.files) {
                 const StatResult r = stat_id(std::filesystem::path{f});
@@ -223,8 +232,9 @@ public:
 
     /// The hard-link scan for `r`'s directories, reused while every directory it listed is
     /// unchanged. `list` is `bool(const std::filesystem::path& dir, std::vector<ObjId>& out,
-    /// std::vector<DirStamp>& stamps, std::size_t& entries)` and returns false for "refuse" (any
-    /// unreadable entry, any error but "no such file"); `entries` counts EVERY entry it visited, files
+    /// std::vector<DirStamp>& stamps, std::size_t& entries, bool& cacheable)` and returns false for
+    /// "refuse" (any unreadable entry, any error but "no such file"); it clears `cacheable` when it meets
+    /// a symlink (its target can change with no listed directory changing); `entries` counts EVERY entry it visited, files
     /// and directories alike, and the total over all directories above `kMaxLinkScanEntries` refuses.
     template <class Lister>
     const LinkIndex* link_index(const ResolvedReserved& r, Lister&& list) {
@@ -248,10 +258,13 @@ public:
             std::vector<ObjId> ids;
             std::vector<DirStamp> stamps;
             std::size_t entries = 0;
-            if (!list(dp, ids, stamps, entries)) {
+            bool cacheable = true;
+            if (!list(dp, ids, stamps, entries, cacheable)) {
                 ie.value.refuse = true;
                 break;
             }
+            if (!cacheable)
+                ie.listed_symlink = true;
             seen += entries;
             if (seen > kMaxLinkScanEntries) {
                 ie.value.refuse = true;
@@ -266,7 +279,8 @@ public:
         const auto cutoff = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 started.time_since_epoch()) -
                             racy_;
-        ie.cacheable = !ie.value.refuse;
+        ie.cacheable = !ie.value.refuse && !ie.listed_symlink;
+        ie.built = std::chrono::steady_clock::now();
         for (const auto& s : ie.stamps)
             if (std::chrono::nanoseconds{s.mtime_ns} >= cutoff || std::chrono::nanoseconds{s.ctime_ns} >= cutoff)
                 ie.cacheable = false;
@@ -287,10 +301,16 @@ private:
         LinkIndex value;
         std::vector<DirStamp> stamps;
         bool cacheable = false;
+        bool listed_symlink = false;
+        std::chrono::steady_clock::time_point built{};
     };
 
     [[nodiscard]] bool index_valid() const {
         if (!index_->cacheable)
+            return false;
+        // Directory timestamps are only as honest as the filesystem (NFS attribute caches, a clock
+        // stepped backwards): bound how long any index is trusted, on the monotonic clock.
+        if (std::chrono::steady_clock::now() - index_->built > max_age_)
             return false;
         for (const auto& s : index_->stamps) {
             const auto now = dir_stamp(std::filesystem::path{s.path});
@@ -301,7 +321,9 @@ private:
     }
 
     std::chrono::nanoseconds racy_;
+    std::chrono::nanoseconds max_age_;
     std::optional<Entry> entry_;
+    ResolvedReserved refused_;
     std::optional<IndexEntry> index_;
     std::size_t resolves_ = 0;
     std::size_t scans_ = 0;

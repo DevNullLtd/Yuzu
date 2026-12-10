@@ -312,7 +312,8 @@ bool refresh_reserved_list(std::vector<std::string>& v) {
 // path_is_reserved_unguarded: no skip_permission_denied, and every error other than "no such file"
 // refuses (returns false). It also records a stamp for every directory it lists.
 bool list_reserved_dir(const fs::path& dir, std::vector<yuzu::filesystem::reserved::ObjId>& ids,
-                       std::vector<yuzu::filesystem::reserved::DirStamp>& stamps, std::size_t& entries) {
+                       std::vector<yuzu::filesystem::reserved::DirStamp>& stamps, std::size_t& entries,
+                       bool& cacheable) {
     namespace rsv = yuzu::filesystem::reserved;
     if (auto st = rsv::dir_stamp(dir))
         stamps.push_back(std::move(*st));
@@ -327,6 +328,9 @@ bool list_reserved_dir(const fs::path& dir, std::vector<yuzu::filesystem::reserv
         if (++entries > rsv::kMaxLinkScanEntries)
             return false;
         std::error_code e5;
+        if (it->is_symlink(e5)) // its target can move with no listed directory changing: never cache
+            cacheable = false;
+        e5.clear();
         if (it->is_directory(e5) && !it->is_symlink(e5)) {
             if (auto st = rsv::dir_stamp(it->path()))
                 stamps.push_back(std::move(*st));
@@ -398,7 +402,7 @@ std::optional<bool> decide_cached(yuzu::filesystem::reserved::WalkCache& wc, con
         if (cand.kind == rsv::StatKind::Present && idx->contains(cand.id))
             return true;
     }
-    for (fs::path a = canon; !a.empty(); a = a.parent_path()) {
+    for (fs::path a = canon; !a.empty() && !r->dir_ids.empty(); a = a.parent_path()) {
         const rsv::StatResult ar = rsv::stat_id(a);
         if (ar.kind == rsv::StatKind::Error)
             return true;
@@ -476,7 +480,8 @@ bool path_is_reserved_unguarded(const fs::path& p, yuzu::filesystem::reserved::W
             return *cached;
     }
     // Re-canonicalise every reserved path NOW: a symlink created after the snapshot at a reserved
-    // name that did not exist then would otherwise hide the real target.
+    // name that did not exist then would otherwise hide the real target. (Inside a walk the per-walk
+    // cache above re-resolves whenever a fingerprint changes, #8731.)
     if (!refresh_reserved_list(snapshot.files) || !refresh_reserved_list(snapshot.dirs))
         return true;
     if (yuzu::filesystem::reserved::is_agent_reserved_path(snapshot, cs))
@@ -507,7 +512,7 @@ bool path_is_reserved_unguarded(const fs::path& p, yuzu::filesystem::reserved::W
     // A HARD LINK to a file inside a reserved directory has no ancestor in it: enumerate the reserved
     // dirs (bounded) and compare identity. EVERY error other than "no such file" refuses.
     if (may_be_hard_link) {
-        constexpr std::size_t kMaxScan = 20000;
+        constexpr std::size_t kMaxScan = yuzu::filesystem::reserved::kMaxLinkScanEntries; // ONE cap (#8731)
         std::size_t seen = 0;
         for (const auto& d : snapshot.dirs) {
             std::error_code e4;

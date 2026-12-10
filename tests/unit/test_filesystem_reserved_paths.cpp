@@ -1062,3 +1062,55 @@ TEST_CASE("filesystem plugin: search_dir with many multi-link files still refuse
     CHECK(sd.captured.find("multi" + std::to_string(kLinked - 1) + ".link") != std::string::npos);
     handle->descriptor()->shutdown(ctx.get());
 }
+
+// #8731, differential: the cached decision a walk uses and the full decision `read` uses must agree on
+// every candidate class, before and after the reserved tree changes. A candidate the walk REPORTS must
+// be one `read` serves; a candidate `read` refuses must never be reported by the walk.
+TEST_CASE("filesystem plugin: a walk's reserved verdict equals read's, before and after a change (#8731)",
+          "[agent][filesystem_plugin][reserved][hardlink]") {
+    auto handle = load_fs_plugin();
+    REQUIRE(handle);
+    yuzu::test::TempDir root{"yuzu_test_fs_reserved_diff_"};
+    std::error_code ec;
+    const auto data_dir = root.path / "data";
+    const auto open_dir = root.path / "open";
+    fs::create_directories(data_dir / "inner", ec);
+    fs::create_directories(open_dir, ec);
+    const auto key = data_dir / "inner" / "agent-client.key";
+    { std::ofstream(key) << "SECRET-SENTINEL"; }
+    { std::ofstream(open_dir / "plain.txt") << "p"; }
+    std::error_code hec;
+    fs::create_hard_link(key, open_dir / "alias-1.txt", hec);
+    if (hec)
+        SKIP("hard links unavailable here");
+    { std::ofstream(open_dir / "multi.txt") << "m"; }
+    fs::create_hard_link(open_dir / "multi.txt", open_dir / "multi.lnk", hec);
+
+    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
+    auto run = make_runner(*handle);
+
+    auto agree = [&](const std::vector<std::string>& names) {
+        auto sd = run("search_dir", {{"root", open_dir.string()}, {"pattern", "*"}, {"match_type", "files"},
+                                     {"max_results", "1000"}});
+        for (const auto& n : names) {
+            const bool reported = sd.captured.find(n) != std::string::npos;
+            const auto rd = run("read", {{"path", (open_dir / n).string()}});
+            const bool served = rd.rc == 0;
+            CAPTURE(n, reported, served, rd.rc);
+            CHECK(reported == served);
+            if (n.find("alias") != std::string::npos) {
+                CHECK_FALSE(reported); // a hard link to the reserved key: never reported by the walk
+                CHECK(rd.captured.find("SECRET-SENTINEL") == std::string::npos);
+            }
+        }
+    };
+    agree({"plain.txt", "multi.txt", "multi.lnk", "alias-1.txt"});
+
+    // The reserved tree changes: a second hard link to the key appears. A NEW walk (new cache) and
+    // `read` must both refuse it.
+    fs::create_hard_link(key, open_dir / "alias-2.txt", hec);
+    REQUIRE_FALSE(hec);
+    agree({"plain.txt", "multi.txt", "alias-1.txt", "alias-2.txt"});
+    handle->descriptor()->shutdown(ctx.get());
+}

@@ -123,7 +123,7 @@ TEST_CASE("walk cache: an ancestor redirected to a symlink re-resolves the reser
     CHECK(wc.resolves() == before + 1);
 }
 
-TEST_CASE("walk cache: a resolver failure is remembered as a refusal, not retried per entry (#8731)",
+TEST_CASE("walk cache: a resolver failure refuses but is never cached (#8731)",
           "[agent][filesystem_plugin][reserved][walk_cache]") {
     yuzu::test::TempDir tmp{"yuzu_test_walkcache_"};
     fs::create_directories(tmp.path);
@@ -132,12 +132,122 @@ TEST_CASE("walk cache: a resolver failure is remembered as a refusal, not retrie
     rsv::WalkCache wc;
     int calls = 0;
     auto failing = [&](std::vector<std::string>&) { ++calls; return false; };
-    for (int i = 0; i < 20; ++i) {
+    for (int i = 0; i < 5; ++i) {
         const auto* r = wc.lookup(set, failing);
         REQUIRE(r != nullptr);
         CHECK(r->refused);
     }
-    CHECK(calls == 1); // the first list failed and the second was not tried
+    CHECK(calls == 5); // each decision resolves again: a transient error must not refuse the whole walk
+    // and a later success is served, then cached.
+    const auto* ok = wc.lookup(set, identity_resolver);
+    REQUIRE(ok != nullptr);
+    CHECK_FALSE(ok->refused);
+}
+
+TEST_CASE("walk cache: a dangling symlink at a reserved name is never cached (#8731)",
+          "[agent][filesystem_plugin][reserved][walk_cache]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walkcache_"};
+    fs::create_directories(tmp.path);
+    const fs::path root = fs::weakly_canonical(tmp.path);
+    fs::create_symlink(root / "gone", root / "dangling.key"); // target absent
+    rsv::Set set;
+    set.files = {(root / "dangling.key").string()};
+    set.dirs = {(root / "data").string()};
+    rsv::WalkCache wc;
+    int calls = 0;
+    auto counting = [&](std::vector<std::string>& v) { ++calls; return identity_resolver(v); };
+    // No fingerprint can stand for a dangling chain, so the cache steps aside (nullptr: the plugin
+    // runs the full decision) on every call rather than serving a stale resolution.
+    for (int i = 0; i < 3; ++i)
+        CHECK(wc.lookup(set, counting) == nullptr);
+    CHECK(calls == 0);
+}
+
+TEST_CASE("walk cache: an unreadable ancestor of a reserved path falls back, never caches (#8731)",
+          "[agent][filesystem_plugin][reserved][walk_cache]") {
+    if (::geteuid() == 0)
+        SKIP("running as root: chmod does not hide a directory from root");
+    yuzu::test::TempDir tmp{"yuzu_test_walkcache_"};
+    fs::create_directories(tmp.path / "locked" / "inner");
+    const fs::path root = fs::weakly_canonical(tmp.path);
+    rsv::Set set;
+    set.dirs = {(root / "locked" / "inner").string()};
+    fs::permissions(root / "locked", fs::perms::none);
+    rsv::WalkCache wc;
+    const auto* r = wc.lookup(set, identity_resolver);
+    fs::permissions(root / "locked", fs::perms::owner_all); // so TempDir can clean up
+    CHECK(r == nullptr);
+}
+
+TEST_CASE("walk cache: a freshly touched reserved tree is never trusted at the default window (#8731)",
+          "[agent][filesystem_plugin][reserved][walk_cache]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walkcache_"};
+    fs::create_directories(tmp.path);
+    const fs::path data = fs::weakly_canonical(tmp.path) / "data";
+    fs::create_directories(data);
+    touch(data / "f");
+    rsv::Set set;
+    set.dirs = {data.string()};
+    rsv::WalkCache wc; // production racy window (2 s): the fixture above is "just now"
+    const auto* r = wc.lookup(set, identity_resolver);
+    REQUIRE(r != nullptr);
+    auto lister = [](const fs::path& d, std::vector<rsv::ObjId>& ids, std::vector<rsv::DirStamp>& stamps,
+                     std::size_t& entries, bool&) {
+        if (auto st = rsv::dir_stamp(d))
+            stamps.push_back(*st);
+        for (const auto& e : fs::directory_iterator(d)) {
+            ++entries;
+            ids.push_back(rsv::stat_id(e.path()).id);
+        }
+        return true;
+    };
+    for (int i = 0; i < 3; ++i)
+        REQUIRE(wc.link_index(*r, lister) != nullptr);
+    CHECK(wc.scans() == 3); // racy: rescanned every time, never served from the index
+}
+
+TEST_CASE("walk cache: an index that lists a symlink, or has aged out, is rebuilt (#8731)",
+          "[agent][filesystem_plugin][reserved][walk_cache]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walkcache_"};
+    fs::create_directories(tmp.path);
+    const fs::path data = fs::weakly_canonical(tmp.path) / "data";
+    fs::create_directories(data);
+    touch(data / "f");
+    rsv::Set set;
+    set.dirs = {data.string()};
+    settle();
+    auto make_lister = [](bool report_symlink) {
+        return [report_symlink](const fs::path& d, std::vector<rsv::ObjId>& ids,
+                                std::vector<rsv::DirStamp>& stamps, std::size_t& entries, bool& cacheable) {
+            if (auto st = rsv::dir_stamp(d))
+                stamps.push_back(*st);
+            for (const auto& e : fs::directory_iterator(d)) {
+                ++entries;
+                ids.push_back(rsv::stat_id(e.path()).id);
+            }
+            if (report_symlink)
+                cacheable = false;
+            return true;
+        };
+    };
+    {
+        rsv::WalkCache wc(std::chrono::nanoseconds{0});
+        const auto* r = wc.lookup(set, identity_resolver);
+        REQUIRE(r != nullptr);
+        auto l = make_lister(true);
+        for (int i = 0; i < 3; ++i)
+            REQUIRE(wc.link_index(*r, l) != nullptr);
+        CHECK(wc.scans() == 3); // a listed symlink: target can move with no stamp changing
+    }
+    {
+        rsv::WalkCache wc(std::chrono::nanoseconds{0}, std::chrono::nanoseconds{0}); // zero max age
+        const auto* r = wc.lookup(set, identity_resolver);
+        REQUIRE(r != nullptr);
+        auto l = make_lister(false);
+        for (int i = 0; i < 3; ++i)
+            REQUIRE(wc.link_index(*r, l) != nullptr);
+        CHECK(wc.scans() == 3); // aged out on the monotonic clock
+    }
 }
 
 TEST_CASE("walk cache: the hard-link scan runs once per walk, and again when the reserved tree changes (#8731)",
@@ -158,7 +268,7 @@ TEST_CASE("walk cache: the hard-link scan runs once per walk, and again when the
     const auto* r = wc.lookup(set, identity_resolver);
     REQUIRE(r != nullptr);
     auto lister = [](const fs::path& d, std::vector<rsv::ObjId>& ids, std::vector<rsv::DirStamp>& stamps,
-                     std::size_t& entries) {
+                     std::size_t& entries, bool&) {
         if (auto s = rsv::dir_stamp(d))
             stamps.push_back(*s);
         for (auto it = fs::recursive_directory_iterator(d); it != fs::recursive_directory_iterator(); ++it) {
@@ -201,7 +311,7 @@ TEST_CASE("walk cache: a scan over the entry cap refuses and is never reused (#8
     rsv::WalkCache wc(std::chrono::nanoseconds{0});
     const auto* r = wc.lookup(set, identity_resolver);
     REQUIRE(r != nullptr);
-    auto over = [](const fs::path&, std::vector<rsv::ObjId>&, std::vector<rsv::DirStamp>&, std::size_t& entries) {
+    auto over = [](const fs::path&, std::vector<rsv::ObjId>&, std::vector<rsv::DirStamp>&, std::size_t& entries, bool&) {
         entries = rsv::kMaxLinkScanEntries + 1;
         return true;
     };
