@@ -8174,6 +8174,34 @@ groups:
   #
   # severity=warning: both inputs are agent-self-reported inside the heartbeat trust boundary.
   # The threshold, window and hold are not derived from fleet data.
+  #
+  # YuzuSparkRegistryVerifyLaneSaturated (#7658, cases RV1 to RV15) is a different shape: it reads
+  # ONE MAX gauge, yuzu_fleet_spark_registry_verify_workers_active_max (the largest verification
+  # lane occupancy any one Windows agent reported), and fires when that fleet maximum stays at the
+  # lane cap (4) for 15 minutes. It is the ONLY rule over a Registry verification gauge; no rule
+  # reads the counts (tests/test_spark_registry_export_lexical.py, R9, enforces both).
+  #  - Gap policy, the siblings': `last_over_time((...)[5m:1m])` carries the last AGGREGATED fleet
+  #    maximum across missing evaluations for under 5 minutes (RV5, RV9a, RV9c), then `for:`
+  #    requires it at or above the cap for 15 minutes. A gap of 5 minutes or more ends the carry
+  #    and restarts the hold (RV9b). A computed value below 4 replaces the carried one at the next
+  #    1 minute step, so recovery is not held back by the window (RV13).
+  #  - NOT `max_over_time(...[5m])`: a temporal maximum keeps a peak for the whole window after the
+  #    lane drained, so a lane that touches 4 once every five minutes would read as continuously
+  #    saturated (RV15). NOT `sum`: occupancies of different agents do not add, the cap is per
+  #    agent. NOT a bare threshold with `for:`: one missing evaluation restarts the hold.
+  #  - `max by (job, os)` drops `instance`: two replicas holding the same agent keep one alert
+  #    and one hold (RV7), and the larger replica value decides (RV8).
+  #  - Costs: the 1 minute subquery step can miss a dip below the cap that is shorter than a
+  #    minute. After a server restart the gauge rebuilds as agents report back, so a lower
+  #    maximum computed first can resolve a firing alert or restart the hold (RV14, the siblings'
+  #    SM23a and SM23b limit).
+  #  - It cannot identify one stuck agent: a MAX at the cap on every sample can be one agent whose
+  #    opens are stuck or different agents taking it in turn (RV11).
+  #  - UNCALIBRATED: 4 is the code's lane cap; the 5 minute carry and the 15 minute hold copy the
+  #    siblings' scale and are not derived from fleet data. Nothing arms a Registry watch while
+  #    prefer_spark is false, so today only a forged heartbeat can fire it. The threshold and hold
+  #    MUST be re-derived from measured fleet data (#9603) before the Registry path check is
+  #    enabled at scale (R3 PR-B).
   - name: yuzu-fleet-spark-mechanism
     rules:
       - alert: YuzuSparkFileMechanismInert
@@ -8222,6 +8250,37 @@ groups:
             by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
             with only one server, can reset the 10 minute hold or resolve the alert.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
+      - alert: YuzuSparkRegistryVerifyLaneSaturated
+        expr: |
+          last_over_time((
+            max by (job, os) (yuzu_fleet_spark_registry_verify_workers_active_max{os="windows"})
+          )[5m:1m]) >= 4
+        for: 15m
+        labels:
+          severity: warning
+          mechanism: registry
+        annotations:
+          summary: "Registry verification lane at its cap on at least one {{ $labels.os }} agent in job {{ $labels.job }} (largest reported occupancy {{ $value }}, last computed)"
+          description: >-
+            Not calibrated: see the runbook before relying on this alert on a fleet where the
+            Registry path check is enabled. The threshold (the lane cap, 4) and the 15 minute hold
+            are not derived from fleet data, and R3 PR-B must re-derive them from measured fleet
+            data before the check is enabled at scale.
+            As last computed, the largest verification-lane occupancy any one {{ $labels.os }} agent
+            reported was {{ $value }} (the cap is 4) and has stayed at the cap for 15 minutes. Refusals
+            are routine on a loaded agent, so this is not a fault by itself: read the lane gauge
+            yuzu_fleet_spark_registry_verify_workers_active_max and the verification-refusal rows
+            (yuzu_fleet_agents_spark_registry_verify_admission_rejected, a count of agents since
+            their last restart, not a current rate) against the heartbeat interval, then search the
+            Windows agent logs for the Registry verification warnings. No endpoint is named: this is a
+            fleet MAXIMUM, agent-reported, so neither this expression nor any other form over it
+            identifies one stuck agent. A maximum at the cap can be one agent whose opens are stuck or
+            different agents taking the cap in turn. The 1 minute subquery step can miss a dip below
+            the cap shorter than a minute, a gap of 5 minutes or more in the gauge restarts the 15
+            minute hold, and a server restart can resolve the alert or reset the hold. One agent can
+            raise this alert. It is a sample rule: it is a control only once the rule file is loaded
+            and routed.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md"
 
   # ── yuzu-guardian-journal - DISABLED, and not only because the journal is inert ──
   #

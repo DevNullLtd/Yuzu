@@ -33,6 +33,13 @@ a later closed set that adds its own functions to the same headers cannot trip i
        row's own ceiling) and publishes through `publish_spark_count_max_set`, whose body clears
        `_reporting` first and sets it LAST, with the MAX set between the counts and `_rejected`;
        server.cpp describes both tables and both meta gauges with their own HELP.
+  R9   The alert allowlist. No rule (alert or record) in docs/prometheus/yuzu-alerts.yml or
+       deploy/grafana/yuzu-alerts.yml reads a Registry export gauge (`yuzu_fleet_agents_spark_registry_`
+       counts and meta gauges, `yuzu_fleet_spark_registry_` MAX gauges) except the ONE allowlisted
+       entry: YuzuSparkRegistryVerifyLaneSaturated, which reads only the lane MAX gauge. Comments and
+       annotations do not count as reads (the check reads each rule's `expr` only); a second rule, a
+       count gauge in the allowlisted expression, a missing allowlisted rule and any read in the
+       Grafana copy are each a problem.
   R10  Vacuity: 7 + 1 table rows and 8 constants are found.
   R11  Two contained calls after the legacy per-mechanism loop in the order File, Registry, each in
        its OWN `spark_emit_set_contained` wrapper with its own `by_type.find`; in the Registry
@@ -44,7 +51,7 @@ a later closed set that adds its own functions to the same headers cannot trip i
        plain decimal (not saturated), the six counts saturated, and the witness as "1" or "0".
 
 Not here, on purpose: R6 (the chain gauge mirror) and the chain set arrive with their own commits;
-R8 (metrics.md rows) lands with the docs commit and R9 (the alert allowlist) with the alert commit.
+R8 (metrics.md rows) lands with the docs commit.
 
 Stated limits: text matching only. A rename defeats a check until the check is updated. It proves
 no compile and no behaviour on Windows, and shows the SHAPE of each fill, not that any counter
@@ -121,6 +128,22 @@ FORBIDDEN_IN_STATS = (
     (r"\bwatches_\b", "watches_"),
 )
 STATS_MARKER = r"SparkMechanismStats\s+stats\(\)\s+const\s+override\s*\{"
+
+# R9. Both alert files, and the ONE rule allowed to read a Registry export gauge. The allowlist has
+# exactly one entry; adding another is a decision recorded here, with its reason, not a quiet edit.
+ALERTS_YML = ROOT / "docs" / "prometheus" / "yuzu-alerts.yml"
+GRAFANA_ALERTS_YML = ROOT / "deploy" / "grafana" / "yuzu-alerts.yml"
+REGISTRY_EXPORT_GAUGE_RE = re.compile(r"\byuzu_fleet_(?:agents_)?spark_registry_[a-z0-9_]+")
+LANE_GAUGE = "yuzu_fleet_spark_registry_verify_workers_active_max"
+ALERT_ALLOWLIST = {
+    "YuzuSparkRegistryVerifyLaneSaturated": (
+        LANE_GAUGE,
+        "the one continuous live reading in the set (a MAX gauge, absent-not-zero): a count latches "
+        "since each agent's last restart and never resolves, so only the lane MAX supports a "
+        "sustained-condition alert. Warning severity (agent-reported, one agent can raise it), "
+        "uncalibrated until R3 PR-B re-derives the threshold and hold from fleet data (#9603).",
+    ),
+}
 
 
 def read(p: pathlib.Path) -> str:
@@ -452,8 +475,79 @@ def server_problems(out: list) -> None:
         out.append("R12: the table header is not in check-metrics-help-ascii.sh's help_tables list")
 
 
+def alert_rules(text: str):
+    """[(name, expr)] for every `- alert:` / `- record:` entry in an alert rules file.
+
+    Comment lines are dropped first (a commented-out rule is not a rule, and the group comment
+    blocks name gauges on purpose). The expr is the `expr:` value only: annotations are text, not
+    reads. An `expr:` is a one-line scalar or a `|` / `>` block scalar."""
+    lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+    rules, i = [], 0
+    while i < len(lines):
+        m = re.match(r"^(\s*)-\s+(?:alert|record):\s*(\S+)\s*$", lines[i])
+        if not m:
+            i += 1
+            continue
+        indent, name, expr = len(m.group(1)), m.group(2), ""
+        i += 1
+        while i < len(lines):
+            ln = lines[i]
+            if re.match(r"^\s*-\s+(?:alert|record|name):", ln) or (
+                    ln.strip() and len(ln) - len(ln.lstrip()) <= indent):
+                break
+            em = re.match(r"^(\s*)expr:\s*(.*)$", ln)
+            if em:
+                rest = em.group(2).strip()
+                if rest[:1] in ("|", ">"):
+                    key_indent = len(em.group(1))
+                    body = []
+                    i += 1
+                    while i < len(lines) and (not lines[i].strip() or
+                                              len(lines[i]) - len(lines[i].lstrip()) > key_indent):
+                        body.append(lines[i].strip())
+                        i += 1
+                    expr = " ".join(b for b in body if b)
+                    continue
+                expr = rest.strip("\"'")
+            i += 1
+        rules.append((name, expr))
+    return rules
+
+
+def alert_problems(out: list) -> None:
+    """R9: the alert allowlist."""
+    docs_rules = alert_rules(read(ALERTS_YML))
+    # vacuity: the parser found the rules file's rules and the allowlisted one among them
+    if len(docs_rules) < 100:
+        out.append(f"R9: found only {len(docs_rules)} rules in {ALERTS_YML.name} (vacuity: the "
+                   "rule parser found almost nothing to check)")
+    found = {}
+    for path in (ALERTS_YML, GRAFANA_ALERTS_YML):
+        for name, expr in alert_rules(read(path)):
+            reads = sorted(set(REGISTRY_EXPORT_GAUGE_RE.findall(expr)))
+            if not reads:
+                continue
+            allowed = ALERT_ALLOWLIST.get(name) if path == ALERTS_YML else None
+            if allowed is None:
+                out.append(f"R9: rule {name} in {path.relative_to(ROOT)} reads a Registry export gauge "
+                           f"{reads} but is not on the allowlist (the allowlist has one entry: add a "
+                           "reasoned entry here first)")
+                continue
+            found[name] = reads
+            if reads != [allowed[0]]:
+                out.append(f"R9: allowlisted rule {name} reads {reads}, the allowlist permits only "
+                           f"[{allowed[0]!r}] (a count gauge latches and cannot back this alert)")
+    for name, (gauge, _reason) in ALERT_ALLOWLIST.items():
+        if name not in found:
+            out.append(f"R9: the allowlisted rule {name} was not found reading {gauge} in "
+                       f"{ALERTS_YML.name} (removed, renamed or no longer reading the lane gauge)")
+    if len(ALERT_ALLOWLIST) != 1:
+        out.append(f"R9: the allowlist has {len(ALERT_ALLOWLIST)} entries, expected exactly 1")
+
+
 def problems() -> list:
     out = []
+    alert_problems(out)
     agent_stats_problems(out)
     heartbeat_problems(out)
     server_problems(out)
@@ -952,6 +1046,80 @@ class SparkRegistryExportLexical(unittest.TestCase):
 
     def test_mutation_non_ascii_in_the_helper(self):
         self._expect({HELPER_HPP: lambda s: s + "\n// café\n"}, "R12", "non-ASCII")
+
+    # ---- R9: the alert allowlist ----
+    def _alert_rule_span(self, text, name):
+        i = text.index(f"- alert: {name}")
+        j = text.index("runbook_url:", i)
+        j = text.index("\n", j) + 1
+        return i, j
+
+    def test_alert_parser_finds_the_allowlisted_rule(self):
+        rules = dict(alert_rules(read(ALERTS_YML)))
+        self.assertIn("YuzuSparkRegistryVerifyLaneSaturated", rules)
+        self.assertEqual(REGISTRY_EXPORT_GAUGE_RE.findall(rules["YuzuSparkRegistryVerifyLaneSaturated"]),
+                         [LANE_GAUGE])
+        self.assertEqual(len(ALERT_ALLOWLIST), 1)
+
+    def test_a_gauge_named_only_in_a_comment_or_an_annotation_is_not_a_read(self):
+        # The shipped file already does both (the group comment and the description name the lane
+        # gauge and a count gauge); this adds a rule that names a count gauge only in text.
+        extra = ("\n      - alert: ZZNotAReader\n        expr: up == 0\n        for: 1m\n"
+                 "        annotations:\n          description: \"see yuzu_fleet_agents_spark_registry_verify_lost\"\n"
+                 "      # - alert: ZZCommented\n      #   expr: yuzu_fleet_agents_spark_registry_verify_lost > 0\n")
+        self.assertEqual([p for p in self._problems_with({ALERTS_YML: lambda s: s + extra})
+                          if p.startswith("R9")], [])
+
+    def test_mutation_the_allowlisted_rule_is_removed(self):
+        def f(s):
+            i, j = self._alert_rule_span(s, "YuzuSparkRegistryVerifyLaneSaturated")
+            return s[:i] + s[j:]
+        self._expect({ALERTS_YML: f}, "R9", "was not found")
+
+    def test_mutation_the_allowlisted_rule_is_renamed(self):
+        self._expect(self._mutate("- alert: YuzuSparkRegistryVerifyLaneSaturated",
+                                  "- alert: YuzuSparkRegistryVerifyLaneSaturatedX", path=ALERTS_YML),
+                     "R9", "not on the allowlist")
+
+    def test_mutation_a_second_rule_reads_the_lane_gauge(self):
+        extra = ("\n      - alert: ZZSecondReader\n        expr: " + LANE_GAUGE + " > 3\n        for: 5m\n")
+        self._expect({ALERTS_YML: lambda s: s + extra}, "R9", "ZZSecondReader")
+
+    def test_mutation_a_second_rule_reads_a_count_gauge(self):
+        extra = ("\n      - alert: ZZCountReader\n        expr: |\n          "
+                 "sum(yuzu_fleet_agents_spark_registry_verify_lost) > 0\n        for: 5m\n")
+        self._expect({ALERTS_YML: lambda s: s + extra}, "R9", "ZZCountReader")
+
+    def test_mutation_a_recording_rule_reads_a_count_gauge(self):
+        extra = ("\n      - record: zz:registry_verify_launched\n        expr: "
+                 "yuzu_fleet_agents_spark_registry_verify_launched\n")
+        self._expect({ALERTS_YML: lambda s: s + extra}, "R9", "zz:registry_verify_launched")
+
+    def test_mutation_the_allowlisted_rule_reads_a_count_gauge(self):
+        self._expect(self._mutate(
+            "max by (job, os) (" + LANE_GAUGE + '{os="windows"})',
+            'max by (job, os) (yuzu_fleet_agents_spark_registry_verify_admission_rejected{os="windows"})',
+            path=ALERTS_YML), "R9", "allowlist permits only")
+
+    def test_mutation_the_allowlisted_rule_also_reads_a_count_gauge(self):
+        self._expect(self._mutate(
+            ")[5m:1m]) >= 4\n        for: 15m",
+            ")[5m:1m]) >= 4 and on (os) yuzu_fleet_agents_spark_registry_verify_launched\n        for: 15m",
+            path=ALERTS_YML), "R9", "allowlist permits only")
+
+    def test_mutation_the_grafana_copy_reads_the_lane_gauge(self):
+        extra = ("\n      - alert: ZZGrafanaReader\n        expr: " + LANE_GAUGE + " >= 4\n        for: 15m\n")
+        self._expect({GRAFANA_ALERTS_YML: lambda s: s + extra}, "R9", "deploy/grafana/yuzu-alerts.yml")
+
+    def test_mutation_the_allowlist_gains_an_entry(self):
+        global ALERT_ALLOWLIST
+        saved = ALERT_ALLOWLIST
+        try:
+            ALERT_ALLOWLIST = dict(saved, ZZExtra=(LANE_GAUGE, "x"))
+            found = problems()
+        finally:
+            ALERT_ALLOWLIST = saved
+        self.assertTrue(any(p.startswith("R9") and "expected exactly 1" in p for p in found), found)
 
 
 if __name__ == "__main__":
