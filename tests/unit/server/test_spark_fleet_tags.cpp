@@ -14,6 +14,7 @@
  *  - spark_type_metric_tag composes "yuzu.spark_<type>_<metric>".
  */
 #include "spark_fleet_tags.hpp"
+#include "spark_count_set_fleet_tags.hpp" // #7658: the shared closed-set helper
 #include "spark_file_verify_fleet_tags.hpp" // #7658: the File verification set
 
 #include "guardian_unsupported_heartbeat.hpp" // agent emitter for the F7 unsupported gauge
@@ -741,5 +742,359 @@ TEST_CASE("count set: tally measured and rejected rules", "[spark][fleet][file_v
         CHECK(t.rejected(N));
         CHECK_FALSE(c[2]);
         CHECK(c[5]);
+    }
+}
+
+// ── #7658 PR 3: MAX rows, the accumulate step and the ordered publisher ──────────────────────────
+// A synthetic set (three count rows with the witness first, one MAX row) so the helper is pinned
+// without any production table.
+
+namespace {
+constexpr detail::SparkCountRow kMaxSetRows[] = {
+    {"t.witness", "g_witness", "h"},
+    {"t.alpha", "g_alpha", "h"},
+    {"t.beta", "g_beta", "h"},
+};
+constexpr detail::SparkMaxRow kMaxSetMax[] = {{"t.lane", "g_lane_max", "h", 16, 2}};
+constexpr std::size_t kMaxSetN = std::size(kMaxSetRows);
+constexpr std::size_t kMaxSetM = std::size(kMaxSetMax);
+constexpr const char* kMaxSetReporting = "g_reporting";
+constexpr const char* kMaxSetRejected = "g_rejected";
+using MaxBucket = detail::SparkCountMaxOsBucket<kMaxSetN, kMaxSetM>;
+
+std::array<std::string, kMaxSetN> max_set_count_keys() {
+    std::array<std::string, kMaxSetN> k;
+    for (std::size_t i = 0; i < kMaxSetN; ++i)
+        k[i] = kMaxSetRows[i].tag;
+    return k;
+}
+std::array<std::string, kMaxSetM> max_set_max_keys() {
+    std::array<std::string, kMaxSetM> k;
+    for (std::size_t i = 0; i < kMaxSetM; ++i)
+        k[i] = kMaxSetMax[i].tag;
+    return k;
+}
+
+/// One agent's tags for the synthetic set. `lane` empty means "leave the MAX key out".
+std::map<std::string, std::string> max_set_tags(const std::string& witness,
+                                                const std::string& alpha, const std::string& beta,
+                                                const std::string& lane) {
+    std::map<std::string, std::string> t;
+    t["t.witness"] = witness;
+    t["t.alpha"] = alpha;
+    t["t.beta"] = beta;
+    if (!lane.empty())
+        t["t.lane"] = lane;
+    return t;
+}
+
+void accumulate_one(const std::map<std::string, std::string>& tags, MaxBucket& b) {
+    static const auto ck = max_set_count_keys();
+    static const auto mk = max_set_max_keys();
+    detail::accumulate_spark_count_max_set(tags, ck, 0, mk, kMaxSetMax, b);
+}
+
+/// A metrics fake that logs EVERY operation (the throwing one too) and throws at operation
+/// `throw_at` BEFORE mutating anything, so a throw at k leaves exactly the effects of 0..k-1.
+struct OpLogMetrics {
+    std::map<std::string, std::map<std::string, double>> fam; // gauge -> os -> value
+    std::vector<std::string> log;
+    int throw_at; // -1: never
+    struct Gauge {
+        OpLogMetrics* owner;
+        std::string name;
+        std::string os;
+        void set(double v) {
+            owner->step("set:" + name + ":" + os);
+            owner->fam[name][os] = v;
+        }
+    };
+    void step(const std::string& what) {
+        log.push_back(what);
+        if (static_cast<int>(log.size()) - 1 == throw_at)
+            throw std::runtime_error("injected publish failure");
+    }
+    void clear_gauge_family(const std::string& name) {
+        step("clear:" + name);
+        fam[name].clear();
+    }
+    Gauge gauge(const std::string& name,
+                const std::vector<std::pair<std::string, std::string>>& labels) {
+        return Gauge{this, name, labels.at(0).second};
+    }
+    bool has(const std::string& g, const std::string& os) const {
+        const auto it = fam.find(g);
+        return it != fam.end() && it->second.count(os) == 1;
+    }
+    double val(const std::string& g, const std::string& os) const { return fam.at(g).at(os); }
+};
+
+/// Seeds the state a PREVIOUS sweep left for `os` (reporting 5, counts 3/2/1, MAX 3).
+void seed_previous_sweep(OpLogMetrics& m, const std::string& os) {
+    m.fam[kMaxSetReporting][os] = 5;
+    m.fam[kMaxSetRejected][os] = 1;
+    m.fam["g_witness"][os] = 3;
+    m.fam["g_alpha"][os] = 2;
+    m.fam["g_beta"][os] = 1;
+    m.fam["g_lane_max"][os] = 3;
+}
+
+MaxBucket measured_bucket(int reporting, int rejected, std::array<int, kMaxSetN> counts,
+                          std::optional<double> max) {
+    MaxBucket b;
+    b.counts.reporting = reporting;
+    b.counts.rejected = rejected;
+    b.counts.counts = counts;
+    if (max) {
+        b.max[0] = *max;
+        b.max_seen[0] = true;
+    }
+    return b;
+}
+
+void publish_max_set(OpLogMetrics& m, const std::map<std::string, MaxBucket>& by_os) {
+    detail::publish_spark_count_max_set(m, kMaxSetRows, kMaxSetMax, kMaxSetReporting,
+                                        kMaxSetRejected, by_os);
+}
+} // namespace
+
+TEST_CASE("count set MAX: a bounded gauge is digits only, canonical, never clamped",
+          "[spark][fleet][count_set]") {
+    using detail::parse_spark_bounded_gauge;
+    for (const char* ok : {"0", "4", "16"}) {
+        INFO("value: '" << ok << "'");
+        CHECK(parse_spark_bounded_gauge(ok, 16, 2).has_value());
+    }
+    CHECK(*parse_spark_bounded_gauge("16", 16, 2) == 16.0);
+    CHECK(*parse_spark_bounded_gauge("4", 16, 2) == 4.0);
+    for (const char* bad : {"17", "99", "100", "", "-1", "4 ", " 4", "+4", "04", "04x", "1e1", "4x",
+                            "0x4", "4.0", "00"}) {
+        INFO("value: '" << bad << "'");
+        CHECK_FALSE(parse_spark_bounded_gauge(bad, 16, 2).has_value());
+    }
+    CHECK_FALSE(parse_spark_bounded_gauge(std::string_view("4\0", 2), 16, 2).has_value());
+    // The 7-digit nodes domain: the ceiling is the largest 7-digit value.
+    CHECK(*parse_spark_bounded_gauge("9999999", 9999999, 7) == 9999999.0);
+    CHECK_FALSE(parse_spark_bounded_gauge("10000000", 9999999, 7).has_value());
+    CHECK_FALSE(parse_spark_bounded_gauge("99999999", 9999999, 7).has_value());
+    // A gate wider than the ceiling still rejects above the ceiling (never clamps).
+    CHECK_FALSE(parse_spark_bounded_gauge("5", 4, 2).has_value());
+    // A gate wider than 19 digits cannot overflow the accumulator into a small value.
+    CHECK_FALSE(parse_spark_bounded_gauge("99999999999999999999", 16, 30).has_value());
+}
+
+TEST_CASE("count set MAX: the accumulate step", "[spark][fleet][count_set]") {
+    SECTION("an absent set is skipped") {
+        MaxBucket b;
+        accumulate_one({}, b);
+        CHECK(b.counts.reporting == 0);
+        CHECK(b.counts.rejected == 0);
+        CHECK_FALSE(b.max_seen[0]);
+    }
+    SECTION("a complete valid set is measured, counts above 0, keeps the maximum") {
+        MaxBucket b;
+        accumulate_one(max_set_tags("1", "2", "0", "3"), b);
+        accumulate_one(max_set_tags("0", "0", "0", "9"), b);
+        accumulate_one(max_set_tags("0", "0", "5", "4"), b);
+        CHECK(b.counts.reporting == 3);
+        CHECK(b.counts.rejected == 0);
+        CHECK(b.counts.counts == std::array<int, kMaxSetN>{1, 1, 1});
+        CHECK(b.max_seen[0]);
+        CHECK(b.max[0] == 9.0);
+    }
+    SECTION("an absent MAX key is a partial set: rejected once, in no count, no MAX") {
+        MaxBucket b;
+        accumulate_one(max_set_tags("1", "2", "3", ""), b);
+        CHECK(b.counts.reporting == 0);
+        CHECK(b.counts.rejected == 1);
+        CHECK(b.counts.counts == std::array<int, kMaxSetN>{0, 0, 0});
+        CHECK_FALSE(b.max_seen[0]);
+    }
+    SECTION("a MAX key without the witness is partial too") {
+        MaxBucket b;
+        auto t = max_set_tags("1", "2", "3", "4");
+        t.erase("t.witness");
+        accumulate_one(t, b);
+        CHECK(b.counts.reporting == 0);
+        CHECK(b.counts.rejected == 1);
+        CHECK_FALSE(b.max_seen[0]);
+    }
+    SECTION("a refused MAX value on a measured agent: counted, rejected, MAX unused") {
+        for (const char* bad : {"17", "04", "x", "-1", "100"}) {
+            INFO("lane: '" << bad << "'");
+            MaxBucket b;
+            accumulate_one(max_set_tags("1", "2", "0", bad), b);
+            CHECK(b.counts.reporting == 1);
+            CHECK(b.counts.rejected == 1);
+            CHECK(b.counts.counts == std::array<int, kMaxSetN>{1, 1, 0});
+            CHECK_FALSE(b.max_seen[0]);
+            CHECK(b.max[0] == 0.0);
+        }
+    }
+    SECTION("a forged agent cannot own the maximum") {
+        MaxBucket b;
+        accumulate_one(max_set_tags("0", "0", "0", "1"), b);
+        accumulate_one(max_set_tags("0", "0", "0", "3"), b);
+        accumulate_one(max_set_tags("0", "0", "0", "17"), b);
+        CHECK(b.counts.reporting == 3);
+        CHECK(b.counts.rejected == 1);
+        CHECK(b.max[0] == 3.0);
+    }
+    SECTION("a forged witness: not measured, rejected, no MAX") {
+        for (const char* bad : {"2", "x", "01", ""}) {
+            INFO("witness: '" << bad << "'");
+            MaxBucket b;
+            accumulate_one(max_set_tags(bad, "0", "0", "4"), b);
+            CHECK(b.counts.reporting == 0);
+            CHECK(b.counts.rejected == 1);
+            CHECK_FALSE(b.max_seen[0]);
+        }
+    }
+    SECTION("a valid zero is a measured value") {
+        MaxBucket b;
+        accumulate_one(max_set_tags("0", "0", "0", "0"), b);
+        CHECK(b.counts.reporting == 1);
+        CHECK(b.max_seen[0]);
+        CHECK(b.max[0] == 0.0);
+    }
+}
+
+TEST_CASE("count set MAX: the ordered publisher, happy path", "[spark][fleet][count_set]") {
+    SECTION("a measured os publishes counts, the MAX, rejected and reporting") {
+        OpLogMetrics m{{}, {}, -1};
+        publish_max_set(m, {{"windows", measured_bucket(3, 1, {1, 2, 0}, 4.0)}});
+        CHECK(m.val(kMaxSetReporting, "windows") == 3);
+        CHECK(m.val(kMaxSetRejected, "windows") == 1);
+        CHECK(m.val("g_alpha", "windows") == 2);
+        CHECK(m.val("g_beta", "windows") == 0);
+        CHECK(m.val("g_lane_max", "windows") == 4);
+    }
+    SECTION("reporting above 0 but no valid MAX seen: no MAX series, never a fabricated 0") {
+        OpLogMetrics m{{}, {}, -1};
+        publish_max_set(m, {{"windows", measured_bucket(2, 2, {1, 0, 0}, std::nullopt)}});
+        CHECK(m.val(kMaxSetReporting, "windows") == 2);
+        CHECK(m.has("g_alpha", "windows"));
+        CHECK_FALSE(m.has("g_lane_max", "windows"));
+    }
+    SECTION("reporting 0: both meta gauges and nothing else") {
+        OpLogMetrics m{{}, {}, -1};
+        // max_seen set on purpose: an unmeasured os must still publish no MAX.
+        publish_max_set(m, {{"other", measured_bucket(0, 4, {0, 0, 0}, 7.0)}});
+        CHECK(m.val(kMaxSetReporting, "other") == 0);
+        CHECK(m.val(kMaxSetRejected, "other") == 4);
+        for (const char* g : {"g_witness", "g_alpha", "g_beta", "g_lane_max"})
+            CHECK_FALSE(m.has(g, "other"));
+    }
+    SECTION("the order: reporting cleared first and set last") {
+        OpLogMetrics m{{}, {}, -1};
+        publish_max_set(m, {{"linux", measured_bucket(1, 0, {0, 0, 0}, 0.0)},
+                            {"windows", measured_bucket(3, 1, {1, 2, 0}, 4.0)}});
+        REQUIRE_FALSE(m.log.empty());
+        CHECK(m.log.front() == std::string("clear:") + kMaxSetReporting);
+        CHECK(m.log.back() == std::string("set:") + kMaxSetReporting + ":windows");
+        // Within each os, `_reporting` is the last operation for that os.
+        std::size_t last_clear = 0;
+        for (std::size_t i = 0; i < m.log.size(); ++i)
+            if (m.log[i].rfind("clear:", 0) == 0)
+                last_clear = i;
+        CHECK(m.log[0] == std::string("clear:") + kMaxSetReporting);
+        // Every clear precedes every set (no family is cleared after a series was published).
+        for (std::size_t i = last_clear + 1; i < m.log.size(); ++i)
+            CHECK(m.log[i].rfind("set:", 0) == 0);
+    }
+}
+
+TEST_CASE("count set MAX: a throw at every operation never shows _reporting without its data",
+          "[spark][fleet][count_set]") {
+    // The registry locks per operation, so a scrape (or a throw) can land between any two
+    // operations. Seed a PREVIOUS sweep, publish a NEW one with different values, and throw at
+    // every operation index.
+    const std::map<std::string, MaxBucket> fresh = {
+        {"windows", measured_bucket(7, 2, {7, 4, 0}, 9.0)}};
+    OpLogMetrics probe{{}, {}, -1};
+    publish_max_set(probe, fresh);
+    const int total_ops = static_cast<int>(probe.log.size());
+    REQUIRE(total_ops > 0);
+
+    for (int k = 0; k <= total_ops; ++k) { // k == total_ops: no throw
+        OpLogMetrics m{{}, {}, k};
+        seed_previous_sweep(m, "windows");
+        bool threw = false;
+        try {
+            publish_max_set(m, fresh);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        INFO("throw at operation " << k << " of " << total_ops);
+        CHECK(threw == (k < total_ops));
+        if (k == 0) {
+            // The first operation (the _reporting clear) threw before changing anything: the
+            // previous sweep is whole, old _reporting beside old counts and the old MAX.
+            CHECK(m.val(kMaxSetReporting, "windows") == 5);
+            CHECK(m.val("g_alpha", "windows") == 2);
+            CHECK(m.val("g_lane_max", "windows") == 3);
+            continue;
+        }
+        // From the first mutation on, the previous _reporting is gone.
+        if (m.has(kMaxSetReporting, "windows") && m.val(kMaxSetReporting, "windows") > 0) {
+            CHECK(m.val(kMaxSetReporting, "windows") == 7);
+            CHECK(m.val("g_witness", "windows") == 7);
+            CHECK(m.val("g_alpha", "windows") == 4);
+            CHECK(m.val("g_beta", "windows") == 0);
+            REQUIRE(m.has("g_lane_max", "windows"));
+            CHECK(m.val("g_lane_max", "windows") == 9);
+        }
+        if (!threw) {
+            CHECK(m.val(kMaxSetRejected, "windows") == 2);
+        }
+    }
+}
+
+TEST_CASE("count set MAX: the same throw sweep with two os buckets", "[spark][fleet][count_set]") {
+    // windows measured with a MAX, linux seen but not measured, plus an os that publishes no MAX.
+    const std::map<std::string, MaxBucket> fresh = {
+        {"linux", measured_bucket(0, 3, {0, 0, 0}, std::nullopt)},
+        {"macos", measured_bucket(2, 0, {1, 0, 1}, std::nullopt)},
+        {"windows", measured_bucket(7, 2, {7, 4, 0}, 9.0)}};
+    OpLogMetrics probe{{}, {}, -1};
+    publish_max_set(probe, fresh);
+    const int total_ops = static_cast<int>(probe.log.size());
+
+    for (int k = 0; k <= total_ops; ++k) {
+        OpLogMetrics m{{}, {}, k};
+        seed_previous_sweep(m, "windows");
+        seed_previous_sweep(m, "linux");
+        seed_previous_sweep(m, "macos");
+        try {
+            publish_max_set(m, fresh);
+        } catch (const std::runtime_error&) {}
+        INFO("throw at operation " << k << " of " << total_ops);
+        if (k == 0) {
+            CHECK(m.val(kMaxSetReporting, "linux") == 5); // untouched previous sweep
+            continue;
+        }
+        for (const std::string os : {"linux", "macos", "windows"}) {
+            if (!m.has(kMaxSetReporting, os) || m.val(kMaxSetReporting, os) <= 0)
+                continue;
+            // Positive _reporting: THIS sweep's counts are all there, never the previous sweep's.
+            if (os == "windows") {
+                CHECK(m.val(kMaxSetReporting, os) == 7);
+                CHECK(m.val("g_alpha", os) == 4);
+                REQUIRE(m.has("g_lane_max", os));
+                CHECK(m.val("g_lane_max", os) == 9);
+            } else {
+                CHECK(os == "macos");
+                CHECK(m.val(kMaxSetReporting, os) == 2);
+                CHECK(m.val("g_witness", os) == 1);
+                CHECK(m.val("g_beta", os) == 1);
+                CHECK_FALSE(m.has("g_lane_max", os)); // no MAX was seen: never the old 3
+            }
+        }
+        if (k == total_ops) {
+            CHECK(m.val(kMaxSetReporting, "linux") == 0);
+            CHECK(m.val(kMaxSetRejected, "linux") == 3);
+            for (const char* g : {"g_witness", "g_alpha", "g_beta", "g_lane_max"})
+                CHECK_FALSE(m.has(g, "linux"));
+        }
     }
 }
