@@ -106,8 +106,21 @@ sh::WinHandleFacts read_handle_facts(std::uint32_t pid) {
             facts.elevated = elevation.TokenIsElevated != 0;
     }
 
+    // IsWow64Process2 is resolved at run time: a static import of an export that kernel32 does not
+    // hold stops yuzu_agent_core.dll loading. Without it arch is unreadable, while integrity and
+    // elevation keep their values. The cast gives GetProcAddress's FARPROC the documented signature.
+    using IsWow64Process2Fn = BOOL(WINAPI*)(HANDLE, USHORT*, USHORT*);
+    static const IsWow64Process2Fn is_wow64_process2 = []() -> IsWow64Process2Fn {
+        const HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll");
+        return kernel32 ? reinterpret_cast<IsWow64Process2Fn>(
+                              ::GetProcAddress(kernel32, "IsWow64Process2"))
+                        : nullptr;
+    }();
+
     USHORT process_machine = 0, native_machine = 0;
-    if (!::IsWow64Process2(process.get(), &process_machine, &native_machine)) {
+    if (!is_wow64_process2) {
+        facts.wow64_err = ERROR_PROC_NOT_FOUND;
+    } else if (!is_wow64_process2(process.get(), &process_machine, &native_machine)) {
         facts.wow64_err = ::GetLastError();
     } else {
         facts.process_machine = process_machine;
