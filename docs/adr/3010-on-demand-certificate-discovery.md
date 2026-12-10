@@ -102,12 +102,13 @@ personal data (ADR-0070 D8). The rows are visible at the Forensics read tier onl
 `AdminOrApproval`. (2) A public keyring carries the names and e-mail addresses of other people (the key owner's
 correspondents), not only the key owner's.
 
-**Owner rulings on JWK and JWKS files, profiles, container layers and signer certificates: GAP, not yet ruled.** `scan`
-and `walk` read public keys from JWK and JWKS files, the certificates of configuration and provisioning profiles, the
-files of container image layers and container roots, and the signing and timestamp-signing certificates of PE and Mach-O
-binaries and catalogue files (D9, D10a, D10b). This paragraph is reserved for the owner's rulings on those four sources,
-one per source, each with the date the owner gave it. **No ruling is recorded here: this text states no ruling, and the
-dates and wording are the owner's to give.** What the rows carry is stated in D9 and D10 as a fact of the build.
+**Owner ruling 2026-12-10, on JWK and JWKS files.** `scan` and `walk` read the certificates of a JWK or JWKS file (D9). A `jwk.kid` is free text the operator of a service chose and can name a service, a tenant or a person. Join effect: joined to the device record, a row shows which keys a device publishes or trusts. A file with any private member is refused whole and no value of it reaches a row. Rows are Forensics tier (D2).
+
+**Owner ruling 2026-12-10, on configuration and provisioning profiles.** `scan` and `walk` read the certificate payloads of a profile (D10a). The subject of a profile certificate can name a person, a team or an organisation. Join effect: joined to the device record, a row shows which provisioners and identities a device is configured with. The other fields of a profile and a payload password reach no row. Rows are Forensics tier.
+
+**Owner ruling 2026-12-10, on container image layers and container roots.** `scan` and `walk` read the files of image layers and container roots from disk, never a runtime socket (D10a). An `image.name` can carry a registry host, a project or a person's name; `image.path` is a path below a layer's root and `image.container` is a container id. Join effect: joined to the device record, a row shows which images and containers a device holds. Rows are Forensics tier.
+
+**Owner ruling 2026-12-10, on signer certificates of binaries and catalogues.** `scan` and `walk` read the signing and timestamp-signing certificates of PE and Mach-O binaries and catalogue files (D10b). The subject can name a person, a team or an organisation. Join effect: joined to the device record, a row shows which publishers and developers are present on a device. Rows are Forensics tier.
 
 **What the carried rows hold.** Like every certificates row they are visible at the Forensics read tier only. A `jwk.kid` is
 free text that the operator of a service chose and can name a service, a tenant or a person. An `image.name` can carry a
