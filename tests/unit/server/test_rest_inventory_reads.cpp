@@ -2,9 +2,9 @@
 // REST v1 surface: POST /api/v1/inventory/query, GET /api/v1/inventory/tables and
 // GET /api/v1/inventory/{agent_id}/{plugin}.
 //
-// The routes read through the shared model (`inventory_model.hpp`) and the gate is the plain
-// `perm_fn(Inventory, Read)` check, with the store scope passed as std::nullopt (unrestricted).
-// The gate and the real scope are exercised elsewhere; this file proves request parsing, the
+// The routes read through the shared model (`inventory_model.hpp`) behind the fleet-read gate; the
+// harness gate here admits unrestricted. The real gate and the real scope are exercised in
+// test_rest_inventory_real_gate_authz.cpp; this file proves request parsing, the
 // response projection (`offset`, `next_offset`, truthful `pagination`, poison exclusion) and the
 // store-degrade mapping, driven in-process through TestRouteSink (no socket).
 
@@ -78,13 +78,37 @@ struct ReadsHarness {
                            const std::string&, const std::string&, const std::string&) -> bool {
             return true;
         };
+        // The fleet-read gate admits unrestricted (std::nullopt scope) unless `perm_allow` is
+        // off, when it writes a 403 and refuses. The real gate and the scope it hands the store
+        // are exercised in test_rest_inventory_real_gate_authz.cpp.
+        auto fleet_read_fn = [this](const httplib::Request&, httplib::Response& res,
+                                    const std::string&,
+                                    const std::string&) -> authz::FleetReadGate {
+            if (!perm_allow) {
+                res.status = 403;
+                return {};
+            }
+            return {true, std::nullopt};
+        };
         api.register_routes(sink, auth_fn, perm_fn, audit_fn,
                             /*rbac_store=*/nullptr, /*mgmt_store=*/nullptr, /*token_store=*/nullptr,
                             /*quarantine_store=*/nullptr, /*response_store=*/nullptr,
                             /*instruction_store=*/nullptr, /*execution_tracker=*/nullptr,
                             /*schedule_engine=*/nullptr, /*approval_manager=*/nullptr,
                             /*tag_store=*/nullptr, /*audit_store=*/nullptr, /*tag_push_fn=*/{},
-                            store);
+                            store, /*product_pack_store=*/nullptr, /*sw_deploy_store=*/nullptr,
+                            /*device_token_store=*/nullptr, /*license_store=*/nullptr,
+                            /*gs_store=*/nullptr, /*metrics_registry=*/nullptr,
+                            /*session_revoke_fn=*/{}, /*execution_event_bus=*/nullptr,
+                            /*result_set_store=*/nullptr, /*command_dispatch_fn=*/{},
+                            /*step_up_fn=*/{}, /*guardian_push_fn=*/{}, /*dex_perf_fn=*/{},
+                            /*network_api=*/nullptr, /*lockout_clear_fn=*/{},
+                            /*baseline_store=*/nullptr, /*scoped_perm_fn=*/{},
+                            /*software_inventory_store=*/nullptr, /*response_scope_fn=*/{},
+                            /*engine_principal_store=*/nullptr, /*access_review_store=*/nullptr,
+                            /*auth_db=*/nullptr, /*directory_sync=*/nullptr,
+                            /*stream_budget=*/nullptr, /*exec_visible_fn=*/{},
+                            /*list_read_fn=*/{}, fleet_read_fn);
     }
 
     // POST /api/v1/inventory/query; returns the parsed body and the status.

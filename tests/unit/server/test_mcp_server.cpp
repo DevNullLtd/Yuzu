@@ -70125,3 +70125,292 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: the served registration
         }
     }
 }
+
+// ── The three generic inventory tools over the REAL fleet-read gate ─────────────────────────────
+// The tests above stand a fake gate that admits every caller unrestricted, so they cannot show
+// confinement. This rig (the ListAgentsRealGate pattern) uses the real require_fleet_read, real
+// RbacStore, ManagementGroupStore and ApiTokenStore, and a real InventoryStore.
+// perm_override_for_test denies every perm_fn call, so a perm_fn stacked in front of the gate (the
+// defect the sole-gate rule exists to prevent) fails the confined cases.
+//
+// Rows (newest first by collected_at): the foreign rows are NEWER than bob's, so a post-filter
+// over a paged or capped read would hand bob a short page.
+//   carl-agent  hw 502          (in no group)
+//   alice-agent net 501, hw 500 (alice's group)
+//   bob-agent   net 101, hw 100 (bob's group)
+namespace {
+struct InventoryMcpRealGate {
+    yuzu::test::ResponseExecutionAuthzPgRig authz;
+    yuzu::server::InventoryStore inventory;
+    McpTestServer ts;
+    int gate_calls{0};
+
+    explicit InventoryMcpRealGate(const std::string& dsn) : authz{dsn}, inventory{authz.pool} {
+        REQUIRE(inventory.is_open());
+        REQUIRE(authz.rbac.create_role({"InventoryReaderMcp", "", false, 0}).has_value());
+        REQUIRE(authz.rbac.set_permission({"InventoryReaderMcp", "Inventory", "Read", "allow"})
+                    .has_value());
+        const auto put = [&](const char* agent, const char* plugin, std::int64_t at) {
+            inventory.upsert(agent, plugin,
+                             std::string(R"({"m":"MARK-)") + agent + "-" + plugin + R"("})", at);
+        };
+        put("bob-agent", "hw", 100);
+        put("bob-agent", "net", 101);
+        put("alice-agent", "hw", 500);
+        put("alice-agent", "net", 501);
+        put("carl-agent", "hw", 502);
+        ts.inventory_store_for_test = &inventory;
+        auto real_gate = authz.fleet_read_fn();
+        ts.fleet_read_fn_for_test = [this, real_gate](const httplib::Request& req,
+                                                      httplib::Response& res,
+                                                      const std::string& type,
+                                                      const std::string& op) {
+            ++gate_calls;
+            return real_gate(req, res, type, op);
+        };
+        ts.perm_override_for_test = [](const std::string&, const std::string&) { return false; };
+        ts.mock_username = "bob";
+    }
+
+    void grant_through_group() {
+        REQUIRE(authz.mgmt.assign_role({authz.bob_group, "user", "bob", "InventoryReaderMcp"})
+                    .has_value());
+    }
+    void grant_globally() {
+        REQUIRE(authz.rbac.assign_role({"user", "bob", "InventoryReaderMcp"}).has_value());
+    }
+
+    std::unique_ptr<httplib::Response> call(const std::string& tool, const nlohmann::json& args) {
+        if (!started) {
+            ts.start("operator");
+            started = true;
+        }
+        const nlohmann::json req = {{"jsonrpc", "2.0"},
+                                    {"method", "tools/call"},
+                                    {"id", 7},
+                                    {"params", {{"name", tool}, {"arguments", args}}}};
+        return ts.call_raw("POST", req.dump(), {{"Authorization", "Bearer " + authz.mint_bob()}});
+    }
+    bool started{false};
+};
+
+std::vector<std::string> inv_keys(const nlohmann::json& payload) {
+    std::vector<std::string> keys;
+    for (const auto& r : payload.at("results"))
+        keys.push_back(r.at("agent_id").get<std::string>() + "/" + r.at("plugin").get<std::string>());
+    return keys;
+}
+
+bool inv_body_has_foreign(const std::string& body) {
+    for (const char* f : {"MARK-alice-agent", "MARK-carl-agent", "alice-agent", "carl-agent"})
+        if (body.find(f) != std::string::npos)
+            return true;
+    return false;
+}
+} // namespace
+
+// Kills: passing std::nullopt instead of the gate scope to the store (each tool); stacking
+// perm_fn in front of the gate; dropping `scope_basis`.
+TEST_CASE("MCP inventory tools (real gate): a group-only caller reads exactly its own devices",
+          "[pg][mcp][integration][security][confinement][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_through_group();
+    using Keys = std::vector<std::string>;
+
+    auto q = rig.call("query_inventory", nlohmann::json::object());
+    REQUIRE(q);
+    REQUIRE(q->status == 200);
+    const auto qb = nlohmann::json::parse(q->body);
+    const auto qp = mcp_inventory_text(qb);
+    CHECK(inv_keys(qp) == Keys{"bob-agent/net", "bob-agent/hw"});
+    CHECK(qp.value("scope_basis", "") == "authority_scoped");
+    CHECK(qb["result"]["structuredContent"] == qp);
+    CHECK_FALSE(inv_body_has_foreign(q->body));
+
+    auto t = rig.call("list_inventory_tables", nlohmann::json::object());
+    REQUIRE(t);
+    const auto tp = mcp_inventory_text(nlohmann::json::parse(t->body));
+    // Counts are over bob's single device: one agent per plugin (the fleet has 3 hw, 2 net).
+    std::vector<std::pair<std::string, int>> counts;
+    for (const auto& row : tp.at("tables"))
+        counts.emplace_back(row.at("plugin").get<std::string>(), row.at("agent_count").get<int>());
+    std::sort(counts.begin(), counts.end());
+    CHECK(counts == std::vector<std::pair<std::string, int>>{{"hw", 1}, {"net", 1}});
+    CHECK(tp.value("scope_basis", "") == "authority_scoped");
+    CHECK_FALSE(inv_body_has_foreign(t->body));
+
+    auto own = rig.call("get_agent_inventory", {{"agent_id", "bob-agent"}});
+    REQUIRE(own);
+    CHECK(inv_keys(mcp_inventory_text(nlohmann::json::parse(own->body))) ==
+          Keys{"bob-agent/net", "bob-agent/hw"});
+
+    // A device outside the scope reads exactly like one that does not exist: an empty page.
+    auto foreign = rig.call("get_agent_inventory", {{"agent_id", "alice-agent"}});
+    auto absent = rig.call("get_agent_inventory", {{"agent_id", "ghost-agent"}});
+    REQUIRE(foreign);
+    REQUIRE(absent);
+    const auto fp = mcp_inventory_text(nlohmann::json::parse(foreign->body));
+    const auto ap = mcp_inventory_text(nlohmann::json::parse(absent->body));
+    CHECK(fp.at("results").empty());
+    CHECK(fp == ap);
+
+    // A query that NAMES a foreign agent is empty, never the foreign rows.
+    auto named = rig.call("query_inventory", {{"agent_id", "carl-agent"}});
+    REQUIRE(named);
+    CHECK(mcp_inventory_text(nlohmann::json::parse(named->body)).at("results").empty());
+}
+
+// Kills: moving the confinement from the store query to a post-filter (the page would be short:
+// the three foreign rows sort ahead of bob's).
+TEST_CASE("MCP inventory tools (real gate): a confined page is FULL and the pages concatenate to "
+          "exactly the caller's rows",
+          "[pg][mcp][integration][security][confinement][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_through_group();
+
+    std::vector<std::string> all;
+    for (int offset = 0; offset < 2; ++offset) {
+        auto page = rig.call("query_inventory", {{"limit", 1}, {"offset", offset}});
+        REQUIRE(page);
+        const auto p = mcp_inventory_text(nlohmann::json::parse(page->body));
+        const auto got = inv_keys(p);
+        REQUIRE(got.size() == 1);
+        all.push_back(got.front());
+        CHECK(p.at("next_offset") == offset + 1);
+    }
+    CHECK(all == std::vector<std::string>{"bob-agent/net", "bob-agent/hw"});
+}
+
+TEST_CASE("MCP inventory tools (real gate): a global grant reads every device, unscoped",
+          "[pg][mcp][integration][security][confinement][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_globally();
+
+    auto q = rig.call("query_inventory", nlohmann::json::object());
+    REQUIRE(q);
+    const auto qp = mcp_inventory_text(nlohmann::json::parse(q->body));
+    CHECK(inv_keys(qp) == std::vector<std::string>{"carl-agent/hw", "alice-agent/net",
+                                                   "alice-agent/hw", "bob-agent/net",
+                                                   "bob-agent/hw"});
+    CHECK_FALSE(qp.contains("scope_basis"));
+}
+
+TEST_CASE("MCP inventory tools (real gate): RBAC off leaves every device visible, unscoped",
+          "[pg][mcp][integration][security][confinement][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.authz.rbac.set_rbac_enabled(false);
+
+    auto q = rig.call("query_inventory", nlohmann::json::object());
+    REQUIRE(q);
+    const auto qp = mcp_inventory_text(nlohmann::json::parse(q->body));
+    CHECK(inv_keys(qp).size() == 5);
+    CHECK_FALSE(qp.contains("scope_basis"));
+}
+
+TEST_CASE("MCP inventory tools (real gate): no grant at all is refused by the gate with no rows",
+          "[pg][mcp][integration][security][confinement][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()}; // bob holds no Inventory:Read at all
+
+    for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"query_inventory", nlohmann::json::object()},
+             {"list_inventory_tables", nlohmann::json::object()},
+             {"get_agent_inventory", {{"agent_id", "bob-agent"}}}}) {
+        INFO(tool);
+        auto res = rig.call(tool, args);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK_FALSE(inv_body_has_foreign(res->body));
+        CHECK(res->body.find("MARK-") == std::string::npos);
+    }
+}
+
+// Kills: swapping a handler back to a stacked perm_fn; dropping the C8 default-deny class (the
+// tool would reach the gate, which ADMITS a narrowed service token).
+TEST_CASE("MCP inventory tools (real gate): a service-scoped token is refused before the handler "
+          "and never reaches the gate",
+          "[pg][mcp][integration][security][service_scope][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_globally(); // a global grant must not matter: the token is scoped
+    rig.ts.mock_token_scope_service = "printers";
+
+    for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"query_inventory", nlohmann::json::object()},
+             {"list_inventory_tables", nlohmann::json::object()},
+             {"get_agent_inventory", {{"agent_id", "bob-agent"}}}}) {
+        INFO(tool);
+        auto res = rig.call(tool, args);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+        CHECK(res->body.find("MARK-") == std::string::npos);
+        const auto& log = rig.ts.audit_log;
+        CHECK(std::find(log.begin(), log.end(), "mcp." + tool + "|denied") != log.end());
+        CHECK(std::find(log.begin(), log.end(), "mcp." + tool + "|success") == log.end());
+    }
+    CHECK(rig.gate_calls == 0);
+}
+
+TEST_CASE("MCP inventory tools (real gate): a degraded RBAC read is a 503 with retry_after_ms, "
+          "never a 403 or an empty result",
+          "[pg][mcp][integration][security][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_through_group();
+    // The same stores minus the management-group store: the gate cannot decide the caller's scope.
+    yuzu::server::AuthRoutes degraded(rig.authz.cfg, rig.authz.auth_mgr, &rig.authz.rbac,
+                                      rig.authz.api_tokens.get(), /*audit_store=*/nullptr,
+                                      /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
+                                      /*analytics_store=*/nullptr, rig.authz.oidc_mu,
+                                      rig.authz.oidc_provider);
+    rig.ts.fleet_read_fn_for_test = [&degraded](const httplib::Request& req, httplib::Response& res,
+                                                const std::string& type, const std::string& op)
+        -> yuzu::server::authz::FleetReadGate {
+        auto result = degraded.require_fleet_read(req, res, type, op);
+        if (!result)
+            return {};
+        return {true, result->visible_for_query()};
+    };
+
+    for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"query_inventory", nlohmann::json::object()},
+             {"list_inventory_tables", nlohmann::json::object()},
+             {"get_agent_inventory", {{"agent_id", "bob-agent"}}}}) {
+        INFO(tool);
+        auto res = rig.call(tool, args);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE(body.is_object());
+        CHECK(body.at("error").at("retry_after_ms") == 5000);
+        CHECK(res->body.find("MARK-") == std::string::npos);
+    }
+}
+
+TEST_CASE("MCP inventory tools (real gate): an unwired fleet-read gate is -32603 and reads nothing",
+          "[pg][mcp][integration][security][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_globally();
+    rig.ts.fleet_read_fn_for_test = {}; // genuinely empty, not the fixture default
+
+    for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"query_inventory", nlohmann::json::object()},
+             {"list_inventory_tables", nlohmann::json::object()},
+             {"get_agent_inventory", {{"agent_id", "bob-agent"}}}}) {
+        INFO(tool);
+        auto res = rig.call(tool, args);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"] == "service unavailable");
+        CHECK(res->body.find("MARK-") == std::string::npos);
+    }
+}

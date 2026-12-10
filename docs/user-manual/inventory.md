@@ -1050,9 +1050,10 @@ workers, gated SOLELY by `AuthRoutes::require_fleet_read` (#3290 Phase 2):
   out-of-scope devices within the scanned window(s), a bounded and audited signal that
   out-of-scope matches exist. A page there can be empty with a non-null `next_cursor`: keep
   paging until it is `null`. This is distinct from the generic
-  `query_inventory` / `get_agent_inventory` tools, which read a *separate*
-  generic blob store on `Infrastructure:Read` and do **not** surface this typed
-  software data.
+  `query_inventory` / `list_inventory_tables` / `get_agent_inventory` tools, which
+  read a *separate* generic blob store on `Inventory:Read` (also through the
+  fleet-read check, so a management-group-confined caller reads only its own
+  devices) and do **not** surface this typed software data.
 - **On store degradation (authoritative reads, ADR-0016 §7):** if the Postgres
   store cannot be read (pool-acquire timeout or query error), the tool returns a
   JSON-RPC error (`kInternalError`) rather than an empty result. Treat any error

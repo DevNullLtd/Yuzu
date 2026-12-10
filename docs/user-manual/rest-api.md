@@ -9536,7 +9536,7 @@ The generic store never returns the typed daily-sync sources (`installed_softwar
 
 List all inventory tables (one per plugin that reports inventory data).
 
-**Permission:** `Inventory:Read`
+**Permission:** `Inventory:Read`, through the fleet-read check: a management-group-confined caller sees the counts and times over its own devices only. A service-scoped token is refused with `403` before any permission is checked (audit action `inventory.generic.access_denied`). A degraded permission lookup is `503` with `retry_after_ms`, never `403`.
 
 **Response:**
 
@@ -9705,7 +9705,7 @@ re-eval, unchanged.
 
 Get inventory data for a specific agent and plugin.
 
-**Permission:** `Inventory:Read`
+**Permission:** `Inventory:Read`, through the fleet-read check: a management-group-confined caller reads only its own devices; a device outside that scope is `404`, exactly like a record that does not exist. A service-scoped token is refused with `403` before any permission is checked (audit action `inventory.generic.access_denied`). A degraded permission lookup is `503` with `retry_after_ms`, never `403`.
 
 **Response:**
 
@@ -9734,7 +9734,7 @@ The `data` field contains the plugin-specific structured inventory blob as parse
 
 Query inventory data across agents with filters.
 
-**Permission:** `Inventory:Read`
+**Permission:** `Inventory:Read`, through the fleet-read check: a management-group-confined caller reads only its own devices' records, and the scope is applied before `limit` and `offset`, so a page is full of them. A service-scoped token is refused with `403` before any permission is checked (audit action `inventory.generic.access_denied`). A degraded permission lookup is `503` with `retry_after_ms`, never `403`.
 
 **Request body:**
 
@@ -9761,7 +9761,7 @@ interpret omitted rows as absence.
 
 Evaluate inventory conditions across agents. Returns agents whose inventory data matches the specified conditions.
 
-**Permission:** `Inventory:Read`
+**Permission:** `Inventory:Read`, through the fleet-read check: a management-group-confined caller is evaluated over its own devices only. A service-scoped token is refused with `403` before any permission is checked (audit action `inventory.generic.access_denied`). A degraded permission lookup is `503` with `retry_after_ms`, never `403`.
 
 **Request body:**
 

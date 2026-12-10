@@ -2378,7 +2378,7 @@ def extract_mcp_handlers(by_tool, registry, tools):
 # x2, create_result_set), whose extra handler gate their reasons already explain. The switch exists so
 # the selftest can exercise both settings; do not turn it off to unblock a twin.
 HANDLER_PAIR_RULE = True
-GATE_PARITY_KNOWN_MISMATCHES_MAX = 7
+GATE_PARITY_KNOWN_MISMATCHES_MAX = 6
 GATE_PARITY_KNOWN_MISMATCHES = {
     ("GET", "/api/v1/dex/perf/devices", "list_dex_perf_devices"): (
         "refused:GuaranteedState:Read", "confined:GuaranteedState:Read",
@@ -2388,10 +2388,6 @@ GATE_PARITY_KNOWN_MISMATCHES = {
         "refused:GuaranteedState:Read", "confined:GuaranteedState:Read",
         "the MCP handler shares a dispatch branch with other tools that this script cannot "
         "isolate, so the handler-side evidence the comparison needs cannot be read"),
-    ("GET", "/api/v1/inventory/tables", "list_inventory_tables"): (
-        "plain:Inventory:Read", "denied:Infrastructure:Read",
-        "REST requires Inventory:Read, the MCP tool Infrastructure:Read; the MCP gate "
-        "alignment is tracked by #6329"),
     ("GET", "/api/v1/rbac/roles", "discover_permissions"): (
         "plain:UserManagement:Read",
         "denied:Infrastructure:Read; handler also gates on plain:UserManagement:Read",

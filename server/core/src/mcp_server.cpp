@@ -1013,7 +1013,10 @@ static const ToolDef kTools[] = {
      "because the stored blob nests too deeply or holds an object of more than 2000 keys) and, "
      "when one row alone exceeds the response budget, `results_excluded_by_size`. Paging is best "
      "effort: a row written or removed between two pages moves the boundary. A wrong-typed "
-     "argument is an error, never ignored. An unavailable store is a retryable error "
+     "argument is an error, never ignored. Requires Inventory:Read; a management-group-confined "
+     "caller reads only its own devices' rows (the scope is applied before `limit` and `offset`, so "
+     "a page is full of them and `scope_basis` is `authority_scoped`). A service-scoped token is "
+     "refused. An unavailable store is a retryable error "
      "(`retry_after_ms`), never an empty result.",
      R"({"type":"object","properties":{"agent_id":{"type":"string","maxLength":256,"description":"Only this agent's rows"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's rows"},"since":{"type":"integer","minimum":0,"description":"Inclusive lower bound on the collection time, epoch seconds"},"until":{"type":"integer","minimum":1,"description":"Inclusive upper bound on the collection time, epoch seconds"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Page size, 1..1000. Above 1000 is clamped to 1000; below 1 or not an integer is an error"},"offset":{"type":"integer","minimum":0,"maximum":100000,"default":0,"description":"Rows to skip; use the previous page's next_offset. Never clamped: above 100000 is an error"}}})",
      R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_offset":{"type":["integer","null"],"description":"The offset of the next page, or null when there is none to name"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_offset","results_excluded_by_poison"]})j"},
@@ -1021,7 +1024,9 @@ static const ToolDef kTools[] = {
     {"list_inventory_tables",
      "List the available generic inventory data types (one per reporting plugin) with the number of "
      "agents that reported each and the latest collection time. The typed daily-sync sources are "
-     "not listed; use their typed tools. An unavailable store is a retryable error "
+     "not listed; use their typed tools. Requires Inventory:Read; a management-group-confined caller "
+     "sees the counts and times over its own devices only (`scope_basis` is `authority_scoped`). A "
+     "service-scoped token is refused. An unavailable store is a retryable error "
      "(`retry_after_ms`), never an empty list.",
      R"({"type":"object","properties":{}})",
      R"j({"type":"object","properties":{"tables":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"agent_count":{"type":"integer"},"last_collected":{"type":"integer"}},"required":["plugin","agent_count","last_collected"]}},"scope_basis":{"type":"string","description":"authority_scoped when the list was narrowed to the caller's authority"}},"required":["tables"]})j"},
@@ -1034,7 +1039,9 @@ static const ToolDef kTools[] = {
      "query_inventory: `results` (each row's `data` is the stored JSON value, or the stored text "
      "as a string when it is not JSON), `next_offset`, `result_truncated_by_cap`, "
      "`results_excluded_by_poison` and, when set, `results_excluded_by_size`. A wrong-typed "
-     "argument is an error, never ignored. An unavailable store is a retryable error "
+     "argument is an error, never ignored. Requires Inventory:Read; an agent outside a "
+     "management-group-confined caller's scope reads as one with no data (an empty `results`). A "
+     "service-scoped token is refused. An unavailable store is a retryable error "
      "(`retry_after_ms`), never an empty result.",
      R"({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Agent ID"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's row"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":1000,"description":"Page size, 1..1000. Above 1000 is clamped to 1000; below 1 or not an integer is an error"},"offset":{"type":"integer","minimum":0,"maximum":100000,"default":0,"description":"Rows to skip; use the previous page's next_offset"}},"required":["agent_id"]})",
      R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_offset":{"type":["integer","null"],"description":"The offset of the next page, or null when there is none to name"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_offset","results_excluded_by_poison"]})j"},
@@ -1056,8 +1063,7 @@ static const ToolDef kTools[] = {
      "machine-context Windows Installer products are kind pkg (ecosystem msi). "
      "Filter by software `name` and/or `agent_id`. "
      "This is DISTINCT from "
-     "query_inventory/get_agent_inventory, which read the generic per-source blob store on "
-     "Infrastructure:Read. Requires Inventory:Read (#3290 Phase 2: the sole gate is the ADR-0017 "
+     "query_inventory/get_agent_inventory, which read the generic per-source blob store. Requires Inventory:Read (#3290 Phase 2: the sole gate is the ADR-0017 "
      "admit-then-filter fleet-read gate). Results are scoped to the caller's management groups "
      "AND, for a service-scoped API token, to that token's service-tagged agents (the intersection "
      "of both when both apply): the scope is applied in SQL (up to 10000 visible devices), so a "
@@ -6405,9 +6411,13 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     // a real, filtered answer instead of a blanket 403.
     {"query_responses", {"Response", "Read", ServiceScopeClass::confined}},
     {"aggregate_responses", {"Response", "Read", ServiceScopeClass::confined}},
-    {"query_inventory", {"Infrastructure", "Read"}},
-    {"list_inventory_tables", {"Infrastructure", "Read"}},
-    {"get_agent_inventory", {"Infrastructure", "Read"}},
+    // The generic inventory reads gate on the fleet-read chokepoint (their handlers call
+    // fleet_read_fn_ with exactly this pair), which confines a scoped caller to its devices in the
+    // store query. The class stays the default `denied`: a service-scoped token is refused before
+    // the handler, deny-first, exactly as on the REST twins.
+    {"query_inventory", {"Inventory", "Read"}},
+    {"list_inventory_tables", {"Inventory", "Read"}},
+    {"get_agent_inventory", {"Inventory", "Read"}},
     {"query_installed_software", {"Inventory", "Read", ServiceScopeClass::confined}},
     // M.9: the catalogue twins read a FLEET-WIDE rollup that cannot be scoped to a service tag,
     // so they keep the default-deny class (C8 refuses a service-scoped token before the handler).
@@ -15340,14 +15350,22 @@ McpServer::HandlerFn McpServer::build_handler(
 
             // ── query_inventory ───────────────────────────────────────────
             if (tool_name == "query_inventory") {
-                if (!tier_allows(tier, "Infrastructure", "Read")) {
-                    res.set_content(
-                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
-                        "application/json");
+                // The fleet-read chokepoint (admit-then-filter) is the SOLE gate in this handler:
+                // no separate tier_allows/perm_fn (the C8 gate above has already tier-checked this
+                // tool's pair for every principal class, and a stacked perm_fn would refuse the
+                // group-scoped caller this gate admits). A service-scoped token never reaches this
+                // point (the tool class is `denied`). Unwired fails closed.
+                if (!fleet_read_fn_) {
+                    spdlog::error("query_inventory: fleet_read_fn_ unwired - misconfigured call site; "
+                                  "failing closed");
+                    mcp_audit("failure");
+                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                                    "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Infrastructure", "Read"))
-                    return;
+                auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
+                if (!gate.admitted)
+                    return; // gate already wrote the A4 error body + status
                 if (!inventory_store || !inventory_store->is_open()) {
                     res.set_content(
                         error_response(id, kInternalError, "Inventory store unavailable"),
@@ -15364,8 +15382,6 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "application/json");
                     return;
                 }
-                // The agent scope: unrestricted until the fleet-read gate narrows it.
-                const authz::VisibleSet visible = std::nullopt;
                 InventoryQuery iq;
                 iq.agent_id = parsed->agent_id;
                 iq.plugin = parsed->plugin;
@@ -15376,7 +15392,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 bool inventory_truncated = false;
                 InventoryPageInfo page_info;
                 auto records = inventory_store->query(
-                    iq, inventory_read::effective_agent_set(visible, parsed->agent_id),
+                    iq, inventory_read::effective_agent_set(gate.scope, parsed->agent_id),
                     &inventory_truncated, &page_info);
                 if (!records) {
                     mcp_audit("failure", "inventory store degraded; query");
@@ -15388,30 +15404,37 @@ McpServer::HandlerFn McpServer::build_handler(
                 const auto page = inventory_read::project_page(*records, page_info, parsed->offset);
                 mcp_audit("success");
                 res.set_content(success_response(id, inventory_page_result(page, inventory_truncated,
-                                                                           visible.has_value())),
+                                                                           gate.scope.has_value())),
                                 "application/json");
                 return;
             }
 
             // ── list_inventory_tables ─────────────────────────────────────
             if (tool_name == "list_inventory_tables") {
-                if (!tier_allows(tier, "Infrastructure", "Read")) {
-                    res.set_content(
-                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
-                        "application/json");
+                // The fleet-read chokepoint (admit-then-filter) is the SOLE gate in this handler:
+                // no separate tier_allows/perm_fn (the C8 gate above has already tier-checked this
+                // tool's pair for every principal class, and a stacked perm_fn would refuse the
+                // group-scoped caller this gate admits). A service-scoped token never reaches this
+                // point (the tool class is `denied`). Unwired fails closed.
+                if (!fleet_read_fn_) {
+                    spdlog::error("list_inventory_tables: fleet_read_fn_ unwired - misconfigured call site; "
+                                  "failing closed");
+                    mcp_audit("failure");
+                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                                    "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Infrastructure", "Read"))
-                    return;
+                auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
+                if (!gate.admitted)
+                    return; // gate already wrote the A4 error body + status
                 if (!inventory_store || !inventory_store->is_open()) {
                     res.set_content(
                         error_response(id, kInternalError, "Inventory store unavailable"),
                         "application/json");
                     return;
                 }
-                const authz::VisibleSet visible = std::nullopt;
                 auto tables = inventory_store->list_tables(
-                    inventory_read::effective_agent_set(visible, std::string()));
+                    inventory_read::effective_agent_set(gate.scope, std::string()));
                 if (!tables) {
                     mcp_audit("failure", "inventory store degraded; list tables");
                     res.set_content(a4_error(kInternalError, "Inventory store degraded",
@@ -15421,7 +15444,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 JObj body;
                 body.raw("tables", inventory_read::json_text(inventory_read::project_tables(*tables)));
-                if (visible)
+                if (gate.scope)
                     body.add("scope_basis", "authority_scoped");
                 const auto text = body.str();
                 mcp_audit("success");
@@ -15433,14 +15456,22 @@ McpServer::HandlerFn McpServer::build_handler(
 
             // ── get_agent_inventory ───────────────────────────────────────
             if (tool_name == "get_agent_inventory") {
-                if (!tier_allows(tier, "Infrastructure", "Read")) {
-                    res.set_content(
-                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
-                        "application/json");
+                // The fleet-read chokepoint (admit-then-filter) is the SOLE gate in this handler:
+                // no separate tier_allows/perm_fn (the C8 gate above has already tier-checked this
+                // tool's pair for every principal class, and a stacked perm_fn would refuse the
+                // group-scoped caller this gate admits). A service-scoped token never reaches this
+                // point (the tool class is `denied`). Unwired fails closed.
+                if (!fleet_read_fn_) {
+                    spdlog::error("get_agent_inventory: fleet_read_fn_ unwired - misconfigured call site; "
+                                  "failing closed");
+                    mcp_audit("failure");
+                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                                    "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Infrastructure", "Read"))
-                    return;
+                auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
+                if (!gate.admitted)
+                    return; // gate already wrote the A4 error body + status
                 if (!inventory_store || !inventory_store->is_open()) {
                     res.set_content(
                         error_response(id, kInternalError, "Inventory store unavailable"),
@@ -15460,7 +15491,6 @@ McpServer::HandlerFn McpServer::build_handler(
                 const std::string agent_id = parsed->agent_id;
                 if (refuse_unsafe_agent_id(agent_id)) // the success row below carries the id
                     return;
-                const authz::VisibleSet visible = std::nullopt;
                 InventoryQuery iq;
                 iq.agent_id = agent_id;
                 iq.plugin = parsed->plugin;
@@ -15469,7 +15499,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 bool inventory_truncated = false;
                 InventoryPageInfo page_info;
                 auto records = inventory_store->query(
-                    iq, inventory_read::effective_agent_set(visible, agent_id),
+                    iq, inventory_read::effective_agent_set(gate.scope, agent_id),
                     &inventory_truncated, &page_info);
                 if (!records) {
                     mcp_audit("failure", "inventory store degraded; get agent");
@@ -15481,7 +15511,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 const auto page = inventory_read::project_page(*records, page_info, parsed->offset);
                 mcp_audit("success", agent_id);
                 res.set_content(success_response(id, inventory_page_result(page, inventory_truncated,
-                                                                           visible.has_value())),
+                                                                           gate.scope.has_value())),
                                 "application/json");
                 return;
             }
@@ -19503,7 +19533,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 InventoryQuery iq;
                 iq.limit = 5000;
                 bool inv_truncated = false;
-                auto records_raw = inventory_store->query(iq, std::nullopt, &inv_truncated);
+                // The gate's scope is pushed into the store: the cap applies after confinement.
+                auto records_raw = inventory_store->query(
+                    iq, inventory_read::effective_agent_set(gate.scope, std::string()),
+                    &inv_truncated);
                 if (!records_raw) {
                     (void)audit_fn(req, "result_set.create", "failure", "ResultSet", "",
                                    "reason=store_degraded source_kind=inventory_query");
@@ -19536,15 +19569,11 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                // Narrow to the caller's admitted scope BEFORE evaluation - gate.scope
-                // is the sole filter, mirroring preview_scope_targets' own fix above.
+                // gate.scope is the sole filter and was applied by the store read above.
                 std::vector<std::pair<std::string, std::string>> records;
                 records.reserve(records_raw->size());
-                for (const auto& r : *records_raw) {
-                    if (!authz::in_scope(gate.scope, r.agent_id))
-                        continue;
+                for (const auto& r : *records_raw)
                     records.emplace_back(r.agent_id + "|" + r.plugin, r.data_json);
-                }
                 // #4496: fold poison-exclusion into the SAME M1
                 // dispatch-targeting-invariant refusal as inv_truncated just
                 // above, rather than a silent flag - this tool MATERIALISES
