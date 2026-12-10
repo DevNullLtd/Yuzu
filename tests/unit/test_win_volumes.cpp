@@ -277,8 +277,9 @@ TEST_CASE("read_volumes answers Completed with no volume on a host that is not W
 #endif
 
 #ifdef _WIN32
-// The D6 timing case: the real walk of this host's volumes, inside its deadline.
-TEST_CASE("read_volumes reads this host's volumes inside kVolumesDeadline",
+// A smoke test of the real walk of this host's volumes. The D6 figure is a measurement made by hand
+// on a real host and recorded in ADR-3008; a wall-clock assertion here would fail on a loaded runner.
+TEST_CASE("read_volumes reads this host's volumes and completes",
           "[bounded_os_call][agent]") {
     const auto r = read_volumes(yuzu::agent::win::kVolumesDeadline);
     REQUIRE(r.status == BoundedStatus::Completed);
