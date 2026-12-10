@@ -978,7 +978,7 @@ TEST_CASE("scan candidates: the name alone decides what is opened", "[certificat
     for (const auto& [name, want] : table)
         CHECK(scan::candidate(name) == want);
     // the relatives of the certificate are the last ten tier 1 extensions and nothing else changed
-    CHECK(scan::kTier1Extensions.size() == 25);
+    CHECK(scan::kTier1Extensions.size() == 31);
     CHECK(scan::kRelativeExtensions.size() == 10);
 }
 
