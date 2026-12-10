@@ -18,7 +18,7 @@ scope: >-
 builds-on: >-
   ADR-3008 (bounded OS calls in agent core), ADR-0033 (restricted tier for stored rows)
 related: ["3008-bounded-os-calls-in-agent-core", "3011-agent-secret-delivery", "0070-cryptographic-asset-inventory-placement"]
-context-refs: ["agents/plugins/certificates/README.md", "agents/shared/cert_object.hpp", "agents/shared/cert_rows.hpp", "agents/core/include/yuzu/agent/win_cert_store_read.hpp", "agents/core/include/yuzu/agent/keychain_read.hpp", "agents/plugins/certificates/src/protocols_action.hpp", "agents/plugins/certificates/src/protocols_model.hpp", "agents/shared/cert_ssh_blob.hpp", "agents/shared/cert_ssh.hpp", "agents/shared/cert_openpgp.hpp", "agents/shared/cert_keybox.hpp", "agents/plugins/certificates/src/certificates_ssh_openpgp.hpp", "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp", "docs/crypto-slice2-certificate-design.md"]
+context-refs: ["agents/plugins/certificates/README.md", "agents/shared/cert_object.hpp", "agents/shared/cert_rows.hpp", "agents/core/include/yuzu/agent/win_cert_store_read.hpp", "agents/core/include/yuzu/agent/keychain_read.hpp", "agents/plugins/certificates/src/protocols_action.hpp", "agents/plugins/certificates/src/protocols_model.hpp", "agents/shared/cert_ssh_blob.hpp", "agents/shared/cert_ssh.hpp", "agents/shared/cert_openpgp.hpp", "agents/shared/cert_keybox.hpp", "agents/shared/cert_revocation.hpp", "agents/shared/cert_request.hpp", "agents/shared/cert_signed_relatives.hpp", "agents/shared/cert_cvc.hpp", "agents/shared/cert_cms.hpp", "agents/shared/cert_efi_siglist.hpp", "agents/core/include/yuzu/agent/efi_variable_read.hpp", "agents/plugins/certificates/src/certificates_firmware.hpp", "agents/plugins/certificates/src/certificates_ssh_openpgp.hpp", "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp", "docs/crypto-slice2-certificate-design.md"]
 ---
 
 # ADR-3010: On-demand certificate discovery
@@ -102,6 +102,10 @@ personal data (ADR-0070 D8). The rows are visible at the Forensics read tier onl
 `AdminOrApproval`. (2) A public keyring carries the names and e-mail addresses of other people (the key owner's
 correspondents), not only the key owner's.
 
+**Owner ruling 2026-12-10, on the Secure Boot variables.** `discover` reads the certificates in the Secure Boot variables PK, KEK, db and dbx as source kind `firmware`. The subjects are platform, operating-system and firmware vendor names, plus any key the machine's owner enrolled. Join effect: joined to the device record, a row shows which keys a device trusts to boot and which it has revoked, and an owner-enrolled key's subject can name a person or a team. Rows are Forensics tier (D2); the signature owner GUID and the variable name are the only other values kept.
+
+**Owner ruling 2026-12-10, on the Machine Owner Key lists.** `discover` reads the certificates in the Machine Owner Key lists (MokListRT, MokListXRT). A key is enrolled by whoever administers the machine, so its subject is often a person, a team or an organisation. Join effect: joined to the device record, a row links that name to the device, and the same key on several devices links them to one enrolling party. Rows are Forensics tier; no other variable content is kept.
+
 **ADR-0070 D8, item by item.** The items that decision owes are each stated here as met, recorded or not collected, except the declared departures (fleet-wide versus single-target, the DPIA, and the owner rule below that also accepts a root-owned file), each with its ruling date.
 - *Key comments and option values* (per-user material is not machine-scope): never emitted, as above.
 - *Which files are read:* only the `.pub` halves, `authorized_keys`, `authorized_keys2` and `known_hosts`, and public keyrings. A private key file is not opened by name in a directory named `.ssh` or `.gnupg`: such a directory is read by file name only wherever a root meets it, by its dedicated root or by any other root (D10a), and the names are public material, so a certificate file or an extensionless file in one is not opened either. The guarantee is by name: a private key saved under an admitted name (`x.pub`, `authorized_keys`) is read whole and run through the line grammar, which emits nothing from it. The general `scan` rule sniffs the first 64 KiB of an extensionless file outside those directories
@@ -152,6 +156,59 @@ stay the one `scan:user_profiles` row. Source ids are `linux:ssh:/etc/ssh`, `mac
 refuses the Linux and macOS sources as it refuses the trust roots (`inaccessible`, `read_failed`); a ProgramData lookup
 that fails is one failing source, `win:ssh`, with the same state and reason.
 
+**Firmware sources.** `discover` and `walk` (through the `discover` stage of its plan) also read the certificates held in
+the UEFI Secure Boot variables, as three sources of kind `firmware`: `firmware:secure_boot` (the variables `PK`, `KEK`,
+`db` and `dbx`, read in that order), `firmware:mok` (the shim's `MokListRT` and `MokListXRT`) and `firmware:tpm_ek` (the
+TPM endorsement certificate). `scan` refuses the kind with `bad_source_kinds`, as it refuses every other kind of `discover`.
+
+| OS | Firmware sources and their coverage |
+|---|---|
+| Linux | `firmware:secure_boot` and `firmware:mok` are read: each variable by one call of agent core's bounded read of a firmware variable, a closed set of six variables mapped to fixed files of `/sys/firmware/efi/efivars` (ADR-3008 D6), with no caller-supplied path or name and no privilege enabled. `firmware:tpm_ek` is `unsupported` with `not_supported_here`. |
+| macOS | `firmware:secure_boot`, `firmware:mok` and `firmware:tpm_ek` are each `unsupported` with `not_supported_here`: this build has no read of a firmware variable on macOS and makes no call. |
+| Windows | `firmware:secure_boot`, `firmware:mok` and `firmware:tpm_ek` are each `unsupported` with `not_supported_here`: reading a firmware variable on Windows needs a privilege the agent does not enable, so this build makes no call. |
+
+TPM endorsement certificates are unsupported on every OS: no read of one exists in agent core. A source is never removed
+from the plan for this reason; it answers its own coverage row.
+
+What a call answered, and the coverage row it gives the variable, token for token:
+
+| The call or the variable | Coverage state | Reason |
+|---|---|---|
+| a call that did not complete: timed out, or rejected | `inaccessible` | `deadline_exceeded` |
+| a call that did not complete: busy | `inaccessible` | `call_in_progress` |
+| a call that did not complete: abandoned | `inaccessible` | `abandoned_call_pending` |
+| absent (no `efi` directory under a sysfs `/sys/firmware`, or no such variable on a mounted `efivarfs`) | no row, no gap | none |
+| permission denied | `inaccessible` | `permission_denied` |
+| a variable filesystem this process cannot read as one (`efivars` is not an `efivarfs`, or `/sys/firmware` is not sysfs or cannot be examined) | `inaccessible` | `not_readable` |
+| any other failure (an open, a read, a descriptor that is not a regular file, a variable shorter than its attribute prefix) | `inaccessible` | `read_failed` |
+| more than 1 MiB of data in the variable | `partial` | `walk_budget` (no row of that variable) |
+| more than 4,096 certificates in the variable | `partial` | `walk_budget` (the first 4,096 are kept) |
+| a signature list that does not frame to its end, or a list of a type this build does not read | `partial` | `format_unsupported` (the certificates framed are kept) |
+| a read this OS does not have | `unsupported` | `not_supported_here` |
+
+A variable that was not read is never reported as absent: `absent` is only what the firmware interface says. A source is
+`complete` when every one of its variables was read or is absent, and `complete` with the reason `absent` when all are
+absent; a source in which no variable was read or is absent gives no answer, and its coverage row carries the state and
+reason of its first variable; otherwise each variable not read is a gap that makes the source `partial`, and the
+certificates of the variables that were read are still delivered. A hash in a signature list is counted and gives no
+row, so a `dbx` of hashes alone is `complete` with no rows. An answer that reads the `firmware` kind is
+`coverage=partial` on every OS, because the TPM source is unsupported on every OS and the trailer of `discover` counts
+every source that is not complete (D11); `coverage=complete` is reachable only for a request whose `source_kinds` leaves
+`firmware` out.
+
+A firmware certificate is an `x509` object whose place is the variable. Its `store_id` and `store_or_path` are
+`efi:<variable>` (`efi:PK`, `efi:KEK`, `efi:db`, `efi:dbx`, `efi:MokListRT` or `efi:MokListXRT`) and its discriminator is
+`<owner GUID>#<n>`, where n counts the earlier entries of that variable with the same owner GUID and the same bytes (0
+for the first). The variable is part of where a certificate sits, so one certificate in `db` and in `dbx` is two
+occurrences, as is one certificate under two owners or twice under one owner. The properties `efi.variable` and
+`efi.owner` carry the same two values for filters. The row says which variable a certificate was read from and nothing
+more: no field says that a certificate is trusted or enrolled. Like every certificates row, a firmware row is read at the
+Forensics tier (D2).
+
+**Residual.** `absent` takes the kernel's word: a sysfs `/sys/firmware` with no `efi` directory. A `/sys/firmware` that is
+not sysfs (a container runtime that masks it with its own filesystem) or that cannot be examined reads `inaccessible` with
+`not_readable`.
+
 The first build of this decision also read the `My` store of an unloaded profile from its directory on
 disk. The owner ruled on 2026-12-04 that this change does not read an unloaded profile's `My` store from
 disk: the content reader's behaviour on user directories is not yet measured (#9317) and the reads that
@@ -190,7 +247,8 @@ operating system.
 - An object over 4 MiB (`kMaxObjectBytes`) is the most the agent decodes and keeps after hashing it. It is
   reported with decode `skipped`, note `over_object_bound`, no `bytes` rows, and
   makes its source's coverage `partial`. An object up to that size is delivered with its exact bytes,
-  as the content reader read them: discover adds no control against a torn read beyond the reader's own
+  except a certificate request (kind `csr`), which is delivered without `bytes` rows (D9). The bytes
+  are as the content reader read them: discover adds no control against a torn read beyond the reader's own
   stamp check (#9364), so a file over one 1 MiB chunk can be spliced by a rewrite the stamp cannot see,
   and the `id` and the `bytes` rows then describe the spliced read.
 - The bounds limit what is reported, not the transient memory of a read. A reader holds the object it is
@@ -209,10 +267,15 @@ operating system.
   object is still delivered with what was read and its exact bytes. The limit is one constant.
 - A property over 64 KiB (`kMaxPropBytes`) is a `prop` row with value `-`, its real length and
   note `prop_over_bound`, and makes coverage `partial`.
+- A firmware variable is read whole, at most 1 MiB of data after its four attribute octets (`kMaxEfiVariableBytes`): a
+  larger one is `too_large`, gives no row and makes its source `partial` with `walk_budget`, and is never a truncated
+  read. The signature lists of one variable give at most 4,096 certificates (`kMaxSigListCerts`, the same number as
+  the cap of one container); past it the walk stops, the first 4,096 are kept and the source is `partial` with
+  `walk_budget`.
 - A slice is 8 MiB less a 1 MiB tail reserve (`kSliceBytes`, `kTailReserve`); the largest row is
   192 KiB, and a `static_assert` proves a fresh slice always writes at least one row, so no
   cursor can repeat forever.
-- Every new blocking read of a store or a keychain, and the read of a file's content, is an exported
+- Every new blocking read of a store or a keychain, the read of a file's content and the read of a firmware variable is an exported
   agent-core function on `detail::bounded_single_flight` with its own slot and deadline (ADR-3008 D1, D2);
   the D6 table of that ADR lists them. Two kinds of read are not on the driver and run on the action
   thread under the action's cooperative 60 second deadline: the Windows registry reads that list the
@@ -234,7 +297,11 @@ between two slices is missed and one added above it is seen. Inside a run of ide
 the position carries the run's identity and length with the count already delivered; the count is
 used only while the run is still that run at that length, and otherwise the whole run is delivered
 again (a duplicate, never a skip). The console user's login keychain resumes by object identity and
-restarts from its first certificate when the recorded one is gone. A `discover` or `scan` file source lists a directory whole, at most 50,000 names (`WalkLimits::max_dir_entries`, the cap the
+restarts from its first certificate when the recorded one is gone. A firmware source (D5) reads its variables whole on
+every slice and positions by `<index>@<occurrence id>`, the index and the occurrence id of the entry about to be
+delivered: a resume starts at the recorded index when that occurrence is still there, at the place that occurrence is
+when the list shifted, and at the first entry when it is gone (a duplicate, never a skip). An entry that is added, or
+that moves, ahead of the resume point between two slices is not delivered, and nothing reports a gap. A `discover` or `scan` file source lists a directory whole, at most 50,000 names (`WalkLimits::max_dir_entries`, the cap the
 file search uses): a directory over it is skipped whole, none of its entries is read, and its source is `partial` with
 `walk_budget`. Only the disk root of `walk` (D12) sets `paged_dirs`; no other certificates source does. There a directory over
 the cap is read in pages. The page listing is interruptible: it asks the slice's stop hook as it reads names and answers an
@@ -269,8 +336,8 @@ before the validity period) is not delivered: no row and no byte of it leaves th
 and its source is `partial` with reason `unreadable_file`. The test is one predicate
 (`CertWalk::certificate_shaped`) to reverse.
 
-**The SSH and OpenPGP kinds.** The `kind` column carries four values: `x509`, `ssh_cert`, `ssh_key` and `openpgp`.
-Each has one pure decoder in `agents/shared`, reached through the one decode seam of the slice driver (the decoder
+**The SSH and OpenPGP kinds.** The `kind` column carries eleven values: `x509`, `ssh_cert`, `ssh_key` and `openpgp`,
+which this paragraph describes, and the seven relatives of the certificate described after it. Each of the four has one pure decoder in `agents/shared`, reached through the one decode seam of the slice driver (the decoder
 function takes the object's kind): `cert_ssh.hpp` over `cert_ssh_blob.hpp`, the SSH blob decoder that
 `remote_access_audit` reads through as well, so there is one SSH decoder; `cert_openpgp.hpp` for OpenPGP keyrings; and
 `cert_keybox.hpp` for the GnuPG keybox container, whose OpenPGP blobs go to the OpenPGP decoder and whose X.509 blobs are
@@ -301,12 +368,46 @@ and a key expiration of zero is no expiry; `expires` is the creation time plus t
 type 0x20 self-signature before the first subkey is a revocation; a type 0x18 or 0x28 signature belongs to the nearest
 preceding subkey. Signatures are read and never verified: no row says a key is valid or trusted.
 
+**The relatives of the certificate.** Seven more values of `kind` name the objects that sit beside a certificate: `crl`
+(a revocation list, RFC 5280), `ocsp_response` (RFC 6960), `csr` (a PKCS#10 certification request, RFC 2986), `attr_cert`
+(an RFC 5755 version 2 attribute certificate), `ctl` (a Microsoft certificate trust list), `timestamp_token` (an RFC 3161
+token) and `cvc` (a card verifiable certificate, BSI TR-03110). `scan` and `walk` read them from files (D10b);
+`discover`'s stores and file sources read certificates only. Each has one pure in-tree decoder in `agents/shared`, reached
+through the same decode seam: `cert_revocation.hpp` (`crl`, `ocsp_response`), `cert_request.hpp` (`csr`, `attr_cert`),
+`cert_signed_relatives.hpp` over the SignedData walk of `cert_cms.hpp` (`ctl`, `timestamp_token`) and `cert_cvc.hpp`
+(`cvc`), all on the DER reader of `cert_der.hpp` and none including a library, so `agents/shared` has no second OpenSSL
+exception. The signature lists of a firmware variable are framed by the pure `cert_efi_siglist.hpp` (D5).
+
+Acceptance is structural and total: the bytes are exactly one definite-length object with no byte after it, every TLV
+reads to the nesting cap of the DER reader, and each part a decoder names is present in its place with its tag; anything
+else is refused and is never an object; a file with a relatives extension, or a PEM block with a relatives label (D10b), that
+is refused makes its source `partial` with `unreadable_file`. A revocation list or an OCSP response whose issuer, key
+identifier or responder is over the bound of one value (64 KiB; a key identifier or responder key of more than 32,768
+octets, which is 64 KiB as hex) is refused the same way, and no value is emitted cut. A trust list is accepted
+only under its own content type and a timestamp token only under its own: a token of the other type is refused however
+well formed its content is. Signatures are read for their framing and never verified, so no row says that a list, a
+response or a token is valid or authentic. **Entries are counted and never listed:** the revoked entries of a list
+(`crl.entries`), the trusted subjects of a trust list (`ctl.entries`) and the single responses of an OCSP response
+(`ocsp.responses`, `ocsp.good`, `ocsp.revoked`, `ocsp.unknown`) are found by walking the TLVs, which cannot run past the
+object, and counted, so the size of a record does not depend on how many there are; the serial numbers of the revoked
+entries and the certificates a response or a trust list carries are not emitted. **No URL an object names is ever
+fetched** (a distribution point, an authority information access address, a responder, a time-stamp authority): the plugin
+and the shared decoders name no network client, and `tests/test_certificates_no_key_material.py` fails on a spelling of one.
+
+**A certificate request.** Only the `extensionRequest` attribute of a request is entered (its subject alternative names
+become `san` rows); the other attributes are counted (`csr.attributes`) and passed over by tag and length, their values
+read by no code. A request is delivered without `bytes` rows, because its attributes can hold a challenge password in
+clear text and its signature covers the attributes, so no part of its bytes is written and none is blanked: a value of a
+request over 4,096 bytes is `-` and the `cert` row carries the note `value_unlocated`. Every other row of a request is
+written as for any kind, and every other kind keeps its `bytes` rows. The `id` of a request is the SHA-256 of the whole
+request, attributes included.
+
 ### D10. `scan` searches the places a certificate is likely to have been left
 
 `scan` is `discover`'s driver (slices, sealed cursor, coverage rows, filters, `as_of`) over a different plan, in
 the same plugin and under the same tier: every `scan` row is `StoredRowTier::ForensicsRead` (D2). The plan is a
 list of fixed roots, each one walk of one tree to a fixed depth, source kind `file` (a second `source_kinds`
-vocabulary: `discover` refuses `file` and `scan` refuses discover's six, both with `bad_source_kinds`, so neither
+vocabulary: `discover` refuses `file` and `scan` refuses discover's seven, both with `bad_source_kinds`, so neither
 silently reads nothing). A cursor of one action is refused by the other because the plan it names differs; on
 Linux a changed list of local users is a changed plan (`bad_cursor`).
 
@@ -358,6 +459,18 @@ public key block) and GnuPG keyboxes (`.kbx`, read by their magic); BKS has no m
 reported `unsupported` with `format_unsupported`, never parsed.** The Windows serialized store (`.sst`) is
 reported the same way until a Windows-written file exists to read against.
 
+**The relatives of the certificate (D10b, D9).** The ten extensions `.crl`, `.csr`, `.req`, `.p10`, `.stl`, `.tsr`,
+`.tst`, `.ocsp`, `.cvcert` and `.cvc` are tier 1 names, read in full by their decoders, so no tier 2 file is opened for
+one. A PEM file holds them in blocks labelled `X509 CRL`, `CERTIFICATE REQUEST`, `NEW CERTIFICATE REQUEST` or
+`ATTRIBUTE CERTIFICATE`, one object per block beside the certificate blocks; every other label is counted and never
+decoded. A DER file that is no certificate, PKCS#7 or PKCS#12 is the first of the decoders for `crl`, `csr`, `attr_cert`,
+`ocsp_response`, `ctl` and `timestamp_token`, in that order, that accepts its bytes; a SignedData that carries a trust list or a
+timestamp token is that object, with the certificates it carries after it. A tier 2 file that starts with the two bytes
+`0x7F 0x21` of a card verifiable certificate is a hit and is read as a `cvc`. A file with a relatives extension that no
+decoder accepts is `partial` with `unreadable_file` (`over_object_bound` when it is over the object bound), never a clean
+answer. A directory named `.ssh` or `.gnupg` opens only the file names listed above, whatever extension a file has, so a file
+there named for a relative is not opened.
+
 **Passwords and keys (D10c).** A scan takes at most one keystore password, and takes it by reference. The owner
 ruled on 2026-12-06 that the parameter `keystore_secret_ref` names a secret (a key in the `certificates` plugin's
 namespace, ADR-3011), never a value: no password is a parameter value, a stored parameter, an audit row or part of
@@ -408,10 +521,10 @@ certificate is left out.
 ADR-3011's residuals apply, among them that a gateway-routed agent is sent no secret. **No private key is parsed or
 returned:** key bags and key entries are skipped by their length without being parsed, and
 `tests/test_certificates_no_key_material.py` names, per file, what each reader may call. The buffer a read returns (the
-sniff, the read and the second read), each decrypted safe and each derived key are wiped on every exit after the read
-returns, a throw included. **Freed and not wiped:** the chunk copies the shared file reader
+sniff, the read and the second read), each decrypted safe, each derived key, the decoded body of each PEM relative block
+and its stripped base64 text are wiped on every exit after the read returns, a throw included. **Freed and not wiped:** the chunk copies the shared file reader
 (`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled when a read failed or a chunk call threw,
-OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it) and the base64 decode temporary of one de-armored OpenPGP line. The shared reader has other callers, so
+OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it), the base64 decode temporary of one de-armored OpenPGP line and what the base64 decoder had produced when it refused the body of a PEM relative block. The shared reader has other callers, so
 wiping it is a change of its own and not part of this one. A tier 2 file is read whole only on a certificate or PKCS#7
 block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
 bytes in memory: the claim is that none is parsed or returned, not that none is read and not that every copy is wiped.
@@ -559,7 +672,7 @@ send. The cursor is sealed under its own label (`yuzu.certificates.walk.cursor`)
 a walk cursor and the reverse; its bound is 65,408 bytes, the 64 KiB instruction-parameter limit less the request allowance,
 and the walk's depth, 45 levels, is the deepest position of 765-byte names that seals within it (`static_assert`s in
 `certificates_walk.hpp`). A directory deeper is `partial` with `walk_budget`, never an unsealable cursor. `source_kinds` accepts
-`discover`'s six kinds, `file` and `disk`; `discover` and `scan` refuse `disk`.
+`discover`'s seven kinds, `file` and `disk`; `discover` and `scan` refuse `disk`.
 
 **Gate.** `walk` is `ReadOnly` at `Security:Read`, risk `High`, `ExecuteGate::AdminOrApproval`, and declares
 `continuation_param = "cursor"`, the second row to do so after `file_search.search`: over raw MCP one approval covers the slices
