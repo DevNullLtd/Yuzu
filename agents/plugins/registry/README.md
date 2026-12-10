@@ -780,5 +780,5 @@ registry|unsupported|Windows registry is not available on this platform
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_a.hpp`
 - Tests: `tests/test_registry_definition.py` · `tests/test_registry_root_guard_lexical.py` · `tests/test_registry_verify_default_wiring_lexical.py` · `tests/unit/test_registry_core.cpp` · `tests/unit/test_registry_local_dispatcher.cpp` · `tests/unit/test_registry_parsers.cpp` · `tests/unit/test_registry_plan.cpp` · `tests/unit/test_registry_win_internals.cpp` · `tests/unit/test_registry_write_local_dispatcher.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
-- Changelog: `changelog.d/7877-registry-ancestor-chain.security.md` · `changelog.d/7877-registry-emit-delivery-outcome.fixed.md` · `changelog.d/8188-registry-verify-lane.changed.md` · `changelog.d/9019-registry-verify-undecided-and-ancestor.security.md`
+- Changelog: `changelog.d/10013-registry-sweeper-spin.fixed.md` · `changelog.d/7877-registry-ancestor-chain.security.md` · `changelog.d/7877-registry-emit-delivery-outcome.fixed.md` · `changelog.d/8188-registry-verify-lane.changed.md` · `changelog.d/9019-registry-verify-undecided-and-ancestor.security.md`
 <!-- END GENERATED -->

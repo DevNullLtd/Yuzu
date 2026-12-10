@@ -24,7 +24,9 @@
  * value over kInlineValueBytes (4096) is written `-` and its span is then mandatory, so the `bytes` rows
  * over that range are the value (a value over the bound with no span is written `-` with the note
  * `value_unlocated` on the cert row, never silently). An over-bound DN in the cert row is `-`; its span is
- * on the `field` rows x509.subject_name and x509.issuer_name. (2) External metadata that is not in the
+ * on the `field` rows x509.subject_name and x509.issuer_name. An object with no `bytes` rows (a certificate
+ * request, see ROW GENERATION) has no range for a span to name: such a value is written `-` and the cert row
+ * carries `value_unlocated`, for a name or a san value as for a field. (2) External metadata that is not in the
  * object (every `prop`: store properties, labels, trust settings, file times) is ALWAYS inline: text as text,
  * bytes as lowercase hex, `len` the raw length. The reader bounds one property at kMaxPropBytes (64 KiB
  * raw); a larger one is a prop row with value `-` and its real `len`, followed by the prop row
@@ -34,7 +36,11 @@
  * order: occ, prop*, then, when the identity rows are asked for, cert, field*, name*, san*, ext*, bytes*. The
  * group is never held as text: each row is built when it is its turn and handed to the caller, which writes
  * it or stops. The row index counts from the occ row, so `first_row` names the same row whether or not the
- * identity rows follow. A row before `first_row` is not built at all.
+ * identity rows follow. A row before `first_row` is not built at all. An object of kind `csr` is written with
+ * no `bytes` rows: a PKCS#10 request can hold its challenge password in clear text, and its signature covers
+ * the attributes, so no part of its bytes is written; every other row of its group is written as for any
+ * kind, and every other kind keeps its `bytes` rows. The id of a request is the SHA-256 of the whole request,
+ * attributes included.
  *
  * BUDGETS. A slice is kSliceBytes; the agent flushes output at 64 KiB (agent.cpp, kOutputFlushThreshold)
  * and the server stores up to 256 rows per instruction and agent (response_store.hpp,
@@ -286,6 +292,34 @@ inline constexpr KeyInfo kKeyTable[] = {
     {"openpgp.subkey.usage", FieldType::text, KeyWhere::field, "a usage a subkey's binding signature claims"},
     {"openpgp.subkey.expires", FieldType::time, KeyWhere::field, "a subkey's expiry as its binding signature claims it"},
     {"openpgp.subkey.revoked", FieldType::boolean, KeyWhere::field, "a revocation self-signature of the subkey is present"},
+    // ---- relatives of the certificate: revocation lists, OCSP responses, requests, attribute certificates, trust lists, timestamp tokens, card certificates ----
+    {"crl.number", FieldType::text, KeyWhere::field, "CRL number, uppercase hex with no leading zeros (absent when the list has none)"},
+    {"crl.entries", FieldType::integer, KeyWhere::field, "how many revoked entries the list holds (counted, never listed)"},
+    {"crl.delta", FieldType::boolean, KeyWhere::field, "true on a delta CRL (present only then)"},
+    {"crl.aki", FieldType::bytes, KeyWhere::field, "the list's authority key identifier"},
+    {"ocsp.status", FieldType::text, KeyWhere::field, "OCSP response status: successful, malformed_request, internal_error, try_later, sig_required or unauthorized"},
+    {"ocsp.responder", FieldType::text, KeyWhere::field, "the responder's name, or the hex of its key hash when the response names it by key"},
+    {"ocsp.responses", FieldType::integer, KeyWhere::field, "how many single responses a successful response holds"},
+    {"ocsp.good", FieldType::integer, KeyWhere::field, "how many of them say good"},
+    {"ocsp.revoked", FieldType::integer, KeyWhere::field, "how many of them say revoked"},
+    {"ocsp.unknown", FieldType::integer, KeyWhere::field, "how many of them say unknown"},
+    {"ocsp.certs", FieldType::integer, KeyWhere::field, "how many certificates the response carries (counted, not delivered)"},
+    {"csr.version", FieldType::integer, KeyWhere::field, "PKCS#10 request version number (1)"},
+    {"csr.attributes", FieldType::integer, KeyWhere::field, "how many attributes the request holds (only the extensionRequest attribute is entered)"},
+    {"ac.serial", FieldType::text, KeyWhere::field, "attribute certificate serial, uppercase hex with no leading zeros"},
+    {"ac.holder", FieldType::text, KeyWhere::field, "a holder of the attribute certificate: a base certificate's issuer name, then ;serial= and its serial in hex, or the first name of an entity name"},
+    {"ac.attributes", FieldType::integer, KeyWhere::field, "how many attributes the attribute certificate holds (their values are never read)"},
+    {"ctl.usage", FieldType::text, KeyWhere::field, "the subject usage OIDs of a certificate trust list, comma-joined"},
+    {"ctl.sequence", FieldType::text, KeyWhere::field, "the sequence number of a certificate trust list, hex"},
+    {"ctl.entries", FieldType::integer, KeyWhere::field, "how many trusted subjects the trust list holds (counted, never listed)"},
+    {"tst.policy", FieldType::oid, KeyWhere::field, "the policy of a timestamp token"},
+    {"tst.serial", FieldType::text, KeyWhere::field, "the serial number of a timestamp token, hex"},
+    {"tst.hash_alg", FieldType::text, KeyWhere::field, "the hash algorithm of a timestamp token's message imprint"},
+    {"tst.tsa", FieldType::text, KeyWhere::field, "the name of the time-stamping authority, when the token names one"},
+    {"cvc.profile", FieldType::integer, KeyWhere::field, "the profile identifier of a card verifiable certificate"},
+    {"cvc.role", FieldType::oid, KeyWhere::field, "the OID of the holder's authorisation template in a card verifiable certificate"},
+    {"efi.variable", FieldType::text, KeyWhere::prop, "the firmware variable a certificate was read from: PK, KEK, db, dbx, MokListRT or MokListXRT"},
+    {"efi.owner", FieldType::text, KeyWhere::prop, "the owner GUID of the signature entry a firmware certificate was read from"},
     // ---- occurrence properties ----
     {"occ.added", FieldType::time, KeyWhere::prop, "when the store recorded the certificate (store-added time)"},
     {"occ.modified", FieldType::time, KeyWhere::prop, "when the store last changed the entry"},
@@ -324,14 +358,14 @@ inline constexpr KeyInfo kKeyTable[] = {
     {"p11kit.distrust_after.email", FieldType::time, KeyWhere::prop, "p11-kit: e-mail distrust-after"},
     {"p11kit.label", FieldType::text, KeyWhere::prop, "p11-kit label"},
     // ---- columns of the occurrence and of the object, filterable like any key ----
-    {"occ.source_kind", FieldType::text, KeyWhere::occ_column, "machine, user, service, policy, enterprise, trust, file or disk"},
+    {"occ.source_kind", FieldType::text, KeyWhere::occ_column, "machine, user, service, policy, enterprise, trust, firmware, file or disk"},
     {"occ.source_id", FieldType::text, KeyWhere::occ_column, "the source's id"},
     {"occ.store_id", FieldType::text, KeyWhere::occ_column, "canonical store id"},
     {"occ.store_or_path", FieldType::text, KeyWhere::occ_column, "store name or file path"},
     {"occ.user", FieldType::text, KeyWhere::occ_column, "user of a per-user place"},
     {"occ.container", FieldType::text, KeyWhere::occ_column, "container (service) of a place"},
     {"occ.alias", FieldType::text, KeyWhere::occ_column, "alias in the store"},
-    {"kind", FieldType::text, KeyWhere::object, "x509, ssh_cert, ssh_key or openpgp"},
+    {"kind", FieldType::text, KeyWhere::object, "x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc"},
 };
 
 /// Keys with a part the table cannot spell: a dotted OID or a property id after the prefix.
@@ -455,7 +489,10 @@ inline void put_inline(std::string& row, std::string_view v) {
 /// Writes one occurrence's row group, one row at a time, in the fixed order (see the banner). `fn` is called
 /// as `fn(index, row)` with the row text (no newline) and returns false to stop; for_each_row returns false
 /// when it was stopped, true when the whole group was written. A row whose index is below `first_row` is not
-/// built. `bytes` are the object's exact bytes, written as `bytes` rows unless the object was skipped.
+/// built. `bytes` are the object's exact bytes, written as `bytes` rows unless the object was skipped or is a
+/// certificate request (kind csr): a request holds its challenge password in clear text and its signature covers
+/// it, so it gets no `bytes` row, and a field, name or san value of it over kInlineValueBytes is written `-` with
+/// the cert row's note `value_unlocated` (no range of bytes is delivered for a span to name).
 template <class Fn>
 bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes, const Occurrence& occ,
                   bool with_identity_rows, std::size_t first_row, Fn&& fn) {
@@ -521,10 +558,15 @@ bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes,
     if (!with_identity_rows)
         return true;
 
+    const bool withhold_bytes = rec.kind == Kind::csr; // see the banner: ROW GENERATION
+    const auto over_bound = [](const std::string& v) { return v.size() > kInlineValueBytes; };
     bool unlocated = false;
     for (const Field& f : rec.fields)
-        if (f.value.size() > kInlineValueBytes && !f.span)
+        if (over_bound(f.value) && (!f.span || withhold_bytes))
             unlocated = true;
+    if (withhold_bytes)
+        unlocated = unlocated || std::ranges::any_of(rec.names, [&](const NameAttr& n) { return over_bound(n.value); }) ||
+                    std::ranges::any_of(rec.sans, [&](const San& s) { return over_bound(s.value); });
 
     if (!emit([&] {
             std::string row = "cert";
@@ -604,7 +646,7 @@ bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes,
             }))
             return false;
     }
-    if (rec.decode != DecodeStatus::skipped) {
+    if (rec.decode != DecodeStatus::skipped && !withhold_bytes) {
         for (std::size_t off = 0; off < bytes.size(); off += kBytesChunkRaw) {
             if (!emit([&] {
                     const std::size_t n = (std::min)(kBytesChunkRaw, bytes.size() - off);
