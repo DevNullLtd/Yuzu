@@ -1213,6 +1213,10 @@ TEST_CASE("PluginConfigStore: a per-OS ON row never widens an OFF plugin row, an
     REQUIRE(w.store.set_kill_switch("p", "", true, "R1", "ops", "windows").has_value());
 
     CHECK_FALSE(w.store.kill_switch_decision("p", "a").has_value());
+    // Off for every OS by a row that was read: a value, holding nullopt.
+    const auto checked = w.store.kill_switch_decision_checked("p", "a");
+    REQUIRE(checked.has_value());
+    CHECK_FALSE(checked->has_value());
     auto e = w.store.get_kill_switch("p", "", "windows");
     REQUIRE(e.has_value());
     CHECK_FALSE(e->enabled);
@@ -1247,8 +1251,14 @@ TEST_CASE("PluginConfigStore: with no per-OS rows no OS is withheld; an action@o
     REQUIRE(w.store.set_kill_switch("p", "a", true, "x", "ops").has_value());
     CHECK(w.store.kill_switch_decision("p", "a")->empty());
     CHECK(w.store.kill_switch_decision("p", "b")->empty());
+    const auto allowed = w.store.kill_switch_decision_checked("p", "b");
+    REQUIRE(allowed.has_value());
+    REQUIRE(allowed->has_value());
+    CHECK((*allowed)->empty());
 
     REQUIRE(w.store.seed_kill_switch_default_off("p", "off", "darwin"));
+    CHECK(w.store.kill_switch_decision_checked("p", "b").value() ==
+          std::unordered_set<std::string>{"darwin"});
     CHECK(*w.store.kill_switch_decision("p", "b") == std::unordered_set<std::string>{"darwin"});
     REQUIRE(w.store.set_kill_switch("p", "b", true, "act", "ops", "darwin").has_value());
     CHECK(w.store.kill_switch_decision("p", "b")->empty());
@@ -1280,6 +1290,9 @@ TEST_CASE("PluginConfigStore: a degraded store yields no kill-switch decision (f
     REQUIRE_FALSE(store.is_open());
     CHECK_FALSE(store.kill_switch_decision("firewall", "block").has_value());
     CHECK_FALSE(store.action_allowed("firewall", "block"));
+    const auto checked = store.kill_switch_decision_checked("firewall", "block");
+    REQUIRE_FALSE(checked.has_value());
+    CHECK(checked.error() == PluginConfigStore::Error::Unavailable);
 }
 
 // An OPEN store whose read fails must collapse to "no decision" too, never to an
@@ -1300,9 +1313,11 @@ TEST_CASE("PluginConfigStore: an exhausted lease yields no kill-switch decision 
         held.push_back(std::move(lease));
     }
     REQUIRE(w.store.is_open());
-    // action_allowed is kill_switch_decision(...).has_value(): not re-asserted
-    // here, it would cost a second deterministic 300 ms wait.
-    CHECK_FALSE(w.store.kill_switch_decision("p", "a").has_value());
+    // kill_switch_decision and action_allowed are this read collapsed: not
+    // re-asserted here, each would cost a further deterministic 300 ms wait.
+    const auto checked = w.store.kill_switch_decision_checked("p", "a");
+    REQUIRE_FALSE(checked.has_value());
+    CHECK(checked.error() == PluginConfigStore::Error::Unavailable);
 }
 
 TEST_CASE("PluginConfigStore: a failed kill-switch query yields no decision (fail closed)",
@@ -1313,4 +1328,17 @@ TEST_CASE("PluginConfigStore: a failed kill-switch query yields no decision (fai
     REQUIRE(w.store.is_open());
     CHECK_FALSE(w.store.kill_switch_decision("p", "a").has_value());
     CHECK_FALSE(w.store.action_allowed("p", "a"));
+    const auto checked = w.store.kill_switch_decision_checked("p", "a");
+    REQUIRE_FALSE(checked.has_value());
+    CHECK(checked.error() == PluginConfigStore::Error::Unavailable);
+}
+
+TEST_CASE("PluginConfigStore: an unparseable kill-switch scope is InvalidInput, never allowed",
+          "[pg][store][plugin_config][killswitch]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    const auto checked = w.store.kill_switch_decision_checked("Not A Plugin", "a");
+    REQUIRE_FALSE(checked.has_value());
+    CHECK(checked.error() == PluginConfigStore::Error::InvalidInput);
+    CHECK_FALSE(w.store.kill_switch_decision("Not A Plugin", "a").has_value());
 }
