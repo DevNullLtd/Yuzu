@@ -1,0 +1,226 @@
+/**
+ * test_hardware_macos_estate.cpp -- the pure macOS layer of the hardware plugin
+ * (hardware_macos_estate.hpp). No OS call: runs on every host.
+ */
+#include <catch2/catch_test_macros.hpp>
+
+#include <yuzu/agent/bounded_status.hpp>
+
+#include "hardware_estate_emit.hpp" // result_code_for
+#include "hardware_macos_estate.hpp"
+
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace yuzu::hardware::estate;
+
+namespace {
+
+constexpr std::uint64_t kMiB = 1024 * 1024;
+constexpr std::uint64_t kThirtyTwoGiB = 34359738368ULL;
+
+// The shape system_profiler answers on Apple Silicon.
+const char* const kAppleSiliconJson = R"({"SPMemoryDataType":[{"dimm_manufacturer":"Micron",
+"dimm_type":"LPDDR5","SPMemoryDataType":"32 GB"}]})";
+
+const char* const kPerDimmOnlyJson = R"({"SPMemoryDataType":[{"_name":"Memory Slots",
+"_items":[{"_name":"BANK 0","dimm_type":"DDR4","dimm_manufacturer":"Example"}]}]})";
+
+const char* const kPipeJson =
+    R"({"SPMemoryDataType":[{"dimm_type":"LP|DDR5","dimm_manufacturer":"Mi|cron\\x"}]})";
+
+const std::string kEscapedPipeBrand = "a\\|b/c d";
+const std::string kDoubleEscapedPipeBrand = "a/\\|b/c d";
+const std::string kEscapedPipeType = "LP\\|DDR5";
+const std::string kEscapedPipeMaker = "Mi\\|cron/x";
+
+std::vector<std::string> split_unescaped(const std::string& row) {
+    std::vector<std::string> out(1);
+    for (std::size_t i = 0; i < row.size(); ++i) {
+        if (row[i] == '\\' && i + 1 < row.size() && row[i + 1] == '|') {
+            out.back() += "\\|";
+            ++i;
+        } else if (row[i] == '|') {
+            out.emplace_back();
+        } else {
+            out.back() += row[i];
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("macos cpu: one package is the single sampled row with no status", "[hardware][macos_estate]") {
+    const auto r = cpu_report_macos("Apple M5", 1, 10, 10, 0.0);
+    CHECK(r.outcome == Outcome::ok);
+    CHECK(r.token.empty());
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == format_cpu_row_sampled(0, "Apple M5", 10, 10, 0.0));
+}
+
+TEST_CASE("macos cpu: two packages split the totals", "[hardware][macos_estate]") {
+    const auto r = cpu_report_macos("Xeon", 2, 16, 32, 2400.0);
+    CHECK(r.outcome == Outcome::ok);
+    REQUIRE(r.rows.size() == 2);
+    CHECK(r.rows[0] == "cpu|0|Xeon|8|16|2400|-|-");
+    CHECK(r.rows[1] == "cpu|1|Xeon|8|16|2400|-|-");
+}
+
+TEST_CASE("macos cpu: an unread package count is one constrained row", "[hardware][macos_estate]") {
+    for (const std::optional<std::int32_t> packages :
+         {std::optional<std::int32_t>{}, std::optional<std::int32_t>{0}}) {
+        const auto r = cpu_report_macos("Xeon", packages, 16, 32, 0.0);
+        CHECK(r.outcome == Outcome::constrained);
+        CHECK(r.token == "macos:sysctl_hw_packages:unread");
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.rows[0] == "cpu|0|Xeon|16|32|0|-|-");
+    }
+}
+
+TEST_CASE("macos cpu: packages that do not divide the counts are one constrained row",
+          "[hardware][macos_estate]") {
+    const auto r = cpu_report_macos("Xeon", 2, 15, 30, 0.0);
+    CHECK(r.outcome == Outcome::constrained);
+    CHECK(r.token == "macos:sysctl_hw_packages:uneven");
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "cpu|0|Xeon|15|30|0|-|-");
+}
+
+TEST_CASE("macos cpu: the brand is escaped exactly once", "[hardware][macos_estate]") {
+    const auto r = cpu_report_macos("a|b\\c\nd", 1, 4, 4, 0.0);
+    REQUIRE(r.rows.size() == 1);
+    const auto f = split_unescaped(r.rows[0]);
+    REQUIRE(f.size() == 8);
+    CHECK(f[2] == kEscapedPipeBrand);
+    CHECK(r.rows[0].find(kDoubleEscapedPipeBrand) == std::string::npos);
+}
+
+TEST_CASE("macos swap: the row is device then total then used then source",
+          "[hardware][macos_estate]") {
+    const auto r = swap_report_macos(SwapUsage{4096 * kMiB, 3044 * kMiB},
+                                     "/System/Volumes/VM/swapfile");
+    CHECK(r.outcome == Outcome::ok);
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "swap|/System/Volumes/VM/swapfile|4096|3044|sysctl");
+    CHECK(swap_report_macos(SwapUsage{kMiB, 0}, "").rows[0] == "swap|-|1|0|sysctl");
+}
+
+TEST_CASE("macos swap: a zero total is ok with no row", "[hardware][macos_estate]") {
+    const auto r = swap_report_macos(SwapUsage{0, 0}, "/swapfile");
+    CHECK(r.outcome == Outcome::ok);
+    CHECK(r.rows.empty());
+}
+
+TEST_CASE("macos swap: an unread usage is constrained with no row", "[hardware][macos_estate]") {
+    const auto r = swap_report_macos(std::nullopt, "/swapfile");
+    CHECK(r.outcome == Outcome::constrained);
+    CHECK(r.token == "macos:sysctl_vm_swapusage:unread");
+    CHECK(r.rows.empty());
+}
+
+TEST_CASE("macos memory: the Apple Silicon shape gives one total row", "[hardware][macos_estate]") {
+    const auto r = memory_report_macos(kThirtyTwoGiB, "", kAppleSiliconJson);
+    CHECK(r.outcome == Outcome::constrained);
+    CHECK(r.token == "macos:per_dimm_api:absent");
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "dimm|total|32768|LPDDR5|0|Micron|-|-");
+}
+
+TEST_CASE("macos memory: size_mb is hw.memsize whatever the tool run did",
+          "[hardware][macos_estate]") {
+    for (const auto& r : {memory_report_macos(kThirtyTwoGiB, "", kAppleSiliconJson),
+                          memory_report_macos(kThirtyTwoGiB, "timed_out", ""),
+                          memory_report_macos(kThirtyTwoGiB, "", "{")}) {
+        REQUIRE(r.rows.size() == 1);
+        CHECK(split_unescaped(r.rows[0])[2] == "32768");
+    }
+}
+
+TEST_CASE("macos memory: a failed run keeps the total and names the cause",
+          "[hardware][macos_estate]") {
+    for (const std::string cause :
+         {"spawn_error", "timed_out", "terminated", "output_truncated", "exit_1"}) {
+        CAPTURE(cause);
+        // The JSON is good: a failed run is never parsed.
+        const auto r = memory_report_macos(kThirtyTwoGiB, cause, kAppleSiliconJson);
+        CHECK(r.outcome == Outcome::constrained);
+        CHECK(r.token == "macos:system_profiler_memory:" + cause);
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.rows[0] == "dimm|total|32768|unknown|0|-|-|-");
+    }
+}
+
+TEST_CASE("macos memory: unparseable JSON", "[hardware][macos_estate]") {
+    const auto r = memory_report_macos(kThirtyTwoGiB, "", "{\"SPMemoryDataType\": [");
+    CHECK(r.token == "macos:system_profiler_memory:json_unparseable");
+    CHECK(r.rows[0] == "dimm|total|32768|unknown|0|-|-|-");
+}
+
+TEST_CASE("macos memory: per-DIMM items are not read", "[hardware][macos_estate]") {
+    const auto r = memory_report_macos(kThirtyTwoGiB, "", kPerDimmOnlyJson);
+    CHECK(r.token == "macos:system_profiler_memory:aggregate_fields_absent");
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "dimm|total|32768|unknown|0|-|-|-");
+    // Wrong shapes give the same answer.
+    for (const char* other : {"[]", "{}", "{\"SPMemoryDataType\":{}}",
+                              "{\"SPMemoryDataType\":[{\"dimm_type\":5}]}"}) {
+        CAPTURE(other);
+        CHECK(memory_report_macos(kThirtyTwoGiB, "", other).token ==
+              "macos:system_profiler_memory:aggregate_fields_absent");
+    }
+}
+
+TEST_CASE("macos memory: an unread hw.memsize outranks a tool failure",
+          "[hardware][macos_estate]") {
+    const auto r = memory_report_macos(std::nullopt, "timed_out", "");
+    CHECK(r.outcome == Outcome::constrained);
+    CHECK(r.token == "macos:sysctl_hw_memsize:unread");
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "dimm|total|unknown|unknown|0|-|-|-");
+}
+
+TEST_CASE("macos memory: tool strings are escaped once and capped", "[hardware][macos_estate]") {
+    const auto r = memory_report_macos(kThirtyTwoGiB, "", kPipeJson);
+    const auto f = split_unescaped(r.rows[0]);
+    REQUIRE(f.size() == 8);
+    CHECK(f[3] == kEscapedPipeType);
+    CHECK(f[5] == kEscapedPipeMaker);
+
+    const std::string longJson = "{\"SPMemoryDataType\":[{\"dimm_manufacturer\":\"" +
+                                 std::string(300, 'm') + "\"}]}";
+    const auto capped = memory_report_macos(kThirtyTwoGiB, "", longJson);
+    CHECK(split_unescaped(capped.rows[0])[5] == std::string(256, 'm'));
+}
+
+TEST_CASE("macos memory: no token is a bounded cause", "[hardware][macos_estate]") {
+    using yuzu::agent::carries_bounded_cause;
+    for (const auto& r : {memory_report_macos(kThirtyTwoGiB, "timed_out", ""),
+                          memory_report_macos(kThirtyTwoGiB, "", kAppleSiliconJson),
+                          memory_report_macos(std::nullopt, "", "")}) {
+        CAPTURE(r.token);
+        CHECK_FALSE(carries_bounded_cause(r.token));
+    }
+}
+
+TEST_CASE("macos absent sources: one unsupported status row naming the source",
+          "[hardware][macos_estate]") {
+    struct Case {
+        Kind kind;
+        const char* row;
+    };
+    for (const Case c : {Case{Kind::chassis,
+                              "status|chassis|unsupported|macos:public_smbios_api:absent"},
+                         Case{Kind::baseboard,
+                              "status|baseboard|unsupported|macos:public_smbios_api:absent"},
+                         Case{Kind::machine_id,
+                              "status|machine_id|unsupported|macos:os_machine_id:absent"}}) {
+        const auto r = absent_report(c.kind);
+        CHECK(r.outcome == Outcome::unavailable);
+        CHECK(r.rows.empty());
+        CHECK(status_row_for(kind_name(c.kind), r) == c.row);
+        CHECK(result_code_for(r.outcome).status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    }
+}
