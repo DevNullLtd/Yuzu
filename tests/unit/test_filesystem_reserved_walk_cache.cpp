@@ -231,7 +231,7 @@ TEST_CASE("walk cache: an index that lists a symlink, or has aged out, is rebuil
         };
     };
     {
-        rsv::WalkCache wc(std::chrono::nanoseconds{0});
+        rsv::WalkCache wc(std::chrono::nanoseconds{0}, std::chrono::hours(1));
         const auto* r = wc.lookup(set, identity_resolver);
         REQUIRE(r != nullptr);
         auto l = make_lister(true);
@@ -264,7 +264,7 @@ TEST_CASE("walk cache: the hard-link scan runs once per walk, and again when the
     set.dirs = {data.string()};
     settle(); // the fixture is older than the (zero) racy window below
 
-    rsv::WalkCache wc(std::chrono::nanoseconds{0});
+    rsv::WalkCache wc(std::chrono::nanoseconds{0}, std::chrono::hours(1));
     const auto* r = wc.lookup(set, identity_resolver);
     REQUIRE(r != nullptr);
     auto lister = [](const fs::path& d, std::vector<rsv::ObjId>& ids, std::vector<rsv::DirStamp>& stamps,
@@ -308,7 +308,7 @@ TEST_CASE("walk cache: a scan over the entry cap refuses and is never reused (#8
     fs::create_directories(data);
     rsv::Set set;
     set.dirs = {data.string()};
-    rsv::WalkCache wc(std::chrono::nanoseconds{0});
+    rsv::WalkCache wc(std::chrono::nanoseconds{0}, std::chrono::hours(1));
     const auto* r = wc.lookup(set, identity_resolver);
     REQUIRE(r != nullptr);
     auto over = [](const fs::path&, std::vector<rsv::ObjId>&, std::vector<rsv::DirStamp>&, std::size_t& entries, bool&) {
@@ -321,6 +321,137 @@ TEST_CASE("walk cache: a scan over the entry cap refuses and is never reused (#8
         CHECK(idx->refuse);
     }
     CHECK(wc.scans() == 3); // a refusal is recomputed every time, never cached
+}
+
+
+namespace {
+// The plugin's own shape: every entry becomes its canonical spelling.
+bool canon_resolver(std::vector<std::string>& v) {
+    for (auto& s : v) {
+        std::error_code ec;
+        const auto c = fs::weakly_canonical(fs::path{s}, ec);
+        if (ec)
+            return false;
+        s = c.string();
+    }
+    return true;
+}
+} // namespace
+
+// Review of #10083 (blocking): an ancestor renamed away and replaced by a symlink leaves the reserved
+// FILE's own (dev, ino) unchanged, but the file now lives under a new real path, so a rotated sibling
+// of it is reserved under that path. The cache must re-resolve, not keep the old spelling.
+TEST_CASE("walk cache: an ancestor swapped for a symlink re-resolves a present reserved file (#8731)",
+          "[agent][filesystem_plugin][reserved][walk_cache]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walkcache_anc_"};
+    const fs::path base = fs::weakly_canonical(tmp.path.parent_path()) / tmp.path.filename();
+    fs::create_directories(base / "outside" / "a");
+    fs::create_directories(base / "walk");
+    touch(base / "outside" / "a" / "agent.log");
+    rsv::Set set;
+    set.files = {(base / "outside" / "a" / "agent.log").string()};
+
+    rsv::WalkCache wc;
+    const auto* r1 = wc.lookup(set, canon_resolver);
+    REQUIRE(r1 != nullptr);
+    REQUIRE(r1->resolved.files.size() == 1);
+    CHECK(r1->resolved.files[0] == (base / "outside" / "a" / "agent.log").string());
+    CHECK(wc.resolves() == 1);
+
+    settle();
+    fs::rename(base / "outside" / "a", base / "walk" / "b");
+    fs::create_directory_symlink(base / "walk" / "b", base / "outside" / "a");
+
+    const auto* r2 = wc.lookup(set, canon_resolver);
+    REQUIRE(r2 != nullptr);
+    REQUIRE(r2->resolved.files.size() == 1);
+    CHECK(wc.resolves() == 2);
+    CHECK(r2->resolved.files[0] == (base / "walk" / "b" / "agent.log").string());
+}
+
+TEST_CASE("walk cache: an absent reserved path re-resolves when a far ancestor is swapped (#8731)",
+          "[agent][filesystem_plugin][reserved][walk_cache]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walkcache_anc2_"};
+    const fs::path base = fs::weakly_canonical(tmp.path.parent_path()) / tmp.path.filename();
+    fs::create_directories(base / "outside" / "a" / "sub");
+    fs::create_directories(base / "walk");
+    rsv::Set set;
+    set.files = {(base / "outside" / "a" / "sub" / "agent.log").string()}; // does not exist yet
+
+    rsv::WalkCache wc;
+    REQUIRE(wc.lookup(set, canon_resolver) != nullptr);
+    CHECK(wc.resolves() == 1);
+    fs::rename(base / "outside" / "a", base / "walk" / "b");
+    fs::create_directory_symlink(base / "walk" / "b", base / "outside" / "a");
+    const auto* r = wc.lookup(set, canon_resolver);
+    REQUIRE(r != nullptr);
+    CHECK(wc.resolves() == 2);
+    CHECK(r->resolved.files[0] == (base / "walk" / "b" / "sub" / "agent.log").string());
+}
+
+TEST_CASE("walk cache: a retargeted symlink and a replaced reserved file are seen (#8731)",
+          "[agent][filesystem_plugin][reserved][walk_cache]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walkcache_re_"};
+    const fs::path base = fs::weakly_canonical(tmp.path.parent_path()) / tmp.path.filename();
+    fs::create_directories(base);
+    touch(base / "one.log");
+    touch(base / "two.log");
+    fs::create_symlink(base / "one.log", base / "link.log");
+    rsv::Set set;
+    set.files = {(base / "link.log").string()};
+
+    rsv::WalkCache wc;
+    const auto* r1 = wc.lookup(set, canon_resolver);
+    REQUIRE(r1 != nullptr);
+    CHECK(r1->resolved.files[0] == (base / "one.log").string());
+    fs::remove(base / "link.log");
+    fs::create_symlink(base / "two.log", base / "link.log");
+    const auto* r2 = wc.lookup(set, canon_resolver);
+    REQUIRE(r2 != nullptr);
+    CHECK(wc.resolves() == 2);
+    CHECK(r2->resolved.files[0] == (base / "two.log").string());
+
+    // A reserved regular file replaced by another object at the same name: new identity, new answer.
+    rsv::Set set2;
+    set2.files = {(base / "one.log").string()};
+    rsv::WalkCache wc2;
+    const auto* a = wc2.lookup(set2, canon_resolver);
+    REQUIRE(a != nullptr);
+    const auto id_before = a->file_ids[0];
+    touch(base / "new.log", "different object"); // both exist at once: the inode cannot be reused
+    fs::rename(base / "new.log", base / "one.log");
+    const auto* b = wc2.lookup(set2, canon_resolver);
+    REQUIRE(b != nullptr);
+    CHECK(wc2.resolves() == 2);
+    REQUIRE(b->file_ids[0].has_value());
+    REQUIRE(id_before.has_value());
+    CHECK_FALSE(*b->file_ids[0] == *id_before);
+}
+
+
+// Gate 8 (#8731): the same swap, one link away. The reserved path is a symlink; the directory its
+// TARGET lives under is swapped for a link. The link text and the followed identity do not change.
+TEST_CASE("walk cache: swapping an ancestor of a reserved symlink's target re-resolves (#8731)",
+          "[agent][filesystem_plugin][reserved][walk_cache]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walkcache_anc3_"};
+    const fs::path base = fs::weakly_canonical(tmp.path.parent_path()) / tmp.path.filename();
+    fs::create_directories(base / "real" / "a");
+    fs::create_directories(base / "etc");
+    touch(base / "real" / "a" / "agent.log");
+    fs::create_symlink(base / "real" / "a" / "agent.log", base / "etc" / "agent.log");
+    rsv::Set set;
+    set.files = {(base / "etc" / "agent.log").string()};
+
+    rsv::WalkCache wc;
+    const auto* r1 = wc.lookup(set, canon_resolver);
+    REQUIRE(r1 != nullptr);
+    CHECK(r1->resolved.files[0] == (base / "real" / "a" / "agent.log").string());
+    fs::rename(base / "real" / "a", base / "other");
+    fs::create_directory_symlink(base / "other", base / "real" / "a");
+    const auto* r2 = wc.lookup(set, canon_resolver);
+    REQUIRE(r2 != nullptr);
+    CHECK(wc.resolves() == 2);
+    CHECK(r2->resolved.files[0] == (base / "other" / "agent.log").string());
 }
 
 #endif // !_WIN32

@@ -148,7 +148,7 @@ def check_walk_cache_wiring(code: str, flat: str, problems: list) -> None:
     leaves every behavioural test green and silently restores the per-entry cost), and its cached
     decision must stay fail-closed. BEST-EFFORT: lexical."""
     flat_code = re.sub(r"\s+", " ", code)
-    if "if (const auto cached = decide_cached(*wc, canon, cs, snapshot)) return *cached;" not in flat:
+    if "if (const auto cached = decide_cached(*wc, canon, cs, snapshot)) {" not in flat or "return *cached;" not in flat:
         problems.append("path_is_reserved_unguarded no longer asks decide_cached(*wc, canon, cs, snapshot) before the full decision")
     sites = re.findall(r"yuzu::filesystem::reserved::WalkCache reserved_walk; fbh::WalkEnv env; env\.is_refused = "
                        r"\[&reserved_walk\]\(const fs::path& p\) \{ return path_is_reserved\(p, &reserved_walk\); \};",

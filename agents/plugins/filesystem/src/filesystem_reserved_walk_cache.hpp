@@ -18,7 +18,7 @@
 ///    in full.
 ///  - `link_index` is the hard-link scan's result (the (dev, ino) of every regular file under the
 ///    reserved directories) built once and reused while every directory it listed keeps its
-///    (dev, ino, mtime, ctime). A directory changed within `kRacyWindow` of the scan is never trusted
+///    (dev, ino, mtime, ctime). A directory changed within `kRacyWindow` before the scan started, or at any time after, is never trusted
 ///    (the timestamp could not yet tell a later change from none), so the index is rebuilt.
 ///
 /// FAIL CLOSED: every doubt (an unreadable fingerprint, a stat error other than "no such file", an
@@ -30,6 +30,7 @@
 #include "filesystem_reserved_paths.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -109,8 +110,40 @@ public:
     return {(errno == ENOENT || errno == ENOTDIR) ? StatKind::Absent : StatKind::Error, {}};
 }
 
+/// What every ancestor of `p` is, from its parent up to the root: a plain directory by identity, a
+/// symlink by its target text and the identity it reaches. An ancestor renamed away and replaced by
+/// a link changes this, though the leaf's own identity does not (#8731 review). nullopt = an
+/// ancestor cannot be read, or is a dangling link, or the chain is deeper than the cap: not cacheable.
+[[nodiscard]] inline std::optional<std::string> ancestor_chain(const std::filesystem::path& p) {
+    std::string out;
+    std::filesystem::path cur = p;
+    for (int i = 0; i < 64; ++i) {
+        const auto parent = cur.parent_path();
+        if (parent.empty() || parent == cur)
+            return out;
+        struct stat st{};
+        if (::lstat(parent.c_str(), &st) != 0)
+            return std::nullopt;
+        if (S_ISLNK(st.st_mode)) {
+            std::error_code ec;
+            const auto target = std::filesystem::read_symlink(parent, ec);
+            if (ec)
+                return std::nullopt;
+            const StatResult followed = stat_id(parent);
+            if (followed.kind != StatKind::Present)
+                return std::nullopt;
+            out += "|L:" + target.string() + ":" + std::to_string(followed.id.dev) + "/" +
+                   std::to_string(followed.id.ino);
+        } else {
+            out += "|O:" + std::to_string(st.st_dev) + "/" + std::to_string(st.st_ino);
+        }
+        cur = parent;
+    }
+    return std::nullopt;
+}
+
 /// "" = cannot be fingerprinted (the caller must not cache). Bounded: a path deeper than the cap
-/// yields "".
+/// yields "". The print covers the deepest existing object AND every ancestor above it.
 [[nodiscard]] inline std::string fingerprint(const std::filesystem::path& p, int up = 0) {
     if (up > 64)
         return {};
@@ -133,6 +166,23 @@ public:
                    std::to_string(followed.id.ino);
         } else {
             out += "O:" + std::to_string(st.st_dev) + "/" + std::to_string(st.st_ino);
+        }
+        const auto chain = ancestor_chain(p);
+        if (!chain)
+            return {};
+        out += *chain;
+        // A link anywhere on the path (the leaf or an ancestor): the directories its TARGET lives
+        // under can be swapped too, with the followed identity unchanged. Fingerprint where the path
+        // really resolves and every ancestor of that.
+        if (out.find("L:") != std::string::npos) {
+            std::error_code ec;
+            const auto canon = std::filesystem::canonical(p, ec);
+            if (ec)
+                return {};
+            const auto cchain = ancestor_chain(canon);
+            if (!cchain)
+                return {};
+            out += "|C:" + canon.string() + *cchain;
         }
         return out;
     }
@@ -169,8 +219,28 @@ struct DirStamp {
     return d;
 }
 
+/// Process-wide totals, folded in when a WalkCache dies, plus the decisions the plugin answered from
+/// a cache or by the full path. Read-only diagnostics: a test reads them to prove a walk did not fall
+/// back to per-entry work (#8731 AC3). They gate nothing.
+struct Totals {
+    std::atomic<std::uint64_t> resolves{0};
+    std::atomic<std::uint64_t> scans{0};
+    std::atomic<std::uint64_t> cached{0};
+    std::atomic<std::uint64_t> full{0};
+};
+[[nodiscard]] inline Totals& totals() noexcept {
+    static Totals t;
+    return t;
+}
+
 class WalkCache {
 public:
+    WalkCache(const WalkCache&) = delete;
+    WalkCache& operator=(const WalkCache&) = delete;
+    ~WalkCache() {
+        totals().resolves += resolves_;
+        totals().scans += scans_;
+    }
     /// `racy_window` is a parameter so a test can use a short one; production uses kRacyWindow.
     explicit WalkCache(std::chrono::nanoseconds racy_window = kRacyWindow,
                        std::chrono::nanoseconds max_age = kIndexMaxAge)
@@ -244,6 +314,7 @@ public:
         index_.reset();
         IndexEntry ie;
         const auto started = std::chrono::system_clock::now();
+        const auto built_at = std::chrono::steady_clock::now(); // aged from the scan START, like the racy window
         std::size_t seen = 0;
         for (const auto& d : r.resolved.dirs) {
             const std::filesystem::path dp{d};
@@ -280,7 +351,7 @@ public:
                                 started.time_since_epoch()) -
                             racy_;
         ie.cacheable = !ie.value.refuse && !ie.listed_symlink;
-        ie.built = std::chrono::steady_clock::now();
+        ie.built = built_at;
         for (const auto& s : ie.stamps)
             if (std::chrono::nanoseconds{s.mtime_ns} >= cutoff || std::chrono::nanoseconds{s.ctime_ns} >= cutoff)
                 ie.cacheable = false;

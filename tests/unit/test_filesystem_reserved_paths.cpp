@@ -14,7 +14,11 @@
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
 
+#include <sha256.hpp>
+
 #include <array>
+#include <chrono>
+#include <thread>
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
@@ -28,6 +32,7 @@
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
+#include <dlfcn.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -1115,6 +1120,159 @@ TEST_CASE("filesystem plugin: a walk's reserved verdict equals read's, before an
     fs::create_hard_link(key, open_dir / "alias-2.txt", hec);
     REQUIRE_FALSE(hec);
     agree({"plain.txt", "multi.txt", "alias-1.txt", "alias-2.txt"});
+    handle->descriptor()->shutdown(ctx.get());
+}
+
+
+namespace {
+// The plugin's own diagnostic counters (#8731): resolves, scans, cached decisions, full decisions
+// made inside a walk. Looked up in the already-loaded plugin; 0 for an unknown index.
+unsigned long long fs_totals(int which) {
+    void* lib = ::dlopen(sup::find_plugin().c_str(), RTLD_LAZY | RTLD_NOLOAD);
+    if (!lib)
+        return 0;
+    using Fn = unsigned long long (*)(int);
+    auto fn = reinterpret_cast<Fn>(::dlsym(lib, "yuzu_filesystem_reserved_totals"));
+    const auto v = fn ? fn(which) : 0ULL;
+    ::dlclose(lib);
+    return v;
+}
+// Points the plugin's default reserved directories (XDG_DATA_HOME / HOME) at a scratch tree for one
+// case, so a large real ~/.local/share/yuzu cannot change what a cost test measures.
+struct HomeGuard {
+    std::string old_home, old_xdg;
+    bool had_home = false, had_xdg = false;
+    explicit HomeGuard(const fs::path& home) {
+        if (const char* v = std::getenv("HOME")) { had_home = true; old_home = v; }
+        if (const char* v = std::getenv("XDG_DATA_HOME")) { had_xdg = true; old_xdg = v; }
+        ::setenv("HOME", home.c_str(), 1);
+        ::setenv("XDG_DATA_HOME", (home / "xdg").c_str(), 1);
+    }
+    ~HomeGuard() {
+        had_home ? ::setenv("HOME", old_home.c_str(), 1) : ::unsetenv("HOME");
+        had_xdg ? ::setenv("XDG_DATA_HOME", old_xdg.c_str(), 1) : ::unsetenv("XDG_DATA_HOME");
+    }
+};
+struct Totals {
+    unsigned long long resolves, scans, cached, full;
+    static Totals now() { return {fs_totals(0), fs_totals(1), fs_totals(2), fs_totals(3)}; }
+};
+} // namespace
+
+// #8731 AC3, at the walk seam: a walk over many multi-link files must answer from its cache. If the
+// cache is bypassed (every decision runs in full) `full` rises with the entry count and `scans`
+// rises with it. The tree is aged past the racy window first so the index is trusted.
+TEST_CASE("filesystem plugin: a walk resolves and scans the reserved set a bounded number of times (#8731)",
+          "[agent][filesystem_plugin][reserved][hardlink][walk_cache]") {
+    auto handle = load_fs_plugin();
+    REQUIRE(handle);
+    yuzu::test::TempDir root{"yuzu_test_fs_reserved_cost_"};
+    std::error_code ec;
+    const auto data_dir = root.path / "data";
+    const auto open_dir = root.path / "open";
+    fs::create_directories(data_dir / "inner", ec);
+    fs::create_directories(open_dir, ec);
+    const auto key = data_dir / "inner" / "agent-client.key";
+    { std::ofstream(key) << "SECRET-SENTINEL"; }
+    for (int i = 0; i < 40; ++i)
+        std::ofstream(data_dir / ("filler" + std::to_string(i))) << "x";
+    { std::ofstream(open_dir / "single.txt") << "s"; }
+    constexpr int kLinked = 120;
+    for (int i = 0; i < kLinked; ++i) {
+        const auto base = open_dir / ("m" + std::to_string(i) + ".txt");
+        std::ofstream(base) << "y";
+        std::error_code lec;
+        fs::create_hard_link(base, open_dir / ("m" + std::to_string(i) + ".lnk"), lec);
+        if (lec)
+            SKIP("hard links unavailable here");
+    }
+    HomeGuard home{root.path / "home"};
+    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
+    auto run = make_runner(*handle);
+    const auto before = Totals::now();
+    auto sd = run("search_dir", {{"root", open_dir.string()}, {"pattern", "*"}, {"match_type", "files"},
+                                 {"max_results", "1000"}});
+    const auto after = Totals::now();
+    // The reserved set's real default directories are baked in once per process, so a scan or a
+    // resolution count would depend on the host; what must hold anywhere is that every decision in
+    // the walk was answered from the cache and none ran the per-entry full shape.
+    REQUIRE(after.cached - before.cached >= kLinked);
+    CHECK(after.full - before.full == 0);
+    CHECK(sd.captured.find("single.txt") != std::string::npos); // the walk itself worked
+    CHECK(sd.captured.find("agent-client.key") == std::string::npos);
+    handle->descriptor()->shutdown(ctx.get());
+}
+
+// Review of #10083: the cached scan's fail-closed branches, through a WALK, not just `read`. A hard
+// link to a key in an unreadable reserved subdirectory must not be reported by search_dir.
+TEST_CASE("filesystem plugin: search_dir refuses a hard link to a key in an UNREADABLE reserved subdirectory (#8731)",
+          "[agent][filesystem_plugin][reserved][hardlink]") {
+    if (::geteuid() == 0)
+        SKIP("running as root: chmod does not hide a directory from root");
+    auto handle = load_fs_plugin();
+    REQUIRE(handle);
+    yuzu::test::TempDir root{"yuzu_test_fs_reserved_sdlock_"};
+    std::error_code ec;
+    const auto data_dir = root.path / "data";
+    const auto locked = data_dir / "locked";
+    const auto open_dir = root.path / "open";
+    fs::create_directories(locked, ec);
+    fs::create_directories(open_dir, ec);
+    const auto key = locked / "agent-client.key";
+    { std::ofstream(key) << "SECRET-SENTINEL"; }
+    std::error_code hec;
+    fs::create_hard_link(key, open_dir / "alias.txt", hec);
+    if (hec)
+        SKIP("hard links unavailable here");
+    { std::ofstream(open_dir / "multi.txt") << "m"; }
+    fs::create_hard_link(open_dir / "multi.txt", open_dir / "multi.lnk", hec);
+    REQUIRE_FALSE(hec);
+
+    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
+    auto run = make_runner(*handle);
+    PermGuard guard{{locked}};
+    fs::permissions(locked, fs::perms::none, ec);
+    REQUIRE_FALSE(ec);
+    { std::ofstream(open_dir / "plain-single.txt") << "p"; }
+    auto sd = run("search_dir", {{"root", open_dir.string()}, {"pattern", "*"}, {"match_type", "files"},
+                                 {"max_results", "1000"}});
+    CHECK(sd.captured.find("plain-single.txt") != std::string::npos); // the walk itself worked
+    CHECK(sd.captured.find("multi.txt") == std::string::npos);        // unscannable: multi-link refused
+    CHECK(sd.captured.find("alias.txt") == std::string::npos);
+    CHECK(sd.captured.find("SECRET-SENTINEL") == std::string::npos);
+    handle->descriptor()->shutdown(ctx.get());
+}
+
+// Review of #10083: find_by_hash is the second walk site, pinned until now only by a regex. A hard
+// link to a reserved key must never yield a digest hit, and an ordinary file with the same digest
+// still does.
+TEST_CASE("filesystem plugin: find_by_hash does not report a hard link to a reserved key (#8731)",
+          "[agent][filesystem_plugin][reserved][hardlink]") {
+    auto handle = load_fs_plugin();
+    REQUIRE(handle);
+    yuzu::test::TempDir root{"yuzu_test_fs_reserved_fbh_"};
+    std::error_code ec;
+    const auto data_dir = root.path / "data";
+    const auto open_dir = root.path / "open";
+    fs::create_directories(data_dir, ec);
+    fs::create_directories(open_dir, ec);
+    const std::string secret = "SECRET-SENTINEL";
+    const auto key = data_dir / "agent-client.key";
+    { std::ofstream(key) << secret; }
+    std::error_code hec;
+    fs::create_hard_link(key, open_dir / "alias.txt", hec);
+    if (hec)
+        SKIP("hard links unavailable here");
+    { std::ofstream(open_dir / "twin.txt") << secret; } // same digest, a different object
+
+    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
+    REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
+    auto run = make_runner(*handle);
+    auto r = run("find_by_hash", {{"directory", open_dir.string()}, {"sha256", yuzu::shared::sha256_hex(secret)}});
+    CHECK(r.captured.find("alias.txt") == std::string::npos);
+    CHECK(r.captured.find("twin.txt") != std::string::npos);
     handle->descriptor()->shutdown(ctx.get());
 }
 

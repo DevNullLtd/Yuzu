@@ -332,10 +332,16 @@ bool list_reserved_dir(const fs::path& dir, std::vector<yuzu::filesystem::reserv
             cacheable = false;
         e5.clear();
         if (it->is_directory(e5) && !it->is_symlink(e5)) {
-            if (auto st = rsv::dir_stamp(it->path()))
+            if (auto st = rsv::dir_stamp(it->path())) {
                 stamps.push_back(std::move(*st));
-            else
-                return false;
+            } else {
+                // Gone between the listing and the stamp: the inline scan skips an absent entry, so
+                // does this (never cached: the tree changed under the scan). Any other error refuses.
+                struct stat gone{};
+                if (::lstat(it->path().c_str(), &gone) == 0 || (errno != ENOENT && errno != ENOTDIR))
+                    return false;
+                cacheable = false;
+            }
         }
         e5.clear();
         const bool reg = it->is_regular_file(e5);
@@ -428,7 +434,8 @@ std::optional<bool> decide_cached(yuzu::filesystem::reserved::WalkCache&, const 
 // CANDIDATE refuses (fail closed). Best effort against a writer who controls a parent directory.
 //
 // A reserved path that does not exist yet is compared by STRING (its canonical spelling), not by
-// identity: there is no object to compare. It is re-canonicalised at every decision so a symlink
+// identity: there is no object to compare. It is re-checked at every decision (re-resolved in full
+// when its fingerprint changed, #8731) so a symlink
 // planted at it after the snapshot is followed.
 bool path_is_reserved_unguarded(const fs::path& p, yuzu::filesystem::reserved::WalkCache* wc = nullptr) {
     // path_bytes (UTF-8), never p.string(): on MSVC string() throws for a name the active code page
@@ -476,8 +483,15 @@ bool path_is_reserved_unguarded(const fs::path& p, yuzu::filesystem::reserved::W
     // #8731: inside a walk, answer from the per-walk cache when it can; it falls through to the full
     // decision below on any doubt.
     if (wc) {
-        if (const auto cached = decide_cached(*wc, canon, cs, snapshot))
+        if (const auto cached = decide_cached(*wc, canon, cs, snapshot)) {
+#ifndef _WIN32
+            yuzu::filesystem::reserved::totals().cached.fetch_add(1, std::memory_order_relaxed);
+#endif
             return *cached;
+        }
+#ifndef _WIN32
+        yuzu::filesystem::reserved::totals().full.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
     // Re-canonicalise every reserved path NOW: a symlink created after the snapshot at a reserved
     // name that did not exist then would otherwise hide the real target. (Inside a walk the per-walk
@@ -3145,5 +3159,20 @@ private:
         return emit_walk_outcome(ctx, outcome, fbh::kCountLabel);
     }
 };
+
+#ifndef _WIN32
+// Read-only diagnostic for the #8731 walk-cost tests (which: 0 resolves, 1 scans, 2 cached decisions,
+// 3 full decisions made inside a walk). Not part of the plugin ABI; nothing in the agent calls it.
+extern "C" __attribute__((visibility("default"))) unsigned long long yuzu_filesystem_reserved_totals(int which) noexcept {
+    auto& t = yuzu::filesystem::reserved::totals();
+    switch (which) {
+    case 0: return t.resolves.load();
+    case 1: return t.scans.load();
+    case 2: return t.cached.load();
+    case 3: return t.full.load();
+    default: return 0;
+    }
+}
+#endif
 
 YUZU_PLUGIN_EXPORT(FilesystemPlugin)
