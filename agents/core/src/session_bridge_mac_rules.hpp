@@ -1,11 +1,10 @@
 #pragma once
 
-// session_bridge_mac_rules.hpp -- the pure rules of the macOS session backend: the names, the account key
-// of a user, which graphical session a call reaches, the code-signing requirement a helper must meet,
-// how an XPC message or reply is classified, the launchctl command lines that start the helper and what
-// their exit codes mean, and the closed set of provenance tokens. No XPC, CoreFoundation or launchctl
-// call and no clock: it compiles and is tested on every OS. The calls are in session_bridge_mac.mm and
-// mac_session_trigger.cpp.
+// session_bridge_mac_rules.hpp -- the pure rules of the macOS session backend: the names, which graphical
+// session a call reaches, the code-signing requirement a helper must meet, how an XPC message or reply is
+// classified, the launchctl command lines that start the helper and what their exit codes mean, and the
+// closed set of provenance tokens. No XPC, CoreFoundation or launchctl call and no clock: it compiles and
+// is tested on every OS. The calls are in session_bridge_mac.mm and mac_session_trigger.cpp.
 
 #include "mac_gui_sessions.hpp"
 #include "session_bridge_route.hpp"
@@ -15,7 +14,6 @@
 #include <session_bridge_wire.hpp>
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -25,7 +23,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <vector>
 
 namespace yuzu::agent {
@@ -53,29 +50,6 @@ inline constexpr std::chrono::seconds kMacConnectBound{10};
 /// How long a received frame may wait for room in the inbox. A reader that does not drain two frames in
 /// this time is wedged: the channel is closed rather than hold the connection's queue for ever.
 inline constexpr std::chrono::seconds kMacInboxPushBound{10};
-
-// ── The account key ──────────────────────────────────────────────────────────
-
-[[nodiscard]] inline std::string user_key_of_uid(std::uint32_t uid) {
-    return std::format("uid:{}", uid);
-}
-
-/// The uid a key names: `uid:` and then decimal digits only (no sign, no leading zero, no trailing
-/// byte) that fit in 32 bits. Anything else, a stored or hostile text included, names no uid.
-[[nodiscard]] inline std::optional<std::uint32_t> uid_of_user_key(std::string_view key) {
-    constexpr std::string_view prefix = "uid:";
-    if (!key.starts_with(prefix))
-        return std::nullopt;
-    const std::string_view digits = key.substr(prefix.size());
-    if (digits.empty() || (digits.size() > 1 && digits.front() == '0') ||
-        !std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; }))
-        return std::nullopt;
-    std::uint32_t uid = 0;
-    const auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), uid);
-    if (ec != std::errc{} || end != digits.data() + digits.size())
-        return std::nullopt;
-    return uid;
-}
 
 // ── Sessions ─────────────────────────────────────────────────────────────────
 

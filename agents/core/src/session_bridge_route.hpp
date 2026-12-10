@@ -10,13 +10,16 @@
 #include <session_bridge_wire.hpp> // printable_text, the storage-key limit
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <format>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -260,8 +263,8 @@ struct RouteReply {
 struct SessionTarget {
     std::uint32_t session_id{0};
     std::string account; ///< DOMAIN\name, resolved by the daemon
-    /// The account's OS identity: a SID on Windows, `uid:<decimal>` on macOS; empty when it could not be
-    /// established.
+    /// The account's OS identity: a SID on Windows, `uid:<decimal>` on macOS and Linux; empty when it
+    /// could not be established.
     std::string user_key;
 };
 
@@ -271,6 +274,29 @@ struct SessionListing {
     ListingState state{ListingState::unavailable};
     std::vector<SessionTarget> targets;
 };
+
+// ── The uid account key (macOS and Linux) ────────────────────────────────────
+
+[[nodiscard]] inline std::string user_key_of_uid(std::uint32_t uid) {
+    return std::format("uid:{}", uid);
+}
+
+/// The uid a key names: `uid:` and then decimal digits only (no sign, no leading zero, no trailing
+/// byte) that fit in 32 bits. Anything else, a stored or hostile text included, names no uid.
+[[nodiscard]] inline std::optional<std::uint32_t> uid_of_user_key(std::string_view key) {
+    constexpr std::string_view prefix = "uid:";
+    if (!key.starts_with(prefix))
+        return std::nullopt;
+    const std::string_view digits = key.substr(prefix.size());
+    if (digits.empty() || (digits.size() > 1 && digits.front() == '0') ||
+        !std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; }))
+        return std::nullopt;
+    std::uint32_t uid = 0;
+    const auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), uid);
+    if (ec != std::errc{} || end != digits.data() + digits.size())
+        return std::nullopt;
+    return uid;
+}
 
 /// ASCII case folding only: names that differ in the case of a non-ASCII letter do not match, so a
 /// named user is then reported not reachable, never someone else.
