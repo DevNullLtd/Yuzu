@@ -9,7 +9,8 @@ This page is deliberately short on detail. The engineering guide,
 review checklist for plugin authors. Where this page and the guide differ on a detail, the guide and
 the code win.
 
-Status: the Windows and macOS legs are built. Linux has no bridge backend (section 9).
+Status: the Windows, macOS and Linux legs are built. Answer-later surveys are built on Windows and macOS
+only (section 9).
 
 ## 1. What it is
 
@@ -18,7 +19,7 @@ Status: the Windows and macOS legs are built. Linux has no bridge backend (secti
 - It does this by starting a small helper program inside that person's own session, only when there
   is something to show, and by treating everything the helper sends back as untrusted.
 - Today one plugin uses it, `interaction` (notifications, message boxes, input prompts and surveys),
-  on Windows and macOS.
+  on Windows, macOS and Linux.
 
 ## 2. Why it exists
 
@@ -30,8 +31,11 @@ Status: the Windows and macOS legs are built. Linux has no bridge backend (secti
 - So the agent asks Windows to start a helper inside the person's own session, as that person. The
   helper draws the form and hands the answer back.
 - macOS does the same in its own way: the agent asks launchd, the macOS service manager, to start the
-  helper in the signed-in person's graphical session, and the helper connects back to the agent. Linux
-  is planned, with its own way of starting the helper.
+  helper in the signed-in person's graphical session, and the helper connects back to the agent.
+- Linux does the same through the person's own systemd manager: the agent publishes a socket in a
+  directory systemd gives it, the person's manager sees the socket appear and starts the helper in the
+  person's session, and the helper connects to the socket. The agent runs no `sudo`, `runuser` or
+  `systemctl` for this and holds no extra right for it.
 
 ## 3. The parts
 
@@ -69,6 +73,8 @@ Status: the Windows and macOS legs are built. Linux has no bridge backend (secti
 | Private pipe | A one-off connection between the agent and one helper. Only the agent and that one person's account can use it. |
 | On macOS: the helper `yuzu-session-helper` and its LaunchAgent | The package installs both. The LaunchAgent is a launchd job description with no schedule: launchd loads it in each person's session and runs it only when the agent asks. |
 | On macOS: the agent's Mach service | A named channel the agent listens on. The helper connects to it, and the agent lets in only a helper signed with Yuzu's own signing identity, from the person it is waiting for. |
+| On Linux: the helper `yuzu-session-helper` and two systemd user units | The `.deb` and `.rpm` packages install the helper and `yuzu-session-helper.path` and `.service`. Neither unit has a schedule: each signed-in person's own systemd manager starts the helper only when the agent's socket for that person appears. |
+| On Linux: the agent's socket | A socket the agent makes in `/run/yuzu-agent-session` for one request and removes when the request ends, whatever the outcome. The helper connects to it, and the agent lets in only the helper of the person it is waiting for. |
 
 ## 4. What happens, step by step
 
@@ -95,10 +101,20 @@ Status: the Windows and macOS legs are built. Linux has no bridge backend (secti
   input prompt, 630 for a survey. If a step runs out of time before the helper is ready, that person
   is reported `status|not_reachable`.
 - Nobody signed in, or no task, gives `status|not_reachable` with a reason (section 10).
+- **On Linux** steps 3 and 4 differ. The agent asks logind, the Linux login manager, who is signed in
+  to a graphical session (X11 or Wayland): one session per person, the one logind names as their
+  display session, and `session_user` is the login name. It then publishes a socket for that person
+  and waits up to 10 seconds for the helper, which the person's own systemd manager starts. It accepts
+  the helper only after the kernel shows that the connecting program is the helper's own systemd unit
+  under that person (section 8). A kernel below 6.5 cannot show that, so the agent reaches nobody
+  there. A request made while a helper is leaving can wait up to about a second for it.
 - If some people were reached and some were not, the result is marked partial. It never looks
   complete when it is not.
 
 ### 4.2 Answer later (a survey with an answer window)
+
+Windows and macOS only. On Linux `answer_window_minutes` is refused, and `survey_result` and
+`survey_cancel` answer `status|error|answer-later surveys are not available on this OS`.
 
 The operator adds `answer_window_minutes`, from 1 minute to 24 hours (1440).
 
@@ -177,6 +193,17 @@ How a form behaves:
   Notification Center banner, and it looks the same for information, warning and error. Each label
   comes before its control, in the order a screen reader reads, and the panels are built for the
   keyboard; the keyboard and VoiceOver checks on a real Mac are listed in section 9.
+- **On Linux** the dialogs are the desktop's own, run by tools the helper starts in the person's
+  session: `zenity` for a message box, an input prompt or a survey, and `notify-send` for `notify`.
+  Their look and keyboard behaviour are the desktop's. A survey is one dialog per question, shown in
+  turn, inside the one time limit. Closing an input prompt or a survey question declines it. A
+  message box with only an OK button answers OK when closed, one with OK and Cancel answers Cancel,
+  and a Yes and No question answers No. `notify` is the person's own desktop notification, so their
+  settings can hide it, and `status|ok` means the tool accepted it, not that it was seen. The time and
+  size limits are the same as above. When `zenity` or `notify-send` is not installed, or the person's
+  session has no display the helper can reach, a dialog answers `status|unavailable|dialog could not be
+  shown` and `notify` answers `status|error|notification could not be shown`; the reason is in the
+  provenance (section 10).
 - **Do Not Disturb** (`set_dnd`, optionally for a number of minutes) holds back `notify` and `survey`
   on that device. A message box or an input prompt is still shown.
 - Limits: 20 questions per survey; 32 choices per question, each up to 255 characters (counted in
@@ -212,11 +239,15 @@ What is proven, and what is not yet:
 | **macOS:** the agent starts the helper in a person's session and the helper connects | Unit tests of the rules and the channel state; stand-in programs for the launchd calls | Measured on one Mac with one signed-in account: starting a stopped job took about 28 ms to the helper's first message, replacing a running one about 1 second. Not measured for another user's session or under fast user switching |
 | A second standard user cannot read `kv_store.db`, where surveys are stored (section 7) | Not tested by the bridge's own tests; the file protection comes from the agent's key-value store | The file access lists were read on a Windows 11 host and allow only the system, administrators and the agent's service account; a read by a second standard user could not be started there and **has not been run** |
 
-The readings above come from one Windows 11 ARM64 virtual machine running the x64 debug build under
+| **Linux:** a dialog is shown on a real X11 or Wayland desktop, takes input, and the helper sees the person's display variables | The tool's argument lists, the display check and the classification of its endings are unit-tested on every OS; no test starts a tool | Not run on a real desktop |
+| **Linux:** the helper's private memory is at or under 10 MB, idle and with a dialog on screen, with no periodic wake-ups | It is the target | Not measured |
+| **Linux:** the person's systemd manager starts the helper and the helper connects | Unit tests of the rules and of the socket on a Linux build; the unit files are checked key by key | Stand-in programs for the agent and the helper, with the real path unit, user managers and logind, in a container on a 7.0 kernel with systemd 255: the helper connected 20 to 35 ms after the socket appeared (median 29 ms, 20 runs). Not measured on systemd 239, on a kernel below 6.5, or on a real desktop |
+
+The Windows readings above come from one Windows 11 ARM64 virtual machine running the x64 debug build under
 emulation, so memory, wake-up and timing figures are not native readings. The pull request that
 introduced the bridge records the whole run. When a native reading exists, copy it into this table and
 change its row. The macOS figures come from one Mac with one signed-in account, measured with stand-in
-programs and not with the shipped helper.
+programs and not with the shipped helper. The Linux figures are stand-ins too, from one container.
 
 ## 7. What is stored, where, and who may read it
 
@@ -225,6 +256,7 @@ programs and not with the shipped helper.
 | The device: the agent's local store (`kv_store.db`, in the agent's data directory) | For an answer-later survey: the survey as sent (title and questions), each person's account name and account id (on macOS, the account key `uid:<number>`), their outcome, their answers, and a delivery trail. | 30 days after the window ends, then deleted. A copy of the store that the agent moves aside is not covered (below). |
 | The server: the response store | The rows an ask-now call or `survey_result` returned: answers and account names. | The response retention, 90 days by default (`--response-retention-days`). |
 
+- **On Linux** no survey record is kept on the device, because answer-later surveys are not built there.
 - **Not kept anywhere else.** The answer of an ask-now call is not kept on the device. The agent's
   duplicate-command store never holds an answer. The live output feed carries nothing for these
   frames. Answers and account names are never logged above debug level, and never appear in metrics,
@@ -333,12 +365,21 @@ Who may do what through Yuzu:
 - **A person who cannot be identified is never silently skipped.** If Windows shows someone signed in
   but their account cannot be resolved, they are reported as not reachable (and stay pending in a
   survey) rather than left out.
+- **On Linux** the agent publishes its socket for one request and removes it when the request ends. It
+  lets in only a connection whose program the kernel shows to be the helper's systemd unit under the
+  person it is waiting for: it checks the connecting user's id, takes a handle on the process (a
+  kernel of 6.5 or later; one below it reaches nobody, and there is no fallback to the user id alone)
+  and reads the process's control group. The helper connects only to a socket in the directory systemd
+  made for the agent's own account, and only when that account is listening. A person can stop Yuzu
+  showing them dialogs by masking `yuzu-session-helper.path` in their own manager; calls then answer
+  `status|not_reachable`.
 - **Everything from the helper is treated as untrusted.** The agent limits sizes, decodes strictly,
   strips control characters, enforces the limits again, and writes the `user|`, `session|`,
   `stream_id`, `state`, `expires_at`, `gap` and `trail` rows itself. A helper row that uses one of
   those names is dropped.
 - **Accepted risk: a program of the same user in the same session.** The checks prove which user and
-  which session are on the other end, not which program. A program already running as that person in
+  which session are on the other end, not which program. (On Linux a program of that user can put a
+  unit of the helper's name in their own manager, and then it is in the helper's unit.) A program already running as that person in
   that session (a script, malware that has already got that far) could connect first, read the request
   (for example a survey's questions) and send back a false answer. This is accepted: such a program
   already acts as that person and could show the same windows. What bounds it is that the agent
@@ -352,11 +393,11 @@ Who may do what through Yuzu:
 
 | Capability | Windows | macOS | Linux |
 |---|---|---|---|
-| The bridge itself (routing, helper, store) | Built | Built | Planned, its own change |
-| Helper program and how it starts | Built; the installer registers a scheduled task | Built; the package installs the helper and a LaunchAgent | Not built |
-| `notify` | Through the helper (balloon) | Through the helper (a transient panel) | The plugin's own leg (notify-send); needs a display the service often lacks |
-| `message_box`, `input`, `survey` (ask now) | Through the helper, native form | Through the helper, native AppKit panel | The plugin's own leg (zenity), as above |
-| Answer-later survey, `survey_result`, `survey_cancel` | Built | Built; a person who signs in later is reached within five minutes | Planned |
+| The bridge itself (routing, helper, store) | Built | Built | Built; needs kernel 6.5 or later |
+| Helper program and how it starts | Built; the installer registers a scheduled task | Built; the package installs the helper and a LaunchAgent | Built; the `.deb` and `.rpm` packages install the helper and two systemd user units |
+| `notify` | Through the helper (balloon) | Through the helper (a transient panel) | Through the helper (`notify-send` in the person's session) |
+| `message_box`, `input`, `survey` (ask now) | Through the helper, native form | Through the helper, native AppKit panel | Through the helper (`zenity` in the person's session) |
+| Answer-later survey, `survey_result`, `survey_cancel` | Built | Built; a person who signs in later is reached within five minutes | Not built: `answer_window_minutes` is refused and the other two answer `status\|error\|answer-later surveys are not available on this OS` |
 | `set_dnd` | Works | Works | Works |
 
 - **Built on Windows:** the bridge and its helper, the native forms, answer-later surveys, result
@@ -373,8 +414,16 @@ Who may do what through Yuzu:
 - **Not checked on a real Mac by the author of this change:** fast user switching, two sessions of
   one user, a second user's helper, the keyboard and VoiceOver rows, and the signing and notarization
   of a release (measured on one Mac with stand-in programs, and by unit tests).
-- **Linux:** its dialogs run the plugin's own legs (zenity and notify-send). Its bridge backend is
-  planned, in its own change.
+- **Built on Linux:** the bridge and its helper, the dialogs through `zenity` and `notify-send`, the two
+  systemd user units and the `.deb` and `.rpm` steps that start the path unit for people already signed
+  in (a manager the package cannot reach starts it at that person's next sign-in), and the refusal on a
+  kernel below 6.5. The packages suggest `zenity` and `notify-send`; without a tool a dialog answers
+  `status|unavailable`.
+- **Not checked on a real Linux desktop by the author of this change:** X11 and Wayland sessions (whether
+  the person's manager holds the display variables), systemd 239 (the floor) with the units and the
+  package steps, a kernel below 6.5, SELinux enforcing, `/proc` with `hidepid` and no
+  `CAP_SYS_PTRACE`, the one second hold under repeated failed starts, the helper's memory and wake-ups,
+  and the start time of the real units (stand-in measurements and unit tests only).
 - **Plugins using the bridge:** `interaction`. Other plugins are not built. ADR-3003 names the
   macOS Wi-Fi scan and macOS location as possible users. The foreground-application usage plugin
   needs a helper that stays running, which this on-demand design does not give, and needs its own
@@ -392,12 +441,17 @@ Common ones:
 
 | Token | What it means | Check first |
 |---|---|---|
-| `bridge:no_session` | Nobody is signed in with an active session. | Is someone signed in? A disconnected session (a closed remote-desktop window, say) is not asked. On macOS: is a person signed in at the console, with the login finished? |
+| `bridge:no_session` | Nobody is signed in with an active session. | Is someone signed in? A disconnected session (a closed remote-desktop window, say) is not asked. On macOS: is a person signed in at the console, with the login finished? On Linux: is the person signed in to an active X11 or Wayland session that logind names as their display session (`loginctl list-sessions`)? A console or ssh login is not asked. |
 | `macos:peer_identity_unset` | The agent was built without Yuzu's signing identity, so it refuses every helper. | Is this a release build made with the signing secrets? A development build passes its own identity (a build option). |
 | `macos:helper_not_installed` | The helper's LaunchAgent file is not in `/Library/LaunchAgents`. | Install the macOS package again; check `ls -l /Library/LaunchAgents/com.yuzu.session-helper.plist`. |
 | `macos:no_gui_session`, `macos:bootstrap_failed`, `macos:trigger_failed`, `macos:trigger:deadline_exceeded` | launchd did not start the helper in that person's session. | `launchctl print gui/<uid>/com.yuzu.session-helper` for the signed-in user; the agent log names the failing step. |
 | `macos:no_user_key` | The agent could not turn the person's account key into a user id, so it cannot tell whose session to start the helper in. | The agent log for the command; the key should read `uid:` and a number. Report it if it repeats. |
 | `macos:helper_connect_timeout`, `macos:mach_service_unavailable`, `macos:start_in_progress` | The helper was started but did not connect in time, the agent cannot listen on its channel, or another start for that person is still waiting. | Retry once. Check that the agent's definition in `/Library/LaunchDaemons/com.yuzu.agent.plist` carries the `MachServices` entry `com.yuzu.agent.session-bridge`. |
+| `linux:peer_pidfd_unavailable` | The kernel does not give the agent a handle on the connecting process (kernels before 6.5), so it refuses before it publishes anything. | `uname -r`. There is no workaround: the agent will not trust the user id alone. |
+| `linux:helper_not_installed` | The helper's path unit is in neither `/usr/lib/systemd/user` nor `/etc/systemd/user`. | Install the agent package again; `ls /usr/lib/systemd/user/yuzu-session-helper.*`. |
+| `linux:helper_connect_timeout` | The helper did not connect within 10 seconds: the person's manager did not start it (the path unit is not running, is masked, or the manager is not up), or more than 16 other programs dialled the socket first. | As that person, `systemctl --user status yuzu-session-helper.path yuzu-session-helper.service`. A person who was signed in at install and whose manager the package could not reach is served from their next sign-in. |
+| `linux:peer_not_helper_unit`, `linux:peer_gone`, `linux:peer_unreadable` | A program of the right user connected, but the kernel did not show it in the helper's unit, it ended before the check finished, or its control group could not be read. | The first is a safety refusal: investigate if it repeats. The last can come from `/proc` mounted with `hidepid` when the agent lacks `CAP_SYS_PTRACE`. |
+| `linux:rendezvous_unavailable`, `linux:start_in_progress`, `linux:no_user_key` | The agent could not publish or wait on its socket, another start for that person was still waiting, or the account key did not read `uid:` and a number. | The agent log. Is `/run/yuzu-agent-session` there while the agent runs (the unit's `RuntimeDirectory=yuzu-agent-session`)? Retry once. |
 | `windows:session_task_missing` | The scheduled task is not registered. | Is task `YuzuSessionHelper` in Task Scheduler (`schtasks /Query /TN YuzuSessionHelper`)? If not, re-run the installer, or run `yuzu-agent.exe --register-session-task` as an administrator. Is `yuzu-session-helper.exe` next to `yuzu-agent.exe`? |
 | `windows:session_task_run_failed:...`, `windows:session_task:...`, `windows:helper_connect_timeout`, `windows:start_timeout`, `bridge:start_timeout` | Windows did not start the helper, or it did not connect in time. | The task and the helper file as above; whether the device was heavily loaded. |
 | `bridge:sid_unresolved`, `windows:no_user_sid` | Someone is signed in but their account could not be identified. | The account lookup can need a domain controller, so check the device can reach it; see #8787. |
@@ -407,13 +461,19 @@ Common ones:
 | `bridge:call_timeout`, `bridge:channel_closed`, `bridge:helper_idle_exit`, `bridge:busy`, `bridge:store_unavailable` | The helper was reached but the call did not finish. | Retry once. Do not retry in a loop: the form is shown to a person. |
 | `bridge:released` | The agent lost its link to the server while the call waited, so it stopped waiting (the form may have been seen). | Retry once, when the agent is back. |
 | `bridge:plugin_not_loaded` | The helper started but did not load the plugin the call is for, so nothing was sent. | Is the plugin file readable by the user, unchanged since the agent started, and not blocked? The agent log names the plugin the helper did not load. |
-| `bridge:no_backend` | This operating system has no bridge backend. It also means the bridge did not start, or has stopped, on an OS that has one. | On Linux this is not expected today: no plugin asks for the bridge there yet, so their dialogs never route here. On Windows read the agent log: `session bridge not started: ...` says why. |
+| `bridge:no_backend` | This agent has no bridge backend. It also means the bridge did not start, or has stopped, on an OS that has one. | It is expected on a Linux agent built without libsystemd, which has no logind to ask. Otherwise read the agent log: `session bridge not started: ...` says why. |
 | `bridge:store_full` | A survey was refused: 16 open, 500 kept or 32 MiB. | Cancel or wait for old surveys; the refusal names the limit. |
 
 Other things you may see:
 
 - `status|unavailable|dialog timed out`: the form was shown and nobody answered in time. The helper
   keeps serving.
+- On Linux, `status|unavailable|dialog could not be shown` or `status|error|notification could not be shown`
+  with a provenance of `interaction:zenity_not_installed`, `interaction:notify_send_not_installed`,
+  `interaction:no_display`, `interaction:zenity_failed` or `interaction:notify_send_failed`: the tool is
+  missing (the packages suggest it), the person's session has no display the helper can reach (as that
+  person, `systemctl --user show-environment` should list `DISPLAY` or `WAYLAND_DISPLAY`), or the tool
+  failed. An input prompt or a survey question whose display cannot be opened reads as a decline.
 - `status|suppressed`: Do Not Disturb is on for that device.
 - Nothing comes back for a send that worked: the reader lacks `Forensics:Read` (section 7).
 - `state|not_found` with success from `survey_result`: that device holds no such survey, which is
@@ -435,6 +495,9 @@ Where to look:
   while there is work, and for up to a minute after).
 - **macOS.** `launchctl print gui/<uid>/com.yuzu.session-helper` for the job, Activity Monitor for
   `yuzu-session-helper` (present only while there is work, and for up to a minute after).
+- **Linux.** As the person, `systemctl --user status yuzu-session-helper.path yuzu-session-helper.service`
+  and `journalctl --user -u yuzu-session-helper`; `ls -l /run/yuzu-agent-session` shows a socket only
+  while a request is waiting.
 
 Known gaps, each tracked:
 
@@ -446,19 +509,19 @@ Known gaps, each tracked:
 | #8937 | Forms ignore presentation mode, screen sharing and quiet hours. Only Do Not Disturb holds one back. |
 | #8938 | Titles, messages, questions and choices still pass through a command-line cleaner, so quotes and most other punctuation, and as the code stands any text that is not plain English letters, appear as underscores. |
 | #8787 | Under a virtual service account the session list is refused, so the `users` plugin and the Echo user source report nobody signed in. The bridge has its own fallback. |
-| #8730 | The Linux dialog legs are declared supported but the service has no display session to reach. |
 
 ## 11. Glossary
 
 | Term | Meaning |
 |---|---|
 | Agent (agent daemon) | The Yuzu background program on each managed device. |
-| Session | One signed-in person's desktop on a Windows or macOS device. Two people signed in at once are in two sessions (on macOS, only the one on the console is asked). |
+| Session | One signed-in person's desktop on a Windows, macOS or Linux device. Two people signed in at once are in two sessions (on macOS, only the one on the console is asked; on Linux, one session per person, the one logind names as their display session). |
 | Service | A program Windows runs in the background with no desktop. The agent is one. |
-| Helper | `yuzu-session-helper.exe` (Windows) or `yuzu-session-helper` (macOS): a small program the agent starts inside a person's session to show a form. |
+| Helper | `yuzu-session-helper.exe` (Windows) or `yuzu-session-helper` (macOS and Linux): a small program the agent starts inside a person's session to show a form. |
 | Scheduled task | A Windows Task Scheduler entry. `YuzuSessionHelper` has no schedule; the agent runs it on demand. |
 | LaunchAgent | A macOS launchd job description for a signed-in person's session. `com.yuzu.session-helper` has no schedule; the agent starts it on demand. |
-| Pipe | A private connection between two programs on one device. |
+| systemd user unit, logind | On Linux, `yuzu-session-helper.path` and `.service` are systemd units run by a signed-in person's own manager, and logind is the service that lists who is signed in. |
+| Pipe, socket | A private connection between two programs on one device (a pipe on Windows, a Unix socket on Linux). |
 | Plugin | A module the agent loads to do one kind of work. `interaction` is the one that shows forms. |
 | Session action | A plugin action that must run in a person's session. A plugin declares it; the agent never runs it in its own process. |
 | Survey, answer window | A survey with `answer_window_minutes` is asked again until the window ends. |
