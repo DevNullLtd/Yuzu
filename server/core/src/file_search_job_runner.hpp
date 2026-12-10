@@ -120,6 +120,16 @@ struct ChunkRead {
     bool saturated{false};
 };
 
+class PluginConfigStore; // plugin_config_store.hpp
+
+/// The production `Deps::kill_switch_allows`: `PluginConfigStore::kill_switch_decision_checked` as
+/// a Boolean, false = off for every OS by a row that was read. A switch that could not be read is
+/// unexpected, never false, and so is a null store (the chokepoint then has no kill switch and
+/// never refuses a slice as kill-switched).
+[[nodiscard]] std::expected<bool, std::string>
+file_search_job_kill_switch_allows(const PluginConfigStore* store, std::string_view plugin,
+                                   std::string_view action);
+
 /// The production `Deps::approval_covers`: the already-spent ticket `approval_id` of kind
 /// `ApprovalOrigin::kFileSearchJob` and definition `file_search_job::kApprovalDefinitionId` still
 /// covers `creator` for `subject` (the approval store's own predicate: same principal, same
@@ -252,11 +262,11 @@ public:
         /// May the stored creator send the slice's own pair (`file_search.search`, which the
         /// dispatch chokepoint gates on `FileRetrieval:Read`) with this job's `root`, `pattern` and
         /// `kinds`? The shape of `ScheduleRunner::ArmingCheckFn`, bound to the same
-        /// `schedule_arming` the schedule runner and the command outbox ask. true = yes; false = the
-        /// chokepoint would refuse it; unexpected = could not be determined. Asked by `create` and
-        /// `precheck` so a creator whose every slice would be refused is told so before an approval
-        /// is minted or spent. The chokepoint decides each send: the tick asks this only to confirm
-        /// a slice the chokepoint refused for permission, with the parameters that were
+        /// `schedule_arming` the schedule runner and the command outbox ask. true = yes; false =
+        /// the chokepoint would refuse it; unexpected = could not be determined. Asked by `create`
+        /// and `precheck` so a creator whose every slice would be refused is told so before an
+        /// approval is minted or spent. The chokepoint decides each send: the tick asks this only
+        /// to confirm a slice the chokepoint refused for permission, with the parameters that were
         /// dispatched. Unset = unanswerable.
         std::function<std::expected<bool, std::string>(
             const std::string& principal, const std::string& plugin, const std::string& action,
@@ -268,7 +278,7 @@ public:
         std::function<std::expected<bool, std::string>(const std::string& username)> creator_exists;
         /// Is `plugin.action` on for some OS? Asked only to confirm a slice the chokepoint refused
         /// as kill-switched. false = off for every OS; unexpected = the switch could not be read.
-        /// Unset = unanswerable.
+        /// Unset = unanswerable. The production binding is `file_search_job_kill_switch_allows`.
         std::function<std::expected<bool, std::string>(std::string_view plugin,
                                                        std::string_view action)>
             kill_switch_allows;
@@ -449,8 +459,7 @@ private:
                              const std::vector<FileSearchJobStore::DeviceRow>& trial, Pass& pass);
     /// A slice of `job` that the chokepoint refused for `reason`: asks the read behind the reason
     /// and ends the job on a definite "no". Otherwise the job is held.
-    void rule_on_refusal(const FileSearchJobStore::JobRow& job,
-                         detail::DispatchDenialReason reason,
+    void rule_on_refusal(const FileSearchJobStore::JobRow& job, detail::DispatchDenialReason reason,
                          const std::unordered_map<std::string, std::string>& parameters,
                          const Pass& pass);
 

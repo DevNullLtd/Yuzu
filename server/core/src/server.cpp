@@ -15311,7 +15311,8 @@ private:
     /// deny-all caller, which `build_classified_command` refuses as
     /// `AnonymousOperator` before any permission check runs.
     /// The ONE arming check, used by the schedule runner, the outbox delivery loop and the file
-    /// search job runner's create (a hand-copied lambda is how they would drift). Tri-state: permitted / denied /
+    /// search job runner (its create, and its tick's ruling on a slice refused for permission; a
+    /// hand-copied lambda is how they would drift). Tri-state: permitted / denied /
     /// UNAVAILABLE (a transient auth-store fault while resolving the creator's role): the caller
     /// holds, it never records "authority denied" for an infrastructure fault. The creator's
     /// legacy admin role is read LAZILY and fresh (never cached); JIT elevation does not count (a
@@ -21291,6 +21292,12 @@ private:
                           "job, a create is refused as unavailable",
                           "counter");
         metrics_.counter("yuzu_file_search_job_creator_unavailable_total");
+        metrics_.describe("yuzu_file_search_job_refusal_unconfirmed_total",
+                          "File search job slices the dispatch refused whose refusal a follow-up "
+                          "read did not confirm (it could not be read, is not wired, or answered "
+                          "permitted); the job is held",
+                          "counter");
+        metrics_.counter("yuzu_file_search_job_refusal_unconfirmed_total");
         // Active jobs as the last working tick counted them, and how long working ticks take.
         // Pre-seeded so the series exist before the first job.
         metrics_.describe("yuzu_file_search_job_active",
@@ -21463,6 +21470,30 @@ private:
                 const std::unordered_map<std::string, std::string>& parameters) -> yuzu::server::ArmingResult {
                 return schedule_arming(principal, plugin, action, parameters);
             },
+                // The other two reads that confirm a refused slice (the arming check above is the
+                // third). Neither can send: a definite no only ends the job.
+                .creator_exists =
+                    [this](const std::string& username) {
+                        return yuzu::server::stored_creator_exists(
+                            username, stored_user_read(),
+                            std::unexpected(std::string("auth store not wired")));
+                    },
+                .kill_switch_allows =
+                    [this](std::string_view plugin, std::string_view action) {
+                        return yuzu::server::file_search_job_kill_switch_allows(
+                            plugin_config_store_.get(), plugin, action);
+                    },
+                .on_refusal_unconfirmed =
+                    [this](const std::string& job_id, std::string_view denial_token,
+                           const std::string& what) {
+                        metrics_.counter("yuzu_file_search_job_refusal_unconfirmed_total")
+                            .increment();
+                        spdlog::warn("file_search_job_runner: a slice of job {} was refused ({}) "
+                                     "and the follow-up read did not confirm it ({}); the job is "
+                                     "held",
+                                     ::yuzu::log_token(job_id), ::yuzu::log_token(denial_token),
+                                     ::yuzu::log_token(what));
+                    },
             });
         schedule_tick_thread_ = std::thread([this]() {
             spdlog::info("Schedule runner thread started (schedule eval 30s, outbox delivery 5s)");

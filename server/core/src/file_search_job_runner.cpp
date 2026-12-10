@@ -5,6 +5,7 @@
 #include "audit_store.hpp"
 #include "capability_decls/plugin_action_catalogue_file_search.hpp"
 #include "forensics_read_audit.hpp"
+#include "plugin_config_store.hpp"
 #include "reserved_definition_id.hpp"
 #include "response_store.hpp"
 #include "secure_random.hpp"
@@ -164,6 +165,17 @@ read_slice_chunks(const ResponseStore& store, const ForensicsPluginSet* plugins,
     }
 }
 
+std::expected<bool, std::string> file_search_job_kill_switch_allows(const PluginConfigStore* store,
+                                                                    std::string_view plugin,
+                                                                    std::string_view action) {
+    if (store == nullptr)
+        return std::unexpected(std::string("plugin config store not wired"));
+    const auto decision = store->kill_switch_decision_checked(plugin, action);
+    if (!decision)
+        return std::unexpected(std::string(PluginConfigStore::to_string(decision.error())));
+    return decision->has_value();
+}
+
 std::expected<bool, std::string>
 file_search_job_approval_covers(const ApprovalManager* approvals, const std::string& approval_id,
                                 const std::string& creator, const std::string& subject) {
@@ -197,7 +209,8 @@ FileSearchJobRunner::FileSearchJobRunner(Deps deps) : d_(std::move(deps)) {
     if (!d_.on_tick)
         d_.on_tick = [](const TickReport&) {};
     if (!d_.on_refusal_unconfirmed)
-        d_.on_refusal_unconfirmed = [](const std::string&, std::string_view, const std::string&) {};
+        d_.on_refusal_unconfirmed = [](const std::string&, std::string_view, const std::string&) {
+        };
     if (!d_.mono_ms) {
         d_.mono_ms = [] {
             return static_cast<std::int64_t>(
