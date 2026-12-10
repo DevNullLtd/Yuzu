@@ -3137,8 +3137,10 @@ jobs:
   # that is not a legal prefix, or one beside a gate report that does not
   # record `gate: pass`, is refused before anything is uploaded. The
   # published image is the highest attempt whose journal ends `tagged`; when a
-  # higher attempt stopped at `tagging` (a tag may name either digest) the
-  # files are attached and then the job fails. It adds new assets only (their
+  # higher attempt stopped at `tagging` (a tag may name either digest), or when
+  # the bundle job succeeded but its latest attempt does not end `tagged` (its
+  # Tag step skipped or its failure hidden, #9727), the files are attached and
+  # then the job fails. It adds new assets only (their
   # names are in no SHA256SUMS) and NEVER replaces a completed one: every name
   # carries the attempt (trivy-yuzu-agent-bundle-chisel.attempt-N.*, the
   # journal, and yuzu-agent-bundle-chisel-image-vuln-gate.attempt-N.SHA256SUMS).
@@ -3199,9 +3201,17 @@ jobs:
           SIGN_REPOSITORY: ${{ github.repository }}
           SIGN_REF: ${{ github.ref }}
           PUBLISH: ${{ github.workspace }}/src/scripts/ci/image-publish.sh
+          # success, failure or cancelled (the job-level `if:` excludes
+          # skipped). A green bundle job whose latest attempt did not end
+          # `tagged` fails this job after the record is attached (#9727).
+          BUNDLE_RESULT: ${{ needs.docker-publish-agent-bundle.result }}
         run: |
           set -euo pipefail
           err() { echo "::error::$*"; }
+          case "${BUNDLE_RESULT:-}" in
+            success|failure|cancelled) ;;
+            *) err "unexpected docker-publish-agent-bundle result '${BUNDLE_RESULT:-}'; not attaching anything"; exit 1 ;;
+          esac
           name=yuzu-agent-bundle-chisel
           scratch="$(mktemp -d "$RUNNER_TEMP/yuzu-attach.XXXXXX")"
           trap 'rm -rf "$scratch"' EXIT
@@ -3363,6 +3373,20 @@ jobs:
           echo "Attached ${#upload[@]} file(s) for attempt(s) ${attempts[*]} to ${GITHUB_REF_NAME} (${#replace[@]} incomplete upload(s) replaced; no completed asset replaced)"
           if [ "$prc" = 3 ]; then
             err "the record is attached, but a higher attempt stopped while moving the bundle's tag (above): re-run docker-publish-agent-bundle so a new attempt completes 'tagged', then this job"
+            exit 1
+          fi
+          # A green bundle job wrote the highest attempt here (a later attempt
+          # of it would be its own). That attempt not ending `tagged` means its
+          # Tag step was skipped or its failure hidden: the release would go
+          # green without the bundle image of that attempt (#9727).
+          latest="${attempts[${#attempts[@]}-1]}"
+          if [ "$BUNDLE_RESULT" = success ] && [ "$published" != "$latest" ]; then
+            if [ "$published" = none ]; then
+              now="no attempt published $name, so $GITHUB_REF_NAME has no bundle image"
+            else
+              now="the bundle's tag still names attempt $published's image"
+            fi
+            err "the record is attached, but docker-publish-agent-bundle succeeded while its latest attempt ($latest) did not end 'tagged' ($now): its Tag step did not run, or its failure was hidden. That is a workflow defect, not a transient failure; do not re-run the bundle job (see the release skill: the bundle's record and :X.Y.Z cannot be reconciled by a re-run)"
             exit 1
           fi
 

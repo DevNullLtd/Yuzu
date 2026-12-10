@@ -1716,8 +1716,8 @@ file (a `.sigstore` when it verifies this run's list) and fails the job when it 
 refusal is decided before anything is deleted, and a failed download stops the job rather than
 counting as incomplete. If the attach job fails, the Release run is red, so Pre-release QA does not
 start (it runs only on a successful Release run), and the report exists only as the 90-day artifact,
-which is shorter than a SOC 2 Type II observation window (except when the only failure is a higher
-attempt stopped while tagging: the files are attached first, then the job fails):
+which is shorter than a SOC 2 Type II observation window (except in the two cases below where the
+files are attached first and then the job fails):
 
 - **A transient failure, or an interrupted upload** (a network error, a cosign or GitHub outage, a
   cancel during `gh release upload`): "Re-run failed jobs" re-runs the attach job (and any other job
@@ -1740,6 +1740,15 @@ attempt stopped while tagging: the files are attached first, then the job fails)
   uploaded shows its tag move only there); found nowhere, or no tag at all, it is an incident to
   investigate with the owner. The same check applies whenever the run is red around the bundle,
   because an attempt whose evidence never uploaded can have moved the tag (residuals above).
+- **A green bundle job that did not tag** (`did not end 'tagged'`): the job reads
+  `needs.docker-publish-agent-bundle.result`, and when it is `success` but the latest attempt's
+  journal does not end `tagged`, the record is attached and then the job fails (#9727). That
+  attempt's Tag step was skipped or its failure was hidden, so without this the release would go
+  green with no bundle image from that attempt (with `published=none`, no bundle image at all). It
+  is a workflow defect, not a transient failure: a re-run runs the same workflow and repeats it,
+  and re-running a bundle job that succeeded is forbidden (the re-run table above). Treat it as
+  terminal for the release and resolve `:X.Y.Z` as in the previous bullet; fix the workflow on
+  `dev`. A bundle result other than `success`, `failure` or `cancelled` attaches nothing.
 
 Do not attach the report by hand: a hand upload has no signed checksum list. If the bundle job never
 uploaded a report there is nothing to attach; its job log is the record. The report globs
@@ -1791,7 +1800,7 @@ workflow as a push, and fails unless the job is a gated release job or listed as
 image. It also pins the gate-before-push order, `--release`, the evidence upload and its status
 function, `--error-on=any` and the refresh argument.
 
-Four further rules hold whatever the lists say. A job whose own text names a registry retag tool
+Five further rules hold whatever the lists say. A job whose own text names a registry retag tool
 (crane, skopeo, oras, regctl, `imagetools` other than `inspect`, or `cosign copy`) fails even if it
 is a gated release job or is listed as not a release image, and a gated job's own text may push only
 once (a script or action it runs is not counted): release tags move only through
@@ -1799,7 +1808,13 @@ once (a script or action it runs is not counted): release tags move only through
 `packages: write` must be a gated release job or listed as not a release image, so the workflow
 token's registry write cannot reach an unlisted job; this is a step towards #8224, whose runtime
 guard on registry write credentials, and stricter rule that only gated jobs hold `packages: write`,
-are still open.
+are still open. A gated job's tag move cannot be skipped or excused while the job reports success
+(#9727): its Tag step carries no step-level `if:` or `continue-on-error`, runs `image-publish.sh tag`
+with `exec`, and has no `||`, `set +e` or `trap` in its run, and the job carries no job-level `if:`
+or `continue-on-error` (`tests/test_image_publish.py`, `TagStepCannotBeSkipped`). At run time the
+release job's artifact check refuses an image before the release whose journals have no `tagged`
+attempt, and `attach-bundle-gate-report` refuses a green bundle job whose latest attempt did not
+end `tagged`.
 
 The checks read text, so some things are not seen: a push assembled at run time (an `eval`, a
 command read from a file) or inside a remote action; a tag call or retag tool reached through a
