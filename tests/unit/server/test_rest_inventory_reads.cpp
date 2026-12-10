@@ -1,0 +1,526 @@
+// test_rest_inventory_reads.cpp - HTTP-level tests for the three generic inventory reads on the
+// REST v1 surface: POST /api/v1/inventory/query, GET /api/v1/inventory/tables and
+// GET /api/v1/inventory/{agent_id}/{plugin}.
+//
+// The routes read through the shared model (`inventory_model.hpp`) and the gate is the plain
+// `perm_fn(Inventory, Read)` check, with the store scope passed as std::nullopt (unrestricted).
+// The gate and the real scope are exercised elsewhere; this file proves request parsing, the
+// response projection (`offset`, `next_offset`, truthful `pagination`, poison exclusion) and the
+// store-degrade mapping, driven in-process through TestRouteSink (no socket).
+
+#include "rest_api_v1.hpp"
+#include "inventory_store.hpp"
+#include "pg/pg_exec.hpp"
+#include "pg/pg_pool.hpp"
+#include "test_route_sink.hpp"
+
+#include <yuzu/metrics.hpp>
+#include <yuzu/server/auth.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+#include <libpq-fe.h>
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#include "../test_helpers.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+using namespace yuzu::server;
+using json = nlohmann::json;
+using yuzu::server::pg::PgPool;
+
+namespace {
+
+// Shares the "inventory" key with test_inventory_store.cpp (identical migrated schema).
+yuzu::test::PgTestTemplate reads_tpl{"inventory", [](const std::string& dsn) {
+                                         PgPool pool{{.conninfo = dsn, .size = 1}};
+                                         InventoryStore store{pool};
+                                         if (!store.is_open())
+                                             throw std::runtime_error(
+                                                 "inventory template: store failed to migrate");
+                                     }};
+
+// Nested deeper than the shared depth bound (32): the store holds it, a read must not serve it.
+const std::string kPoisoned = std::string(40, '[') + std::string(40, ']');
+
+struct ReadsHarness {
+    bool perm_allow{true};
+    yuzu::MetricsRegistry metrics;
+    RestApiV1 api;
+    yuzu::server::test::TestRouteSink sink; // LAST: its handlers capture `this`
+
+    explicit ReadsHarness(InventoryStore* store) {
+        auto auth_fn = [](const httplib::Request&,
+                          httplib::Response&) -> std::optional<auth::Session> {
+            auth::Session s;
+            s.username = "admin";
+            s.role = auth::Role::admin;
+            return s;
+        };
+        auto perm_fn = [this](const httplib::Request&, httplib::Response& res, const std::string&,
+                              const std::string&) -> bool {
+            if (!perm_allow) {
+                res.status = 403;
+                return false;
+            }
+            return true;
+        };
+        auto audit_fn = [](const httplib::Request&, const std::string&, const std::string&,
+                           const std::string&, const std::string&, const std::string&) -> bool {
+            return true;
+        };
+        api.register_routes(sink, auth_fn, perm_fn, audit_fn,
+                            /*rbac_store=*/nullptr, /*mgmt_store=*/nullptr, /*token_store=*/nullptr,
+                            /*quarantine_store=*/nullptr, /*response_store=*/nullptr,
+                            /*instruction_store=*/nullptr, /*execution_tracker=*/nullptr,
+                            /*schedule_engine=*/nullptr, /*approval_manager=*/nullptr,
+                            /*tag_store=*/nullptr, /*audit_store=*/nullptr, /*tag_push_fn=*/{},
+                            store);
+    }
+
+    // POST /api/v1/inventory/query; returns the parsed body and the status.
+    json query(const std::string& body, int& status) {
+        auto res = sink.Post("/api/v1/inventory/query", body);
+        REQUIRE(res);
+        status = res->status;
+        return json::parse(res->body, nullptr, false);
+    }
+    json get(const std::string& path, int& status) {
+        auto res = sink.Get(path);
+        REQUIRE(res);
+        status = res->status;
+        return json::parse(res->body, nullptr, false);
+    }
+};
+
+// "agent/plugin" of every record in a response's `data`, in served order: exact-list assertions.
+std::vector<std::string> keys(const json& body) {
+    std::vector<std::string> out;
+    for (const auto& r : body.at("data"))
+        out.push_back(r.at("agent_id").get<std::string>() + "/" + r.at("plugin").get<std::string>());
+    return out;
+}
+using Keys = std::vector<std::string>;
+
+// A row with `bytes` of non-JSON text, written in SQL so the store's own size limits on ingest do
+// not apply. Not valid JSON, so it is served as a JSON string.
+void insert_big(PgPool& pool, const std::string& agent, const std::string& plugin,
+                std::int64_t bytes, std::int64_t collected_at) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto r = yuzu::server::pg::exec_params(
+        lease.get(),
+        "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+        "VALUES ($1, $2, repeat('x', $3::int), $4::bigint)",
+        std::vector<std::string>{agent, plugin, std::to_string(bytes), std::to_string(collected_at)});
+    REQUIRE(r.status() == PGRES_COMMAND_OK);
+}
+
+// One migrated database, a 4-connection pool and an open store for each PG case.
+struct PgRig {
+    yuzu::test::PostgresTestDb db;
+    std::optional<PgPool> pool;
+    std::optional<InventoryStore> store;
+    explicit PgRig(yuzu::test::PgTestTemplate& tpl) : db(tpl) {
+        REQUIRE(db.available());
+        pool.emplace(PgPool::Options{.conninfo = db.dsn(), .size = 4});
+        REQUIRE(pool->valid());
+        store.emplace(*pool);
+        REQUIRE(store->is_open());
+    }
+};
+
+#define REQUIRE_PG_RIG(rig)                                                                        \
+    if (yuzu::test::pg_admin_dsn_env() == nullptr) {                                               \
+        SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");                            \
+    }                                                                                              \
+    PgRig rig{reads_tpl}
+
+
+} // namespace
+
+// -- No-PG branches ------------------------------------------------------------------------------
+
+TEST_CASE("REST inventory reads: a denied permission check reaches the wire and reads nothing",
+          "[rest][inventory_reads]") {
+    ReadsHarness h{/*store=*/nullptr};
+    h.perm_allow = false;
+    for (const auto& [method, path, body] :
+         {std::tuple<std::string, std::string, std::string>{"GET", "/api/v1/inventory/tables", ""},
+          {"GET", "/api/v1/inventory/agent-a/src_a", ""},
+          {"POST", "/api/v1/inventory/query", "{}"}}) {
+        INFO(method << " " << path);
+        auto res = h.sink.dispatch(method, path, body);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+}
+
+TEST_CASE("REST inventory reads: an absent store is a 503 without a retry hint on every route",
+          "[rest][inventory_reads]") {
+    ReadsHarness h{/*store=*/nullptr};
+    for (const auto& [method, path, body] :
+         {std::tuple<std::string, std::string, std::string>{"GET", "/api/v1/inventory/tables", ""},
+          {"GET", "/api/v1/inventory/agent-a/src_a", ""},
+          {"POST", "/api/v1/inventory/query", "{}"}}) {
+        INFO(method << " " << path);
+        auto res = h.sink.dispatch(method, path, body);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        const auto j = json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j.at("error").at("code") == 503);
+        CHECK(j.at("error").at("message") == "inventory store not available");
+        // A wiring fault is not transient: no retry advice, and never a data key.
+        CHECK(j.at("error").at("retry_after_ms").is_null());
+        CHECK_FALSE(j.contains("data"));
+    }
+}
+
+// -- POST /api/v1/inventory/query: parsing -------------------------------------------------------
+
+TEST_CASE("REST inventory query: a wrong-typed or out-of-range argument is a 400 with the field "
+          "named, never a 500 and never a widened read",
+          "[rest][inventory_reads][pg]") {
+    REQUIRE_PG_RIG(rig);
+    rig.store->upsert("agent-a", "src_a", R"({"n":1})", 100);
+    ReadsHarness h{&*rig.store};
+    int status = 0;
+
+    struct Bad {
+        const char* body;
+        const char* message;
+    };
+    for (const Bad& bad : {
+             Bad{R"({"agent_id":123})", "agent_id must be a string"},
+             Bad{R"({"agent_id":["a"]})", "agent_id must be a string"},
+             Bad{R"({"agent_id":null})", "agent_id must be a string"},
+             Bad{R"({"plugin":5})", "plugin must be a string"},
+             Bad{R"({"plugin":{"a":1}})", "plugin must be a string"},
+             Bad{R"({"limit":0})", "limit must be at least 1"},
+             Bad{R"({"limit":-1})", "limit must be at least 1"},
+             Bad{R"({"limit":"5"})", "limit must be a JSON integer"},
+             Bad{R"({"limit":5.5})", "limit must be a JSON integer"},
+             Bad{R"({"limit":null})", "limit must be a JSON integer"},
+             Bad{R"({"offset":-1})", "offset must be between 0 and 100000"},
+             Bad{R"({"offset":100001})", "offset must be between 0 and 100000"},
+             Bad{R"({"offset":"1"})", "offset must be a JSON integer"},
+             Bad{R"({"offset":1.5})", "offset must be a JSON integer"},
+             Bad{R"({"offset":null})", "offset must be a JSON integer"},
+         }) {
+        INFO(bad.body);
+        auto j = h.query(bad.body, status);
+        CHECK(status == 400);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j.at("error").at("code") == 400);
+        CHECK(j.at("error").at("message") == bad.message);
+        CHECK_FALSE(j.contains("data"));
+    }
+    // since/until keep their presence-tracked rules (unchanged), and a non-object body is a 400.
+    for (const char* bad : {R"({"until":0})", R"({"since":-1})", R"({"since":"1"})", "[]", "null"}) {
+        INFO(bad);
+        h.query(bad, status);
+        CHECK(status == 400);
+    }
+}
+
+TEST_CASE("REST inventory query: limit clamps above 1000 and offset accepts its bounds",
+          "[rest][inventory_reads][pg]") {
+    REQUIRE_PG_RIG(rig);
+    rig.store->upsert("agent-a", "src_a", R"({"n":1})", 100);
+    rig.store->upsert("agent-b", "src_a", R"({"n":2})", 200);
+    ReadsHarness h{&*rig.store};
+    int status = 0;
+
+    auto j = h.query(R"({"limit":5000})", status);
+    REQUIRE(status == 200);
+    CHECK(j.at("pagination").at("page_size") == 1000); // clamped, not refused
+    CHECK(keys(j) == Keys{"agent-b/src_a", "agent-a/src_a"});
+
+    j = h.query(R"({"offset":0})", status);
+    REQUIRE(status == 200);
+    CHECK(j.at("offset") == 0);
+
+    j = h.query(R"({"offset":100000})", status);
+    REQUIRE(status == 200);
+    CHECK(j.at("offset") == 100000);
+    CHECK(keys(j).empty());
+    CHECK(j.at("next_offset").is_null());
+}
+
+// -- POST /api/v1/inventory/query: response shape and paging --------------------------------------
+
+TEST_CASE("REST inventory query: the default response reports offset, limit, next_offset and "
+          "the exclusion counters",
+          "[rest][inventory_reads][pg]") {
+    REQUIRE_PG_RIG(rig);
+    rig.store->upsert("agent-a", "src_a", R"({"n":1})", 300);
+    rig.store->upsert("agent-b", "src_a", R"({"n":2})", 200);
+    rig.store->upsert("agent-c", "src_a", R"({"n":3})", 100);
+    ReadsHarness h{&*rig.store};
+    int status = 0;
+
+    auto j = h.query(R"({"plugin":"src_a"})", status);
+    REQUIRE(status == 200);
+    CHECK(keys(j) == Keys{"agent-a/src_a", "agent-b/src_a", "agent-c/src_a"});
+    // Exact record shape, `data` a JSON value (not a string).
+    CHECK(j.at("data").at(0) == json::parse(R"({"agent_id":"agent-a","plugin":"src_a","data":{"n":1},"collected_at":300})"));
+    // `pagination` describes THIS page: it was hard-coded to start 0 / page_size 50 before.
+    CHECK(j.at("pagination") == json::parse(R"({"total":3,"start":0,"page_size":100})"));
+    CHECK(j.at("offset") == 0);
+    CHECK(j.at("next_offset").is_null()); // 3 of a possible 100: nothing follows
+    CHECK(j.at("results_excluded_by_poison") == 0);
+    CHECK_FALSE(j.contains("results_excluded_by_size")); // present only when nonzero
+    CHECK(j.at("result_truncated_by_cap") == false);
+    CHECK(j.at("meta") == json::parse(R"({"api_version":"v1"})"));
+}
+
+TEST_CASE("REST inventory query: offset pages through the records and next_offset leads the "
+          "client, including a page that is exactly full",
+          "[rest][inventory_reads][pg]") {
+    REQUIRE_PG_RIG(rig);
+    // Newest first: a5 (500) ... a1 (100).
+    for (int i = 1; i <= 5; ++i)
+        rig.store->upsert("agent-a" + std::to_string(i), "src_p", R"({"n":)" + std::to_string(i) + "}",
+                          i * 100);
+    ReadsHarness h{&*rig.store};
+    int status = 0;
+
+    SECTION("five records at limit two: pages of 2, 2, 1") {
+        auto p1 = h.query(R"({"plugin":"src_p","limit":2})", status);
+        REQUIRE(status == 200);
+        CHECK(keys(p1) == Keys{"agent-a5/src_p", "agent-a4/src_p"});
+        CHECK(p1.at("pagination") == json::parse(R"({"total":2,"start":0,"page_size":2})"));
+        CHECK(p1.at("offset") == 0);
+        CHECK(p1.at("next_offset") == 2);
+
+        auto p2 = h.query(R"({"plugin":"src_p","limit":2,"offset":2})", status);
+        REQUIRE(status == 200);
+        CHECK(keys(p2) == Keys{"agent-a3/src_p", "agent-a2/src_p"});
+        CHECK(p2.at("pagination") == json::parse(R"({"total":2,"start":2,"page_size":2})"));
+        CHECK(p2.at("offset") == 2);
+        CHECK(p2.at("next_offset") == 4);
+
+        auto p3 = h.query(R"({"plugin":"src_p","limit":2,"offset":4})", status);
+        REQUIRE(status == 200);
+        CHECK(keys(p3) == Keys{"agent-a1/src_p"});
+        CHECK(p3.at("pagination") == json::parse(R"({"total":1,"start":4,"page_size":2})"));
+        CHECK(p3.at("next_offset").is_null()); // short page: the end
+    }
+    SECTION("page N is exactly full: next_offset still advances, the following page is empty") {
+        // Four of the five: limit 2 over offset 3 ends exactly at the data's end.
+        auto full = h.query(R"({"plugin":"src_p","limit":2,"offset":3})", status);
+        REQUIRE(status == 200);
+        CHECK(keys(full) == Keys{"agent-a2/src_p", "agent-a1/src_p"});
+        CHECK(full.at("next_offset") == 5);
+        auto past = h.query(R"({"plugin":"src_p","limit":2,"offset":5})", status);
+        REQUIRE(status == 200);
+        CHECK(keys(past).empty());
+        CHECK(past.at("pagination") == json::parse(R"({"total":0,"start":5,"page_size":2})"));
+        CHECK(past.at("next_offset").is_null());
+    }
+    SECTION("concatenated pages equal the one-shot read") {
+        std::vector<std::string> paged;
+        int offset = 0;
+        for (int guard = 0; guard < 10; ++guard) {
+            auto pg = h.query(R"({"plugin":"src_p","limit":2,"offset":)" + std::to_string(offset) + "}",
+                              status);
+            REQUIRE(status == 200);
+            for (auto& k : keys(pg))
+                paged.push_back(k);
+            if (pg.at("next_offset").is_null())
+                break;
+            offset = pg.at("next_offset").get<int>();
+        }
+        auto all = h.query(R"({"plugin":"src_p"})", status);
+        REQUIRE(status == 200);
+        CHECK(paged == keys(all));
+        CHECK(paged.size() == 5);
+    }
+}
+
+TEST_CASE("REST inventory query: a byte-capped page reports the next_offset it actually reached",
+          "[rest][inventory_reads][pg]") {
+    REQUIRE_PG_RIG(rig);
+    // Three 3.5 MB rows: two fit the 8 MiB response budget, the third does not.
+    insert_big(*rig.pool, "agent-1", "big_src", 3'500'000, 300);
+    insert_big(*rig.pool, "agent-2", "big_src", 3'500'000, 200);
+    insert_big(*rig.pool, "agent-3", "big_src", 3'500'000, 100);
+    ReadsHarness h{&*rig.store};
+    int status = 0;
+
+    auto p1 = h.query(R"({"plugin":"big_src","limit":10})", status);
+    REQUIRE(status == 200);
+    CHECK(keys(p1) == Keys{"agent-1/big_src", "agent-2/big_src"});
+    CHECK(p1.at("result_truncated_by_cap") == true);
+    // limit + offset would say 10: the page stopped at 2, so the client continues at 2.
+    CHECK(p1.at("next_offset") == 2);
+    CHECK(p1.at("pagination") == json::parse(R"({"total":2,"start":0,"page_size":10})"));
+
+    auto p2 = h.query(R"({"plugin":"big_src","limit":10,"offset":2})", status);
+    REQUIRE(status == 200);
+    CHECK(keys(p2) == Keys{"agent-3/big_src"});
+    CHECK(p2.at("next_offset").is_null());
+}
+
+TEST_CASE("REST inventory query: a single record over the size cap is counted and stepped past",
+          "[rest][inventory_reads][pg]") {
+    REQUIRE_PG_RIG(rig);
+    insert_big(*rig.pool, "agent-huge", "big_src", 8'388'609, 300);
+    rig.store->upsert("agent-small", "big_src", R"({"n":1})", 200);
+    ReadsHarness h{&*rig.store};
+    int status = 0;
+
+    auto p1 = h.query(R"({"plugin":"big_src","limit":10})", status);
+    REQUIRE(status == 200);
+    CHECK(keys(p1).empty());
+    CHECK(p1.at("result_truncated_by_cap") == true);
+    CHECK(p1.at("results_excluded_by_size") == 1);
+    CHECK(p1.at("next_offset") == 1); // progress, not the same offset again
+
+    auto p2 = h.query(R"({"plugin":"big_src","limit":10,"offset":1})", status);
+    REQUIRE(status == 200);
+    CHECK(keys(p2) == Keys{"agent-small/big_src"});
+    CHECK_FALSE(p2.contains("results_excluded_by_size"));
+    CHECK(p2.at("next_offset").is_null());
+}
+
+TEST_CASE("REST inventory query: poisoned records are excluded and counted, and the page they "
+          "shorten still pages correctly",
+          "[rest][inventory_reads][pg][security]") {
+    REQUIRE_PG_RIG(rig);
+    rig.store->upsert("agent-p", "src_x", kPoisoned, 400); // newest: leads every page
+    rig.store->upsert("agent-a", "src_x", R"({"n":1})", 300);
+    rig.store->upsert("agent-b", "src_x", R"({"n":2})", 200);
+    ReadsHarness h{&*rig.store};
+    int status = 0;
+
+    SECTION("everything fits one page") {
+        auto j = h.query(R"({"plugin":"src_x"})", status);
+        REQUIRE(status == 200);
+        CHECK(keys(j) == Keys{"agent-a/src_x", "agent-b/src_x"}); // agent-p never served
+        CHECK(j.at("results_excluded_by_poison") == 1);
+        CHECK(j.at("pagination").at("total") == 2);
+        CHECK(j.dump().find("[[[[") == std::string::npos);
+        CHECK(j.at("next_offset").is_null());
+    }
+    SECTION("a full page shortened by a poisoned row continues past it") {
+        // limit 2 selects agent-p and agent-a; agent-p is excluded, so the page holds one record
+        // but the store consumed two positions: the next page starts at 2, not 1.
+        auto p1 = h.query(R"({"plugin":"src_x","limit":2})", status);
+        REQUIRE(status == 200);
+        CHECK(keys(p1) == Keys{"agent-a/src_x"});
+        CHECK(p1.at("results_excluded_by_poison") == 1);
+        CHECK(p1.at("pagination") == json::parse(R"({"total":1,"start":0,"page_size":2})"));
+        CHECK(p1.at("next_offset") == 2);
+
+        auto p2 = h.query(R"({"plugin":"src_x","limit":2,"offset":2})", status);
+        REQUIRE(status == 200);
+        CHECK(keys(p2) == Keys{"agent-b/src_x"});
+        CHECK(p2.at("results_excluded_by_poison") == 0);
+        CHECK(p2.at("next_offset").is_null());
+    }
+}
+
+// -- GET /api/v1/inventory/{agent_id}/{plugin} ---------------------------------------------------
+
+TEST_CASE("REST inventory get: a stored record is served as a JSON value, absent and poisoned "
+          "records are the same 404",
+          "[rest][inventory_reads][pg][security]") {
+    REQUIRE_PG_RIG(rig);
+    rig.store->upsert("agent-a", "src_a", R"({"n":1,"tags":["x"]})", 300);
+    rig.store->upsert("agent-t", "src_t", "plain text, not JSON", 250);
+    rig.store->upsert("agent-p", "src_p", kPoisoned, 400);
+    ReadsHarness h{&*rig.store};
+    int status = 0;
+
+    auto found = h.get("/api/v1/inventory/agent-a/src_a", status);
+    REQUIRE(status == 200);
+    CHECK(found.at("data") == json::parse(R"({"agent_id":"agent-a","plugin":"src_a","data":{"n":1,"tags":["x"]},"collected_at":300})"));
+    CHECK(found.at("meta") == json::parse(R"({"api_version":"v1"})"));
+
+    auto text = h.get("/api/v1/inventory/agent-t/src_t", status);
+    REQUIRE(status == 200);
+    CHECK(text.at("data").at("data") == "plain text, not JSON"); // non-JSON text is a JSON string
+
+    auto absent = h.get("/api/v1/inventory/agent-a/no_such", status);
+    CHECK(status == 404);
+    CHECK(absent.at("error").at("code") == 404);
+    CHECK(absent.at("error").at("message") == "no inventory data found");
+
+    // The poisoned row exists in the store but is not served: the same 404 as an absent record.
+    auto poisoned = h.get("/api/v1/inventory/agent-p/src_p", status);
+    CHECK(status == 404);
+    CHECK(poisoned.at("error").at("code") == 404);
+    CHECK(poisoned.at("error").at("message") == "no inventory data found");
+    CHECK_FALSE(poisoned.contains("data"));
+}
+
+// -- GET /api/v1/inventory/tables ----------------------------------------------------------------
+
+TEST_CASE("REST inventory tables: the list is exact", "[rest][inventory_reads][pg]") {
+    REQUIRE_PG_RIG(rig);
+    rig.store->upsert("agent-a", "src_a", R"({"n":1})", 100);
+    rig.store->upsert("agent-b", "src_a", R"({"n":2})", 300);
+    rig.store->upsert("agent-a", "src_b", R"({"n":3})", 200);
+    ReadsHarness h{&*rig.store};
+    int status = 0;
+
+    auto j = h.get("/api/v1/inventory/tables", status);
+    REQUIRE(status == 200);
+    CHECK(j.at("pagination").at("total") == 2);
+    std::map<std::string, json> by_plugin;
+    for (const auto& t : j.at("data"))
+        by_plugin[t.at("plugin").get<std::string>()] = t;
+    REQUIRE(by_plugin.size() == 2);
+    CHECK(by_plugin.at("src_a") == json::parse(R"({"plugin":"src_a","agent_count":2,"last_collected":300})"));
+    CHECK(by_plugin.at("src_b") == json::parse(R"({"plugin":"src_b","agent_count":1,"last_collected":200})"));
+}
+
+// -- A store degrade -----------------------------------------------------------------------------
+
+TEST_CASE("REST inventory reads: a store degrade is a 503 with an honest retry hint on every "
+          "route, never an empty 200 or a 404",
+          "[rest][inventory_reads][pg][security]") {
+    if (yuzu::test::pg_admin_dsn_env() == nullptr)
+        SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
+    yuzu::test::PostgresTestDb db{reads_tpl};
+    REQUIRE(db.available());
+    // A size-1 pool whose only connection the test holds: the store is open, but every read times
+    // out waiting for a connection, which is the store's degrade answer.
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(pool.valid());
+    InventoryStore store{pool};
+    REQUIRE(store.is_open());
+    store.upsert("agent-a", "src_a", R"({"n":1})", 100);
+    ReadsHarness h{&store};
+    auto held = pool.acquire();
+    REQUIRE(held);
+
+    for (const auto& [method, path, body] :
+         {std::tuple<std::string, std::string, std::string>{"GET", "/api/v1/inventory/tables", ""},
+          {"GET", "/api/v1/inventory/agent-a/src_a", ""},
+          {"POST", "/api/v1/inventory/query", R"({"plugin":"src_a"})"}}) {
+        INFO(method << " " << path);
+        auto res = h.sink.dispatch(method, path, body);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After") == "5");
+        const auto j = json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j.at("error").at("code") == 503);
+        CHECK(j.at("error").at("message") == "inventory store degraded");
+        CHECK(j.at("error").at("retry_after_ms") == 5000);
+        CHECK(j.at("error").at("remediation") == "retry the request");
+        CHECK_FALSE(j.contains("data"));
+    }
+}

@@ -107,6 +107,7 @@
 #include "software_catalog_rules.hpp" // kEcosystemFamilies: the published ecosystem vocabulary
 #include "software_catalogue_model.hpp" // shared REST+MCP software catalogue model
 #include "software_list_model.hpp"      // SAM-17: lookup list/components model (totals, status, range)
+#include "inventory_model.hpp" // shared parse/projection/paging of the generic inventory reads
 #include "software_inventory_store.hpp" // ADR-0016: typed installed-software fleet read
 #include "store_errors.hpp"
 #include "visualization_engine.hpp"
@@ -1820,7 +1821,7 @@ const std::string& openapi_spec() {
       "how_it_works": [{"title": "Agent collects", "text": "Eleven in-process actions run on the endpoint (installed_apps, three pkg_inventory actions, windows_optional_features, msi_packages, runtimes.python, runtimes.dotnet, runtimes.jvm, middleware ibm_mq and hardware.drivers_inventory), each as its own section of one report."}, {"title": "Daily sync", "text": "The report is sent about every 24 hours at a stable per-agent offset: a section in full on first contact and when the server asks for it, a row-hash delta when it changed, nothing while it is unchanged; an unchanged report is skipped by hash."}, {"title": "Server stores", "text": "The server keeps the rows of each device, one section per source. A source that cannot answer in full (a constrained read, a timeout, an oversize listing, an unsupported OS) sends a status-only section instead of rows; the server keeps that source's stored rows, shows them as unconfirmed until a full section confirms them, and the other sources are unaffected."}, {"title": "Operators read", "text": "These routes, the MCP tool query_installed_software and the dashboard Software page read the same store."}],
       "tables": [{"title": "Where software rows come from", "caption": "The source field of each row names its producer.", "columns": ["Producer", "Platform", "What it contributes"], "rows": [["installed_apps.list_inventory", "All", "Windows registry Uninstall keys, Linux dpkg, rpm, pacman and apk packages, macOS apps and installer receipts. Without it nothing is sent."], ["pkg_inventory.packages", "macOS, Windows", "Homebrew formulae and casks on macOS; Chocolatey packages on Windows."], ["pkg_inventory.managers", "macOS, Windows", "One presence row per manager: homebrew on macOS, chocolatey and winget on Windows."], ["pkg_inventory.store_packages", "Linux, Windows", "Active snaps and flatpaks on Linux; Appx and MSIX packages on Windows. A flatpak row has an empty version because its branch is a ref, not a version."], ["windows_optional_features.list", "Windows", "Every optional feature the host knows, enabled or not. The version field holds the feature state."], ["msi_packages.list_inventory", "Windows", "Machine-context MSI products. The product code is returned as package_id."], ["runtimes.python", "All", "Python interpreters at the standard machine roots (major.minor only on Linux). A constrained read is a status-only section; the stored rows are kept as unconfirmed."], ["runtimes.dotnet", "All", ".NET runtimes, SDKs and .NET Framework (Windows registry, macOS and Linux directory walks). A constrained read is a status-only section; the stored rows are kept as unconfirmed."], ["runtimes.jvm", "All", "Installed JVMs by image type, version, home and vendor (Windows registry, macOS JavaVirtualMachines, Linux standard roots). A constrained read is a status-only section; the stored rows are kept as unconfirmed."], ["middleware.ibm_mq", "Linux, Windows", "Registered IBM MQ installations, read from the installer metadata on Linux and from the registry on Windows, with no process started. On Linux the version is version.release.modification and the fix pack is not carried; on Windows it is the full VRMF value. A constrained read is a status-only section; the stored rows are kept as unconfirmed."], ["hardware.drivers_inventory", "Windows, Linux", "Signed PnP drivers on Windows (kind driver, publisher the provider or the signer) and loaded kernel modules on Linux (ecosystem kernel_module). macOS reports the source as not collected. Drivers carry no CPE identity."]]}, {"title": "Which store each route reads", "columns": ["Route", "Store", "Gate"], "rows": [["/inventory/software", "Typed software store", "Fleet-read gate, narrowed to the caller's scope"], ["/inventory/software/catalogue", "Typed software store, hourly rollup", "Fleet-read gate, unconfined for the fleet view"], ["/inventory/software/catalogue/versions", "Typed software store, hourly rollup", "Fleet-read gate, unconfined for the fleet view"], ["/inventory/tables", "Generic blob store", "Plain Inventory:Read check"], ["/inventory/{agent_id}/{plugin}", "Generic blob store", "Plain Inventory:Read check"], ["/inventory/query", "Generic blob store", "Plain Inventory:Read check"], ["/inventory/evaluate", "Generic blob store", "Fleet-read gate, narrowed to the caller's scope"]]}],
       "access": {"permissions": ["Inventory:Read through the fleet-read check, for /inventory/software and /inventory/evaluate. A management-group-confined operator sees only the devices in scope, and a service-scoped token is admitted only while RBAC enforcement is on, then narrowed to its service's devices.", "Inventory:Read through the fleet-read check, for the two catalogue routes. The fleet-wide view needs an unconfined caller, and a confined caller gets 403. Passing agent_id gives a per-device view for a device in scope. Service-scoped tokens are refused on both routes.", "A GLOBAL Inventory:Write grant for POST and DELETE /inventory/software/lifecycle/rules, and a GLOBAL Inventory:Read grant for the GET. The imported rules are fleet-wide, so a management-group-confined caller is refused and a service-scoped token is denied.", "Inventory:Read as a plain permission check, for /inventory/tables, /inventory/{agent_id}/{plugin} and /inventory/query. These routes apply no per-device filter, so a caller who passes the check reads every device's blobs. Service-scoped tokens are refused."], "audit": ["inventory.software.query, written for each served read of /inventory/software, as a failure row when the store is degraded, and as a denied row when the scope hid devices", "inventory.software.export, written for a format=json or format=csv export of /inventory/software and for the titles CSV export of the catalogue", "inventory.software.catalog, written for each served catalogue page, and as a denied row for a confined caller or an out-of-scope device", "inventory.software.versions, written for each served per-title version read, and as a denied row for a confined caller or an out-of-scope device", "software_estate.lifecycle_rules.import and software_estate.lifecycle_rules.delete, written as a requested row ahead of the write and again with the outcome, and as a denied row for a refused file; software_estate.lifecycle_rules.read, written only for a refused source"], "notes": ["The software routes are set-and-proceed on audit. If a row cannot be written the data is still served, the JSON body carries audit_persisted false and a CSV carries Sec-Audit-Failed.", "The four generic routes write no audit row of their own on success. A refused permission check is audited by the gate.", "A service-scoped token is refused on the catalogue routes with a 403 that names no permission, because no grant would admit it."]},
-      "good_to_know": [{"label": "Fail closed", "text": "If a store or the scope lookup cannot be read, the routes answer 503. They never answer 200 with an empty list, so an outage cannot be read as software installed nowhere. The software routes add retry_after_ms."}, {"label": "Catalogue building", "text": "Before the first catalogue refresh the JSON catalogue answers 200 with kpis.building set. The fleet CSV export and the unfiltered versions read answer 503 with a retry hint, because an empty file would read as no titles."}, {"label": "Empty fields", "text": "A field the source does not store is an empty string, never a placeholder. Test for an empty string, not for a missing key."}, {"label": "Paging", "text": "Software reads use an opaque cursor tied to the filter set. Keep paging until next_cursor is null, because a page can be short or empty while the cursor is still set. A catalogue cursor also expires when the catalogue refreshes, and a 400 tells you to restart from the first page."}, {"label": "Exports", "text": "format=json or format=csv on /inventory/software exports install rows, and format=csv on the catalogue exports titles. The limit is then a total cap with a ceiling of 10000, and X-Result-Truncated-By-Cap says the cap was reached."}, {"label": "Generic reads", "text": "POST /inventory/query does not page. Its pagination object always reports start 0 and page_size 50 whatever limit you send, so read result_truncated_by_cap to learn whether the read was cut."}, {"label": "Evaluate limits", "text": "POST /inventory/evaluate reads at most 5000 inventory records and flags a cut read with result_truncated_by_cap. A request with more than 500 conditions is a 400. Records excluded as over-nested or unparseable are counted in results_excluded_by_poison and results_excluded_by_parse_error."}, {"label": "Privacy", "text": "Only machine-scope software is collected. On Windows the registry walk reads the machine hive and the agent service account's own hive, and no other user's software or user name is collected. The agent flag --inventory-disable stops the whole daily sync."}, {"label": "Sync now", "text": "The Software page's Sync now button calls POST /hardware/sync, which is documented under the Hardware group."}, {"label": "Lifecycle rules", "text": "POST /inventory/software/lifecycle/rules replaces the whole imported lifecycle rule set with a csv or cle file and never touches the shipped or external rules. An imported CLE rule applies to every version of a product: a record that names one exact version or a range is skipped and counted in skipped, never stored as a prefix. The file is read all or nothing. GET lists one source and DELETE empties the imported set. A degraded store is a 503, never an empty list."}],
+      "good_to_know": [{"label": "Fail closed", "text": "If a store or the scope lookup cannot be read, the routes answer 503. They never answer 200 with an empty list, so an outage cannot be read as software installed nowhere. The software routes add retry_after_ms."}, {"label": "Catalogue building", "text": "Before the first catalogue refresh the JSON catalogue answers 200 with kpis.building set. The fleet CSV export and the unfiltered versions read answer 503 with a retry hint, because an empty file would read as no titles."}, {"label": "Empty fields", "text": "A field the source does not store is an empty string, never a placeholder. Test for an empty string, not for a missing key."}, {"label": "Paging", "text": "Software reads use an opaque cursor tied to the filter set. Keep paging until next_cursor is null, because a page can be short or empty while the cursor is still set. A catalogue cursor also expires when the catalogue refreshes, and a 400 tells you to restart from the first page."}, {"label": "Exports", "text": "format=json or format=csv on /inventory/software exports install rows, and format=csv on the catalogue exports titles. The limit is then a total cap with a ceiling of 10000, and X-Result-Truncated-By-Cap says the cap was reached."}, {"label": "Generic reads", "text": "POST /inventory/query pages with offset. Send the next_offset of a response as the offset of the next request and stop when it is null. A page can be shorter than the limit, so never compute the next offset yourself. The pagination object reports this page: total is the records in it, start the offset and page_size the limit. Records whose stored data nests too deeply to be served are left out and counted in results_excluded_by_poison; result_truncated_by_cap says the read was cut at a cap."}, {"label": "Evaluate limits", "text": "POST /inventory/evaluate reads at most 5000 inventory records and flags a cut read with result_truncated_by_cap. A request with more than 500 conditions is a 400. Records excluded as over-nested or unparseable are counted in results_excluded_by_poison and results_excluded_by_parse_error."}, {"label": "Privacy", "text": "Only machine-scope software is collected. On Windows the registry walk reads the machine hive and the agent service account's own hive, and no other user's software or user name is collected. The agent flag --inventory-disable stops the whole daily sync."}, {"label": "Sync now", "text": "The Software page's Sync now button calls POST /hardware/sync, which is documented under the Hardware group."}, {"label": "Lifecycle rules", "text": "POST /inventory/software/lifecycle/rules replaces the whole imported lifecycle rule set with a csv or cle file and never touches the shipped or external rules. An imported CLE rule applies to every version of a product: a record that names one exact version or a range is skipped and counted in skipped, never stored as a prefix. The file is read all or nothing. GET lists one source and DELETE empties the imported set. A degraded store is a 503, never an empty list."}],
       "docs": ["docs/user-manual/inventory.md"]
     }},
     {"name": "License Management", "description": "Activate, read and remove the platform license, and list its expiry and seat-limit alerts. These routes are not served by this server. They appear in the document for reference only.", "x-yuzu-guide": {
@@ -2304,13 +2305,13 @@ const std::string& openapi_spec() {
         // at compile time, byte-identical JSON.
         R"json(
     "/inventory/tables": {
-      "get": {"operationId": "getInventoryTables", "summary": "List available inventory data types", "tags": ["Inventory"], "description": "Lists distinct plugins that have reported inventory data, with agent counts and last collection timestamps.", "responses": {"200": {"description": "{data:[{plugin, agent_count, last_collected}], pagination, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/InventoryTable"}}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}}}
+      "get": {"operationId": "getInventoryTables", "summary": "List available inventory data types", "tags": ["Inventory"], "description": "Lists distinct plugins that have reported inventory data, with agent counts and last collection timestamps. Sources that have a typed store of their own are not listed.", "responses": {"200": {"description": "{data:[{plugin, agent_count, last_collected}], pagination, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/InventoryTable"}}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "503": {"description": "The inventory store is degraded; the error envelope carries retry_after_ms. The list is never answered empty on a read failure.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
     },
     "/inventory/{agent_id}/{plugin}": {
-      "get": {"operationId": "getInventoryByAgentIdByPlugin", "summary": "Get inventory data for a specific agent and plugin", "tags": ["Inventory"], "parameters": [{"name": "agent_id", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "plugin", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Inventory record", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/InventoryDataRecord"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "404": {"description": "No inventory data found"}}}
+      "get": {"operationId": "getInventoryByAgentIdByPlugin", "summary": "Get inventory data for a specific agent and plugin", "description": "Returns the one stored record for a device and a source. A record whose stored data nests too deeply to be served is not returned: it answers 404, the same as a record that does not exist.", "tags": ["Inventory"], "parameters": [{"name": "agent_id", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "plugin", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Inventory record", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/InventoryDataRecord"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "404": {"description": "No inventory data found, or the stored data is too deeply nested to serve"}, "503": {"description": "The inventory store is degraded; the error envelope carries retry_after_ms. A read failure is never answered as 404.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
     },
     "/inventory/query": {
-      "post": {"operationId": "postInventoryQuery", "summary": "Query inventory across agents with filter expression", "tags": ["Inventory"], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"agent_id": {"type": "string", "description": "Filter by agent ID"}, "plugin": {"type": "string", "description": "Filter by plugin name"}, "since": {"type": "integer", "minimum": 0, "description": "Inclusive lower bound on collected_at, epoch seconds. Omit for no lower bound; 0 is accepted and matches the same rows as omitting it; a negative value or a non-integer is rejected with 400."}, "until": {"type": "integer", "minimum": 1, "description": "Inclusive upper bound on collected_at, epoch seconds. Omit for no upper bound; 0, a negative value or a non-integer is rejected with 400 (0 is not a way to say unbounded)."}, "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000, "description": "Max results; an integer above 1000 is clamped to 1000, a value below 1 or a non-integer is rejected with 400."}}}}}}, "responses": {"200": {"description": "Matching inventory records", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta", "result_truncated_by_cap"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/InventoryDataRecord"}}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}, "result_truncated_by_cap": {"type": "boolean", "description": "True when the underlying read hit its row or payload cap, so absent agents may simply not have been read."}}}}}}, "400": {"description": "Malformed JSON body, a limit below 1 or not an integer, a negative or non-integer since, or an until of 0 or below or non-integer (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
+      "post": {"operationId": "postInventoryQuery", "summary": "Query inventory across agents with filter expression", "tags": ["Inventory"], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"agent_id": {"type": "string", "description": "Filter by agent ID. Must be a string when present."}, "plugin": {"type": "string", "description": "Filter by plugin name (the source). Must be a string when present."}, "since": {"type": "integer", "minimum": 0, "description": "Inclusive lower bound on collected_at, epoch seconds. Omit for no lower bound; 0 is accepted and matches the same rows as omitting it; a negative value or a non-integer is rejected with 400."}, "until": {"type": "integer", "minimum": 1, "description": "Inclusive upper bound on collected_at, epoch seconds. Omit for no upper bound; 0, a negative value or a non-integer is rejected with 400 (0 is not a way to say unbounded)."}, "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000, "description": "Max results; an integer above 1000 is clamped to 1000, a value below 1 or a non-integer is rejected with 400."}, "offset": {"type": "integer", "default": 0, "minimum": 0, "maximum": 100000, "description": "Number of matching records to skip. Records are ordered newest collection first, then by agent_id and plugin. To read the next page send the next_offset of the previous response; a value outside 0 to 100000 or a non-integer is rejected with 400."}}}}}}, "responses": {"200": {"description": "Matching inventory records", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta", "result_truncated_by_cap", "offset", "next_offset", "results_excluded_by_poison"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/InventoryDataRecord"}}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}, "result_truncated_by_cap": {"type": "boolean", "description": "True when the underlying read hit its row or payload cap, so absent agents may simply not have been read."}, "offset": {"type": "integer", "description": "The offset this page was read at."}, "next_offset": {"type": ["integer", "null"], "description": "The offset to send for the next page, or null when this page did not reach its limit, or when the next offset would pass 100000. The server computes it: a page can hold fewer records than the limit (the response size cap, or records left out), so it is not offset plus limit. A page that holds exactly the limit carries a next_offset even when nothing follows, and the next read then returns an empty page. Paging is best effort while collections are being written: a record added or removed between two reads can shift the boundary, and there is no snapshot."}, "results_excluded_by_poison": {"type": "integer", "description": "Records left out of this page because their stored data nests too deeply to be served. The count never names them."}, "results_excluded_by_size": {"type": "integer", "description": "Present only when not zero: records left out because a single record is larger than the response size cap. The next page starts after it."}}}}}}, "400": {"description": "Malformed JSON body, an agent_id or plugin that is not a string, a limit below 1 or not an integer, an offset outside 0 to 100000 or not an integer, a negative or non-integer since, or an until of 0 or below or non-integer (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "The inventory store is degraded; the error envelope carries retry_after_ms. A read failure is never answered as an empty page.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
     },)json"
         R"json(
     "/inventory/software": {
@@ -12824,8 +12825,21 @@ void RestApiV1::register_routes(
 
     // ── Inventory (/api/v1/inventory) ──────────────────────────────────
 
-    sink.Get("/api/v1/inventory/tables", [perm_fn, inventory_store](const httplib::Request& req,
-                                                                    httplib::Response& res) {
+    // The three generic reads below (tables, {agent_id}/{plugin}, query) project through
+    // `inventory_read` (inventory_model.hpp): one parse, one projection, one paging rule. A store
+    // degrade is ALWAYS a 503 carrying `retry_after_ms`, never an empty 200 or a 404. A store that
+    // is absent or closed is a wiring fault, not a transient one, so it carries no retry hint.
+    auto inv_degraded = [](httplib::Response& res) {
+        res.status = 503;
+        res.set_header("Retry-After", "5");
+        res.set_content(detail::a4_error(res, "inventory store degraded",
+                                         {.retry_after_ms = 5000,
+                                          .remediation = "retry the request"}),
+                        "application/json");
+    };
+
+    sink.Get("/api/v1/inventory/tables", [perm_fn, inventory_store, inv_degraded](
+                                             const httplib::Request& req, httplib::Response& res) {
         if (!perm_fn(req, res, "Inventory", "Read"))
             return;
         if (!inventory_store || !inventory_store->is_open()) {
@@ -12836,18 +12850,11 @@ void RestApiV1::register_routes(
 
         auto tables = inventory_store->list_tables(std::nullopt);
         if (!tables) {
-            res.status = 503;
-            res.set_content(detail::a4_error(res, "inventory store degraded"), "application/json");
+            inv_degraded(res);
             return;
         }
-        JArr arr;
-        for (const auto& t : *tables) {
-            arr.add(JObj()
-                        .add("plugin", t.plugin)
-                        .add("agent_count", t.agent_count)
-                        .add("last_collected", t.last_collected));
-        }
-        res.set_content(list_json(arr.str(), static_cast<int64_t>(tables->size())),
+        res.set_content(list_json(inventory_read::json_text(inventory_read::project_tables(*tables)),
+                                  static_cast<int64_t>(tables->size())),
                         "application/json");
     });
 
@@ -13269,7 +13276,8 @@ void RestApiV1::register_routes(
         });
 
     sink.Get(R"(/api/v1/inventory/([^/]+)/([^/]+))",
-             [perm_fn, inventory_store](const httplib::Request& req, httplib::Response& res) {
+             [perm_fn, inventory_store, inv_degraded](const httplib::Request& req,
+                                                      httplib::Response& res) {
                  if (!perm_fn(req, res, "Inventory", "Read"))
                      return;
                  if (!inventory_store || !inventory_store->is_open()) {
@@ -13279,38 +13287,29 @@ void RestApiV1::register_routes(
                      return;
                  }
 
-                 auto agent_id = req.matches[1].str();
-                 auto plugin = req.matches[2].str();
+                 const auto agent_id = req.matches[1].str();
+                 const auto plugin = req.matches[2].str();
 
                  auto record = inventory_store->get(agent_id, plugin, std::nullopt);
                  if (!record.has_value()) {
-                     res.status = 503;
-                     res.set_content(detail::a4_error(res, "inventory store degraded"),
-                                     "application/json");
+                     inv_degraded(res);
                      return;
                  }
-                 if (!record->has_value()) {
+                 // A genuinely absent record and a stored blob nested deeper than the shared
+                 // depth bound answer the same 404: the second is never served.
+                 std::optional<nlohmann::ordered_json> projected;
+                 if (record->has_value())
+                     projected = inventory_read::project_record(**record);
+                 if (!projected) {
                      res.status = 404;
                      res.set_content(detail::a4_error(res, "no inventory data found"), "application/json");
                      return;
                  }
-
-                 const InventoryRecord& rec = **record;
-                 // Embed data_json as raw JSON if valid, otherwise as a quoted string
-                 auto parsed = nlohmann::json::parse(rec.data_json, nullptr, false);
-                 JObj data;
-                 data.add("agent_id", rec.agent_id).add("plugin", rec.plugin);
-                 if (!parsed.is_discarded()) {
-                     data.raw("data", rec.data_json);
-                 } else {
-                     data.add("data", rec.data_json);
-                 }
-                 data.add("collected_at", rec.collected_at);
-                 res.set_content(ok_json(data.str()), "application/json");
+                 res.set_content(ok_json(inventory_read::json_text(*projected)), "application/json");
              });
 
-    sink.Post("/api/v1/inventory/query", [perm_fn, inventory_store](const httplib::Request& req,
-                                                                    httplib::Response& res) {
+    sink.Post("/api/v1/inventory/query", [perm_fn, inventory_store, inv_degraded](
+                                             const httplib::Request& req, httplib::Response& res) {
         if (!perm_fn(req, res, "Inventory", "Read"))
             return;
         if (!inventory_store || !inventory_store->is_open()) {
@@ -13326,57 +13325,55 @@ void RestApiV1::register_routes(
             return;
         }
 
-        InventoryQuery q;
-        q.agent_id = body.value("agent_id", "");
-        q.plugin = body.value("plugin", "");
-        // #4644: since/until are presence-tracked: omitted is unbounded, a supplied value must be
-        // a JSON integer (`since >= 0`, `until >= 1`), else 400. `body.value()` threw on a
-        // wrong-typed value and treated an explicit 0 as "unbounded".
-        if (const auto bound_err = read_json_epoch_window(body, q.since, q.until)) {
+        // Strict, shared parsing: a wrong-typed `agent_id`/`plugin`/`limit`/`offset` and a
+        // malformed `since`/`until` are a 400 (never silently dropped, which would widen the read).
+        const auto args = inventory_read::parse_query_args(body);
+        if (!args) {
             res.status = 400;
-            res.set_content(detail::a4_error(res, *bound_err), "application/json");
-            return;
-        }
-        // #4644: `limit` is read as 64 bits and range-checked before narrowing (a JSON
-        // 4294967297 wrapped to 1 through the int read); below 1 or non-integer is a 400.
-        if (const auto limit_err = read_json_page_limit(body, "limit", 100, 1000, q.limit)) {
-            res.status = 400;
-            res.set_content(detail::a4_error(res, *limit_err), "application/json");
+            res.set_content(detail::a4_error(res, args.error().message), "application/json");
             return;
         }
 
+        InventoryQuery q;
+        q.agent_id = args->agent_id;
+        q.plugin = args->plugin;
+        q.since = args->since;
+        q.until = args->until;
+        q.limit = args->limit;
+        q.offset = args->offset;
+
         bool inventory_truncated = false;
-        auto records = inventory_store->query(q, std::nullopt, &inventory_truncated);
+        InventoryPageInfo page_info;
+        auto records = inventory_store->query(q, std::nullopt, &inventory_truncated, &page_info);
         if (!records) {
-            res.status = 503;
-            res.set_content(detail::a4_error(res, "inventory store degraded"), "application/json");
+            inv_degraded(res);
             return;
         }
-        JArr arr;
-        for (const auto& r : *records) {
-            auto parsed = nlohmann::json::parse(r.data_json, nullptr, false);
-            JObj item;
-            item.add("agent_id", r.agent_id).add("plugin", r.plugin);
-            if (!parsed.is_discarded()) {
-                item.raw("data", r.data_json);
-            } else {
-                item.add("data", r.data_json);
-            }
-            item.add("collected_at", r.collected_at);
-            arr.add(item);
-        }
+        const auto page = inventory_read::project_page(*records, page_info, args->offset);
+        // `pagination` is this page's own window: `total` is the rows in this page (the store keeps
+        // no fleet-wide count, and one would be an existence oracle), `start` is the offset served
+        // and `page_size` the limit applied. The next page starts at `next_offset`, which the
+        // server computes (a page can be shorter than the limit), or null when this page is the
+        // last the read can reach.
         const auto pagination = JObj()
-                                    .add("total", static_cast<int64_t>(records->size()))
-                                    .add("start", int64_t{0})
-                                    .add("page_size", int64_t{50})
+                                    .add("total", static_cast<int64_t>(page.count))
+                                    .add("start", static_cast<int64_t>(args->offset))
+                                    .add("page_size", static_cast<int64_t>(args->limit))
                                     .str();
-        res.set_content(JObj()
-                            .raw("data", arr.str())
-                            .raw("pagination", pagination)
-                            .raw("meta", R"({"api_version":"v1"})")
-                            .add("result_truncated_by_cap", inventory_truncated)
-                            .str(),
-                        "application/json");
+        JObj out;
+        out.raw("data", inventory_read::json_text(page.records))
+            .raw("pagination", pagination)
+            .raw("meta", R"({"api_version":"v1"})")
+            .add("result_truncated_by_cap", inventory_truncated)
+            .add("offset", static_cast<int64_t>(args->offset));
+        if (page.next_offset)
+            out.add("next_offset", *page.next_offset);
+        else
+            out.raw("next_offset", "null");
+        out.add("results_excluded_by_poison", static_cast<int64_t>(page.excluded_by_poison));
+        if (page.excluded_by_size > 0)
+            out.add("results_excluded_by_size", static_cast<int64_t>(page.excluded_by_size));
+        res.set_content(out.str(), "application/json");
     });
 
     // GET /api/v1/inventory/software — typed daily-sync installed-software FLEET read
