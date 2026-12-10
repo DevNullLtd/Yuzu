@@ -13,7 +13,8 @@
  * (read_bytes and write_bytes: block I/O), and the number of names in fd/ (handles). Elevation is the
  * uid pair. arch, integrity_rid and elevated are `unsupported`. A process whose first thread exited
  * while others run reads as a zombie with several threads: its resident and private bytes and handles
- * are `unsupported`.
+ * are `unsupported`. So are the io fields of a live process that has no io file (a kernel without task
+ * I/O accounting).
  *
  * macOS sources: proc_pid_rusage (start stamp, private bytes = physical footprint, io = disk I/O)
  * and the task and BSD info (ppid, start time, CPU time, resident bytes, threads, state,
@@ -467,7 +468,14 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
     const auto after = parse_stat_start_ticks(last.data);
     if (!after)
         return settle_unidentified(pid, FieldCause::unreadable, row, tally);
-    return same_process(before, after) ? RowOutcome::row : RowOutcome::torn;
+    if (!same_process(before, after))
+        return RowOutcome::torn;
+    // The process was there before and after the io read, so a missing io file is not an exit: this
+    // kernel has no task I/O accounting.
+    for (auto* field : {&row.io_read_bytes, &row.io_write_bytes})
+        if (!*field && field->error() == FieldCause::exited)
+            *field = std::unexpected(FieldCause::unsupported);
+    return RowOutcome::row;
 }
 
 #if !defined(_WIN32)

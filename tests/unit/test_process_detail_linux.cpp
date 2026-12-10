@@ -334,6 +334,22 @@ TEST_CASE("assemble: a refused io marks only the io fields", "[process_detail][a
     CHECK(a.tally.refused == 1);
 }
 
+TEST_CASE("assemble: a missing io file of a live process is unsupported, not an exit",
+          "[process_detail][agent]") {
+    FakeProc live;
+    live.reads["io"] = {io_error(ENOENT)};
+    const auto a = assemble(live);
+    REQUIRE(a.outcome == RowOutcome::row);
+    CHECK(cause(a.row.io_read_bytes) == FieldCause::unsupported);
+    CHECK(cause(a.row.io_write_bytes) == FieldCause::unsupported);
+    CHECK(a.tally.refused == 0);
+
+    FakeProc gone;
+    gone.reads["io"] = {io_error(ENOENT)};
+    gone.reads["stat"] = {ok(kStat), io_error(ENOENT)};
+    CHECK(assemble(gone).outcome == RowOutcome::exited);
+}
+
 TEST_CASE("assemble: differing start ticks are torn", "[process_detail][agent]") {
     FakeProc fake;
     fake.reads["stat"] = {ok(kStat), ok(replaced(kStat, " 987654 ", " 987655 "))};
