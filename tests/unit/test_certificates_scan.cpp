@@ -33,6 +33,9 @@
  *  - passwords: a reader that is not handed the delivered password, or a text, digest or hex of it in a row, a
  *    cursor or the log of either throw path, fails [passwords] and [nondisclosure]; a per-user root (a non-empty
  *    `user`) that is handed it, or an account with no name that becomes a root, fails [user_root] and [roots].
+ *  - mount_table: a plan that reads a mount table that failed as "no network mounts" (a store or root that is still
+ *    read), a failed table that changes the source ids, or a failed passwd that is not a failed `scan:users` source
+ *    fails [mount_table].
  *  - stop and throw: a sniff cut by the deadline that reads as a clean miss, or a throw from the reader or the parser
  *    of one file that ends the slice instead of being that file's gap, fails [stop][throw].
  */
@@ -4025,5 +4028,58 @@ TEST_CASE("scan secret_ref: a cursor issued under one reference is refused under
         const Slice refused = slice(other, cursor);
         CHECK(refused.exit_code == 1);
         CHECK(refused.trailer.starts_with("discover|invalid|bad_cursor|"));
+    }
+}
+
+TEST_CASE("scan plan: a mount table that cannot be read fails every root and both container stores",
+          "[certificates_scan][roots][mount_table]") {
+    // ADR-3010 D10a. The Linux plan is built from the two tables its shell read, so the rule runs here with no /proc.
+    const std::string passwd = "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n";
+    const std::string mountinfo = "36 35 0:30 / /mnt/nfs rw - nfs4 srv:/x rw\n";
+    std::vector<std::vector<std::string>> mounts_seen;
+    const auto make_leg = [&](std::vector<std::string> mounts) {
+        mounts_seen.push_back(std::move(mounts));
+        return cd::FileLeg{};
+    };
+
+    std::vector<std::string> expected;
+    for (const scan::ScanRoot& r : scan::linux_roots(scan::local_user_homes(passwd).users))
+        expected.push_back("scan:" + r.path);
+    for (const scan::LayerStore& s : scan::kLayerStores)
+        expected.emplace_back(s.id);
+    REQUIRE(expected.size() > scan::kLayerStores.size());
+
+    SECTION("a table that was read gives the plan, and its network mounts reach the leg") {
+        const auto plan = scan::linux_scan_plan(mountinfo, passwd, make_leg, nullptr);
+        std::vector<std::string> ids;
+        for (const cd::Source& s : plan)
+            ids.push_back(s.id);
+        CHECK(ids == expected);
+        REQUIRE(mounts_seen.size() == 1);
+        CHECK(mounts_seen[0] == std::vector<std::string>{"/mnt/nfs"});
+    }
+
+    SECTION("a table that was not read: every root and both stores answer inaccessible, read_failed") {
+        const auto plan = scan::linux_scan_plan(std::nullopt, passwd, make_leg, nullptr);
+        std::vector<std::string> ids;
+        for (const cd::Source& s : plan) {
+            ids.push_back(s.id);
+            const cd::Chunk c = s.read("", 256, 1u << 20);
+            CHECK_FALSE(c.ok);
+            CHECK(c.failure.state == "inaccessible");
+            CHECK(c.failure.reason == "read_failed");
+        }
+        CHECK(ids == expected); // the same ids as a good plan: a cursor names the plan
+        REQUIRE(mounts_seen.size() == 1);
+        CHECK(mounts_seen[0].empty()); // never read as "no network mounts" by a leg that is then used
+    }
+
+    SECTION("an unreadable passwd is one failed users source after a good table's sources") {
+        const auto plan = scan::linux_scan_plan(mountinfo, std::nullopt, make_leg, nullptr);
+        REQUIRE_FALSE(plan.empty());
+        CHECK(plan.back().id == "scan:users");
+        const cd::Chunk c = plan.back().read("", 256, 1u << 20);
+        CHECK_FALSE(c.ok);
+        CHECK(c.failure.reason == "read_failed");
     }
 }
