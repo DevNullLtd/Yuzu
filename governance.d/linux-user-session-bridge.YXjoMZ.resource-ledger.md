@@ -18,3 +18,13 @@ Range 8b4451521512..40e732026a (the user-session bridge, Linux leg). Read from t
 | 12 | `sockaddr_un` casts | stack, `reinterpret_cast<const sockaddr*>` | SBL:106, :389 | n/a | none | passed for the call only, nothing reads through the cast (comment at SBL:104) | confirmed |
 
 No thread is created by the backend: the daemon waits on `poll`, the helper's workers are the existing helper loop's.
+
+Added after the review fixes, read from the code at 44c3831c2d.
+
+| # | Resource | Owner type | Acquired | Released | Transfer | Failure / early-return cleanup | Status |
+|---|---|---|---|---|---|---|---|
+| 13 | logind read worker thread | detached thread of the single-flight driver (`win::detail::run_bounded_read`, ADR-3008) | LLS:148 and :158 | when the read returns; a caller that times out leaves it running | none | it owns every sd-login string and buffer (row 10); the caller receives copied rows only | confirmed |
+| 14 | `g_login_sessions_slot` | process-wide `SingleFlightSlot&`, never destroyed | LLS:27 | never (process lifetime, so an abandoned worker never touches a destroyed slot) | none | one read in flight; a second caller is answered busy | confirmed |
+
+This supersedes the sentence above the table's end that says no thread is created by the backend: the login-session read runs on the driver's worker thread (row 13). The daemon's wait itself is still a `poll`, and the helper's workers are the existing helper loop's.
+Row 2 also: while a start waits, `path_` moves between the published and the staging name at each re-publish (SBL:176-182) and names the file at every step; the destructor stays the only unlink (SBL:97).
