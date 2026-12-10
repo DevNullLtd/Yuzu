@@ -120,8 +120,8 @@ covers the wait for the slot and the call together.
 ### D5. The plugin boundary
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`
-  (which itself includes only `bounded_status.hpp` of this decision's headers), `file_content_read.hpp` and the
-  `win_*.hpp` headers only. It does not include `bounded_single_flight.hpp`.
+  (which itself includes only `bounded_status.hpp` of this decision's headers), `file_content_read.hpp`,
+  `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
   (`YUZU_AGENT_CORE_CONSUMER`).
@@ -214,6 +214,25 @@ refused. The refused-mount list is a test of spelling, so the reader reintroduce
 mount nothing refused abandons the worker and holds `g_content_slot` until the OS returns, and every call in
 between answers `Abandoned`.
 
+`yuzu::agent::read_efi_variable` (`agents/core/include/yuzu/agent/efi_variable_read.hpp`, `kEfiVariableDeadline` 5000 ms,
+`g_efi_slot`) bounds one read of one UEFI firmware variable of a closed set of six (`PK`, `KEK`, `db`, `dbx`,
+`MokListRT` and `MokListXRT`), on Linux only: macOS and Windows answer `unsupported` before any worker starts, with no
+OS call and no privilege change. One deadline covers the wait for the slot, the open of the variable's fixed file
+under `/sys/firmware/efi/efivars` (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC`), the descriptor checks (the filesystem must be
+`efivarfs` and the file a regular file) and one whole-variable read of at most 1 MiB of data after the four attribute
+octets, returned as a copy; a larger variable is `too_large`, never a truncated read. The worker owns the descriptor and
+closes it on its own thread (D3). The call answers two things apart: `status` is the driver's own `BoundedStatus`
+(`TimedOut`, `Busy`, `Abandoned` and `Rejected` stay four causes, D4) and `variable` is the variable's own status
+(`ok`, `absent`, `permission_denied`, `surface_unavailable`, `too_large`, `failed` or `unsupported`), meaningful only
+when `status` is `Completed`. A failed open is classified by one pure function from the open's errno and three probes
+(whether `/sys/firmware/efi` exists, whether `efivars` is an `efivarfs` mount, and whether `/sys/firmware` is sysfs):
+`ENOENT` with `efivars` not mounted is `surface_unavailable`, never `absent`, and `ENOENT` with no `efi` directory is
+`absent` only under a sysfs `/sys/firmware` (another filesystem there, or a failed examination, is `surface_unavailable`). A caller names the variable by enum and passes no path and no name. The lexical
+gate refuses any spelling of `read_efi_variable` in a plugin except `certificates_discover_linux.cpp` (the first
+consumer, ADR-3010) and polices its `_for_test` seams. `O_NONBLOCK` keeps a FIFO at a variable's path from blocking the
+open. A hang inside an open that the filesystem itself blocks abandons the worker and holds `g_efi_slot` until the OS
+returns, and every call in between answers `Abandoned`.
+
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover
 more passes a longer deadline.
@@ -227,6 +246,8 @@ Measurement for `read_file_content_chunk` (2026-12-03, the macOS development hos
 Measurement for `read_file_content_chunk` on Windows (2026-12-03, one Windows 11 Pro host, OS build 10.0.26200, an NTFS volume, MSVC debug build, a 3 MiB file in the page cache on a Defender-excluded path, not idle: a Linux build ran on the same box; a throwaway program with the same loop, not committed): two runs of 400 sequential calls per size. A 262,144-byte chunk took p50 0.403 and 0.503 ms, p95 0.532 and 0.645 ms, worst 0.643 and 0.806 ms; a 1,048,576-byte chunk took p50 0.825 and 0.839 ms, p95 1.041 and 1.127 ms, worst 3.002 and 2.608 ms. The 5000 ms deadline is more than 1,600 times the worst of them.
 
 Measurement for `read_file_content_chunk` on Linux (2026-12-03, the kingsley WSL lane host: kernel 6.18.58.1-microsoft-standard-WSL2, an ext4 volume, debug build, a 3 MiB file in the page cache, not guaranteed idle: a throwaway program with the same loop, not committed): 400 sequential calls per size, every call completed. A 262,144-byte chunk took p50 0.113 ms, p95 0.153 ms, worst 0.244 ms; a 1,048,576-byte chunk took p50 0.141 ms, p95 0.175 ms, worst 0.294 ms. The 5000 ms deadline is more than 17,000 times the worst of them. The macOS figures above come from the run made at the build commit and were not repeated at the final commit.
+
+Measurement for `read_efi_variable` (2026-12-10, one arm64 UEFI virtual machine: Ubuntu 24.04.5, kernel 6.8.0-139-generic, efivarfs and sysfs mounted, Secure Boot disabled and the platform in Setup Mode; virtual firmware, not bare metal; a throwaway program with the same loop, not committed): 400 sequential calls of `read_efi_variable(var, kEfiVariableDeadline)` per variable, run as root, cold (a fresh process after the page cache was dropped) and warm, and every call completed. Only `MokListRT` (1124 B) and `MokListXRT` (76 B) exist on that machine; `PK`, `KEK`, `db` and `dbx` are absent, and those absent opens were timed too. The worst single call of any variable, in any run, took 0.497 ms. `kEfiVariableDeadline` holds only if the worst healthy time is 1,250 ms or less (4x, D6): the worst time is far under that bar, and the 5000 ms deadline is about 10,000 times the worst healthy read, so `kEfiVariableDeadline` stays at 5000 ms. Not covered: a large `db` or `dbx` (tens of KB) on bare metal, and a non-root uid, which was not tested; a host that measures more than 1,250 ms raises the constant.
 
 A cold file, and a network or spinning disk, are not covered by these figures; D6 needs the deadline at least four times the worst healthy read on a real host, so a host that measures a chunk over 1,250 ms raises the constant.
 
