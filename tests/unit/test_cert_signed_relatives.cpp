@@ -490,6 +490,47 @@ TEST_CASE("hostile: framing faults, as the decoders see them", "[cert][cms][host
     }
 }
 
+// Pins the indefinite branch of `read_ber` for both decoders (without it neither token reads), `ci->next !=
+// der.size()` (a byte after the end-of-contents), `!inner->constructed` (a segmented eContent) and the definite-length
+// reads of sr_content (an indefinite length inside the content).
+TEST_CASE("decoders: the CMS framing of a token takes an indefinite length", "[cert][cms][ctl][tst]") {
+    const Bytes ctl_content = fx::ctl_body(3);
+    const Bytes tst_content = fx::tlv(0x04, fx::tst_body());
+    const Bytes ctl = fx::signed_data_indefinite(fx::kOidCtl, ctl_content);
+    const Bytes tst = fx::signed_data_indefinite(fx::kOidTstInfo, tst_content);
+
+    const auto ctl_rec = cert::decode_ctl(span_of(ctl));
+    REQUIRE(accepted(ctl_rec));
+    CHECK(field(ctl_rec, "ctl.entries") == "3");
+    const auto tst_rec = cert::decode_timestamp_token(span_of(tst));
+    REQUIRE(accepted(tst_rec));
+    CHECK(field(tst_rec, "tst.policy") == "1.2.3.4.1");
+
+    for (const Bytes& tail : {Bytes{0x00}, Bytes{0x05, 0x00}}) {
+        CHECK(refused(cert::decode_ctl(span_of(fx::cat({ctl, tail})))));
+        CHECK(refused(cert::decode_timestamp_token(span_of(fx::cat({tst, tail})))));
+    }
+
+    // a segmented eContent: the same content as one segment of a constructed OCTET STRING
+    const Bytes segmented = fx::cat({Bytes{0x24, 0x80}, tst_content, Bytes{0x00, 0x00}});
+    CHECK(refused(cert::decode_timestamp_token(span_of(fx::signed_data_indefinite(fx::kOidTstInfo, segmented)))));
+
+    // pins the guard itself: a constructed OCTET STRING whose one member is the TSTInfo SEQUENCE would decode without it
+    const Bytes wrapped = fx::cat({Bytes{0x24, 0x80}, fx::tst_body(), Bytes{0x00, 0x00}});
+    CHECK(refused(cert::decode_timestamp_token(span_of(fx::signed_data_indefinite(fx::kOidTstInfo, wrapped)))));
+
+    // the content itself under an indefinite length: the same members between 30 80 and 00 00
+    const auto reframed = [](const Bytes& seq) {
+        const auto t = yuzu::shared::cert::der::read(span_of(seq), 0, seq.size());
+        REQUIRE(t);
+        const Bytes members(seq.begin() + static_cast<std::ptrdiff_t>(t->content_off), seq.end());
+        return fx::cat({Bytes{0x30, 0x80}, members, Bytes{0x00, 0x00}});
+    };
+    CHECK(refused(cert::decode_ctl(span_of(fx::signed_data_indefinite(fx::kOidCtl, reframed(ctl_content))))));
+    const Bytes tst_open = fx::tlv(0x04, reframed(fx::tst_body()));
+    CHECK(refused(cert::decode_timestamp_token(span_of(fx::signed_data_indefinite(fx::kOidTstInfo, tst_open)))));
+}
+
 // The decoders' half of the nesting sweep. These tokens are no trust list and no timestamp, so the shape tests of a
 // decoder refuse them as well as the walk's structure pass; the case claims no decoder line. The decoders' own
 // structure pass is pinned by "hostile: the content's own structure, inside an OCTET STRING".
