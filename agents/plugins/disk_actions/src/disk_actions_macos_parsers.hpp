@@ -10,7 +10,9 @@
  *   topology|apfs_container|<ContainerReference>|<APFSContainerUUID>|<stores>|diskutil
  *
  * SCOPE. Internal physical disks only (the caller asks diskutil for `internal physical`), and
- * APFS containers only. A volume name or volume UUID is never read into these structs.
+ * APFS containers only. The VolumeName and volume UUID keys are not read. A mount point can still
+ * carry a volume label (`/Volumes/<label>`); the daily collector redacts that column
+ * (redact_mount_points).
  *
  * TOPOLOGY COVERAGE. A container is reported only when every one of its stores is a partition of
  * a listed disk (this drops disk-image, simulator and external containers). Every listed
