@@ -1721,6 +1721,25 @@ TEST_CASE("FileSearchJobStore read_results_page: the byte cap cuts a page and lo
     CHECK(walk_results(fx, "j1", 1000, kCapBytes) == expected);
 }
 
+TEST_CASE("FileSearchJobStore read_results_page: a byte cap below one row still serves the first entry",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const auto agents = numbered("a", 3);
+    // One 190,000-byte row each: with a cap of 1 the raised cap (one row's bound) fits the first
+    // row and not the second, so a page of any limit serves one entry and says there is more.
+    const EntryKeys expected = seed_results(fx, "j1", agents, {1, 1, 1}, 190'000);
+    const auto first = fx.store().read_results_page("j1", std::nullopt, 1000, 1);
+    REQUIRE(first.has_value());
+    CHECK(first->entries.size() == 1);
+    CHECK(first->more);
+    std::vector<std::pair<std::size_t, bool>> pages;
+    CHECK(walk_results(fx, "j1", 1000, 1, &pages) == expected);
+    REQUIRE(pages.size() == 3);
+    CHECK(pages[0] == std::make_pair(std::size_t{1}, true));
+    CHECK(pages[1] == std::make_pair(std::size_t{1}, true));
+    CHECK(pages[2] == std::make_pair(std::size_t{1}, false));
+}
+
 TEST_CASE("FileSearchJobStore read_results_page: an entry carries its device's verdict, once for a device "
           "with no match row",
           "[pg][store][file_search_job]") {

@@ -263,8 +263,9 @@ public:
     /// The ONE reader of `job_match`: a keyset page of the job's devices joined to their match
     /// rows, in (agent_id, seq) order, after `after` when it is set, at most `limit` entries
     /// (clamped to 1..`file_search_job::kResultsMaxRows`), one statement so the page is one
-    /// snapshot. The stored row bytes of a page stop at `max_row_bytes` (the first entry is always
-    /// kept) so the server never loads more than that. A cursor is a plain comparison: one naming a
+    /// snapshot. The stored row bytes of a page stop at `max_row_bytes`, so the server never loads
+    /// more than that; a cap below `file_search_job::kMaxMatchRowBytes` is raised to it, which the
+    /// row CHECK makes enough to keep the first entry. A cursor is a plain comparison: one naming a
     /// device or row retention deleted still resumes. Not scoped to an owner and not gated: the
     /// caller (`FileSearchJobRunner::results`) has decided who may read. `std::unexpected` is a
     /// store failure counted on the read degrade metric, never an empty page.

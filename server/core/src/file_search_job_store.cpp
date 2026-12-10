@@ -470,6 +470,9 @@ FileSearchJobStore::read_results_page(const std::string& job_id,
         return std::unexpected(StoreReadError::pool_acquire_timeout);
     }
     limit = std::clamp(limit, 1, file_search_job::kResultsMaxRows);
+    // The row CHECK (migration 3) keeps every stored row within kMaxMatchRowBytes, so a cap at
+    // least that large always leaves the first entry in the page.
+    max_row_bytes = std::max(max_row_bytes, file_search_job::kMaxMatchRowBytes);
     // ONE statement, so the page is one snapshot. `dev` takes the devices from the cursor's device
     // on, `entry` joins each to its match rows after the cursor (a device with none is one entry
     // with a NULL row) and cuts at limit + 1 entries, so the caller can tell a last page from a full
