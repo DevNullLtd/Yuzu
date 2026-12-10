@@ -2866,14 +2866,14 @@ TEST_CASE("openapi documents: the corrected success schemas match their handlers
          true,
          "",
          {}},
-        // baseline_summary_to_jobj (14 fields) through the list envelope; the pagination object
+        // baseline_summary_json (15 fields) through the list envelope; the pagination object
         // carries `truncated` as well as total, start and page_size.
         {"/guaranteed-state/baselines",
          kList,
          true,
          {"baseline_id", "name", "description", "lifecycle", "deployed_by", "created_by",
           "updated_by", "deployed_at", "created_at", "updated_at", "member_count", "drifted",
-          "include_group_count", "exclude_group_count"},
+          "snapshot_state", "include_group_count", "exclude_group_count"},
          true,
          "",
          {}},
@@ -4065,7 +4065,7 @@ TEST_CASE("openapi documents: the Guardian Baseline detail schema names every ke
     const std::set<std::string> summary_keys = {
         "baseline_id", "name", "description", "lifecycle", "deployed_by", "created_by",
         "updated_by", "deployed_at", "created_at", "updated_at", "member_count", "drifted",
-        "include_group_count", "exclude_group_count"};
+        "snapshot_state", "include_group_count", "exclude_group_count"};
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
         const json spec = json::parse(document_text(with_guides));
@@ -4086,7 +4086,7 @@ TEST_CASE("openapi documents: the Guardian Baseline detail schema names every ke
         const json& extra = detail["allOf"][1];
         CHECK(key_set(extra.at("properties")) ==
               std::set<std::string>{"members", "deployed_snapshot_members", "assignment", "census",
-                                    "census_basis"});
+                                    "census_basis", "census_member_set"});
         const json member = extra["properties"]["members"].at("items");
         CHECK(key_set(member.at("properties")) ==
               std::set<std::string>{"rule_id", "name", "severity", "enforcement_mode",
@@ -4098,6 +4098,9 @@ TEST_CASE("openapi documents: the Guardian Baseline detail schema names every ke
         CHECK(key_set(extra["properties"]["assignment"].at("properties")) ==
               std::set<std::string>{"include_groups", "exclude_groups"});
         CHECK(extra["properties"]["census_basis"].at("enum") == json::array({"raw"}));
+        CHECK(extra["properties"]["census_member_set"].at("enum") == json::array({"live"}));
+        CHECK(summary.at("properties")["snapshot_state"].at("enum") ==
+              json::array({"ok", "none", "unreadable"}));
         // The list route's pagination object carries the truncation flag.
         const json& list = spec["paths"]
                                .at("/guaranteed-state/baselines")

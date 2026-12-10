@@ -5,10 +5,34 @@
 #include "guardian_model.hpp"
 #include "guaranteed_state_store.hpp"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <unordered_map>
 
 namespace yuzu::server {
+
+namespace {
+
+// One warning per degraded read, naming the read and the store's own error string. The id is a
+// baseline id the store itself returned (or one the route validated as 12 lowercase hex); no
+// operator-authored text is logged.
+void warn_baseline_read_degraded(std::string_view read, std::string_view baseline_id,
+                                 std::string_view error) {
+    spdlog::warn("guardian baseline read degraded: read={} baseline_id={} error={}", read,
+                 baseline_id, error);
+}
+
+// A deployed Baseline whose snapshot cannot be read is reported drifted with snapshot_state
+// "unreadable" (see guardian_baseline_model.hpp); the enforcement side warns about the same
+// condition, so the read side does too.
+void warn_if_snapshot_unreadable(const BaselineSummary& s) {
+    if (s.snapshot_state == kBaselineSnapshotUnreadable)
+        spdlog::warn("guardian baseline deployed_snapshot is unreadable: baseline_id={}",
+                     s.baseline_id);
+}
+
+} // namespace
 
 /// Store-backed `GuardianApi` implementation — a thin wrap of
 /// `GuaranteedStateStore::list_rules`/`get_rule`/`query_events` and the five
@@ -117,12 +141,18 @@ public:
         return store_->query_events(q);
     }
 
+    // A per-row, non-snapshot read: the list is assembled from one read of the Baselines and then
+    // a read of each row's assignment and members, so a Baseline created or deleted while the
+    // list is being built can appear or vanish (a ghost row is accepted; only a degrade fails
+    // the whole call). The detail read below is the one that re-checks its Baseline.
     [[nodiscard]] std::expected<BaselineList, std::string> list_baselines() const override {
         if (!baseline_store_)
             return std::unexpected("Baseline store unavailable");
         auto all = baseline_store_->list_baselines_checked();
-        if (!all)
+        if (!all) {
+            warn_baseline_read_degraded("list_baselines", "", all.error());
             return std::unexpected(all.error());
+        }
         BaselineList out;
         out.total = all->size();
         const std::size_t n = std::min(all->size(), kGuardianBaselineListCap);
@@ -131,32 +161,43 @@ public:
         for (std::size_t i = 0; i < n; ++i) {
             const Baseline& b = (*all)[i];
             auto assignment = baseline_store_->get_assignment_checked(b.baseline_id);
-            if (!assignment)
+            if (!assignment) {
+                warn_baseline_read_degraded("get_assignment", b.baseline_id, assignment.error());
                 return std::unexpected(assignment.error());
+            }
             // Drift needs the live members; only a deployed Baseline with a snapshot can be
             // drifted, so every other row takes the cheaper count.
             std::size_t member_count = 0;
             bool drifted = false;
             if (b.lifecycle == kBaselineDeployed && !b.deployed_snapshot.empty()) {
                 auto members = baseline_store_->get_members_checked(b.baseline_id);
-                if (!members)
+                if (!members) {
+                    warn_baseline_read_degraded("get_members", b.baseline_id, members.error());
                     return std::unexpected(members.error());
+                }
                 member_count = members->size();
                 drifted = baseline_members_drifted(b.lifecycle, b.deployed_snapshot,
                                                     std::move(*members));
             } else {
                 auto count = baseline_store_->member_count_checked(b.baseline_id);
-                if (!count)
+                if (!count) {
+                    warn_baseline_read_degraded("member_count", b.baseline_id, count.error());
                     return std::unexpected(count.error());
+                }
                 member_count = *count;
             }
-            out.items.push_back(build_baseline_summary(
+            auto summary = build_baseline_summary(
                 baseline_record_from_store(b), member_count, drifted,
-                baseline_split_assignment(baseline_group_refs_from_store(*assignment))));
+                baseline_split_assignment(baseline_group_refs_from_store(*assignment)));
+            warn_if_snapshot_unreadable(summary);
+            out.items.push_back(std::move(summary));
         }
         return out;
     }
 
+    // Not a snapshot read either: the Baseline, its members, its assignment, the rule catalogue
+    // and each member's census are separate reads. The Baseline is re-read once at the end, so a
+    // Baseline deleted while the census was being read answers not-found rather than a ghost 200.
     [[nodiscard]] std::expected<std::optional<BaselineDetail>, GuaranteedStateReadError>
     get_baseline_detail(const std::string& baseline_id) const override {
         if (!store_ || !baseline_store_)
@@ -164,15 +205,27 @@ public:
         bool store_ok = true;
         auto b = baseline_store_->get_baseline(baseline_id, &store_ok);
         if (!b) {
-            if (!store_ok)
+            if (!store_ok) {
+                warn_baseline_read_degraded("get_baseline", baseline_id, "store read failed");
                 return std::unexpected(GuaranteedStateReadError::kDegraded);
+            }
             return std::optional<BaselineDetail>{}; // a successful read finding none
         }
         auto members = baseline_store_->get_members_checked(baseline_id);
-        auto assignment = baseline_store_->get_assignment_checked(baseline_id);
-        auto rules = store_->list_rules();
-        if (!members || !assignment || !rules)
+        if (!members) {
+            warn_baseline_read_degraded("get_members", baseline_id, members.error());
             return std::unexpected(GuaranteedStateReadError::kDegraded);
+        }
+        auto assignment = baseline_store_->get_assignment_checked(baseline_id);
+        if (!assignment) {
+            warn_baseline_read_degraded("get_assignment", baseline_id, assignment.error());
+            return std::unexpected(GuaranteedStateReadError::kDegraded);
+        }
+        auto rules = store_->list_rules();
+        if (!rules) {
+            warn_baseline_read_degraded("list_rules", baseline_id, rules.error());
+            return std::unexpected(GuaranteedStateReadError::kDegraded);
+        }
 
         std::unordered_map<std::string, BaselineRuleInfo> rule_info;
         rule_info.reserve(rules->size());
@@ -180,20 +233,45 @@ public:
             rule_info.emplace(r.rule_id,
                               BaselineRuleInfo{r.name, r.severity, r.enforcement_mode});
 
-        // One census read per live member (the same `agent_rule_statuses` the dashboard folds):
-        // the rows read are bounded by this Baseline's members, not by the whole fleet census.
-        std::vector<BaselineStatusSample> samples;
+        // One census read per live member (the same `agent_rule_statuses` the dashboard folds).
+        // Each member's rows are tallied into that member's census as they are read and dropped
+        // before the next read, so the peak held is ONE member's rows (up to every device that
+        // reports that rule), never members x devices.
+        std::unordered_map<std::string, BaselineStatusCensus> census_by_rule;
+        census_by_rule.reserve(members->size());
         for (const auto& rid : *members) {
+            // An empty rule id would make `agent_rule_statuses` read the WHOLE census.
+            if (rid.empty())
+                continue;
             auto rows = store_->agent_rule_statuses(rid);
-            if (!rows)
+            if (!rows) {
+                warn_baseline_read_degraded("agent_rule_statuses", baseline_id, rows.error());
                 return std::unexpected(GuaranteedStateReadError::kDegraded);
+            }
+            BaselineStatusCensus census;
             for (const auto& s : *rows)
-                samples.push_back(BaselineStatusSample{s.rule_id, s.state, s.order_uncertain,
-                                                        s.projection_pending});
+                baseline_tally_sample(
+                    census, BaselineStatusSample{s.state, s.order_uncertain, s.projection_pending});
+            census_by_rule.emplace(rid, census);
         }
-        return std::optional<BaselineDetail>{build_baseline_detail(
-            baseline_record_from_store(*b), std::move(*members),
-            baseline_group_refs_from_store(*assignment), rule_info, samples)};
+
+        // Torn-read guard: the Baseline must still exist after the member, assignment, rule and
+        // census reads.
+        store_ok = true;
+        if (!baseline_store_->get_baseline(baseline_id, &store_ok)) {
+            if (!store_ok) {
+                warn_baseline_read_degraded("get_baseline_recheck", baseline_id,
+                                            "store read failed");
+                return std::unexpected(GuaranteedStateReadError::kDegraded);
+            }
+            return std::optional<BaselineDetail>{}; // deleted while the detail was being read
+        }
+
+        auto detail = build_baseline_detail(baseline_record_from_store(*b), std::move(*members),
+                                            baseline_group_refs_from_store(*assignment), rule_info,
+                                            census_by_rule);
+        warn_if_snapshot_unreadable(detail.summary);
+        return std::optional<BaselineDetail>{std::move(detail)};
     }
 
 private:

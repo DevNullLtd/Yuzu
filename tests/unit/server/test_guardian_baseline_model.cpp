@@ -7,6 +7,7 @@
 #include "guardian_baseline_model.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
 
 #include <string>
 #include <unordered_map>
@@ -32,27 +33,51 @@ BaselineRecord record(std::string lifecycle, std::string snapshot = {}) {
     return r;
 }
 
-BaselineStatusSample sample(std::string rule, std::string state, bool uncertain = false,
-                            bool pending = false) {
-    return BaselineStatusSample{std::move(rule), std::move(state), uncertain, pending};
+BaselineStatusSample sample(std::string state, bool uncertain = false, bool pending = false) {
+    return BaselineStatusSample{std::move(state), uncertain, pending};
+}
+
+// Tally a list of samples into one census with the production function.
+BaselineStatusCensus tally(const std::vector<BaselineStatusSample>& samples) {
+    BaselineStatusCensus c;
+    for (const auto& s : samples)
+        baseline_tally_sample(c, s);
+    return c;
 }
 
 } // namespace
 
-TEST_CASE("baseline_parse_deployed_snapshot: sorted strings, empty on anything unusable",
+TEST_CASE("baseline_parse_deployed_snapshot: sorted unique strings, empty on anything unusable",
           "[guardian_baseline_model]") {
     CHECK(baseline_parse_deployed_snapshot("[\"r2\",\"r1\"]") ==
           std::vector<std::string>{"r1", "r2"});
-    // Duplicates are kept: the drift rule compares the snapshot as stored.
+    // Duplicates collapse: the store de-duplicates a Baseline's members, so a repeated id in the
+    // snapshot must not read as drift.
     CHECK(baseline_parse_deployed_snapshot("[\"r1\",\"r1\"]") ==
-          std::vector<std::string>{"r1", "r1"});
-    // Non-string elements are skipped.
-    CHECK(baseline_parse_deployed_snapshot("[\"r1\",7,null,{\"a\":1}]") ==
           std::vector<std::string>{"r1"});
     CHECK(baseline_parse_deployed_snapshot("").empty());
     CHECK(baseline_parse_deployed_snapshot("[]").empty());
     CHECK(baseline_parse_deployed_snapshot("not json").empty());
     CHECK(baseline_parse_deployed_snapshot("{\"a\":\"b\"}").empty());
+    // Any non-string element makes the whole snapshot unreadable, so none of it is returned.
+    CHECK(baseline_parse_deployed_snapshot("[\"r1\",7,null,{\"a\":1}]").empty());
+}
+
+TEST_CASE("baseline_snapshot_state: ok, none and unreadable",
+          "[guardian_baseline_model]") {
+    // ok: deployed and a parsed array of strings, an empty array included.
+    CHECK(baseline_snapshot_state("deployed", "[\"r1\"]") == kBaselineSnapshotOk);
+    CHECK(baseline_snapshot_state("deployed", "[]") == kBaselineSnapshotOk);
+    // none: not deployed, or no snapshot text.
+    CHECK(baseline_snapshot_state("draft", "[\"r1\"]") == kBaselineSnapshotNone);
+    CHECK(baseline_snapshot_state("draft", "") == kBaselineSnapshotNone);
+    CHECK(baseline_snapshot_state("deployed", "") == kBaselineSnapshotNone);
+    // unreadable: deployed, non-empty, not a parsable array of strings.
+    CHECK(baseline_snapshot_state("deployed", "not json") == kBaselineSnapshotUnreadable);
+    CHECK(baseline_snapshot_state("deployed", "{\"a\":1}") == kBaselineSnapshotUnreadable);
+    CHECK(baseline_snapshot_state("deployed", "\"r1\"") == kBaselineSnapshotUnreadable);
+    CHECK(baseline_snapshot_state("deployed", "[\"r1\",7]") == kBaselineSnapshotUnreadable);
+    CHECK(baseline_snapshot_state("deployed", "[null]") == kBaselineSnapshotUnreadable);
 }
 
 TEST_CASE("baseline_members_drifted: only a deployed baseline with a parsable snapshot can drift",
@@ -70,6 +95,9 @@ TEST_CASE("baseline_members_drifted: only a deployed baseline with a parsable sn
     CHECK_FALSE(baseline_members_drifted("deployed", "", {"r9"}));
     CHECK_FALSE(baseline_members_drifted("deployed", "not json", {"r9"}));
     CHECK_FALSE(baseline_members_drifted("deployed", "{\"a\":1}", {"r9"}));
+    // A duplicate in the snapshot, or in the live members, is not drift.
+    CHECK_FALSE(baseline_members_drifted("deployed", "[\"r1\",\"r1\",\"r2\"]", {"r1", "r2"}));
+    CHECK_FALSE(baseline_members_drifted("deployed", snap, {"r1", "r1", "r2"}));
 }
 
 TEST_CASE("baseline_split_assignment: include and exclude, each sorted; unknown dispositions ignored",
@@ -86,19 +114,18 @@ TEST_CASE("baseline_split_assignment: include and exclude, each sorted; unknown 
     CHECK(none.exclude_groups.empty());
 }
 
-TEST_CASE("baseline_tally_census: raw state buckets, unknown catch-all, uncertain not a bucket",
+TEST_CASE("baseline_tally_sample: raw state buckets, unknown catch-all, uncertain not a bucket",
           "[guardian_baseline_model]") {
-    const auto c = baseline_tally_census({sample("r1", "compliant"),
-                                          sample("r1", "compliant", /*uncertain=*/true),
-                                          sample("r1", "drifted"),
-                                          sample("r2", "errored", false, /*pending=*/true),
-                                          sample("r2", "something-else")});
+    const auto c = tally({sample("compliant"), sample("compliant", /*uncertain=*/true),
+                          sample("drifted"), sample("errored", false, /*pending=*/true),
+                          sample("something-else")});
     CHECK(c.compliant == 2);
     CHECK(c.drifted == 1);
     CHECK(c.errored == 1);
     CHECK(c.unknown == 1);
     CHECK(c.uncertain == 2);
     CHECK(c.total() == 5); // uncertain pairs are already in a bucket
+    CHECK(tally({}).total() == 0);
 }
 
 TEST_CASE("build_baseline_summary: copies the record and derives the assignment counts",
@@ -119,8 +146,36 @@ TEST_CASE("build_baseline_summary: copies the record and derives the assignment 
     CHECK(s.deployed_at == 300);
     CHECK(s.member_count == 4);
     CHECK(s.drifted);
+    CHECK(s.snapshot_state == "ok");
     CHECK(s.include_group_count == 2);
     CHECK(s.exclude_group_count == 1);
+}
+
+TEST_CASE("build_baseline_summary: an unreadable snapshot reads drifted, never in sync",
+          "[guardian_baseline_model]") {
+    const BaselineAssignment none;
+    // The shared dashboard predicate says false for an unreadable snapshot; the summary overrides.
+    CHECK_FALSE(baseline_members_drifted("deployed", "not json", {"r1"}));
+    for (const char* bad : {"not json", "{\"a\":1}", "[\"r1\",7]"}) {
+        INFO(bad);
+        const auto s = build_baseline_summary(record("deployed", bad), 1, false, none);
+        CHECK(s.snapshot_state == "unreadable");
+        CHECK(s.drifted);
+    }
+    // A valid empty snapshot with no live members is in sync, and says so.
+    const auto empty_ok = build_baseline_summary(record("deployed", "[]"), 0, false, none);
+    CHECK(empty_ok.snapshot_state == "ok");
+    CHECK_FALSE(empty_ok.drifted);
+    // Not deployed, or no snapshot yet: none, not drifted.
+    const auto draft = build_baseline_summary(record("draft"), 2, false, none);
+    CHECK(draft.snapshot_state == "none");
+    CHECK_FALSE(draft.drifted);
+    const auto never = build_baseline_summary(record("deployed"), 2, false, none);
+    CHECK(never.snapshot_state == "none");
+    CHECK_FALSE(never.drifted);
+    // The caller's drift answer is kept when the snapshot is readable.
+    CHECK(build_baseline_summary(record("deployed", "[\"r1\"]"), 2, true, none).drifted);
+    CHECK_FALSE(build_baseline_summary(record("deployed", "[\"r1\"]"), 1, false, none).drifted);
 }
 
 TEST_CASE("build_baseline_detail: live members, snapshot, drift flag, assignment and raw census",
@@ -130,10 +185,11 @@ TEST_CASE("build_baseline_detail: live members, snapshot, drift flag, assignment
     rules["r2"] = {"", "low", "audit"}; // resolved but unnamed: falls back to the id
     // r3 is a live member whose rule is no longer in the catalogue.
 
-    const std::vector<BaselineStatusSample> statuses = {
-        sample("r1", "compliant"), sample("r1", "compliant"), sample("r1", "drifted"),
-        sample("r2", "errored", /*uncertain=*/true),
-        sample("r9", "compliant"), // not a member: ignored
+    // Already tallied per rule by the caller, one member's rows at a time.
+    const std::unordered_map<std::string, BaselineStatusCensus> statuses = {
+        {"r1", tally({sample("compliant"), sample("compliant"), sample("drifted")})},
+        {"r2", tally({sample("errored", /*uncertain=*/true)})},
+        {"r9", tally({sample("compliant")})}, // not a member: ignored
     };
     const auto d = build_baseline_detail(
         record("deployed", "[\"r1\",\"r2\"]"), {"r3", "r1", "r2"},
@@ -178,6 +234,7 @@ TEST_CASE("build_baseline_detail: live members, snapshot, drift flag, assignment
 
     // The census is raw: no offline fold, no synthetic not-implemented pairs.
     CHECK(kBaselineCensusBasis == "raw");
+    CHECK(kBaselineCensusMemberSet == "live");
 }
 
 TEST_CASE("build_baseline_detail: a draft with no members, no assignment and no census is a clean empty",
@@ -190,4 +247,66 @@ TEST_CASE("build_baseline_detail: a draft with no members, no assignment and no 
     CHECK(d.census.total() == 0);
     CHECK(d.assignment.include_groups.empty());
     CHECK(d.assignment.exclude_groups.empty());
+}
+
+TEST_CASE("build_baseline_detail: an unreadable snapshot is drifted with no snapshot members",
+          "[guardian_baseline_model]") {
+    const auto d = build_baseline_detail(record("deployed", "garbage"), {"r1"}, {}, {}, {});
+    CHECK(d.summary.snapshot_state == "unreadable");
+    CHECK(d.summary.drifted);
+    CHECK(d.deployed_snapshot_members.empty());
+}
+
+TEST_CASE("baseline JSON projection: key order, new fields, escaping",
+          "[guardian_baseline_model]") {
+    std::unordered_map<std::string, BaselineRuleInfo> rules;
+    rules["r1"] = {"Quote \" and \\ and \n newline", "high", "enforce"};
+    const std::unordered_map<std::string, BaselineStatusCensus> statuses = {
+        {"r1", tally({sample("compliant"), sample("drifted", /*uncertain=*/true)})}};
+    auto rec = record("deployed", "[\"r1\"]");
+    rec.description = "<b>\"x\"</b>\t";
+    const auto d = build_baseline_detail(rec, {"r1"}, {{"g1", "include"}}, rules, statuses);
+
+    const auto sj = baseline_summary_json(d.summary);
+    std::vector<std::string> summary_keys;
+    for (auto it = sj.begin(); it != sj.end(); ++it)
+        summary_keys.push_back(it.key());
+    CHECK(summary_keys ==
+          std::vector<std::string>{"baseline_id", "name", "description", "lifecycle",
+                                   "deployed_by", "created_by", "updated_by", "deployed_at",
+                                   "created_at", "updated_at", "member_count", "drifted",
+                                   "snapshot_state", "include_group_count",
+                                   "exclude_group_count"});
+    CHECK(sj["snapshot_state"] == "ok");
+
+    const auto dj = baseline_detail_json(d);
+    std::vector<std::string> keys;
+    for (auto it = dj.begin(); it != dj.end(); ++it)
+        keys.push_back(it.key());
+    // The summary keys flat, then the detail keys in this order.
+    REQUIRE(keys.size() == summary_keys.size() + 6);
+    CHECK(std::vector<std::string>(keys.begin() + static_cast<long>(summary_keys.size()),
+                                   keys.end()) ==
+          std::vector<std::string>{"members", "deployed_snapshot_members", "assignment", "census",
+                                   "census_basis", "census_member_set"});
+    CHECK(dj["census_basis"] == "raw");
+    CHECK(dj["census_member_set"] == "live");
+    CHECK(dj["census"]["total"] == 2);
+    CHECK(dj["census"]["uncertain"] == 1);
+    CHECK(dj["assignment"]["include_groups"] == nlohmann::json::array({"g1"}));
+
+    // Operator-authored strings round-trip through the serialized text, so they are escaped.
+    const auto text = baseline_json_text(dj);
+    const auto parsed = nlohmann::json::parse(text);
+    CHECK(parsed["description"] == rec.description);
+    CHECK(parsed["members"][0]["name"] == "Quote \" and \\ and \n newline");
+    CHECK(text.find('\n') == std::string::npos);
+
+    // The list projection is an array of summaries in order.
+    const auto list = baseline_summaries_json({d.summary, d.summary});
+    CHECK(list.size() == 2);
+    // Invalid UTF-8 is replaced, never thrown on.
+    auto bad = d.summary;
+    bad.name = "bad\xff";
+    CHECK_NOTHROW(baseline_json_text(baseline_summary_json(bad)));
 }

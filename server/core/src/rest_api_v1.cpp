@@ -910,7 +910,7 @@ const std::string& openapi_spec() {
       },
       "GuaranteedStateBaselineSummary": {
         "type": "object",
-        "required": ["baseline_id", "name", "description", "lifecycle", "deployed_by", "created_by", "updated_by", "deployed_at", "created_at", "updated_at", "member_count", "drifted", "include_group_count", "exclude_group_count"],
+        "required": ["baseline_id", "name", "description", "lifecycle", "deployed_by", "created_by", "updated_by", "deployed_at", "created_at", "updated_at", "member_count", "drifted", "snapshot_state", "include_group_count", "exclude_group_count"],
         "properties": {
           "baseline_id": {"type": "string", "pattern": "^[0-9a-f]{12}$", "description": "Server-generated 12-character lowercase hex id."},
           "name": {"type": "string", "description": "Operator-authored, unique."},
@@ -923,7 +923,8 @@ const std::string& openapi_spec() {
           "created_at": {"type": "integer", "description": "Epoch seconds."},
           "updated_at": {"type": "integer", "description": "Epoch seconds."},
           "member_count": {"type": "integer", "minimum": 0, "description": "Guards in the live member set (what an operator last edited), not the deployed snapshot."},
-          "drifted": {"type": "boolean", "description": "True when the Baseline is deployed and its live members differ from its deployed snapshot, so a re-deploy is needed to apply the edit. False for a draft, a never-deployed Baseline and an unparsable snapshot."},
+          "drifted": {"type": "boolean", "description": "True when the Baseline is deployed and its live members differ from its deployed snapshot, so a re-deploy is needed to apply the edit, or when the deployed snapshot cannot be read (snapshot_state unreadable), because the fleet cannot then be confirmed in sync. False for a draft and a never-deployed Baseline."},
+          "snapshot_state": {"type": "string", "enum": ["ok", "none", "unreadable"], "description": "ok: the Baseline is deployed and its snapshot is a readable list of rule ids (possibly empty). none: the Baseline is not deployed or has no snapshot yet. unreadable: the Baseline is deployed and its stored snapshot is not a readable list of rule ids (drifted is then true and deployed_snapshot_members is empty)."},
           "include_group_count": {"type": "integer", "minimum": 0},
           "exclude_group_count": {"type": "integer", "minimum": 0}
         }
@@ -945,13 +946,14 @@ const std::string& openapi_spec() {
           {"$ref": "#/components/schemas/GuaranteedStateBaselineSummary"},
           {
             "type": "object",
-            "required": ["members", "deployed_snapshot_members", "assignment", "census", "census_basis"],
+            "required": ["members", "deployed_snapshot_members", "assignment", "census", "census_basis", "census_member_set"],
             "properties": {
               "members": {"type": "array", "description": "The live member Guards, sorted by rule_id.", "items": {"type": "object", "required": ["rule_id", "name", "severity", "enforcement_mode", "rule_resolved", "census"], "properties": {"rule_id": {"type": "string"}, "name": {"type": "string", "description": "Falls back to rule_id when the rule is no longer in the catalogue."}, "severity": {"type": "string", "description": "Empty when the rule is no longer in the catalogue."}, "enforcement_mode": {"type": "string", "description": "Empty when the rule is no longer in the catalogue."}, "rule_resolved": {"type": "boolean", "description": "False when the rule is no longer in the catalogue."}, "census": {"$ref": "#/components/schemas/GuaranteedStateBaselineCensus"}}}},
               "deployed_snapshot_members": {"type": "array", "items": {"type": "string"}, "description": "Rule ids captured at the last deploy, sorted. This is the set the fleet enforces; empty until the first deploy."},
               "assignment": {"type": "object", "required": ["include_groups", "exclude_groups"], "properties": {"include_groups": {"type": "array", "items": {"type": "string"}}, "exclude_groups": {"type": "array", "items": {"type": "string"}}}},
               "census": {"$ref": "#/components/schemas/GuaranteedStateBaselineCensus"},
-              "census_basis": {"type": "string", "enum": ["raw"], "description": "raw: each figure counts a member's stored state as is. An offline device is not folded to unknown and a rule a platform cannot arm is neither excluded nor added, so a figure can differ from the dashboard percentage."}
+              "census_basis": {"type": "string", "enum": ["raw"], "description": "raw: each figure counts a member's stored state as is. An offline device is not folded to unknown and a rule a platform cannot arm is neither excluded nor added, so a figure can differ from the dashboard percentage."},
+              "census_member_set": {"type": "string", "enum": ["live"], "description": "live: the census covers the live members of the Baseline (what an operator last edited), not the deployed snapshot the fleet enforces. The two differ while drifted is true."}
             }
           }
         ]
@@ -19781,29 +19783,9 @@ void RestApiV1::register_routes(
     // caller are refused (the same posture as the Baseline dashboard fragments), and the A4 body
     // names no `.permission` because Read would not admit a service-scoped caller. Both go
     // through GuardianApi, the seam MCP `list_guardian_baselines` / `get_guardian_baseline` call.
-    auto baseline_summary_to_jobj = [](const BaselineSummary& s) {
-        JObj o;
-        o.add("baseline_id", s.baseline_id)
-            .add("name", s.name)
-            .add("description", s.description)
-            .add("lifecycle", s.lifecycle)
-            .add("deployed_by", s.deployed_by)
-            .add("created_by", s.created_by)
-            .add("updated_by", s.updated_by)
-            .add("deployed_at", s.deployed_at)
-            .add("created_at", s.created_at)
-            .add("updated_at", s.updated_at)
-            .add("member_count", static_cast<int64_t>(s.member_count))
-            .add("drifted", s.drifted)
-            .add("include_group_count", static_cast<int64_t>(s.include_group_count))
-            .add("exclude_group_count", static_cast<int64_t>(s.exclude_group_count));
-        return o;
-    };
-
     sink.Get("/api/v1/guaranteed-state/baselines",
-             [perm_fn, guardian_api, baseline_summary_to_jobj,
-              deny_fleet_wide_service_scoped](const httplib::Request& req,
-                                              httplib::Response& res) {
+             [perm_fn, guardian_api, deny_fleet_wide_service_scoped](
+                 const httplib::Request& req, httplib::Response& res) {
                  if (deny_fleet_wide_service_scoped(
                          req, res, "guaranteed_state.baseline.read", "GuaranteedState",
                          "fleet-wide Guaranteed State Baseline list denied to a service-scoped "
@@ -19830,9 +19812,6 @@ void RestApiV1::register_routes(
                                      "application/json");
                      return;
                  }
-                 JArr arr;
-                 for (const auto& s : list->items)
-                     arr.add(baseline_summary_to_jobj(s));
                  // `total` is the number of Baselines that exist; `page_size` the number
                  // returned; `truncated` says the hard cap cut the list.
                  const auto pag = JObj()
@@ -19842,7 +19821,7 @@ void RestApiV1::register_routes(
                                       .add("truncated", list->truncated)
                                       .str();
                  res.set_content(JObj()
-                                     .raw("data", arr.str())
+                                     .raw("data", baseline_json_text(baseline_summaries_json(list->items)))
                                      .raw("pagination", pag)
                                      .raw("meta", R"({"api_version":"v1"})")
                                      .str(),
@@ -19851,7 +19830,7 @@ void RestApiV1::register_routes(
 
     sink.Get(
         R"(/api/v1/guaranteed-state/baselines/([^/]+))",
-        [perm_fn, audit_fn, guardian_api, baseline_summary_to_jobj,
+        [perm_fn, audit_fn, guardian_api,
          deny_fleet_wide_service_scoped](const httplib::Request& req, httplib::Response& res) {
             const auto baseline_id = req.matches[1].str();
             // A Baseline id is 12 lowercase hex characters (server-generated). The segment is
@@ -19914,45 +19893,8 @@ void RestApiV1::register_routes(
                 res.set_content(detail::a4_error(res, "baseline not found"), "application/json");
                 return;
             }
-            const BaselineDetail& d = **row;
-            const auto census_to_jobj = [](const BaselineStatusCensus& c) {
-                return JObj()
-                    .add("compliant", c.compliant)
-                    .add("drifted", c.drifted)
-                    .add("errored", c.errored)
-                    .add("unknown", c.unknown)
-                    .add("uncertain", c.uncertain)
-                    .add("total", c.total());
-            };
-            const auto id_array = [](const std::vector<std::string>& ids) {
-                JArr a;
-                for (const auto& i : ids)
-                    a.add(i);
-                return a.str();
-            };
-            JArr members;
-            for (const auto& m : d.members) {
-                members.add(JObj()
-                                .add("rule_id", m.rule_id)
-                                .add("name", m.name)
-                                .add("severity", m.severity)
-                                .add("enforcement_mode", m.enforcement_mode)
-                                .add("rule_resolved", m.rule_resolved)
-                                .raw("census", census_to_jobj(m.census).str()));
-            }
-            // The summary fields sit flat in `data` (the same names the list rows use), then the
-            // members, the enforced snapshot, the assignment and the census.
-            auto out = baseline_summary_to_jobj(d.summary);
-            out.raw("members", members.str())
-                .raw("deployed_snapshot_members", id_array(d.deployed_snapshot_members))
-                .raw("assignment",
-                     JObj()
-                         .raw("include_groups", id_array(d.assignment.include_groups))
-                         .raw("exclude_groups", id_array(d.assignment.exclude_groups))
-                         .str())
-                .raw("census", census_to_jobj(d.census).str())
-                .add("census_basis", std::string(kBaselineCensusBasis));
-            res.set_content(ok_json(out.str()), "application/json");
+            res.set_content(ok_json(baseline_json_text(baseline_detail_json(**row))),
+                            "application/json");
         });
 
     sink.Put(R"(/api/v1/guaranteed-state/rules/([A-Za-z0-9._\-]+))",

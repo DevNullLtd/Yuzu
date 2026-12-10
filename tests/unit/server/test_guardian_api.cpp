@@ -1126,3 +1126,80 @@ TEST_CASE("GuardianApi::get_baseline_detail: a degraded read behind the detail i
         degraded(make_local_guardian_api(&store, nullptr)->get_baseline_detail(id));
     }
 }
+
+TEST_CASE("GuardianApi baseline reads: an unreadable deployed snapshot is drifted with "
+          "snapshot_state unreadable, never a quiet in-sync empty",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    const auto bad_id = make_baseline(baseline_store, "b-unreadable", {"r1"});
+    const auto ok_id = make_baseline(baseline_store, "a-ok", {"r1"});
+    const auto draft_id = make_baseline(baseline_store, "c-draft", {"r1"});
+    auto deploy_with = [&](const std::string& id, const std::string& snapshot) {
+        auto b = *baseline_store.get_baseline(id);
+        b.deployed_snapshot = snapshot;
+        b.lifecycle = yuzu::server::kBaselineDeployed;
+        REQUIRE(baseline_store.update_baseline(b).has_value());
+    };
+    deploy_with(bad_id, "this is not json");
+    deploy_with(ok_id, "[\"r1\",\"r1\"]"); // a duplicate in the snapshot is not drift
+
+    auto list = api->list_baselines();
+    REQUIRE(list.has_value());
+    REQUIRE(list->items.size() == 3);
+    CHECK(list->items[0].name == "a-ok");
+    CHECK(list->items[0].snapshot_state == "ok");
+    CHECK_FALSE(list->items[0].drifted);
+    CHECK(list->items[1].name == "b-unreadable");
+    CHECK(list->items[1].snapshot_state == "unreadable");
+    CHECK(list->items[1].drifted);
+    CHECK(list->items[2].name == "c-draft");
+    CHECK(list->items[2].snapshot_state == "none");
+    CHECK_FALSE(list->items[2].drifted);
+
+    auto detail = api->get_baseline_detail(bad_id);
+    REQUIRE(detail.has_value());
+    REQUIRE(detail->has_value());
+    CHECK((*detail)->summary.snapshot_state == "unreadable");
+    CHECK((*detail)->summary.drifted);
+    CHECK((*detail)->deployed_snapshot_members.empty());
+    (void)draft_id;
+}
+
+TEST_CASE("GuardianApi::get_baseline_detail: the census is tallied per member rule, each rule "
+          "counting only its own rows",
+          "[pg][guardian_api][baseline_reads]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
+    PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
+    BaselineStore baseline_store{bl_pool};
+    auto api = make_local_guardian_api(&store, &baseline_store);
+
+    REQUIRE(store.create_rule(make_rule("rule-1", "One")).has_value());
+    REQUIRE(store.create_rule(make_rule("rule-2", "Two")).has_value());
+    const auto id = make_baseline(baseline_store, "ws", {"rule-1", "rule-2"});
+    for (int i = 0; i < 5; ++i)
+        raw_census_state(gs_db.dsn(), "agent-" + std::to_string(i), "rule-1", "compliant");
+    raw_census_state(gs_db.dsn(), "agent-0", "rule-2", "drifted");
+    raw_census_state(gs_db.dsn(), "agent-1", "rule-2", "something-else");
+
+    auto got = api->get_baseline_detail(id);
+    REQUIRE(got.has_value());
+    REQUIRE(got->has_value());
+    const auto& d = **got;
+    REQUIRE(d.members.size() == 2);
+    CHECK(d.members[0].census.compliant == 5);
+    CHECK(d.members[0].census.total() == 5);
+    CHECK(d.members[1].census.drifted == 1);
+    CHECK(d.members[1].census.unknown == 1);
+    CHECK(d.members[1].census.total() == 2);
+    CHECK(d.census.total() == 7);
+}

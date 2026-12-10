@@ -11031,6 +11031,8 @@ TEST_CASE("MCP Guardian: get_guardian_baseline carries the live members, the enf
     CHECK(d["drifted"] == true);
     CHECK(d["member_count"] == 2);
     CHECK(d["census_basis"] == "raw");
+    CHECK(d["census_member_set"] == "live");
+    CHECK(d["snapshot_state"] == "ok");
     CHECK(d["deployed_snapshot_members"] == nlohmann::json::array({"bl-r1"}));
     CHECK(d["assignment"]["include_groups"] == nlohmann::json::array({"g-prod"}));
     CHECK(d["assignment"]["exclude_groups"] == nlohmann::json::array({"g-jump"}));
@@ -11179,6 +11181,28 @@ TEST_CASE("MCP Guardian: get_guardian_baseline still answers when the audit row 
     CHECK(ts.audit_log.back() == "guaranteed_state.baseline.view|success");
 }
 
+TEST_CASE("MCP Guardian: an unknown id whose audit row cannot persist is still not-found, and "
+          "the error says the audit was not persisted",
+          "[mcp][guardian][baselines]") {
+    auto seam_api = mcp_baseline_seam(
+        {}, [](const std::string&) -> std::expected<std::optional<yuzu::server::BaselineDetail>,
+                                                    yuzu::server::GuaranteedStateReadError> {
+            return std::optional<yuzu::server::BaselineDetail>{};
+        });
+    McpTestServer ts;
+    ts.guardian_api_for_test = seam_api;
+    ts.audit_fail_action_result_ = "guaranteed_state.baseline.view|not_found";
+    ts.start("readonly");
+
+    const auto body = mcp_baseline_call(ts, "get_guardian_baseline", 7010,
+                                        R"({"baseline_id":"abcdefabcdef"})");
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    const auto msg = body["error"]["message"].get<std::string>();
+    CHECK(msg.find("baseline not found") != std::string::npos);
+    CHECK(msg.find("audit not persisted") != std::string::npos);
+}
+
 TEST_CASE("MCP Guardian: a service-scoped token is refused both Baseline tools before any read "
           "or Baseline audit row",
           "[mcp][guardian][baselines][security]") {
@@ -11254,12 +11278,13 @@ TEST_CASE("MCP Guardian Baseline tools: the tier, annotations and schemas are pi
     CHECK(get_tool["inputSchema"]["properties"]["baseline_id"]["maxLength"] == 12);
     // The typed outputs name the fields the REST twin returns, and no event/spec/device field.
     const auto list_out = list_tool["outputSchema"].dump();
-    for (const char* f : {"baselines", "total", "truncated", "drifted", "member_count",
-                          "include_group_count"})
+    for (const char* f : {"baselines", "total", "truncated", "drifted", "snapshot_state",
+                          "member_count", "include_group_count"})
         CHECK(list_out.find(f) != std::string::npos);
     const auto get_out = get_tool["outputSchema"].dump();
     for (const char* f : {"members", "deployed_snapshot_members", "assignment", "census",
-                          "census_basis", "rule_resolved", "audit_persisted"})
+                          "census_basis", "census_member_set", "snapshot_state", "rule_resolved",
+                          "audit_persisted"})
         CHECK(get_out.find(f) != std::string::npos);
     for (const char* absent : {"spec_json", "yaml_source", "events", "agent_id"})
         CHECK(get_out.find(absent) == std::string::npos);

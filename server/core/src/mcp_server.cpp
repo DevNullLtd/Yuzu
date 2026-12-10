@@ -316,28 +316,6 @@ public:
     [[nodiscard]] int size() const { return n_; }
 };
 
-// ── Guardian Baseline summary fields (list_guardian_baselines + get_guardian_baseline) ──
-// One enumeration for both tools, field-for-field the REST `baseline_summary_to_jobj` in
-// rest_api_v1.cpp (GuaranteedStateBaselineSummary).
-JObj baseline_summary_to_jobj(const BaselineSummary& s) {
-    JObj o;
-    o.add("baseline_id", s.baseline_id)
-        .add("name", s.name)
-        .add("description", s.description)
-        .add("lifecycle", s.lifecycle)
-        .add("deployed_by", s.deployed_by)
-        .add("created_by", s.created_by)
-        .add("updated_by", s.updated_by)
-        .add("deployed_at", s.deployed_at)
-        .add("created_at", s.created_at)
-        .add("updated_at", s.updated_at)
-        .add("member_count", static_cast<int64_t>(s.member_count))
-        .add("drifted", s.drifted)
-        .add("include_group_count", static_cast<int64_t>(s.include_group_count))
-        .add("exclude_group_count", static_cast<int64_t>(s.exclude_group_count));
-    return o;
-}
-
 // ── Helper to get optional string param from JSON ─────────────────────────
 
 std::string param_str(const nlohmann::json& params, const char* key, const char* def = "") {
@@ -2005,15 +1983,18 @@ static const ToolDef kTools[] = {
      "of Baselines that exist and truncated is true when the cap cut the list. Each row carries "
      "lifecycle (draft or deployed), member_count (the LIVE member set an operator last "
      "edited), drifted (true when a deployed Baseline's live members differ from its deployed "
-     "snapshot, which is the set the fleet actually enforces, so a re-deploy is needed) and the "
+     "snapshot, which is the set the fleet actually enforces, so a re-deploy is needed; also true "
+     "when the stored snapshot cannot be read), snapshot_state (ok, none, or unreadable: a "
+     "deployed Baseline whose stored snapshot is not a readable list of rule ids) and the "
      "include/exclude management-group counts. It carries NO status census, no rule spec and no "
-     "event; read one Baseline in full with get_guardian_baseline. Not audited. Requires GLOBAL "
+     "event; read one Baseline in full with get_guardian_baseline. Writes no per-open audit row "
+     "beyond the generic mcp.list_guardian_baselines row. Requires GLOBAL "
      "GuaranteedState:Read: a management-group-confined grant and a service-scoped API token "
      "are refused, because a Baseline is fleet-wide configuration. A degraded store is an "
      "internal error with retry_after_ms, never a short or empty list. Mirrors GET "
      "/api/v1/guaranteed-state/baselines.",
      R"({"type":"object","properties":{},"additionalProperties":false})",
-     R"j({"type":"object","properties":{"baselines":{"type":"array","items":{"type":"object","properties":{"baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$"},"name":{"type":"string"},"description":{"type":"string"},"lifecycle":{"type":"string","enum":["draft","deployed"]},"deployed_by":{"type":"string"},"created_by":{"type":"string"},"updated_by":{"type":"string"},"deployed_at":{"type":"integer","minimum":0},"created_at":{"type":"integer","minimum":0},"updated_at":{"type":"integer","minimum":0},"member_count":{"type":"integer","minimum":0},"drifted":{"type":"boolean"},"include_group_count":{"type":"integer","minimum":0},"exclude_group_count":{"type":"integer","minimum":0}},"required":["baseline_id","name","description","lifecycle","deployed_by","created_by","updated_by","deployed_at","created_at","updated_at","member_count","drifted","include_group_count","exclude_group_count"]}},"total":{"type":"integer","minimum":0},"truncated":{"type":"boolean"}},"required":["baselines","total","truncated"]})j"},
+     R"j({"type":"object","properties":{"baselines":{"type":"array","items":{"type":"object","properties":{"baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$"},"name":{"type":"string"},"description":{"type":"string"},"lifecycle":{"type":"string","enum":["draft","deployed"]},"deployed_by":{"type":"string"},"created_by":{"type":"string"},"updated_by":{"type":"string"},"deployed_at":{"type":"integer","minimum":0},"created_at":{"type":"integer","minimum":0},"updated_at":{"type":"integer","minimum":0},"member_count":{"type":"integer","minimum":0},"drifted":{"type":"boolean"},"snapshot_state":{"type":"string","enum":["ok","none","unreadable"]},"include_group_count":{"type":"integer","minimum":0},"exclude_group_count":{"type":"integer","minimum":0}},"required":["baseline_id","name","description","lifecycle","deployed_by","created_by","updated_by","deployed_at","created_at","updated_at","member_count","drifted","snapshot_state","include_group_count","exclude_group_count"]}},"total":{"type":"integer","minimum":0},"truncated":{"type":"boolean"}},"required":["baselines","total","truncated"]})j"},
 
     {"get_guardian_baseline",
      "One Guardian Baseline in full, by baseline_id (12 lowercase hex characters; find ids with "
@@ -2021,22 +2002,25 @@ static const ToolDef kTools[] = {
      "severity, enforcement_mode, rule_resolved, and a per-member status census), "
      "deployed_snapshot_members (the rule ids the fleet actually enforces; empty until the "
      "first deploy), the assignment (include_groups and exclude_groups management-group ids) "
-     "and the census summed over the live members. drifted is true when a deployed Baseline's "
-     "live members differ from its deployed snapshot. The census counts (device, rule) pairs "
-     "from the stored per-device verdicts as they are (census_basis \"raw\"): it does NOT fold "
+     "and the census summed over the live members (census_member_set \"live\": the census covers "
+     "the live members, not the deployed snapshot). drifted is true when a deployed Baseline's "
+     "live members differ from its deployed snapshot, or when the stored snapshot cannot be "
+     "read (snapshot_state \"unreadable\"; \"ok\" and \"none\" otherwise). The census counts "
+     "(device, rule) pairs from the stored per-device verdicts as they are (census_basis "
+     "\"raw\"): it does NOT fold "
      "an offline device to unknown and does NOT account for rules a platform cannot arm, so it "
      "can differ from the percentage the dashboard shows; uncertain pairs are also counted in "
      "one of the four buckets and are not part of total. No rule spec, no event and no device "
      "id is returned; use list_guardian_events for events. Every read is audited as "
      "guaranteed_state.baseline.view (success, or not_found for an unknown id) before the "
      "answer; if the audit row cannot persist the read still succeeds and audit_persisted is "
-     "false. Requires GLOBAL GuaranteedState:Read: a management-group-confined grant and a "
+     "false (for an unknown id the error text says the audit was not persisted). Requires GLOBAL GuaranteedState:Read: a management-group-confined grant and a "
      "service-scoped API token are refused. A degraded store is an internal error with "
      "retry_after_ms, never not-found or a partial detail; an unknown baseline_id is an "
      "invalid-params error (not found). Mirrors GET "
      "/api/v1/guaranteed-state/baselines/{baseline_id}.",
      R"({"type":"object","properties":{"baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$","minLength":12,"maxLength":12}},"required":["baseline_id"],"additionalProperties":false})",
-     R"j({"type":"object","properties":{"baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$"},"name":{"type":"string"},"description":{"type":"string"},"lifecycle":{"type":"string","enum":["draft","deployed"]},"deployed_by":{"type":"string"},"created_by":{"type":"string"},"updated_by":{"type":"string"},"deployed_at":{"type":"integer","minimum":0},"created_at":{"type":"integer","minimum":0},"updated_at":{"type":"integer","minimum":0},"member_count":{"type":"integer","minimum":0},"drifted":{"type":"boolean"},"include_group_count":{"type":"integer","minimum":0},"exclude_group_count":{"type":"integer","minimum":0},"members":{"type":"array","items":{"type":"object","properties":{"rule_id":{"type":"string"},"name":{"type":"string"},"severity":{"type":"string"},"enforcement_mode":{"type":"string"},"rule_resolved":{"type":"boolean"},"census":{"type":"object","properties":{"compliant":{"type":"integer","minimum":0},"drifted":{"type":"integer","minimum":0},"errored":{"type":"integer","minimum":0},"unknown":{"type":"integer","minimum":0},"uncertain":{"type":"integer","minimum":0},"total":{"type":"integer","minimum":0}},"required":["compliant","drifted","errored","unknown","uncertain","total"]}},"required":["rule_id","name","severity","enforcement_mode","rule_resolved","census"]}},"deployed_snapshot_members":{"type":"array","items":{"type":"string"}},"assignment":{"type":"object","properties":{"include_groups":{"type":"array","items":{"type":"string"}},"exclude_groups":{"type":"array","items":{"type":"string"}}},"required":["include_groups","exclude_groups"]},"census":{"type":"object","properties":{"compliant":{"type":"integer","minimum":0},"drifted":{"type":"integer","minimum":0},"errored":{"type":"integer","minimum":0},"unknown":{"type":"integer","minimum":0},"uncertain":{"type":"integer","minimum":0},"total":{"type":"integer","minimum":0}},"required":["compliant","drifted","errored","unknown","uncertain","total"]},"census_basis":{"type":"string","enum":["raw"]},"audit_persisted":{"type":"boolean","enum":[false]}},"required":["baseline_id","name","description","lifecycle","deployed_by","created_by","updated_by","deployed_at","created_at","updated_at","member_count","drifted","include_group_count","exclude_group_count","members","deployed_snapshot_members","assignment","census","census_basis"]})j"},
+     R"j({"type":"object","properties":{"baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$"},"name":{"type":"string"},"description":{"type":"string"},"lifecycle":{"type":"string","enum":["draft","deployed"]},"deployed_by":{"type":"string"},"created_by":{"type":"string"},"updated_by":{"type":"string"},"deployed_at":{"type":"integer","minimum":0},"created_at":{"type":"integer","minimum":0},"updated_at":{"type":"integer","minimum":0},"member_count":{"type":"integer","minimum":0},"drifted":{"type":"boolean"},"snapshot_state":{"type":"string","enum":["ok","none","unreadable"]},"include_group_count":{"type":"integer","minimum":0},"exclude_group_count":{"type":"integer","minimum":0},"members":{"type":"array","items":{"type":"object","properties":{"rule_id":{"type":"string"},"name":{"type":"string"},"severity":{"type":"string"},"enforcement_mode":{"type":"string"},"rule_resolved":{"type":"boolean"},"census":{"type":"object","properties":{"compliant":{"type":"integer","minimum":0},"drifted":{"type":"integer","minimum":0},"errored":{"type":"integer","minimum":0},"unknown":{"type":"integer","minimum":0},"uncertain":{"type":"integer","minimum":0},"total":{"type":"integer","minimum":0}},"required":["compliant","drifted","errored","unknown","uncertain","total"]}},"required":["rule_id","name","severity","enforcement_mode","rule_resolved","census"]}},"deployed_snapshot_members":{"type":"array","items":{"type":"string"}},"assignment":{"type":"object","properties":{"include_groups":{"type":"array","items":{"type":"string"}},"exclude_groups":{"type":"array","items":{"type":"string"}}},"required":["include_groups","exclude_groups"]},"census":{"type":"object","properties":{"compliant":{"type":"integer","minimum":0},"drifted":{"type":"integer","minimum":0},"errored":{"type":"integer","minimum":0},"unknown":{"type":"integer","minimum":0},"uncertain":{"type":"integer","minimum":0},"total":{"type":"integer","minimum":0}},"required":["compliant","drifted","errored","unknown","uncertain","total"]},"census_basis":{"type":"string","enum":["raw"]},"census_member_set":{"type":"string","enum":["live"]},"audit_persisted":{"type":"boolean","enum":[false]}},"required":["baseline_id","name","description","lifecycle","deployed_by","created_by","updated_by","deployed_at","created_at","updated_at","member_count","drifted","snapshot_state","include_group_count","exclude_group_count","members","deployed_snapshot_members","assignment","census","census_basis","census_member_set"]})j"},
 
     {"list_guardian_events",
      "Query Guaranteed State events (rule violations, remediations, agent sync events; also "
@@ -20956,8 +20940,10 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                // Same posture as REST GET /guaranteed-state/baselines: a service-scoped token is
-                // refused (a Baseline is fleet-wide configuration), then the GLOBAL Read gate.
+                // Defence in depth, same posture as REST GET /guaranteed-state/baselines.
+                // Unreachable while this tool's service-scope class stays `denied`: the generic
+                // default-deny gate refuses a service-scoped token first and its
+                // `mcp.list_guardian_baselines|denied` row is the real denial record.
                 if (deny_fleet_wide_service_scoped(
                         "guaranteed_state.baseline.read", "GuaranteedState",
                         "fleet-wide Guaranteed State Baseline list denied to a service-scoped "
@@ -20982,14 +20968,13 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                JArr arr;
-                for (const auto& b : list->items)
-                    arr.add(baseline_summary_to_jobj(b));
                 mcp_audit("success");
                 res.set_content(
                     success_response(
                         id, tool_result(JObj()
-                                             .raw("baselines", arr.str())
+                                             .raw("baselines", baseline_json_text(
+                                                                   baseline_summaries_json(
+                                                                       list->items)))
                                              .add("total", static_cast<int64_t>(list->total))
                                              .add("truncated", list->truncated)
                                              .str(),
@@ -21012,7 +20997,11 @@ McpServer::HandlerFn McpServer::build_handler(
                                    std::all_of(baseline_id.begin(), baseline_id.end(), [](char c) {
                                        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
                                    });
-                // Same posture as REST GET /guaranteed-state/baselines/{baseline_id}.
+                // Defence in depth, same posture as REST GET
+                // /guaranteed-state/baselines/{baseline_id}. Unreachable while this tool's
+                // service-scope class stays `denied`: the generic default-deny gate refuses a
+                // service-scoped token first and its `mcp.get_guardian_baseline|denied` row is
+                // the real denial record.
                 if (deny_fleet_wide_service_scoped(
                         "guaranteed_state.baseline.read", "GuaranteedState",
                         "Guaranteed State Baseline read denied to a service-scoped token (MCP "
@@ -21053,50 +21042,19 @@ McpServer::HandlerFn McpServer::build_handler(
                     found ? "success" : "not_found", "GuaranteedState", baseline_id,
                     "Guardian Baseline detail via MCP");
                 if (!found) {
-                    res.set_content(error_response(id, kInvalidParams, "baseline not found"),
-                                    "application/json");
+                    res.set_content(
+                        error_response(id, kInvalidParams,
+                                       audit_ok ? "baseline not found"
+                                                : "baseline not found (audit not persisted)"),
+                        "application/json");
                     return;
                 }
-                const BaselineDetail& d = **row;
-                const auto census_to_jobj = [](const BaselineStatusCensus& c) {
-                    return JObj()
-                        .add("compliant", c.compliant)
-                        .add("drifted", c.drifted)
-                        .add("errored", c.errored)
-                        .add("unknown", c.unknown)
-                        .add("uncertain", c.uncertain)
-                        .add("total", c.total());
-                };
-                const auto id_array = [](const std::vector<std::string>& ids) {
-                    JArr a;
-                    for (const auto& gid : ids)
-                        a.add(gid);
-                    return a.str();
-                };
-                JArr members;
-                for (const auto& m : d.members) {
-                    members.add(JObj()
-                                    .add("rule_id", m.rule_id)
-                                    .add("name", m.name)
-                                    .add("severity", m.severity)
-                                    .add("enforcement_mode", m.enforcement_mode)
-                                    .add("rule_resolved", m.rule_resolved)
-                                    .raw("census", census_to_jobj(m.census).str()));
-                }
-                auto payload = baseline_summary_to_jobj(d.summary);
-                payload.raw("members", members.str())
-                    .raw("deployed_snapshot_members", id_array(d.deployed_snapshot_members))
-                    .raw("assignment",
-                         JObj()
-                             .raw("include_groups", id_array(d.assignment.include_groups))
-                             .raw("exclude_groups", id_array(d.assignment.exclude_groups))
-                             .str())
-                    .raw("census", census_to_jobj(d.census).str())
-                    .add("census_basis", std::string(kBaselineCensusBasis));
+                auto payload = baseline_detail_json(**row);
                 if (!audit_ok)
-                    payload.add("audit_persisted", false);
+                    payload["audit_persisted"] = false;
                 res.set_content(
-                    success_response(id, tool_result(payload.str(), kObjectOutputSchema)),
+                    success_response(
+                        id, tool_result(baseline_json_text(payload), kObjectOutputSchema)),
                     "application/json");
                 return;
             }

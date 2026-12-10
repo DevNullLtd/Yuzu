@@ -13361,6 +13361,8 @@ TEST_CASE("REST gs.baselines: the list returns configuration rows with the drift
     CHECK(j["data"][1]["baseline_id"] == drifted);
     CHECK(j["data"][1]["lifecycle"] == "deployed");
     CHECK(j["data"][1]["drifted"] == true);
+    CHECK(j["data"][1]["snapshot_state"] == "ok");
+    CHECK(j["data"][0]["snapshot_state"] == "none");
     CHECK(j["data"][1]["member_count"] == 2);
     CHECK(j["data"][1]["include_group_count"] == 1);
     CHECK(j["data"][1]["exclude_group_count"] == 1);
@@ -13471,6 +13473,7 @@ TEST_CASE("REST gs.baselines/{id}: the detail carries the live members, the enfo
     CHECK(d["drifted"] == true);
     CHECK(d["member_count"] == 2);
     CHECK(d["census_basis"] == "raw");
+    CHECK(d["census_member_set"] == "live");
     CHECK(d["deployed_snapshot_members"] == nlohmann::json::array({"bl-r1"}));
     CHECK(d["assignment"]["include_groups"] == nlohmann::json::array({"g-prod"}));
     CHECK(d["assignment"]["exclude_groups"] == nlohmann::json::array({"g-jump"}));

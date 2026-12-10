@@ -6,27 +6,29 @@
 /// surface — the Postgres-backed `GuaranteedStateStore`'s (+ one
 /// `BaselineStore` read) `GET /api/v1/guaranteed-state/{rules,rules/{id},
 /// status,status/{agent_id},rules/{id}/status,agents/{id}/rules,
-/// device-compliance,events}` resources (and their MCP twins
+/// device-compliance,events,baselines,baselines/{id}}` resources (and their MCP twins
 /// `list_guardian_rules`/`get_guardian_rule`/`get_guardian_status`/
 /// `get_guardian_agent_status`/`get_guardian_rule_status`/
 /// `get_guardian_device_guards`/`get_guardian_device_compliance`/
-/// `list_guardian_events`). Abstract, ZERO store-shaped dependencies — it
+/// `list_guardian_events`/`list_guardian_baselines`/`get_guardian_baseline`).
+/// Abstract, ZERO store-shaped dependencies: it
 /// includes only the pure `guardian_types.hpp` + std headers, so this header
 /// can be included by a future presentation-side client without dragging the
 /// server's `GuaranteedStateStore`/`BaselineStore` (Postgres-backed stores)
 /// along.
 ///
-/// The first eight methods == eight of the nine public REST v1 resources above
+/// The ten methods == ten of the eleven public REST v1 resources above
 /// (plus their MCP twins) — see the DELIBERATELY-NOT-in-this-seam list below
-/// for the ninth (`schemas`) — so a presentation/MCP caller consumes only
+/// for the eleventh (`schemas`), so a presentation/MCP caller consumes only
 /// what the public, versioned core API serves (ADR-0031 B3, INV-31-4 "no
 /// private core API") — a local in-process implementation today
 /// (`LocalGuardianApi`, `guardian_api.cpp`), a core HTTP client after the
 /// WS-B2 cutover. Adding a method here without a corresponding public
 /// REST/MCP resource would reintroduce a private core API and defeat the
 /// point of the seam. The last two (`list_baselines`/`get_baseline_detail`)
-/// are the Baseline reads; their public REST/MCP twins land in the same
-/// series, so until those merge they are consumed only inside the core.
+/// are the Baseline reads, served by the public REST `GET
+/// /api/v1/guaranteed-state/baselines[/{baseline_id}]` and the MCP
+/// `list_guardian_baselines`/`get_guardian_baseline` twins.
 ///
 /// The store-backed factory (`make_local_guardian_api`) lives in the
 /// core-only `guardian_api_local.hpp` — this header names no store type at
