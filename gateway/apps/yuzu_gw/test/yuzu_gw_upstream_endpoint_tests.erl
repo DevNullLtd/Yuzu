@@ -68,11 +68,16 @@ real_channel_test_() ->
      {"a half_open endpoint is probed by one call at a time",
       {timeout, 60, fun half_open_probe_is_single_flight/0}},
      {"the heartbeat flush avoids an endpoint whose breaker is open and takes no probe",
-      {timeout, 60, fun heartbeat_flush_avoids_open_endpoint/0}}].
+      {timeout, 60, fun heartbeat_flush_avoids_open_endpoint/0}},
+     {"a Guardian forward and a heartbeat flush that reach a hung endpoint are attempted once, never retried",
+      {timeout, 90, fun best_effort_calls_are_never_retried/0}},
+     {"the gauges and counters of an endpoint move with its breaker and connection",
+      {timeout, 60, fun metrics_follow_the_endpoint/0}}].
 
 hung_endpoint_opens_only_its_breaker() ->
     with_world(#{}, fun() ->
         set_mode(b, hang),
+        FailuresBefore = prom_counter(yuzu_gw_upstream_endpoint_failures_total, 2),
         %% Round-robin: calls reach the hung endpoint until its breaker opens.
         ok = drive_until(fun() -> state(2) =:= open end, fun reg/0),
         ?assertEqual([closed, open], states()),
@@ -84,6 +89,9 @@ hung_endpoint_opens_only_its_breaker() ->
         Results = [reg() || _ <- lists:seq(1, 12)],
         ?assertEqual(12, length([ok || {ok, _} <- Results])),
         ?assertEqual(Before, calls(b)),
+        %% The failures counter is the threshold exactly (3): each call that timed out
+        %% on the hung endpoint is charged once, and the late ones after it opened none.
+        ?assertEqual(3, prom_counter(yuzu_gw_upstream_endpoint_failures_total, 2) - FailuresBefore),
         %% Its own transition series: the hung endpoint opened once, the healthy
         %% one never did.
         Opened = transitions(<<"open">>),
@@ -119,6 +127,11 @@ dead_plus_hung_goes_not_ready() ->
         %% out: it opens.
         ok = drive_until(fun() -> state(1) =:= open end, fun reg/0),
         ?assertEqual([open, closed], states()),
+        %% The only closed endpoint has no connection: nothing is usable, so the
+        %% gateway is not ready yet, before the dead endpoint's breaker has opened.
+        ?assertEqual([false, false], usable()),
+        {_, Early} = readyz(),
+        ?assertNotEqual(nomatch, binary:match(Early, <<"\"circuit_breaker\":false">>), Early),
         %% The dead endpoint is the only one left to use and has no connection:
         %% each call is refused at once and is charged to it, so it opens too.
         ok = drive_until(fun() -> state(2) =:= open end, fun reg/0),
@@ -168,33 +181,42 @@ failover_only_for_idempotent_calls() ->
         ?assert(calls(b) >= 1),
         Inv = [inv() || _ <- lists:seq(1, 8)],
         ?assertEqual(8, length([ok || {ok, _} <- Inv])),
-        %% The failed attempts were charged to the hung endpoint, none to the other.
-        ?assert(ep_failures(2) >= 2),
+        %% Every failed attempt was charged to the hung endpoint, once, and none to
+        %% the other; each of the 16 calls was answered by the healthy endpoint.
+        ?assertEqual(calls(b), ep_failures(2)),
         ?assertEqual(0, ep_failures(1)),
+        ?assertEqual(16, rpc_calls(a, register) + rpc_calls(a, inventory)),
         %% A live registration is NEVER retried: every call that reached the hung
         %% endpoint is an error, and the healthy endpoint took exactly the calls
         %% that were answered ok.
         CallsA = calls(a),
+        CallsB = calls(b),
         Live = [reg() || _ <- lists:seq(1, 8)],
         Ok = length([ok || {ok, _} <- Live]),
         ?assertEqual(CallsA + Ok, calls(a)),
-        ?assert(Ok < 8)
+        ?assertEqual(8 - Ok, calls(b) - CallsB),
+        ?assertEqual(4, Ok)
     end).
 
 half_open_probe_is_single_flight() ->
-    with_world(#{threshold => 2, reset => 300, max_reset => 300}, fun() ->
+    with_world(#{threshold => 2, reset => 600, max_reset => 600}, fun() ->
         set_mode(b, hang),
         ok = drive_until(fun() -> state(2) =:= open end, fun reg/0),
         ok = wait_until(fun() -> state(2) =:= half_open end),
-        %% Many callers arrive at once while the endpoint is half_open: exactly ONE
-        %% of them is the probe (it takes the endpoint's token); the rest go to the
-        %% closed endpoint and succeed.
+        %% While another endpoint is closed a LIVE registration never probes: it goes
+        %% to the closed endpoint, and the half_open one sees nothing.
+        Before0 = calls(b),
+        Live = concurrently(9, fun reg/0),
+        ?assertEqual(0, calls(b) - Before0),
+        ?assertEqual(9, length([ok || {ok, _} <- Live])),
+        ?assertEqual(half_open, state(2)),
+        %% Many idempotent callers arrive at once: exactly ONE of them is the probe (it
+        %% takes the endpoint's token, and fails over to the closed endpoint when the
+        %% hung one does not answer); the rest go to the closed endpoint.
         Before = calls(b),
-        Test = self(),
-        Pids = [spawn_link(fun() -> Test ! {done, self(), reg()} end) || _ <- lists:seq(1, 9)],
-        Results = [receive {done, P, R} -> R after 30000 -> timeout end || P <- Pids],
+        Results = concurrently(9, fun inv/0),
         ?assertEqual(1, calls(b) - Before),
-        ?assertEqual(8, length([ok || {ok, _} <- Results]))
+        ?assertEqual(9, length([ok || {ok, _} <- Results]))
     end).
 
 heartbeat_flush_avoids_open_endpoint() ->
@@ -221,6 +243,61 @@ heartbeat_flush_avoids_open_endpoint() ->
         end
     end).
 
+%% A Guardian forward and a BatchHeartbeat flush are best effort and are never
+%% retried on another endpoint: each call that reaches the hung endpoint is one
+%% attempt, and the healthy endpoint sees only the calls that landed on it.
+best_effort_calls_are_never_retried() ->
+    with_world(#{threshold => 1000}, fun() ->
+        set_mode(b, hang),
+        [yuzu_gw_upstream:forward_guardian_message(<<"agent-1">>, #{plugin => <<"__guard__">>})
+         || _ <- lists:seq(1, 6)],
+        ok = wait_until(fun() -> calls(a) + calls(b) =:= 6 end),
+        %% 6 forwards, 6 attempts, split by the round-robin: none was repeated.
+        ?assertEqual(3, rpc_calls(a, guardian)),
+        ?assertEqual(3, rpc_calls(b, guardian)),
+        %% Hold the window for a retry that would have shown up as a seventh call.
+        receive after 800 -> ok end,
+        ?assertEqual(6, rpc_calls(a, guardian) + rpc_calls(b, guardian)),
+        {ok, Buffer} = yuzu_gw_heartbeat_buffer:start_link(),
+        unlink(Buffer),
+        try
+            Results = [begin
+                           yuzu_gw_heartbeat_buffer:queue_heartbeat(
+                             #{session_id => <<"hb-", (integer_to_binary(I))/binary>>}),
+                           yuzu_gw_heartbeat_buffer:flush_sync()
+                       end || I <- lists:seq(1, 4)],
+            %% Both breakers are closed (nothing opened a threshold of 1000), so the flush
+            %% round-robins: each flush is one attempt, the ones on the hung endpoint fail.
+            ?assertEqual(4, rpc_calls(a, heartbeat) + rpc_calls(b, heartbeat)),
+            ?assertEqual(2, length([ok || ok <- Results])),
+            ?assertEqual(2, length([x || {error, _} <- Results]))
+        after
+            catch gen_server:stop(Buffer, normal, 2000)
+        end
+    end).
+
+%% The metrics follow the breaker: the endpoint's state gauge, its connection gauge
+%% (sampled by the gauge process, here by hand), the usable gauge and the failures
+%% counter, as the Prometheus registry holds them.
+metrics_follow_the_endpoint() ->
+    with_world(#{listeners => [a]}, fun() ->
+        La = endpoint_label(1),
+        Lb = endpoint_label(2),
+        ok = yuzu_gw_gauge:sample_upstream_endpoints(),
+        ?assertEqual({1, 0}, {prom_gauge(yuzu_gw_upstream_endpoint_connection_up, La),
+                              prom_gauge(yuzu_gw_upstream_endpoint_connection_up, Lb)}),
+        ?assertEqual(1, prom_gauge(yuzu_gw_upstream_usable_endpoints)),
+        ?assertEqual({0, 0}, {prom_gauge(yuzu_gw_upstream_endpoint_state, La),
+                              prom_gauge(yuzu_gw_upstream_endpoint_state, Lb)}),
+        set_mode(a, hang),
+        ok = drive_until(fun() -> state(1) =:= open end, fun reg/0),
+        ?assertEqual(1, prom_gauge(yuzu_gw_upstream_endpoint_state, La)),
+        ?assertEqual(3, prom_counter(yuzu_gw_upstream_endpoint_failures_total, 1)),
+        ok = yuzu_gw_gauge:sample_upstream_endpoints(),
+        %% The one endpoint with a connection is open: nothing usable.
+        ?assertEqual(0, prom_gauge(yuzu_gw_upstream_usable_endpoints))
+    end).
+
 %%%===================================================================
 %%% Without a channel: the client is mocked, the breakers are not
 %%%===================================================================
@@ -238,6 +315,18 @@ mocked_test_() ->
       {"the transition counter and the endpoint gauges are pre-seeded per endpoint and state",
        fun metrics_are_seeded_per_endpoint/0},
       {"a channel with more endpoints than the cap is refused", fun endpoint_count_is_capped/0},
+      {"a result with a stale generation, or for an open endpoint, changes nothing",
+       fun fence_drops_stale_and_open_results/0},
+      {"a failover retries once, only on another endpoint, inside its deadline; a call with none never does",
+       fun failover_is_once_and_bounded/0},
+      {"at one endpoint every call passes while half_open, as ever",
+       {timeout, 30, fun one_endpoint_half_open_passes_every_call/0}},
+      {"the gauge process reports nothing usable when the upstream is not running",
+       fun gauges_report_zero_without_the_upstream/0},
+      {"the pre-seeded endpoint labels are the labels the process uses",
+       fun seeded_labels_are_the_runtime_labels/0},
+      {"no code path hands a notification worker a failover or a probe it does not run",
+       fun never_retry_set_is_lexical/0},
       {"code_change gives a state from before the endpoint breakers its one breaker",
        fun code_change_appends_the_endpoint_breakers/0},
       {"a gateway with one endpoint behaves as the old breaker through a random sequence",
@@ -399,6 +488,174 @@ code_change_appends_the_endpoint_breakers() ->
                  {Failures, Gen, Cur}),
     ?assertEqual([open], [S || #{state := S} <- yuzu_gw_upstream:endpoint_states()]).
 
+%% The central guard. Crafted results are cast to the upstream with chosen endpoint
+%% and generation snapshots (what a caller would send), and the endpoint record is
+%% read back: a failure that carries a STALE generation, one that arrives for an
+%% endpoint that is OPEN, and one that arrives for the generation before a half_open
+%% cycle, are all dropped; a fresh one is counted.
+fence_drops_stale_and_open_results() ->
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    Fail = {error, timeout},
+    Info = fun(Snap2) -> #{ep => 2, targets => [2], snap => #{1 => 0, 2 => Snap2},
+                           probe => undefined, token => 0} end,
+    Cast = fun(Result, Snap2) ->
+               gen_server:cast(yuzu_gw_upstream, {rpc_result, 0, Result, Info(Snap2)}),
+               _ = yuzu_gw_upstream:circuit_state()
+           end,
+    %% A STALE generation (7, the endpoint is at 0): dropped, however many.
+    [Cast(Fail, 7) || _ <- lists:seq(1, 6)],
+    ?assertMatch({closed, 0, 0}, ep_view(2)),
+    %% The current generation counts: two failures, below the threshold of 3.
+    [Cast(Fail, 0) || _ <- [1, 2]],
+    ?assertMatch({closed, 2, 0}, ep_view(2)),
+    Cast(Fail, 0),
+    ?assertMatch({open, _, 0}, ep_view(2)),
+    %% Late results of an OPEN endpoint, any generation: nothing moves, not the
+    %% failures, the backoff or the generation, and the process lives.
+    Held = ep_rec(2),
+    [Cast(Fail, 0) || _ <- lists:seq(1, 8)],
+    [Cast({ok, #{}}, 0) || _ <- lists:seq(1, 8)],
+    ?assertEqual(Held, ep_rec(2)),
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+    %% Half-open cycle: generation 1. A failure read before it (generation 0) is
+    %% dropped; one read after it is a failed probe and reopens the endpoint.
+    whereis(yuzu_gw_upstream) ! {circuit_half_open, 2},
+    _ = yuzu_gw_upstream:circuit_state(),
+    ?assertMatch({half_open, _, 1}, ep_view(2)),
+    Cast(Fail, 0),
+    ?assertMatch({half_open, _, 1}, ep_view(2)),
+    Cast(Fail, 1),
+    ?assertMatch({open, _, 1}, ep_view(2)),
+    %% Endpoint 1 never moved.
+    ?assertMatch({closed, 0, 0}, ep_view(1)).
+
+%% do_rpc/6 against a client mock that fails endpoint 2 and answers endpoint 1: a
+%% call with `failover' is made twice (the failed attempt on 2, the retry on 1), a
+%% call without it once, a call whose deadline leaves too little once, and a retry
+%% never goes to an endpoint that is not closed.
+failover_is_once_and_bounded() ->
+    Counter = counters:new(1, []),
+    ok = meck:expect(yuzu_grpc_client, unary,
+                     fun(_, _, _, _, Opts) ->
+                         counters:add(Counter, 1, 1),
+                         case first_not_avoided(Opts) of
+                             2 -> {endpoint, 2, {error, timeout}};
+                             _ -> {endpoint, 1, {ok, #{}, #{}}}
+                         end
+                     end),
+    ok = yuzu_gw_test_upstream:set_breaker_env(1000),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    Call = fun(Mode) ->
+               %% Force the first attempt to endpoint 2: avoid endpoint 1 by making the
+               %% round-robin start there.
+               ok = counters:put(Counter, 1, 0),
+               persistent_term:put({?MODULE, rr}, counters:new(1, [])),
+               yuzu_gw_upstream:do_rpc('ProxyInventory', #{}, inventory, #{}, 1000, Mode)
+           end,
+    Now = fun() -> erlang:monotonic_time(millisecond) end,
+    %% Failover: two attempts, the second one's answer is the call's.
+    {R1, I1} = Call(#{probe => true, failover => {until, Now() + 10000}}),
+    ?assertMatch({ok, _}, R1),
+    ?assertEqual(2, counters:get(Counter, 1)),
+    ?assertMatch(#{ep := 1}, I1),
+    %% No failover: one attempt, the error stands.
+    {R2, I2} = Call(#{probe => false, failover => none}),
+    ?assertEqual(1, counters:get(Counter, 1)),
+    ?assertMatch({error, _}, R2),
+    ?assertMatch(#{ep := 2}, I2),
+    %% A deadline with less than the minimum useful time left: one attempt.
+    {R3, _} = Call(#{probe => true, failover => {until, Now() + 50}}),
+    ?assertEqual(1, counters:get(Counter, 1)),
+    ?assertMatch({error, _}, R3),
+    %% do_rpc/6 hands only a failover's FAILED FIRST attempt to the breaker (the last
+    %% attempt's result is the caller's to report): endpoint 2 was charged once, for the
+    %% first call, before its retry was made, and nothing else.
+    _ = yuzu_gw_upstream:circuit_state(),
+    ?assertMatch({closed, 1, 0}, ep_view(2)),
+    ?assertMatch({closed, 0, 0}, ep_view(1)).
+
+%% N=1, half_open: every call passes to the client, none waits for another's
+%% verdict (the single-flight probe exists only with several endpoints).
+one_endpoint_half_open_passes_every_call() ->
+    application:set_env(yuzu_gw, upstream_client,
+                        #{channels => [{default_channel, [{http, "s1.example", 50051, []}],
+                                        #{pool_size => 1}}]}),
+    ok = meck:expect(yuzu_grpc_client, unary, fun(_, _, _, _, _) -> {error, econnrefused} end),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    [{error, _} = reg() || _ <- [1, 2, 3]],
+    whereis(yuzu_gw_upstream) ! circuit_half_open,
+    _ = yuzu_gw_upstream:circuit_state(),
+    ?assertEqual(half_open, yuzu_gw_upstream:circuit_state()),
+    Test = self(),
+    ok = meck:expect(yuzu_grpc_client, unary,
+                     fun(_, _, _, _, _) -> Test ! {in, self()}, receive go -> {ok, #{}, #{}} end end),
+    Pids = [spawn_link(fun() -> Test ! {done, self(), reg()} end) || _ <- lists:seq(1, 5)],
+    Callers = [receive {in, P} -> P after 5000 -> erlang:error(a_call_did_not_pass) end
+               || _ <- Pids],
+    [P ! go || P <- Callers],
+    [receive {done, P, {ok, _}} -> ok after 5000 -> erlang:error(no_answer) end || P <- Pids],
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()).
+
+%% With the upstream process not running nothing is usable: the sampler says so
+%% (the usable gauge must not keep its last value while /readyz answers 503) and
+%% zeroes every endpoint's connection gauge.
+gauges_report_zero_without_the_upstream() ->
+    yuzu_gw_test_upstream:stop_upstream(),
+    Handler = {?MODULE, erlang:unique_integer([positive])},
+    Test = self(),
+    ok = telemetry:attach_many(Handler,
+                               [[yuzu, gw, upstream, usable_endpoints],
+                                [yuzu, gw, upstream, endpoint_connection]],
+                               fun(E, M, Meta, _) -> Test ! {gauge, E, M, Meta} end, none),
+    try
+        ok = yuzu_gw_gauge:sample_upstream_endpoints(),
+        ?assertMatch({[yuzu, gw, upstream, usable_endpoints], #{count := 0}},
+                     receive {gauge, E1, M1, _} when E1 =:= [yuzu, gw, upstream, usable_endpoints] ->
+                                 {E1, M1}
+                     after 2000 -> none end),
+        [?assertEqual(#{up => 0},
+                      receive {gauge, [yuzu, gw, upstream, endpoint_connection], M2, #{endpoint := L}}
+                                when L =:= Label -> M2
+                      after 2000 -> none end)
+         || Label <- [<<"s1.example:50051">>, <<"s2.example:50051">>]]
+    after
+        telemetry:detach(Handler)
+    end.
+
+%% The seed (yuzu_gw_telemetry:setup/0) and the runtime read the endpoint labels
+%% through the one function, from the one application env that is loaded before the
+%% application starts: the seeded series are exactly the series the process moves.
+seeded_labels_are_the_runtime_labels() ->
+    {ok, _} = application:ensure_all_started(prometheus),
+    {ok, _} = application:ensure_all_started(telemetry),
+    catch telemetry:detach(yuzu_gw_prometheus),
+    ok = meck:expect(yuzu_grpc_client, unary, fun(_, _, _, _, _) -> {ok, #{}, #{}} end),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    Runtime = [L || #{endpoint := L} <- yuzu_gw_upstream:endpoint_states()],
+    ?assertEqual(Runtime, yuzu_gw_upstream:endpoint_labels()),
+    ?assertEqual([<<"s1.example:50051">>, <<"s2.example:50051">>], Runtime),
+    ok = yuzu_gw_telemetry:setup(),
+    try
+        %% Every runtime label has its seeded series (a missing one would be badarg).
+        [?assertEqual(0, prometheus_gauge:value(yuzu_gw_upstream_endpoint_state, [L]))
+         || L <- Runtime]
+    after
+        catch telemetry:detach(yuzu_gw_prometheus)
+    end.
+
+%% The call sites that must never retry or probe say so in the source: a
+%% notification worker and a Guardian forward run with `failover => none' and
+%% `probe => false'; the half_open notification probe has a plan of its own.
+never_retry_set_is_lexical() ->
+    Src = filename:join([code:lib_dir(yuzu_gw), "src", "yuzu_gw_upstream.erl"]),
+    {ok, Bin} = file:read_file(Src),
+    Text = binary_to_list(Bin),
+    Count = fun(Pattern) -> length(string:split(Text, Pattern, all)) - 1 end,
+    ?assertEqual(2, Count("#{probe => false, failover => none")),
+    ?assertEqual(1, Count("#{plan => Plan, failover => none}")),
+    ?assertEqual(0, Count("'NotifyStreamStatus', Notification, notify_stream, #{}, Timeout,\n"
+                          "                           #{probe => true")).
+
 endpoint_count_is_capped() ->
     Max = yuzu_grpc_client_config:max_endpoints(),
     Ok = [{http, "h", 1000 + I, []} || I <- lists:seq(1, Max)],
@@ -499,6 +756,7 @@ with_world(Opts, Fun) ->
     {ok, _} = application:ensure_all_started(gun),
     {ok, _} = application:ensure_all_started(cowboy),
     {ok, _} = application:ensure_all_started(telemetry),
+    {ok, _} = application:ensure_all_started(prometheus),
     catch ets:delete(?STUB),
     ?STUB = ets:new(?STUB, [named_table, public, set]),
     Ports = #{a => yuzu_gw_test_listener:probe_free_port(),
@@ -510,11 +768,14 @@ with_world(Opts, Fun) ->
                                         [{http, "127.0.0.1", maps:get(a, Ports), []},
                                          {http, "127.0.0.1", maps:get(b, Ports), []}],
                                         #{pool_size => 1}}]}),
+    %% The metrics are seeded for the endpoints just configured.
+    catch telemetry:detach(yuzu_gw_prometheus),
+    ok = yuzu_gw_telemetry:setup(),
     application:set_env(yuzu_gw, circuit_breaker_failure_threshold, maps:get(threshold, Opts, 3)),
     application:set_env(yuzu_gw, circuit_breaker_reset_timeout_ms, maps:get(reset, Opts, 600000)),
     application:set_env(yuzu_gw, circuit_breaker_max_reset_timeout_ms,
                         maps:get(max_reset, Opts, 600000)),
-    application:set_env(yuzu_gw, upstream_rpc_timeout_ms, 300),
+    application:set_env(yuzu_gw, upstream_rpc_timeout_ms, 400),
     application:set_env(yuzu_gw, heartbeat_batch_interval_ms, 600000),
     application:set_env(yuzu_gw, health_port, 0),
     application:unset_env(yuzu_gw, grpc_listeners),
@@ -535,6 +796,7 @@ with_world(Opts, Fun) ->
         Fun()
     after
         telemetry:detach(Handler),
+        catch telemetry:detach(yuzu_gw_prometheus),
         stop_named(yuzu_gw_health),
         stop_named(yuzu_gw_heartbeat_buffer),
         yuzu_gw_test_upstream:stop_upstream(),
@@ -627,12 +889,18 @@ drain_telemetry(Acc) ->
         {telemetry, [yuzu, gw, upstream, endpoint_failure], #{endpoint := L}} ->
             put_event({endpoint_failure, <<>>, L}),
             drain_telemetry(Acc)
-    after 50 ->
+    after 250 ->
         Acc
     end.
 
 get_events() -> lists:reverse(case get(events) of undefined -> []; L -> L end).
 put_event(E) -> put(events, [E | case get(events) of undefined -> []; L -> L end]).
+
+%% N callers at once; their results.
+concurrently(N, Fun) ->
+    Test = self(),
+    Pids = [spawn_link(fun() -> Test ! {done, self(), Fun()} end) || _ <- lists:seq(1, N)],
+    [receive {done, P, R} -> R after 30000 -> timeout end || P <- Pids].
 
 %% Call Fun until Done() holds, at most 60 times.
 drive_until(Done, Fun) ->
@@ -655,6 +923,24 @@ wait_until(Fun, N) ->
         true -> ok;
         _    -> receive after 25 -> ok end, wait_until(Fun, N - 1)
     end.
+
+%% {State, Failures, Generation} and the record of endpoint E, read from the state.
+ep_rec(E) ->
+    maps:get(E, up_get(eps)).
+
+ep_view(E) ->
+    {ep, _Label, State, Failures, Gen, _Cur, _Timer} = ep_rec(E),
+    {State, Failures, Gen}.
+
+prom_counter(Name, E) ->
+    prom_counter(Name, E, ok).
+prom_counter(Name, E, ok) when is_integer(E) ->
+    prometheus_counter:value(Name, [endpoint_label(E)]).
+
+prom_gauge(Name) ->
+    prometheus_gauge:value(Name, []).
+prom_gauge(Name, Label) ->
+    prometheus_gauge:value(Name, [Label]).
 
 up_slots() ->
     ets:select(default_channel, [{{{slot, '_'}, '$1', up}, [], ['$1']}]).
