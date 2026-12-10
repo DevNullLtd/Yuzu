@@ -1215,7 +1215,7 @@ acceptance records; WP15/S9).** What exists, for a questionnaire or an auditor's
   Not kept: anything from an attempt whose runner was killed (SIGKILL, a lost runner) before the
   upload, or whose report upload and its one retry both failed, which leaves no record at all; and a refusal never followed by a release, which exists only
   as the 90-day artifact, shorter than a Type II window: export it if the period needs it. A
-  residual, open pending an owner decision: an artifact listing that lags a finalized upload can
+  residual, tracked in #10086: an artifact listing that lags a finalized upload can
   make the bundle's attach job read an older attempt, so the release record can name an earlier
   attempt than the one the bundle's `:X.Y.Z` names, and the published image's gate evidence is then
   only in the 90-day artifact (`docs/ci-architecture.md`, "Release image vulnerability gate");

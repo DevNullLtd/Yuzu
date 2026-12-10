@@ -1762,7 +1762,7 @@ files are attached first and then the job fails):
   highest one the job downloaded; a partial listing that leaves it out (artifact listing can lag a
   finalized upload) makes the job read an older attempt, so it can then pass while `:X.Y.Z` names
   the green attempt's digest, or refuse with this message for a green attempt that did tag (a
-  residual, not yet closed).
+  residual, not yet closed: #10086).
 
 Do not attach the report by hand: a hand upload has no signed checksum list. If the bundle job never
 uploaded a report there is nothing to attach; its job log is the record. The report globs
@@ -1826,10 +1826,12 @@ are still open. The fifth rule (#9727, `tests/test_image_publish.py`, `TagStepCa
 that an accidental edit cannot let a gated job report success while its tag move was skipped or
 its failure excused. It is a lexical check of the workflow text:
 
+- exactly one step of the job runs `image-publish.sh tag` (the Tag step);
 - the Tag step carries only `name`, `id`, `env`, `run` and `timeout-minutes` (so no `if:`,
   `continue-on-error`, `shell:` or `working-directory:`);
 - its run ends with an unindented `exec scripts/ci/image-publish.sh tag ...` line, has no control
-  flow before that line, and has no `||`, `set +e`, `set +o` or `trap`;
+  flow before that line, and has no `||`, `set +o`, `trap` or `set +` with a flag set containing
+  `e` (`set +e`, `set +xe`);
 - the job carries no job-level `if:`, `continue-on-error` or `defaults:`, and the workflow sets no
   `defaults:`;
 - no `env` of the Tag step, the job or the workflow sets `BASH_ENV` or `ENV` (a file bash sources
@@ -1841,8 +1843,8 @@ continuation, a function or alias shadowing `exec`, or a `BASH_ENV` an earlier s
 
 At run time the release job's artifact check refuses an image before the release whose journals
 have no `tagged` attempt, and `attach-bundle-gate-report` refuses a green bundle job whose latest
-downloaded attempt did not end `tagged` (a download that misses the green attempt is a residual:
-the attach bullet on it above). The six images before the release have only the first of these: a
+downloaded attempt did not end `tagged` (a download that misses the green attempt is a residual,
+#10086: the attach bullet on it above). The six images before the release have only the first of these: a
 green re-run of one of them whose Tag step did not run, above an earlier attempt that did tag,
 passes the release check, which then names the earlier attempt (whose digest the tags still name).
 

@@ -364,7 +364,8 @@ docker buildx imagetools inspect "ghcr.io/${OWNER}/yuzu-agent-bundle-chisel:${TA
 
 Every list must print `Verified OK` and every file `OK`. The highest attempt whose journal's last
 line is `publish: tagged ...` is the published bundle image: the digest on that line must equal
-what the last command prints (if they differ, do not deploy the bundle, and ask the project), and
+what the last command prints (if they differ, do not deploy the bundle, and ask the project: a
+known gap, #10086, can leave the record naming an earlier attempt than the tag does), and
 that attempt's `gate:` line must be `gate: pass` (a grype
 `gate: pass` beside a `DEGRADED:` line is a degraded pass: see "A degraded pass" above). If an attempt
 above it ends `publish: tagging`, the tag may name either digest: do not deploy the bundle until a
