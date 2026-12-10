@@ -364,14 +364,22 @@ docker buildx imagetools inspect "ghcr.io/${OWNER}/yuzu-agent-bundle-chisel:${TA
 
 Every list must print `Verified OK` and every file `OK`. The highest attempt whose journal's last
 line is `publish: tagged ...` is the published bundle image: the digest on that line must equal
-what the last command prints, and that attempt's `gate:` line must be `gate: pass` (a grype
-`gate: pass` beside a `DEGRADED:` line is a degraded pass: see "A degraded pass" above). If an attempt
-above it ends `publish: tagging`, the tag may name either digest: do not deploy the bundle until a
-later attempt ends `tagged`. When no attempt ends `publish: tagged`, the record cannot say what the
-tag names: an attempt ending `tagging` may have moved it, and so may an attempt whose record was
-never uploaded. Deploy the bundle only if the digest the last command prints is on some attempt's
-`tagging` or `tagged` line (that digest was checked and signed before any tag moved) and passes
-`cosign verify` for the release's tag; otherwise do not deploy it, and ask the project. A re-run
+what the last command prints (if they differ, do not deploy the bundle, and ask the project), and
+that attempt's `gate:` line must be `gate: pass` (a grype `gate: pass` beside a `DEGRADED:` line is
+a degraded pass: see "A degraded pass" above). A known gap, tracked as issue #10086, can leave the
+record naming an earlier attempt than the tag does. If an attempt above it ends
+`publish: tagging`, the tag may name either digest: do not deploy the bundle until a later attempt
+ends `tagged`. When no attempt ends `publish: tagged`, the record cannot say what the tag names: an
+attempt ending `tagging` may have moved it, and so may an attempt whose record was never uploaded.
+Deploy the bundle only if the digest the last command prints is on some attempt's `tagging` or
+`tagged` line (that digest was checked and signed before any tag moved) and passes `cosign verify`
+for the release's tag; otherwise do not deploy it, and ask the project. In every one of these
+cases, a bundle digest that the release notes or announcement name may also be deployed, provided
+it equals what the last command prints and passes `cosign verify` for the release's tag: when the
+record cannot settle it, the project resolves the tag and announces the digest. A release that
+ships without a verified bundle image says so in its release notes or announcement (the release
+skill's row for a bundle record that cannot be reconciled by a re-run requires it), and the
+project intends to deliver the bundle in the next patch release. A re-run
 adds new report assets and never replaces a completed one (an upload that was interrupted, which
 GitHub never served, is replaced). The reports are a point-in-time record:
 a vulnerability disclosed after the release is not in them.

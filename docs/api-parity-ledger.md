@@ -220,6 +220,8 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 
 **File search job routes with their MCP twins owed (exception).** `POST /api/v1/file-search/jobs` (start a fleet file search job, or ask for the approval it needs), `GET /api/v1/file-search/jobs/{id}` (its state and device counts) and `POST /api/v1/file-search/jobs/{id}/cancel` are REST v1 capabilities whose MCP tools are owed. `scripts/ci/api-parity/executions.json` keys one `exception:#8532 revisit:2027-01-31` row on each route (the v1-keyed shape described above), pinned in `STRICT_EXCEPTION_PINS`; the strict shape needs an issue number and no issue tracks these tools yet, so `#8532` (an MCP approval-surface issue) is named only to satisfy it, and the rows, pins and this paragraph take the tracker's number once it is filed, and the exception is recorded in the 2026-12-08 entry of `docs/adr/1005-headless-platform-use-case-engines.md`. The three rows count untwinned, which is why the baseline above rose from 196 to 199: a reviewed decision, not a missing twin. A tool calls the same `FileSearchJobRunner` entry points as the routes, so the gate, the approval flow and the audit rows are specified once, and it refuses an engine principal before it starts a job.
 
+**File search job results route with its MCP twin owed (exception).** `GET /api/v1/file-search/jobs/{id}/results` (one page of a job's stored match rows with the verdict of each device) is a REST v1 capability whose MCP tool is owed and tracked by `#10065`. `scripts/ci/api-parity/executions.json` keys one `exception:#10065 revisit:2027-01-31` row on the route, pinned in `STRICT_EXCEPTION_PINS`, and the exception is recorded in the 2026-12-10 entry of `docs/adr/1005-headless-platform-use-case-engines.md`. The row counts untwinned, so the baseline above rose from 197 to 198: a reviewed decision, not a missing twin. A tool calls `FileSearchJobRunner::results`, so the global `Forensics:Read` check and the audit rows are specified once, and it refuses an engine principal.
+
 ## Summary
 
 <!-- BEGIN GENERATED: check-api-parity.py - do not hand-edit; regenerate with `python3 scripts/ci/check-api-parity.py --render-doc` and splice between these markers -->
@@ -229,14 +231,14 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | devices | 24 | 15 | 9 |
 | inventory | 6 | 5 | 1 |
 | dex | 32 | 25 | 7 |
-| guardian | 18 | 10 | 8 |
+| guardian | 18 | 12 | 6 |
 | echo | 12 | 3 | 9 |
 | auto-preflight | 4 | 1 | 3 |
 | auto-deploy | 6 | 3 | 3 |
 | auto-verify | 3 | 1 | 2 |
 | network | 3 | 2 | 1 |
 | viz | 2 | 2 | 0 |
-| executions | 9 | 0 | 9 |
+| executions | 10 | 0 | 10 |
 | scope-result-sets | 1 | 0 | 1 |
 | instructions | 27 | 22 | 5 |
 | compliance-policy | 23 | 5 | 18 |
@@ -250,11 +252,11 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | enrollment | 21 | 4 | 17 |
 | crypto | 5 | 5 | 0 |
 | other | 82 | 34 | 48 |
-| **Total** | **358** | **161** | **197** |
+| **Total** | **359** | **163** | **196** |
 
-Registered `/api/vN/*` routes: 316. OpenAPI `paths` entries: 315. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 255.
+Registered `/api/vN/*` routes: 319. OpenAPI `paths` entries: 318. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 257.
 
-Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 197. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 66.
+Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 196. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 66.
 
 <!-- END GENERATED -->
 

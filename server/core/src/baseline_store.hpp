@@ -78,9 +78,15 @@
 ///    `get_members()` caller is render-only / deny-or-benign (dashboard
 ///    fragments, the "drifted from deployed" diff) and keeps the plain
 ///    empty-on-degrade container (ADR-0038 "deferred widening" class).
-///  - Every other read (`list_baselines`/`get_assignment`/`baselines_containing_rule`/
-///    counts) stays plain container/size_t, empty-on-degrade — dashboard
-///    display only, never an enforce/target decision.
+///  - **`list_baselines_checked()` / `get_assignment_checked()` /
+///    `member_count_checked()`** are degrade-distinguishable twins of the plain
+///    reads for the public baseline list/detail reads (REST/MCP), where a
+///    degrade must surface as a 503 and never as "no baselines" / "no groups" /
+///    "0 members". The plain methods delegate to them and keep their
+///    empty-on-degrade contract for the dashboard.
+///  - Every other read (`baselines_containing_rule`/`baseline_count`) stays
+///    plain container/size_t, empty-on-degrade (dashboard display only),
+///    never an enforce/target decision.
 
 #include <cstddef>
 #include <cstdint>
@@ -170,6 +176,11 @@ public:
     std::optional<Baseline> get_baseline_by_name(const std::string& name,
                                                  bool* store_ok = nullptr) const;
     std::vector<Baseline> list_baselines() const;
+    /// Degrade-distinguishable twin of list_baselines(): `std::unexpected` on a store-not-open /
+    /// lease-timeout / query-error degrade, never an empty vector that reads as "no baselines".
+    /// Backs the public baseline list read (REST/MCP/dashboard), where a degrade must be a 503.
+    /// list_baselines() delegates here and keeps its empty-on-degrade contract.
+    std::expected<std::vector<Baseline>, std::string> list_baselines_checked() const;
     // Updates the mutable scalar fields (name, description, lifecycle,
     // deployed_snapshot, deployed_by/at, updated_by) of an existing Baseline.
     // Members + assignment are managed by their own methods. Unknown id is a
@@ -239,6 +250,11 @@ public:
                    const std::vector<BaselineGroupAssignment>& groups);
     // The Baseline's assignment, sorted (include before exclude, then group_id).
     std::vector<BaselineGroupAssignment> get_assignment(const std::string& baseline_id) const;
+    /// Degrade-distinguishable twin of get_assignment(): `std::unexpected` on a degrade, never an
+    /// empty assignment that reads as "no groups assigned". get_assignment() delegates here and
+    /// keeps its empty-on-degrade contract.
+    std::expected<std::vector<BaselineGroupAssignment>, std::string>
+    get_assignment_checked(const std::string& baseline_id) const;
     // Cross-store cleanup hook for management-group deletion (different schema).
     // Returns the number of assignment rows removed.
     std::size_t remove_group_everywhere(const std::string& group_id);
@@ -282,6 +298,9 @@ public:
     /// would otherwise report "no Baseline is deployed").
     std::expected<std::size_t, std::string> deployed_baseline_count_checked() const;
     std::size_t member_count(const std::string& baseline_id) const;
+    /// Degrade-distinguishable twin of member_count(): `std::unexpected` on a degrade, never 0.
+    /// member_count() delegates here and keeps its zero-on-degrade contract.
+    std::expected<std::size_t, std::string> member_count_checked(const std::string& baseline_id) const;
 
 private:
     pg::PgPool& pool_;

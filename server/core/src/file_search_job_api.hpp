@@ -17,7 +17,9 @@
 #include "file_search_job_rules.hpp"
 #include "file_search_job_runner.hpp"
 #include "file_search_job_store.hpp"
+#include "list_keyset.hpp"
 #include "mcp_input_bounds.hpp"
+#include "model_param_helpers.hpp"
 
 #include <yuzu/log_token.hpp>
 #include <yuzu/server/auth.hpp>
@@ -29,6 +31,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -175,6 +179,110 @@ inline constexpr Refusal kUnknownRefusal{"internal_error", 500, false, false, ""
         if (r.token == token)
             return r;
     return kUnknownRefusal;
+}
+
+// ---- the results route's query and body ----
+
+/// The query parameters of the results route; any other name is refused.
+inline constexpr std::string_view kResultsLimitParam = "limit";
+inline constexpr std::string_view kResultsCursorParam = "cursor";
+
+/// The cursor token `fr1:<key>:<base64url(agent id)>`: the last entry served and where it resumes.
+/// `key` is that entry's match row seq plus one (0 for a device that has no match row), so it is in
+/// [0, kMaxMatchRows]; the agent id is 1 to `auth::kMaxAgentIdLength` bytes of valid UTF-8 with no
+/// NUL, since it is bound as a query parameter and the database refuses any other text. A token is
+/// refused unless it is exactly what `encode_results_cursor` writes.
+inline constexpr std::string_view kResultsCursorPrefix = "fr1:";
+static_assert(FileSearchJobStore::kMaxMatchRows == 50,
+              "the cursor key is a seq plus one: the range below spells kMaxMatchRows");
+static_assert(auth::kMaxAgentIdLength == 256, "a cursor token carries an id of at most 256 bytes");
+
+[[nodiscard]] inline std::string encode_results_cursor(const FileSearchJobStore::ResultsCursor& c) {
+    return std::string(kResultsCursorPrefix) + std::to_string(c.after_seq + 1) + ':' +
+           keyset::b64url_encode(c.agent_id);
+}
+
+/// nullopt for anything but a token `encode_results_cursor` wrote; the length is checked before
+/// the token is decoded.
+[[nodiscard]] inline std::optional<FileSearchJobStore::ResultsCursor>
+decode_results_cursor(std::string_view token) {
+    if (token.size() > keyset::kCursorMaxBytes || !token.starts_with(kResultsCursorPrefix))
+        return std::nullopt;
+    const std::string_view rest = token.substr(kResultsCursorPrefix.size());
+    const auto colon = rest.find(':');
+    if (colon == std::string_view::npos)
+        return std::nullopt;
+    const auto key =
+        keyset::parse_int(rest.substr(0, colon), 0, FileSearchJobStore::kMaxMatchRows);
+    auto id = keyset::b64url_decode(rest.substr(colon + 1));
+    if (!key || !id || id->empty() || id->size() > auth::kMaxAgentIdLength ||
+        !model_detail::valid_text(*id))
+        return std::nullopt;
+    FileSearchJobStore::ResultsCursor c{std::move(*id), static_cast<int>(*key) - 1};
+    if (encode_results_cursor(c) != token)
+        return std::nullopt;
+    return c;
+}
+
+/// The query of a results request, or the refusal message (a 400, `invalid_request`). `limit` is
+/// 1 to `kResultsMaxRows` and is refused, not clamped; `cursor` must be a token of this route; a
+/// repeated or unknown parameter is refused. The one echoed text, an unknown name, is cut to
+/// `kMaxEchoedKeyBytes` and then neutralised.
+[[nodiscard]] inline std::expected<ResultsRequest, std::string>
+parse_results_query(const model_detail::Params& params) {
+    const auto refuse = [](std::string message) { return std::unexpected(std::move(message)); };
+    for (const auto& [name, value] : params) {
+        if (name != kResultsLimitParam && name != kResultsCursorParam)
+            return refuse("unknown query parameter " +
+                          ::yuzu::log_token(std::string_view(name).substr(0, kMaxEchoedKeyBytes)));
+    }
+    std::optional<std::string> repeated;
+    const std::string* limit = model_detail::find_param(params, std::string(kResultsLimitParam), repeated);
+    const std::string* cursor = model_detail::find_param(params, std::string(kResultsCursorParam), repeated);
+    if (repeated)
+        return refuse("a query parameter is repeated");
+    ResultsRequest out;
+    if (limit != nullptr) {
+        const auto n = keyset::parse_int(*limit, 1, fsj::kResultsMaxRows);
+        if (!n)
+            return refuse("limit must be a whole number from 1 to " +
+                          std::to_string(fsj::kResultsMaxRows));
+        out.limit = static_cast<int>(*n);
+    }
+    if (cursor != nullptr) {
+        out.after = decode_results_cursor(*cursor);
+        if (!out.after)
+            return refuse("cursor is not a cursor of this route");
+    }
+    return out;
+}
+
+/// The `data` object of a results page: the entries grouped per device, in order, a device that
+/// has no match row with an empty `rows`, and the cursor of the last entry served when `more`.
+/// A device a page splits appears on both pages, each time with its verdict.
+[[nodiscard]] inline nlohmann::json
+results_json(std::string_view job_id, std::span<const FileSearchJobStore::ResultsEntry> entries,
+             bool more) {
+    auto devices = nlohmann::json::array();
+    const std::string* last_agent = nullptr;
+    for (const auto& e : entries) {
+        if (last_agent == nullptr || *last_agent != e.agent_id) {
+            devices.push_back({{"agent_id", e.agent_id},
+                               {"state", e.state},
+                               {"reason", e.reason},
+                               {"coverage", e.coverage},
+                               {"matches", e.matches},
+                               {"row_capped", e.row_capped},
+                               {"rows", nlohmann::json::array()}});
+            last_agent = &e.agent_id;
+        }
+        if (e.seq >= 0)
+            devices.back()["rows"].push_back(e.row);
+    }
+    nlohmann::json next = nullptr;
+    if (more && !entries.empty())
+        next = encode_results_cursor({entries.back().agent_id, entries.back().seq});
+    return {{"job_id", std::string(job_id)}, {"devices", std::move(devices)}, {"next_cursor", std::move(next)}};
 }
 
 /// A job's status body (the `data` object): its own request, its state and its device counts by

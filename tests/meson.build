@@ -444,6 +444,7 @@ agent_test_exe = executable(
     'unit/test_ioc_parsers.cpp',  # #7710: exact hostname-column match of /etc/hosts (pure)
     'unit/test_disk_actions_local_dispatcher.cpp', # Wave 6 PR6.1-a-1: real disk_actions dylib/.so/.dll
     'unit/test_disk_actions_partitions.cpp', # H.5b: pure layer of the Windows partitions leg (runs on every host)
+    'unit/test_disk_actions_volumes_win.cpp', # portable half of the Windows volumes leg: rows, cause texts, typed status and token, denial precedence (runs on every host)
     'unit/test_firewall_local_dispatcher.cpp',
     'unit/test_firewall_quarantine_parsers.cpp', # PRQ.1: pure quarantine core (allow set, exception grammar, verify/rollback, generations, phases, TTL, state, argv plans), fake seam, unguarded on every OS
     'unit/test_firewall_quarantine_live.cpp', # PRQ.1: the built firewall plugin's action boundary ([agent][firewall_quarantine], refuses before any OS call, every OS) plus hidden [.] real-host runs; those need YUZU_FIREWALL_QUARANTINE_LIVE=1 and root/admin, or the agent account on a host where install-agent-user.sh --check is clean
@@ -521,6 +522,7 @@ agent_test_exe = executable(
     'unit/test_filesystem_acl_parsers.cpp',   # filesystem get_acl: pure posix_acl xattr / acl_to_text / Windows ACE-row decoders over real-capture fixtures (+ real-syscall macOS cases under __APPLE__)
     'unit/test_filesystem_get_acl_dispatcher.cpp',  # filesystem get_acl: real plugin via LocalDispatcher (row order, failure rows, Linux default-ACL-only aggregation)
     'unit/test_filesystem_reserved_paths.cpp',  # WP06 F55: filesystem plugin refuses the agent's own data dir/log/key paths
+    'unit/test_filesystem_reserved_walk_cache.cpp',  # #8731: per-walk cache of the reserved-path decision (cost + freshness)
     'unit/test_event_logs_macos.cpp',         # BR-08: pure `log show` SubprocessResult classifier
     'unit/test_event_logs_parsers.cpp',       # Wave 4 PR4.2: pure Windows event-XML / journal row parse+format helpers
     'unit/test_event_logs_journalctl.cpp',    # Wave 4 PR4.2: pure Linux journalctl-fallback outcome classifier (runs on every host)
@@ -581,6 +583,14 @@ agent_test_exe = executable(
     'unit/test_cert_keybox.cpp',               # cert discover: the GnuPG keybox framing (bounds K1-K8) and split into OpenPGP certificates (agents/shared/cert_keybox.hpp), gpg and gpgsm fixtures
     'unit/test_win_cert_store_read.cpp',      # cert discover: the Windows system-store reads (agent-core), the property rule and the two-pass paging over an injected store walk
     'unit/test_certificates_discover.cpp',    # cert discover: the pure driver (request, keyed adapter, slices, paging inside a row group, sealed cursor) over fake sources
+    'unit/test_cert_revocation.cpp',  # cert discover: CRL and OCSP response decode (agents/shared/cert_revocation.hpp), pure
+    'unit/test_cert_request.cpp',  # cert discover: CSR and attribute-certificate decode (agents/shared/cert_request.hpp), pure
+    'unit/test_cert_cvc.cpp',  # cert discover: card verifiable certificate decode (agents/shared/cert_cvc.hpp), pure
+    'unit/test_cert_signed_relatives.cpp',  # cert discover: CTL and timestamp-token decode over the CMS reader (agents/shared/cert_signed_relatives.hpp), pure
+    'unit/test_cert_efi_siglist.cpp',  # cert discover: EFI signature-list parse (agents/shared/cert_efi_siglist.hpp), pure
+    'unit/test_efi_variable_read.cpp',  # cert discover: the firmware variable read (agent-core) over an injected variable source
+    'unit/test_certificates_firmware.cpp',  # cert discover: the firmware certificate source of the certificates plugin over an injected variable read
+    'unit/test_certificates_relatives.cpp',  # cert discover and scan: the relatives of the certificate through the decode seam, the row writer's csr rule and the files that hold them (scan), over bytes handed in
     'unit/test_certificates_discover_legs.cpp',  # cert discover: the file source over a temp tree (POSIX), the cert-file, p11-kit and Windows blob parsers; temp files use the yuzu_test_ prefix
     'unit/test_certificates_discover_local_dispatcher.cpp',  # cert discover and scan: the real plugin via LocalDispatcher, real init (cursor key); discover's real per-OS plan on the build host, scan's descriptor and refusals (never its real plan: it would walk the build host)
     'unit/test_certificates_keystore_java.cpp',  # cert scan: the JKS, JCEKS and BKS readers against files written by keytool and BouncyCastle (integrity values, bounds, key entries skipped)
@@ -678,6 +688,7 @@ agent_test_exe = executable(
     'unit/test_win_adapter_list.cpp',           # agent-core bounded network adapter list
     'unit/test_win_etw_sessions.cpp',           # agent-core bounded ETW session read
     'unit/test_win_physical_drives.cpp',        # agent-core bounded physical-drive bus and seek-penalty read
+    'unit/test_win_volumes.cpp',                # agent-core bounded volume read (mount points, filesystem, backing drives)
     'unit/test_msi_packages_actions.cpp',     # Wave 4 PR4.3a remediation: real msi_packages.dylib driven
                                                 # end to end via LocalDispatcher (macOS and Windows, self-gated)
     'unit/test_msi_packages_inventory.cpp',   # pure list_inventory builder over the committed Kingsley REAL CAPTURE (fixture via YUZU_TEST_FIXTURE_DIR; runs on every OS)
@@ -1577,6 +1588,59 @@ if host_machine.system() == 'windows'
   )
 endif
 
+# The Registry sweeper scale cases (#10013), four hidden cases. They arm 257, 256 and 500 real
+# registry watches and watch the sweeper's pass counter, which costs seconds per case, and agent
+# shards B and D have almost no headroom (see the shard budget notes above), so the cases are hidden
+# from every shard by their [.] tag and run here alone, the same pattern as the component_inventory
+# entry above. Windows only: the cases do not exist elsewhere (the Registry mechanism is
+# Windows-only). No --allow-running-no-tests, so a renamed tag fails loudly.
+#
+# Measured (author-reported, one Windows rig, release build, 3 of 3 runs; the evidence is local to
+# the author and uncommitted): all four cases took 7.3 s wall together on 2026-12-10, at merged tip
+# 3eb0b9925a (257 idle 1.63 s, the 256 control 1.63 s, the zero-progress case 1.67 s, the full
+# rotation at 500 watches 2.27 s). An earlier run on 2026-12-09, on the test code of 505a539b90
+# (before the RAII ScratchRegTree, the `passes > pre` guard and the fourth case), took about 5 s for
+# the first three. The four cases compiled and ran on that rig; they have still never run on a CI
+# Windows leg. On the unfixed spark_registry.cpp the 257, zero-progress and rotation cases failed
+# and the 256 control passed (28.5 s wall for the entry), so the fails-on-unfixed property is
+# observed on that rig, for those three cases. timeout is 60 s, so the measured 7.3 s is about 12
+# percent of it, inside the 50 percent budget rule (docs/testing/unit-test-conventions.md); at the
+# 6x I/O amplification that convention cites it would be about 44 s, still under 60 s. The figure
+# is from an otherwise idle rig, not a CI runner. The 60 s was chosen against an earlier estimate
+# and is kept; whether to raise it is the owner's decision (see the worst-case sum below). It is
+# not tighter on purpose, and it is not a guarantee: the cases' own deadlines add up to more than 60
+# s in the worst case (30 s to arm, then up to 10 s of settling in each of the 257 and 256 cases;
+# the 500 case alone allows 30 s to arm and, per nudge attempt, 10 + 5 + 10 s of settling and
+# waiting, for two nudges: 80 s in all), so on a pathologically slow runner meson can kill the
+# process before a named CHECK fails,
+# and the scratch tree of a killed process is leaked (no janitor covers the `SparkB1_*` keys under
+# HKCU\Software\Yuzu). Both are tracked in #10096.
+#
+# The entry stays parallel (no is_parallel: false). Direction 1, other shards disturbing these
+# cases: the cases run with the periodic path verification off (make_registry_mechanism() seeds it
+# to 0), so the ancestor event chain is off too (chain_enabled() requires an interval above 0) and
+# key churn elsewhere under HKCU\Software cannot wake these watches during the quiet windows.
+# Direction 2, these cases disturbing other shards: this entry creates and deletes up to 500 child
+# keys under HKCU\Software\Yuzu\SparkB1_<tag>_<pid>_<salt>_<n> (salted per process) while other
+# shards create SparkB1_ siblings concurrently. The chain cases of shard F root their own salted
+# trees at HKCU\Software\<salted> and watch their ancestors without the subtree flag, for name
+# changes, so by reading the code the churn here, two levels below HKCU\Software, is not a
+# direct-child change of the node every chain shares (the one exception is the first creation of
+# HKCU\Software\Yuzu, if it does not yet exist). Shard F's notes say exact-count and quiet-window
+# checks there have been broken by sibling writers under the shared node HKCU\Software. This is
+# therefore not a new class of exposure, but it has not been run concurrently, and no claim is made
+# that it is safe.
+if host_machine.system() == 'windows'
+  test(
+    'agent spark registry sweeper scale (#10013)',
+    agent_test_exe,
+    args: ['[10013]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
+    depends: agent_shard_deps,
+  )
+endif
+
 # Structural partition-invariant check for the agent shards (#5073): proves, against
 # the real compiled binary via --list-tests, that every case matched by
 # `~[.]~[tsan-heavy]~[flaky-4086]` lands in EXACTLY ONE 'agent-shard'-suite entry. The
@@ -2282,6 +2346,7 @@ if build_server
       'unit/server/test_workflow_execution_list_model.cpp', # pure shared REST+MCP list model (parse/rows/cursor)
       'unit/server/test_workflow_execution_list_routes.cpp', # GET /api/v1/workflow-executions via TestRouteSink (no PG)
       'unit/server/test_workflow_execute_twins.cpp', # #2146 batch B: POST /api/v1/workflows/{id}/execute + the shared sequence (no PG)
+      'unit/server/test_guardian_baseline_model.cpp', # pure shared Baseline read model
       'unit/server/test_guardian_api.cpp', # ADR-0031 WS-A4: the ninth per-family in-process API seam (Guardian read)
       'unit/server/test_spark_fleet_tags.cpp',
       'unit/server/test_guardian_journal_fleet_tags.cpp',
@@ -2342,6 +2407,7 @@ if build_server
       'unit/server/test_rest_mgmt_group_audit_real_auth.cpp', # #7074: the same routes through the production AuthRoutes + AuditStore wiring (no stub in the identity path)
       'unit/server/test_mgmt_group_agent_known.cpp', # #6967/#7074: add member flags an unknown agent id (pure classification, no PG)
       'unit/server/test_mgmt_group_owner_gate.cpp', # owner-arm predicate: surface, token class, engine, grant rows (pure, no PG)
+      'unit/server/test_rest_guardian_baselines_real_gate_authz.cpp', # GET /api/v1/guaranteed-state/baselines[/{id}] over the real gates: global-only Read, service-scoped refusal, fail-closed detail audit
       'unit/server/test_rest_rbac_role_reads.cpp', # PR-0b: GET /rbac/roles + /rbac/roles/{role}/permissions fail closed (503) and 404 an unknown role
       'unit/server/test_rest_management_group_detail_degrade.cpp', # #1762 governance round-1: GET /management-groups/{id} fails closed on a degraded member read
       'unit/server/test_engine_aware_visibility.cpp', # #6204: the engine rule in the username-keyed visibility/dispatch resolvers, against real stores

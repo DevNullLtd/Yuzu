@@ -304,7 +304,7 @@
 #include "clock_drift_monitor.hpp" // HA WS-1/1a — backward wall-clock drift detector (ADR-2002 §4)
 #include "session_store.hpp"       // HA WS-1/1a — durable operator sessions (ADR-2002 §4)
 #include "preflight_runner.hpp"
-#include "file_search_job_routes.hpp" // POST/GET /api/v1/file-search/jobs: create (approval mint and spend), status, cancel
+#include "file_search_job_routes.hpp" // /api/v1/file-search/jobs: create (approval mint and spend), status, cancel, results
 #include "file_search_job_runner.hpp"
 #include "file_search_job_store.hpp"
 #include "forensics_visibility_stored.hpp" // the file search job tick's creator check
@@ -2812,7 +2812,7 @@ public:
                           "get_job_checked, get_job_by_approval, get_job_view, get_job, "
                           "list_devices, list_ready, "
                           "list_trial_devices, all_devices_terminal, count_in_flight, "
-                          "count_active), by reason "
+                          "count_active, read_results_page), by reason "
                           "(store_not_open/pool_acquire_timeout/query_error)",
                           "counter");
         metrics_.describe("yuzu_server_file_search_job_store_write_degrade_total",
@@ -21317,6 +21317,17 @@ private:
                           "refused as unavailable",
                           "counter");
         metrics_.counter("yuzu_file_search_job_approval_unavailable_total");
+        metrics_.describe("yuzu_file_search_job_results_total",
+                          "Answers of GET /api/v1/file-search/jobs/{id}/results by result: served, "
+                          "or the refusal token (forensics_read_required, not_found, unavailable, "
+                          "audit_unavailable), or invalid_request for a refused query; an "
+                          "unwired route counts as unavailable. A refusal by the shared gate "
+                          "(authentication, a service-scoped token, an engine principal, "
+                          "Execution:Execute, a changed principal) is not counted here",
+                          "counter");
+        for (const auto result : {"served", "forensics_read_required", "not_found", "unavailable",
+                                  "audit_unavailable", "invalid_request"})
+            metrics_.counter("yuzu_file_search_job_results_total", {{"result", result}});
         // The creator's CURRENT legacy admin role, read fresh and never cached (the read
         // schedule_arming makes). One copy for the two bindings below.
         const auto creator_is_admin =
@@ -22930,20 +22941,22 @@ private:
                 return engine->find_execution_by_key(caller.principal, idempotency_key);
             };
         // ADR-0031 WS-A4 (ninth family): the Guardian-read API seam — ONE
-        // instance backing 8 of the 9 GET /api/v1/guaranteed-state/* resources
+        // instance backing 10 of the 11 GET /api/v1/guaranteed-state/* resources
         // (all but the store-free `schemas`) and their MCP twins, so the two
         // can never disagree.
         // Constructed UNCONDITIONALLY (never null) — mirrors dex_perf_api's
         // own multi-dependency posture, NOT dex_api's/workflow_api's
-        // store-gated one: seven of the eight methods need ONLY
-        // guaranteed_state_store_, and only device_compliance needs both, so
+        // store-gated one: seven of the ten methods need ONLY
+        // guaranteed_state_store_, `list_baselines` needs ONLY baseline_store_,
+        // and `device_compliance` and `get_baseline_detail` need both, so
         // each backing store pointer is checked INDIVIDUALLY inside the impl
         // (guardian_api.cpp) — a null `guaranteed_state_store_` degrades
-        // every method, a null `baseline_store_` degrades ONLY
-        // device_compliance, exactly matching the pre-seam per-route
-        // `if (!guaranteed_state_store)` guards (never a combined
-        // both-required gate, which would make baseline_store_'s mere
-        // absence 503 the other seven routes too).
+        // every method but `list_baselines`, a null `baseline_store_` degrades
+        // ONLY the three baseline-backed methods (`device_compliance`,
+        // `list_baselines`, `get_baseline_detail`), exactly matching the
+        // pre-seam per-route `if (!guaranteed_state_store)` guards (never a
+        // combined both-required gate, which would make baseline_store_'s
+        // mere absence 503 the other seven routes too).
         // `guaranteed_state_store_`/`baseline_store_` stay wired below too,
         // for the rule/baseline MUTATORS this seam does not cover.
         auto guardian_api = make_local_guardian_api(guaranteed_state_store_.get(),
@@ -26557,7 +26570,7 @@ private:
         }
 
         // The file search job routes (POST /api/v1/file-search/jobs, GET .../jobs/{id}, POST
-        // .../jobs/{id}/cancel). The runner owns every authority; the routes ask it through the
+        // .../jobs/{id}/cancel, GET .../jobs/{id}/results). The runner owns every authority; the routes ask it through the
         // ports `make_ports` binds, the one place that mints and spends an approval. The runner is
         // built above, before this registration. The listener JOIN in the stop sequence, not
         // `web_server_->stop()` (which only stops accepting), keeps a handler from outliving the
@@ -26584,6 +26597,7 @@ private:
                                 .increment();
                         },
                     .metrics = &metrics_,
+                    .forensics_visibility_fn = forensics_visibility_fn,
                     .ports = yuzu::server::file_search_job_routes::make_ports(
                         file_search_job_runner_.get(), file_search_job_store_.get(),
                         approval_manager_.get()),

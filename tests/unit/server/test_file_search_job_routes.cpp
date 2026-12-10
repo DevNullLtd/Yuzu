@@ -3,6 +3,7 @@
 
 #include "file_search_job_api.hpp"
 #include "file_search_job_routes.hpp"
+#include "forensics_read_audit.hpp"
 #include "instruction_execute.hpp"
 #include "service_scope_policy.hpp"
 #include "test_route_sink.hpp"
@@ -18,9 +19,12 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -29,6 +33,9 @@
 
 namespace api = yuzu::server::file_search_job_api;
 namespace routes = yuzu::server::file_search_job_routes;
+namespace authz = yuzu::server::authz;
+namespace keyset = yuzu::server::keyset;
+namespace model_detail = yuzu::server::model_detail;
 namespace fsj = yuzu::server::file_search_job;
 namespace ie = yuzu::server::instruction_execute;
 namespace auth = yuzu::server::auth;
@@ -39,6 +46,11 @@ using yuzu::server::ConsumeFailure;
 using yuzu::server::ConsumePrecondition;
 using yuzu::server::FileSearchJobRunner;
 using yuzu::server::FileSearchJobStore;
+using yuzu::server::ForensicsSurface;
+using yuzu::server::ForensicsUnknown;
+using yuzu::server::ForensicsVisibility;
+using yuzu::server::ResultsRequest;
+using yuzu::server::results_fit;
 using yuzu::server::StoreReadError;
 using yuzu::server::SubmitError;
 using yuzu::server::SubmitFailure;
@@ -377,6 +389,7 @@ struct AuditRow {
 constexpr const char* kCreatePath = "/api/v1/file-search/jobs";
 constexpr const char* kStatusPath = "/api/v1/file-search/jobs/job-1";
 constexpr const char* kCancelPath = "/api/v1/file-search/jobs/job-1/cancel";
+constexpr const char* kResultsPath = "/api/v1/file-search/jobs/job-1/results";
 
 json create_body() {
     return json{{"root", "/srv"}, {"pattern", "*.log"}, {"agent_ids", json::array({"a1", "a2"})}};
@@ -417,6 +430,9 @@ struct Rig {
     std::expected<FileSearchJobRunner::CancelResult, std::string> cancel_answer{
         FileSearchJobRunner::CancelResult{"cancelled", "cancelled", true}};
     std::expected<FileSearchJobStore::JobView, std::string> view_answer{FileSearchJobStore::JobView{}};
+    std::expected<FileSearchJobStore::ResultsPage, std::string> results_answer{
+        FileSearchJobStore::ResultsPage{}};
+    ForensicsVisibility visibility_answer{authz::VisibleSet{}}; ///< a global grant
 
     // ---- the ports: what they saw ----
     std::vector<std::string> calls; ///< port names, in call order
@@ -433,6 +449,16 @@ struct Rig {
     std::vector<std::pair<std::string, std::string>> mints; ///< submitted_by, subject
     std::vector<std::string> cancels;
     std::vector<std::string> views;
+    struct ResultsCall {
+        std::string job_id;
+        std::string actor;
+        ForensicsVisibility reader;
+        ResultsRequest request;
+        ForensicsSurface surface;
+        FileSearchJobRunner::Origin origin;
+    };
+    std::vector<ResultsCall> results_calls;
+    int visibility_asks = 0; ///< how many times the resolver was asked
 
     // ---- the audit event the origin is copied from ----
     std::string user_agent = "agent/1.0";
@@ -472,6 +498,10 @@ struct Rig {
             ev.principal_class = "agent";
             return ev;
         };
+        d.forensics_visibility_fn = [this](const httplib::Request&) {
+            ++visibility_asks;
+            return visibility_answer;
+        };
         d.write_gate.resolve_session = [this](const httplib::Request&) -> std::optional<auth::Session> {
             return session;
         };
@@ -501,6 +531,13 @@ struct Rig {
             calls.push_back("cancel");
             cancels.push_back(id);
             return cancel_answer;
+        };
+        p.results = [this](const std::string& id, const std::string& actor,
+                           const ForensicsVisibility& reader, const ResultsRequest& request,
+                           ForensicsSurface surface, const FileSearchJobRunner::Origin& origin) {
+            calls.push_back("results");
+            results_calls.push_back({id, actor, reader, request, surface, origin});
+            return results_answer;
         };
         p.view = [this](const std::string& id, const std::string&) {
             calls.push_back("view");
@@ -570,6 +607,7 @@ const std::vector<Route>& all_routes() {
         {"create", [](Rig& r) { return r.post(create_body()); }, "file_search_job.create"},
         {"status", [](Rig& r) { return r.get(); }, "file_search_job.view"},
         {"cancel", [](Rig& r) { return r.post(json::object(), kCancelPath); }, "file_search_job.cancel"},
+        {"results", [](Rig& r) { return r.get(kResultsPath); }, "file_search_job.results"},
     };
     return table;
 }
@@ -607,6 +645,8 @@ TEST_CASE("file search job routes: a route with an unwired dependency or port an
         routes::register_file_search_job_routes(sink, deps);
         if (std::string_view(route.name) == "status")
             return sink.Get(kStatusPath)->status;
+        if (std::string_view(route.name) == "results")
+            return sink.Get(kResultsPath)->status;
         return sink.Post(std::string(route.name) == "create" ? kCreatePath : kCancelPath,
                          create_body().dump())
             ->status;
@@ -749,6 +789,7 @@ TEST_CASE("file search job routes: a cookie POST must name this site; a token PO
     Rig rig;
     rig.session.auth_source = "local";
     CHECK(rig.get()->status == 200); // the status read is not a write
+    CHECK(rig.get(kResultsPath)->status == 200); // nor is the results read
 }
 
 TEST_CASE("file search job routes: a refused body writes no audit row and calls no port",
@@ -1122,6 +1163,375 @@ TEST_CASE("file search job routes: status answers the job body, and an unknown i
     CHECK(without_correlation_id(*unknown) == without_correlation_id(*foreign));
     CHECK(without_correlation_id(*unknown) == without_correlation_id(*cancel_unknown));
     CHECK(without_correlation_id(*cancel_unknown) == without_correlation_id(*cancel_foreign));
+}
+
+// ── the results route: the pure parts ──────────────────────────────────────
+
+namespace {
+
+FileSearchJobStore::ResultsEntry results_entry(std::string agent_id, int seq = -1, std::string row = {},
+                                               std::string reason = {}) {
+    FileSearchJobStore::ResultsEntry e;
+    e.agent_id = std::move(agent_id);
+    e.state = "done";
+    e.reason = std::move(reason);
+    e.coverage = "complete";
+    e.matches = seq >= 0 ? seq + 1 : 0;
+    e.seq = seq;
+    e.row = std::move(row);
+    return e;
+}
+
+std::expected<ResultsRequest, std::string> query_of(
+    std::initializer_list<std::pair<const std::string, std::string>> params) {
+    return api::parse_results_query(model_detail::Params(params));
+}
+
+/// The body the route writes for a page: the same dump `results_fit` measures.
+std::string results_wire(const std::vector<FileSearchJobStore::ResultsEntry>& entries, std::size_t kept,
+                         bool more) {
+    return json{{"data", api::results_json("job-1", std::span(entries).first(kept), more)},
+                {"meta", {{"api_version", "v1"}}}}
+        .dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+} // namespace
+
+TEST_CASE("file search job routes: the results query takes limit 1 to 1000 and one cursor",
+          "[file_search_job][routes]") {
+    const auto none = query_of({});
+    REQUIRE(none);
+    CHECK(none->limit == 200);
+    CHECK_FALSE(none->after.has_value());
+    CHECK(query_of({{"limit", "1"}})->limit == 1);
+    CHECK(query_of({{"limit", "1000"}})->limit == 1000);
+    for (const char* bad : {"0", "1001", "-1", "1e3", "", "99999999999", " 5", "5 ", "+5", "0x10", "5.0"}) {
+        INFO(bad);
+        CHECK_FALSE(query_of({{"limit", bad}}));
+    }
+    CHECK_FALSE(query_of({{"limit", "5"}, {"limit", "6"}}));
+    const std::string token = api::encode_results_cursor({"a1", 3});
+    CHECK_FALSE(query_of({{"cursor", token}, {"cursor", token}}));
+    const auto with_cursor = query_of({{"cursor", token}, {"limit", "7"}});
+    REQUIRE(with_cursor);
+    CHECK(with_cursor->limit == 7);
+    REQUIRE(with_cursor->after.has_value());
+    CHECK(with_cursor->after->agent_id == "a1");
+    CHECK(with_cursor->after->after_seq == 3);
+    CHECK_FALSE(query_of({{"cursor", "nonsense"}}));
+}
+
+TEST_CASE("file search job routes: an unknown results query name is refused, echoed cut to 64 bytes",
+          "[file_search_job][routes]") {
+    const auto refused = query_of({{std::string(100, 'x') + "\nINJECT", "1"}});
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error().find(std::string(64, 'x')) != std::string::npos);
+    CHECK(refused.error().find(std::string(65, 'x')) == std::string::npos);
+    CHECK(refused.error().find('\n') == std::string::npos);
+    CHECK(refused.error().find("INJECT") == std::string::npos);
+}
+
+TEST_CASE("file search job routes: the results cursor codec round-trips and refuses anything else",
+          "[file_search_job][routes]") {
+    for (const std::string& id : {std::string("a"), std::string(256, 'z'), std::string("a:b")}) {
+        for (const int seq : {-1, 0, 7, 49}) {
+            const FileSearchJobStore::ResultsCursor c{id, seq};
+            const std::string token = api::encode_results_cursor(c);
+            INFO(token);
+            const auto back = api::decode_results_cursor(token);
+            REQUIRE(back.has_value());
+            CHECK(back->agent_id == id);
+            CHECK(back->after_seq == seq);
+        }
+    }
+    CHECK(api::encode_results_cursor({"a", -1}) == "fr1:0:YQ");
+    CHECK(api::encode_results_cursor({"a", 49}) == "fr1:50:YQ");
+    using namespace std::string_literals;
+    for (const std::string& bad :
+         {"fr2:1:YQ"s, "fr1:51:YQ"s, "fr1:-1:YQ"s, "fr1:01:YQ"s, "fr1:1:"s, "fr1:1"s, "fr1::YQ"s, ""s,
+          "fr1:1:YR"s,     // not canonical base64 (stray low bits)
+          "fr1:1:YQ="s,    // padding
+          "fr1:1:YQ:x"s,   // trailing bytes
+          "FR1:1:YQ"s,
+          "fr1:1:"s + keyset::b64url_encode(std::string(257, 'z')),
+          "fr1:1:"s + keyset::b64url_encode("a\0b"s),
+          "fr1:0:_w"s, // one 0xFF byte: not valid UTF-8, and it re-encodes to itself
+          "fr1:1:"s + std::string(2048, 'A')}) {
+        INFO(bad.substr(0, 40));
+        CHECK_FALSE(api::decode_results_cursor(bad).has_value());
+    }
+}
+
+TEST_CASE("file search job routes: results_json groups entries per device and ends with a cursor or null",
+          "[file_search_job][routes]") {
+    const std::vector<FileSearchJobStore::ResultsEntry> entries{
+        results_entry("a1", 0, "r0"), results_entry("a1", 1, "r1"), results_entry("a2"),
+        results_entry("a3", 0, "r3")};
+    const json last = api::results_json("job-1", entries, false);
+    CHECK(last.at("job_id") == "job-1");
+    CHECK(last.at("next_cursor").is_null());
+    const json& devices = last.at("devices");
+    REQUIRE(devices.size() == 3);
+    CHECK(devices.at(0).at("agent_id") == "a1");
+    CHECK(devices.at(0).at("rows") == json::array({"r0", "r1"}));
+    CHECK(devices.at(0).at("matches") == 1); // the device's stored match count
+    CHECK(devices.at(1).at("agent_id") == "a2");
+    CHECK(devices.at(1).at("rows") == json::array()); // no match row: an empty list, the verdict stays
+    CHECK(devices.at(1).at("state") == "done");
+    CHECK(devices.at(1).at("coverage") == "complete");
+    CHECK(devices.at(2).at("rows") == json::array({"r3"}));
+
+    const json more = api::results_json("job-1", entries, true);
+    const auto cursor = api::decode_results_cursor(more.at("next_cursor").get<std::string>());
+    REQUIRE(cursor.has_value());
+    CHECK(cursor->agent_id == "a3");
+    CHECK(cursor->after_seq == 0);
+
+    // A device that has no match row and ends the page resumes after the device itself.
+    const std::vector<FileSearchJobStore::ResultsEntry> empty_last{results_entry("a1", 0, "r0"),
+                                                                    results_entry("a2")};
+    const auto resume =
+        api::decode_results_cursor(
+            api::results_json("job-1", empty_last, true).at("next_cursor").get<std::string>());
+    REQUIRE(resume.has_value());
+    CHECK(resume->agent_id == "a2");
+    CHECK(resume->after_seq == -1);
+
+    // A page holding no entry has no cursor, whatever `more` says.
+    CHECK(api::results_json("job-1", {}, true).at("next_cursor").is_null());
+}
+
+TEST_CASE("file search job routes: a page cut by results_fit dumps within the page budget, whatever the text",
+          "[file_search_job][routes]") {
+    const std::size_t budget = fsj::kResultsPageBytes;
+    CHECK(budget == 4194304);
+    struct Shape {
+        const char* name;
+        std::vector<FileSearchJobStore::ResultsEntry> entries;
+        std::optional<std::size_t> kept; ///< the count the shape must keep, when it is pinned
+    };
+    const auto fill = [](std::size_t n, const std::function<FileSearchJobStore::ResultsEntry(int)>& make) {
+        std::vector<FileSearchJobStore::ResultsEntry> out;
+        for (std::size_t i = 0; i < n; ++i)
+            out.push_back(make(static_cast<int>(i)));
+        return out;
+    };
+    const auto device_id = [](int i) { return "agent-" + std::to_string(1000 + i); };
+    std::vector<Shape> shapes;
+    // A control byte is six bytes on the wire (\u0001): 22 rows of 190,000 of them are 25 MB.
+    shapes.push_back({"control bytes", fill(22, [&](int i) {
+                          return results_entry(device_id(i), 0, std::string(190000, '\x01'));
+                      }),
+                      3});
+    shapes.push_back({"one maximal row", fill(1, [&](int i) {
+                          return results_entry(device_id(i), 0, std::string(196608, '\x01'));
+                      }),
+                      1});
+    shapes.push_back({"many maximal rows", fill(10, [&](int i) {
+                          return results_entry(device_id(i), 0, std::string(196608, '\x01'));
+                      }),
+                      3});
+    shapes.push_back({"invalid utf-8", fill(40, [&](int i) {
+                          return results_entry(device_id(i), 0, std::string(190000, '\xff'));
+                      }),
+                      std::nullopt});
+    shapes.push_back({"four-byte characters", fill(40, [&](int i) {
+                          std::string row;
+                          for (int c = 0; c < 45000; ++c)
+                              row += "\xF0\x9F\x98\x80";
+                          return results_entry(device_id(i), 0, std::move(row));
+                      }),
+                      std::nullopt});
+    shapes.push_back({"devices with no row", fill(1000, [&](int i) {
+                          return results_entry(std::string(256, static_cast<char>('a' + i % 26)), -1, {},
+                                               std::string(256, '\x01'));
+                      }),
+                      std::nullopt});
+    for (const auto& shape : shapes) {
+        INFO(shape.name);
+        const std::size_t kept = results_fit(shape.entries, "job-1");
+        REQUIRE(kept >= 1);
+        REQUIRE(kept <= shape.entries.size());
+        if (shape.kept)
+            CHECK(kept == *shape.kept);
+        // `more` set, so the next cursor is present in the measured body.
+        CHECK(results_wire(shape.entries, kept, true).size() <= budget);
+    }
+}
+
+// ── the results route over fake ports ───────────────────────────────────────
+
+namespace {
+
+double results_count(Rig& rig, const char* result) {
+    return rig.metrics.counter("yuzu_file_search_job_results_total", {{"result", result}}).value();
+}
+
+} // namespace
+
+TEST_CASE("file search job routes: results is wired by its resolver and its port, or answers 503",
+          "[file_search_job][routes]") {
+    Rig rig;
+    auto no_resolver = rig.deps();
+    no_resolver.forensics_visibility_fn = nullptr;
+    auto no_port = rig.deps();
+    no_port.ports.results = nullptr;
+    for (const routes::Deps* deps : {&no_resolver, &no_port}) {
+        TestRouteSink sink;
+        routes::register_file_search_job_routes(sink, *deps);
+        const auto res = sink.Get(kResultsPath);
+        CHECK(res->status == 503);
+        CHECK(reason_of(*res) == "unavailable");
+        CHECK_FALSE(has_header(*res, "Retry-After"));
+    }
+    CHECK(rig.calls.empty());
+    CHECK(rig.visibility_asks == 0);
+}
+
+TEST_CASE("file search job routes: results asks the resolver once and hands its answer to the port unchanged",
+          "[file_search_job][routes]") {
+    const std::vector<ForensicsVisibility> answers{
+        ForensicsVisibility{authz::VisibleSet{}}, ForensicsVisibility{authz::deny_all()},
+        ForensicsVisibility{std::unexpected(ForensicsUnknown::RbacUnavailable)},
+        ForensicsVisibility{std::unexpected(ForensicsUnknown::Unwired)}};
+    for (const auto& answer : answers) {
+        Rig rig;
+        rig.visibility_answer = answer;
+        const auto res = rig.get(std::string(kResultsPath) + "?limit=5");
+        CHECK(res->status == 200);
+        CHECK(rig.visibility_asks == 1);
+        REQUIRE(rig.results_calls.size() == 1);
+        const auto& call = rig.results_calls.front();
+        CHECK(call.reader == answer);
+        CHECK(call.job_id == "job-1");
+        CHECK(call.actor == "alice");
+        CHECK(call.surface == ForensicsSurface::kRest);
+        CHECK(call.request.limit == 5);
+        CHECK(call.origin.source_ip == "10.1.2.3");
+        CHECK(rig.audit.empty()); // the runner writes the rows; the route writes none
+    }
+}
+
+TEST_CASE("file search job routes: a refused results query is 400, asks no resolver and calls no port",
+          "[file_search_job][routes]") {
+    const std::string base = kResultsPath;
+    for (const std::string& query : {"?limit=0", "?limit=1001", "?limit=x", "?cursor=bad",
+                                     "?cursor=fr1:0:_w", "?other=1", "?limit=1&limit=2"}) {
+        Rig rig;
+        INFO(query);
+        const auto res = rig.get(base + query);
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "invalid_request");
+        CHECK(rig.visibility_asks == 0);
+        CHECK(rig.calls.empty());
+        CHECK(rig.audit.empty());
+        CHECK(results_count(rig, "invalid_request") == 1.0);
+    }
+    // The cursor of a request reaches the port decoded.
+    Rig rig;
+    const auto res = rig.get(base + "?cursor=" + api::encode_results_cursor({"a2", 4}));
+    CHECK(res->status == 200);
+    REQUIRE(rig.results_calls.size() == 1);
+    REQUIRE(rig.results_calls.front().request.after.has_value());
+    CHECK(rig.results_calls.front().request.after->agent_id == "a2");
+    CHECK(rig.results_calls.front().request.after->after_seq == 4);
+}
+
+TEST_CASE("file search job routes: every results token is answered as the table says and counted once",
+          "[file_search_job][routes]") {
+    struct Expect {
+        const char* token;
+        int status;
+        bool retry;
+        bool audit_failed;
+    };
+    for (const Expect& e : {Expect{"forensics_read_required", 403, false, false},
+                            Expect{"not_found", 404, false, false}, Expect{"unavailable", 503, true, false},
+                            Expect{"audit_unavailable", 503, true, true}}) {
+        Rig rig;
+        rig.results_answer = std::unexpected(std::string(e.token));
+        INFO(e.token);
+        const auto res = rig.get(kResultsPath);
+        CHECK(res->status == e.status);
+        CHECK(reason_of(*res) == e.token);
+        CHECK(has_header(*res, "Retry-After") == e.retry);
+        CHECK(has_header(*res, "Sec-Audit-Failed") == e.audit_failed);
+        CHECK_FALSE(body_of(*res).contains("data"));
+        CHECK(results_count(rig, e.token) == 1.0);
+        CHECK(results_count(rig, "served") == 0.0);
+    }
+    Rig forbidden;
+    forbidden.results_answer = std::unexpected(std::string("forensics_read_required"));
+    CHECK(body_of(*forbidden.get(kResultsPath)).at("error").at("permission") == "Forensics:Read");
+    Rig unavailable;
+    unavailable.results_answer = std::unexpected(std::string("unavailable"));
+    CHECK(unavailable.get(kResultsPath)->get_header_value("Retry-After") == "5");
+}
+
+TEST_CASE("file search job routes: the results counter has three exits and the gate counts nothing",
+          "[file_search_job][routes]") {
+    {
+        Rig rig;
+        CHECK(rig.get(kResultsPath)->status == 200);
+        CHECK(results_count(rig, "served") == 1.0);
+    }
+    {
+        Rig rig;
+        auto deps = rig.deps();
+        deps.ports.results = nullptr;
+        TestRouteSink sink;
+        routes::register_file_search_job_routes(sink, deps);
+        CHECK(sink.Get(kResultsPath)->status == 503);
+        CHECK(results_count(rig, "unavailable") == 1.0);
+    }
+    for (const char* refusal : {"unauthenticated", "no_permission", "service_scoped", "engine", "principal"}) {
+        Rig rig;
+        const std::string_view r = refusal;
+        if (r == "unauthenticated")
+            rig.authenticated = false;
+        else if (r == "no_permission")
+            rig.perm_admits = false;
+        else if (r == "service_scoped")
+            rig.session.token_scope_service = "payments";
+        else if (r == "engine") {
+            rig.session.principal_kind = "engine";
+            rig.session.auth_source = "engine_token";
+        } else
+            rig.second = token_session("mallory");
+        INFO(refusal);
+        CHECK(rig.get(kResultsPath)->status != 200);
+        for (const char* series : {"served", "invalid_request", "unavailable", "not_found",
+                                   "forensics_read_required", "audit_unavailable"})
+            CHECK(results_count(rig, series) == 0.0);
+    }
+    // No registry wired: nothing to count, and the answer is the same.
+    Rig rig;
+    auto deps = rig.deps();
+    deps.metrics = nullptr;
+    TestRouteSink sink;
+    routes::register_file_search_job_routes(sink, deps);
+    CHECK(sink.Get(kResultsPath)->status == 200);
+}
+
+TEST_CASE("file search job routes: results serves stored text as data, never as a token or a 500",
+          "[file_search_job][routes]") {
+    Rig rig;
+    FileSearchJobStore::ResultsPage page;
+    page.entries.push_back(results_entry("a1", 0, std::string("ab\xff\xfe") + "cd", "forensics_read_required"));
+    page.entries.push_back(results_entry("a1", 1, "not_found"));
+    page.entries.push_back(results_entry("a2", -1, {}, "not_found"));
+    rig.results_answer = page;
+    const auto res = rig.get(kResultsPath);
+    REQUIRE(res->status == 200);
+    const json data = body_of(*res).at("data");
+    CHECK(data.at("job_id") == "job-1");
+    const json& first = data.at("devices").at(0);
+    CHECK(first.at("reason") == "forensics_read_required");
+    CHECK(first.at("rows").at(0).get<std::string>() == "ab\xEF\xBF\xBD\xEF\xBF\xBD" "cd");
+    CHECK(first.at("rows").at(1) == "not_found");
+    CHECK(data.at("devices").at(1).at("reason") == "not_found");
+    CHECK(data.at("next_cursor").is_null());
+    CHECK(body_of(*res).at("meta").at("api_version") == "v1");
 }
 
 TEST_CASE("file search job routes: the four approval-mint tokens are the shared refusal reasons",
