@@ -5445,18 +5445,20 @@ walks the host's real Program Files three times (`scan`, `native` and `sweep`, 4
 entry too: it runs the four hidden `[10013]` Registry sweeper cases (257 and 256 idle watches, the zero-progress pass,
 and the pass count of a full rotation at 500 watches), which arm real registry keys. The `[.]` tag hides them from every
 shard, and agent shards B and D have little headroom for the seconds they cost, so they run here alone (the same
-reasoning as the comment above the entry in `tests/meson.build`). The first three cases took about 5 s together on one
-Windows rig (author-reported, 3 of 3 runs), on the test code of `505a539b90`, before the RAII scratch-key owner and the
-`passes > pre` guard were added. The fourth case was added after that run and its duration is unmeasured (expected a few
-seconds: arming 500 keys plus four settle windows of at least 0.5 s; the entry as a whole is estimated under 15 s, an
-estimate and not a measurement). The later edits (the quiet-window bound constant, the 60 s timeout, the removal of
-`is_parallel: false` and the fourth case) were authored on Linux and were never compiled or run on Windows either, and
-the fails-on-unfixed property is reasoned from the code, not run. The 60 s timeout is twelve times the measured 5 s and
-four times the 15 s estimate, so inside the 50 percent budget rule on both figures and unchanged by the fourth case, but
-it is not a guarantee. The cases' own deadlines (30 s to arm, up to 10 s of settling in each of the 257 and 256 cases,
-and for the 500 case 10 + 5 + 10 s per nudge, two nudges, 80 s with its arming) can add up to more than 60 s, so a
-pathologically slow runner can hit the meson timeout before a named check fails. The scratch tree of the killed
-process is then leaked (no janitor covers the `SparkB1_*` keys). The entry is parallel: the cases run with the
+reasoning as the comment above the entry in `tests/meson.build`). All four cases took 7.3 s wall together (257 idle
+1.63 s, the 256 control 1.63 s, the zero-progress case 1.67 s, the full rotation at 500 watches 2.27 s) on one Windows rig (author-reported, release build, 3 of 3 runs, 2026-12-10, at merged
+tip `3eb0b9925a`; the evidence is local to the author and uncommitted), about 12 percent of the 60 s timeout, so inside
+the 50 percent budget rule; at the 6x I/O amplification that rule's headroom is for, about 44 s, still under 60 s. The
+figure is from an otherwise idle rig, not a CI runner. An earlier run on 2026-12-09, on the test code of `505a539b90`
+(before the RAII scratch-key owner, the `passes > pre` guard and the fourth case), took about 5 s for the first three.
+The four cases compiled and ran on that rig and have still never run on a CI Windows leg. On the unfixed
+`spark_registry.cpp` the 257, zero-progress and rotation cases failed and the 256 control passed (28.5 s wall for the
+entry), so the fails-on-unfixed property is observed on that rig for those three cases. The 60 s timeout was chosen
+against an earlier estimate and is kept; whether to raise it is the owner's decision, and it is not a guarantee. The
+cases' own deadlines (30 s to arm, up to 10 s of settling in each of the 257 and 256 cases, and for the 500 case
+10 + 5 + 10 s per nudge, two nudges, 80 s with its arming) can add up to more than 60 s, so a pathologically slow
+runner can hit the meson timeout before a named check fails. The scratch tree of the killed process is then leaked (no
+janitor covers the `SparkB1_*` keys). The entry is parallel: the cases run with the
 periodic path verification off, so the ancestor event chain is off too and key churn elsewhere under
 `HKCU\Software` cannot wake the sweeper during the cases' quiet windows. The reverse direction is not proven either:
 the entry creates and deletes up to 500 child keys under `HKCU\Software\Yuzu\SparkB1_<tag>_<pid>_<salt>_<n>` (salted per process) while other shards create

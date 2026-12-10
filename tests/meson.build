@@ -1584,17 +1584,19 @@ endif
 # entry above. Windows only: the cases do not exist elsewhere (the Registry mechanism is
 # Windows-only). No --allow-running-no-tests, so a renamed tag fails loudly.
 #
-# Measured: about 5 s for the first three cases together on one Windows rig (author-reported, 3 of 3
-# runs), on the test code of 505a539b90, BEFORE the RAII ScratchRegTree and the `passes > pre` guard
-# were added. The fourth case (a nudge earns a full rotation at 500 watches) was added after that
-# run and its duration is unmeasured: expected a few seconds (arming 500 keys, then four settle
-# windows of at least 0.5 s each, two around each of its two nudges), so the entry should take
-# under 15 s, which is an estimate and not a measurement. The later edits (the quiet-window bound
-# constant, the 60 s timeout below, the removal of is_parallel: false and the fourth case) were
-# authored on Linux and were never compiled or run on Windows either. The fails-on-unfixed property
-# is reasoned from the code, not run. timeout is 60 s, which is twelve times the measured 5 s and
-# four times the 15 s estimate: inside the 50 percent budget rule
-# (docs/testing/unit-test-conventions.md) on both figures, and unchanged by the fourth case. It is
+# Measured (author-reported, one Windows rig, release build, 3 of 3 runs; the evidence is local to
+# the author and uncommitted): all four cases took 7.3 s wall together on 2026-12-10, at merged tip
+# 3eb0b9925a (257 idle 1.63 s, the 256 control 1.63 s, the zero-progress case 1.67 s, the full
+# rotation at 500 watches 2.27 s). An earlier run on 2026-12-09, on the test code of 505a539b90
+# (before the RAII ScratchRegTree, the `passes > pre` guard and the fourth case), took about 5 s for
+# the first three. The four cases compiled and ran on that rig; they have still never run on a CI
+# Windows leg. On the unfixed spark_registry.cpp the 257, zero-progress and rotation cases failed
+# and the 256 control passed (28.5 s wall for the entry), so the fails-on-unfixed property is
+# observed on that rig, for those three cases. timeout is 60 s, so the measured 7.3 s is about 12
+# percent of it, inside the 50 percent budget rule (docs/testing/unit-test-conventions.md); at the
+# 6x I/O amplification that convention cites it would be about 44 s, still under 60 s. The figure
+# is from an otherwise idle rig, not a CI runner. The 60 s was chosen against an earlier estimate
+# and is kept; whether to raise it is the owner's decision (see the worst-case sum below). It is
 # not tighter on purpose, and it is not a guarantee: the cases' own deadlines add up to more than 60
 # s in the worst case (30 s to arm, then up to 10 s of settling in each of the 257 and 256 cases;
 # the 500 case alone allows 30 s to arm and, per nudge attempt, 10 + 5 + 10 s of settling and

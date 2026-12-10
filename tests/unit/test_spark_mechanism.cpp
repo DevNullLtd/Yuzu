@@ -37722,17 +37722,22 @@ TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this p
 // 'agent spark registry sweeper scale (#10013)' in tests/meson.build, selected by [10013]: arming
 // up to 500 real keys costs seconds, and the agent shards B and D have almost no headroom.
 //
-// Status (author-reported, one Windows rig, 2026-12-09): the first three cases were built under
-// MSVC and run against the fixed Registry mechanism, and all three passed in 3 of 3 runs (about
-// 1.6 s each and about 5 s together). That run predates the RAII change to ScratchRegTree and the
-// zero-progress guard below, and also the later edits (the quiet-window bound constant, the 60 s
-// meson timeout and the removal of is_parallel: false). The fourth case (the full-rotation count at
-// N=500, last in this block) was added after that run. None of these edits, and not the fourth
-// case, was ever compiled or run on Windows; they were authored on Linux. The fails-on-unfixed
-// property was never run: the unfixed library would not load against the test executable on the
-// rig (0xC0000139), so it is reasoned from the code, not measured.
+// Status (author-reported, one Windows rig, release build; the evidence is local to the author
+// and uncommitted). On 2026-12-09 the first three cases were built under MSVC and run against the
+// fixed Registry mechanism, and all three passed in 3 of 3 runs (about 1.6 s each and about 5 s
+// together); that run predates the RAII change to ScratchRegTree, the zero-progress guard, the
+// quiet-window bound constant, the 60 s meson timeout, the removal of is_parallel: false and the
+// fourth case. On 2026-12-10 the final code was built at merged tip 3eb0b9925a (the merge with
+// origin/dev compiled) and all four cases passed in 3 of 3 runs: 257 idle 1.63 s, the 256 control
+// 1.63 s, zero-progress 1.67 s, rotation at 500 watches 2.27 s, 7.3 s wall for the four. They have
+// still never run on a CI Windows leg. Against the unfixed spark_registry.cpp (the b6c1622572 file,
+// identical to origin/dev's) the 257, zero-progress and rotation-at-500 cases FAILED at their
+// stable_for settle checks and the 256 control passed, as designed (28.5 s wall, not killed by the
+// meson timeout). Mutants run once each: M-a and M-e (named in the fourth case) fail case 4 alone,
+// the other three cases pass. The other mutants named in this block were not run.
 //
-// Why each fails on the unfixed code (reasoned, not run): the unfixed sweeper re-nudges on every
+// Why each fails on the unfixed code (the failure was observed on the rig as stated above; the
+// mechanism given here is reasoned from the code): the unfixed sweeper re-nudges on every
 // pass that reaches the 256-item cap, so at N=257 the pass counter never stops moving and the
 // stable_for() below cannot settle (and the arming loop contends with a sweeper that holds mu_
 // for most of every pass); in the zero-progress case the unfixed truncation site nudges
@@ -37742,8 +37747,9 @@ TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this p
 // never continues a rotation; its mutant analysis is in the case. It measures each of two nudges
 // once and requires [2, 4] passes from each. It can false-red on a scheduler stall of more than
 // 5 ms before the first visit of the first pass (delta 1 on correct code): a known LOW flake that
-// a rerun clears, accepted by the owner. There is no retry, because a retry would let a defect
-// that suppresses exactly one nudge pass (gap (d) of docs/spark-flip-gate.md).
+// a rerun clears, accepted by the owner (not observed in the 3 rig runs of 2026-12-10). There is
+// no retry, because a retry would let a defect that suppresses exactly one nudge pass (gap (d) of
+// docs/spark-flip-gate.md).
 // The quiet-window bound is kQuietWindowSlackPasses (10 passes in one second), not 2: at N=257 one
 // stray wake is already two passes. The unfixed sweeper exceeds it by at least 6 times in
 // every case that discriminates (the derivation is at each use).
@@ -37974,7 +37980,9 @@ TEST_CASE("Registry sweeper (real mechanism): one nudge earns a full rotation ab
     // exactly one nudge pass, which is a worse failure than a rare rerun. The residual of M-a
     // plus a stray wake (below) is therefore back to its single-chance form.
     //
-    // Mutants, REASONED FROM THE CODE and NOT RUN (no Windows rig was available):
+    // Mutants. M-a and M-e were RUN on the Windows rig (2026-12-10, author-reported, one run each):
+    // case 4 alone failed under each, and the other three cases passed. Every other mutant below
+    // is REASONED FROM THE CODE and NOT RUN:
     //   M-a  the body of the `processed > 0 && visited < size` branch deleted (never continues):
     //        one pass per nudge, delta 1, fails the lower bound. Cases 1 and 2 and the
     //        zero-progress case all still pass (the sweeper sleeps), which is why this case
@@ -38008,7 +38016,8 @@ TEST_CASE("Registry sweeper (real mechanism): one nudge earns a full rotation ab
     //        over-rotation, wasteful and not wrong, and not killed.
     //   M-a plus one stray single-pass wake gives delta 2 and passes. It needs a stray wake
     //        in the window of each of the two nudges (unlikely, not excluded).
-    // Unfixed code (reasoned): the sweeper never sleeps at N=500, so the first settle below fails.
+    // Unfixed code (observed on the rig, 2026-12-10): the sweeper never sleeps at N=500, so the
+    // first settle below fails.
     constexpr std::size_t kWatches = 500;
     ScratchRegTree tree("s10013_rot", kWatches);
     REQUIRE(tree.children.size() == kWatches);
