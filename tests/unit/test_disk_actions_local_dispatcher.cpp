@@ -21,6 +21,7 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
@@ -409,16 +410,7 @@ TEST_CASE("disk_actions: macOS reports real mount points, not an empty join",
 }
 #endif // __APPLE__
 
-#if defined(_WIN32)
-constexpr const char* kPlannedToken = "windows:planned";
-#elif defined(__APPLE__)
-constexpr const char* kPlannedToken = "macos:planned";
-#else
-constexpr const char* kPlannedToken = "linux:planned";
-#endif
-
-TEST_CASE("disk_actions plugin: partitions is read on Windows, otherwise partitions and topology "
-          "are declared PLANNED",
+TEST_CASE("disk_actions plugin: partitions and topology declare what each OS reads",
           "[disk_actions][descriptors]") {
     auto plugin = load_disk_actions_plugin();
     if (!plugin) {
@@ -432,10 +424,10 @@ TEST_CASE("disk_actions plugin: partitions is read on Windows, otherwise partiti
         const std::string_view name{a.action};
         INFO("action: " << name);
         if (name == "partitions" || name == "topology") {
-            for (const auto* leg : {&a.linux_leg, &a.macos_leg}) {
-                CHECK(leg->support == YUZU_SUPPORT_PLANNED);
-                CHECK(leg->rung == 1);
-            }
+            CHECK(a.linux_leg.support == YUZU_SUPPORT_PLANNED);
+            CHECK(a.linux_leg.rung == 1);
+            CHECK(a.macos_leg.support == YUZU_SUPPORT_SUPPORTED);
+            CHECK(a.macos_leg.rung == 2);
             // H.5b: the Windows partitions leg is read (constrained: it cannot see the Microsoft
             // Reserved partition or a folder mount point); Windows topology has no source ruled.
             CHECK(a.windows_leg.rung == 1);
@@ -453,6 +445,13 @@ TEST_CASE("disk_actions plugin: partitions is read on Windows, otherwise partiti
         }
     }
 }
+
+#if !defined(__APPLE__)
+#if defined(_WIN32)
+constexpr const char* kPlannedToken = "windows:planned";
+#else
+constexpr const char* kPlannedToken = "linux:planned";
+#endif
 
 TEST_CASE("disk_actions plugin: partitions and topology answer one typed planned status row",
           "[disk_actions][actions]") {
@@ -478,6 +477,83 @@ TEST_CASE("disk_actions plugin: partitions and topology answer one typed planned
         CHECK(result.result_provenance == kPlannedToken);
     }
 }
+#endif // !__APPLE__
+
+#if defined(__APPLE__)
+namespace {
+
+/// The data rows of a live macOS answer, split into fields. nullopt when the read hit its
+/// deadline (a loaded host): that is the one tolerated failure, WARNed. Every other failure token
+/// FAILS here.
+std::optional<std::vector<std::vector<std::string>>>
+live_macos_rows(const YuzuPluginDescriptor* d, const char* action, std::size_t fields,
+                std::size_t budget) {
+    yuzu::agent::LocalDispatcher dispatcher;
+    const auto result = dispatcher.run(d, action);
+    CHECK(result.rc == 0);
+    INFO("provenance: " << result.result_provenance);
+    if (yuzu::agent::carries_bounded_cause(result.result_provenance)) {
+        WARN("diskutil hit its deadline on this host: " << result.result_provenance);
+        return std::nullopt;
+    }
+    const auto rows = captured_rows(result.captured);
+    REQUIRE_FALSE(rows.empty());
+    REQUIRE(rows[0] == std::string{"status|"} + action + "|supported|-");
+    CHECK((result.result_status == YUZU_RESULT_STATUS_OK ||
+           result.result_status == YUZU_RESULT_STATUS_UNDECLARED));
+    std::vector<std::vector<std::string>> out;
+    for (std::size_t i = 1; i < rows.size(); ++i) {
+        INFO("row: " << rows[i]);
+        CHECK(rows[i].size() + 1 <= budget); // device_ci_kinds.hpp row_budget
+        auto f = split_fields_escape_aware(rows[i]);
+        REQUIRE(f.size() == fields);
+        CHECK(f.back() == "diskutil");
+        out.push_back(std::move(f));
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("disk_actions plugin: macOS partitions lists the boot disk",
+          "[disk_actions][actions][macos_partitions]") {
+    auto plugin = load_disk_actions_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto rows = live_macos_rows(plugin->descriptor, "partitions", 7, 120);
+    if (!rows)
+        return;
+    REQUIRE_FALSE(rows->empty());
+    CHECK(std::any_of(rows->begin(), rows->end(),
+                      [](const auto& f) { return f[0] == "partition" && f[1] == "disk0"; }));
+}
+
+TEST_CASE("disk_actions plugin: macOS topology names stores that partitions lists",
+          "[disk_actions][actions][macos_topology]") {
+    auto plugin = load_disk_actions_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto parts = live_macos_rows(plugin->descriptor, "partitions", 7, 120);
+    const auto topo = live_macos_rows(plugin->descriptor, "topology", 6, 144);
+    if (!parts || !topo)
+        return;
+    std::set<std::string> listed;
+    for (const auto& f : *parts)
+        listed.insert(f[2]);
+    REQUIRE_FALSE(topo->empty());
+    for (const auto& f : *topo) {
+        CHECK(f[0] == "topology");
+        CHECK(f[1] == "apfs_container");
+        std::istringstream members{f[4]};
+        for (std::string member; std::getline(members, member, ',');)
+            CHECK(listed.contains(member));
+    }
+}
+#endif // __APPLE__
 
 #if defined(_WIN32)
 // H.5b: the real leg, against this host's WMI. Shapes only -- the values are the machine's.

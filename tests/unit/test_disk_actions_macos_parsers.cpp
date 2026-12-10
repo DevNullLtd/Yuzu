@@ -1,6 +1,7 @@
 /**
  * test_disk_actions_macos_parsers.cpp -- the pure layer of the macOS `partitions` and `topology`
- * answers (every host). All identifiers and UUIDs are synthetic.
+ * answers (every host), and the plist bridge (Apple only). All identifiers and UUIDs are
+ * synthetic.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -9,6 +10,9 @@
 #include <subprocess_degradation.hpp>
 
 #include "disk_actions_macos_parsers.hpp"
+#if defined(__APPLE__)
+#include "disk_actions_macos_plist.hpp"
+#endif
 
 #include <string>
 #include <vector>
@@ -260,3 +264,144 @@ TEST_CASE("macos disk reports: the status row agrees with the typed status",
             CHECK(typed.status == YUZU_RESULT_STATUS_CONSTRAINED);
     }
 }
+
+#if defined(__APPLE__)
+namespace {
+
+// The shape `diskutil list -plist internal physical` answers on Apple Silicon.
+const char* const kListPlist = R"(<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>AllDisks</key><array><string>disk0</string><string>disk0s1</string></array>
+  <key>AllDisksAndPartitions</key><array><dict>
+    <key>Content</key><string>GUID_partition_scheme</string>
+    <key>DeviceIdentifier</key><string>disk0</string>
+    <key>Partitions</key><array>
+      <dict>
+        <key>Content</key><string>Apple_APFS_ISC</string>
+        <key>DeviceIdentifier</key><string>disk0s1</string>
+        <key>DiskUUID</key><string>00000000-0000-4000-8000-0000000000A1</string>
+        <key>Size</key><integer>524288000</integer>
+      </dict>
+      <dict>
+        <key>Content</key><string>EFI</string>
+        <key>DeviceIdentifier</key><string>disk0s2</string>
+        <key>MountPoint</key><string>/Volumes/EFI</string>
+        <key>VolumeName</key><string>Jordans Files</string>
+      </dict>
+    </array>
+    <key>Size</key><integer>500277792768</integer>
+  </dict></array>
+  <key>WholeDisks</key><array><string>disk0</string></array>
+</dict></plist>)";
+
+// The shape `diskutil apfs list -plist` answers.
+const char* const kApfsPlist = R"(<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Containers</key><array><dict>
+    <key>APFSContainerUUID</key><string>00000000-0000-4000-8000-000000000001</string>
+    <key>ContainerReference</key><string>disk1</string>
+    <key>DesignatedPhysicalStore</key><string>disk0s1</string>
+    <key>PhysicalStores</key><array><dict>
+      <key>DeviceIdentifier</key><string>disk0s1</string>
+      <key>DiskUUID</key><string>00000000-0000-4000-8000-0000000000A1</string>
+    </dict></array>
+    <key>Volumes</key><array><dict>
+      <key>APFSVolumeUUID</key><string>00000000-0000-4000-8000-0000000000B1</string>
+      <key>DeviceIdentifier</key><string>disk1s1</string>
+      <key>Name</key><string>Jordans Files</string>
+    </dict></array>
+  </dict></array>
+</dict></plist>)";
+
+const char* const kTruncatedPlist = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>";
+const char* const kNoListPlist = "<plist version=\"1.0\"><dict/></plist>";
+const char* const kArrayRootPlist = "<plist version=\"1.0\"><array/></plist>";
+const char* const kListNotArray =
+    "<plist version=\"1.0\"><dict><key>AllDisksAndPartitions</key><string>x</string>"
+    "<key>Containers</key><string>x</string></dict></plist>";
+const char* const kEntryNotDict =
+    "<plist version=\"1.0\"><dict><key>AllDisksAndPartitions</key><array><string>x</string></array>"
+    "<key>Containers</key><array><string>x</string></array></dict></plist>";
+const char* const kNegativeSize =
+    "<plist version=\"1.0\"><dict><key>AllDisksAndPartitions</key><array><dict>"
+    "<key>Partitions</key><array><dict><key>Size</key><integer>-1</integer></dict></array>"
+    "</dict></array></dict></plist>";
+const char* const kTextSize =
+    "<plist version=\"1.0\"><dict><key>AllDisksAndPartitions</key><array><dict>"
+    "<key>Partitions</key><array><dict><key>Size</key><string>1</string></dict></array>"
+    "</dict></array></dict></plist>";
+const char* const kNumberStore =
+    "<plist version=\"1.0\"><dict><key>Containers</key><array><dict>"
+    "<key>PhysicalStores</key><array><dict><key>DeviceIdentifier</key><integer>1</integer>"
+    "</dict></array></dict></array></dict></plist>";
+
+} // namespace
+
+TEST_CASE("macos plist: the physical disk list", "[disk_actions][macos_plist]") {
+    const auto disks = macos::parse_physical_disks(kListPlist);
+    REQUIRE(disks.has_value());
+    REQUIRE(disks->size() == 1);
+    CHECK((*disks)[0].id == "disk0");
+    const auto& p = (*disks)[0].partitions;
+    REQUIRE(p.size() == 2);
+    CHECK(p[0].id == "disk0s1");
+    CHECK(p[0].content == "Apple_APFS_ISC");
+    CHECK(p[0].size == 524288000u);
+    CHECK(p[0].mount_point.empty());
+    CHECK_FALSE(p[1].size.has_value());
+    CHECK(p[1].mount_point == "/Volumes/EFI");
+}
+
+TEST_CASE("macos plist: containers carry no volume name or volume UUID",
+          "[disk_actions][macos_plist]") {
+    const auto containers = macos::parse_apfs_containers(kApfsPlist);
+    REQUIRE(containers.has_value());
+    REQUIRE(containers->size() == 1);
+    CHECK((*containers)[0].reference == "disk1");
+    CHECK((*containers)[0].stores == std::vector<std::string>{"disk0s1"});
+
+    const auto disks = macos::parse_physical_disks(kListPlist);
+    REQUIRE(disks.has_value());
+    const auto topo = build_topology_report(*containers, *disks, "");
+    const auto parts = build_partitions_report(*disks, "");
+    REQUIRE(topo.data_rows.size() == 1);
+    for (const auto* rows : {&topo.data_rows, &parts.data_rows}) {
+        for (const auto& row : *rows) {
+            CHECK(row.find("Jordans") == std::string::npos);
+            CHECK(row.find("0000000000B1") == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("macos plist: bytes that are not a property list", "[disk_actions][macos_plist]") {
+    for (const char* bytes : {"", kTruncatedPlist}) {
+        const auto disks = macos::parse_physical_disks(bytes);
+        REQUIRE_FALSE(disks.has_value());
+        CHECK(disks.error() == "plist_unparseable");
+        const auto containers = macos::parse_apfs_containers(bytes);
+        REQUIRE_FALSE(containers.has_value());
+        CHECK(containers.error() == "plist_unparseable");
+    }
+}
+
+TEST_CASE("macos plist: a document of the wrong shape", "[disk_actions][macos_plist]") {
+    for (const char* bytes : {kNoListPlist, kArrayRootPlist, kListNotArray, kEntryNotDict}) {
+        CAPTURE(bytes);
+        const auto disks = macos::parse_physical_disks(bytes);
+        REQUIRE_FALSE(disks.has_value());
+        CHECK(disks.error() == "shape_unrecognised");
+        const auto containers = macos::parse_apfs_containers(bytes);
+        REQUIRE_FALSE(containers.has_value());
+        CHECK(containers.error() == "shape_unrecognised");
+    }
+    for (const char* bytes : {kNegativeSize, kTextSize}) {
+        CAPTURE(bytes);
+        const auto disks = macos::parse_physical_disks(bytes);
+        REQUIRE_FALSE(disks.has_value());
+        CHECK(disks.error() == "shape_unrecognised");
+    }
+    const auto containers = macos::parse_apfs_containers(kNumberStore);
+    REQUIRE_FALSE(containers.has_value());
+    CHECK(containers.error() == "shape_unrecognised");
+}
+#endif // __APPLE__
