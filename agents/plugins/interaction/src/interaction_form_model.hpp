@@ -1,16 +1,17 @@
 #pragma once
 
 /**
- * interaction_form_model.hpp -- the pure model of the native form the interaction plugin draws on
- * Windows and macOS for message_box, input and survey: what a form may hold, how it is laid out at a
+ * interaction_form_model.hpp -- the pure model of the form the interaction plugin shows on Windows,
+ * macOS and Linux for message_box, input and survey: what a form may hold, how it is laid out at a
  * DPI and scrolled, how an answer is cleaned, how an ending becomes result rows, a return code and a
  * typed status, and how long a form may stay up.
  *
  * No OS header and no OS call, so all of it is tested on every host (test_interaction_form_model.cpp).
- * The window itself is interaction_form_win.cpp on Windows and interaction_form_mac.mm on macOS; each
- * defines show_form() and release_form_resources() and holds nothing the model decides.
+ * The window itself is interaction_form_win.cpp on Windows and interaction_form_mac.mm on macOS; on Linux
+ * interaction_form_linux.cpp runs zenity. Each defines show_form() and release_form_resources() and holds
+ * nothing the model decides.
  *
- * Limits (both operating systems): 20 questions and 32 choices per question, 500 UTF-16 units per text answer, 1,024
+ * Limits (every operating system): 20 questions and 32 choices per question, 500 UTF-16 units per text answer, 1,024
  * for input, 255 per choice. A full survey always fits the budget of one collector run (see the
  * static_asserts): an answer is at most 3 bytes per UTF-16 unit once it is UTF-8.
  */
@@ -424,6 +425,8 @@ struct FormWait {
 /// macOS (interaction_form_mac.mm): the calling thread queues every AppKit call to the main queue,
 /// which the helper's main thread serves with [NSApp run], and waits for the form to end; it pumps no
 /// events and starts no thread.
+/// Linux (interaction_form_linux.cpp): runs zenity as a child process through the bounded runner and waits
+/// for it; starts no thread.
 [[nodiscard]] FormAnswers show_form(const FormSpec& spec, const FormWait& wait);
 
 /// macOS only (interaction_form_mac.mm): show `title` and `message` in a transient panel that takes no
@@ -432,8 +435,8 @@ struct FormWait {
                                std::chrono::milliseconds hold);
 
 /// Windows: unregister the window class. macOS: take down every panel still open, and wait for that a
-/// bounded time (nothing is done in a process that never showed one). Called from the plugin's
-/// shutdown on both.
+/// bounded time (nothing is done in a process that never showed one). Linux: nothing, a form is a child
+/// process that ends with its call. Called from the plugin's shutdown on all three.
 void release_form_resources() noexcept;
 
 // ── Deadlines ────────────────────────────────────────────────────────────────
