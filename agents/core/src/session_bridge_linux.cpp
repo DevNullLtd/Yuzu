@@ -335,7 +335,7 @@ std::expected<ScopedFd, std::string> rendezvous_accept(std::string_view dir, std
         return std::unexpected{std::string{kLinuxRendezvousUnavailable}};
     }
 
-    std::size_t strays = 0;
+    bool warned = false;
     for (;;) {
         auto peer = rendezvous.accept(until);
         if (!peer)
@@ -351,11 +351,10 @@ std::expected<ScopedFd, std::string> rendezvous_accept(std::string_view dir, std
             return peer;
         if (verdict != PeerVerdict::other_user)
             return std::unexpected{std::string{peer_refusal_token(verdict)}};
-        // A connection of another user is not this start's helper: drop it and wait on.
-        if (++strays == 1)
+        // A connection of another user is not this start's helper: drop it and wait on. Only the deadline
+        // ends the wait, however many dial.
+        if (!std::exchange(warned, true))
             spdlog::warn("session bridge: a peer of another user dialled the socket of user {}", uid);
-        if (strays > kMaxStrayPeers)
-            return std::unexpected{std::string{kLinuxConnectTimeout}};
     }
 }
 

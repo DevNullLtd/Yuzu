@@ -47,9 +47,9 @@ using SessionReader = std::function<LoginSessionsRead(std::chrono::milliseconds)
 /// Publish this start's socket for `uid` in `dir` and wait for the helper to dial it. The socket is bound
 /// under a staging name, made mode 0666, put to listen and then renamed onto rendezvous_path, so the
 /// published name never refuses a connect; it is removed on every outcome, before the listener closes.
-/// Each accepted peer goes to `probe`: a peer of another user is dropped and the wait goes on (at most
-/// kMaxStrayPeers of them); a peer of `uid` that is not proved to be the helper ends the start. The
-/// error is the provenance token of the refusal. `dir` must exist: it is systemd's RuntimeDirectory.
+/// Each accepted peer goes to `probe`: a peer of another user is dropped and the wait goes on until `until`;
+/// a peer of `uid` that is not proved to be the helper ends the start. The error is the provenance token of
+/// the refusal. `dir` must exist: it is systemd's RuntimeDirectory.
 [[nodiscard]] YUZU_EXPORT std::expected<ScopedFd, std::string>
 rendezvous_accept(std::string_view dir, std::uint32_t uid, std::chrono::steady_clock::time_point until,
                   const PeerProbe& probe);

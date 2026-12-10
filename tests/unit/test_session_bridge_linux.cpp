@@ -263,15 +263,21 @@ TEST_CASE("linux backend: a peer of the expected user that is not the helper uni
     CHECK(provenance(accept.result) == "linux:peer_not_helper_unit");
 }
 
-TEST_CASE("linux backend: more stray peers than the limit end the start",
-          "[session_bridge][linux_backend]") {
+TEST_CASE("linux backend: peers of another user never end the wait", "[session_bridge][linux_backend]") {
     const Dir dir;
-    Accept accept{dir, kUid, always(helper_facts(kUid + 1))};
-    std::vector<Client> strangers;
-    for (std::size_t i = 0; i <= kMaxStrayPeers; ++i)
-        strangers.push_back(dial_when_published(dir.socket(kUid)));
+    // More than twice the listen backlog: only the deadline may end the wait.
+    constexpr int kStrangers = 17;
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const PeerProbe probe = [calls](int) {
+        return calls->fetch_add(1) < kStrangers ? helper_facts(kUid + 1) : helper_facts(kUid);
+    };
+    Accept accept{dir, kUid, probe};
+    std::vector<Client> clients;
+    for (int i = 0; i <= kStrangers; ++i)
+        clients.push_back(dial_when_published(dir.socket(kUid)));
     accept.join();
-    CHECK(provenance(accept.result) == "linux:helper_connect_timeout");
+    CHECK(accept.result.has_value());
+    CHECK(calls->load() == kStrangers + 1);
     CHECK(dir.empty());
 }
 

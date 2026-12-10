@@ -52,8 +52,6 @@ inline constexpr std::chrono::seconds kLinuxHelperConnectBound{5};
 /// start rate of a helper that dies before it dials is at most one a second.
 inline constexpr std::chrono::seconds kLinuxHelperExitHold{1};
 static_assert(kLinuxConnectBound >= 4 * (kLinuxHelperExitHold + std::chrono::milliseconds{250}));
-/// Peers of the expected user that are not the helper, dropped before a start ends.
-inline constexpr std::size_t kMaxStrayPeers = 16;
 /// The most /proc/<pid>/cgroup text read.
 inline constexpr std::size_t kMaxCgroupBytes = 4096;
 inline constexpr std::size_t kMaxLinuxUserBytes = 256;
