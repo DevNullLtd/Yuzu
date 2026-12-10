@@ -371,6 +371,32 @@ TEST_CASE("assemble: no RssAnon is 0 without resident pages and unsupported with
     CHECK(cause(assemble(resident).row.private_bytes) == FieldCause::unsupported);
 }
 
+TEST_CASE("assemble: a zombie leader with live threads has no resident, private or handle source",
+          "[process_detail][agent]") {
+    const std::string leader = replaced(replaced(kStat, ") S ", ") Z "), " 2048 ", " 0 ");
+    FakeProc fake;
+    fake.reads["stat"] = {ok(leader)};
+    fake.reads["status"] = {ok("Uid:\t1000\t1001\t1000\t1000\n")};
+    fake.fds = {.count = 0};
+    const auto live = assemble(fake);
+    REQUIRE(live.outcome == RowOutcome::row);
+    CHECK(cause(live.row.resident_bytes) == FieldCause::unsupported);
+    CHECK(cause(live.row.private_bytes) == FieldCause::unsupported);
+    CHECK(cause(live.row.handles) == FieldCause::unsupported);
+    CHECK(got(live.row.cpu_time_100ns) == 300u * 100'000u);
+    CHECK(got(live.row.threads) == 3u);
+    CHECK(got(live.row.state) == ProcState::zombie);
+    CHECK(got(live.row.real_uid) == 1000u);
+    CHECK(got(live.row.effective_uid) == 1001u);
+
+    // One thread: a real zombie, whose zeroes are values.
+    fake.reads["stat"] = {ok(replaced(leader, " 3 0 987654 ", " 1 0 987654 "))};
+    const auto dead = assemble(fake);
+    CHECK(got(dead.row.resident_bytes) == 0u);
+    CHECK(got(dead.row.private_bytes) == 0u);
+    CHECK(got(dead.row.handles) == 0u);
+}
+
 TEST_CASE("assemble: the descriptor count, or the cause of not counting",
           "[process_detail][agent]") {
     FakeProc fake;

@@ -11,7 +11,9 @@
  * Linux sources: /proc/<pid>/stat (name, ppid, start time, CPU time, resident bytes, threads, state,
  * session id, controlling terminal), status (real and effective uid; private bytes = RssAnon), io
  * (read_bytes and write_bytes: block I/O), and the number of names in fd/ (handles). Elevation is the
- * uid pair. arch, integrity_rid and elevated are `unsupported`.
+ * uid pair. arch, integrity_rid and elevated are `unsupported`. A process whose first thread exited
+ * while others run reads as a zombie with several threads: its resident and private bytes and handles
+ * are `unsupported`.
  *
  * macOS sources: proc_pid_rusage (start stamp, private bytes = physical footprint, io = disk I/O)
  * and the task and BSD info (ppid, start time, CPU time, resident bytes, threads, state,
@@ -449,6 +451,14 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
         row.handles = std::unexpected(FieldCause::oversized);
     } else if (!fds.enumeration_error) { // a short count is never a value
         row.handles = fds.count;
+    }
+
+    // A leader that exited while other threads run: its own files answer 0 or nothing for these
+    // three, which says nothing about the process, so they have no source.
+    if (parsed->state == 'Z' && parsed->num_threads > 1u) {
+        row.resident_bytes = std::unexpected(FieldCause::unsupported);
+        row.private_bytes = std::unexpected(FieldCause::unsupported);
+        row.handles = std::unexpected(FieldCause::unsupported);
     }
 
     const RawRead last = source.read("stat", kStatCap);
