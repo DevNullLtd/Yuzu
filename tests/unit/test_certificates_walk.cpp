@@ -12,6 +12,8 @@
  *  - stages: a plan built before its stage is reached, a changed unit list that resumes fail [stages], [busy].
  *  - acceptance: a certificate in an unlisted directory, in a 50,001-entry directory, a 3 MiB object, 5,000
  *    certificates across slices, a stop inside a page and a second read fail [acceptance].
+ *  - relatives: a disk unit that does not read a file of a relatives extension, that reads one inside a key directory,
+ *    or that reads a name with no such extension fails [relatives].
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -21,10 +23,13 @@
 #include <base64.hpp>
 
 #include "cert_corpus_fixtures.hpp"
+#include "cert_request_fixtures.hpp"
+#include "cert_revocation_fixtures.hpp"
 #include "cert_ssh_openpgp_fixtures.hpp"
 #include "fs_walk_fixture_tree.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <future>
@@ -45,6 +50,8 @@ namespace fsr = yuzu::shared::file_search;
 namespace fsw = yuzu::shared::fs_walk;
 namespace fixture = yuzu::shared::fs_walk::fixture;
 namespace corpus = yuzu::test::certcorpus;
+namespace rv = yuzu::test::revocation_fixtures;
+namespace rq = yuzu::test::certrequest;
 
 namespace {
 
@@ -334,18 +341,26 @@ std::size_t rows_of_kind(const std::vector<Answer>& answers, std::string_view ki
 
 // ---- vocabulary ----
 
-TEST_CASE("walk kinds: the walk's vocabulary is discover's six, file and disk; the other actions refuse disk",
+TEST_CASE("walk kinds: the walk's vocabulary is discover's seven, file and disk; the other actions refuse disk",
           "[certificates_walk][kinds]") {
     std::vector<std::string_view> expected(cd::kSourceKinds.begin(), cd::kSourceKinds.end());
     expected.insert(expected.end(), cd::kScanSourceKinds.begin(), cd::kScanSourceKinds.end());
     expected.push_back("disk");
     CHECK(std::ranges::equal(cw::kWalkSourceKinds, expected));
+    // spelled out, so the two lists cannot both drift: firmware is discover's last kind and comes before file and disk
+    constexpr std::array<std::string_view, 9> kNine = {"machine", "user", "service", "policy", "enterprise",
+                                                       "trust",   "firmware", "file", "disk"};
+    CHECK(std::ranges::equal(cw::kWalkSourceKinds, kNine));
 
     CHECK(request_of({{"source_kinds", "disk"}}).error.empty());
     CHECK(request_of({{"source_kinds", "machine,file,disk"}}).error.empty());
+    CHECK(request_of({{"source_kinds", "firmware"}}).error.empty());
+    CHECK(request_of({{"source_kinds", "firmware,file,disk"}}).error.empty());
+    CHECK(request_of({{"source_kinds", "firmware"}}, cd::kSourceKinds).error.empty()); // discover reads it too
     CHECK(request_of({{"source_kinds", "dsik"}}).error == "bad_source_kinds"); // a typo is never an empty answer
     CHECK(request_of({{"source_kinds", "disk"}}, cd::kSourceKinds).error == "bad_source_kinds");
     CHECK(request_of({{"source_kinds", "disk"}}, cd::kScanSourceKinds).error == "bad_source_kinds");
+    CHECK(request_of({{"source_kinds", "firmware"}}, cd::kScanSourceKinds).error == "bad_source_kinds"); // scan has only file
 }
 
 // ---- the plan of the disks ----
@@ -1901,6 +1916,54 @@ TEST_CASE("walk acceptance: the disk unit opens only the files scan's candidate 
     }
     CHECK(std::ranges::find(open.touched, "/r/secret.key") != open.touched.end());
     CHECK(std::ranges::find(open.touched, "/r/cert8.db") != open.touched.end());
+}
+
+TEST_CASE("walk acceptance: the disk unit reads a file of each relatives extension, and never one inside a key directory",
+          "[certificates_walk][acceptance][relatives]") {
+    const std::string crl = as_string(rv::from_hex(rv::kCrlHex));
+    const std::string csr = as_string(rq::from_hex(rq::kRealCsrHex));
+    const std::string ocsp = as_string(rv::from_hex(rv::kOcspHex));
+    Rig rig;
+    rig.add("/r/pki/a.crl", crl);
+    rig.add("/r/pki/b.csr", csr);
+    rig.add("/r/pki/c.ocsp", ocsp);
+    rig.add("/r/pki/d.ac", crl);              // not an extension of a relative: never opened
+    rig.add("/r/home/u/.ssh/e.crl", crl);     // a key directory is read by file name only
+    cw::WalkCtx ctx;
+    const auto req = request_of();
+    const Answer a = run(walk_env(req, stages_over(rig, "/r", ctx)), req);
+    const auto read = [&](const char* path) { return std::ranges::find(rig.touched, path) != rig.touched.end(); };
+    CHECK(read("/r/pki/a.crl"));
+    CHECK(read("/r/pki/b.csr"));
+    CHECK(read("/r/pki/c.ocsp"));
+    CHECK_FALSE(read("/r/pki/d.ac"));
+    CHECK_FALSE(read("/r/home/u/.ssh/e.crl"));
+    const auto has_cert_row = [&](const std::string& bytes, const char* kind) {
+        const std::string prefix = "cert|" + sc::object_id({reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()}) + "|" + kind + "|";
+        return std::ranges::any_of(a.rows, [&](const std::string& r) { return r.starts_with(prefix); });
+    };
+    CHECK(has_cert_row(crl, "crl"));
+    CHECK(has_cert_row(csr, "csr"));
+    CHECK(has_cert_row(ocsp, "ocsp_response"));
+    CHECK(a.count("cert") == 3); // the three files read; the two never opened add none
+    // the request is delivered with no bytes rows, in a disk unit as in a scan root
+    const std::string csr_id = sc::object_id({reinterpret_cast<const unsigned char*>(csr.data()), csr.size()});
+    CHECK(std::ranges::none_of(a.rows, [&](const std::string& r) { return r.starts_with("bytes|" + csr_id + "|"); }));
+}
+
+TEST_CASE("walk acceptance: the disk unit reads a status-only OCSP response (a short-form DER length) by its name",
+          "[certificates_walk][acceptance][relatives]") {
+    const std::string status = as_string(rv::ocsp_status_only(3)); // `30 03 0a 01 03`
+    Rig rig;
+    rig.add("/r/pki/answer.ocsp", status);
+    rig.add("/r/pki/notes.txt", status); // the same bytes under a tier 2 name are no sniff hit: opened for the sniff only
+    cw::WalkCtx ctx;
+    const auto req = request_of();
+    const Answer a = run(walk_env(req, stages_over(rig, "/r", ctx)), req);
+    const std::string prefix =
+        "cert|" + sc::object_id({reinterpret_cast<const unsigned char*>(status.data()), status.size()}) + "|ocsp_response|";
+    CHECK(a.count("cert") == 1);
+    CHECK(std::ranges::any_of(a.rows, [&](const std::string& r) { return r.starts_with(prefix); }));
 }
 
 TEST_CASE("walk acceptance: a file reached by two stages is reported by each, as two occurrences of one certificate",

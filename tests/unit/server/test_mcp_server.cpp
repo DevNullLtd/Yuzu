@@ -32,6 +32,7 @@
 #include "device_routes.hpp" // #2240: device_agent_row_json, the REST builder the MCP rows mirror
 #include "guardian_backend_fleet_tags.hpp" // #2240: the closed token table the device schema enums mirror
 #include "guardian_push_builder.hpp" // kKnownGuardPairs: the refusal remediation names every pair
+#include "guardian_rule_body_shape.hpp" // SG-5: the shared rule type table and value sets
 #include "analytics_event_store.hpp" // real-AuthRoutes integration test (C1)
 #include "api_token_store.hpp"
 #include "command_capability.hpp" // #3685: CommandCapability / ClassificationError for classify_fn_for_test
@@ -7924,6 +7925,64 @@ TEST_CASE("MCP Guardian: create_guardian_rule creates a legacy yaml_source rule,
     CHECK(get_data["yaml_source"] == "# legacy\n");
 }
 
+TEST_CASE("MCP Guardian: create_guardian_rule refuses an unresolvable scope, an over-long name and "
+          "an unarmable spark/assertion pair, and stores nothing",
+          "[pg][mcp][integration][guardian][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.start("");
+    int rpc_id = 400;
+    const auto create = [&](nlohmann::json args) {
+        args["rule_id"] = "sg5-" + std::to_string(++rpc_id);
+        if (!args.contains("name"))
+            args["name"] = "n";
+        if (!args.contains("yaml_source") && !args.contains("spark"))
+            args["yaml_source"] = "# legacy\n";
+        nlohmann::json req = {{"jsonrpc", "2.0"}, {"method", "tools/call"}, {"id", rpc_id},
+                              {"params", {{"name", "create_guardian_rule"}, {"arguments", args}}}};
+        auto res = ts.call(req.dump());
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    };
+    const auto before = ts.audit_log.size();
+    int refusals = 0;
+    namespace guardian = yuzu::server::guardian;
+    const std::vector<std::pair<nlohmann::json, std::string_view>> refused = {
+        {nlohmann::json{{"scope_expr", "tag:env=prod"}}, guardian::kRuleScopeExprInvalidText},
+        {nlohmann::json{{"scope_expr", "ostyp != \"windows\""}},
+         guardian::kRuleScopeExprInvalidText},
+        {nlohmann::json{{"scope_expr", "NOT os == \"windows\""}},
+         guardian::kRuleScopeExprInvalidText},
+        {nlohmann::json{{"name", std::string(257, 'n')}}, guardian::kRuleNameText},
+        {nlohmann::json{{"yaml_source", std::string(65537, 'y')}}, guardian::kRuleYamlSourceText}};
+    for (const auto& [args, text] : refused) {
+        INFO(args.dump().substr(0, 80));
+        auto b = create(args);
+        REQUIRE(b.contains("error"));
+        CHECK(b["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(b["error"]["message"] == std::string(text));
+        ++refusals;
+    }
+    // A structured body whose assertion the spark does not arm with.
+    auto mismatch = create({{"spark", {{"type", "file-change"}, {"params", nlohmann::json::object()}}},
+                            {"assertion", {{"type", "service-running"}, {"params", {{"service_name", "x"}}}}}});
+    REQUIRE(mismatch.contains("error"));
+    CHECK(mismatch["error"]["message"] == "this spark type and assertion type cannot be armed together");
+    CHECK(ts.audit_log.size() == before + static_cast<std::size_t>(refusals) + 1);
+    for (std::size_t i = before; i < ts.audit_log.size(); ++i)
+        CHECK(ts.audit_log[i] == "guaranteed_state.rule.create|denied");
+    auto rules = store.list_rules();
+    REQUIRE(rules.has_value());
+    CHECK(rules->empty());
+
+    // A well-formed scope is accepted.
+    auto ok = create({{"scope_expr", "tag:env == \"prod\" AND ostype != \"linux\""}});
+    CHECK_FALSE(ok.contains("error"));
+}
+
 // #4644: an update bumps the stored version by one, so a lenient read
 // that saturated an above-INT64_MAX `version` to INT64_MAX made the next bump a signed
 // overflow. Strict and bounded to 1..INT32_MAX instead.
@@ -10817,6 +10876,668 @@ TEST_CASE("MCP get_guardian_device_compliance (seam-bypass tripwire): answers vi
     REQUIRE(body.contains("result"));
     auto data = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
     CHECK(data["baseline"]["name"] == "SEAM-BASELINE");
+}
+
+// ── Guardian Baseline read twins (list_guardian_baselines / get_guardian_baseline) ─────────────
+// Mirror GET /api/v1/guaranteed-state/baselines and .../baselines/{baseline_id}: global
+// GuaranteedState:Read only, a service-scoped token refused, the detail audited as
+// guaranteed_state.baseline.view BEFORE the not-found answer (set-and-proceed on MCP), the list
+// unaudited apart from the generic per-tool row.
+
+namespace {
+
+constexpr const char* kMcpBlSpecMarker = "MCP-BL-SPEC-MARKER";
+constexpr const char* kMcpBlEventMarker = "MCP-BL-EVENT-MARKER";
+
+// A deployed Baseline whose live members have drifted from its snapshot, an assignment, and a
+// raw census over two members. Returns the baseline id.
+std::string mcp_seed_drift_baseline(GuaranteedStateStore& store, BaselineStore& baselines) {
+    mcp_seed_rule(store, "bl-r1", "guard-one");
+    mcp_seed_rule(store, "bl-r2", "guard-two");
+    Baseline b;
+    b.name = "Drifted Baseline";
+    auto bid = baselines.create_baseline(b);
+    REQUIRE(bid.has_value());
+    // Snapshot = {bl-r1}; live members = {bl-r1, bl-r2}: drifted.
+    REQUIRE(baselines.set_members(*bid, {"bl-r1"}).has_value());
+    Baseline deployed = *baselines.get_baseline(*bid);
+    deployed.deployed_snapshot = nlohmann::json(std::vector<std::string>{"bl-r1"}).dump();
+    deployed.lifecycle = kBaselineDeployed;
+    REQUIRE(baselines.update_baseline(deployed).has_value());
+    REQUIRE(baselines.set_members(*bid, {"bl-r1", "bl-r2"}).has_value());
+    REQUIRE(baselines
+                .set_assignment(*bid, {{"g-prod", kAssignInclude}, {"g-jump", kAssignExclude}})
+                .has_value());
+    mcp_seed_status(store, "bl-e1", "WS-1", "bl-r1", "drift.detected", "2026-06-20T10:00:00Z");
+    mcp_seed_status(store, "bl-e2", "WS-2", "bl-r1", "guard.compliant", "2026-06-20T10:00:00Z");
+    mcp_seed_status(store, "bl-e3", "WS-1", "bl-r2", "guard.unhealthy", "2026-06-20T10:00:00Z");
+    // An event whose text must never reach a Baseline read.
+    GuaranteedStateEventRow e;
+    e.event_id = "bl-ev";
+    e.rule_id = "bl-r1";
+    e.agent_id = "WS-3";
+    e.event_type = "guard.compliant";
+    e.severity = "info";
+    e.detail_json = std::string("{\"note\":\"") + kMcpBlEventMarker + "\"}";
+    e.timestamp = "2026-06-21T10:00:00Z";
+    REQUIRE(store.insert_event(e).has_value());
+    return *bid;
+}
+
+nlohmann::json mcp_baseline_call(McpTestServer& ts, const std::string& tool, int rpc_id,
+                                 const std::string& args_json = {}) {
+    std::string body = R"({"jsonrpc":"2.0","method":"tools/call","id":)" + std::to_string(rpc_id) +
+                       R"(,"params":{"name":")" + tool + "\"";
+    if (!args_json.empty())
+        body += R"(,"arguments":)" + args_json;
+    body += "}}";
+    auto res = ts.call(body);
+    REQUIRE(res);
+    return nlohmann::json::parse(res->body);
+}
+
+nlohmann::json mcp_result_payload(const nlohmann::json& body) {
+    REQUIRE(body.contains("result"));
+    return nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+}
+
+// A seam double answering only the two Baseline reads.
+std::shared_ptr<yuzu::server::test::FnGuardianApi>
+mcp_baseline_seam(yuzu::server::test::FnGuardianApi::ListBaselinesFn list_fn,
+                  yuzu::server::test::FnGuardianApi::GetBaselineDetailFn detail_fn) {
+    return std::make_shared<yuzu::server::test::FnGuardianApi>(
+        yuzu::server::test::FnGuardianApi::ListRulesFn{},
+        yuzu::server::test::FnGuardianApi::GetRuleFn{},
+        yuzu::server::test::FnGuardianApi::StatusFn{},
+        yuzu::server::test::FnGuardianApi::AgentStatusFn{},
+        yuzu::server::test::FnGuardianApi::RuleStatusFn{},
+        yuzu::server::test::FnGuardianApi::DeviceGuardsFn{},
+        yuzu::server::test::FnGuardianApi::DeviceComplianceFn{},
+        yuzu::server::test::FnGuardianApi::ListEventsFn{}, std::move(list_fn),
+        std::move(detail_fn));
+}
+
+} // namespace
+
+TEST_CASE("MCP Guardian: list_guardian_baselines returns configuration rows with the drift flag "
+          "and group counts, and no census, spec or event",
+          "[pg][mcp][integration][guardian][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    const auto drifted = mcp_seed_drift_baseline(store, baseline_store);
+    Baseline draft;
+    draft.name = "A Draft Baseline";
+    REQUIRE(baseline_store.create_baseline(draft).has_value());
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    const auto body = mcp_baseline_call(ts, "list_guardian_baselines", 7001);
+    const auto data = mcp_result_payload(body);
+    REQUIRE(data["baselines"].is_array());
+    REQUIRE(data["baselines"].size() == 2);
+    // Ordered by name.
+    CHECK(data["baselines"][0]["name"] == "A Draft Baseline");
+    CHECK(data["baselines"][0]["lifecycle"] == "draft");
+    CHECK(data["baselines"][0]["drifted"] == false);
+    CHECK(data["baselines"][0]["member_count"] == 0);
+    CHECK(data["baselines"][1]["baseline_id"] == drifted);
+    CHECK(data["baselines"][1]["lifecycle"] == "deployed");
+    CHECK(data["baselines"][1]["drifted"] == true);
+    CHECK(data["baselines"][1]["member_count"] == 2);
+    CHECK(data["baselines"][1]["include_group_count"] == 1);
+    CHECK(data["baselines"][1]["exclude_group_count"] == 1);
+    CHECK(data["total"] == 2);
+    CHECK(data["truncated"] == false);
+    const std::string text = body["result"]["content"][0]["text"].get<std::string>();
+    for (const char* leak : {"census", kMcpBlEventMarker, "spec_json", "WS-1"})
+        CHECK(text.find(leak) == std::string::npos);
+    // The list writes no guaranteed_state.baseline.view row; only the generic per-tool row.
+    CHECK(ts.audit_log.back() == "mcp.list_guardian_baselines|success");
+    for (const auto& row : ts.audit_log)
+        CHECK(row.rfind("guaranteed_state.baseline.view", 0) == std::string::npos);
+}
+
+TEST_CASE("MCP Guardian: list_guardian_baselines on an empty catalogue is an empty list",
+          "[pg][mcp][integration][guardian][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    const auto data = mcp_result_payload(mcp_baseline_call(ts, "list_guardian_baselines", 7002));
+    REQUIRE(data["baselines"].is_array());
+    CHECK(data["baselines"].empty());
+    CHECK(data["total"] == 0);
+    CHECK(data["truncated"] == false);
+}
+
+TEST_CASE("MCP Guardian: a list cut at the cap reports the true total and truncated",
+          "[mcp][guardian][baselines]") {
+    auto seam_api = mcp_baseline_seam(
+        []() -> std::expected<yuzu::server::BaselineList, std::string> {
+            yuzu::server::BaselineList l;
+            for (int i = 0; i < 3; ++i) {
+                yuzu::server::BaselineSummary s;
+                s.baseline_id = "00000000000" + std::to_string(i);
+                s.name = "seam-" + std::to_string(i);
+                l.items.push_back(s);
+            }
+            l.total = 501;
+            l.truncated = true;
+            return l;
+        },
+        {});
+    McpTestServer ts;
+    ts.guardian_api_for_test = seam_api;
+    ts.start("readonly");
+
+    const auto data = mcp_result_payload(mcp_baseline_call(ts, "list_guardian_baselines", 7003));
+    CHECK(data["baselines"].size() == 3);
+    CHECK(data["total"] == 501);
+    CHECK(data["truncated"] == true);
+    CHECK(data["baselines"][0]["name"] == "seam-0");
+}
+
+TEST_CASE("MCP Guardian: a degraded list read is an internal error with retry_after_ms, never an "
+          "empty list",
+          "[mcp][guardian][baselines]") {
+    // The double's list is unwired, which it reports as a degrade.
+    McpTestServer ts;
+    ts.guardian_api_for_test = std::make_shared<yuzu::server::test::FnGuardianApi>();
+    ts.start("readonly");
+
+    const auto body = mcp_baseline_call(ts, "list_guardian_baselines", 7004);
+    REQUIRE(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["data"]["retry_after_ms"].get<int>() == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+    CHECK(body.dump().find("FnGuardianApi") == std::string::npos); // the internal error text
+}
+
+TEST_CASE("MCP Guardian: get_guardian_baseline carries the live members, the enforced snapshot, "
+          "the drift flag, the assignment and a raw per-member census",
+          "[pg][mcp][integration][guardian][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    const auto bid = mcp_seed_drift_baseline(store, baseline_store);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    const auto body = mcp_baseline_call(ts, "get_guardian_baseline", 7005,
+                                        R"({"baseline_id":")" + bid + R"("})");
+    const auto d = mcp_result_payload(body);
+    CHECK(d["baseline_id"] == bid);
+    CHECK(d["name"] == "Drifted Baseline");
+    CHECK(d["lifecycle"] == "deployed");
+    CHECK(d["drifted"] == true);
+    CHECK(d["member_count"] == 2);
+    CHECK(d["census_basis"] == "raw");
+    CHECK(d["census_member_set"] == "live");
+    CHECK(d["snapshot_state"] == "ok");
+    CHECK(d["deployed_snapshot_members"] == nlohmann::json::array({"bl-r1"}));
+    CHECK(d["assignment"]["include_groups"] == nlohmann::json::array({"g-prod"}));
+    CHECK(d["assignment"]["exclude_groups"] == nlohmann::json::array({"g-jump"}));
+    REQUIRE(d["members"].size() == 2);
+    CHECK(d["members"][0]["rule_id"] == "bl-r1");
+    CHECK(d["members"][0]["name"] == "guard-one");
+    CHECK(d["members"][0]["rule_resolved"] == true);
+    // WS-2 and WS-3 (the event seeded last) reported compliant for bl-r1, WS-1 drifted.
+    CHECK(d["members"][0]["census"]["compliant"] == 2);
+    CHECK(d["members"][0]["census"]["drifted"] == 1);
+    CHECK(d["members"][0]["census"]["total"] == 3);
+    CHECK(d["members"][1]["rule_id"] == "bl-r2");
+    CHECK(d["members"][1]["census"]["errored"] == 1);
+    CHECK(d["census"]["total"] == 4);
+    CHECK(d["census"]["compliant"] == 2);
+    CHECK(d["census"]["drifted"] == 1);
+    CHECK(d["census"]["errored"] == 1);
+    CHECK_FALSE(d.contains("audit_persisted"));
+    // No rule definition, no event text and no device id behind the census.
+    const std::string text = body["result"]["content"][0]["text"].get<std::string>();
+    for (const char* leak : {kMcpBlSpecMarker, kMcpBlEventMarker, "spec_json", "yaml_source",
+                             "detail_json", "WS-1", "WS-2", "WS-3", "\"events\""})
+        CHECK(text.find(leak) == std::string::npos);
+    // Audited as guaranteed_state.baseline.view against the Baseline id.
+    CHECK(ts.audit_log.back() == "guaranteed_state.baseline.view|success");
+    CHECK(ts.audit_target_ids.back() == bid);
+    CHECK(ts.audit_target_types.back() == "GuaranteedState");
+}
+
+TEST_CASE("MCP Guardian: get_guardian_baseline flags a member whose rule left the catalogue",
+          "[pg][mcp][integration][guardian][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    mcp_seed_rule(store, "bl-live", "live-guard");
+    Baseline b;
+    b.name = "Orphan Baseline";
+    auto bid = baseline_store.create_baseline(b);
+    REQUIRE(bid.has_value());
+    REQUIRE(baseline_store.set_members(*bid, {"bl-live", "bl-gone"}).has_value());
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    const auto d = mcp_result_payload(mcp_baseline_call(ts, "get_guardian_baseline", 7006,
+                                                        R"({"baseline_id":")" + *bid + R"("})"));
+    REQUIRE(d["members"].size() == 2);
+    CHECK(d["members"][0]["rule_id"] == "bl-gone");
+    CHECK(d["members"][0]["rule_resolved"] == false);
+    CHECK(d["members"][0]["name"] == "bl-gone");
+    CHECK(d["members"][1]["rule_resolved"] == true);
+}
+
+TEST_CASE("MCP Guardian: get_guardian_baseline reports an in-sync deployed Baseline, a draft and "
+          "an unreadable snapshot distinctly",
+          "[pg][mcp][integration][guardian][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    mcp_seed_rule(store, "bl-r1", "guard-one");
+    mcp_seed_rule(store, "bl-r2", "guard-two");
+
+    auto make = [&](const std::string& name, bool deploy, const std::string& snapshot) {
+        Baseline b;
+        b.name = name;
+        auto bid = baseline_store.create_baseline(b);
+        REQUIRE(bid.has_value());
+        REQUIRE(baseline_store.set_members(*bid, {"bl-r1", "bl-r2"}).has_value());
+        if (deploy) {
+            Baseline d = *baseline_store.get_baseline(*bid);
+            d.deployed_snapshot = snapshot;
+            d.lifecycle = kBaselineDeployed;
+            REQUIRE(baseline_store.update_baseline(d).has_value());
+        }
+        return *bid;
+    };
+    const auto in_sync = make("In Sync", true, R"(["bl-r1","bl-r2"])");
+    const auto draft = make("Draft", false, "");
+    const auto unreadable = make("Unreadable", true, "this is not json");
+    // Empty snapshot text is unreadable too (enforcement reads it as zero guards).
+    const auto unreadable_empty = make("Unreadable Empty", true, "");
+
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    const auto detail = [&](const std::string& id, int rpc) {
+        return mcp_result_payload(
+            mcp_baseline_call(ts, "get_guardian_baseline", rpc, R"({"baseline_id":")" + id + R"("})"));
+    };
+    const auto a = detail(in_sync, 7050);
+    CHECK(a["drifted"] == false);
+    CHECK(a["snapshot_state"] == "ok");
+    CHECK(a["deployed_snapshot_members"] == nlohmann::json::array({"bl-r1", "bl-r2"}));
+    CHECK(a["members"].size() == 2);
+
+    const auto b = detail(draft, 7051);
+    CHECK(b["lifecycle"] == "draft");
+    CHECK(b["drifted"] == false);
+    CHECK(b["snapshot_state"] == "none");
+    CHECK(b["deployed_snapshot_members"] == nlohmann::json::array());
+    CHECK(b["assignment"]["include_groups"] == nlohmann::json::array());
+    CHECK(b["assignment"]["exclude_groups"] == nlohmann::json::array());
+
+    const auto c = detail(unreadable, 7052);
+    CHECK(c["lifecycle"] == "deployed");
+    CHECK(c["drifted"] == true);
+    CHECK(c["snapshot_state"] == "unreadable");
+    CHECK(c["deployed_snapshot_members"] == nlohmann::json::array());
+
+    const auto e = detail(unreadable_empty, 7053);
+    CHECK(e["lifecycle"] == "deployed");
+    CHECK(e["drifted"] == true);
+    CHECK(e["snapshot_state"] == "unreadable");
+    CHECK(e["deployed_snapshot_members"] == nlohmann::json::array());
+}
+
+TEST_CASE("MCP Guardian: get_guardian_baseline carries an order-uncertain pair and an "
+          "unrecognised state as uncertain and unknown, with uncertain out of the total",
+          "[pg][mcp][integration][guardian][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    mcp_seed_rule(store, "bl-r1", "guard-one");
+    mcp_seed_deployed_baseline(baseline_store, "Census Baseline", {"bl-r1"});
+    // An earlier-stamped verdict after a later one leaves the row flagged order_uncertain.
+    mcp_seed_status(store, "cu-1", "WS-9", "bl-r1", "guard.compliant", "2026-06-20T10:00:10Z");
+    mcp_seed_status(store, "cu-2", "WS-9", "bl-r1", "drift.detected", "2026-06-20T10:00:00Z");
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{PQexec(
+            conn.get(),
+            "INSERT INTO guaranteed_state_store.guardian_agent_rule_status (agent_id, rule_id, "
+            "state, updated_at) VALUES ('WS-8', 'bl-r1', 'weird-state', 't')")};
+        REQUIRE(r.ok());
+    }
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    std::string id;
+    for (const auto& b : baseline_store.list_baselines())
+        id = b.baseline_id;
+    const auto d = mcp_result_payload(mcp_baseline_call(
+        ts, "get_guardian_baseline", 7053, R"({"baseline_id":")" + id + R"("})"));
+    REQUIRE(d["members"].size() == 1);
+    const auto& m = d["members"][0]["census"];
+    CHECK(m["compliant"] == 1);
+    CHECK(m["unknown"] == 1);
+    CHECK(m["uncertain"] == 1);
+    CHECK(m["total"] == 2);
+    CHECK(d["census"]["compliant"] == 1);
+    CHECK(d["census"]["unknown"] == 1);
+    CHECK(d["census"]["uncertain"] == 1);
+    CHECK(d["census"]["total"] == 2);
+}
+
+TEST_CASE("MCP Guardian: get_guardian_baseline on an unknown id answers not-found after the "
+          "audit row",
+          "[pg][mcp][integration][guardian][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    const auto body = mcp_baseline_call(ts, "get_guardian_baseline", 7007,
+                                        R"({"baseline_id":"ffffffffffff"})");
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK(body["error"]["message"] == "baseline not found");
+    // Audited BEFORE the answer: existence is never revealed without an audit attempt.
+    CHECK(ts.audit_log.back() == "guaranteed_state.baseline.view|not_found");
+    CHECK(ts.audit_target_ids.back() == "ffffffffffff");
+}
+
+TEST_CASE("MCP Guardian: get_guardian_baseline rejects a malformed or missing id with invalid "
+          "params and writes no audit row",
+          "[mcp][guardian][baselines]") {
+    McpTestServer ts; // no store wired: the id check runs before any read
+    ts.start("readonly");
+    const auto audit_before = ts.audit_log.size();
+
+    int rpc_id = 7100;
+    for (const char* bad : {"short", "A1B2C3D4E5F6", "a1b2c3d4e5f6a", "a1b2c3d4e5fg", "bl-s3", ""}) {
+        INFO("baseline_id=" << bad);
+        const auto body = mcp_baseline_call(ts, "get_guardian_baseline", ++rpc_id,
+                                            std::string(R"({"baseline_id":")") + bad + R"("})");
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    }
+    const auto missing = mcp_baseline_call(ts, "get_guardian_baseline", 7199, "{}");
+    REQUIRE(missing.contains("error"));
+    CHECK(missing["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    for (std::size_t i = audit_before; i < ts.audit_log.size(); ++i)
+        CHECK(ts.audit_log[i].rfind("guaranteed_state.baseline.view", 0) == std::string::npos);
+}
+
+TEST_CASE("MCP Guardian: a degraded detail read is an internal error with retry_after_ms, never "
+          "not-found, and writes no audit row",
+          "[mcp][guardian][baselines]") {
+    // The double's detail read is unwired, which it reports as a degrade.
+    McpTestServer ts;
+    ts.guardian_api_for_test = std::make_shared<yuzu::server::test::FnGuardianApi>();
+    ts.start("readonly");
+
+    const auto body = mcp_baseline_call(ts, "get_guardian_baseline", 7008,
+                                        R"({"baseline_id":"abcdefabcdef"})");
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["data"]["retry_after_ms"].get<int>() == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+    CHECK(body["error"]["message"] != "baseline not found");
+    for (const auto& row : ts.audit_log)
+        CHECK(row.rfind("guaranteed_state.baseline.view", 0) == std::string::npos);
+}
+
+TEST_CASE("MCP Guardian: get_guardian_baseline still answers when the audit row cannot persist, "
+          "and says so",
+          "[mcp][guardian][baselines]") {
+    yuzu::server::BaselineDetail seam_detail;
+    seam_detail.summary.baseline_id = "abcdefabcdef";
+    seam_detail.summary.name = "seam-only-baseline";
+    auto seam_api = mcp_baseline_seam(
+        {}, [seam_detail](const std::string& id)
+                -> std::expected<std::optional<yuzu::server::BaselineDetail>,
+                                 yuzu::server::GuaranteedStateReadError> {
+            if (id == "abcdefabcdef")
+                return seam_detail;
+            return std::optional<yuzu::server::BaselineDetail>{};
+        });
+    McpTestServer ts;
+    ts.guardian_api_for_test = seam_api;
+    ts.audit_fail_action_result_ = "guaranteed_state.baseline.view|success";
+    ts.start("readonly");
+
+    // MCP is set-and-proceed (unlike the REST twin, which fails closed with a 503).
+    const auto d = mcp_result_payload(mcp_baseline_call(
+        ts, "get_guardian_baseline", 7009, R"({"baseline_id":"abcdefabcdef"})"));
+    CHECK(d["name"] == "seam-only-baseline");
+    CHECK(d["audit_persisted"] == false);
+    CHECK(ts.audit_log.back() == "guaranteed_state.baseline.view|success");
+}
+
+TEST_CASE("MCP Guardian: an unknown id whose audit row cannot persist is still not-found, and "
+          "the error says the audit was not persisted",
+          "[mcp][guardian][baselines]") {
+    auto seam_api = mcp_baseline_seam(
+        {}, [](const std::string&) -> std::expected<std::optional<yuzu::server::BaselineDetail>,
+                                                    yuzu::server::GuaranteedStateReadError> {
+            return std::optional<yuzu::server::BaselineDetail>{};
+        });
+    McpTestServer ts;
+    ts.guardian_api_for_test = seam_api;
+    ts.audit_fail_action_result_ = "guaranteed_state.baseline.view|not_found";
+    ts.start("readonly");
+
+    const auto body = mcp_baseline_call(ts, "get_guardian_baseline", 7010,
+                                        R"({"baseline_id":"abcdefabcdef"})");
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    const auto msg = body["error"]["message"].get<std::string>();
+    CHECK(msg.find("baseline not found") != std::string::npos);
+    CHECK(msg.find("audit not persisted") != std::string::npos);
+}
+
+TEST_CASE("MCP Guardian: a service-scoped token is refused both Baseline tools before any read "
+          "or Baseline audit row",
+          "[mcp][guardian][baselines][security]") {
+    McpTestServer ts; // no store wired: proves the gate short-circuits first
+    ts.mock_token_scope_service = "printers";
+    ts.start("readonly");
+
+    int rpc_id = 7200;
+    for (const auto& [tool, args] :
+         {std::pair<std::string, std::string>{"list_guardian_baselines", ""},
+          {"get_guardian_baseline", R"({"baseline_id":"abcdefabcdef"})"}}) {
+        INFO(tool);
+        const auto body = mcp_baseline_call(ts, tool, ++rpc_id, args);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+        // No ServiceScopeClass: C8 default-deny refuses it before the handler runs.
+        CHECK(ts.audit_log.back() == "mcp." + tool + "|denied");
+    }
+    // Each refusal left exactly one denial row in the audit log, for both twins.
+    for (const char* tool : {"list_guardian_baselines", "get_guardian_baseline"}) {
+        INFO(tool);
+        CHECK(std::count(ts.audit_log.begin(), ts.audit_log.end(),
+                         std::string("mcp.") + tool + "|denied") == 1);
+    }
+    for (const auto& row : ts.audit_log)
+        CHECK(row.rfind("guaranteed_state.baseline.view", 0) == std::string::npos);
+}
+
+// This case STUBS the permission hook: it pins that both handlers call
+// perm_fn(GuaranteedState, Read) before any read or audit row. That a group-confined grant really
+// fails that call is shown by the real-gate case below.
+TEST_CASE("MCP Guardian: both Baseline tools call perm_fn(GuaranteedState, Read) and stop on a "
+          "refusal, before any read or audit row (stubbed hook)",
+          "[mcp][guardian][baselines][security]") {
+    McpTestServer ts; // no store wired
+    ts.perm_override_for_test = [](const std::string& securable, const std::string& op) {
+        return !(securable == "GuaranteedState" && op == "Read");
+    };
+    ts.start("");
+
+    int rpc_id = 7300;
+    for (const auto& [tool, args] :
+         {std::pair<std::string, std::string>{"list_guardian_baselines", ""},
+          {"get_guardian_baseline", R"({"baseline_id":"abcdefabcdef"})"}}) {
+        INFO(tool);
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                           std::to_string(++rpc_id) + R"(,"params":{"name":")" + tool +
+                           R"(","arguments":)" + (args.empty() ? "{}" : args) + "}}");
+        REQUIRE(res);
+        // perm_fn answers its own 403 (the harness mimics require_permission).
+        CHECK(res->status == 403);
+    }
+    for (const auto& row : ts.audit_log)
+        CHECK(row.rfind("guaranteed_state.baseline.view", 0) == std::string::npos);
+}
+
+TEST_CASE("MCP Guardian: a tier that does not permit the tools refuses both Baseline tools "
+          "before any read or Baseline audit row",
+          "[mcp][guardian][baselines][security]") {
+    McpTestServer ts; // no store wired: proves the tier check short-circuits first
+    ts.start("bogus-tier"); // an unknown tier is denied for every operation
+
+    int rpc_id = 7320;
+    for (const auto& [tool, args] :
+         {std::pair<std::string, std::string>{"list_guardian_baselines", ""},
+          {"get_guardian_baseline", R"({"baseline_id":"abcdefabcdef"})"}}) {
+        INFO(tool);
+        const auto body = mcp_baseline_call(ts, tool, ++rpc_id, args);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kTierDenied);
+    }
+    for (const auto& row : ts.audit_log)
+        CHECK(row.rfind("guaranteed_state.baseline.view", 0) == std::string::npos);
+}
+
+TEST_CASE("MCP Guardian Baseline tools: the tier, annotations and schemas are pinned",
+          "[mcp][guardian][baselines]") {
+    McpTestServer ts;
+    ts.start("readonly");
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":7400})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    nlohmann::json list_tool, get_tool;
+    for (const auto& t : body["result"]["tools"]) {
+        if (t["name"] == "list_guardian_baselines")
+            list_tool = t;
+        if (t["name"] == "get_guardian_baseline")
+            get_tool = t;
+    }
+    REQUIRE_FALSE(list_tool.is_null());
+    REQUIRE_FALSE(get_tool.is_null());
+    for (const auto* t : {&list_tool, &get_tool}) {
+        CHECK((*t)["annotations"]["readOnlyHint"] == true);
+        CHECK((*t)["annotations"]["destructiveHint"] == false);
+        CHECK((*t)["inputSchema"]["additionalProperties"] == false);
+        REQUIRE((*t).contains("outputSchema"));
+    }
+    // A bounded input: the id is exactly 12 lowercase hex and required.
+    CHECK(get_tool["inputSchema"]["required"] == nlohmann::json::array({"baseline_id"}));
+    CHECK(get_tool["inputSchema"]["properties"]["baseline_id"]["pattern"] == "^[0-9a-f]{12}$");
+    CHECK(get_tool["inputSchema"]["properties"]["baseline_id"]["maxLength"] == 12);
+    // The typed outputs name the fields the REST twin returns, and no event/spec/device field.
+    const auto list_out = list_tool["outputSchema"].dump();
+    for (const char* f : {"baselines", "total", "truncated", "drifted", "snapshot_state",
+                          "member_count", "include_group_count"})
+        CHECK(list_out.find(f) != std::string::npos);
+    const auto get_out = get_tool["outputSchema"].dump();
+    for (const char* f : {"members", "deployed_snapshot_members", "assignment", "census",
+                          "census_basis", "census_member_set", "snapshot_state", "rule_resolved",
+                          "audit_persisted"})
+        CHECK(get_out.find(f) != std::string::npos);
+    for (const char* absent : {"spec_json", "yaml_source", "events", "agent_id"})
+        CHECK(get_out.find(absent) == std::string::npos);
+    // The description says the census is raw and the read is audited.
+    const auto desc = get_tool["description"].get<std::string>();
+    CHECK(desc.find("raw") != std::string::npos);
+    CHECK(desc.find("dashboard") != std::string::npos);
+    CHECK(desc.find("guaranteed_state.baseline.view") != std::string::npos);
+}
+
+TEST_CASE("MCP Guardian Baseline tools (seam-bypass tripwire): both answer via the GuardianApi "
+          "seam, not the raw store",
+          "[pg][mcp][integration][guardian][twins][baselines]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    // Nothing in the real store: a revert to the raw store would answer an empty list and a
+    // not-found.
+    yuzu::server::BaselineDetail seam_detail;
+    seam_detail.summary.baseline_id = "abcdefabcdef";
+    seam_detail.summary.name = "seam-only-baseline";
+    auto seam_api = mcp_baseline_seam(
+        []() -> std::expected<yuzu::server::BaselineList, std::string> {
+            yuzu::server::BaselineList l;
+            yuzu::server::BaselineSummary s;
+            s.baseline_id = "abcdefabcdef";
+            s.name = "seam-only-baseline";
+            l.items.push_back(s);
+            l.total = 1;
+            return l;
+        },
+        [seam_detail](const std::string& id)
+            -> std::expected<std::optional<yuzu::server::BaselineDetail>,
+                             yuzu::server::GuaranteedStateReadError> {
+            if (id == "abcdefabcdef")
+                return seam_detail;
+            return std::optional<yuzu::server::BaselineDetail>{};
+        });
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.guardian_api_for_test = seam_api;
+    ts.start("readonly");
+
+    const auto list = mcp_result_payload(mcp_baseline_call(ts, "list_guardian_baselines", 7500));
+    REQUIRE(list["baselines"].size() == 1);
+    CHECK(list["baselines"][0]["name"] == "seam-only-baseline");
+    const auto one = mcp_result_payload(mcp_baseline_call(
+        ts, "get_guardian_baseline", 7501, R"({"baseline_id":"abcdefabcdef"})"));
+    CHECK(one["name"] == "seam-only-baseline");
 }
 
 TEST_CASE("MCP list_guardian_events (seam-bypass tripwire): answers via the GuardianApi "
@@ -14543,9 +15264,6 @@ TEST_CASE("MCP get_device_live: strict arguments (object, agent_id 1..256 and ne
         R"({"agent_id":"WS-1","kind":"uptime","sql":"select 1"})",
         R"({"agent_id":"WS-1","kind":"uptime","params":{"x":"y"}})",
         R"({"agent_id":"WS-1","kind":"uptime","approval_id":"a-1"})",
-        R"("a string")",
-        R"([])",
-        R"(null)",
     };
     for (const auto& args : bad) {
         INFO(args);
@@ -14573,6 +15291,21 @@ TEST_CASE("MCP get_device_live: strict arguments (object, agent_id 1..256 and ne
     CHECK(mcp_live_count(metrics, "unknown", "internal") == 0.0);
     for (const char* kind : {"uptime", "processes", "unknown"})
         CHECK(mcp_live_count(metrics, kind, "bad_device_id") == 0.0);
+
+    // A scalar, array or null `arguments` is refused by the ONE server-wide shape check (SG-5)
+    // before this tool's own checks run: the same -32602 and nothing sent or counted, but that
+    // check writes its one denied row, which this tool's own refusals do not.
+    for (const char* bad_args : {R"("a string")", R"([])", R"(null)", "5"}) {
+        INFO(bad_args);
+        const auto rows = ts.audit_log.size();
+        auto res = ts.call(live_req(bad_args));
+        const auto err = live_error(res);
+        CHECK(err["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(err["message"] == "arguments must be a JSON object");
+        CHECK(ts.audit_log.size() == rows + 1);
+    }
+    CHECK(probe.calls == 0);
+    CHECK(budget.active() == 0);
 }
 
 TEST_CASE("MCP get_device_live: agent_id is accepted at 256 characters and refused at 257",
@@ -35762,6 +36495,51 @@ TEST_CASE("MCP update_management_group: happy path renames a group",
     CHECK(updated->name == "New Name");
 }
 
+TEST_CASE("MCP update_management_group: a call naming no writable field, or an unknown one, is "
+          "refused and changes nothing; the approval and retry members are allowed",
+          "[mcp][pg][management_group][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::server::ManagementGroup g;
+    g.name = "Keep Name";
+    g.membership_type = "static";
+    g.created_by = "admin";
+    auto created = store.create_group(g);
+    REQUIRE(created.has_value());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.start();
+    const auto call = [&](const std::string& extra) {
+        return ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":61,)"
+                       R"("params":{"name":"update_management_group","arguments":{"group_id":")" +
+                       *created + "\"" + extra + "}}}");
+    };
+    for (const char* extra : {"", R"(,"membership":"dynamic")", R"(,"name":"Renamed","nmae":"x")",
+                              R"(,"id":"echo")"}) {
+        INFO("extra: " << extra);
+        auto res = call(extra);
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == -32602);
+    }
+    auto unchanged = store.get_group(*created);
+    REQUIRE(unchanged.has_value());
+    CHECK(unchanged->name == "Keep Name");
+
+    // idempotency_key rides along on an approval-gated call and is not an unknown member.
+    auto ok = call(R"(,"name":"Renamed","idempotency_key":"k-1")");
+    REQUIRE(ok);
+    CHECK(nlohmann::json::parse(ok->body).contains("result"));
+    auto renamed = store.get_group(*created);
+    REQUIRE(renamed.has_value());
+    CHECK(renamed->name == "Renamed");
+}
+
 TEST_CASE("MCP update_management_group: RBAC denial (ManagementGroup:Write) blocks the call",
           "[mcp][management_group]") {
     McpTestServer ts;
@@ -35824,6 +36602,84 @@ std::string mg_seed_group(yuzu::server::ManagementGroupStore& store, const std::
 }
 
 } // namespace
+
+TEST_CASE(
+    "MCP update_management_group: a group read that cannot answer is a retryable store fault, "
+    "not \"group not found\"",
+    "[mcp][pg][management_group][degrade]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto gid = mg_seed_group(store, "mcp-read-degraded");
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.start();
+    {
+        auto held = hold_all_leases(pool); // the store's own read cannot get a connection
+        auto res = ts.call(mg_update_body({{"group_id", gid}, {"name", "renamed"}}));
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInternalError);
+        CHECK(body["error"]["message"] == "management group store unavailable");
+        REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+        CHECK(body["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
+        CHECK_FALSE(body.contains("result"));
+        // The degraded read writes the generic failure row (a closed token, no caller bytes).
+        CHECK(std::count(ts.audit_log.begin(), ts.audit_log.end(),
+                         "mcp.update_management_group|failure") == 1);
+    }
+    // With the pool back, the group is unchanged and a real absence is still "group not found".
+    const auto g = store.get_group(gid);
+    REQUIRE(g.has_value());
+    CHECK(g->name == "mcp-read-degraded");
+    auto absent = ts.call(mg_update_body({{"group_id", "no-such-group"}, {"name", "x"}}));
+    REQUIRE(absent);
+    auto abody = nlohmann::json::parse(absent->body);
+    REQUIRE(abody.contains("error"));
+    CHECK(abody["error"]["code"] == kInvalidParams);
+    CHECK(abody["error"]["message"] == "group not found");
+}
+
+TEST_CASE("MCP list_management_groups: a read that cannot answer is a retryable store fault, not "
+          "an empty list",
+          "[mcp][pg][management_group][degrade]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    (void)mg_seed_group(store, "mcp-list-degraded");
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.start();
+    const std::string call =
+        R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_management_groups","arguments":{}}})";
+    {
+        auto held = hold_all_leases(pool);
+        auto res = ts.call(call);
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInternalError);
+        CHECK(body["error"]["message"] == "management group store unavailable");
+        REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+        CHECK(body["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
+        CHECK_FALSE(body.contains("result"));
+        CHECK(std::count(ts.audit_log.begin(), ts.audit_log.end(),
+                         "mcp.list_management_groups|failure") == 1);
+    }
+    // With the pool back the same call lists the group.
+    auto ok = ts.call(call);
+    REQUIRE(ok);
+    CHECK(ok->body.find("mcp-list-degraded") != std::string::npos);
+    CHECK(std::count(ts.audit_log.begin(), ts.audit_log.end(),
+                     "mcp.list_management_groups|success") == 1);
+}
 
 TEST_CASE("MCP update_management_group: an unstorable attempted row refuses the update, retryable, "
           "and the group is unchanged",
@@ -55403,6 +56259,60 @@ TEST_CASE("MCP Guardian: a draft Baseline reports the zero summary, equal to the
     CHECK(seam->calls.load() == 0); // a draft Baseline never reads the store for the summary
 }
 
+// The REST and MCP Baseline reads are two transports over ONE projection: for the same seeded
+// store the parsed JSON is equal once the transport-specific keys are removed.
+TEST_CASE("MCP Guardian: the Baseline list and detail equal the REST data for the same store",
+          "[pg][mcp][integration][guardian][baselines][twins]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    const auto drifted = mcp_seed_drift_baseline(store, baseline_store);
+    mcp_seed_rule(store, "bl-r3", "guard-three");
+    mcp_deploy_baseline(baseline_store, "In Sync", {"bl-r3"});
+    Baseline draft;
+    draft.name = "A Draft";
+    auto draft_id = baseline_store.create_baseline(draft);
+    REQUIRE(draft_id.has_value());
+
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+    GuardianRestTwin rest(&store, &baseline_store);
+
+    // List: MCP {baselines,total,truncated} against REST {data, pagination}.
+    const auto mcp_list = mcp_result_payload(mcp_baseline_call(ts, "list_guardian_baselines", 7600));
+    auto rest_list_res = rest.sink.Get("/api/v1/guaranteed-state/baselines");
+    REQUIRE(rest_list_res);
+    REQUIRE(rest_list_res->status == 200);
+    const auto rest_list = nlohmann::json::parse(rest_list_res->body);
+    CHECK(mcp_list["baselines"] == rest_list["data"]);
+    CHECK(mcp_list["total"] == rest_list["pagination"]["total"]);
+    CHECK(mcp_list["truncated"] == rest_list["pagination"]["truncated"]);
+    CHECK(mcp_list["baselines"].size() == 3);
+
+    // Detail: every Baseline, the MCP-only key removed.
+    int rpc = 7610;
+    std::vector<std::string> ids{drifted, *draft_id};
+    for (const auto& b : baseline_store.list_baselines())
+        if (b.name == "In Sync")
+            ids.push_back(b.baseline_id);
+    for (const auto& id : ids) {
+        INFO(id);
+        auto mcp_detail = mcp_result_payload(mcp_baseline_call(
+            ts, "get_guardian_baseline", ++rpc, R"({"baseline_id":")" + id + R"("})"));
+        mcp_detail.erase("audit_persisted");
+        const auto rest_detail =
+            rest_twin_data(rest, ("/api/v1/guaranteed-state/baselines/" + id).c_str());
+        CHECK(mcp_detail == rest_detail);
+        CHECK(mcp_detail.contains("snapshot_state"));
+        CHECK(mcp_detail.contains("census_member_set"));
+    }
+}
+
 // On MCP: a flagged represented pair outside the snapshot is not counted in uncertain_guards.
 TEST_CASE("MCP Guardian: a flagged represented pair outside the snapshot is not counted in "
           "uncertain_guards (#7217)",
@@ -63365,6 +64275,81 @@ TEST_CASE("MCP execution tools: past a permit-all permission check a service-sco
     CHECK(after->status == before->status);
 }
 
+// The real gates (production session admission, the production permission check over a real
+// RbacStore and ManagementGroupStore): a caller whose GuaranteedState:Read comes only through a
+// management group is refused both tools, a global holder is served, and a service-scoped token is
+// refused by the default-deny. No Baseline audit row is written for a refused caller.
+TEST_CASE("MCP Guardian: over the real gates a group-confined Read caller is refused both Baseline "
+          "tools and a global Read caller is served",
+          "[pg][mcp][guardian][baselines][security][owner_rig]") {
+    YUZU_REQUIRE_PG_DB_TPL(rig_db, yuzu::test::response_execution_authz_tpl);
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    mcp_seed_rule(store, "bl-r1", "guard-one");
+    mcp_deploy_baseline(baseline_store, "Real Gate Baseline", {"bl-r1"});
+    std::string bid;
+    for (const auto& b : baseline_store.list_baselines())
+        bid = b.baseline_id;
+
+    OwnerRig r{rig_db.dsn()};
+    // mina holds GuaranteedState:Read globally; bob holds the same role only through his group.
+    REQUIRE(r.rbac.create_role({"GuardBaselineReaderMcp", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"GuardBaselineReaderMcp", "GuaranteedState", "Read", "allow"})
+                .has_value());
+    REQUIRE(r.rbac.assign_role({"user", "mina", "GuardBaselineReaderMcp"}).has_value());
+    REQUIRE(r.mgmt.assign_role({r.bob_group, "user", "bob", "GuardBaselineReaderMcp"}).has_value());
+    // Positive control: bob's group grant is real (scoped to his device) and is NOT global.
+    CHECK(r.rbac.check_scoped_permission("bob", "GuaranteedState", "Read", "a1", &r.mgmt));
+    CHECK_FALSE(r.rbac.check_permission("bob", "GuaranteedState", "Read"));
+    CHECK(r.rbac.check_permission("mina", "GuaranteedState", "Read"));
+
+    McpTestServer ts;
+    r.wire_mcp(ts);
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.start("readonly");
+
+    const std::string get_args = R"({"baseline_id":")" + bid + R"("})";
+    // The global holder is served both reads.
+    {
+        auto list = mcp_tool_as(ts, r.creds.mcp_mina, "list_guardian_baselines", "{}");
+        REQUIRE(list);
+        CHECK_FALSE(mcp_is_error(list));
+        CHECK(list->body.find("Real Gate Baseline") != std::string::npos);
+        auto one = mcp_tool_as(ts, r.creds.mcp_mina, "get_guardian_baseline", get_args);
+        REQUIRE(one);
+        CHECK_FALSE(mcp_is_error(one));
+    }
+    const auto views_before = std::count(ts.audit_log.begin(), ts.audit_log.end(),
+                                         "guaranteed_state.baseline.view|success");
+    CHECK(views_before == 1);
+    // The group-only caller is refused both, and nothing of the Baseline is disclosed.
+    for (const auto& [tool, args] : {std::pair<std::string, std::string>{"list_guardian_baselines", "{}"},
+                                     {"get_guardian_baseline", get_args}}) {
+        INFO(tool);
+        auto res = mcp_tool_as(ts, r.creds.mcp_bob, tool, args);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("Real Gate Baseline") == std::string::npos);
+        CHECK(res->body.find("bl-r1") == std::string::npos);
+    }
+    // A service-scoped token is refused by the default-deny whatever its minter holds.
+    for (const auto& [tool, args] : {std::pair<std::string, std::string>{"list_guardian_baselines", "{}"},
+                                     {"get_guardian_baseline", get_args}}) {
+        INFO(tool);
+        auto res = mcp_tool_as(ts, r.creds.mcp_svc_a, tool, args);
+        REQUIRE(mcp_is_error(res));
+        CHECK(res->body.find("Real Gate Baseline") == std::string::npos);
+    }
+    // Only the global holder's read wrote a Baseline view row.
+    CHECK(std::count(ts.audit_log.begin(), ts.audit_log.end(),
+                     "guaranteed_state.baseline.view|success") == views_before);
+}
+
 // #5557: a corrupted service-scoped ENGINE credential gets no unrestricted list_executions.
 // Through the real-session seam, so the production admission and the real fleet-read gate decide.
 namespace {
@@ -67902,6 +68887,788 @@ TEST_CASE("MCP get_device_live process_tree: the connections pair is optional da
     }
 }
 
+// ── management-group tools: a wrong-typed string argument is refused, never defaulted (SG-5) ─────
+//
+// `param_str` reads a present non-string as ABSENT, so `principal_type: 5` read as "user" and a
+// numeric `group_id` read as "group_id is required". The seven management-group tools now read
+// their string arguments through the strict accessor: a present non-string answers -32602
+// "<field> must be a string" and never reaches a store. TWELVE reads in seven tools. Run at the
+// EMPTY mcp_tier (`ts.start()`), the caller class for which no schema gate runs: for the
+// approval-gated write tools a supervised-tier token is refused earlier by the schema gate, so
+// this handler check is defence in depth there, and the only line for the ungated read tools.
+
+namespace {
+
+nlohmann::json mg_tool_call(McpTestServer& ts, const std::string& tool, const nlohmann::json& args) {
+    nlohmann::json req = {{"jsonrpc", "2.0"},
+                          {"method", "tools/call"},
+                          {"id", 1},
+                          {"params", {{"name", tool}, {"arguments", args}}}};
+    auto res = ts.call(req.dump());
+    REQUIRE(res);
+    return nlohmann::json::parse(res->body);
+}
+
+} // namespace
+
+TEST_CASE("MCP management-group tools: a wrong-typed string argument is -32602, never defaulted",
+          "[mcp][integration][management_group][sg5]") {
+    McpTestServer ts;
+    ts.start(); // no tier: the handler is the only check
+
+    struct Row {
+        const char* tool;
+        nlohmann::json base; // valid-looking arguments
+        const char* field;   // the field replaced with a wrong type
+    };
+    const std::vector<Row> rows = {
+        {"preview_management_group_agent_count", {{"command_id", "c"}, {"plugin", "p"}}, "command_id"},
+        {"preview_management_group_agent_count", {{"command_id", "c"}, {"plugin", "p"}}, "plugin"},
+        {"create_management_group", {{"name", "n"}}, "name"},
+        {"get_management_group", {{"group_id", "abc"}}, "group_id"},
+        {"update_management_group", {{"group_id", "abc"}}, "group_id"},
+        {"add_management_group_member", {{"group_id", "abc"}, {"agent_id", "a"}}, "group_id"},
+        {"add_management_group_member", {{"group_id", "abc"}, {"agent_id", "a"}}, "agent_id"},
+        {"list_management_group_roles", {{"group_id", "abc"}}, "group_id"},
+        {"assign_management_group_role",
+         {{"group_id", "abc"}, {"principal_id", "p"}, {"role_name", "Viewer"}}, "group_id"},
+        {"assign_management_group_role",
+         {{"group_id", "abc"}, {"principal_id", "p"}, {"role_name", "Viewer"}}, "principal_type"},
+        {"assign_management_group_role",
+         {{"group_id", "abc"}, {"principal_id", "p"}, {"role_name", "Viewer"}}, "principal_id"},
+        {"assign_management_group_role",
+         {{"group_id", "abc"}, {"principal_id", "p"}, {"role_name", "Viewer"}}, "role_name"},
+    };
+    REQUIRE(rows.size() == 12); // the twelve strict reads
+
+    for (const auto& row : rows) {
+        for (const nlohmann::json& bad :
+             {nlohmann::json(5), nlohmann::json(nullptr), nlohmann::json(true),
+              nlohmann::json::array({"x"}), nlohmann::json::object({{"a", 1}})}) {
+            INFO(row.tool << " " << row.field << "=" << bad.dump());
+            auto args = row.base;
+            args[row.field] = bad;
+            const auto body = mg_tool_call(ts, row.tool, args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == kInvalidParams);
+            CHECK(body["error"]["message"] == std::string(row.field) + " must be a string");
+        }
+    }
+}
+
+TEST_CASE("MCP assign_management_group_role: principal_type 5 or null never grants as 'user'; "
+          "an absent principal_type still does",
+          "[mcp][pg][management_group][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::server::ManagementGroup g;
+    g.name = "SG5 Role Target";
+    g.membership_type = "static";
+    g.created_by = "admin";
+    auto created = store.create_group(g);
+    REQUIRE(created.has_value());
+    yuzu::server::pg::PgPool bad_pool{
+        {.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1", .size = 1}};
+    yuzu::server::RbacStore closed_rbac{bad_pool};
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.rbac_store_for_test = &closed_rbac;
+    ts.start();
+
+    for (const nlohmann::json& bad : {nlohmann::json(5), nlohmann::json(nullptr)}) {
+        INFO("principal_type=" << bad.dump());
+        const auto body = mg_tool_call(ts, "assign_management_group_role",
+                                       {{"group_id", *created},
+                                        {"principal_type", bad},
+                                        {"principal_id", "alice"},
+                                        {"role_name", "Operator"}});
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(store.get_group_roles(*created).empty()); // in particular no "user" grant
+    }
+
+    // Absent still defaults to "user" (the schema default): the assignment goes through.
+    const auto ok = mg_tool_call(ts, "assign_management_group_role",
+                                 {{"group_id", *created},
+                                  {"principal_id", "alice"},
+                                  {"role_name", "Operator"}});
+    CHECK_FALSE(ok.contains("error"));
+    auto roles = store.get_group_roles(*created);
+    REQUIRE(roles.size() == 1);
+    CHECK(roles[0].principal_type == "user");
+}
+
+TEST_CASE("MCP get_management_group and list_management_group_roles: a wrong-typed group_id at a "
+          "production read tier is 'must be a string', not 'is required'",
+          "[mcp][integration][management_group][sg5]") {
+    // The two read tools are never approval-gated, so no schema gate runs in front of them for a
+    // tiered token either: the handler's own check is the only one, and the message a production
+    // caller sees changes from "group_id is required".
+    McpTestServer ts;
+    ts.start("readonly");
+    for (const char* tool : {"get_management_group", "list_management_group_roles"}) {
+        INFO(tool);
+        const auto body = mg_tool_call(ts, tool, {{"group_id", 5}});
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"] == "group_id must be a string");
+    }
+}
+
+TEST_CASE("MCP create_management_group and update_management_group: a membership_type outside "
+          "{static, dynamic} is -32602 on both tools",
+          "[mcp][integration][management_group][sg5]") {
+    McpTestServer ts;
+    ts.start(); // no tier: the handler is the only check
+    for (const char* bad : {"manual", "Static", "", " dynamic"}) {
+        INFO("membership_type=" << bad);
+        const auto c = mg_tool_call(ts, "create_management_group",
+                                    {{"name", "mt-bad"}, {"membership_type", bad}});
+        REQUIRE(c.contains("error"));
+        CHECK(c["error"]["code"] == kInvalidParams);
+        CHECK(c["error"]["message"] == "membership_type must be 'static' or 'dynamic'");
+        const auto u = mg_tool_call(ts, "update_management_group",
+                                    {{"group_id", "abc"}, {"membership_type", bad}});
+        REQUIRE(u.contains("error"));
+        CHECK(u["error"]["code"] == kInvalidParams);
+        CHECK(u["error"]["message"] == "membership_type must be 'static' or 'dynamic'");
+    }
+}
+
+// ── server-wide `params` and `arguments` shape (SG-5, commit 8) ───────────────────────────────────
+//
+// `arguments` must be a JSON object for EVERY tool, not only a registry tool: a legacy tool used to
+// run with defaults, answer "<field> is required", or throw out of a direct `args.value(...)`.
+// A non-object `params` used to throw out of `params.value("arguments", ...)` itself.
+
+TEST_CASE("MCP tools/call: a non-object params is -32602 and writes no audit row",
+          "[mcp][integration][sg5]") {
+    McpTestServer ts;
+    ts.start();
+    const auto before = ts.audit_log.size();
+    for (const char* bad : {"null", "[]", "[1]", "5", "\"x\"", "true"}) {
+        INFO("params=" << bad);
+        auto res = ts.call(std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":)") +
+                           bad + "}");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"] == "params must be a JSON object");
+    }
+    CHECK(ts.audit_log.size() == before);
+}
+
+TEST_CASE("MCP tools/call: a non-object arguments is refused for a LEGACY tool and a Guardian tool, "
+          "with one denied audit row; absent arguments and {} still run",
+          "[mcp][integration][sg5]") {
+    McpTestServer ts;
+    ts.start();
+    for (const char* tool : {"list_agents", "create_management_group", "create_guardian_rule"}) {
+        for (const char* bad : {"null", "5", "[]", "\"x\"", "true"}) {
+            INFO(tool << " arguments=" << bad);
+            const auto before = ts.audit_log.size();
+            auto res = ts.call(std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":")") +
+                               tool + R"(","arguments":)" + bad + "}}");
+            REQUIRE(res);
+            const auto body = nlohmann::json::parse(res->body);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == kInvalidParams);
+            CHECK(body["error"]["message"] == "arguments must be a JSON object");
+            CHECK(ts.audit_log.size() == before + 1);
+        }
+    }
+    // Absent and empty-object arguments are accepted by the shape check (list_agents has no
+    // required field): the answer is a normal result, never the shape refusal.
+    for (const char* params : {R"({"name":"list_agents"})", R"({"name":"list_agents","arguments":{}})"}) {
+        INFO(params);
+        auto res = ts.call(std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":3,"params":)") +
+                           params + "}");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        if (body.contains("error"))
+            CHECK(body["error"]["message"] != "arguments must be a JSON object");
+    }
+}
+
+TEST_CASE("MCP tools/call: an unknown tool, a denied tier and a service-scoped token answer before "
+          "the arguments shape check",
+          "[mcp][integration][sg5]") {
+    SECTION("unknown tool") {
+        McpTestServer ts;
+        ts.start();
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"no_such_tool_xyz","arguments":5}})");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["message"] != "arguments must be a JSON object");
+    }
+    SECTION("a tier that does not permit a LEGACY tool gets its tier error") {
+        McpTestServer ts;
+        ts.start("bogus-tier");
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"list_agents","arguments":5}})");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kTierDenied);
+    }
+    SECTION("a caller without the tool's permission and a non-object arguments is told the shape "
+            "(the shape check precedes the per-tool permission), and no handler-level denied row "
+            "is added beyond the shape row") {
+        McpTestServer ts;
+        ts.perm_override_for_test = [](const std::string&, const std::string&) { return false; };
+        ts.start();
+        const auto before = ts.audit_log.size();
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":6,"params":{"name":"get_management_group","arguments":5}})");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["message"] == "arguments must be a JSON object");
+        CHECK(ts.audit_log.size() == before + 1);
+    }
+}
+
+// ── Guardian rule tools: wrong-typed fields, out-of-set values, unused fields (SG-5, commit 11) ───
+//
+// `param_str` read a present wrong-typed member as ABSENT: `scope_expr: 5` created a rule whose
+// scope was "" (offered to EVERY agent of its OS target), and a wrong-typed `enforcement_mode` on
+// update skipped the immutability check. Now one -32602 and one denied row, nothing stored.
+
+namespace {
+
+const char* const kGuardianRuleFields[] = {"rule_id", "name",        "enforcement_mode", "severity",
+                                           "os_target", "scope_expr", "yaml_source",     "enabled",
+                                           "spark",   "assertion",   "remediation"};
+
+nlohmann::json guardian_wrong_value(const std::string& field, int variant) {
+    const bool is_bool = field == "enabled";
+    const bool is_obj = field == "spark" || field == "assertion" || field == "remediation";
+    const nlohmann::json all[] = {nlohmann::json(5), nlohmann::json(nullptr), nlohmann::json(true),
+                                  nlohmann::json::array({"x"}), nlohmann::json("s"),
+                                  nlohmann::json::object({{"a", 1}})};
+    int seen = 0;
+    for (const auto& v : all) {
+        const bool right = (is_bool && v.is_boolean()) || (is_obj && v.is_object()) ||
+                           (!is_bool && !is_obj && v.is_string());
+        if (right)
+            continue;
+        if (seen++ == variant)
+            return v;
+    }
+    return nlohmann::json(nullptr);
+}
+
+} // namespace
+
+TEST_CASE("MCP create_guardian_rule: a wrong-typed field is -32602 with one denied row; the "
+          "numeric scope_expr rule is no longer created",
+          "[pg][mcp][integration][guardian][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.start("");
+
+    int n = 0;
+    for (const char* field : kGuardianRuleFields) {
+        for (int variant = 0; variant < 5; ++variant) {
+            INFO(field << " variant " << variant);
+            nlohmann::json args = {{"rule_id", "g-" + std::to_string(++n)},
+                                   {"name", "name-" + std::to_string(n)},
+                                   {"yaml_source", "# legacy\n"}};
+            args[field] = guardian_wrong_value(field, variant);
+            const auto rows = ts.audit_log.size();
+            const auto body = mg_tool_call(ts, "create_guardian_rule", args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == kInvalidParams);
+            CHECK(body["error"]["message"].get<std::string>().find(std::string(field) +
+                                                                   " must be a JSON") == 0);
+            REQUIRE(ts.audit_log.size() == rows + 1);
+            CHECK(ts.audit_log.back() == "guaranteed_state.rule.create|denied");
+            CHECK(ts.audit_details.back() == std::string("invalid ") + field + " type");
+        }
+    }
+    CHECK(store.rule_count() == 0);
+}
+
+TEST_CASE("MCP create_guardian_rule and update_guardian_rule: out-of-set severity and os_target, an "
+          "over-long scope_expr and an unused scope are -32602 with one denied row",
+          "[pg][mcp][integration][guardian][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.start("");
+
+    REQUIRE_FALSE(mg_tool_call(ts, "create_guardian_rule",
+                               {{"rule_id", "g-base"}, {"name", "base"}, {"yaml_source", "# l\n"}})
+                      .contains("error"));
+
+    const std::vector<std::pair<nlohmann::json, std::string>> cases = {
+        {{{"severity", "Critical"}}, "severity must be one of critical, high, medium, low"},
+        {{{"severity", ""}}, "severity must be one of critical, high, medium, low"},
+        {{{"os_target", "Windows"}}, "os_target must be windows, linux, macos or empty"},
+        {{{"os_target", "darwin"}}, "os_target must be windows, linux, macos or empty"},
+        {{{"scope_expr", std::string(2049, 'a')}}, "scope_expr must be at most 2048 bytes"},
+        {{{"scope", "tag:x=y"}}, "scope is not accepted here; use scope_expr"},
+        {{{"scope", 5}}, "scope is not accepted here; use scope_expr"},
+    };
+    for (const auto& [extra, message] : cases) {
+        INFO(extra.dump());
+        // create
+        nlohmann::json c = {{"rule_id", "g-new"}, {"name", "new"}, {"yaml_source", "# l\n"}};
+        c.update(extra);
+        auto rows = ts.audit_log.size();
+        auto body = mg_tool_call(ts, "create_guardian_rule", c);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"] == message);
+        CHECK(ts.audit_log.size() == rows + 1);
+        CHECK(ts.audit_log.back() == "guaranteed_state.rule.create|denied");
+        // update
+        nlohmann::json u = {{"rule_id", "g-base"}};
+        u.update(extra);
+        rows = ts.audit_log.size();
+        body = mg_tool_call(ts, "update_guardian_rule", u);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"] == message);
+        CHECK(ts.audit_log.size() == rows + 1);
+        CHECK(ts.audit_log.back() == "guaranteed_state.rule.update|denied");
+    }
+    CHECK(store.rule_count() == 1); // only g-base
+    // The exact tokens are accepted.
+    for (const char* sev : {"critical", "high", "medium", "low"})
+        CHECK_FALSE(mg_tool_call(ts, "update_guardian_rule", {{"rule_id", "g-base"}, {"severity", sev}})
+                        .contains("error"));
+    for (const char* os : {"windows", "linux", "macos", ""})
+        CHECK_FALSE(mg_tool_call(ts, "update_guardian_rule", {{"rule_id", "g-base"}, {"os_target", os}})
+                        .contains("error"));
+}
+
+TEST_CASE("MCP update_guardian_rule: a wrong-typed field is -32602 (including enforcement_mode, "
+          "which used to skip the immutability check); a non-string rule_id answers with no row",
+          "[pg][mcp][integration][guardian][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.start("");
+    REQUIRE_FALSE(mg_tool_call(ts, "create_guardian_rule",
+                               {{"rule_id", "g-u"}, {"name", "u"}, {"yaml_source", "# l\n"}})
+                      .contains("error"));
+
+    for (const char* field : kGuardianRuleFields) {
+        if (std::string(field) == "rule_id")
+            continue;
+        for (int variant = 0; variant < 5; ++variant) {
+            INFO(field << " variant " << variant);
+            nlohmann::json args = {{"rule_id", "g-u"}};
+            args[field] = guardian_wrong_value(field, variant);
+            const auto rows = ts.audit_log.size();
+            const auto body = mg_tool_call(ts, "update_guardian_rule", args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == kInvalidParams);
+            REQUIRE(ts.audit_log.size() == rows + 1);
+            CHECK(ts.audit_log.back() == "guaranteed_state.rule.update|denied");
+            CHECK(ts.audit_details.back() == std::string("invalid ") + field + " type");
+        }
+    }
+    // The target id itself: a non-string is refused, with NO row (no usable target to name).
+    for (const nlohmann::json& bad : {nlohmann::json(5), nlohmann::json(nullptr), nlohmann::json(true)}) {
+        const auto rows = ts.audit_log.size();
+        const auto body = mg_tool_call(ts, "update_guardian_rule", {{"rule_id", bad}});
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"] == "rule_id must be a JSON string");
+        CHECK(ts.audit_log.size() == rows);
+    }
+    auto stored = store.get_rule("g-u");
+    REQUIRE(stored.has_value());
+    REQUIRE(stored->has_value());
+    CHECK((*stored)->version == 1); // nothing refused bumped the version
+}
+
+TEST_CASE("MCP update_guardian_rule: a stored rule holding a legacy severity or os_target stays "
+          "editable by a call that omits the field",
+          "[pg][mcp][integration][guardian][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.start("");
+    REQUIRE_FALSE(mg_tool_call(ts, "create_guardian_rule",
+                               {{"rule_id", "g-leg"}, {"name", "leg"}, {"yaml_source", "# l\n"}})
+                      .contains("error"));
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        auto r = yuzu::server::pg::exec_params(
+            conn.get(),
+            "UPDATE guaranteed_state_store.guaranteed_state_rules SET severity = 'Critical', "
+            "os_target = 'Windows' WHERE rule_id = 'g-leg'",
+            std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+    const auto body = mg_tool_call(ts, "update_guardian_rule", {{"rule_id", "g-leg"}, {"enabled", false}});
+    CHECK_FALSE(body.contains("error"));
+    auto stored = store.get_rule("g-leg");
+    REQUIRE(stored.has_value());
+    REQUIRE(stored->has_value());
+    CHECK((*stored)->severity == "Critical");
+    CHECK((*stored)->os_target == "Windows");
+}
+
+TEST_CASE("MCP Guardian rule tools: the served schemas and descriptions agree with the shared "
+          "constants",
+          "[mcp][guardian][sg5]") {
+    using namespace yuzu::server::guardian;
+    McpTestServer ts;
+    ts.start("");
+    // tools/list is the served text: pin the value sets and bound the schemas declare to the one
+    // definition in guardian_rule_body_shape.hpp.
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":9,"params":{}})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    bool seen_create = false;
+    bool seen_update = false;
+    for (const auto& t : body["result"]["tools"]) {
+        const auto name = t["name"].get<std::string>();
+        if (name != "create_guardian_rule" && name != "update_guardian_rule")
+            continue;
+        (name == "create_guardian_rule" ? seen_create : seen_update) = true;
+        const auto& props = t["inputSchema"]["properties"];
+        std::vector<std::string> sev = props["severity"]["enum"].get<std::vector<std::string>>();
+        REQUIRE(sev.size() == kRuleSeverities.size());
+        for (std::size_t i = 0; i < sev.size(); ++i)
+            CHECK(sev[i] == kRuleSeverities[i]);
+        if (props.contains("os_target")) {
+            std::vector<std::string> os = props["os_target"]["enum"].get<std::vector<std::string>>();
+            CHECK(os.size() == kRuleOsTargetNames.size() + 1); // + the empty string
+            for (const auto& o : os)
+                CHECK(rule_os_target_ok(o));
+        }
+        CHECK(props["scope_expr"]["maxLength"] == kRuleScopeExprMaxBytes);
+        CHECK(t["description"].get<std::string>().find("is refused with -32602") != std::string::npos);
+    }
+    CHECK(seen_create);
+    CHECK(seen_update);
+}
+
+// ── update_management_group: the gaps of the field-set refusal (G8-qe-1) ─────────────────────
+//
+// The case above ("a call naming no writable field, or an unknown one") pins the refusal code and
+// the idempotency_key allowance. These add what it does not: that a refusal writes no audit row
+// of the tool's own verb and changes nothing, that `approval_id` rides along like
+// `idempotency_key`, and that the read-only members a GET returns are accepted beside a real
+// change and ignored. The refusal text is an inline literal in the handler (not a shared
+// constant), so its opening words are pinned and the rest is left free.
+
+TEST_CASE("MCP update_management_group: a refused field set writes no audit row; approval_id "
+          "and the read-only echoes are accepted beside a writable field",
+          "[mcp][pg][management_group][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto gid = mg_seed_group(store, "Field Set Group");
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    wire_mg_session_writer(ts); // the update writes its audit-first rows through the session
+    ts.start();                 // no tier: the handler is the only check
+
+    const auto call = [&](nlohmann::json extra) {
+        extra["group_id"] = gid;
+        return mg_tool_call(ts, "update_management_group", extra);
+    };
+
+    SECTION("a group_id alone, a typo key and an unknown field are -32602 with no verb row") {
+        for (const nlohmann::json& extra :
+             {nlohmann::json::object(), nlohmann::json{{"membership", "dynamic"}},
+              nlohmann::json{{"name", "Renamed"}, {"nmae", "typo"}},
+              nlohmann::json{{"description", "d2"}, {"unknown_field", 1}},
+              nlohmann::json{{"id", "echo"}}}) {
+            INFO(extra.dump());
+            const auto body = call(extra);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == kInvalidParams);
+            CHECK(body["error"]["message"].get<std::string>().rfind(
+                      "update_management_group needs at least one of name, ", 0) == 0);
+        }
+        CHECK(mg_update_rows(ts).empty()); // no attempted, success, failure or denied row
+        auto unchanged = store.get_group(gid);
+        REQUIRE(unchanged.has_value());
+        CHECK(unchanged->name == "Field Set Group");
+        CHECK(unchanged->description.empty());
+    }
+    SECTION("approval_id and idempotency_key beside a writable field are not unknown members") {
+        const auto body = call({{"name", "Renamed A"}, {"approval_id", "0123456789abcdef"},
+                                {"idempotency_key", "k-2"}});
+        CHECK_FALSE(body.contains("error"));
+        auto renamed = store.get_group(gid);
+        REQUIRE(renamed.has_value());
+        CHECK(renamed->name == "Renamed A");
+    }
+    SECTION("approval_id alone names no writable field and is still refused") {
+        const auto body = call({{"approval_id", "0123456789abcdef"}});
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(mg_update_rows(ts).empty());
+    }
+    SECTION("the read-only members a GET returns are accepted beside a writable field") {
+        const auto body = call({{"description", "d3"},
+                                {"id", "ignored"},
+                                {"created_by", "someone-else"},
+                                {"created_at", 1},
+                                {"updated_at", 2},
+                                {"members", nlohmann::json::array()}});
+        CHECK_FALSE(body.contains("error"));
+        auto after = store.get_group(gid);
+        REQUIRE(after.has_value());
+        CHECK(after->description == "d3");
+        CHECK(after->id == gid);            // the echoed id changed nothing
+        CHECK(after->created_by == "tester"); // nor did the echoed creator
+    }
+}
+
+// ── Guardian rule tools: the new authoring refusals (G8-qe-2, R2-qe-2) ───────────────────────
+//
+// Each case breaks ONE thing in an otherwise valid structured body and expects -32602, the exact
+// fixed text, ONE `denied` row whose detail is the closed literal (body check) or the refusal
+// message (derive_rule_spec), the rule named by its id, and nothing stored. The same body
+// unbroken is accepted at the end. The earlier case ("refuses an unresolvable scope, an over-long
+// name and an unarmable spark/assertion pair") pins the codes only; this one pins the texts.
+
+namespace {
+
+nlohmann::json sg5m_structured_args(const std::string& rule_id, const std::string& name) {
+    return {{"rule_id", rule_id},
+            {"name", name},
+            {"enforcement_mode", "audit"},
+            {"spark", {{"type", "file-change"}, {"params", nlohmann::json::object()}}},
+            {"assertion",
+             {{"type", "file-exists"}, {"params", {{"path", "/etc/x"}, {"expected", "present"}}}}},
+            {"remediation", {{"type", "alert-only"}, {"params", nlohmann::json::object()}}}};
+}
+
+struct Sg5mCase {
+    const char* label;
+    std::function<void(nlohmann::json&)> mutate;
+    std::string message; // the -32602 message, exactly
+    std::string detail;  // the denied row's detail, exactly
+};
+
+const char* const kSg5mSpecTooBigText =
+    "the structured spark, assertion and remediation blocks are too large: the compact spec and its generated yaml_source may each be at most 65536 bytes";
+
+std::vector<Sg5mCase> sg5m_cases() {
+    namespace g = yuzu::server::guardian;
+    return {
+        {"unparseable scope_expr", [](auto& a) { a["scope_expr"] = "(("; },
+         std::string(g::kRuleScopeExprInvalidText), "invalid scope_expr value"},
+        {"unresolvable scope_expr attribute",
+         [](auto& a) { a["scope_expr"] = "ostyp != \"windows\""; },
+         std::string(g::kRuleScopeExprInvalidText), "invalid scope_expr value"},
+        {"unresolvable ostype value", [](auto& a) { a["scope_expr"] = "ostype == \"plan9\""; },
+         std::string(g::kRuleScopeExprInvalidText), "invalid scope_expr value"},
+        {"scope_expr over 2048 bytes", [](auto& a) { a["scope_expr"] = std::string(2049, 'a'); },
+         std::string(g::kRuleScopeExprText), "invalid scope_expr value"},
+        {"name over 256 bytes", [](auto& a) { a["name"] = std::string(257, 'n'); },
+         std::string(g::kRuleNameText), "invalid name value"},
+        {"yaml_source over 65536 bytes",
+         [](auto& a) { a["yaml_source"] = std::string(65537, 'y'); },
+         std::string(g::kRuleYamlSourceText), "invalid yaml_source value"},
+        {"unpublished spark type", [](auto& a) { a["spark"]["type"] = "registry-changed"; },
+         "unsupported spark type", "unsupported spark type"},
+        {"unpublished assertion type", [](auto& a) { a["assertion"]["type"] = "file-existz"; },
+         "unsupported assertion type", "unsupported assertion type"},
+        {"a pair that cannot be armed together",
+         [](auto& a) { a["spark"]["type"] = "registry-change"; },
+         "this spark type and assertion type cannot be armed together",
+         "this spark type and assertion type cannot be armed together"},
+        {"derived spec over 65536 bytes",
+         [](auto& a) { a["spark"]["params"] = {{"note", std::string(65536, 'a')}}; },
+         kSg5mSpecTooBigText, kSg5mSpecTooBigText},
+    };
+}
+
+} // namespace
+
+TEST_CASE("MCP create_guardian_rule: each new authoring refusal is -32602 with its fixed text, "
+          "one denied row and nothing stored; the unbroken body is accepted",
+          "[pg][mcp][integration][guardian][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.start("");
+
+    int n = 0;
+    for (const auto& c : sg5m_cases()) {
+        INFO(c.label);
+        const std::string rid = "sg5m-c" + std::to_string(++n);
+        auto args = sg5m_structured_args(rid, "name-" + rid);
+        c.mutate(args);
+        const auto rows_before = ts.audit_log.size();
+        const auto body = mg_tool_call(ts, "create_guardian_rule", args);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"].get<std::string>() == c.message);
+        REQUIRE(ts.audit_log.size() == rows_before + 1);
+        CHECK(ts.audit_log.back() == "guaranteed_state.rule.create|denied");
+        CHECK(ts.audit_details.back() == c.detail);
+        CHECK(ts.audit_target_ids.back() == rid);
+    }
+    const auto count = store.rule_count_checked();
+    REQUIRE(count.has_value());
+    CHECK(*count == 0);
+
+    // The unbroken body, and each bound at its edge, are accepted.
+    const auto ok = mg_tool_call(ts, "create_guardian_rule", sg5m_structured_args("sg5m-ok", "ok"));
+    CHECK_FALSE(ok.contains("error"));
+    auto edge = sg5m_structured_args("sg5m-edge", std::string(256, 'n'));
+    edge["scope_expr"] = "ostype != \"windows\"";
+    CHECK_FALSE(mg_tool_call(ts, "create_guardian_rule", edge).contains("error"));
+    CHECK_FALSE(mg_tool_call(ts, "create_guardian_rule",
+                             {{"rule_id", "sg5m-y"}, {"name", "y"},
+                              {"yaml_source", std::string(65536, 'y')}})
+                    .contains("error"));
+    const auto after = store.rule_count_checked();
+    REQUIRE(after.has_value());
+    CHECK(*after == 3);
+}
+
+TEST_CASE("MCP update_guardian_rule: each new authoring refusal is -32602 with its fixed text, "
+          "one denied row and the stored rule unchanged; a valid structured update is accepted",
+          "[pg][mcp][integration][guardian][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.start("");
+
+    const std::string rid = "sg5m-u";
+    REQUIRE_FALSE(mg_tool_call(ts, "create_guardian_rule", sg5m_structured_args(rid, "name-u"))
+                      .contains("error"));
+    const auto before = store.get_rule(rid);
+    REQUIRE(before.has_value());
+    REQUIRE(before->has_value());
+    const auto original = **before;
+
+    for (const auto& c : sg5m_cases()) {
+        INFO(c.label);
+        // rule_id is the target argument; enforcement_mode is immutable and name is the field
+        // under test in one case, so the other two are dropped from the base body.
+        auto args = sg5m_structured_args(rid, "name-u");
+        args.erase("enforcement_mode");
+        args.erase("name");
+        c.mutate(args);
+        const auto rows_before = ts.audit_log.size();
+        const auto body = mg_tool_call(ts, "update_guardian_rule", args);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"].get<std::string>() == c.message);
+        REQUIRE(ts.audit_log.size() == rows_before + 1);
+        CHECK(ts.audit_log.back() == "guaranteed_state.rule.update|denied");
+        CHECK(ts.audit_details.back() == c.detail);
+        CHECK(ts.audit_target_ids.back() == rid);
+    }
+    const auto after = store.get_rule(rid);
+    REQUIRE(after.has_value());
+    REQUIRE(after->has_value());
+    CHECK((*after)->version == original.version);
+    CHECK((*after)->name == original.name);
+    CHECK((*after)->spec_json == original.spec_json);
+    CHECK((*after)->scope_expr == original.scope_expr);
+
+    auto ok = sg5m_structured_args(rid, "name-u");
+    ok.erase("enforcement_mode");
+    ok.erase("name");
+    ok["scope_expr"] = "ostype != \"windows\"";
+    CHECK_FALSE(mg_tool_call(ts, "update_guardian_rule", ok).contains("error"));
+    const auto updated = store.get_rule(rid);
+    REQUIRE(updated.has_value());
+    REQUIRE(updated->has_value());
+    CHECK((*updated)->version == original.version + 1);
+    CHECK((*updated)->scope_expr == "ostype != \"windows\"");
+}
+
+// ── create_guardian_rule: an over-long rule_id, capped audit target (R2-qe-1) ────────────────
+//
+// A caller's rule_id is not yet bounded when the body check, the enforcement_mode check, the spec
+// derivation and the id check run, and the audit target index has a row-size limit, so an uncapped
+// target loses the very row the refusal exists to write. Four refusal sites use the capped token
+// (the inline cap in the body-shape refusal and the `audit_rid` of the three that follow it); the
+// fifth `audit_rid` site, a store error, is reachable only with an id the id check has already held
+// to 256 bytes, so it cannot show the cap and is not covered here.
+
+TEST_CASE("MCP create_guardian_rule: an over-long rule_id is named by a target of exactly its "
+          "first 256 bytes at every refusal that precedes the id check",
+          "[pg][mcp][integration][guardian][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.start("");
+
+    // 300 'a' then 4700 'b': the whole id is valid charset, and only its first 256 bytes ('a') may
+    // appear in the audit target.
+    const std::string huge = std::string(300, 'a') + std::string(4700, 'b');
+    const std::string capped(256, 'a');
+
+    struct Row {
+        const char* label;
+        nlohmann::json args;
+        const char* detail;
+    };
+    auto structured = sg5m_structured_args(huge, "n");
+    structured["spark"]["type"] = "registry-changed";
+    const std::vector<Row> rows = {
+        {"the body check (a bad severity)",
+         {{"rule_id", huge}, {"name", "n"}, {"yaml_source", "# l\n"}, {"severity", "nope"}},
+         "invalid severity value"},
+        {"the enforcement_mode check",
+         {{"rule_id", huge}, {"name", "n"}, {"yaml_source", "# l\n"},
+          {"enforcement_mode", "bogus"}},
+         "invalid enforcement_mode"},
+        {"the spec derivation (an unpublished spark type)", structured, "unsupported spark type"},
+        {"the rule id check itself (an id over 256 bytes)",
+         {{"rule_id", huge}, {"name", "n"}, {"yaml_source", "# l\n"}},
+         "invalid rule_id, missing name, or missing yaml_source"},
+    };
+    for (const auto& r : rows) {
+        INFO(r.label);
+        const auto rows_before = ts.audit_log.size();
+        const auto body = mg_tool_call(ts, "create_guardian_rule", r.args);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        REQUIRE(ts.audit_log.size() == rows_before + 1);
+        REQUIRE(ts.audit_target_ids.size() == ts.audit_log.size()); // pushed in lockstep
+        CHECK(ts.audit_log.back() == "guaranteed_state.rule.create|denied");
+        CHECK(ts.audit_details.back() == r.detail);
+        CHECK(ts.audit_target_ids.back() == capped); // the first 256 bytes, no more, no less
+    }
+    const auto count = store.rule_count_checked();
+    REQUIRE(count.has_value());
+    CHECK(*count == 0);
+}
+
 // ═══ #2146 (api-parity PR D): get_dex_device_perf_live and get_dex_device_procperf_live ═══
 //
 // The MCP twins of POST /api/v1/dex/devices/{id}/perf-live and /procperf-live. Both tools are
@@ -68282,8 +70049,11 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: truncated is true when 
     }
 }
 
-TEST_CASE("MCP get_dex_device_perf_live / procperf_live: strict arguments (object, agent_id 1..256 and never "
-          "__all__, no other key); a refusal writes no row, sends nothing, takes no slot and is not counted",
+TEST_CASE("MCP get_dex_device_perf_live / procperf_live: strict arguments (object, agent_id 1..256 "
+          "and never "
+          "__all__, no other key); a refusal sends nothing, takes no slot and is not counted, and "
+          "writes no "
+          "row unless `arguments` is not an object (the server-wide check writes one denied row)",
           "[mcp][integration][live][perfread][2146]") {
     for (const auto& t : dex_echo_tools()) {
         DYNAMIC_SECTION(t.read) {
@@ -68316,13 +70086,25 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: strict arguments (objec
                 R"([])",
                 R"(null)",
             };
+            // A non-object `arguments` is refused by the server-wide shape check before this
+            // tool's handler runs (SG-5): one `denied` row, and the correlation id is in the
+            // error body only. The handler's own refusals below write no row and also set the
+            // X-Correlation-Id header.
+            std::size_t central_rows = 0;
             for (const auto& args : bad) {
                 INFO(args);
+                const bool central = !nlohmann::json::parse(args).is_object();
                 auto res = ts.call(dex_tool_req(t, args));
                 const auto err = live_error(res);
                 CHECK(err["code"] == yuzu::server::mcp::kInvalidParams);
                 REQUIRE(res);
-                CHECK(err["data"]["correlation_id"] == res->get_header_value("X-Correlation-Id"));
+                if (central) {
+                    ++central_rows;
+                    CHECK_FALSE(err["data"]["correlation_id"].get<std::string>().empty());
+                } else {
+                    CHECK(err["data"]["correlation_id"] ==
+                          res->get_header_value("X-Correlation-Id"));
+                }
                 CHECK(err["data"]["retry_after_ms"].is_null());
             }
             auto none = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":")" +
@@ -68330,7 +70112,7 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: strict arguments (objec
             CHECK(live_error(none)["code"] == yuzu::server::mcp::kInvalidParams);
 
             CHECK(probe.calls == 0);
-            CHECK(ts.audit_log.empty());
+            CHECK(ts.audit_log.size() == central_rows); // one `denied` row per central refusal
             CHECK(budget.active() == 0);
             for (const char* o : {"internal", "bad_device_id", "bad_kind", "tier_refused"})
                 CHECK(mcp_dex_count(metrics, t, o) == 0.0);

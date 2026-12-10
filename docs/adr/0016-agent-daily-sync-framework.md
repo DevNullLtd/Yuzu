@@ -783,7 +783,7 @@ record is the same clamp-join over 33 fields, and its first 22 fields equal the 
 
 **Independent optional sections.** The 15 original actions keep abort-on-failure (a failed
 required action skips the cycle). The seven added with v2 (`chassis`, `baseboard`, `swap`,
-`machine_id`, and `disk_actions` `volumes`, `partitions`, `topology`) never abort it on a typed section status; a section action that does not answer on its worker skips the whole cycle (2026-12-08 entry). All ten
+`machine_id`, and `disk_actions` `volumes`, `partitions`, `topology`) never abort it on a typed section status; a section action that does not answer on its worker, or whose answer's provenance ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending`, skips the whole cycle (2026-12-08 and 2026-12-10 entries). All ten
 section-bearing actions, including the three that already existed (`processors`, `memory`,
 `disks`), map to a section status from the ABI4 typed result:
 
@@ -796,7 +796,7 @@ section-bearing actions, including the three that already existed (`processors`,
 | rc != 0 | `unavailable` | `agent:action_absent` when the output starts `unknown action`, else `agent:rc=<n>` |
 | capture truncated | `unavailable` | `agent:truncated` |
 | `disk_actions` not loaded | `unavailable` | `agent:plugin_not_loaded` |
-| Windows `volumes` | `unavailable` | `agent:windows_volumes_unbounded` (the action is not run; see below) |
+| provenance ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending` | none: the cycle is skipped | see below |
 | a mount point was redacted | `constrained` | `agent:mount_points_redacted`, placed before any plugin reason |
 
 **No rows from a failed section.** A section whose level is `unavailable` or
@@ -828,17 +828,17 @@ works-council review applicable, and it is not a consent mechanism: `--inventory
 control over the collection. The serial, board-serial and DIMM-serial columns of the 2026-10-29 "Personal data" paragraph
 are unchanged.
 
-**Windows `volumes` is not run.** The Windows `volumes` leg issues synchronous `DeviceIoControl`
-calls on handles opened without a deadline (`disk_actions_win.cpp`, "BOUNDING"). The daily sync runs
-on the thread the agent joins on reconnect and on shutdown, so one wedged drive would leave the
-endpoint unable to reconnect or to stop cleanly. Until those calls have a bound, the Windows writer
-does not run the action: the `volume` section is `unavailable` with `agent:windows_volumes_unbounded`
-and carries no rows. The operator-triggered `volumes` action is unchanged. The Windows
+**Windows `volumes` reads through agent-core.** The Windows `volumes` leg calls
+`yuzu::agent::win::read_volumes` (ADR-3008 D6, `kVolumesDeadline`, 15 seconds for the whole walk),
+which runs every blocking volume call on one bounded worker. A wedged drive ends the read at its
+deadline, so the sync thread, the reconnect join and shutdown are unaffected, and the action is
+dispatched like every other section on every OS. A read that does not complete answers with
+provenance `windows:volumes:<cause>`, the cause being `deadline_exceeded`, `call_in_progress` or
+`abandoned_call_pending`; the writer counts such an answer, like a collector timeout, as not
+answered: the cycle is skipped, nothing is sent and the stored record stands. The Windows
 `partitions` leg reads `Win32_DiskPartition` and `Win32_LogicalDiskToPartition`, and cross-checks the
 drive letters against `Win32_LogicalDisk`, through the bounded WMI helper (`agents/shared/wmi_bounded.hpp`, per-call deadlines), and runs on a
-worker like the other section actions; only Windows `topology` is status-only (`windows:planned`). No other section is affected. The Windows volume rows return when the platform gap named in `disk_actions_win.cpp` (plugin OS
-calls have no deadline, #3925) is closed. The reason is expected on every Windows host and needs no
-operator action; the operator-triggered `volumes` action still works there.
+worker like the other section actions; only Windows `topology` is status-only (`windows:planned`). No other section is affected.
 
 **Pipes inside a field.** The plugins write a literal `|` as `\|` and fold a literal `\` to `/`
 (`safe_output_field`). The writer splits the list rows and the three scalar groups on an unescaped
@@ -2215,9 +2215,10 @@ per-plugin single-flight for plugin captures; it is not the ADR-3008 slot-per-OS
 (`bounded_single_flight.hpp`).
 
 **What runs on it.** The seven `device_ci` section actions (`chassis`, `baseboard`, `swap`,
-`machine_id`, `volumes`, `partitions`, `topology`; six on Windows) each run on a detached worker
+`machine_id`, `volumes`, `partitions`, `topology`) each run on a detached worker
 under `kDeviceCiSectionLimit`, 60 seconds, one at a time. The Windows `partitions` leg runs on a
-worker, under the bounded WMI helper. The 15 required actions stay on the sync thread and have no
+worker, under the bounded WMI helper, and the Windows `volumes` leg reads through agent-core's
+bounded `read_volumes`. The 15 required actions stay on the sync thread and have no
 limit. The per-plugin flag keeps out the other bounded collector calls; neither the required actions
 nor an operator-triggered dispatch take it.
 
@@ -2241,16 +2242,39 @@ worker frees its slot at once, and a refused slot also skips the cycle.
 
 **Reconnect and shutdown.** The sync thread is joined on reconnect. A `device_ci` section that does
 not answer ends the collection after its own 60-second limit; when every section answers just
-inside its limit the join waits at most 420 seconds (360 on Windows). These figures come on top of
+inside its limit the join waits at most 420 seconds. These figures come on top of
 the installed-software pass: the `hardware` flag is shared, so one stalled `hardware` worker is
 waited out once per pass, by whichever source reaches it first. The 15 required actions have no
 bound. A stop that lands while a source waits out its limit ends in the 20-second shutdown watchdog
 (exit code 4); an abandoned worker ends in the 3-second drain and `hard_exit(3)`, on both teardown
 paths.
 
-**Windows `volumes` is not run.** A worker bounds the wait, not the call: a wedged `DeviceIoControl`
-would hold `disk_actions` busy for the life of the process and make every stop a hard exit, so the
-section stays `unavailable` with `agent:windows_volumes_unbounded`.
+### 2026-12-10 — Windows `volumes` is dispatched like every section
+
+**Where the bound lives.** A worker in `device_ci` bounds the wait, not the call: a wedged
+`DeviceIoControl` would hold `disk_actions` busy for the life of the process and make every stop a
+hard exit. The Windows `volumes` leg therefore does not make its OS calls under the collector worker.
+It calls `yuzu::agent::win::read_volumes` (ADR-3008 D6, `kVolumesDeadline`, 15 seconds), where one
+bounded worker owns the find handle, every volume handle and the thread error mode, and the
+collector worker only waits on the leg's own answer.
+
+**What changes in the writer.** The `volumes` action is dispatched on every OS, in the order
+`volumes`, `partitions`, `topology`, and the writer carries seven section limits on every OS. A
+section answer whose typed provenance ends in `:deadline_exceeded`, `:call_in_progress` or
+`:abandoned_call_pending` (what `forward_bounded_failure` writes, tested by `carries_bounded_cause`)
+counts as not answered, exactly like a collector timeout: `collect` returns nothing, no later
+section is dispatched, the scheduler's last acknowledged hash stays and the server keeps the stored
+volume rows. A typed section status that does not end in one of those causes (for example a WMI
+token such as `wmi_deadline_exceeded`) keeps its place in the blob. The rule is generic: a later
+section whose action forwards a bounded cause skips the cycle the same way.
+
+**What a skipped read costs.** While a read is wedged, every cycle is skipped (the slot answers
+`abandoned_call_pending`) until the call returns or the agent restarts. The agent log names the
+cause; the record on the server stays at its last acknowledged state.
+
+**Reconnect and shutdown.** One reconnect wait covers seven sections on every OS (420 seconds at
+most, as above). The 15-second read deadline sits inside the 60-second section limit, so a wedged
+volume ends the section at the read's own deadline and the collector worker is free again at once.
 
 ## Routed-concern invariants
 

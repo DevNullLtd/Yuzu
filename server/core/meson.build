@@ -843,9 +843,11 @@ yuzu_server_core_lib = static_library(
     'src/guardian_ingest.cpp',
     'src/guardian_resilience_schema.cpp',
     'src/guardian_rule_spec.cpp',
+    'src/guardian_rule_scope.cpp',
     'src/guardian_schema_registry.cpp',
     'src/guardian_form_render.cpp',
     'src/guardian_model.cpp',
+    'src/guardian_baseline_model.cpp', # pure shared Baseline read model (GuardianApi baseline reads)
     'src/guardian_api.cpp', # ADR-0031 WS-A4: the ninth per-family in-process API seam
     'src/dex_alert_router.cpp',
     'src/dex_blast_radius.cpp',

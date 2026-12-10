@@ -44,7 +44,7 @@ inline constexpr const char* kForensicsReadVerb = "response.forensics.read";
 /// Which surface served the rows. A closed set, spelled by `to_string`; it is server-chosen (never
 /// derived from the request), so it can never carry caller-influenced text.
 enum class ForensicsSurface : std::uint8_t {
-    kRest,           ///< REST v1 reads (responses, execution-scoped responses, export, visualization)
+    kRest,           ///< REST v1 reads (responses, execution-scoped responses, export, visualization, job results)
     kLegacy,         ///< the legacy /api/responses reads
     kMcp,            ///< the MCP response tools
     kDashboard,      ///< the dashboard results fragment

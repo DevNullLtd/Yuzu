@@ -6069,6 +6069,40 @@ groups:
             once the store recovers.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#4-push-to-agents"
 
+      # A Guardian push the server WITHHELD because the rule set in scope for an agent serializes
+      # to more than the push size limit (guardian::serialize_push_bounded). The push is never
+      # truncated, so the agent keeps the rules it has and nothing converges until the set is
+      # shrunk: it does not heal by itself, and YuzuGuardianReconcileDegraded cannot see it (it
+      # selects result="degraded", this refusal counts as result="push_too_large"). The counter
+      # moves once per withheld push, and an over-limit agent is looked at again on every
+      # heartbeat reconcile slot, so a standing condition rises continuously while a single
+      # operator push that skipped agents rises once: `for: 15m` over a [10m] window leaves that
+      # one-off pending and never firing. The counter is pre-seeded to 0 at boot, so the first
+      # refusal after boot is an increase. sum() makes a multi-replica fleet one signal.
+      - alert: YuzuGuardianPushWithheld
+        expr: sum(increase(yuzu_guardian_push_refused_total{reason="too_large"}[10m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Guardian rule pushes are being withheld: the rule set is over the push size limit"
+          description: >-
+            yuzu_guardian_push_refused_total{reason="too_large"} has risen for 15 minutes: the
+            rules in scope for at least one agent serialize to more than the push size limit,
+            so the server sends that agent nothing (it is never sent a truncated set) and the
+            agent keeps the rules it already has. A new or changed rule, and a disable or
+            delete of a rule, does not reach it until the set fits again. A freshly enrolled
+            agent in that scope receives no rules at all. Find the agents: the
+            guaranteed_state.reconcile audit rows with result=degraded and a detail beginning
+            "heartbeat reconcile ABORTED — push over the size limit" name them, one row per
+            agent per policy generation and replica (a replica records at most 10000 agents per
+            generation; beyond that use the counter). Withheld agents are looked at again every
+            reconcile slot and spend reconcile budget, so also watch
+            yuzu_server_guardian_reconciles_total{result="shed"}. Shrink the set by disabling or deleting rules (a
+            disabled rule is not in a push); a change takes effect at the next heartbeat
+            reconcile. yuzu_guardian_push_bytes shows how large the pushes being built are.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#push-size-limit"
+
       # Collection settings are delivered by the heartbeat reconcile: an agent that reports a
       # settings version other than the one that applies to it is sent the document once, and
       # not again inside the 300 s re-push gap. After a settings change each agent therefore
@@ -6185,6 +6219,11 @@ groups:
             inventory.devices.removals,
             fail closed instead: they withhold the data and answer a retryable -32603), and only the /crypto (crypto.libraries.*) pages
             also show an on-page "Audit not recorded" notice.
+            The REST Guardian rule writes (guaranteed_state.rule.create, .update and .delete)
+            keep their 2xx when their success row cannot be stored: they set Sec-Audit-Failed
+            and add audit_persisted:false to the response data, and the change was made (the
+            MCP twins add audit_persisted:false only). Their refusal rows, every row of the
+            dashboard Guard create and the dashboard baseline writes also set Sec-Audit-Failed.
             The Settings MFA disable (mfa.disabled) answers 503 with Sec-Audit-Failed
             when the "attempted" row or the in-transaction outcome row cannot be stored,
             and nothing is cleared; the CLI --mfa-reset exits 1 for the same condition.
@@ -7270,9 +7309,11 @@ groups:
         # The group LIST joins them: list_groups_checked and
         # count_members_by_group_checked (the /groups page, which shows a
         # "could not be read" box) count here, and the legacy list_groups() is
-        # now list_groups_checked().value_or({}), so its other callers
-        # (dashboard, Pre-flight, Settings, MCP, REST, server) count a failed
-        # group-list read here too and still render an empty list.
+        # list_groups_checked().value_or({}), so a caller still on it counts a
+        # failed group-list read here too and renders an empty list. The REST
+        # list, the MCP list and update, the Settings page, the dashboard scope
+        # picker and the DEX, Pre-flight and VERIFY pickers read through the
+        # checked twins and report the degrade instead.
         # reason = store_not_open | pool_acquire_timeout | query_error.
         expr: |
           sum(rate(yuzu_server_mgmt_group_read_degrade_total[5m])) by (reason) > 0
