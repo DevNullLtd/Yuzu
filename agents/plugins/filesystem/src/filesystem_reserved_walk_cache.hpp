@@ -148,9 +148,13 @@ public:
 /// `canon_out`, when given, receives the canonical spelling the print observed for the WHOLE path
 /// (the canonical form of the deepest existing object plus the components below it) whenever a link
 /// is on the path; it is left empty otherwise. `lookup` checks the resolver's answer against it.
+/// `id_out`, when given, receives the identity the print observed for `p` itself (the followed object
+/// for a link) when `p` exists; it is left empty when `p` is absent. `tail` is internal (the
+/// components already walked up from `p`); callers omit it.
 [[nodiscard]] inline std::string fingerprint(const std::filesystem::path& p, int up = 0,
                                              std::string* canon_out = nullptr,
-                                             const std::filesystem::path& tail = {}) {
+                                             const std::filesystem::path& tail = {},
+                                             std::optional<ObjId>* id_out = nullptr) {
     if (up > 64)
         return {};
     struct stat st{};
@@ -170,13 +174,18 @@ public:
                 return {};
             out += "L:" + target.string() + ":" + std::to_string(followed.id.dev) + "/" +
                    std::to_string(followed.id.ino);
+            if (id_out && up == 0)
+                *id_out = followed.id;
         } else {
             out += "O:" + std::to_string(st.st_dev) + "/" + std::to_string(st.st_ino);
+            if (id_out && up == 0)
+                *id_out = ObjId{static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino)};
         }
         const auto chain = ancestor_chain(p);
         if (!chain)
             return {};
         out += *chain;
+
         // A link anywhere on the path (the leaf or an ancestor): the directories its TARGET lives
         // under can be swapped too, with the followed identity unchanged. Fingerprint where the path
         // really resolves and every ancestor of that.
@@ -199,7 +208,7 @@ public:
     const auto parent = p.parent_path();
     if (parent.empty() || parent == p)
         return {};
-    return fingerprint(parent, up + 1, canon_out, tail.empty() ? p.filename() : p.filename() / tail);
+    return fingerprint(parent, up + 1, canon_out, tail.empty() ? p.filename() : p.filename() / tail, nullptr);
 }
 
 /// One directory the scan listed, with what its timestamps said.
@@ -322,17 +331,22 @@ public:
         // What each print saw as the path's canonical spelling (empty: no link on the path).
         std::vector<std::string> file_canon;
         std::vector<std::string> dir_canon;
+        std::vector<std::optional<ObjId>> file_obs;
+        std::vector<std::optional<ObjId>> dir_obs;
         for (const auto* list : {&original.files, &original.dirs}) {
             auto& canons = (list == &original.files) ? file_canon : dir_canon;
+            auto& obs = (list == &original.files) ? file_obs : dir_obs;
             for (const auto& s : *list) {
                 std::string canon;
-                std::string fp = fingerprint(std::filesystem::path{s}, 0, &canon);
+                std::optional<ObjId> observed;
+                std::string fp = fingerprint(std::filesystem::path{s}, 0, &canon, {}, &observed);
                 if (fp.empty()) {
                     entry_.reset();
                     return nullptr;
                 }
                 prints.push_back(std::move(fp));
                 canons.push_back(std::move(canon));
+                obs.push_back(observed);
             }
         }
         if (entry_ && entry_->original.files == original.files &&
@@ -365,20 +379,34 @@ public:
             };
             if (!agrees(file_canon, e.value.resolved.files) || !agrees(dir_canon, e.value.resolved.dirs))
                 return nullptr;
-            for (const auto& f : e.value.resolved.files) {
-                const StatResult r = stat_id(std::filesystem::path{f});
-                if (r.kind == StatKind::Error)
-                    return nullptr; // a reserved object that cannot be stat'ed: the full decision's rules
-                e.value.file_ids.push_back(r.kind == StatKind::Present ? std::optional<ObjId>{r.id}
-                                                                       : std::nullopt);
-            }
-            for (const auto& d : e.value.resolved.dirs) {
-                const StatResult r = stat_id(std::filesystem::path{d});
-                if (r.kind == StatKind::Error)
-                    return nullptr;
-                e.value.dir_ids.push_back(r.kind == StatKind::Present ? std::optional<ObjId>{r.id}
-                                                                      : std::nullopt);
-            }
+            // The identities are stat'ed AFTER the print too: an object swapped and restored around
+            // that stat leaves the next print equal to the stored one with the wrong identity cached.
+            // Each original spelling, and each canonical spelling the print saw, must stat to the
+            // identity the print observed (absent where it saw nothing), or this answer is not cached.
+            const auto stat_all = [](const std::vector<std::string>& resolved,
+                                     const std::vector<std::string>& originals,
+                                     const std::vector<std::string>& canons,
+                                     const std::vector<std::optional<ObjId>>& obs,
+                                     std::vector<std::optional<ObjId>>& out) {
+                for (const auto& f : resolved) {
+                    const StatResult r = stat_id(std::filesystem::path{f});
+                    if (r.kind == StatKind::Error)
+                        return false; // a reserved object that cannot be stat'ed: the full decision's rules
+                    std::optional<ObjId> got = r.kind == StatKind::Present ? std::optional<ObjId>{r.id}
+                                                                           : std::nullopt;
+                    for (std::size_t i = 0; i < originals.size() && i < obs.size(); ++i) {
+                        if (f == originals[i] || (!canons[i].empty() && f == canons[i])) {
+                            if (got != obs[i])
+                                return false;
+                        }
+                    }
+                    out.push_back(got);
+                }
+                return true;
+            };
+            if (!stat_all(e.value.resolved.files, original.files, file_canon, file_obs, e.value.file_ids) ||
+                !stat_all(e.value.resolved.dirs, original.dirs, dir_canon, dir_obs, e.value.dir_ids))
+                return nullptr;
         }
         entry_ = std::move(e);
         return &entry_->value;

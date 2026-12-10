@@ -454,7 +454,7 @@ TEST_CASE("walk cache: swapping an ancestor of a reserved symlink's target re-re
     CHECK(r2->resolved.files[0] == (base / "other" / "agent.log").string());
 }
 
-// Review of #10083 (important): the print is taken BEFORE the resolver runs. A link retargeted and
+// The print is taken BEFORE the resolver runs. A link retargeted and
 // restored around the resolve leaves the next print equal to the stored one while `resolved` holds the
 // other target. The resolver's answer must agree with what the print saw, or it is not cached.
 TEST_CASE("walk cache: a link retargeted and restored around the resolve is never cached (#8731)",
@@ -494,7 +494,7 @@ TEST_CASE("walk cache: a link retargeted and restored around the resolve is neve
     CHECK(wc.resolves() == 2);
 }
 
-// Review of #10083 (important): every other cache case drives a hand-written lister, so dropping a
+// Every other cache case drives a hand-written lister, so dropping a
 // stamp or always clearing `cacheable` in the PRODUCTION lister stayed green. This one builds the index
 // with `rsv::list_reserved_dir` itself, on a fixture aged past the racy window.
 TEST_CASE("walk cache: the production lister's stamps keep an unchanged index and expire a changed one (#8731)",
@@ -543,6 +543,34 @@ TEST_CASE("walk cache: the production lister's stamps keep an unchanged index an
     REQUIRE(third != nullptr);
     CHECK(wc.scans() == 3);
     CHECK(third->contains(rsv::stat_id(data / "late-in").id));
+}
+
+// The identities are stat'ed after the print as well. A reserved file replaced by another object
+// between the print and that stat must not be cached with the new identity under the old print.
+TEST_CASE("walk cache: a reserved file replaced between the print and its identity stat is never cached (#8731)",
+          "[agent][filesystem_plugin][reserved][walk_cache]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walkcache_idrace_"};
+    const fs::path base = fs::weakly_canonical(tmp.path.parent_path()) / tmp.path.filename();
+    fs::create_directories(base);
+    touch(base / "agent.log", "original");
+    rsv::Set set;
+    set.files = {(base / "agent.log").string()};
+
+    bool swapped = false;
+    const auto swapping_resolver = [&](std::vector<std::string>& v) {
+        if (!swapped && !v.empty()) {
+            swapped = true;
+            touch(base / "other.log", "a different object"); // both exist: the inode cannot be reused
+            fs::rename(base / "other.log", base / "agent.log");
+        }
+        return canon_resolver(v);
+    };
+    rsv::WalkCache wc;
+    CHECK(wc.lookup(set, swapping_resolver) == nullptr);
+    REQUIRE(swapped);
+    const auto* r = wc.lookup(set, canon_resolver); // afresh, against the new object
+    REQUIRE(r != nullptr);
+    CHECK(wc.resolves() == 2);
 }
 
 #endif // !_WIN32
