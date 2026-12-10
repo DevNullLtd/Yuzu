@@ -179,7 +179,7 @@ TEST_CASE("walk cache: an unreadable ancestor of a reserved path falls back, nev
     CHECK(r == nullptr);
 }
 
-TEST_CASE("walk cache: a freshly touched reserved tree is never trusted at the default window (#8731)",
+TEST_CASE("walk cache: a freshly touched reserved tree is never trusted inside the racy window (#8731)",
           "[agent][filesystem_plugin][reserved][walk_cache]") {
     yuzu::test::TempDir tmp{"yuzu_test_walkcache_"};
     fs::create_directories(tmp.path);
@@ -188,7 +188,7 @@ TEST_CASE("walk cache: a freshly touched reserved tree is never trusted at the d
     touch(data / "f");
     rsv::Set set;
     set.dirs = {data.string()};
-    rsv::WalkCache wc; // production racy window (2 s): the fixture above is "just now"
+    rsv::WalkCache wc(std::chrono::hours(1)); // a window no runner stall can outlast: the fixture is "just now"
     const auto* r = wc.lookup(set, identity_resolver);
     REQUIRE(r != nullptr);
     auto lister = [](const fs::path& d, std::vector<rsv::ObjId>& ids, std::vector<rsv::DirStamp>& stamps,

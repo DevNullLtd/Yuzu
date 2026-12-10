@@ -169,6 +169,11 @@ def check_walk_cache_wiring(code: str, flat: str, problems: list) -> None:
                         ("if (cand.kind == rsv::StatKind::Error) return true;", "a candidate stat error refuses"),
                         ("if (idx->refuse) return true;", "a refusing hard-link scan refuses"),
                         ("if (ar.kind == rsv::StatKind::Error) return true;", "an ancestor stat error refuses"),
+                        ("may_be_hard_link = e3 || links > 1;", "a link count that cannot be read counts as a possible hard link"),
+                        ("if (id && *id == cand.id) return true;", "the candidate is compared with every reserved FILE identity"),
+                        ("if (cand.kind == rsv::StatKind::Present && idx->contains(cand.id)) return true;", "the candidate is compared with the hard-link index"),
+                        ("!r->dir_ids.empty()", "the ancestor loop runs only when a reserved dir exists (as the full decision does)"),
+                        ("if (id && *id == ar.id) return true;", "each ancestor is compared with every reserved DIR identity"),
                         ("if (!r) return std::nullopt;", "no usable cache entry falls back to the full decision")):
         if needle not in db:
             problems.append(f"decide_cached lost its fail-closed statement ({why}): {needle}")

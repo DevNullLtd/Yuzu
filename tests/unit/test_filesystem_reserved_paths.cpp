@@ -1085,6 +1085,7 @@ TEST_CASE("filesystem plugin: a walk's reserved verdict equals read's, before an
         SKIP("hard links unavailable here");
     { std::ofstream(open_dir / "multi.txt") << "m"; }
     fs::create_hard_link(open_dir / "multi.txt", open_dir / "multi.lnk", hec);
+    REQUIRE_FALSE(hec);
 
     yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
