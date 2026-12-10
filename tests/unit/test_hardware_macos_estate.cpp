@@ -31,6 +31,11 @@ const char* const kPerDimmOnlyJson = R"({"SPMemoryDataType":[{"_name":"Memory Sl
 const char* const kPipeJson =
     R"({"SPMemoryDataType":[{"dimm_type":"LP|DDR5","dimm_manufacturer":"Mi|cron\\x"}]})";
 
+const char* const kEmptyTypeJson =
+    R"({"SPMemoryDataType":[{"dimm_type":"","dimm_manufacturer":"Micron"}]})";
+
+const char* const kNoMakerJson = R"({"SPMemoryDataType":[{"dimm_type":"LPDDR5"}]})";
+
 const std::string kEscapedPipeBrand = "a\\|b/c d";
 const std::string kDoubleEscapedPipeBrand = "a/\\|b/c d";
 const std::string kEscapedPipeType = "LP\\|DDR5";
@@ -171,6 +176,18 @@ TEST_CASE("macos memory: per-DIMM items are not read", "[hardware][macos_estate]
         CHECK(memory_report_macos(kThirtyTwoGiB, "", other).token ==
               "macos:system_profiler_memory:aggregate_fields_absent");
     }
+}
+
+TEST_CASE("macos memory: an empty or missing field keeps the aggregate-absent token",
+          "[hardware][macos_estate]") {
+    // The usable field is still reported; the token says the other one was not read.
+    const auto empty_type = memory_report_macos(kThirtyTwoGiB, "", kEmptyTypeJson);
+    CHECK(empty_type.token == "macos:system_profiler_memory:aggregate_fields_absent");
+    CHECK(empty_type.rows[0] == "dimm|total|32768|unknown|0|Micron|-|-");
+
+    const auto no_maker = memory_report_macos(kThirtyTwoGiB, "", kNoMakerJson);
+    CHECK(no_maker.token == "macos:system_profiler_memory:aggregate_fields_absent");
+    CHECK(no_maker.rows[0] == "dimm|total|32768|LPDDR5|0|-|-|-");
 }
 
 TEST_CASE("macos memory: an unread hw.memsize outranks a tool failure",

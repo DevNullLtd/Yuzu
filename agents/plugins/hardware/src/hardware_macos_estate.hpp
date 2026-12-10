@@ -82,7 +82,8 @@ inline constexpr std::string_view kMacosPerDimmAbsent = "macos:per_dimm_api:abse
 /// One aggregate `dimm|total|...` row. The size is hw.memsize; the type and manufacturer are the
 /// first `SPMemoryDataType` element's own `dimm_type` / `dimm_manufacturer` (nothing else in the
 /// document is read). `run_cause` is why the system_profiler run is unusable ("" when it is
-/// usable). Always constrained; the one token says what is missing.
+/// usable). Always constrained; the one token says what is missing, and the per-DIMM token alone
+/// needs BOTH fields usable.
 [[nodiscard]] inline Report memory_report_macos(std::optional<std::uint64_t> memsize_bytes,
                                                 std::string_view run_cause,
                                                 std::string_view json) {
@@ -99,17 +100,18 @@ inline constexpr std::string_view kMacosPerDimmAbsent = "macos:per_dimm_api:abse
             if (list != doc.end() && list->is_array() && !list->empty() &&
                 list->front().is_object()) {
                 const auto& first = list->front();
-                if (const auto it = first.find("dimm_type"); it != first.end() && it->is_string()) {
-                    const auto v = dimm_identity_field(it->get<std::string>());
-                    if (v != "-")
-                        type = v;
+                const auto field = [&first](const char* key) {
+                    const auto it = first.find(key);
+                    return it != first.end() && it->is_string()
+                               ? dimm_identity_field(it->get<std::string>())
+                               : std::string{"-"};
+                };
+                const auto read_type = field("dimm_type");
+                if (read_type != "-")
+                    type = read_type;
+                manufacturer = field("dimm_manufacturer");
+                if (read_type != "-" && manufacturer != "-")
                     cause.clear();
-                }
-                if (const auto it = first.find("dimm_manufacturer");
-                    it != first.end() && it->is_string()) {
-                    manufacturer = dimm_identity_field(it->get<std::string>());
-                    cause.clear();
-                }
             }
         }
     }
