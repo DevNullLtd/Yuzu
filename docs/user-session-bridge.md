@@ -290,6 +290,10 @@ agent's account, and removes it, with every socket in it, when the unit stops. T
 `yuzu-agent`: `/run/yuzu-agent` is the root-owned directory of the container-runtime proxy contract
 (`docs/agent-privilege-model.md`), and a unit that named it as its runtime directory would take it over.
 
+**What the host needs.** A kernel of 6.5 or later (`SO_PEERPIDFD`), systemd 239 or later and the unified
+(cgroup v2) hierarchy: the peer check reads only the `0::` line of `/proc/<pid>/cgroup`, so on a host with no
+such line every start answers `linux:peer_not_helper_unit`.
+
 **One start.** For a target session the daemon:
 
 1. takes the uid from the session's account key (`uid:<decimal>`, section 4; `linux:no_user_key`
@@ -1419,7 +1423,7 @@ systemd 239 were **not measured**: no host of either kind was available.
 - **Linux, real-host rows not run by the change's author:** a desktop session on X11 and on Wayland
   (whether the user's manager holds the display variables, and a dialog taking input); systemd 239, the
   floor, with the units and the package scripts; a kernel below 6.5 (the refusal is a unit test with an
-  injected failing call); SELinux enforcing, for the socket, the unit and the tools; `hidepid=2` on
+  injected failing call); a cgroup v1 or hybrid host; SELinux enforcing, for the socket, the unit and the tools; `hidepid=2` on
   `/proc` without `CAP_SYS_PTRACE`; the real unit's one second hold under repeated failed starts; the
   helper's memory and wake-ups (section 14); the start latency of the real units; and a user whose manager
   is not reachable at install (served at the next sign-in, unmeasured).
