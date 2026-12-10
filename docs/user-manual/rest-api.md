@@ -400,7 +400,7 @@ Derived directly from `server/core/src/body_cap_policy.hpp`'s `kBodyCapTable` (l
 | any | `/api/v1/inventory/software/collection-settings` | 16 KiB | `software_collection_settings` | The per-group collection settings routes. The only body-bearing route is `PUT .../{group_id}`: one small JSON object (an interval, a window, a zone name, six boolean switches, a priority and a version). The GET siblings share the prefix. |
 | any | `/api/v1/inventory/software/lifecycle/rules` | 4 MiB | `software_lifecycle_rules` | The lifecycle rule import. `POST` carries the raw `csv` or `cle` file, which the parser refuses over 4 MiB, so the cap mirrors that bound exactly (a `static_assert` pins the pair). Its own row because a csv body is not JSON: the JSON value budget is off here, and the `cle` parser applies its own depth and value budgets. `GET` and `DELETE` share the path and carry no body. |
 | any | `/api/v1/inventory/removals/epoch-bump` | 1 KiB | `removals_epoch_bump` | The removals feed epoch bump. The body is `{"acknowledge_consumers_rebaseline": true}`, under 64 bytes; 1 KiB mirrors the handler's own `device_removals_epoch_bump::kBodyMaxBytes` exactly (a `static_assert` pins the pair). The eighth `requires_measurable=true` class: a chunked or length-less POST is refused here with `411` before the handler's own gates run. A specific prefix on purpose: the bodyless `GET /api/v1/inventory/removals` feed read stays on the catch-all. |
-| any | `/api/v1/file-search/jobs` | 4 MiB | `file_search_jobs` | The ninth `requires_measurable=true` class: the file search job routes (see [File Search Jobs](#file-search-jobs)). The create body names at most 10,000 device ids of at most 256 bytes, which is under 2.6 MiB with the other fields (a `static_assert` in `file_search_job_api.hpp` pins the worst case under this cap); the value budget is 12,000. Any method, so `GET /api/v1/file-search/jobs/{id}` and `POST .../{id}/cancel` share the class: a chunked or length-less `POST` is refused `411` before the handler's own gates run. |
+| any | `/api/v1/file-search/jobs` | 4 MiB | `file_search_jobs` | The ninth `requires_measurable=true` class: the file search job routes (see [File Search Jobs](#file-search-jobs)). The create body names at most 10,000 device ids of at most 256 bytes, which is under 2.6 MiB with the other fields (a `static_assert` in `file_search_job_api.hpp` pins the worst case under this cap); the value budget is 12,000. Any method, so `GET /api/v1/file-search/jobs/{id}`, `GET .../{id}/results` and `POST .../{id}/cancel` share the class: a chunked or length-less `POST` is refused `411` before the handler's own gates run. |
 | any (catch-all) | *(empty prefix: matches everything not listed above)* | 4 MiB | `default` | Applies to ordinary JSON/form mutation routes not called out individually. Reviewed defaults (no table row of their own): the instruction authoring twins under `/api/v1/instructions` and `/api/v1/instruction-sets`, including `POST /api/v1/instructions/import`, which is therefore 4 MiB where the legacy `POST /api/instructions/import` is 16 MiB (`instruction_import`). |
 
 † = a reasoned margin over a real, cited handler-level check — the pre-routing gate sees the RAW body while the handler checks a DECODED/PARSED value (form-decoded, JSON-unescaped, or multipart-extracted), so the two numbers are never expected to match exactly. Reasoned headroom, not a measured worst case; getting the margin wrong rejects legitimate traffic (the `echo_dashboard_sql`/`echo_result_set_sql` history above is a shipped example).
@@ -14170,9 +14170,9 @@ curl -X DELETE https://yuzu-server:8080/api/settings/users/admin \
 
 ### File Search Jobs
 
-A file search job runs one `file_search` search on each of up to 10,000 named devices, in slices, as the account that created it, and goes on across scheduler turns until every device has settled or the job's 24-hour window ends it. These three routes create, read and cancel a job. The job runner behind them owns every authority decision (who may create, the approval, the Forensics grant, who may read or cancel), and the routes map its answers to the statuses below. There are no match rows on these routes: the status body holds the job's own request, its state and the number of devices in each state.
+A file search job runs one `file_search` search on each of up to 10,000 named devices, in slices, as the account that created it, and goes on across scheduler turns until every device has settled or the job's 24-hour window ends it. These four routes create, read, cancel and read the results of a job. The job runner behind them owns every authority decision (who may create, the approval, the Forensics grant, who may read, cancel or read results), and the routes map its answers to the statuses below. The status body holds the job's own request, its state and the number of devices in each state, and no match row; the match rows are served only by the results route.
 
-Every route requires `Execution:Execute`, checked as a **global** grant (a grant limited to management groups does not pass). A service-scoped API token and an engine principal are refused with `403` before that check. A cookie session must name this site in `Origin` or `Referer` on a `POST` (`403`, audited `csrf.denied`). The credentials of one request must resolve to the same principal twice (`401`, `reason: "principal_changed"`). The MCP twins are owed; until they land the routes are the only surface.
+Every route requires `Execution:Execute`, checked as a **global** grant (a grant limited to management groups does not pass). A service-scoped API token and an engine principal are refused with `403` before that check. A cookie session must name this site in `Origin` or `Referer` on a `POST` (`403`, audited `csrf.denied`). The credentials of one request must resolve to the same principal twice (`401`, `reason: "principal_changed"`). The MCP twins are owed; until they land the routes are the only surface. The results route is a `GET` and has no write gate.
 
 #### `POST /api/v1/file-search/jobs`
 
@@ -14261,6 +14261,52 @@ Stops new claims. Once the call has answered, no device of the job is claimed ag
 **Audit.** `file_search_job.cancel`: a `requested` row is stored before the job changes, and a cancel whose row cannot be stored changes nothing and is answered `503`, `reason: "audit_unavailable"`, `Sec-Audit-Failed: true`.
 
 Errors: `401`, `403` (as above, and a cookie write that does not name this site), `404` (`not_found`), `503` (`unavailable` or `audit_unavailable`, retryable in 5 s), `411`, `413` and `415`.
+
+#### `GET /api/v1/file-search/jobs/{id}/results`
+
+Reads one page of a job's stored match rows, with the verdict of every device. It is the one reader of the stored rows. Beyond the gate every route shares, it needs a **global** `Forensics:Read` grant, decided afresh on each call: without it the answer is `403`, `reason: "forensics_read_required"`, and no row, no device id and no count is returned. When the grant cannot be decided (an authorization store that does not answer) the answer is `503`, `reason: "unavailable"`, retryable in 5 s: it is never an empty page. The creator reads its own job and an administrator (the stored role) any job; for anyone else an unknown id and another creator's job are the same `404`, `reason: "not_found"`, and the refused read writes a `denied` audit row. A service-scoped token is refused.
+
+**Query parameters.** Any other name, and any repeated name, is refused `400` (`reason: "invalid_request"`); an unknown name is echoed cut to 64 bytes and neutralised.
+
+| Parameter | Description |
+|---|---|
+| `limit` | Entries per page, a whole number from 1 to 1,000 (default 200). A value outside the range is refused, never clamped. |
+| `cursor` | The `next_cursor` of the previous page, passed back unchanged. Any other value is refused. |
+
+**Entries and paging.** A page holds up to `limit` entries in `(agent_id, seq)` order. An entry is either one stored match row or, for a device that has none, the device itself; the response groups them per device, each device once per page, carrying its verdict. A device whose rows span two pages appears on both, with the same verdict each time. `next_cursor` is `null` on the last page and otherwise names the last entry served. Walk the pages until it is `null`; do not stop at an empty `rows` list. Rows within a device are in the order the plugin returned them, at most 50 per device (`row_capped` is `true` when the device returned more).
+
+```json
+{"data": {"job_id": "9f2c41d07a6b83e5",
+          "devices": [{"agent_id": "agent-0", "state": "done", "reason": "", "coverage": "complete", "matches": 2, "row_capped": false,
+                       "rows": ["match|/srv/a.log|file|-|1|2|user", "match|/srv/b.log|file|-|1|2|user"]},
+                      {"agent_id": "agent-1", "state": "unknown", "reason": "answer_timeout", "coverage": "", "matches": 0, "row_capped": false, "rows": []}],
+          "next_cursor": null},
+ "meta": {"api_version": "v1"}}
+```
+
+**Size.** A page is also cut so the whole response body stays within 4 MiB: when a page would be larger the server serves fewer entries, always at least the first, and sets `next_cursor`. A page is therefore never larger than the cap, whatever the limit, and a short page with a `next_cursor` is not an error. Stored text that is not valid UTF-8 is served with the Unicode replacement character, and a device `reason` is cut to 256 characters.
+
+**What a page is.** A page reflects the moment it was read. Pages of a job that is still active are separate reads: a device can settle, and rows can arrive, between two of them. Page a finished job when a consistent answer is needed. `status` `complete` on the status route means every device settled, not that every device answered, so a reader must gate on each device's `state` and `coverage` and treat `unknown` and `failed` devices as no answer.
+
+**Device reasons.** `reason` is empty for a device that finished normally. Otherwise it is one of:
+
+| Reason | Meaning |
+|---|---|
+| `answer_timeout` | The device's answer to a slice did not arrive in time. |
+| `answer_too_large` | The answer was cut by the server's ingest cap; nothing was read from it. |
+| `no_search_row` | The answer carried no closing `search` row. |
+| `bad_cursor` | The device refused the resume cursor it was sent. |
+| `canary_no_answer` | The trial device gave no answer. |
+| `root_not_found` | The search root does not exist on the device. |
+| `busy_limit` | The device answered `busy` 120 times in a row. |
+| `cursor_not_advancing` | The device returned the cursor it was sent three times. |
+| `match_row_too_large` | A match row was larger than 196,608 bytes; nothing was read from the answer. |
+| `job_<state>` | The job ended (for example `job_cancelled`) while the device had not answered. |
+| other | A refusal the plugin reported, copied as the plugin spelled it. A failed device whose refusal carried no reason has an empty `reason` with `state` `failed`; when that device is a trial device, the job itself ends `failed` with the same empty `reason`, which the status route reads. |
+
+**Audit.** A served page writes one `response.forensics.read` row (`surface=rest`, `plugins=file_search`, with the number of rows and devices served), stored before the page is returned: a page whose row cannot be stored is not returned, and the answer is `503`, `reason: "audit_unavailable"`, `Sec-Audit-Failed: true`. A refusal writes a `file_search_job.results` row for a caller without a global `Forensics:Read` (`forensics_read_required`), for a caller who is neither the job's creator nor an administrator (`not_administrator`, answered `404`), for a Forensics answer, a lookup or a page read that could not be decided (a `failure` row, answered `503`), and for the gate's refusal of a service-scoped token, an engine principal or a changed principal. An administrator's unknown id, a refused query and a route that is not wired write no row; [audit-log.md](audit-log.md) lists each row.
+
+Errors: `400` (`invalid_request`), `401` (`principal_changed`), `403` (`forensics_read_required`; `Execution:Execute` missing; a service-scoped token or an engine principal), `404` (`not_found`), `503` (`unavailable`, retryable in 5 s; `audit_unavailable`), `411`, `413` and `415` from the pre-routing body cap.
 
 ---
 
