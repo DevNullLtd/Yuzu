@@ -24,6 +24,17 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winternl.h> // SYSTEM_PROCESS_INFORMATION (public/partial), NTSTATUS
+#endif
+
 namespace yuzu::shared {
 
 // ── the snapshot walk ───────────────────────────────────────────────────────
@@ -274,5 +285,65 @@ assemble_windows_list(const SysProcWalk& walk,
     out.refused = tally.refused;
     return out;
 }
+
+#if defined(_WIN32)
+
+// ── the snapshot fetch ──────────────────────────────────────────────────────
+
+// winternl.h publishes only part of SYSTEM_PROCESS_INFORMATION: CreateTime, UserTime and
+// KernelTime sit inside its Reserved1 block and rest on the documented, Vista-stable layout. These
+// pin the published members to the walker's offsets, so an SDK divergence fails the build.
+static_assert(sizeof(void*) == 8, "the process snapshot offsets are the x64 layout");
+static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, NumberOfThreads) == sysproc::kNumberOfThreads);
+static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, ImageName) == sysproc::kImageNameLength);
+static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, UniqueProcessId) == sysproc::kUniqueProcessId);
+static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, HandleCount) == sysproc::kHandleCount);
+static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, SessionId) == sysproc::kSessionId);
+static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, PrivatePageCount) == sysproc::kPrivatePageCount);
+#if defined(__MINGW32__) // mingw's winternl.h (the syntax check) names the same members otherwise
+static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, VirtualMemoryCounters) +
+                  offsetof(VM_COUNTERS, WorkingSetSize) ==
+              sysproc::kWorkingSetSize);
+static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, IoCounters) == 208);
+#else
+static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, WorkingSetSize) == sysproc::kWorkingSetSize);
+static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, Reserved7) == 208); // the I/O counters
+#endif
+
+/// NtQuerySystemInformation(SystemProcessInformation) in a buffer of its own; empty on any
+/// failure. The name pointers inside are absolute pointers into the returned buffer.
+inline std::vector<unsigned char> fetch_system_process_snapshot() {
+    using NtQsiFn = NTSTATUS(WINAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+    constexpr NTSTATUS kStatusInfoLengthMismatch = static_cast<NTSTATUS>(0xC0000004L);
+    static const NtQsiFn nt_qsi = []() -> NtQsiFn {
+        HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+        return ntdll ? reinterpret_cast<NtQsiFn>(
+                           ::GetProcAddress(ntdll, "NtQuerySystemInformation"))
+                     : nullptr;
+    }();
+    if (!nt_qsi)
+        return {};
+
+    // Buffer-growth loop: the process list changes between the size probe and the fill, so re-ask
+    // with headroom until it fits (bounded attempts). Only a successful (st==0) fill is returned:
+    // after a STATUS_INFO_LENGTH_MISMATCH the buffer holds partial kernel writes and each resize()
+    // moved storage, so every kernel-written ImageName.Buffer would dangle.
+    std::vector<unsigned char> buf(1 << 18); // 256 KiB start
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        ULONG needed = 0;
+        const NTSTATUS st =
+            nt_qsi(SystemProcessInformation, buf.data(), static_cast<ULONG>(buf.size()), &needed);
+        if (st == kStatusInfoLengthMismatch) {
+            buf.resize(static_cast<std::size_t>(needed) + (1 << 16));
+            continue;
+        }
+        if (st != 0)
+            return {};
+        return buf; // a move: the storage, and so the name pointers, stay put
+    }
+    return {}; // never successfully filled: the contents are undefined
+}
+
+#endif // defined(_WIN32)
 
 } // namespace yuzu::shared

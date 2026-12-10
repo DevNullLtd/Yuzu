@@ -67,6 +67,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace yuzu::shared {
+struct SysProcRow; // process_detail_win.hpp; this header stays windows.h-free
+}
+
 namespace yuzu::echo {
 
 using yuzu::shared::proc_perf::kLinuxCommWidth;
@@ -82,6 +86,10 @@ using yuzu::shared::proc_perf::ProcSnapshot;
 std::vector<ProcPerfSample> derive_proc_samples(const ProcSnapshot& prev,
                                                 const ProcSnapshot& cur,
                                                 const std::vector<std::string>& redaction);
+
+/// PURE: one Windows snapshot entry as a counter; `utf8_name` is the entry's image name. pid 4 is
+/// the kernel ("System" when it carries no name) and is marked is_kthread.
+ProcCounter counter_from_sysproc(const yuzu::shared::SysProcRow& row, std::string utf8_name);
 
 /// Impure shell: snapshot the current per-process counters. Windows
 /// (NtQuerySystemInformation) and Linux (/proc/[pid]/stat walk) are wired;

@@ -4,8 +4,11 @@
 
 #include <yuzu/version_string.hpp> // shared format_file_version / normalize_ffi_version
 
+#include <process_detail_win.hpp> // SysProcRow, the snapshot fetch and walker
+
 #include <charconv>
 #include <cstddef>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -17,6 +20,23 @@ std::vector<ProcPerfSample> derive_proc_samples(const ProcSnapshot& prev,
                                                 const ProcSnapshot& cur,
                                                 const std::vector<std::string>& redaction) {
     return yuzu::shared::proc_perf::derive_proc_samples(prev, cur, redaction, should_redact);
+}
+
+ProcCounter counter_from_sysproc(const yuzu::shared::SysProcRow& row, std::string utf8_name) {
+    ProcCounter p;
+    p.pid = row.pid;
+    p.create_time_100ns = row.create_time_100ns;
+    p.cpu_100ns = row.cpu_100ns;
+    p.ws_bytes = row.working_set;
+    // sanitize_comm is a no-op on well-formed NTFS image names, but applying it keeps every
+    // platform's names in the SAME space as the sanitized redaction patterns
+    // derive_proc_samples matches against.
+    p.name = yuzu::shared::proc_perf::sanitize_comm(utf8_name);
+    if (p.name.empty() && row.pid == 4)
+        p.name = "System"; // the kernel: real working set, no image name
+    // Windows' kernel-process analog — see echo_proc_perf.hpp's "Kernel-thread marker" note.
+    p.is_kthread = row.pid == 4;
+    return p;
 }
 
 } // namespace yuzu::echo
@@ -33,7 +53,6 @@ std::vector<ProcPerfSample> derive_proc_samples(const ProcSnapshot& prev,
 #endif
 #include <windows.h>
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
-#include <winternl.h> // SYSTEM_PROCESS_INFORMATION (public/partial), NTSTATUS
 #include <winver.h>   // GetFileVersionInfoW / VerQueryValueW / VS_FIXEDFILEINFO
 
 #include <cstddef>
@@ -45,61 +64,6 @@ std::vector<ProcPerfSample> derive_proc_samples(const ProcSnapshot& prev,
 namespace yuzu::echo {
 
 namespace {
-
-// The REAL SystemProcessInformation entry layout. winternl.h's public struct
-// hides CreateTime/UserTime/KernelTime inside Reserved1[48]; this is the
-// stable documented-in-practice layout (phnt / ntdoc — unchanged since
-// Vista). The static_asserts below pin our offsets to the fields winternl.h
-// DOES expose, so any SDK divergence fails the build, not the fleet.
-struct SysProcEntry {
-    ULONG NextEntryOffset;
-    ULONG NumberOfThreads;
-    LARGE_INTEGER WorkingSetPrivateSize;
-    ULONG HardFaultCount;
-    ULONG NumberOfThreadsHighWatermark;
-    ULONGLONG CycleTime;
-    LARGE_INTEGER CreateTime;
-    LARGE_INTEGER UserTime;
-    LARGE_INTEGER KernelTime;
-    UNICODE_STRING ImageName;
-    LONG BasePriority;
-    HANDLE UniqueProcessId;
-    HANDLE InheritedFromUniqueProcessId;
-    ULONG HandleCount;
-    ULONG SessionId;
-    ULONG_PTR UniqueProcessKey;
-    SIZE_T PeakVirtualSize;
-    SIZE_T VirtualSize;
-    ULONG PageFaultCount;
-    SIZE_T PeakWorkingSetSize;
-    SIZE_T WorkingSetSize;
-    // trailing fields exist; NextEntryOffset walks past them safely
-};
-// These asserts pin only the fields winternl.h PUBLICLY exposes — all of which
-// sit AFTER the `Reserved1[48]` block. CreateTime/UserTime/KernelTime (the CPU
-// fields we read) live INSIDE that reserved region, so they CANNOT be
-// offsetof-checked; their offsets rely on the documented, Vista-stable layout
-// of the reserved bytes (gov cross-platform S1). Pinning ImageName's absolute
-// offset (56 on x64) transitively anchors the tail, and walking by
-// NextEntryOffset insulates against trailing-field growth across Win10/11/Server
-// SKUs — so any layout drift that would matter trips one of these.
-static_assert(offsetof(SysProcEntry, ImageName) ==
-              offsetof(SYSTEM_PROCESS_INFORMATION, ImageName));
-static_assert(offsetof(SysProcEntry, UniqueProcessId) ==
-              offsetof(SYSTEM_PROCESS_INFORMATION, UniqueProcessId));
-static_assert(offsetof(SysProcEntry, WorkingSetSize) ==
-              offsetof(SYSTEM_PROCESS_INFORMATION, WorkingSetSize));
-
-using NtQsiFn = NTSTATUS(WINAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
-constexpr NTSTATUS kStatusInfoLengthMismatch = static_cast<NTSTATUS>(0xC0000004L);
-
-// UTF-16 → UTF-8 for a counted (possibly unterminated) UNICODE_STRING.
-// Delegates to the shared helper (#1681). UNICODE_STRING is COUNTED and not
-// NUL-terminated, so yuzu::win::from_wide's trailing-NUL pop never fires here (a
-// real image name carries no trailing NUL); null buffer / zero length -> {}.
-std::string ucs_to_utf8(const UNICODE_STRING& u) {
-    return yuzu::win::from_wide(u.Buffer, static_cast<int>(u.Length / sizeof(WCHAR)));
-}
 
 // RAII for a process HANDLE — CloseHandle on every exit path (the OpenProcess
 // in resolve_one_version has several early returns; a manual close would leak).
@@ -176,83 +140,22 @@ ProcSnapshot read_proc_counters() {
     ProcSnapshot snap;
     snap.ts_epoch = static_cast<std::int64_t>(std::time(nullptr));
 
-    static const NtQsiFn nt_qsi = []() -> NtQsiFn {
-        HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
-        return ntdll ? reinterpret_cast<NtQsiFn>(
-                           ::GetProcAddress(ntdll, "NtQuerySystemInformation"))
-                     : nullptr;
-    }();
-    if (!nt_qsi)
-        return snap; // valid stays false
-
     SYSTEM_INFO si{};
     ::GetSystemInfo(&si);
     snap.ncores = static_cast<int>(si.dwNumberOfProcessors);
 
-    // Buffer-growth loop: the process list changes between the size probe and
-    // the fill, so re-ask with headroom until it fits (bounded attempts).
-    // `ok` is load-bearing: only a successful (st==0) fill is walkable. If all
-    // attempts return STATUS_INFO_LENGTH_MISMATCH, the buffer holds partial
-    // kernel writes AND each resize() moved storage, so every kernel-written
-    // ImageName.Buffer (an absolute pointer INTO the pre-resize allocation) now
-    // dangles — walking it would be a use-after-free heap read (gov cpp-safety
-    // BLOCKING). Bail with valid=false instead.
-    std::vector<unsigned char> buf(1 << 18); // 256 KiB start
-    bool ok = false;
-    for (int attempt = 0; attempt < 6; ++attempt) {
-        ULONG needed = 0;
-        const NTSTATUS st =
-            nt_qsi(SystemProcessInformation, buf.data(), static_cast<ULONG>(buf.size()), &needed);
-        if (st == kStatusInfoLengthMismatch) {
-            buf.resize(static_cast<std::size_t>(needed) + (1 << 16));
-            continue;
-        }
-        if (st != 0)
-            return snap; // any other failure: valid stays false
-        ok = true;
-        break;
-    }
-    if (!ok)
-        return snap; // never successfully filled — buffer contents are undefined
-
-    const unsigned char* base = buf.data();
-    const unsigned char* end = base + buf.size();
-    std::size_t off = 0;
-    while (off + sizeof(SysProcEntry) <= buf.size()) {
-        const auto* e = reinterpret_cast<const SysProcEntry*>(base + off);
-        const auto pid =
-            static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(e->UniqueProcessId));
-        if (pid != 0) { // skip Idle — its "CPU" is the absence of work
-            ProcCounter p;
-            p.pid = pid;
-            p.create_time_100ns = e->CreateTime.QuadPart;
-            p.cpu_100ns = static_cast<std::uint64_t>(e->KernelTime.QuadPart) +
-                          static_cast<std::uint64_t>(e->UserTime.QuadPart);
-            p.ws_bytes = static_cast<std::uint64_t>(e->WorkingSetSize);
-            // Defence-in-depth: only read ImageName if its (Buffer, Length)
-            // span lies wholly within the buffer. The kernel writes Buffer as
-            // an absolute pointer into `buf`; a corrupt/forged length must never
-            // make ucs_to_utf8 read out of bounds.
-            const auto* nb = reinterpret_cast<const unsigned char*>(e->ImageName.Buffer);
-            if (nb && e->ImageName.Length > 0 && nb >= base && nb + e->ImageName.Length <= end)
-                // sanitize_comm is a no-op on well-formed NTFS image names, but
-                // applying it keeps every platform's names in the SAME space as
-                // the sanitized redaction patterns derive_proc_samples matches
-                // against (and scrubs any ill-formed UTF-8 from the UTF-16
-                // conversion). See sanitize_comm in proc_perf.hpp.
-                p.name = yuzu::shared::proc_perf::sanitize_comm(ucs_to_utf8(e->ImageName));
-            if (p.name.empty() && pid == 4)
-                p.name = "System"; // the kernel: real working set, no image name
-            if (pid == 4)
-                // Windows' kernel-process analog — see echo_proc_perf.hpp's
-                // "Kernel-thread marker" note. Set independent of the name
-                // branch above (pid is the authoritative identity either way).
-                p.is_kthread = true;
-            snap.procs.push_back(std::move(p));
-        }
-        if (e->NextEntryOffset == 0)
-            break;
-        off += e->NextEntryOffset;
+    const std::vector<unsigned char> buf = yuzu::shared::fetch_system_process_snapshot();
+    const yuzu::shared::SysProcWalk walk = yuzu::shared::parse_system_process_buffer(
+        buf, reinterpret_cast<std::uintptr_t>(buf.data()), std::numeric_limits<std::size_t>::max());
+    if (walk.end != yuzu::shared::WalkEnd::end_of_list)
+        return snap; // valid stays false: no snapshot, or one that does not parse
+    snap.procs.reserve(walk.rows.size());
+    for (const auto& row : walk.rows) {
+        if (row.pid == 0)
+            continue; // Idle — its "CPU" is the absence of work
+        snap.procs.push_back(counter_from_sysproc(
+            row, yuzu::win::from_wide(reinterpret_cast<const wchar_t*>(row.name.data()),
+                                      static_cast<int>(row.name.size()))));
     }
     snap.valid = true;
     return snap;
