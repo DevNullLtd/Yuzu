@@ -26587,7 +26587,6 @@ private:
                     .audit_as_session = auth_routes_->audit_as_session_fn(),
                     .event_for_session = auth_routes_->audit_event_for_session_fn(),
                     .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
-                    .forensics_visibility_fn = forensics_visibility_fn,
                     .service_scope_denied_fn =
                         [this](const std::string& permission) {
                             metrics_
@@ -26596,6 +26595,7 @@ private:
                                 .increment();
                         },
                     .metrics = &metrics_,
+                    .forensics_visibility_fn = forensics_visibility_fn,
                     .ports = yuzu::server::file_search_job_routes::make_ports(
                         file_search_job_runner_.get(), file_search_job_store_.get(),
                         approval_manager_.get()),

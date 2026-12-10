@@ -144,12 +144,12 @@ struct Deps {
     AuditAsSessionFn audit_as_session; ///< the route's own rows; unset = unwired, the routes answer 503
     EventForSessionFn event_for_session;
     WriteGate write_gate;
-    /// The server's one Forensics resolver (`ForensicsVisibilityFn`), asked once per results
-    /// request; unset = unwired, the results route answers 503.
-    ForensicsVisibilityFn forensics_visibility_fn;
     /// Told the securable a service-scoped refusal is counted under (path_class `rest`).
     std::function<void(const std::string&)> service_scope_denied_fn;
     yuzu::MetricsRegistry* metrics = nullptr;
+    /// The server's one Forensics resolver (`ForensicsVisibilityFn`), asked once per results
+    /// request; unset = unwired, the results route answers 503.
+    ForensicsVisibilityFn forensics_visibility_fn;
     Ports ports;
 };
 
