@@ -1,8 +1,9 @@
 // win_volumes.cpp -- bounded read of the Windows volumes. See yuzu/agent/win_volumes.hpp for why
 // this lives in agent-core and what the worker owns.
 //
-// This is the one TU that calls FindFirstVolumeW, FindNextVolumeW, GetVolumePathNamesForVolumeNameW,
-// GetVolumeInformationW and IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS. The volume handle is opened with
+// This is the one TU that issues IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, and the only place the
+// disk_actions volume calls (FindFirstVolumeW, FindNextVolumeW, GetVolumePathNamesForVolumeNameW,
+// GetVolumeInformationW) run. The volume handle is opened with
 // ZERO access rights, deliberately: the extents control is FILE_ANY_ACCESS, so the open keeps
 // working for an account that holds no read right on the volume. Every call is read-only.
 

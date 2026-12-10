@@ -86,6 +86,8 @@ inline constexpr std::size_t kMaxVolumes = 256;
 /// Extents kept per volume: the size of the reply buffer.
 inline constexpr std::uint32_t kMaxVolumeExtents = 32;
 
+/// The whole-walk deadline: ADR-3008 D6 sets it at no less than four times the worst healthy walk
+/// measured on a real host.
 inline constexpr std::chrono::milliseconds kVolumesDeadline{15000};
 
 /// Reads every volume in ONE bounded call. Non-Windows builds answer Completed with no volume.
