@@ -69214,13 +69214,25 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: strict arguments (objec
                 R"([])",
                 R"(null)",
             };
+            // A non-object `arguments` is refused by the server-wide shape check before this
+            // tool's handler runs (SG-5): one `denied` row, and the correlation id is in the
+            // error body only. The handler's own refusals below write no row and also set the
+            // X-Correlation-Id header.
+            std::size_t central_rows = 0;
             for (const auto& args : bad) {
                 INFO(args);
+                const bool central = !nlohmann::json::parse(args).is_object();
                 auto res = ts.call(dex_tool_req(t, args));
                 const auto err = live_error(res);
                 CHECK(err["code"] == yuzu::server::mcp::kInvalidParams);
                 REQUIRE(res);
-                CHECK(err["data"]["correlation_id"] == res->get_header_value("X-Correlation-Id"));
+                if (central) {
+                    ++central_rows;
+                    CHECK_FALSE(err["data"]["correlation_id"].get<std::string>().empty());
+                } else {
+                    CHECK(err["data"]["correlation_id"] ==
+                          res->get_header_value("X-Correlation-Id"));
+                }
                 CHECK(err["data"]["retry_after_ms"].is_null());
             }
             auto none = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":")" +
@@ -69228,7 +69240,7 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: strict arguments (objec
             CHECK(live_error(none)["code"] == yuzu::server::mcp::kInvalidParams);
 
             CHECK(probe.calls == 0);
-            CHECK(ts.audit_log.empty());
+            CHECK(ts.audit_log.size() == central_rows); // one `denied` row per central refusal
             CHECK(budget.active() == 0);
             for (const char* o : {"internal", "bad_device_id", "bad_kind", "tier_refused"})
                 CHECK(mcp_dex_count(metrics, t, o) == 0.0);
