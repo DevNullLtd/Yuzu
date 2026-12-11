@@ -785,7 +785,7 @@ curl -s -X PUT "$YUZU/api/v1/tags" -b "$COOKIE" \
 ```
 
 To populate `model` fleet-wide, walk the hardware inventory and tag from it —
-the natural agentic-worker job (MCP: `query_inventory` per device → `set_tag`),
+the natural agentic-worker job (MCP: `query_inventory` per device, which needs `Inventory:Read` and returns each row's `data` as a JSON value, → `set_tag`),
 or a short script over `GET /api/v1/agents` + the hardware plugin's `system`
 inventory, applying each device's reported model string as the tag value.
 

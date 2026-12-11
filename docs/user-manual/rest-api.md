@@ -9530,6 +9530,10 @@ The process data fetch control is not part of this page.
 
 Inventory data is structured per-plugin telemetry collected from agents and stored server-side. The generic store (`InventoryStore`, ADR-0037) is Postgres-backed with an AUTHORITATIVE read posture — a store/pool/query degrade returns **503**, never a silent empty result.
 
+**Gate and scope (all four routes).** Each read needs `Inventory:Read` and is gated solely by the fleet-read check, so a caller whose grant is held through a management group is admitted and sees only the devices in scope, where it used to be refused with `403`. The scope is applied in the store query itself, before `limit` and `offset`, so a page is as full as the caller's own rows allow and is never short because other devices' rows sorted first. A device outside the caller's scope reads exactly like one that has reported nothing (`404` on the single record, no rows on a query, no count on the table list); there is no audit row for it. A service-scoped API token is refused with `403` on all four routes, including `POST /api/v1/inventory/evaluate`, before any permission is checked (audit action `inventory.generic.access_denied`, target type `Inventory`). While RBAC enforcement is off the routes are open to any authenticated session, as before. A permission lookup that cannot be read is `503` with `retry_after_ms`, and so is a store read that fails: never an empty `200`, never `403` or `404`.
+
+**Paging (`POST /api/v1/inventory/query`).** Rows are ordered newest first by collection time, then agent, then plugin. The request takes `limit` (1 to 1000, default 100) and `offset` (0 to 100000). The response carries `next_offset`, computed by the server: pass it back unchanged as `offset` to read the next page, and never compute it from the row count. A page can hold fewer rows than `limit` for three reasons, none of which is the end of the data: the aggregate 8 MiB byte cap of one read stopped it early (`result_truncated_by_cap` is `true`), a row was left out because its stored blob nests too deeply or holds an object of more than 2000 keys (counted in `results_excluded_by_poison`), or one row alone exceeds the byte cap and can never be returned (counted in `results_excluded_by_size`, and the page moves past it so a paging client cannot loop). `next_offset` is `null` when the page ended the rows the caller may read, or when the paging ceiling of 100000 rows was reached with more rows behind it (then `result_truncated_by_cap` is `true`; narrow the query with `since`, `until`, `plugin` or `agent_id`). Paging is best effort under concurrent change: a row written or removed between two page reads moves the boundary, so a client that must be exhaustive re-reads from its last good offset. There is no snapshot.
+
 The generic store never returns the typed daily-sync sources (`installed_software`, `app_perf`, `device_ci`, `software_licensing`, `app_usage` and the reserved `certificate_inventory`; ADR-0070 D12). They are absent from the table list and from query results, and a `GET` of one for an agent is **404**, as for any source the agent has not reported. Each has its own typed route and gate, for example the software inventory and app-usage routes; `certificate_inventory` is reserved, and its route arrives with its store.
 
 #### `GET /api/v1/inventory/tables`
@@ -9554,12 +9558,14 @@ List all inventory tables (one per plugin that reports inventory data).
 }
 ```
 
+`agent_count` and `last_collected` cover the caller's own devices only when the caller is confined to management groups. The list is not paged.
 
 **Errors:**
 
 | Status | Reason |
 |---|---|
-| 503 | Inventory store unavailable or degraded |
+| 403 | A service-scoped API token (audit action `inventory.generic.access_denied`), or the caller lacks `Inventory:Read` |
+| 503 | Permission lookup unavailable, or a store read that failed (`retry_after_ms` is set); a store that is not open at all answers `503` without retry advice |
 
 #### `POST /api/v1/result-sets/from-inventory-query`
 
@@ -9727,8 +9733,9 @@ The `data` field contains the plugin-specific structured inventory blob as parse
 
 | Status | Reason |
 |---|---|
-| 404 | No inventory data found for this agent+plugin |
-| 503 | Inventory store unavailable or degraded |
+| 403 | A service-scoped API token (audit action `inventory.generic.access_denied`), or the caller lacks `Inventory:Read` |
+| 404 | No inventory data found for this agent+plugin, the agent is outside the caller's management-group scope (the same answer and body as an absent record), or the stored blob nests too deeply to be served |
+| 503 | Permission lookup unavailable, or a store read that failed (`retry_after_ms` is set); a store that is not open at all answers `503` without retry advice |
 
 #### `POST /api/v1/inventory/query`
 
@@ -9745,17 +9752,35 @@ Query inventory data across agents with filters.
 | `since` | integer | No | Unix timestamp, inclusive lower bound on collection time. Omit for no lower bound; `0` is accepted and matches the same rows as omitting it; a negative value or a non-integer is `400` |
 | `until` | integer | No | Unix timestamp, inclusive upper bound on collection time. Omit for no upper bound; `0`, a negative value or a non-integer is `400` (`0` is not a way to say unbounded) |
 | `limit` | integer | No | Max results (default 100, max 1000; a larger integer is clamped to 1000, a value below 1 or a non-integer is `400`) |
+| `offset` | integer | No | Rows to skip (default 0, max 100000). Use the previous response's `next_offset`. Never clamped: a larger value, a negative value or a non-integer is `400` |
 
-**Response:** List of inventory records matching the query, plus top-level
-`result_truncated_by_cap`. When that flag is `true`, the server's row or 8 MiB aggregate
-payload budget was reached and the returned fleet result is incomplete; callers must not
-interpret omitted rows as absence.
+A present argument of the wrong type (`agent_id` or `plugin` that is not a string, for example) is `400`; it is never ignored, because ignoring a dropped `agent_id` would widen the read.
+
+**Response:**
+
+```json
+{
+  "data": [
+    { "agent_id": "agent-001", "plugin": "hardware", "data": { "cpu_count": 8 }, "collected_at": 1711900800 }
+  ],
+  "pagination": { "total": 1, "start": 0, "page_size": 100 },
+  "meta": { "api_version": "v1" },
+  "result_truncated_by_cap": false,
+  "offset": 0,
+  "next_offset": null,
+  "results_excluded_by_poison": 0
+}
+```
+
+`pagination.total` is the number of rows in this page (the store keeps no fleet-wide count, and one would tell a confined caller about devices it may not see), `start` is the offset served and `page_size` the limit applied. `result_truncated_by_cap` is `true` when the row limit or the 8 MiB aggregate payload budget was reached: callers must not interpret omitted rows as absence. `next_offset` and the exclusion counts are described under Paging above; `results_excluded_by_size` is present only when it is non-zero.
 
 **Errors:**
 
 | Status | Reason |
 |---|---|
-| 503 | Inventory store unavailable or degraded |
+| 400 | A body that is not a JSON object, a wrong-typed argument, an invalid `since`, `until` or `limit`, or an `offset` that is not an integer from 0 to 100000 |
+| 403 | A service-scoped API token (audit action `inventory.generic.access_denied`), or the caller lacks `Inventory:Read` |
+| 503 | Permission lookup unavailable, or a store read that failed (`retry_after_ms` is set); a store that is not open at all answers `503` without retry advice |
 
 #### `POST /api/v1/inventory/evaluate`
 
@@ -9828,7 +9853,9 @@ may be present on a given response alongside `result_truncated_by_cap`.
 
 | Status | Reason |
 |---|---|
-| 503 | Inventory store unavailable or degraded |
+| 400 | Invalid JSON, a wrong-typed `agent_id` or `combine`, more than 500 conditions, or an invalid condition |
+| 403 | A service-scoped API token (audit action `inventory.generic.access_denied`; before this build the route admitted a token narrowed to its service), or the caller lacks `Inventory:Read` |
+| 503 | Permission lookup unavailable, or a store read that failed (`retry_after_ms` is set); a store that is not open at all answers `503` without retry advice |
 
 #### `GET /api/v1/inventory/software`
 
@@ -15665,12 +15692,11 @@ store-degrade path is new. `POST /api/tags/set` previously returned `200
 
 ### Inventory (Legacy)
 
-Requires `Inventory:Read` (global — not per-agent/management-group scoped; every caller
-holding the permission sees fleet-wide data, unlike the confined `Responses` routes above).
+Requires `Inventory:Read`, through the same fleet-read check as the versioned routes: a caller whose grant is held through a management group is admitted and sees only its own devices (the scope is applied in the store query, so a device outside it reads like one that has reported nothing: `404` on the single record, no rows on a query, no count on the table list). A service-scoped API token is refused with `403` on all three routes (audit action `inventory.generic.access_denied`). While RBAC enforcement is off the routes are open to any authenticated session, as before.
 Predates, and is distinct from, `/api/v1/inventory/*` (§ above) — the v1 routes cover the
 same three operations (`tables`, `{agent_id}/{plugin}`, `query`) wrapped in the standard A4
 envelope; prefer the v1 surface for new integrations. These legacy routes retain their
-historical, non-A4 response shapes and remain live for existing callers.
+historical, non-A4 response shapes and remain live for existing callers. The shapes are frozen: these routes take no `offset` and report no `next_offset`, so a client that needs to page uses `POST /api/v1/inventory/query`.
 
 #### `GET /api/inventory/tables`
 
@@ -15701,7 +15727,7 @@ response alone.
 (`{"error":{"code":503,"message":"inventory store not available"}}`); a store that opens
 but degrades mid-call also returns `503` (`"inventory store degraded"`) — distinct from the
 `404` on `GET /{agent_id}/{plugin}`, which means the store answered but the record doesn't
-exist. `POST /query` returns `400` on a malformed request body.
+exist. `POST /query` returns `400` on a malformed request body. These error bodies are the legacy envelope and carry no `retry_after_ms`, and an unwired fleet-read gate answers `503` the same way; the gate's own `503` for an unreadable permission lookup does carry it.
 
 ---
 
@@ -16565,7 +16591,7 @@ When the caller's read is confined to a scope (RBAC enforced and `Infrastructure
 | `list_pending_approvals` | List pending approval requests |
 | `get_pending_approval_count` | Count pending approval requests |
 
-`query_inventory`, `list_inventory_tables`, and `get_agent_inventory` read the Postgres-backed generic `InventoryStore` (ADR-0037) and now return a JSON-RPC internal-error response (code `-32603`) when the store is unavailable or degraded (previously a silent empty result).
+`query_inventory`, `list_inventory_tables`, and `get_agent_inventory` read the Postgres-backed generic `InventoryStore` (ADR-0037) and return a JSON-RPC internal-error response (code `-32603`) when the store is unavailable or degraded (a degraded read carries `retry_after_ms`; it is never a silent empty result). They need `Inventory:Read` through the fleet-read check, like the REST inventory routes, so a management-group-confined caller reads only its own devices; a service-scoped token is refused. Each row's `data` is the stored JSON value, not a string, and `query_inventory` and `get_agent_inventory` page with `offset` and the server's `next_offset`. See [Inventory](#inventory) and [the MCP tool reference](mcp.md).
 
 **Additional read-only tools (post-Phase-1).** Beyond the Phase 1 set the server also exposes the DEX signal/perf, network, and inventory read tools. The **application-performance-over-time** tools (this release) are:
 

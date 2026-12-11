@@ -11,6 +11,42 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## ⚠️ Breaking: the generic inventory reads are confined to the caller's own devices, the MCP inventory tools move to `Inventory:Read` and return `data` as a JSON value
+
+**In short.** Affected: any client of the generic inventory reads (the REST routes under `/api/v1/inventory/` that read the per-plugin blob store, the legacy `/api/inventory/*` routes, and the MCP tools `query_inventory`, `list_inventory_tables` and `get_agent_inventory`), and any role or token that holds `Infrastructure:Read` or `Inventory:Read`. To do: a client that parses the MCP `data` field as a string must stop (it is now the stored JSON value); check which roles can call the three MCP tools; page with `offset` and the server's `next_offset`. No schema changes, so there is nothing to roll back in the database.
+
+**What changed.** The generic blob store is read through one shared model on every surface, gated on `Inventory:Read` through the fleet-read check, with the caller's management-group scope applied inside the store query (before `limit` and `offset`). The typed software reads (`/api/v1/inventory/software*`, `query_installed_software` and the other software tools) are unchanged.
+
+**REST v1** (`GET /api/v1/inventory/tables`, `GET /api/v1/inventory/{agent_id}/{plugin}`, `POST /api/v1/inventory/query`, `POST /api/v1/inventory/evaluate`):
+
+| What | Before | Now |
+|---|---|---|
+| A caller whose `Inventory:Read` is held only through a management group (and any other scoped caller) | `403` on `query` and `tables` | `200` with only its own devices' rows and counts, the scope applied before `limit` and `offset` |
+| A single record for a device outside that scope | `403` | `404`, the same answer and body as an absent record |
+| A permission lookup that cannot be read | `403` | `503` with `retry_after_ms` |
+| A store read that fails (a degraded store) | `503` without `retry_after_ms` | `503` with `retry_after_ms` (a store that is not open at all, a wiring fault, stays `503` with no retry advice) |
+| A service-scoped API token | `403` (`query`, `tables`, single record), audit action of the permission gate; `evaluate` ADMITTED a token narrowed to its service | `403` on all four routes, audit action `inventory.generic.access_denied` (see [the audit log](audit-log.md)) |
+| A wrong-typed `agent_id` or `plugin` on `query` | `500` | `400`, with the field named (a bad `limit`, `since` or `until` was already `400`) |
+| `pagination` on `query` | always `start` 0, `page_size` 50 | `total` is the rows in the page, `start` the offset served, `page_size` the limit applied |
+| Paging | none | request field `offset` (0 to 100000), response fields `offset` and `next_offset` |
+| A row whose stored blob nests too deeply, or holds an object of more than 2000 keys | served as stored | excluded and counted in `results_excluded_by_poison`; a single-record read of such a row is `404` |
+| A row too large for the response budget on its own | not reported | counted in `results_excluded_by_size` and skipped, so a paging client moves on |
+
+**MCP** (`query_inventory`, `list_inventory_tables`, `get_agent_inventory`):
+
+- **Permission is now `Inventory:Read`, not `Infrastructure:Read`**, the pair the REST routes already used. These roles GAIN access to the three tools: `PlatformEngineer`, `Operator`, `Viewer` and `ForensicsAnalyst`. `Administrator` and `ITServiceOwner` hold both pairs and are unchanged. A custom role that holds `Infrastructure:Read` but not `Inventory:Read` LOSES the three tools. Callers whose grant is held through a management group are admitted and see only their own devices (the result carries `scope_basis` `authority_scoped`); they used to be refused.
+- **`data` is a JSON value, not a string. This breaks a client that calls `JSON.parse` (or the equivalent) on it.** Each row's `data` is the stored value as JSON, or the stored text as a string when it is not JSON. The tool result is one object in `content[].text` and `structuredContent`: `results`, `next_offset`, `result_truncated_by_cap`, `results_excluded_by_poison` and, when set, `results_excluded_by_size`; `list_inventory_tables` returns `{tables}`. Before, `content[].text` of `query_inventory` and `list_inventory_tables` was a bare array and `structuredContent` of `query_inventory` named its rows `records`; both now use the object above, and the rows are named `results`.
+- A `limit` below 1 or not an integer is `-32602` (it used to mean the default of 100), and a wrong-typed argument is `-32602` (it used to be dropped). New arguments: `offset`, `since`, `until` (on `query_inventory`) and `plugin` (on `get_agent_inventory`).
+- A degraded store is a retryable error with `retry_after_ms`. A service-scoped token is still refused before the tool runs, as before; that refusal is the generic `mcp.<tool>` audit row with `result=denied`.
+
+**Legacy routes** (`/api/inventory/tables`, `/api/inventory/{agent_id}/{plugin}`, `/api/inventory/query`): a caller whose grant is held through a management group is admitted and sees only its own devices, a service-scoped token is refused with `403` (audit action `inventory.generic.access_denied`), and the response shapes are frozen: no `offset`, no `next_offset`, no `retry_after_ms` in their error bodies.
+
+**`list_tables` for a confined caller.** `GET /api/v1/inventory/tables`, `GET /api/inventory/tables` and `list_inventory_tables` count the plugins, agents and latest collection time over the caller's own devices only.
+
+**Who is affected.** Operators who run management-group-confined roles (they now see their own data instead of a refusal), integrations that read `data` over MCP, and SIEM rules that select the old service-scope audit action for these reads. Unscoped tokens and sessions holding a global `Inventory:Read` read the same rows as before, except for the poison and size exclusions.
+
+**What to do.** Update any MCP client that parses `data` as a string. Page with `offset` set to the previous response's `next_offset`, never computed from the row count: a page can hold fewer rows than `limit` (the 8 MiB byte cap, an excluded row) and paging is best effort under concurrent change, with no snapshot. Where a custom role relied on `Infrastructure:Read` for the MCP inventory tools, grant `Inventory:Read`. Add `inventory.generic.access_denied` to any SIEM rule that matched the old denial.
+
 ## ⚠️ Breaking: `interaction` results are served only with `Forensics:Read`, and on Windows the dialogs and surveys run in a user-session helper that the installer sets up
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.

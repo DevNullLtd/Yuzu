@@ -22,13 +22,13 @@ Systematically exercise all MCP tools, dispatch every non-destructive plugin com
 3. Use `list_management_groups` to see device groups.
 4. Use `list_policies` to see compliance policies.
 5. Use `list_schedules` to see recurring instructions.
-6. Use `list_inventory_tables` to see available inventory types.
+6. Use `list_inventory_tables` to see available inventory types. The result is one object (`tables`); the tool needs `Inventory:Read`, and a service-scoped token is refused.
 
 ### Phase 2: Agent Inspection
 
 1. Use `get_agent_details` with the discovered agent_id.
 2. Use `get_tags` for the agent.
-3. Use `get_agent_inventory` for the agent.
+3. Use `get_agent_inventory` for the agent. The result is one object: `results` (each row's `data` is a JSON value, not a string), `next_offset`, `result_truncated_by_cap` and `results_excluded_by_poison`. Verify `data` is an object, not a string, and that `next_offset` is `null` on a short device.
 4. Use `search_agents_by_tag` with a known tag key.
 5. Use `validate_scope` with expression `*` (match all).
 6. Use `preview_scope_targets` with expression `*`.
