@@ -245,6 +245,14 @@ enter_owner(Start) ->
 %% or the successor the supervisor started under the same arguments when Pid
 %% ended before it had claimed its row (the acknowledgement carries its
 %% sender, so the caller is never handed a process that did not register).
+%% The caller is seldom handed a successor, though: Pid's 'DOWN' usually
+%% reaches it before the supervisor has restarted Pid, and it then answers
+%% `{error, registry_unavailable}' and its caller removes the row if no owner
+%% has claimed it (yuzu_gw_agent_sup:start_agent/2, drop_unstarted/1). A
+%% successor that has claimed the row by then goes on: it registers the
+%% session if the stream's handler is still alive at that moment, and ends it
+%% when the stream ends (a CONNECTED and then a DISCONNECTED upstream; the
+%% final state is correct).
 %% `{error, session_limit | registry_unavailable}' as the
 %% registry answered; `{error, registry_unavailable}' too when the agent does
 %% not answer in time (it is then told to disconnect, which it does once its

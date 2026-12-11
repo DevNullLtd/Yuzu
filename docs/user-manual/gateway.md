@@ -301,7 +301,10 @@ dropped or repaired.
 Before a heartbeat is buffered, the gateway checks that it belongs to a session
 this gateway node holds **and** that it arrived on the HTTP/2 connection that opened
 that session's `Subscribe` stream. A session that has registered but not yet
-subscribed is held to the connection that sent its `Register`. The check reads
+subscribed is held to the connection that sent its `Register`. A session that
+is still being started (its `Subscribe` has asked for it and its registration
+is not decided yet) is held to the connection of that `Subscribe` stream, for
+as long as the stream is open. The check reads
 node-local state only: a session held by another gateway node is not admitted here,
 and the decision does not depend on what the server currently knows about the
 session. A session whose agent process died and is being restarted to recover it
@@ -1934,18 +1937,29 @@ registrations admitted just below it.
 
 What is counted, and for how long. A session being started is counted from the
 moment its `Subscribe` asks for it until its registration is decided, and it
-stays counted for as long as that `Subscribe` is still waiting, however long
-that is: while the supervisor or the registry is held up, the sessions waiting
-for it keep the bound met and new `Register` calls stay refused. A session
+stays counted for as long as that `Subscribe` is still waiting. While the agent
+supervisor is held up that is however long it lasts: the sessions waiting
+for it keep the bound met and new `Register` calls stay refused. While the
+registry is held up, a start stays counted for at most the registration wait
+(35 s, a fixed value in the code) and then leaves the count whether or not the
+registry has handled it; if refusals stop while
+`yuzu_gw_process_mailbox_len{process="registry"}` stays high, the registry is
+the cause. A session
 whose `Subscribe` stream has ended (its agent gave up) is no longer waited
 for: it leaves the count when the gateway reaches it and finds the stream gone
 (`yuzu_gw_agent_stale_starts_total`), or, once it is more than two minutes
 old, at a later `Register` (the gateway looks for such sessions when it checks a
-`Register` against the bound, not on a timer). So during a long stall the gateway takes
-new registrations again only as agents abandon the sessions they were waiting
-for, and only as many as were abandoned; it does not reopen for sessions that
-are still waited for. The number itself is exported as
-`yuzu_gw_owner_starts_inflight`.
+`Register` against the bound, not on a timer). The gateway does not reopen
+for sessions that are still waited for. While the agent supervisor is held up,
+agents whose session starts are waiting keep their connections and their
+heartbeats are accepted (see [Heartbeat admission](#heartbeat-admission)): they
+are served when the supervisor resumes and do not register elsewhere in the
+meantime, and new `Register` calls are refused. If the supervisor does not
+resume, restarting the gateway releases them, and disconnects every agent the
+gateway holds. The number itself is exported as
+`yuzu_gw_owner_starts_inflight`, and the alert
+`YuzuGatewayOwnerStartBacklogShedding` fires when the refusals have gone on
+for 3 minutes (see [its runbook](metrics.md#yuzugatewayownerstartbacklogshedding)).
 
 What the bound does not do. It does not promise that a registration it let
 through is served: an agent that gives up before its turn has its session
@@ -5948,7 +5962,7 @@ that are actually emitted are listed.
 | `yuzu_gw_upstream_rpc_errors_total{code="encode"}` | counter series | A request that failed in the gateway's own encoder, including one over 4194304 bytes: local, never sent, no breaker effect. Pre-seeded to 0 for `register`, `inventory`, `notify_stream` and `guardian`; `batch_heartbeat` has no `encode` series, because a marshal failure on the heartbeat buffer's flush is counted as `code="exception"` and is not covered by the `YuzuGatewayUpstreamEncodeErrors` alert. That alert fires at about ten increases in 10 minutes (`increase()` is extrapolated). Other `code` values appear at their first occurrence. A `circuit_open` rejection never reaches the call and is not counted here. |
 | `yuzu_gw_register_refused_total` | counter | `Register` calls the gateway edge refused before any upstream call (label `reason`, closed set, every value created at 0 at start): `agent_id_length`, the agent id was empty or longer than 256 bytes (`INVALID_ARGUMENT`); `owner_start_backlog`, as many agent sessions were being started as `owner_start_backlog_max` allows (`UNAVAILABLE`; the agent retries); `unknown`, not emitted today. No label is derived from agent data. Alert: `YuzuGatewayOwnerStartBacklogShedding` (refusals for `owner_start_backlog` in every 2-minute window for 3 minutes) |
 | `yuzu_gw_owner_starts_inflight` | gauge | Agent sessions being started: a `Subscribe` has asked for the session and its registration is not yet decided. This is the number compared with `owner_start_backlog_max` before a `Register` is accepted; a session stays in it for as long as its `Subscribe` is still waiting. No labels. Sampled every `telemetry_gauge_interval_ms`. Well below the setting on a gateway that keeps up; a value that stays near the setting means the agent supervisor or the registry is behind (see `yuzu_gw_process_mailbox_len`) |
-| `yuzu_gw_agent_stale_starts_total` | counter | Agent session starts abandoned before they registered: the `Subscribe` stream that asked for the session had already gone (the start waited longer than the agent did), or the gateway had stopped waiting for the session to register. Nothing was registered or announced to the server for them. A few during a fleet reconnect are normal; a steady rate means sessions are being started later than agents wait (see `yuzu_gw_process_mailbox_len{process="agent_sup"}` and `{process="registry"}`) |
+| `yuzu_gw_agent_stale_starts_total` | counter | Agent session starts abandoned before they registered: the `Subscribe` stream that asked for the session had already gone (the start waited longer than the agent did), or the gateway had stopped waiting for the session to register. Nothing was registered or announced to the server for them. A start whose record the gateway removes because it is old and its stream has ended is logged as a warning (`Removed N owner start record(s) ...`), and is counted here only if the session's process is started after that. A few during a fleet reconnect are normal; a steady rate means sessions are being started later than agents wait (see `yuzu_gw_process_mailbox_len{process="agent_sup"}` and `{process="registry"}`) |
 | `yuzu_gw_registration_replay_total` | counter | Total registration replay attempts by the drip, any outcome. The drip runs after the upstream circuit breaker recovers, and when a heartbeat verdict lists sessions the gateway still holds |
 | `yuzu_gw_registration_replay_queue_depth` | gauge | Agents still queued for registration replay, whether queued by a full replay or by a heartbeat verdict (0 = idle, label `node`). A non-zero value is normal while a replay runs: up to `upstream_replay_concurrency` (24) entries are replayed at once, each taking the `ProxyRegister` RPC time, so 5,000 agents at 50 ms per call take about 10 s, and a full replay counts every agent the node holds. A value that does not fall over longer than that points to a replay that is not draining (INFERRED). No alert rule ships for it. |
 | `yuzu_gw_registration_replay_triggered_total` | counter | Registration replays started, by `trigger` (`breaker` = the upstream recovered and every agent this node holds is queued for replay, unless a verdict-seeded drip is already queued, in which case the trigger is dropped, `heartbeat` = a heartbeat verdict listed sessions to replay (ones the server does not know, or knows but this replica cannot deliver to) and only those are replayed). Both series are created at 0 at start. |

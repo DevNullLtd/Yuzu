@@ -161,6 +161,18 @@ Each case also checks invariants that involve no timing:
 | `unacknowledged` | the server refused at least one `CONNECTED` (without that, the case proves nothing); every live session's `CONNECTED` is recorded within `YUZU_GW_SCALE_UNACK_BOUND_MS` (90 s: the gateway's 60 s longest normal-phase resend backoff plus 30 s) after the server starts accepting them; the circuit breaker never opened; and the `ramp`/`storm` invariants |
 | every case that registers its agents first | no registration is replayed during that setup (the server lost nothing) |
 
+`gateway_crash` counts every `Register` attempt to the new gateway that did
+not succeed as a failure. Since the bound on agent sessions being started
+(`owner_start_backlog_max`, default 4000; see the Gateway guide), the gateway
+refuses `Register` on purpose (`UNAVAILABLE`) while that many sessions are
+being started, and the simulated fleet reconnects in step. At the CI size of
+500 agents the bound cannot be reached. At a size above the bound
+`no_register_failures_after_restart` can fail for refusals that are intended:
+the report's `register_failure_reasons_after_restart` names the reason of each
+failed attempt, and the suite does not yet count these refusals apart from
+other failures. The 5,000 and 25,000 agent figures on this page were measured
+before the bound existed.
+
 Several of these fail on the gateway as of commit 29a8e655b (see the numbers
 below). The suite therefore has two groups with the same cases:
 
