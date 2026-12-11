@@ -483,8 +483,8 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
         row.private_bytes = std::unexpected(FieldCause::unsupported);
         row.handles = std::unexpected(FieldCause::unsupported);
     }
-    // A leader that went during the count (exit, or execve from another thread) answers 0 too, and
-    // the closing read may no longer show it: a 0 beside several threads has no source.
+    // A leader that goes during the count (exit, or execve from another thread) answers 0 too,
+    // while the closing read can show one thread: a 0 beside several threads has no source.
     if (row.handles && *row.handles == 0 &&
         (parsed->num_threads > 1u || closing->num_threads > 1u))
         row.handles = std::unexpected(FieldCause::unsupported);
