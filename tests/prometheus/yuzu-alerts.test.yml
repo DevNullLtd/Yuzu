@@ -6381,11 +6381,11 @@ tests:
             value: 1
 
   # YuzuGatewayProcessBacklogged. CASE A -- the registry holds 20,000 messages
-  # from minute 0: nothing firing at 2m, firing at 4m with its process label; the
+  # from minute 0: nothing firing at 2m, firing at 3m with its process label; the
   # router at 50 stays quiet. CASE B (g2) -- a reconnect herd: 50,000 at minutes
   # 0 to 2, drained from minute 3: never fires. RED if `for:` were 2m or less
-  # (both instances would be firing at 2m), if it were over 4m (nothing would be
-  # firing at 4m), or if the threshold dropped to 50 or below.
+  # (both instances would be firing at 2m), if it were 4m or more (nothing would
+  # be firing at 3m), or if the threshold dropped to 50 or below.
   - interval: 1m
     name: gateway process backlogged - sustained fires for that process, a drained burst does not
     input_series:
@@ -6400,7 +6400,7 @@ tests:
         eval_time: 2m
         exp_samples: []
       - expr: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", alertstate="firing"}'
-        eval_time: 4m
+        eval_time: 3m
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", alertstate="firing", instance="g1", job="yuzu-gateway", process="registry", severity="warning"}'
             value: 1
