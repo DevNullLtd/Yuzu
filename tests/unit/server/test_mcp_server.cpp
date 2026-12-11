@@ -71102,12 +71102,17 @@ TEST_CASE("MCP file search job: every served success conforms to the schema tool
         }
     }
 
-    // The check bites: the schemas are typed, and an undeclared key fails them.
-    for (const auto& [name, schema] : schemas) {
-        INFO(name);
+    // The check bites: the schemas are typed, and a served body with one undeclared key fails its
+    // own tool's schema, naming that key.
+    for (const auto& tool : tools) {
+        INFO(tool.name);
+        const auto& schema = schemas.at(tool.name);
         CHECK_FALSE(schema.at("properties").empty());
         CHECK(schema.value("additionalProperties", false) == false);
-        CHECK(yuzu::test::schema_violation(schema, nlohmann::json{{"undeclared", 1}}) != "");
+        auto body = served(tool.name, tool.args);
+        body["undeclared"] = 1;
+        CHECK(yuzu::test::schema_violation(schema, body) ==
+              "/undeclared: key not declared in the schema");
     }
 
     // Field parity with the twin route's declared `data` object.
@@ -71127,11 +71132,6 @@ TEST_CASE("MCP file search job: every served success conforms to the schema tool
     }
 }
 
-TEST_CASE("MCP file search job: a service-scoped token is refused on all four tools",
-          "[pg][mcp][file_search_job]") {
-    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
-    yuzu::test::ExecutionOwnerRig r{db.dsn()};
-    const auto token = r.mint("mina", "A", "operator");
 TEST_CASE("MCP file search job: the create schema's bounds equal the constants the sequence "
           "enforces",
           "[mcp][bounds][file_search_job]") {
@@ -71151,6 +71151,11 @@ TEST_CASE("MCP file search job: the create schema's bounds equal the constants t
           fsj_rules::kMaxApprovalIdBytes);
 }
 
+TEST_CASE("MCP file search job: a service-scoped token is refused on all four tools",
+          "[pg][mcp][file_search_job]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    yuzu::test::ExecutionOwnerRig r{db.dsn()};
+    const auto token = r.mint("mina", "A", "operator");
     for (const auto& tool : file_search_job_tool_list()) {
         INFO(tool.name);
         FileSearchJobFakes fakes;
