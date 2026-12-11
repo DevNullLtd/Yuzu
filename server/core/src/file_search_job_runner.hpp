@@ -31,8 +31,8 @@
 /// dispatch, its trial-window write and its revert and, for a slice the chokepoint refused, the
 /// read that confirms the refusal (of the RBAC and auth stores, the auth store or the plugin
 /// config store, by the reason) and, on a definite no, the job store write that ends the job with
-/// the audit store write of its end row. Each store call is a pool wait (2 s for a read, 3 s for a
-/// write, 4 s for an audit row) and then statements the pool's `statement_timeout` bounds (30 s by
+/// the audit store write of its end row. Each store call is a pool wait (up to 2 s for a read, 3 s
+/// for a write, 4 s for an audit row) and then statements the pool's `statement_timeout` bounds (30 s by
 /// default, pg/pg_pool.hpp). A database that is slow and still answers can therefore hold the
 /// schedule thread well past the budget: only failures, not slowness, trip the failure bound.
 ///
