@@ -230,12 +230,12 @@ ACCEPTED_FLAVORS = ("latest=false", "latest=false\n")
 STRUCTURAL_VALUE_KEYS = ("repository", "image")
 # Bound on each git call. Docs Lint sets no step timeout (only the job's 5 minutes), so a hung
 # call is reported there by name. One call's worst case, GIT_TIMEOUT plus two GIT_DRAINs, stays
-# under meson's 30 s test timeout (the self-test reads tests/meson.build to hold that), but the
-# rest of the run takes several seconds more (about 7 s, and up to about 16 s more when the
-# overrun self-tests retry a slow start), and a run lists the repository twice (RepositoryFiles
-# and the self-test's discover()), so under meson a hung listing ends as a bare meson timeout
-# (unittest prints errors at the end; measured: meson reports TIMEOUT, SIGTERM at 30 s, and no
-# message). Run directly, as Docs Lint runs it, the hung call is named, twice. A listing takes
+# under meson's 60 s test timeout (the self-test reads tests/meson.build to hold that), but a run
+# lists the repository twice (RepositoryFiles and the self-test's discover()), and the rest of it
+# takes about 8 s idle on Linux and 17 s on Windows, longer when the overrun self-tests retry,
+# so under meson a hung listing can end as a bare meson timeout (unittest prints errors at the
+# end; measured at the earlier 30 s timeout: meson reports TIMEOUT, SIGTERM, and no message).
+# Run directly, as Docs Lint runs it, the hung call is named, twice. A listing takes
 # milliseconds, so a call that needs more than 20 s is itself the fault worth reporting. See the
 # module docstring.
 GIT_TIMEOUT = 20
@@ -244,6 +244,16 @@ GIT_TIMEOUT = 20
 GIT_DRAIN = 2
 # How long the self-test's pipe-holding processes live: more than any bound it asserts.
 GRANDCHILD_LIFE = 20
+# The overrun self-test cases' attempts, (timeout, drain) in seconds, tried in turn (see
+# SelfTest.overrun_case), and how many times each case runs: held_pipes twice, with the child
+# overrunning and with it exiting at once. "unkillable" is the one call whose child ignores the kill.
+# test_overrun_budget_fits_meson_timeout keeps their longest run inside meson's timeout.
+OVERRUN_ATTEMPTS = {
+    "killed_child": (((1, 0.5), (5, 2)), 1),
+    "held_pipes": (((1.5, 0.5), (5, 0.5)), 2),
+    "late_write": (((1, 1.5), (5, 1.5)), 1),
+    "unkillable": (((0.5, 0.5),), 1),
+}
 # Passed to every git call: `ls-files` runs a configured core.fsmonitor hook (seen on git
 # 2.53, with or without the index extension), and a stuck or hostile hook would decide the
 # listing.
@@ -822,10 +832,12 @@ class StallMeter:
     """While active, records each time a thread of this process that wakes every TICK s went longer without running.
 
     The overrun self-tests use it to tell a starved test process from a fault in run_bounded. A
-    stall is a gap between this thread's wake-ups beyond TICK: the process descheduled, or the GIL
-    held elsewhere. It sees the caller's thread starved only as far as its own thread is too: a
-    stall of the caller alone, while this thread runs, reads as none, so a failed check then fails
-    rather than retries (a false red, never a hidden fault). `clock` is for the meter's own test.
+    stall is a gap between this thread's wake-ups beyond TICK: the process descheduled, the GIL
+    held elsewhere, or the OS timer's granularity (about 16 ms on Windows). It measures its own
+    thread, not the caller's, so it can be wrong both ways: the caller stalled alone reads as no
+    stall (a failed check then fails: a false red), and this thread stalled alone reads as one
+    (a failed check is then retried, which can hide an intermittent fault for one attempt). A
+    process starved in slices shorter than TICK reads as none. `clock` is for the meter's own test.
     """
     TICK = 0.02
 
@@ -864,12 +876,15 @@ class StallMeter:
 def overrun_verdict(ready, faults, stall, drain):
     """What an overrun self-test attempt shows: "pass", "retry" or "fail".
 
-    `ready` says the child reached its marker (it had done what the case checks) by the timeout;
-    `faults` are the checks that failed, a check that needs the marker made only when it was
-    reached; `stall` is the StallMeter's longest stall between the kill and the call's return, the
-    window in which run_bounded drains what the child wrote. A failed check is retried only when
-    that stall was at least the drain, which could explain it; otherwise it is a fault and fails
-    at once, marker or not. With no failed check, a missing marker proves nothing: retried.
+    `ready` says the child reached its marker by the timeout (it had done what the case checks,
+    or for the late-write case started the writer); `faults` are the checks that failed, and a
+    check that needs the marker is made only when it was reached; `stall` is the StallMeter's
+    longest stall between the kill and the call's return. That window holds run_bounded's drain
+    of what the child wrote, and after a drain that ran out also its wait for the child. A failed
+    check is retried only when that stall was at least the drain, which could explain it;
+    otherwise it fails at once, marker or not. With no failed check, a missing marker proves
+    nothing: retried. A child or grandchild starved on its own is not measured, so it reads as a
+    fault (a false red).
     """
     if faults:
         return "retry" if stall >= drain else "fail"
@@ -1479,7 +1494,8 @@ class SelfTest(unittest.TestCase):
             else:
                 history.append(f"{timeout} s timeout: the child had not reached its marker by the timeout")
             if verdict == "fail":
-                self.fail("a fault in run_bounded, as no stall as long as the drain explains it: "
+                self.fail("a fault in run_bounded, as no stall of the test process as long as the drain explains "
+                          "it (or a child starved on its own, which is not measured: a re-run tells them apart): "
                           + " | ".join(history))
         self.fail("no attempt was conclusive (a child too slow to reach its marker or a test process stalled "
                   "for the drain: a loaded runner, or a fault that coincided with such a stall; re-run): "
@@ -1548,7 +1564,7 @@ class SelfTest(unittest.TestCase):
                 faults.append(f"its stderr so far was not kept: {err!r}")
             return ready, faults, stall
 
-        self.overrun_case(((1, 0.5), (5, 2)), killed_child)
+        self.overrun_case(OVERRUN_ATTEMPTS["killed_child"][0], killed_child)
 
         # A child that starts a process holding its pipes, then overruns, or exits at once (the
         # holder alone keeps the call waiting): the call still returns once the drain runs out
@@ -1590,19 +1606,22 @@ class SelfTest(unittest.TestCase):
 
         for child_exits in (False, True):
             with self.subTest(child_exits=child_exits):
-                self.overrun_case(((1.5, 0.5), (5, 0.5)), held_pipes(child_exits))
+                self.overrun_case(OVERRUN_ATTEMPTS["held_pipes"][0], held_pipes(child_exits))
 
         # A child whose stderr gets more after the kill: its grandchild, holding the pipes, writes
-        # once the test sees run_bounded kill the child, then exits, closing them. Only the drain
-        # can read those bytes, so a run_bounded that skips or cuts short its drain read fails
-        # here on an idle machine, with no stall involved. A correct drain ends at that close.
+        # half a second after the test sees run_bounded kill the child, then exits, closing them.
+        # Only the drain can read those bytes, so a run_bounded that skips its drain read, or cuts
+        # it below half a second, fails here on an idle machine with no stall involved. A correct
+        # drain ends at that close. The marker shows only that the writer was started: a writer
+        # starved past the drain reads as a fault (a false red, which a re-run tells apart).
         def late_write(timeout, drain):
             with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
                 spawned, killed = os.path.join(tmp, "spawned"), os.path.join(tmp, "killed")
                 writer = (f"import os, sys, time\nend = time.monotonic() + {GRANDCHILD_LIFE}\n"
                           f"while time.monotonic() < end and os.path.isdir({tmp!r}) "
                           f"and not os.path.exists({killed!r}):\n    time.sleep(0.01)\n"
-                          f"if os.path.exists({killed!r}):\n    sys.stderr.write('late'); sys.stderr.flush()\n")
+                          f"if os.path.exists({killed!r}):\n    time.sleep(0.5)\n"
+                          "    sys.stderr.write('late'); sys.stderr.flush()\n")
                 child = ("import subprocess, sys, time\n"
                          "sys.stderr.write('started'); sys.stderr.flush()\n"
                          f"subprocess.Popen([sys.executable, '-c', {writer!r}], stdout=sys.stdout, "
@@ -1618,16 +1637,18 @@ class SelfTest(unittest.TestCase):
                 faults.append(f"the stderr written after the kill was not all read: {err!r}")
             return ready, faults, stall
 
-        self.overrun_case(((1, 2), (3, 2)), late_write)
+        self.overrun_case(OVERRUN_ATTEMPTS["late_write"][0], late_write)
 
         # A child that does not exit when killed (as a git in uninterruptible I/O would not):
         # the call still returns after the drain and the wait, leaving the child unreaped.
         started = []
+        (unkillable_timeout, unkillable_drain), = OVERRUN_ATTEMPTS["unkillable"][0]
         with mock.patch.object(subprocess.Popen, "kill", autospec=True, side_effect=started.append):
             start = time.monotonic()
             try:
                 with self.assertRaises(subprocess.TimeoutExpired):
-                    run_bounded([py, "-c", f"import time; time.sleep({GRANDCHILD_LIFE})"], timeout=0.5, drain=0.5)
+                    run_bounded([py, "-c", f"import time; time.sleep({GRANDCHILD_LIFE})"],
+                                timeout=unkillable_timeout, drain=unkillable_drain)
                 self.assertLess(time.monotonic() - start, GRANDCHILD_LIFE - 5)
                 self.assertEqual(len(started), 1, "run_bounded did not try to kill the overrunning child")
             finally:
@@ -1791,15 +1812,35 @@ class SelfTest(unittest.TestCase):
             sys.setswitchinterval(old)
         self.assertGreaterEqual(busy.longest(), 0.5, "a held GIL did not read as a stall")
 
-    def test_git_bound_stays_under_meson_timeout(self):
-        """One hung git call (its timeout plus two drains) must end before meson's test timeout."""
+    def meson_timeout(self):
+        """The timeout tests/meson.build sets on this lint's test() entry, in seconds."""
         text = (ROOT / "tests/meson.build").read_text(encoding="utf-8")
         block = re.search(r"test\('metadata-action latest flavor lint',(.*?)\n\)", text, re.DOTALL)
         self.assertIsNotNone(block, "the lint's test() entry was not found in tests/meson.build")
         m = re.search(r"\btimeout:\s*(\d+)", block.group(1))
         self.assertIsNotNone(m, "the lint's test() entry sets no timeout")
-        self.assertLess(GIT_TIMEOUT + 2 * GIT_DRAIN, int(m.group(1)))
+        return int(m.group(1))
+
+    def test_git_bound_stays_under_meson_timeout(self):
+        """One hung git call (its timeout plus two drains) must end before meson's test timeout."""
+        self.assertLess(GIT_TIMEOUT + 2 * GIT_DRAIN, self.meson_timeout())
         self.assertGreater(GIT_DRAIN, 0)
+
+    def test_overrun_budget_fits_meson_timeout(self):
+        """The overrun cases at their longest leave the rest of the file 9 s of meson's timeout.
+
+        At their longest, every attempt of every case runs: its timeout, then both drains (the
+        drain read and the wait for the child). The rest of the file takes about 2 s idle on
+        Linux and 8.3 s on Windows (measured on Python 3.14 in December 2026); a stall that forces
+        the retries also slows the rest, which the margin left over is for.
+        """
+        longest = sum(runs * sum(timeout + 2 * drain for timeout, drain in attempts)
+                      for attempts, runs in OVERRUN_ATTEMPTS.values())
+        self.assertLess(longest + 9, self.meson_timeout())
+        for attempts, runs in OVERRUN_ATTEMPTS.values():
+            self.assertGreater(runs, 0)
+            for _, drain in attempts:
+                self.assertGreater(drain, 0)
 
     def test_scanned_paths(self):
         for p in (".github/workflows/a.yml", ".github/workflows/a.yaml", ".github/workflows/a.YML", "action.yml",
