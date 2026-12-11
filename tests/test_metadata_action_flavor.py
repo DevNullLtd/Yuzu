@@ -192,6 +192,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -817,6 +818,55 @@ def replace_nth(text, old, new, n):
 REAL_FILES_CHECKED = False
 
 
+class StallMeter:
+    """While active, the longest time this process went without running a thread that wakes every TICK s.
+
+    The overrun self-tests use it to tell a starved test process from a fault in run_bounded: a
+    result that a stall at least as long as the drain could explain proves nothing, and may be
+    retried; any other wrong result fails at once. The thread sleeps between ticks, so a busy
+    or descheduled process shows up as a long gap. The reading is the gap minus TICK, in seconds.
+    """
+    TICK = 0.02
+
+    def __init__(self):
+        self.worst = 0.0
+        self._done = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        last = time.monotonic()
+        while not self._done.wait(self.TICK):
+            now = time.monotonic()
+            self.worst = max(self.worst, now - last - self.TICK)
+            last = now
+        self.worst = max(self.worst, time.monotonic() - last - self.TICK)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._done.set()
+        self._thread.join()
+        return False
+
+
+def overrun_verdict(ready, faults, stall, drain):
+    """What an overrun self-test attempt shows: "pass", "retry" or "fail".
+
+    `ready` is the child's own marker (it had done what the case checks before the timeout),
+    `faults` the starvation-sensitive checks that failed, and `stall` the StallMeter reading.
+    Not ready proves nothing, so it is retried. A failed check is retried only when the test
+    process itself was stalled for at least the drain, the window in which run_bounded reads
+    what the child wrote; otherwise it is a fault and fails at once, never hidden by a retry.
+    """
+    if not ready:
+        return "retry"
+    if not faults:
+        return "pass"
+    return "retry" if stall >= drain else "fail"
+
+
 class RepositoryFiles(unittest.TestCase):
     def test_workflows_and_actions_are_clean(self):
         global REAL_FILES_CHECKED
@@ -1411,37 +1461,49 @@ class SelfTest(unittest.TestCase):
             procs.append(real_popen(*args, **kwargs))
             return procs[-1]
 
-        # A child that overruns: killed and reaped, and its stderr so far kept. A child that has
-        # not written by the timeout (a loaded runner) proves nothing about the stderr, so the
-        # case runs once more with more time rather than flake; it normally starts in well under
-        # a second, and the retry costs time only when the first run was too slow. Whether it
-        # had written is read from a marker file the child creates after flushing its stderr,
-        # never from the stderr run_bounded returns, which is what is under test: once the
-        # marker exists, a lost stderr fails at once and is never retried. The price is deliberate:
-        # a test process descheduled past both the timeout and the drain after the child wrote
-        # fails here rather than retrying, since a retry there would also hide a lost stderr.
-        for timeout in (1, 5):
+        # A child that overruns: killed and reaped, and its stderr so far kept. Each case runs at
+        # most twice, and overrun_verdict() decides from facts run_bounded cannot change:
+        # - the child's own marker file (created after it flushed its stderr, or started its
+        #   grandchild). No marker by the timeout (a loaded runner) proves nothing: retried, with
+        #   more time. It normally starts in well under a second, so the retry costs time only
+        #   when the first run was too slow.
+        # - a StallMeter over the call. A check that failed (the stderr kept, the child reaped,
+        #   the pipes closed) is retried only when the test process itself went unscheduled for
+        #   at least the drain: then it may never have read what the child wrote (UP-9728-3).
+        #   Any other failure is a fault and fails at once, so an intermittent loss of the
+        #   stderr is not hidden by the retry (bci-9692-2), unless it coincides with such a stall.
+        # The timing checks are not starvation-sensitive (a stall only lengthens a call) and
+        # fail at once: the child must have had its full timeout, so a call that ends too early
+        # fails rather than retries.
+        verdict, stall = None, 0.0
+        for timeout, drain in ((1, 0.5), (5, 2)):
             with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
                 ready = os.path.join(tmp, "ready")
                 procs.clear()
                 start = time.monotonic()
                 # drain < timeout, so a run_bounded that swapped the two is caught by the elapsed check.
-                with mock.patch.object(subprocess, "Popen", side_effect=spy), \
+                with StallMeter() as meter, mock.patch.object(subprocess, "Popen", side_effect=spy), \
                         self.assertRaises(subprocess.TimeoutExpired) as cm:
                     run_bounded([py, "-c", "import sys, time; sys.stderr.write('waiting'); sys.stderr.flush(); "
-                                 f"open({ready!r}, 'w').close(); time.sleep(60)"], timeout=timeout, drain=0.5)
+                                 f"open({ready!r}, 'w').close(); time.sleep(60)"], timeout=timeout, drain=drain)
                 elapsed = time.monotonic() - start
                 self.assertGreaterEqual(elapsed, timeout, "the child was killed before its timeout")
                 self.assertLess(elapsed, 30)
                 self.assertEqual(len(procs), 1)
+                faults = []
                 # returncode, not poll(): a poll() here would reap a child run_bounded left unreaped.
-                self.assertIsNotNone(procs[0].returncode, "the overrunning child was not killed and reaped")
-                wrote = os.path.exists(ready)
-            if wrote:
+                if procs[0].returncode is None:
+                    faults.append("the overrunning child was not killed and reaped")
+                if cm.exception.stderr != b"waiting":
+                    faults.append(f"its stderr so far was not kept: {cm.exception.stderr!r}")
+                stall = meter.worst
+                verdict = overrun_verdict(os.path.exists(ready), faults, stall, drain)
+            self.assertNotEqual(verdict, "fail", f"{faults} (the test process stalled at most {stall:.2f} s)")
+            if verdict == "pass":
                 break
-        self.assertTrue(wrote, "the child had not written its stderr by the timeout, so the case proved nothing "
-                               "(a loaded runner; re-run)")
-        self.assertEqual(cm.exception.stderr, b"waiting")
+        self.assertEqual(verdict, "pass", f"the child had not written its stderr by the timeout, or the test process "
+                                          f"stalled ({stall:.2f} s), so the case proved nothing (a loaded runner; "
+                                          f"re-run): {faults}")
         # A child that starts a process holding its pipes, then overruns, or exits at once (the
         # holder alone keeps the call waiting): the call still returns once the drain runs out
         # (on Windows, subprocess.run() would wait for it), with the child reaped and, on POSIX,
@@ -1449,46 +1511,50 @@ class SelfTest(unittest.TestCase):
         # the test creates a stop file or removes the scratch directory, or GRANDCHILD_LIFE
         # seconds pass, well past the bound asserted below; it is stopped that way even when the
         # child was killed before it could say it had started one, and no pid is ever signalled.
-        # As above, a grandchild not yet started by the timeout proves nothing, so the case runs
-        # once more with more time; that is read from a marker the child creates after starting
-        # it, and the child must first have had its full timeout, so a call that ends too early
-        # fails rather than retries.
+        # Retried as above: the marker is created after the child starts the grandchild. The
+        # drain always runs out here, so it stays 0.5 s on the retry too (meson's timeout).
         for child_exits in (False, True):
-            for timeout in (1.5, 5):
-                with self.subTest(child_exits=child_exits, timeout=timeout), \
-                        tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
-                    spawned, stop = os.path.join(tmp, "spawned"), os.path.join(tmp, "stop")
-                    holder = (f"import os, time\nend = time.monotonic() + {GRANDCHILD_LIFE}\n"
-                              f"while time.monotonic() < end and os.path.isdir({tmp!r}) "
-                              f"and not os.path.exists({stop!r}):\n    time.sleep(0.05)\n")
-                    child = ("import subprocess, sys, time\n"
-                             "sys.stderr.write('started'); sys.stderr.flush()\n"
-                             f"subprocess.Popen([sys.executable, '-c', {holder!r}], stdout=sys.stdout, stderr=sys.stderr)\n"
-                             f"open({spawned!r}, 'w').close()\n"
-                             + ("" if child_exits else f"time.sleep({GRANDCHILD_LIFE})\n"))
-                    procs.clear()
-                    started = False
-                    start = time.monotonic()
-                    try:
-                        with mock.patch.object(subprocess, "Popen", side_effect=spy), \
-                                self.assertRaises(subprocess.TimeoutExpired) as cm:
-                            run_bounded([py, "-c", child], timeout=timeout, drain=0.5)
-                        elapsed = time.monotonic() - start
-                        self.assertGreaterEqual(elapsed, timeout, "the call returned before its timeout")
-                        self.assertLess(elapsed, GRANDCHILD_LIFE - 5)
-                        started = os.path.exists(spawned)
-                        if started:
-                            self.assertIsNotNone(procs[0].returncode, "the child was not reaped")
+            with self.subTest(child_exits=child_exits):
+                verdict, stall, faults = None, 0.0, []
+                for timeout in (1.5, 5):
+                    with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
+                        spawned, stop = os.path.join(tmp, "spawned"), os.path.join(tmp, "stop")
+                        holder = (f"import os, time\nend = time.monotonic() + {GRANDCHILD_LIFE}\n"
+                                  f"while time.monotonic() < end and os.path.isdir({tmp!r}) "
+                                  f"and not os.path.exists({stop!r}):\n    time.sleep(0.05)\n")
+                        child = ("import subprocess, sys, time\n"
+                                 "sys.stderr.write('started'); sys.stderr.flush()\n"
+                                 f"subprocess.Popen([sys.executable, '-c', {holder!r}], stdout=sys.stdout, "
+                                 "stderr=sys.stderr)\n"
+                                 f"open({spawned!r}, 'w').close()\n"
+                                 + ("" if child_exits else f"time.sleep({GRANDCHILD_LIFE})\n"))
+                        procs.clear()
+                        start = time.monotonic()
+                        try:
+                            with StallMeter() as meter, mock.patch.object(subprocess, "Popen", side_effect=spy), \
+                                    self.assertRaises(subprocess.TimeoutExpired) as cm:
+                                run_bounded([py, "-c", child], timeout=timeout, drain=0.5)
+                            elapsed = time.monotonic() - start
+                            self.assertGreaterEqual(elapsed, timeout, "the call returned before its timeout")
+                            self.assertLess(elapsed, GRANDCHILD_LIFE - 5)
+                            faults = []
+                            if procs[0].returncode is None:
+                                faults.append("the child was not reaped")
                             if os.name != "nt":  # Windows' reader threads keep the pipes and the stderr
-                                self.assertTrue(procs[0].stdout.closed and procs[0].stderr.closed,
-                                                "the pipes were not closed after the drain ran out")
-                                self.assertEqual(cm.exception.stderr, b"started")
-                    finally:
-                        Path(stop).touch()
-                if started:
-                    break
-            self.assertTrue(started, f"the grandchild was not started (child_exits={child_exits}), so the case "
-                                     f"proved nothing (a loaded runner; re-run)")
+                                if not (procs[0].stdout.closed and procs[0].stderr.closed):
+                                    faults.append("the pipes were not closed after the drain ran out")
+                                if cm.exception.stderr != b"started":
+                                    faults.append(f"its stderr so far was not kept: {cm.exception.stderr!r}")
+                            stall = meter.worst
+                            verdict = overrun_verdict(os.path.exists(spawned), faults, stall, 0.5)
+                        finally:
+                            Path(stop).touch()
+                    self.assertNotEqual(verdict, "fail", f"{faults} (the test process stalled at most {stall:.2f} s)")
+                    if verdict == "pass":
+                        break
+                self.assertEqual(verdict, "pass", f"the grandchild was not started by the timeout, or the test "
+                                                  f"process stalled ({stall:.2f} s), so the case proved nothing "
+                                                  f"(a loaded runner; re-run): {faults}")
         # A child that does not exit when killed (as a git in uninterruptible I/O would not):
         # the call still returns after the drain and the wait, leaving the child unreaped.
         started = []
@@ -1616,6 +1682,32 @@ class SelfTest(unittest.TestCase):
             self.assertEqual(call.kwargs.get("timeout"), GIT_TIMEOUT, call)
             argv = call.args[0]
             self.assertEqual(argv[:4], ["git", "-c", "core.fsmonitor=false", "-C"], call)
+
+    def test_overrun_retry_rule(self):
+        """overrun_verdict(): a failed check is retried only under a stall at least as long as the drain."""
+        self.assertEqual(overrun_verdict(False, [], 0.0, 0.5), "retry")
+        self.assertEqual(overrun_verdict(False, ["x"], 0.0, 0.5), "retry")
+        self.assertEqual(overrun_verdict(True, [], 9.0, 0.5), "pass")
+        self.assertEqual(overrun_verdict(True, ["x"], 0.49, 0.5), "fail")
+        self.assertEqual(overrun_verdict(True, ["x"], 0.5, 0.5), "retry")
+        self.assertEqual(overrun_verdict(True, ["x"], 1.9, 2), "fail")
+
+    def test_stall_meter_sees_a_stall(self):
+        """StallMeter reads a stall when its thread cannot run (the GIL held), and little when idle."""
+        with StallMeter() as idle:
+            time.sleep(0.3)
+        self.assertLess(idle.worst, 0.25, "an idle process read as stalled")
+        old = sys.getswitchinterval()
+        sys.setswitchinterval(5)  # the busy loop below keeps the GIL, so the meter's thread cannot run
+        try:
+            with StallMeter() as busy:
+                time.sleep(0.1)  # let the thread start and tick
+                end = time.monotonic() + 0.8
+                while time.monotonic() < end:
+                    pass
+        finally:
+            sys.setswitchinterval(old)
+        self.assertGreaterEqual(busy.worst, 0.5, "a held GIL did not read as a stall")
 
     def test_git_bound_stays_under_meson_timeout(self):
         """One hung git call (its timeout plus two drains) must end before meson's test timeout."""
