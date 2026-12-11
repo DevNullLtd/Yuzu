@@ -884,9 +884,10 @@ metric_specs() ->
         {counter, [
             {name, yuzu_gw_agent_stale_starts_total},
             {labels, []},
-            {help, "Owner processes that ended before registering because the "
-                   "Subscribe stream that asked for them was already gone (the start "
-                   "request waited longer than the agent did). Nothing was registered "
+            {help, "Agent session starts abandoned before registering: the Subscribe "
+                   "stream that asked for the session was already gone (the start "
+                   "request waited longer than the agent did), or the gateway had "
+                   "stopped waiting for the session to register. Nothing was registered "
                    "or announced for them."}]},
         {counter, [
             {name, yuzu_gw_upstream_tls_handshake_failures_total},
