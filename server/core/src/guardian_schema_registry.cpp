@@ -75,7 +75,8 @@ json registry_value_equals_params() {
         {"hive",
          {{"type", "string"},
           {"enum", string_view_enum(std::begin(kRegistryHives), std::end(kRegistryHives))},
-          {"description", "Registry hive."}}},
+          {"description", "Registry hive. `HKCU` is the agent service account's own hive "
+                          "(LocalSystem's `HKU\\.DEFAULT`), not a signed-in user's."}}},
         {"key", {{"type", "string"}, {"description", "Key path under the hive, e.g. SOFTWARE\\\\YuzuTest."}}},
         {"value_name",
          {{"type", "string"}, {"description", "Value name; \"\" means the key's default value."}}},

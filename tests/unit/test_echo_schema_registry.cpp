@@ -506,6 +506,20 @@ TEST_CASE("Echo schema: mapdrive graduated to constrained on macOS (getfsstat, "
     CHECK(os_it->capture_method == "getfsstat");
 }
 
+TEST_CASE("Echo schema: mapdrive is constrained on Windows (service logon session, "
+          "per-profile hive history)",
+          "[echo][schema][mapdrive]") {
+    const auto& sources = capture_sources();
+    auto it = std::find_if(sources.begin(), sources.end(),
+                           [](const CaptureSourceDef& s) { return s.name == "mapdrive"; });
+    REQUIRE(it != sources.end());
+    auto os_it = std::find_if(it->os_support.begin(), it->os_support.end(),
+                              [](const auto& os) { return os.os == "windows"; });
+    REQUIRE(os_it != it->os_support.end());
+    CHECK(os_it->status == OsSupportStatus::kSupportedConstrained);
+    CHECK(os_it->capture_method == "wnet");
+}
+
 // ── #2204 unification: OsSupportStatus <-> the ABI4 descriptor enum ────────
 //
 // PR1.1 pins OsSupportStatus's four values 1:1 onto YuzuSupportLevel
