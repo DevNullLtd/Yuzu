@@ -553,6 +553,25 @@ TEST_CASE("session bridge: a call that names a background user reaches that sess
     CHECK(h.backend->pipe(0)->sent_of<wire::Call>().size() == 1);
 }
 
+TEST_CASE("session bridge: an ask-now survey reaches the console session only, even when it names a background user",
+          "[session_bridge][call]") {
+    Harness h{console_and_background()};
+    const auto ask = [&](const char* user) {
+        const std::vector<YuzuParam> params{{"session_user", user}};
+        return h.bridge->route({RouteKind::session_call, survey_plugin(), "ask", params, "cmd-1"});
+    };
+    const auto background = ask("sam");
+    CHECK(has_line(background, "status|not_reachable"));
+    CHECK(background.provenance == "bridge:no_session");
+    CHECK(h.backend->starts() == 0);
+    // The console user, named, is reached as before.
+    const auto console = ask("kim");
+    CHECK(console.rc == 0);
+    CHECK(console.lines == std::vector<std::string>{"user|kim", "session|1", "response|ok"});
+    REQUIRE(h.backend->starts() == 1);
+    CHECK(h.backend->started[0].user_key == "uid:501");
+}
+
 TEST_CASE("session bridge: a call that names nobody never reaches a background session",
           "[session_bridge][call]") {
     Harness h{console_and_background()};

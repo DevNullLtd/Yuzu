@@ -313,15 +313,17 @@ struct SessionListing {
 }
 
 /// The sessions a call reaches: every one in `targets`, or, when `session_user` is not empty, those of
-/// that account in `targets` and in `background`. A call that names nobody never reaches `background`.
-/// The error is the refusal text when there are too many to reach.
+/// that account in `targets` and, when `allow_background`, in `background`. A call that names nobody
+/// never reaches `background`, and neither does a call whose action is a survey. The error is the
+/// refusal text when there are too many to reach.
 [[nodiscard]] inline std::expected<std::vector<SessionTarget>, std::string>
-select_targets(const SessionListing& listing, std::string_view session_user) {
+select_targets(const SessionListing& listing, std::string_view session_user,
+               bool allow_background = false) {
     std::vector<SessionTarget> out;
     for (const auto& t : listing.targets)
         if (session_user.empty() || same_account(t.account, session_user))
             out.push_back(t);
-    if (!session_user.empty() && listing.state == ListingState::usable)
+    if (allow_background && !session_user.empty() && listing.state == ListingState::usable)
         for (const auto& t : listing.background)
             if (same_account(t.account, session_user))
                 out.push_back(t);

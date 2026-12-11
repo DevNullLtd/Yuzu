@@ -291,34 +291,42 @@ TEST_CASE("select_targets: a background session is reached only by a call that n
     mac.background = {{100031, "sam", "uid:502"}, {100040, "lee", "uid:503"}};
 
     SECTION("an empty session_user reads the console targets only") {
-        const auto all = select_targets(mac, "");
+        const auto all = select_targets(mac, "", true);
         REQUIRE(all);
         REQUIRE(all->size() == 1);
         CHECK(all->front().user_key == "uid:501");
     }
     SECTION("naming a background account reaches that one target, ASCII case folded") {
-        const auto named = select_targets(mac, "SAM");
+        const auto named = select_targets(mac, "SAM", true);
         REQUIRE(named);
         REQUIRE(named->size() == 1);
         CHECK(named->front().session_id == 100031);
         CHECK(named->front().user_key == "uid:502");
     }
+    SECTION("a call that does not allow background targets reaches console targets only") {
+        CHECK(select_targets(mac, "sam")->empty());
+        CHECK(select_targets(mac, "SAM", false)->empty());
+        const auto console = select_targets(mac, "kim", false);
+        REQUIRE(console);
+        REQUIRE(console->size() == 1);
+        CHECK(console->front().user_key == "uid:501");
+    }
     SECTION("naming a console account adds no other account's background target") {
-        const auto named = select_targets(mac, "kim");
+        const auto named = select_targets(mac, "kim", true);
         REQUIRE(named);
         REQUIRE(named->size() == 1);
         CHECK(named->front().user_key == "uid:501");
     }
     SECTION("an account in neither list, a prefix and a key reach nothing") {
-        CHECK(select_targets(mac, "nobody")->empty());
-        CHECK(select_targets(mac, "sa")->empty());
-        CHECK(select_targets(mac, "uid:502")->empty());
+        CHECK(select_targets(mac, "nobody", true)->empty());
+        CHECK(select_targets(mac, "sa", true)->empty());
+        CHECK(select_targets(mac, "uid:502", true)->empty());
     }
     SECTION("a listing that is not usable never yields a background target") {
         for (const auto state : {ListingState::unavailable, ListingState::too_many}) {
             auto bad = mac;
             bad.state = state;
-            const auto named = select_targets(bad, "sam");
+            const auto named = select_targets(bad, "sam", true);
             CHECK((!named || named->empty()));
         }
     }
@@ -327,10 +335,10 @@ TEST_CASE("select_targets: a background session is reached only by a call that n
         crowd.background.clear();
         for (std::uint32_t i = 0; i <= 32; ++i)
             crowd.background.push_back({200000 + i, "same", "uid:" + std::to_string(600 + i)});
-        const auto named = select_targets(crowd, "same");
+        const auto named = select_targets(crowd, "same", true);
         REQUIRE_FALSE(named);
         CHECK(named.error() == "too many sessions (limit 32)");
-        CHECK(select_targets(crowd, "")->size() == 1); // the 33 background rows are never selected
+        CHECK(select_targets(crowd, "", true)->size() == 1); // the 33 background rows are never selected
     }
 }
 

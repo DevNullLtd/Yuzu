@@ -457,7 +457,8 @@ RouteReply SessionBridge::Impl::call(const RouteRequest& request) {
     if (listing.state == ListingState::unavailable)
         return not_reachable_reply(now() >= ctx.until ? "bridge:list_timeout"
                                                       : "bridge:sessions_unavailable");
-    const auto targets = select_targets(listing, session_user);
+    // A survey's ask-now leg reads the console targets only; it has a collector.
+    const auto targets = select_targets(listing, session_user, action->deferred_collector == nullptr);
     if (!targets)
         return error_reply(targets.error(), YUZU_RESULT_STATUS_CONSTRAINED,
                            YUZU_RESULT_COMPLETENESS_PARTIAL, "bridge:too_many_sessions");
