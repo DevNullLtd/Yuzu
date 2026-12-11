@@ -2848,8 +2848,7 @@ TEST_CASE("POST /api/v1/inventory/evaluate: a body that is not a JSON object is 
     }
 }
 
-TEST_CASE("from-inventory-query: a degraded inventory store is a 503 carrying the retry hint, and "
-          "nothing is created",
+TEST_CASE("from-inventory-query: a degraded inventory store is a 503 carrying the retry hint",
           "[pg][result_set][inventory][inventory_eval]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};

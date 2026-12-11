@@ -9588,6 +9588,9 @@ producer; see `docs/scope-walking-design.md` for the full result-set surface).
 A `parent_id` must name a `materialized` set the caller owns: a `pending` or `failed`
 parent is refused with **409** `RESULT_SET_NOT_READY`, and the new set inherits an
 incomplete parent's `agents_failed` and `agents_unanswered`.
+A degraded inventory store answers **503** `"inventory store degraded"` with
+`retry_after_ms` `5000`; nothing was created, so the retry is safe. The other **503**
+refusals below are deterministic and carry no retry hint.
 One behavior worth calling out here: when the underlying inventory read hits
 the server row cap or 8 MiB aggregate payload cap, the route returns **503**
 ("inventory query truncated ... refusing to materialise a partial result set") rather than
