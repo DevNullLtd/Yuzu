@@ -1882,6 +1882,17 @@ TEST_CASE("device_ci collect(): the section flags are shared with installed soft
         }
     }
 
+    SECTION("a held san_inventory flag skips the cycle after the disk_actions sections") {
+        auto held = CollectorWorkers::admit(workers, kCiSan.name);
+        REQUIRE(static_cast<bool>(held));
+        CHECK_FALSE(collect_ci(true, workers).has_value());
+        CHECK(dispatched("topology"));
+        for (const char* k : {"fc_hba", "iscsi"}) {
+            CAPTURE(k);
+            CHECK_FALSE(dispatched(k));
+        }
+    }
+
     SECTION("a parked device_ci hardware worker holds the key installed software admits on") {
         CiHang hang;
         CiRunner run;
