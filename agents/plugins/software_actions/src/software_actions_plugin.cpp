@@ -189,10 +189,22 @@ int do_list_upgradable(yuzu::CommandContext& ctx) {
                               "software_actions:localappdata_unset");
         return 1;
     }
+    // This leg runs in the signed-in user's session (kSessionActions), inside
+    // the call's own deadline: the child is reaped before the call is.
+    const auto child_deadline = yuzu::software_actions::winget_child_deadline(ctx.time_left_ms());
+    if (!child_deadline) {
+        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "software_actions:no_time_left");
+        return 1;
+    }
     // software_actions/list_upgradable_windows#1 (docs/agent-spawn-sink-manifest.md)
+    // The runner's child environment is a clear slate: the user's profile
+    // variables winget needs are forwarded by name.
     auto res = yuzu::agent::run_bounded_subprocess(
         {tool, "upgrade", "--accept-source-agreements"},
-        yuzu::agent::SubprocessOptions{.deadline = kSlowToolDeadline});
+        yuzu::agent::SubprocessOptions{.deadline = *child_deadline,
+                                       .extra_env = yuzu::software_actions::winget_child_env(read_env_utf8),
+                                       .no_window = true});
     // A runner-level outcome or a truncated capture disqualifies the whole
     // table: parsing a half-captured table would report a SHORTER upgrade list
     // as though it were complete. The exit code is not part of this test --
@@ -525,6 +537,15 @@ int do_installed_count(yuzu::CommandContext& ctx) {
 // pins any `powershell -Command` payload at rung 3 forever; this is not a
 // tighter rung-3 wrapper of that payload but its outright replacement by a
 // zero-subprocess native read).
+// list_upgradable's Windows leg runs in each signed-in user's session through the
+// session bridge: winget is that user's App Execution Alias. Linux and macOS
+// stay in the daemon. 120 s = the 60 s winget ceiling + up to 30 s of helper
+// start phases + 30 s margin. The table is never #ifdef'd: os_mask says where
+// the entry applies.
+const YuzuSessionAction kSessionActions[] = {
+    {"list_upgradable", YUZU_SESSION_OS_WINDOWS, 120, nullptr},
+};
+
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"list_upgradable",
      /* linux   = */
@@ -568,6 +589,11 @@ public:
     }
     size_t action_descriptor_count() const noexcept override {
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
+    }
+
+    const YuzuSessionAction* session_actions() const noexcept override { return kSessionActions; }
+    size_t session_action_count() const noexcept override {
+        return sizeof(kSessionActions) / sizeof(kSessionActions[0]);
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override { return {}; }
