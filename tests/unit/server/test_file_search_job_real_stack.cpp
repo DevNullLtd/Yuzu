@@ -925,6 +925,42 @@ TEST_CASE("route 2: a non-administrator asks for an approval, then spends it in 
     CHECK(active_jobs(fx) == 1);
 }
 
+TEST_CASE("approval_always: an administrator is asked for an approval and the approved id starts the "
+          "job",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner(); // the creator is an administrator
+    const auto ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
+    const routes::CreateAudit audit = [](std::string_view, const std::string&) { return true; };
+    yuzu::server::file_search_job_api::CreateRequest request{.spec = spec(), .agent_ids = kOneAgent};
+    const auto run = [&](routes::ApprovalRule rule) {
+        return routes::start(ports, &fx.metrics, rule, request, "alice", {}, audit);
+    };
+
+    const auto asked = run(routes::ApprovalRule::approval_always);
+    REQUIRE(asked.kind == routes::StartOutcome::Kind::pending_approval);
+    CHECK(approval_row(*fx.approvals, asked.id).origin == ApprovalOrigin::kFileSearchJob);
+    CHECK(active_jobs(fx) == 0);
+
+    // An id that names no approval is refused: no rule falls back to the role once an id is named.
+    request.approval_id = "00000000000000000000000000000000";
+    const auto bogus = run(routes::ApprovalRule::approval_always);
+    CHECK(bogus.kind == routes::StartOutcome::Kind::refused);
+    CHECK(bogus.token == "approval_refused");
+    CHECK(active_jobs(fx) == 0);
+
+    REQUIRE(fx.approvals->approve(asked.id, "second-reviewer", "").has_value());
+    request.approval_id = asked.id;
+    const auto started = run(routes::ApprovalRule::approval_always);
+    REQUIRE(started.kind == routes::StartOutcome::Kind::started);
+    CHECK(fx.job(started.id).approval_id == asked.id);
+
+    // The REST rule still starts an administrator's own job with no approval.
+    request.approval_id.clear();
+    CHECK(run(routes::ApprovalRule::role_or_approval).kind == routes::StartOutcome::Kind::started);
+    CHECK(active_jobs(fx) == 2);
+}
+
 TEST_CASE("route 3: a ticket spent when the job could not be stored still covers the retry",
           "[pg][file_search_job]") {
     Stack fx;

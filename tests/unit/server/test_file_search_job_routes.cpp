@@ -965,6 +965,61 @@ TEST_CASE("file search job routes: the approval mint refuses by its bounds and c
     }
 }
 
+TEST_CASE("file search job routes: under approval_always a request with no id mints and never calls "
+          "create",
+          "[file_search_job][routes]") {
+    Rig rig;
+    const auto request = api::parse_create_request(create_body());
+    REQUIRE(request.has_value());
+    std::vector<std::pair<std::string, std::string>> rows; // result, detail
+    const routes::CreateAudit audit = [&](std::string_view result, const std::string& detail) {
+        rows.emplace_back(std::string(result), detail);
+        return true;
+    };
+    const auto run = [&](routes::ApprovalRule rule) {
+        return routes::start(rig.ports(), &rig.metrics, rule, *request, "alice", {}, audit);
+    };
+    using Calls = std::vector<std::string>;
+
+    SECTION("an administrator is asked too: one mint, no create") {
+        const auto out = run(routes::ApprovalRule::approval_always);
+        CHECK(out.kind == routes::StartOutcome::Kind::pending_approval);
+        CHECK(out.id == "A1B2C3D4E5F6G7H8");
+        CHECK(rig.calls == Calls{"precheck", "pending_count_for", "mint"});
+        CHECK(rig.mints.size() == 1);
+        REQUIRE(rows.size() == 2);
+        CHECK(rows.front().first == "attempted");
+        CHECK(rows.back().first == "pending");
+    }
+    SECTION("a refusal of the caller's own is one denied row and no mint") {
+        rig.precheck_answer = std::unexpected(std::string("file_retrieval_read_required"));
+        const auto out = run(routes::ApprovalRule::approval_always);
+        CHECK(out.kind == routes::StartOutcome::Kind::refused);
+        CHECK(out.token == "file_retrieval_read_required");
+        CHECK(rig.calls == Calls{"precheck"});
+        REQUIRE(rows.size() == 1);
+        CHECK(rows.front() == std::pair<std::string, std::string>{
+                                  "denied", "reason=file_retrieval_read_required targets=2"});
+    }
+    SECTION("a fault of the server writes no row and mints nothing") {
+        rig.precheck_answer = std::unexpected(std::string("unavailable"));
+        const auto out = run(routes::ApprovalRule::approval_always);
+        CHECK(out.token == "unavailable");
+        CHECK(rig.mints.empty());
+        CHECK(rows.empty());
+    }
+    SECTION("role_or_approval: create decides, and only a creator it refuses is asked") {
+        CHECK(run(routes::ApprovalRule::role_or_approval).kind == routes::StartOutcome::Kind::started);
+        CHECK(rig.calls == Calls{"create"});
+        CHECK(rig.mints.empty());
+        rig.calls.clear();
+        rig.create_answer = std::unexpected(std::string("creator_not_administrator"));
+        CHECK(run(routes::ApprovalRule::role_or_approval).kind ==
+              routes::StartOutcome::Kind::pending_approval);
+        CHECK(rig.calls == Calls{"create", "precheck", "pending_count_for", "mint"});
+    }
+}
+
 TEST_CASE("file search job routes: a request naming an approval checks, then spends, then creates",
           "[file_search_job][routes]") {
     auto body = create_body();

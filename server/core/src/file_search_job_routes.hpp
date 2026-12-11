@@ -169,10 +169,20 @@ struct StartOutcome {
 /// detail. Answers whether the row persisted.
 using CreateAudit = std::function<bool(std::string_view result, const std::string& detail)>;
 
-/// The ONE create sequence: an administrator's own job, or the approval mint and spend of a creator
-/// who is not an administrator (THE APPROVAL FLOW above). A null `metrics` counts nothing.
+/// Who needs an approval for a create that names none. Both rules treat a create that names one the
+/// same way.
+enum class ApprovalRule {
+    /// `create` decides: only a creator it answers `creator_not_administrator` is asked for one.
+    role_or_approval,
+    /// Every creator is asked for one, and `create` is never called without an id. The one approval
+    /// is this job's own.
+    approval_always,
+};
+
+/// The ONE create sequence: a job, or the approval mint and spend of a creator who needs one (THE
+/// APPROVAL FLOW above, and `ApprovalRule`). A null `metrics` counts nothing.
 [[nodiscard]] StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics,
-                                 const file_search_job_api::CreateRequest& rq,
+                                 ApprovalRule rule, const file_search_job_api::CreateRequest& rq,
                                  const std::string& username,
                                  const FileSearchJobRunner::Origin& origin, const CreateAudit& audit);
 

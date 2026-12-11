@@ -192,12 +192,12 @@ void send_unconfigured(httplib::Response& res) {
     return ::yuzu::log_token(approval_id.substr(0, 8));
 }
 
-/// The creator is not an administrator and named no approval: ask for one. The per-account bound
+/// The creator needs an approval and named none: ask for one. The per-account bound
 /// is the same SOFT bound the other approval surfaces keep: the count is read, then the approval is
 /// minted, and this adds no lock and no reservation between the two.
 [[nodiscard]] StartOutcome mint_approval(const Ports& p, yuzu::MetricsRegistry* metrics,
-                                         const api::CreateRequest& rq, const std::string& username,
-                                         const CreateAudit& audit) {
+                                         ApprovalRule rule, const api::CreateRequest& rq,
+                                         const std::string& username, const CreateAudit& audit) {
     // A refusal of the mint: counted by its reason, and one row (`denied` for a bound, `failure`
     // for a fault).
     const auto refuse_mint = [&](const char* reason, std::string_view result,
@@ -208,8 +208,15 @@ void send_unconfigured(httplib::Response& res) {
         return refused(reason);
     };
     const auto subject = p.precheck(rq.spec, rq.agent_ids, rq.confirm, username);
-    if (!subject)
-        return refused(subject.error()); // judged moments ago and passed: a fault that moved since
+    if (!subject) {
+        // Under `approval_always` this is the first judgment of the request, so a refusal for a
+        // reason of the caller's own is evidenced here as `create` evidences it, by one `denied`
+        // row. Under `role_or_approval`, `create` judged it moments ago and passed: a fault since.
+        if (rule == ApprovalRule::approval_always && subject.error() != "unavailable")
+            (void)audit("denied", "reason=" + subject.error() +
+                                      " targets=" + std::to_string(rq.agent_ids.size()));
+        return refused(subject.error());
+    }
     const auto pending = p.pending_count_for(username);
     if (!pending)
         return refuse_mint(ie::kReasonApprovalUnavailable, "failure", " cause=pending_count_unreadable");
@@ -269,15 +276,17 @@ void send_unconfigured(httplib::Response& res) {
 
 } // namespace
 
-StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics, const api::CreateRequest& rq,
-                   const std::string& username, const FileSearchJobRunner::Origin& origin,
-                   const CreateAudit& audit) {
+StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics, ApprovalRule rule,
+                   const api::CreateRequest& rq, const std::string& username,
+                   const FileSearchJobRunner::Origin& origin, const CreateAudit& audit) {
     if (!rq.approval_id.empty())
         return ticket_arm(ports, rq, username, origin, audit);
-    auto made = ports.create(rq.spec, rq.agent_ids, rq.confirm, username, "", origin);
-    if (made || made.error() != "creator_not_administrator")
-        return from_create(std::move(made));
-    return mint_approval(ports, metrics, rq, username, audit);
+    if (rule == ApprovalRule::role_or_approval) {
+        auto made = ports.create(rq.spec, rq.agent_ids, rq.confirm, username, "", origin);
+        if (made || made.error() != "creator_not_administrator")
+            return from_create(std::move(made));
+    }
+    return mint_approval(ports, metrics, rule, rq, username, audit);
 }
 
 FileSearchJobRunner::Origin make_origin(const Deps::EventForSessionFn& event_for_session,
@@ -327,8 +336,8 @@ void handle_create(const Deps& d, const httplib::Request& req, httplib::Response
         return detail::emit_behavioral_audit(row_writer, req, res, kCreateVerb, std::string(result),
                                              kTargetType, "", detail_text);
     };
-    const StartOutcome out =
-        start(d.ports, d.metrics, *parsed, session->username, origin, audit);
+    const StartOutcome out = start(d.ports, d.metrics, ApprovalRule::role_or_approval, *parsed,
+                                   session->username, origin, audit);
     if (out.kind == StartOutcome::Kind::refused)
         return send_token(res, out.token);
     send_data(res, 202, api::start_json(out.kind, out.id));
