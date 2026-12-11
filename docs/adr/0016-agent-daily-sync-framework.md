@@ -657,7 +657,7 @@ and 0x1E-terminated. A blob whose first byte is not `0x02` parses exactly as bef
 | `scalar_record` | positions 0-21 = the frozen v1 fields (unchanged order); positions 22-32 appended: `chassis_type`, `chassis_serial`, `chassis_asset_tag`, `chassis_source`, `board_vendor`, `board_product`, `board_serial`, `board_source`, `machine_id_hash`, `machine_id_algorithm`, `machine_id_source`. Missing trailing positions stay blank; extras are ignored. |
 | status record | `status` 1F `<section>` 1F `<level>` 1F `<reason>` — one per registered section, including the three status-only ones (`chassis`, `baseboard`, `machine_id`, whose values are the appended scalars). Last wins. An unregistered section is ignored. |
 | list row | `<kind>` 1F `<c1>` ... `<cn>` — columns per kind below. A short row is padded blank, extra fields are ignored, an unknown kind is ignored. Each blob's ignored tokens (unknown kinds and sections, the scalar record, status records or kinds that carried extra fields) are named in one debug log line, so version skew is diagnosable. |
-| blob ceiling | 96 KiB (98,304 bytes) total, on the server and, equal by contract, on the agent (`kDeviceCiMaxBlobBytes` in `device_ci_kinds.hpp` and in `sync_source_device_ci.hpp`; the two binaries share no header, so each side's test pins its own constant to the literal 98304). The v1 agent's cap moves from 64 KiB to 96 KiB with it; that is behaviour-neutral, as its record is about 1 KiB. Derived from the section registry below, not from a transport limit: a p99 large host is about 25 KiB, and every kind at its row cap with a p99.9-wide row sums to about 75 KiB (table below). A conforming sender never reaches the ceiling (see "A host over the caps"). Every field is clamped to 1,024 bytes. |
+| blob ceiling | 96 KiB (98,304 bytes) total, on the server and, equal by contract, on the agent (`kDeviceCiMaxBlobBytes` in `device_ci_kinds.hpp` and in `sync_source_device_ci.hpp`; the two binaries share no header, so each side's test pins its own constant to the literal 98304). The v1 agent's cap moves from 64 KiB to 96 KiB with it; that is behaviour-neutral, as its record is about 1 KiB. Derived from the section registry below, not from a transport limit: a p99 large host is about 25 KiB, and every kind at its row cap with a p99.9-wide row sums to about 77 KiB (table below). A conforming sender never reaches the ceiling (see "A host over the caps"). Every field is clamped to 1,024 bytes. |
 
 Section registry (one declaration, `server/core/src/device_ci_kinds.hpp`, shared by the
 parser and the store; the agent-side v2 writer MUST apply the same caps). The row budget is the
@@ -675,9 +675,11 @@ ceiling bounds the blob.
 | `volume` | volume, mount_points, device, fstype, total_bytes, detail | 128 | 144 | 18,432 |
 | `partition` | disk, partition, size_bytes, type, mount_points, detail | 192 | 120 | 23,040 |
 | `topology` | topo_kind, name, uuid, members, detail | 96 | 144 | 13,824 |
-| rows subtotal | | | | 73,600 |
+| `fc_hba` | port_wwn, node_wwn, model, driver, source | 8 | 96 | 768 |
+| `iscsi` | initiator_name, target, portal, source | 6 | 200 | 1,200 |
+| rows subtotal | | | | 75,568 |
 | scalar record + status records | declared budget | | | 3,072 |
-| registry-derived total | 74.9 KiB, 78.0% of the 98,304-byte ceiling | | | 76,672 |
+| registry-derived total | 76.8 KiB, 79.99% of the 98,304-byte ceiling | | | 78,640 |
 
 A `static_assert` in `device_ci_kinds.hpp` holds that total to at most 80% of the ceiling, so
 changing a cap or a budget fails the build until the ceiling is reconsidered on both the server
@@ -685,7 +687,7 @@ and the agent. A second `static_assert` keeps every row budget between the short
 and the clamp-bound row, and at or above the measured width recorded beside it (`row_floor`), so
 a budget cannot be cut below a width actually observed to dodge the 80% line.
 
-The `partition` and `topology` budgets are assumed widths: no Linux or macOS captures exist yet
+The `partition`, `topology`, `fc_hba` and `iscsi` budgets are assumed widths: no Linux or macOS captures exist yet
 (a Windows `partition` capture does: 76 to 85 wire bytes against the 95 floor, 2026-11-04), so they
 are re-measured when the storage legs land (`swap` has no capture either, its legs being planned, and
 its floor is its shortest possible row). `topology`'s cap is 96, not the 192 starting target,
@@ -696,8 +698,8 @@ the 2026-11-01 entry below). The sender keeps the first N rows of each kind (N =
 cap) in a fixed sorted order, so the blob and its hash are stable day to day, and marks the
 section `constrained` with kept-of-total counts in its reason (a token distinct from the
 server's own `server_cap:<cap>`). If the blob would still exceed the ceiling it trims whole
-sections' tail rows, least valuable first: `topology`, `partition`, `volume`, `dimm`, `disk`,
-`cpu`, `swap` (swap last; see the 2026-11-01 entry), each trimmed section staying `constrained`
+sections' tail rows, least valuable first: `topology`, `partition`, `volume`, `iscsi`, `fc_hba`,
+`dimm`, `disk`, `cpu`, `swap` (swap last; see the 2026-11-01 entry), each trimmed section staying `constrained`
 with its kept-of-total. The scalar record and
 the per-section status records are never trimmed (together about 2-3 KiB, budgeted at 3 KiB), so
 a record always fits and the base fields always land. Trimmed rows are not stored: the daily
@@ -711,9 +713,9 @@ such drop writes one warn log line (`device_ci: oversized blob from agent=...`) 
 **Plugin-action to section mapping (agent-side writer obligation).** The section identifier on
 the wire is always the row-kind token, never the plugin action name: `chassis`->`chassis`,
 `baseboard`->`baseboard`, `machine_id`->`machine_id`, `swap`->`swap`, `volumes`->`volume`,
-`partitions`->`partition`, `topology`->`topology`. `partitions`->`partition` is the one
-rename. Fibre Channel and iSCSI tables are deferred: no column contract exists yet, so
-they land as an additive store migration with their own PR.
+`partitions`->`partition`, `topology`->`topology`, `fc_hba`->`fc_hba`, `iscsi`->`iscsi`.
+`partitions`->`partition` is the one rename. The `fc_hba` and `iscsi` actions are
+`san_inventory`'s (2026-12-11 entry).
 
 **`swap.used_mb` is excluded** from the daily row — it is volatile telemetry that changes
 every cycle, the same hash-stability rule as the 2026-06-30 entry. The on-demand action
@@ -763,7 +765,10 @@ chassis, board and machine-id values and stale child rows to be served as curren
 agent's next full report on the upgraded server.
 
 **Personal data.** `chassis_serial`, `board_serial` and the DIMM `serial` column join the
-serial/UUID/MAC behavioural-PII tier. The `volume` and `partition` mount-point column can name an
+serial/UUID/MAC behavioural-PII tier, and so do the `fc_hba` port and node WWN and the `iscsi`
+initiator name, target name and target portal address (an initiator name can contain the host
+name). No column holds a CHAP user, a secret or any other credential attribute, and no leg reads
+or stores one. The `volume` and `partition` mount-point column can name an
 account or a personal label as the OS reports it, so the agent redacts such entries before sending
 (2026-11-01 entry, "Mount points (personal data)"). As of the 2026-11-04 entry at the end of this
 file (H.7), the sections are served on REST and MCP behind the audited `inventory.device.ci` read.
@@ -776,16 +781,17 @@ what the writer does and the order in which a fresh deployment brings its compon
 **v2 is emitted unconditionally.** There is no capability negotiation and no agent-side
 fallback flag; this supersedes the 2026-10-29 sentence that the agent change "may
 additionally gate emission on an ack-advertised capability". The class "a host that cannot
-produce v2" is empty by construction: an older hardware plugin (`unknown action`, rc 1), a
-missing `disk_actions` plugin and every planned leg each become a typed section status, so the
-22 base fields always land. The v1 writer is unchanged and stays byte-pinned; the v2 scalar
+produce v2" is empty by construction: a hardware plugin without the action (`unknown action`,
+rc 1), a missing `disk_actions` or `san_inventory` plugin and every planned leg each become a
+typed section status, so the 22 base fields always land. The v1 writer is unchanged and stays byte-pinned; the v2 scalar
 record is the same clamp-join over 33 fields, and its first 22 fields equal the v1 blob.
 
 **Independent optional sections.** The 15 original actions keep abort-on-failure (a failed
-required action skips the cycle). The seven added with v2 (`chassis`, `baseboard`, `swap`,
-`machine_id`, and `disk_actions` `volumes`, `partitions`, `topology`) never abort it on a typed section status; a section action that does not answer on its worker, or whose answer's provenance ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending`, skips the whole cycle (2026-12-08 and 2026-12-10 entries). All ten
-section-bearing actions, including the three that already existed (`processors`, `memory`,
-`disks`), map to a section status from the ABI4 typed result:
+required action skips the cycle). The nine optional section actions (`chassis`, `baseboard`,
+`swap`, `machine_id`, `disk_actions` `volumes`, `partitions`, `topology`, and `san_inventory`
+`fc_hba`, `iscsi`) never abort it on a typed section status; a section action that does not answer on its worker, or whose answer's provenance ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending`, skips the whole cycle (2026-12-08 and 2026-12-10 entries). All twelve
+section-bearing actions, including `processors`, `memory` and
+`disks`, map to a section status from the ABI4 typed result:
 
 | Source | Level | Reason |
 |---|---|---|
@@ -795,7 +801,7 @@ section-bearing actions, including the three that already existed (`processors`,
 | typed PERMISSION_DENIED | `permission_denied` | same |
 | rc != 0 | `unavailable` | `agent:action_absent` when the output starts `unknown action`, else `agent:rc=<n>` |
 | capture truncated | `unavailable` | `agent:truncated` |
-| `disk_actions` not loaded | `unavailable` | `agent:plugin_not_loaded` |
+| `disk_actions` or `san_inventory` not loaded | `unavailable` | `agent:plugin_not_loaded` |
 | provenance ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending` | none: the cycle is skipped | see below |
 | a mount point was redacted | `constrained` | `agent:mount_points_redacted`, placed before any plugin reason |
 
@@ -861,8 +867,9 @@ carries two. The token is distinct from the server's own `server_cap:<n>`. `swap
 placeholder (volume name `-`) are not rows.
 
 **Ceiling trim.** If the blob still exceeds the 96 KiB ceiling, tail rows are popped kind by
-kind in the order `topology`, `partition`, `volume`, `dimm`, `disk`, `cpu`, `swap`, each trimmed
-kind `constrained` with its final kept-of-total. This clarifies the six-kind order recorded
+kind in the order `topology`, `partition`, `volume`, `iscsi`, `fc_hba`, `dimm`, `disk`, `cpu`,
+`swap`, each trimmed
+kind `constrained` with its final kept-of-total. This clarifies the order recorded
 above: `swap` is appended last so the sender's termination proof holds for every registered
 row-bearing kind (the scalar record and status records are never trimmed, and their clamp-bound
 worst case is `static_assert`ed under the ceiling on both sides). In practice the earlier kinds
@@ -2214,8 +2221,8 @@ is one `CollectorWorkers` instance, `AgentImpl::collector_workers_`, handed to b
 per-plugin single-flight for plugin captures; it is not the ADR-3008 slot-per-OS-call driver
 (`bounded_single_flight.hpp`).
 
-**What runs on it.** The seven `device_ci` section actions (`chassis`, `baseboard`, `swap`,
-`machine_id`, `volumes`, `partitions`, `topology`) each run on a detached worker
+**What runs on it.** The nine `device_ci` section actions (`chassis`, `baseboard`, `swap`,
+`machine_id`, `volumes`, `partitions`, `topology`, `fc_hba`, `iscsi`) each run on a detached worker
 under `kDeviceCiSectionLimit`, 60 seconds, one at a time. The Windows `partitions` leg runs on a
 worker, under the bounded WMI helper, and the Windows `volumes` leg reads through agent-core's
 bounded `read_volumes`. The 15 required actions stay on the sync thread and have no
@@ -2236,13 +2243,13 @@ unchanged. A test drives a real `SyncScheduler` through the skipped and the reco
 **One key per plugin.** The single-flight key is the plugin name, so it is shared across sources: a
 stuck `hardware` section worker makes `hardware.drivers_inventory` of `installed_software` report
 `timeout` with the token `busy`, and a stuck `drivers_inventory` worker makes `device_ci` skip its
-cycle at its first `hardware` section. The sections take two keys, `hardware` (the key
-`drivers_inventory` uses) and `disk_actions`; a held ticket on either skips the cycle. A completed
+cycle at its first `hardware` section. The sections take three keys, `hardware` (the key
+`drivers_inventory` uses), `disk_actions` and `san_inventory`; a held ticket on any skips the cycle. A completed
 worker frees its slot at once, and a refused slot also skips the cycle.
 
 **Reconnect and shutdown.** The sync thread is joined on reconnect. A `device_ci` section that does
 not answer ends the collection after its own 60-second limit; when every section answers just
-inside its limit the join waits at most 420 seconds. These figures come on top of
+inside its limit the join waits at most 540 seconds. These figures come on top of
 the installed-software pass: the `hardware` flag is shared, so one stalled `hardware` worker is
 waited out once per pass, by whichever source reaches it first. The 15 required actions have no
 bound. A stop that lands while a source waits out its limit ends in the 20-second shutdown watchdog
@@ -2259,7 +2266,7 @@ bounded worker owns the find handle, every volume handle and the thread error mo
 collector worker only waits on the leg's own answer.
 
 **What changes in the writer.** The `volumes` action is dispatched on every OS, in the order
-`volumes`, `partitions`, `topology`, and the writer carries seven section limits on every OS. A
+`volumes`, `partitions`, `topology`, `fc_hba`, `iscsi`, and the writer carries nine section limits on every OS. A
 section answer whose typed provenance ends in `:deadline_exceeded`, `:call_in_progress` or
 `:abandoned_call_pending` (what `forward_bounded_failure` writes, tested by `carries_bounded_cause`)
 counts as not answered, exactly like a collector timeout: `collect` returns nothing, no later
@@ -2272,9 +2279,34 @@ section whose action forwards a bounded cause skips the cycle the same way.
 `abandoned_call_pending`) until the call returns or the agent restarts. The agent log names the
 cause; the record on the server stays at its last acknowledged state.
 
-**Reconnect and shutdown.** One reconnect wait covers seven sections on every OS (420 seconds at
+**Reconnect and shutdown.** One reconnect wait covers nine sections on every OS (540 seconds at
 most, as above). The 15-second read deadline sits inside the 60-second section limit, so a wedged
 volume ends the section at the read's own deadline and the collector worker is free again at once.
+
+### 2026-12-11 — `device_ci` section kinds `fc_hba` and `iscsi`
+
+**What there is.** The `san_inventory` plugin has the actions `fc_hba` (Fibre Channel adapters)
+and `iscsi` (iSCSI sessions). Every OS leg of both is planned: each answers one `unsupported`
+status row, so both sections read `unavailable` with `<os>:planned` and no rows. The planned
+sources are `/sys/class/fc_host` and `/sys/class/iscsi_session` with
+`/sys/class/iscsi_connection` on Linux and the WMI Fibre Channel adapter and iSCSI initiator
+session classes on Windows; no macOS source is ruled.
+
+**Columns.** `fc_hba`: `port_wwn`, `node_wwn`, `model`, `driver`, `source`. `iscsi`:
+`initiator_name`, `target`, `portal`, `source`. A WWN is 16 lower-case hex digits with no
+separators. The on-demand action rows carry the stored columns first, then the link `speed` and
+port `state` of an adapter and the session `state`. The daily record keeps none of the three:
+they change between cycles and would change the hash every time (the rule that excludes
+`swap.used_mb`).
+
+**Bounds.** Both kinds follow `topology` in the registry. Row caps: 8 `fc_hba` and 6 `iscsi`.
+Row budgets: 96 and 200 bytes, floors 56 and 65. The caps, budgets and floors are ASSUMED: no
+capture exists, so they are re-measured as the legs land. The ceiling trim drops `iscsi` and
+then `fc_hba` after `volume` and before `dimm`.
+
+**Store.** Migration 8 is additive: the child tables `device_ci_fc_hba` and `device_ci_iscsi`,
+each referencing `device_ci` with `ON DELETE CASCADE`. Its statements are
+`CREATE TABLE IF NOT EXISTS`, so a re-run over a database that has the tables changes nothing.
 
 ## Routed-concern invariants
 
