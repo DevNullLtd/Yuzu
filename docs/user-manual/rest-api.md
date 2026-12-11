@@ -9589,8 +9589,11 @@ A `parent_id` must name a `materialized` set the caller owns: a `pending` or `fa
 parent is refused with **409** `RESULT_SET_NOT_READY`, and the new set inherits an
 incomplete parent's `agents_failed` and `agents_unanswered`.
 A degraded inventory store answers **503** `"inventory store degraded"` with
-`retry_after_ms` `5000`; nothing was created, so the retry is safe. The other **503**
-refusals below are deterministic and carry no retry hint.
+`retry_after_ms` `5000`; nothing was created, so the retry is safe. A failed read of the
+parent set's members is a **503** `RESULT_SET_STORE_UNAVAILABLE` with `retry_after_ms`
+`5000` too; a failed read of the parent set's ownership is a **503** without a hint. The
+refusals for a store that is not open, a truncated read, a depth-excluded record and an
+unparseable record are deterministic and carry no retry hint.
 One behavior worth calling out here: when the underlying inventory read hits
 the server row cap or 8 MiB aggregate payload cap, the route returns **503**
 ("inventory query truncated ... refusing to materialise a partial result set") rather than
