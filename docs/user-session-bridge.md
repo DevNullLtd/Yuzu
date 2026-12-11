@@ -1398,8 +1398,9 @@ agent library's own wait driven by a small program in place of the daemon, and a
   themselves are exercised by the Windows build and the real-host run.
 - **Real-host case, not yet run:** a second standard user cannot read `kv_store.db` (section 9).
 - **Windows per-user reads: `network_config.proxy`, `network_config.mapped_drives` and
-  `printing.printer_connections`.** Their row parsers and the reduction of their rows to the bridge's row
-  form are unit-tested on every OS; the WinHTTP, WNet and winspool calls are compiled and exercised only
+  `printing.printer_connections`.** Their row parsers are unit-tested on every OS, and so is the daemon's
+  reduction of the `printing.printer_connections` rows to the bridge's row form; the
+  `network_config` rows are covered at the parser level only. The WinHTTP, WNet and winspool calls are compiled and exercised only
   on Windows. The real-host results are in the real-host table of the pull request body, not in this
   guide.
 - **macOS, unit tests on every OS.** The pure rules (account key, session resolution, the peer
