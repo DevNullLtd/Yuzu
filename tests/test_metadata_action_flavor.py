@@ -1568,7 +1568,9 @@ class SelfTest(unittest.TestCase):
             # Nor may a read fail with anything but its time running out while run_bounded goes on.
             self.assertNotIn("raised", outcomes, "a read run_bounded made raised an error, and run_bounded went on")
             # And the drain read came after the kill, on pipes nothing had closed: so a run_bounded
-            # that kills late, or reads or closes the pipes itself first, does not pass by luck.
+            # that kills late, or closes the pipes itself first, does not pass by luck. (A read of
+            # its own that throws bytes away is not seen here: the late-write case catches it only
+            # when that read took bytes the drain should have had.)
             self.assertEqual(order, [(0, True), (1, True)],
                              "run_bounded did not read, then kill, then read the still-open pipes")
             return cm.exception.stderr, meter.longest(kills[0], returned)
