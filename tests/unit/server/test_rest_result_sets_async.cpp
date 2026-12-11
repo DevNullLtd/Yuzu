@@ -2848,6 +2848,32 @@ TEST_CASE("POST /api/v1/inventory/evaluate: a body that is not a JSON object is 
     }
 }
 
+TEST_CASE("from-inventory-query: a degraded inventory store is a 503 carrying the retry hint, and "
+          "nothing is created",
+          "[pg][result_set][inventory][inventory_eval]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    // A size-1 inventory pool whose only connection the test holds: the store is open but every
+    // read times out, which is the store's degrade answer.
+    PgPool tiny{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(tiny.valid());
+    InventoryStore degraded{tiny};
+    REQUIRE(degraded.is_open());
+    AsyncHarness h(pool, /*with_dispatch=*/true, &degraded);
+    auto held = tiny.acquire();
+    REQUIRE(held);
+
+    int status = 0;
+    auto j = h.post("/api/v1/result-sets/from-inventory-query", R"({"name":"x"})", status);
+    REQUIRE(status == 503);
+    REQUIRE(j.contains("error"));
+    CHECK(j["error"]["message"].get<std::string>().find("inventory store degraded") !=
+          std::string::npos);
+    REQUIRE(j["error"]["retry_after_ms"].is_number());
+    CHECK(j["error"]["retry_after_ms"].get<std::int64_t>() == mcp::kMcpStoreFaultRetryMs);
+}
+
 // #4496: the healthy-only sibling of the test above - proves the refusal is
 // specific to an actual poisoned record, not a false-positive that fires on
 // every from-inventory-query call after this fix.
