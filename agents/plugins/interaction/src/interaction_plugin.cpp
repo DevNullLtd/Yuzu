@@ -23,7 +23,10 @@
  *   macOS   — the same bridge and the same collector: a native AppKit panel for message_box,
  *             input and survey (interaction_form_mac.mm, on the same form model) and a transient
  *             panel for notify, drawn in the helper the daemon starts in the console user's
- *             session. No interpreter and no subprocess.
+ *             session, or, for a call whose session_user names a user who is signed in off
+ *             the console, in that user's session (a form there is not seen until the user
+ *             switches back to it). A survey reaches the console user only. No interpreter
+ *             and no subprocess.
  *   Linux   — the same bridge, the helper a systemd user unit starts in the signed-in user's
  *             session: zenity for message_box, input and survey (interaction_form_linux.cpp, on
  *             the same form model, its argv in interaction_form_tools.hpp) and notify-send for
@@ -469,7 +472,8 @@ int platform_survey(yuzu::CommandContext& ctx, const std::string& /*title*/,
 // input and survey are one native Win32 form (interaction_form_win.cpp) and
 // notify is Shell_NotifyIconW: no interpreter and no subprocess, rung 1.
 // macos: the same bridge, the helper a LaunchAgent starts in the console
-// user's session: message_box, input and survey are one native AppKit form
+// user's session, or in a named user's when session_user names one signed in
+// off the console: message_box, input and survey are one native AppKit form
 // (interaction_form_mac.mm) and notify is a transient panel; no interpreter
 // and no subprocess, rung 1.
 // survey_result and survey_cancel are answered by the agent core from its
@@ -483,9 +487,11 @@ constexpr const char* kWindowsNotifyNote =
     "runs in the signed-in user's session; not_reachable when nobody is signed in or the "
     "installer task is absent; can be suppressed by the user's notification settings";
 constexpr const char* kMacSessionNote =
-    "runs in the console user's session; not_reachable when nobody is signed in on the console, "
-    "when the session helper is not installed, or when this build carries no signing identity "
-    "for it";
+    "runs in the console user's session, or in the session of the user session_user names when "
+    "that user is signed in off the console (a form there is not seen until the user switches "
+    "back to it); not_reachable when nobody is signed in on the console, when the named user is "
+    "not signed in, when the session helper is not installed, or when this build carries no "
+    "signing identity for it";
 constexpr const char* kLinuxSessionNote =
     "runs in the signed-in user's graphical session; not_reachable when nobody is signed in to one, "
     "on a kernel without SO_PEERPIDFD, or when the session helper units are not installed; "
