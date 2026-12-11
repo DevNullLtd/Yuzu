@@ -61,7 +61,7 @@ spec:
       - name: status
         type: string
         description: >-
-          Windows: set instead of upgradable rows when a session's list could not be read: not_reachable (nobody signed in, or the installer task or helper is absent), busy (four calls already run on that helper, try again later), or timeout (the call was sent and its time ran out). Values: not_reachable, busy, timeout.
+          Windows: written by the agent instead of upgradable rows when a session's list could not be read: not_reachable (nobody signed in, or the installer task or helper is absent), busy (four calls already run on that helper, try again later), timeout (the call was sent and its time ran out), or error|<text> (the call was not made, for example more than 32 sessions are active). A winget failure inside a reached session writes no status row: it sets only the typed result status (for example software_actions:winget_failed or software_actions:no_time_left). Values: not_reachable, busy, timeout, error|<text>.
         example: "not_reachable"
         platforms: [windows]
       - name: package_name
