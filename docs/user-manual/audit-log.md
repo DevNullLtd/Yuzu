@@ -115,7 +115,10 @@ required.
 > (`detail` `job_id=<id>` when the answer names a job), `denied` for a refusal the caller caused
 > (a full approval queue included) or `failure` for a server fault, with `detail`
 > `reason=<token>` (`reason=tier` for a tier refusal). A refusal that comes before the handler
-> (read-only mode, a service-scoped token, the MCP tier) writes the `mcp.<tool>` row only. A
+> (read-only mode, a service-scoped token, the MCP tier) writes the `mcp.<tool>` row only. A call
+> that the RBAC permission check refuses (`Execution:Execute`), or whose second resolution of the
+> credentials fails, is answered by that gate itself: its own response body and, for the permission
+> check, its `auth.permission_required` row, and no `mcp.<tool>` row. A
 > refused argument (`reason` `invalid_request`) writes no row. `audit_persisted:false` on a
 > result means a row of the call was not stored.
 
