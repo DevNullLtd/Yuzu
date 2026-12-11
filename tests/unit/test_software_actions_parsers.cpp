@@ -20,6 +20,7 @@
 
 #include "software_actions_parsers.hpp"
 
+#include <session_bridge_wire.hpp> // helper_row_key_allowed: the check a helper's rows pass
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
@@ -535,7 +536,7 @@ TEST_CASE("winget_path_from: empty stays empty, a value gains the alias path", "
           "D:\\profile\\Local\\Microsoft\\WindowsApps\\winget.exe");
 }
 
-TEST_CASE("winget rows: the key is fixed ASCII and a non-ASCII name stays in the value",
+TEST_CASE("upgradable_row: every Windows row has the fixed key, a non-ASCII name stays in the value",
           "[software_actions]") {
     constexpr std::string_view out =
         "Name               Id                        Version      Available    Source\n"
@@ -544,12 +545,20 @@ TEST_CASE("winget rows: the key is fixed ASCII and a non-ASCII name stays in the
     const auto parsed = parse_winget_upgrade(out);
     REQUIRE(parsed.rows.size() == 1);
     const auto& r = parsed.rows[0];
-    const std::string line = "upgradable|" + r.name + "|" + r.current_version + "|" + r.available_version;
-    const auto key = line.substr(0, line.find('|'));
-    CHECK(key == "upgradable");
-    for (unsigned char c : key)
-        CHECK((c >= 0x21 && c <= 0x7E));
-    CHECK(r.name == "Caf\xC3\xA9 Tool");
+    // The three rows the Windows leg writes: a package, and the two sentinels.
+    const std::vector<std::string> rows = {
+        upgradable_row(r.name, r.current_version, r.available_version),
+        upgradable_row("none", "-", "-"),
+        upgradable_row("none", "System is up to date", "-"),
+    };
+    for (const auto& row : rows) {
+        // The helper's own row check: non-reserved printable-ASCII key.
+        CHECK(yuzu::shared::session_wire::helper_row_key_allowed(row));
+        CHECK(row.substr(0, row.find('|')) == "upgradable");
+    }
+    CHECK(rows[0].starts_with("upgradable|Caf\xC3\xA9 Tool|"));
+    CHECK(rows[1] == "upgradable|none|-|-");
+    CHECK(rows[2] == "upgradable|none|System is up to date|-");
 }
 
 TEST_CASE("winget: a table truncated before its separator is never an up-to-date claim",

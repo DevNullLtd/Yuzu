@@ -530,6 +530,16 @@ struct YumUpgradeRow {
     return "count|" + std::to_string(count);
 }
 
+/// One `upgradable|name|current|available` row of the Windows leg, whose rows
+/// leave the user-session helper and are checked there. The key is the fixed
+/// ASCII literal, so a package name (any UTF-8) only ever lands in a value.
+[[nodiscard]] inline std::string upgradable_row(std::string_view name, std::string_view current,
+                                                std::string_view available) {
+    std::string row = "upgradable|";
+    row.append(name).append("|").append(current).append("|").append(available);
+    return row;
+}
+
 // ── winget in the signed-in user's session (pure seams) ────────────────────
 
 /// The winget App Execution Alias under one user's %LOCALAPPDATA%, or empty

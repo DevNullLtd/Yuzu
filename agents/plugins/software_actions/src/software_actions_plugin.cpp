@@ -284,15 +284,16 @@ int do_list_upgradable(yuzu::CommandContext& ctx) {
                                       YUZU_RESULT_COMPLETENESS_PARTIAL,
                                       "software_actions:winget_no_table");
             }
-            ctx.write_output("upgradable|none|-|-");
+            ctx.write_output(yuzu::software_actions::upgradable_row("none", "-", "-"));
             return 1;
         }
-        ctx.write_output("upgradable|none|System is up to date|-");
+        ctx.write_output(
+            yuzu::software_actions::upgradable_row("none", "System is up to date", "-"));
         return 0;
     }
     for (const auto& r : parsed.rows) {
         ctx.write_output(
-            std::format("upgradable|{}|{}|{}", r.name, r.current_version, r.available_version));
+            yuzu::software_actions::upgradable_row(r.name, r.current_version, r.available_version));
     }
     return 0;
 
