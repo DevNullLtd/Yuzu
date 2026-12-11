@@ -256,7 +256,8 @@ std::optional<Answer> status(const Deps& d, const Caller& c, const nlohmann::jso
         const auto id = job_arguments(args, {});
         if (!id)
             return invalid(id.error());
-        // A read writes no row. The reader's own lookup decides who may see the job.
+        // A read writes no file_search_job.* row (mcp_server.cpp writes its mcp.<tool> row). The
+        // reader's own lookup decides who may see the job.
         const auto view = d.ports.view(*id, c.session.username);
         if (!view)
             return refusal(view.error());
