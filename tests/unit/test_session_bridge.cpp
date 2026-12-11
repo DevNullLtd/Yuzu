@@ -564,7 +564,7 @@ TEST_CASE("session bridge: an ask-now survey reaches the console session only, e
     CHECK(has_line(background, "status|not_reachable"));
     CHECK(background.provenance == "bridge:no_session");
     CHECK(h.backend->starts() == 0);
-    // The console user, named, is reached as before.
+    // A named console user is reached.
     const auto console = ask("kim");
     CHECK(console.rc == 0);
     CHECK(console.lines == std::vector<std::string>{"user|kim", "session|1", "response|ok"});
