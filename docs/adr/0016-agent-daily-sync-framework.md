@@ -2293,9 +2293,9 @@ sources are `/sys/class/fc_host` and `/sys/class/iscsi_session` with
 session classes on Windows; no macOS source is ruled.
 
 **Columns.** `fc_hba`: `port_wwn`, `node_wwn`, `model`, `driver`, `source`. `iscsi`:
-`initiator_name`, `target`, `portal`, `source`. A WWN is 16 lower-case hex digits with no
-separators. The on-demand action rows carry the stored columns first, then the link `speed` and
-port `state` of an adapter and the session `state`. The daily record keeps none of the three:
+`initiator_name`, `target`, `portal`, `source`. The on-demand action rows carry the stored
+columns first, then the link `speed` and port `state` of an adapter and the session `state`. The
+daily record keeps none of the three:
 they change between cycles and would change the hash every time (the rule that excludes
 `swap.used_mb`).
 
