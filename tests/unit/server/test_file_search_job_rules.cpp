@@ -690,7 +690,4 @@ TEST_CASE("only a definite no ends a refused job", "[file_search_job]") {
         CHECK(refusal_verdict(ask, Answer{true}).empty());
         CHECK(refusal_verdict(ask, unanswered).empty());
     }
-    CHECK(refusal_end_reason(RefusalAsk::KillSwitch) ==
-          yuzu::server::detail::to_string(
-              yuzu::server::detail::DispatchDenialReason::KillSwitched));
 }

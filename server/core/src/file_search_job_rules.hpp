@@ -641,14 +641,12 @@ enum class RefusalAsk { None, SendPermission, CreatorAccount, KillSwitch };
     case RefusalAsk::CreatorAccount:
         return "creator_account_not_found";
     case RefusalAsk::KillSwitch:
-        return "kill_switched";
+        return detail::to_string(detail::DispatchDenialReason::KillSwitched); // the denial token
     case RefusalAsk::None:
         return {};
     }
     return {};
 }
-static_assert(refusal_end_reason(RefusalAsk::KillSwitch) ==
-              detail::to_string(detail::DispatchDenialReason::KillSwitched));
 
 /// The end reason of a refused slice, given the answer to its question (true = the send is
 /// permitted). Empty = the job is held: only a definite "no" ends it, never an answer that could
