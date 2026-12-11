@@ -1158,20 +1158,24 @@ TEST_CASE("device_ci collect(): the san_inventory sections run after disk_action
 
 TEST_CASE("device_ci collect(): an unanswered san_inventory section skips the cycle",
           "[sync][device_ci][v2][collect][workers]") {
-    reset_ci_fakes();
-    int calls = 0;
-    const CollectorRunner runner = [&](std::chrono::milliseconds,
-                                       std::function<yuzu::agent::LocalDispatcher::Result()> fn)
-        -> CollectorCallResult {
-        if (++calls == 8) // chassis .. topology answer; fc_hba does not
-            return {std::nullopt, yuzu::shared::BoundedCallStatus::TimedOut};
-        return {fn(), yuzu::shared::BoundedCallStatus::Completed};
-    };
-    CHECK_FALSE(collect_ci(true, std::make_shared<CollectorWorkers>(), runner).has_value());
-    CHECK(calls == 8);
-    CHECK(dispatched("topology"));
-    CHECK_FALSE(dispatched("fc_hba"));
-    CHECK_FALSE(dispatched("iscsi"));
+    // Calls 1 to 7 are chassis .. topology; 8 is fc_hba and 9 is iscsi.
+    for (const int unanswered : {8, 9}) {
+        CAPTURE(unanswered);
+        reset_ci_fakes();
+        int calls = 0;
+        const CollectorRunner runner =
+            [&](std::chrono::milliseconds,
+                std::function<yuzu::agent::LocalDispatcher::Result()> fn) -> CollectorCallResult {
+            if (++calls == unanswered)
+                return {std::nullopt, yuzu::shared::BoundedCallStatus::TimedOut};
+            return {fn(), yuzu::shared::BoundedCallStatus::Completed};
+        };
+        CHECK_FALSE(collect_ci(true, std::make_shared<CollectorWorkers>(), runner).has_value());
+        CHECK(calls == unanswered);
+        CHECK(dispatched("topology"));
+        CHECK(dispatched("fc_hba") == (unanswered == 9));
+        CHECK_FALSE(dispatched("iscsi"));
+    }
 }
 
 TEST_CASE("device_ci blob ceiling is the literal 96 KiB, equal to the server's",
