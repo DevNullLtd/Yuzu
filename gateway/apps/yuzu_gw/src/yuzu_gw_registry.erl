@@ -1260,6 +1260,14 @@ drop_connection_rows(ConnKey) ->
 %% must not hold one for as long. Run by the sweep; a connection that stores a
 %% row later is monitored again by that call. The same for the grace timer of a
 %% dead connection whose rows are all gone.
+%%
+%% Without `flush', as in drop_agent_monitor/2 and for the same reason: that
+%% option reads past every message queued here, once for each connection
+%% released. A 'DOWN' already queued for a released monitor is harmless:
+%% handle_info/2 acts on a connection's 'DOWN' only when its reference is the
+%% one conn_monitors holds for that connection, so it ignores one for a
+%% connection that is no longer monitored, and one that arrives after the
+%% connection was monitored again under a new reference.
 release_idle_monitors(#state{conn_monitors = ConnMons, dead_conns = Dead} = State) ->
     case persistent_term:get(?PENDING_INDEX_KEY, undefined) of
         undefined ->
@@ -1269,7 +1277,7 @@ release_idle_monitors(#state{conn_monitors = ConnMons, dead_conns = Dead} = Stat
             Kept = maps:filter(fun(Conn, MonRef) ->
                                    case ets:member(Index, Conn) of
                                        true  -> true;
-                                       false -> demonitor(MonRef, [flush]), false
+                                       false -> demonitor(MonRef), false
                                    end
                                end, ConnMons),
             DeadKept = maps:filter(fun(Conn, TRef) ->
