@@ -13031,7 +13031,7 @@ public:
         // web handlers of the file search job routes through their ports, which hold it by raw
         // pointer: `web_server_->stop()` only stops accepting, so an admitted handler may still be
         // running until the listener join just done. It borrows file_search_job_store_,
-        // response_store_, rbac_store_ and auth_db_, all torn down later.
+        // response_store_, rbac_store_, auth_db_ and plugin_config_store_, all torn down later.
         file_search_job_runner_.reset();
 
         // The web listener is joined (or was never started), so nothing registers on or reads
