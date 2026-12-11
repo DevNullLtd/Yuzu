@@ -412,8 +412,9 @@ public:
     /// One page of a job's stored match rows, read as `reader`, the caller's Forensics visibility
     /// for THIS request (`ForensicsVisibilityFn`: the server's one resolver), and as `actor`, who
     /// may read a job it created, and an administrator any job. This is the ONE reader of
-    /// `job_match`; the route decides no authority and carries the resolver's tri-state here. The
-    /// checks run in this order, and each refusal asks nothing after it: the audit sink (not wired:
+    /// `job_match`; the REST route and the MCP tool decide no authority and carry the resolver's
+    /// tri-state here. The checks run in this order, and each refusal asks nothing after it: the
+    /// audit sink (not wired:
     /// `unavailable`); the reader (Unknown: a `failure` row and `unavailable`; a present set, which
     /// is Denied: a `denied` row `reason=forensics_read_required` and `forensics_read_required`,
     /// before any store is read, so an unentitled caller learns nothing about a job id);
