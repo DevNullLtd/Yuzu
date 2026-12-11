@@ -131,9 +131,10 @@ What it pins in those files:
   echo in a `run` counts as a call here (this fails closed). Each
   HAND_TAGGED_JOBS name must still be such a job of release.yml; that check
   counts the same mentions, so there it fails open: a stale entry whose job
-  only mentions the call in a comment or an echo survives (so do the plain
-  substring counts of the call in tests/test_image_vuln_gate.py and
-  tests/test_image_publish.py).
+  only mentions the call in a comment or an echo survives. Such a mention can
+  also meet the plain substring counts of the call in
+  tests/test_image_vuln_gate.py (an echo; it skips a line that is only a
+  comment) and tests/test_image_publish.py.
 
 What it cannot see: an action from another repository that wraps
 metadata-action (a remote composite action or reusable workflow); a fork whose
@@ -165,12 +166,12 @@ release only; on a prerelease a hand-typed `:latest` is the only one, and it
 is accepted: #9638); a tag mover not spelled `image-publish.sh tag` (a quote
 closing the script path, as in `"scripts/ci/image-publish.sh" tag`, is still
 seen), in a new job or an existing one (the script path in a variable, a
-quoted `"tag"`, a
-line break after the script name, a repository script that wraps it, a local
-action or a reusable workflow; tests/test_image_vuln_gate.py follows
-repository scripts); the tag a HAND_TAGGED_JOBS job sets by hand; and
-merge-conflict markers in a file that still parses (git lists a conflicted
-file as unmerged, not skip-worktree).
+quoted `"tag"`, the path quoted in pieces as in `image-publish".sh" tag`, a
+line continuation (a backslash and a line break) after the script name, a
+repository script that wraps it, a local action or a reusable workflow;
+tests/test_image_vuln_gate.py follows repository scripts); the tag a
+HAND_TAGGED_JOBS job sets by hand; and merge-conflict markers in a file that
+still parses (git lists a conflicted file as unmerged, not skip-worktree).
 
 The real files are checked as they stand. The checks themselves are proved
 against an embedded fixture shaped like release.yml: each mutation of it must
@@ -247,11 +248,11 @@ GRANDCHILD_LIFE = 20
 # listing.
 GIT_CONFIG_ARGS = ("-c", "core.fsmonitor=false")
 ASCII_WHITESPACE = " \t\n\r\f\v"  # what re.ASCII's \s matches
-# A publish job's Tag step: it runs `image-publish.sh tag` (a quote may close the script path,
-# as in `exec "scripts/ci/image-publish.sh" tag`, the form tests/test_image_vuln_gate.py's
-# TAG_MOVER also accepts), its TAGS is the job's own metadata-action output (GitHub reads the expression in any letter
-# case; re.ASCII keeps a look-alike such as U+017F from matching `s`), and its
-# script reads $TAGS.
+# A publish job's Tag step: it runs `image-publish.sh tag` (a quote may close the script
+# path, as in `exec "scripts/ci/image-publish.sh" tag`, the form TAG_MOVER in
+# tests/test_image_vuln_gate.py also accepts), its TAGS is the job's own metadata-action
+# output (GitHub reads the expression in any letter case; re.ASCII keeps a look-alike such
+# as U+017F from matching `s`), and its script reads $TAGS.
 TAG_RUN_RE = re.compile(r"image-publish\.sh[\"']?\s+tag(?![A-Za-z0-9_-])")
 TAGS_EXPR_RE = re.compile(r"\$\{\{\s*steps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.tags\s*\}\}", re.IGNORECASE | re.ASCII)
 TAGS_USE_RE = re.compile(r"\$\{?TAGS(?![A-Za-z0-9_])")
@@ -328,9 +329,14 @@ def run_bounded(argv, env=None, timeout=GIT_TIMEOUT, drain=GIT_DRAIN):
 # The most of git's stderr a refusal keeps: its tail, where git and a hook put the error. A call
 # that floods stderr and then hangs would otherwise put all of it in the message and the CI log.
 STDERR_TAIL = 2000
-# Errors from starting git that mean git itself is missing or cannot run. Any other OSError (too
-# many open files, an argument list too long, out of memory) is the system's, not git's.
-GIT_MISSING_ERRNOS = (errno.ENOENT, errno.EACCES, errno.EPERM, errno.ENOEXEC)
+# Errors from starting git that are the system's, not git's: too many open files (in this
+# process or in the system), an argument list too long, out of memory, or no process free.
+# Any other OSError is about git, as is one with no errno: git missing, not executable or not a
+# program this system can run, a link loop or a file where a directory should be on its path,
+# or a binary that is busy. On Windows a git.exe that is not a program is EINVAL (read here as
+# git's), and an argument list too long is WinError 206, which Python reports as ENOENT; the
+# arguments run_git passes are fixed, so that one does not arise.
+SYSTEM_ERRNOS = (errno.EMFILE, errno.ENFILE, errno.E2BIG, errno.ENOMEM, errno.EAGAIN)
 
 
 def stderr_tail(raw):
@@ -338,13 +344,14 @@ def stderr_tail(raw):
     err = (raw or b"").decode("utf-8", "replace").strip()
     if len(err) <= STDERR_TAIL:
         return err
-    return f"[first {len(err) - STDERR_TAIL} characters dropped] ...{err[-STDERR_TAIL:]}"
+    return f"[{len(err) - STDERR_TAIL} of {len(err)} characters dropped from the start] ...{err[-STDERR_TAIL:]}"
 
 
 def run_git(root, *args, env=None, note=""):
     """stdout of `git -C root *args`, or RuntimeError when git cannot start, fails (its stderr kept) or overruns.
 
-    `note` is appended to a failure message (repo_env()'s account of what it removed).
+    `note` (repo_env()'s account of what it removed) is appended to the message of a git that failed or
+    overran; one that could not be started gets none, since the environment did not stop it.
     """
     try:
         return run_bounded(["git", *GIT_CONFIG_ARGS, "-C", str(root), *args], env=env, timeout=GIT_TIMEOUT)
@@ -359,12 +366,11 @@ def run_git(root, *args, env=None, note=""):
         detail = f": {err}" if err else ""
         raise RuntimeError(f"git {args[0]} failed in {root}{detail}{note}; this lint needs a git checkout") from e
     except OSError as e:
-        if e.errno in GIT_MISSING_ERRNOS:
-            # git missing from PATH, not executable, or not a program this system can run
-            raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; "
-                               f"this lint needs git") from e
-        raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; the system could not "
-                           f"start a process, which is not a fault of git (the error says why)") from e
+        if e.errno in SYSTEM_ERRNOS:
+            raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; the system could "
+                               f"not start a process, which is not a fault of git (the error says why)") from e
+        # git missing from PATH, not executable, or not a program this system can run
+        raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; this lint needs git") from e
     except ValueError as e:  # an argument or environment value the OS cannot pass (a NUL, say)
         raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; an argument or "
                            f"environment value cannot be passed to a process") from e
@@ -659,8 +665,11 @@ def tag_mover_problems(name, doc):
 
 
 # A job that only names the call (in a comment or an echo) is refused like one that makes it.
-MENTION_COUNTS = ("A mention in a `run` counts as a call (a comment or an echo, say): if the job does not "
-                  "move a tag, reword the mention instead.")
+# tests/test_image_vuln_gate.py counts mentions in other places (jobs_of() keeps every line of a
+# job but one that is only a comment), so the remedy names both.
+MENTION_COUNTS = ("A mention in a `run` counts as a call (a comment or an echo, say), and "
+                  "tests/test_image_vuln_gate.py counts one anywhere in the job but a line that is only a "
+                  "comment (a step name, say): if the job does not move a tag, reword every mention instead.")
 # Where else a new published image must be listed. tests/test_image_vuln_gate.py
 # (publish_job_list_errors) and tests/test_image_publish.py check these lists against release.yml
 # (#9726), but the refusal names them so the author need not wait for those failures (in CI they run
@@ -1001,8 +1010,10 @@ class SelfTest(unittest.TestCase):
             "`image-publish.sh tag`; drop or rename the entry, or restore the call")
         cases["tag mover's refusal names the other image lists"] = (
             r + NEW_PUBLISH_JOB, "GATED_PUSH_JOBS. " + MENTION_COUNTS + " " + NEW_IMAGE_LISTS)
-        self.assertEqual(MENTION_COUNTS, "A mention in a `run` counts as a call (a comment or an echo, say): if the "
-                                         "job does not move a tag, reword the mention instead.")
+        self.assertEqual(MENTION_COUNTS, "A mention in a `run` counts as a call (a comment or an echo, say), and "
+                                         "tests/test_image_vuln_gate.py counts one anywhere in the job but a line "
+                                         "that is only a comment (a step name, say): if the job does not move a "
+                                         "tag, reword every mention instead.")
         cases["a mention of the tag mover in an echo counts"] = (
             r + NEW_PUBLISH_JOB.replace('run: exec scripts/ci/image-publish.sh tag "$RUNNER_TEMP/g" b 1 "$REF" "$TAG"',
                                         "run: echo 'image-publish.sh tag runs in release.yml'"),
@@ -1161,6 +1172,8 @@ class SelfTest(unittest.TestCase):
                 r.replace(TAG_STEP, TAG_STEP + '      - run: exec scripts/ci/image-publish.sh tagged "$RUNNER_TEMP/g" x\n'),
                 {}),
             "the agent-bundle job sets its tag by hand": (r, {}),
+            # Accepted here so its TAGS are still checked; tests/test_image_publish.py (TAG_LAST and its
+            # count) and tests/shell/test_release_guard.sh refuse this shape: the Tag line is unquoted.
             "Tag step with a quoted script path": (
                 r.replace("exec scripts/ci/image-publish.sh tag", 'exec "scripts/ci/image-publish.sh" tag'), {}),
             # GitHub reads YAML 1.2: `on` is the text "on", so it is a usable step id.
@@ -1354,6 +1367,19 @@ class SelfTest(unittest.TestCase):
     def assert_remedy(self, message):
         """The skip-worktree remedy: what it must say, and no command that discards the edits a bit can hide."""
         self.assertIn(SKIP_WORKTREE_REMEDY, message)
+        # Hard-coded in full, so any edit to SKIP_WORKTREE_REMEDY must be repeated here: the
+        # fragments below alone let a condition such as "If no worktree ... needs" be dropped.
+        self.assertEqual(SKIP_WORKTREE_REMEDY, (
+            "`git sparse-checkout disable` clears the bits, restores missing files and keeps local edits. It also "
+            "sets extensions.worktreeConfig in the repository's config and writes its sparse settings, switched "
+            "off, to the worktree's config.worktree. If no worktree of the repository needs a config.worktree of "
+            "its own, `git config --unset extensions.worktreeConfig` undoes that (unless it was set before: "
+            "`git config extensions.worktreeConfig`, run before the disable, shows whether it was). To "
+            "check, look for config.worktree files under `git rev-parse --git-common-dir` (the main worktree's at "
+            "its top, a linked worktree's under worktrees/<name>/): one holding anything but the switched-off "
+            "sparse settings is needed. In a submodule, the disable also moves core.worktree from the "
+            "repository's config into that config.worktree, so the file is then needed and "
+            "extensions.worktreeConfig must stay set"))
         for wording in ("`git sparse-checkout disable`", "keeps local edits",
                         "sets extensions.worktreeConfig in the repository's config",
                         "to the worktree's config.worktree", "`git config --unset extensions.worktreeConfig`",
@@ -1381,7 +1407,9 @@ class SelfTest(unittest.TestCase):
         # a second, and the retry costs time only when the first run was too slow. Whether it
         # had written is read from a marker file the child creates after flushing its stderr,
         # never from the stderr run_bounded returns, which is what is under test: once the
-        # marker exists, a lost stderr fails at once and is never retried.
+        # marker exists, a lost stderr fails at once and is never retried. The price is deliberate:
+        # a test process descheduled past both the timeout and the drain after the child wrote
+        # fails here rather than retrying, since a retry there would also hide a lost stderr.
         for timeout in (1, 5):
             with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
                 ready = os.path.join(tmp, "ready")
@@ -1401,7 +1429,8 @@ class SelfTest(unittest.TestCase):
                 wrote = os.path.exists(ready)
             if wrote:
                 break
-        self.assertTrue(wrote, "the child had not written its stderr by the timeout, so the case proved nothing")
+        self.assertTrue(wrote, "the child had not written its stderr by the timeout, so the case proved nothing "
+                               "(a loaded runner; re-run)")
         self.assertEqual(cm.exception.stderr, b"waiting")
         # A child that starts a process holding its pipes, then overruns, or exits at once (the
         # holder alone keeps the call waiting): the call still returns once the drain runs out
@@ -1449,7 +1478,7 @@ class SelfTest(unittest.TestCase):
                 if started:
                     break
             self.assertTrue(started, f"the grandchild was not started (child_exits={child_exits}), so the case "
-                                     f"proved nothing")
+                                     f"proved nothing (a loaded runner; re-run)")
         # A child that does not exit when killed (as a git in uninterruptible I/O would not):
         # the call still returns after the drain and the wait, leaving the child unreaped.
         started = []
@@ -1490,7 +1519,8 @@ class SelfTest(unittest.TestCase):
                     self.assertRaises(RuntimeError) as cm:
                 run_git(ROOT, "ls-files")
             msg = str(cm.exception)
-            self.assertIn(f"[first 503 characters dropped] ...{'x' * (STDERR_TAIL - 3)}END", msg)
+            self.assertIn(f"[503 of {STDERR_TAIL + 503} characters dropped from the start] "
+                          f"...{'x' * (STDERR_TAIL - 3)}END", msg)
             self.assertNotIn("x" * (STDERR_TAIL + 1), msg)
         self.assertEqual(stderr_tail(b"  short\n"), "short")
         self.assertEqual(stderr_tail(None), "")
@@ -1498,6 +1528,8 @@ class SelfTest(unittest.TestCase):
         with mock.patch(f"{__name__}.run_bounded", side_effect=failed):
             with self.assertRaisesRegex(RuntimeError, "git ls-files failed in .*: fatal: not a git repository; this") as cm:
                 run_git(ROOT, "ls-files")
+            self.assertEqual(str(cm.exception), f"git ls-files failed in {ROOT}: fatal: not a git repository; this "
+                                                f"lint needs a git checkout")
             self.assertNotIn("repository-local", str(cm.exception))
             with self.assertRaisesRegex(RuntimeError, r"not a git repository \(run without the caller's "
                                                       r"repository-local GIT_DIR\); this"):
@@ -1507,21 +1539,37 @@ class SelfTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, r"git could not be started for `git ls-files` in .*No such "
                                                       r"file.*; this lint needs git$"):
                 run_git(ROOT, "ls-files")
-        # git present but unusable is still git's fault; a system limit is not, and says so.
-        for code in (errno.EACCES, errno.EPERM, errno.ENOEXEC):
+        # git present but unusable, or a fault on its path, is still git's (on Windows a git.exe that
+        # is not a program is EINVAL; EBADARCH is macOS's); a system limit is not, and says so.
+        git_faults = [errno.EACCES, errno.EPERM, errno.ENOEXEC, errno.ELOOP, errno.ENOTDIR, errno.ENAMETOOLONG,
+                      errno.EINVAL] + [getattr(errno, n) for n in ("ETXTBSY", "EBADARCH") if hasattr(errno, n)]
+        for code in git_faults:
+            error = OSError(code, os.strerror(code))
             with self.subTest(errno=errno.errorcode[code]), \
-                    mock.patch(f"{__name__}.run_bounded", side_effect=OSError(code, os.strerror(code))), \
-                    self.assertRaisesRegex(RuntimeError, r"; this lint needs git$"):
-                run_git(ROOT, "ls-files")
-        for code in (errno.EMFILE, errno.E2BIG, errno.ENOMEM):
-            with self.subTest(errno=errno.errorcode[code]), \
-                    mock.patch(f"{__name__}.run_bounded", side_effect=OSError(code, os.strerror(code))), \
+                    mock.patch(f"{__name__}.run_bounded", side_effect=error), \
                     self.assertRaises(RuntimeError) as cm:
                 run_git(ROOT, "ls-files")
-            self.assertIn(os.strerror(code), str(cm.exception))
-            self.assertTrue(str(cm.exception).endswith("; the system could not start a process, which is not a "
-                                                       "fault of git (the error says why)"), str(cm.exception))
-            self.assertNotIn("this lint needs git", str(cm.exception))
+            self.assertEqual(str(cm.exception), f"git could not be started for `git ls-files` in {ROOT}: {error}; "
+                                                f"this lint needs git")
+        with mock.patch(f"{__name__}.run_bounded", side_effect=OSError("no errno")), \
+                self.assertRaisesRegex(RuntimeError, r": no errno; this lint needs git$"):
+            run_git(ROOT, "ls-files")
+        if os.name != "nt":  # a real start failure: the only PATH entry is a file, so exec fails with ENOTDIR
+            with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
+                path_file = os.path.join(tmp, "file")
+                Path(path_file).touch()
+                with self.assertRaisesRegex(RuntimeError, r"Not a directory.*; this lint needs git$"):
+                    run_git(ROOT, "ls-files", env={"PATH": path_file})
+        self.assertEqual(set(SYSTEM_ERRNOS), {errno.EMFILE, errno.ENFILE, errno.E2BIG, errno.ENOMEM, errno.EAGAIN})
+        for code in SYSTEM_ERRNOS:
+            error = OSError(code, os.strerror(code))
+            with self.subTest(errno=errno.errorcode[code]), \
+                    mock.patch(f"{__name__}.run_bounded", side_effect=error), \
+                    self.assertRaises(RuntimeError) as cm:
+                run_git(ROOT, "ls-files")
+            self.assertEqual(str(cm.exception), f"git could not be started for `git ls-files` in {ROOT}: {error}; "
+                                                f"the system could not start a process, which is not a fault of "
+                                                f"git (the error says why)")
         # A value the OS cannot pass to a process is named as that, not as a missing git: a NUL
         # in an argument (real, not mocked), and a value that cannot be encoded.
         with self.assertRaisesRegex(RuntimeError, r"git could not be started for `git ls-files` in .*; an argument "
