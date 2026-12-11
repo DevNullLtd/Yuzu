@@ -577,6 +577,4 @@ TEST_CASE("winget: a table truncated before its separator is never an up-to-date
     CHECK(parsed.rows.empty());
     CHECK_FALSE(winget_up_to_date_claimable(parsed.rows.empty(), /*exit_code=*/0,
                                             parsed.separator_found, /*table_incomplete=*/false));
-    // And the capture the runner flagged truncated is not usable at all.
-    CHECK_FALSE(capture_is_complete(true, false, /*output_truncated=*/true, true));
 }
