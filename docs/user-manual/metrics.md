@@ -236,7 +236,11 @@ peer node) or because it is a histogram; every other family exists from start.
 | `yuzu_gw_upstream_rpc_duration_ms` | histogram | `rpc_name` | Gateway-to-server call latency in ms (first event) |
 | `yuzu_gw_upstream_rpc_errors_total` | counter | `rpc_name`, `code` | Gateway-to-server call errors |
 | `yuzu_gw_upstream_tls_handshake_failures_total` | counter | `rpc_name`, `kind` | TLS handshake failures to the server, `kind` the TLS alert (first event) |
-| `yuzu_gw_upstream_circuit_transitions_total` | counter | `state` | Circuit breaker transitions (`closed`, `open`, `half_open`) |
+| `yuzu_gw_upstream_circuit_transitions_total` | counter | `endpoint`, `state` | Circuit breaker transitions (`closed`, `open`, `half_open`) of one upstream endpoint's breaker; `endpoint` is `host:port` as configured. Pre-seeded for every endpoint and state |
+| `yuzu_gw_upstream_endpoint_failures_total` | counter | `endpoint` | Failures charged to one upstream endpoint's circuit breaker |
+| `yuzu_gw_upstream_endpoint_state` | gauge | `endpoint` | One upstream endpoint's breaker now: 0 closed, 1 open, 2 half_open. Set on every transition, created at 0 at start |
+| `yuzu_gw_upstream_endpoint_connection_up` | gauge | `endpoint` | 1 while a connection of the endpoint is up, else 0. Created at 0 at start, then sampled every `telemetry_gauge_interval_ms` (10 s by default); 0 for every endpoint while the upstream process is not running. A dead endpoint beside a healthy one has state 0 here: only this gauge shows it |
+| `yuzu_gw_upstream_usable_endpoints` | gauge | | Endpoints `/readyz` counts as usable now (breaker not open, a half-open one included, and, with several, a connection up). Created at 0 at start, sampled every `telemetry_gauge_interval_ms`; 0 while the upstream process is not running. Not the alert signal: `YuzuGatewayNoUsableUpstream` reads the state and connection gauges (closed AND connected) |
 | `yuzu_gw_upstream_backpressure_seconds_total` | counter | | Seconds the path to the server was backed up |
 | `yuzu_gw_upstream_lane_saturated_seconds_total` | counter | `lane` | The same, per lane (`permits`, `notify`, `guardian`) |
 | `yuzu_gw_upstream_backpressure_duty_cycle` | gauge | | Share of the last 60 s the path to the server was backed up |
