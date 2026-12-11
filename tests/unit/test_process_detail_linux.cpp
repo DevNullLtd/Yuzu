@@ -439,9 +439,29 @@ TEST_CASE("assemble: a leader exiting in either stat read has no memory or handl
     }
 }
 
+TEST_CASE("assemble: a zero count beside several threads in either stat read has no source",
+          "[process_detail][agent]") {
+    const std::string one = replaced(kStat, " 3 0 987654 ", " 1 0 987654 ");
+    const std::vector<std::pair<std::string, std::string>> samples{
+        {kStat, replaced(one, ") S ", ") Z ")}, // exited, the other threads gone too
+        {kStat, one},                           // execve from a thread other than the leader
+        {one, kStat},
+    };
+    for (const auto& [first, closing] : samples) {
+        FakeProc fake;
+        fake.reads["stat"] = {ok(first), ok(closing)};
+        fake.fds = {.count = 0};
+        const auto a = assemble(fake);
+        REQUIRE(a.outcome == RowOutcome::row);
+        CHECK(cause(a.row.handles) == FieldCause::unsupported);
+        CHECK(got(a.row.resident_bytes) == 2048u * 4096u);
+    }
+}
+
 TEST_CASE("assemble: the descriptor count, or the cause of not counting",
           "[process_detail][agent]") {
     FakeProc fake;
+    fake.reads["stat"] = {ok(replaced(kStat, " 3 0 987654 ", " 1 0 987654 "))};
     fake.fds = {.count = 0};
     CHECK(got(assemble(fake).row.handles) == 0u);
 
