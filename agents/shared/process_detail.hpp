@@ -13,7 +13,8 @@
  * (read_bytes and write_bytes: block I/O), and the number of names in fd/ (handles). Elevation is the
  * uid pair. arch, integrity_rid and elevated are `unsupported`. When either stat read shows the
  * first thread exiting or exited (state Z or the exiting flag) while others run, resident and
- * private bytes and handles are `unsupported`. So are the io fields of a live process that has no
+ * private bytes and handles are `unsupported`. A zero handle count is `unsupported` unless the first
+ * stat read shows no resident memory. So are the io fields of a live process that has no
  * io file (a kernel without task I/O accounting).
  *
  * macOS sources: proc_pid_rusage (start stamp, private bytes = physical footprint, io = disk I/O)
@@ -483,10 +484,10 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
         row.private_bytes = std::unexpected(FieldCause::unsupported);
         row.handles = std::unexpected(FieldCause::unsupported);
     }
-    // A leader that goes during the count (exit, or execve from another thread) answers 0 too,
-    // while the closing read can show one thread: a 0 beside several threads has no source.
-    if (row.handles && *row.handles == 0 &&
-        (parsed->num_threads > 1u || closing->num_threads > 1u))
+    // A leader that goes during the count (exit, or execve from another thread) answers 0 too, and
+    // the thread counts need not show it: only a process with no resident memory at the first read
+    // (a zombie, a kernel thread) gives a 0 that is a value.
+    if (row.handles && *row.handles == 0 && parsed->rss_pages != 0)
         row.handles = std::unexpected(FieldCause::unsupported);
     // The process was there before and after the io read, so a missing io file is not an exit: this
     // kernel has no task I/O accounting.
