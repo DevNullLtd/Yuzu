@@ -433,8 +433,8 @@ TEST_CASE("device_ci v2: an absent disk_actions plugin degrades only its three s
     CHECK(p.scalar == base.scalar);
 }
 
-TEST_CASE("device_ci v2: the san_inventory sections report an absent plugin, a planned reply and "
-          "an absent action",
+TEST_CASE("device_ci v2: the san_inventory sections report an absent plugin and a planned reply "
+          "and an absent action",
           "[sync][device_ci][v2]") {
     auto in = all_ok_inputs();
     Rec want;
@@ -1118,8 +1118,8 @@ TEST_CASE("device_ci collect(): a null disk_actions descriptor reports plugin_no
         CHECK(!dispatched(a));
 }
 
-TEST_CASE("device_ci collect(): the san_inventory sections run after disk_actions, and a planned "
-          "answer or a null descriptor never skips the cycle",
+TEST_CASE("device_ci collect(): the san_inventory sections run after disk_actions and neither a "
+          "planned answer nor a null descriptor skips the cycle",
           "[sync][device_ci][v2][collect]") {
     reset_ci_fakes();
     const auto base = collect_ci();

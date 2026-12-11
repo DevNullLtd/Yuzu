@@ -5243,7 +5243,7 @@ TEST_CASE("migration v7 creates the removal tombstone table and retention_meta, 
 
 // Kills: a v8 whose text drifts (its hash is recorded in every database that ran it), or a v8 that
 // is not re-runnable over a database that already has the two tables.
-TEST_CASE("migration v8 creates the fc_hba and iscsi child tables, text pinned by SHA-256",
+TEST_CASE("migration v8 creates the fc_hba and iscsi child tables with text pinned by SHA-256",
           "[device_ci][v2][migration]") {
     const auto& all = yuzu::server::device_inventory_migrations();
     REQUIRE(all.size() >= 8);
