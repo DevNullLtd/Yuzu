@@ -39,6 +39,16 @@ namespace yuzu::hardware::linuxutil {
 // back to /proc/meminfo) and when it parses to zero installed-module rows;
 // callers distinguish those the same way the original code did (an empty
 // result triggers the /proc/meminfo fallback).
+// The text after the first ':' of a "Label: value" line, leading blanks dropped; empty when
+// nothing follows the colon (a bare "Locator:" line must read as no value, never throw: #7958).
+inline std::string value_after_colon(const std::string& line) {
+    const auto colon = line.find(':');
+    if (colon == std::string::npos)
+        return {};
+    const auto start = line.find_first_not_of(" \t", colon + 1);
+    return start == std::string::npos ? std::string{} : line.substr(start);
+}
+
 inline std::vector<std::string> parse_dmidecode_memory(const std::string& dmi) {
     std::vector<std::string> rows;
     if (dmi.empty() || dmi.find("Size:") == std::string::npos)
@@ -101,13 +111,13 @@ inline std::vector<std::string> parse_dmidecode_memory(const std::string& dmi) {
             in_device = true;
         } else if (in_device) {
             if (line.starts_with("Locator:")) {
-                slot = line.substr(line.find(':') + 2);
+                slot = value_after_colon(line);
             } else if (line.starts_with("Size:")) {
-                size = line.substr(line.find(':') + 2);
+                size = value_after_colon(line);
             } else if (line.starts_with("Type:") && !line.starts_with("Type Detail")) {
-                type = line.substr(line.find(':') + 2);
+                type = value_after_colon(line);
             } else if (line.starts_with("Speed:")) {
-                speed = line.substr(line.find(':') + 2);
+                speed = value_after_colon(line);
             }
         }
     }

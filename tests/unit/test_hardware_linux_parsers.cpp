@@ -122,6 +122,28 @@ Memory Device
           std::to_string(16384LL * 1024 * 1024));
 }
 
+TEST_CASE("parse_dmidecode_memory: a label with nothing after the colon never throws (#7958)",
+          "[hardware][linux][memory]") {
+    // Each of the four read labels bare, in turn, beside one complete device.
+    for (const char* bare : {"Locator:", "Size:", "Type:", "Speed:"}) {
+        INFO("bare label: " << bare);
+        std::string dmi = "Handle 0x0024, DMI type 17, 40 bytes\nMemory Device\n";
+        dmi += std::string{"\t"} + bare + "\n";
+        dmi += "\tLocator: A0\n\tSize: 4096 MB\n\tType: DDR4\n\tSpeed: 2400 MT/s\n";
+        std::vector<std::string> rows;
+        REQUIRE_NOTHROW(rows = parse_dmidecode_memory(dmi));
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0] == "dimm|A0|4096|DDR4|2400|-|-|-");
+    }
+    // A bare label that comes last wins: a bare Size gives no module, a bare Locator an empty slot.
+    REQUIRE_NOTHROW(parse_dmidecode_memory("Memory Device\n\tSize: 4096 MB\n\tSize:\n"));
+    CHECK(parse_dmidecode_memory("Memory Device\n\tSize: 4096 MB\n\tSize:\n").empty());
+    // Output cut mid-label and mid-value.
+    for (const char* cut : {"Memory Device\n\tSize: 4096 MB\n\tLoca", "Memory Device\n\tSize: 4096 MB\n\tLocator",
+                            "Memory Device\n\tSize: 4096", "Memory Device\n\tSize:", "Memory Device\n\tSize"})
+        CHECK_NOTHROW(parse_dmidecode_memory(cut));
+}
+
 TEST_CASE("parse_dmidecode_memory: empty slot ('No Module Installed') is skipped",
           "[hardware][linux][memory]") {
     static constexpr const char* kDmi = R"(Handle 0x0024, DMI type 17, 40 bytes
