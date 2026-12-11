@@ -4723,6 +4723,16 @@ test('disk_actions definition columns',
   timeout: 30,
 )
 
+# san_inventory's definition-column contract (content/definitions/san_inventory.yaml): the two
+# on-demand definitions (no gather block, row_kind first, the action row in wire order; the test
+# holds the expected literals; it does not read the C++).
+test('san_inventory definition columns',
+  _python3_test,
+  args: [files('test_san_inventory_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # filesystem.exists must refuse a network/device path up front and never fall back to the raw
 # caller path (WP10 review finding; the refusal is Windows-only code, so this pins the shape on
 # every host). Also runs in .github/workflows/docs-lint.yml.
