@@ -1,7 +1,8 @@
 ## Software Actions Definitions
 ## Provides read-only queries for upgradable packages and installed
 ## software counts across all platforms (winget, apt, yum, softwareupdate,
-## dpkg, rpm, pkgutil).
+## dpkg, rpm, pkgutil). On Windows list_upgradable runs winget in each
+## signed-in user's session through the agent's user-session bridge.
 
 ---
 apiVersion: yuzu.io/v1alpha1
@@ -9,12 +10,17 @@ kind: InstructionDefinition
 metadata:
   id: device.software_actions.list_upgradable
   displayName: List Upgradable Packages
-  version: 1.0.0
+  version: 1.1.0
   description: >
     Lists packages and applications that have updates available. On
-    Windows uses winget, on Linux tries apt then yum, on macOS uses
-    softwareupdate. Reports the package name, current version, and
-    available version for each upgradable package.
+    Windows it runs winget in each signed-in user's session through the
+    agent's user-session bridge, so the answer is per user: a user row and
+    a session row name the account, and the upgradable rows after them are
+    that account's winget view (it needs the installer-registered task and
+    helper, and answers status|not_reachable when nobody is signed in or
+    either is absent). On Linux it tries apt then yum, on macOS it uses
+    softwareupdate, both in the agent. Reports the package name, current
+    version, and available version for each upgradable package.
   tags: [software, updates, patching, compliance, inventory]
 
 spec:
@@ -28,10 +34,36 @@ spec:
 
   parameters:
     type: object
-    properties: {}
+    properties:
+      session_user:
+        type: string
+        description: >
+          Windows only: reach only the signed-in account with this name, as the device names it
+          (usually DOMAIN\name), compared without regard to ASCII case. Omit to reach every
+          active session. An account that is not signed in is answered status|not_reachable.
+          Ignored on Linux and macOS.
+        maxLength: 256
 
   result:
     columns:
+      - name: user
+        type: string
+        description: >-
+          Windows: the account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (usually DOMAIN\name).
+        example: "CORP\\alice"
+        platforms: [windows]
+      - name: session
+        type: int64
+        description: >-
+          Windows: the id of the session named by the user row before it. Values: integer.
+        example: "2"
+        platforms: [windows]
+      - name: status
+        type: string
+        description: >-
+          Windows: set instead of upgradable rows when a session's list could not be read: not_reachable (nobody signed in, or the installer task or helper is absent), busy (four calls already run on that helper, try again later), or timeout (the call was sent and its time ran out). Values: not_reachable, busy, timeout.
+        example: "not_reachable"
+        platforms: [windows]
       - name: package_name
         type: string
         description: >-

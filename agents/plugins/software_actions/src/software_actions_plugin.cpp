@@ -526,10 +526,10 @@ int do_installed_count(yuzu::CommandContext& ctx) {
 // Wave 4 PR4.3b: migrated off popen/_popen on every OS.
 // list_upgradable: Linux (apt/yum via bounded argv runner) and macOS
 // (softwareupdate via bounded argv runner) are SUPPORTED/rung 2. Windows
-// (winget via bounded argv runner) is CONSTRAINED/rung 2 — the winget App
-// Execution Alias is a per-user-session mechanism that can be unavailable to
-// the agent's service context, in which case an honest empty/unavailable
-// result is reported rather than a failure.
+// (winget via bounded argv runner) is SUPPORTED/rung 2 and runs in each
+// signed-in user's session (kSessionActions): winget is that user's App
+// Execution Alias, so the answer is per user, and a device with nobody signed
+// in answers not_reachable.
 // installed_count: Linux (dpkg-query/rpm via bounded argv runner) and macOS
 // (pkgutil --pkgs via bounded argv runner) are SUPPORTED/rung 2. Windows is
 // SUPPORTED/rung 1 — a native Reg*W subkey count of the Uninstall key,
@@ -553,11 +553,10 @@ const YuzuActionDescriptor kActionDescriptors[] = {
      /* macos   = */
      {YUZU_SUPPORT_SUPPORTED, 2, "softwareupdate -l via bounded argv runner", nullptr},
      /* windows = */
-     {YUZU_SUPPORT_CONSTRAINED, 2, "winget via bounded argv runner",
-      "winget is a PER-USER App Execution Alias under %LOCALAPPDATA%; under the shipped "
-      "LocalSystem service account that path does not exist, so this leg resolves only when the "
-      "agent runs in a user-session context. An unresolvable winget reports UNAVAILABLE, never a "
-      "clean empty result"}},
+     {YUZU_SUPPORT_SUPPORTED, 2, "user_session_bridge+winget via bounded argv runner",
+      "runs in each signed-in user's session; not_reachable when nobody is signed in; rows are "
+      "that user's winget view. An unresolvable winget reports UNAVAILABLE, never a clean empty "
+      "result"}},
     {"installed_count",
      /* linux   = */
      {YUZU_SUPPORT_SUPPORTED, 2, "dpkg-query/rpm via bounded argv runner", nullptr},
