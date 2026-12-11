@@ -421,7 +421,7 @@ void seed_agent(const std::string& agent_id, yuzu::server::InventoryStore& inv,
     REQUIRE(perf.apply_daily(agent_id, pr));
 
     // Device-CI (1:1 per agent) — a v2 record carrying one row of EVERY list kind plus the
-    // three status-only sections, so the cascade is proven to reach all eight child tables
+    // three status-only sections, so the cascade is proven to reach every child table
     // through the device_ci FK (ON DELETE CASCADE), not just the parent row.
     DeviceCiRecord ci;
     ci.hostname = "host-" + agent_id;
