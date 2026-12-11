@@ -715,6 +715,8 @@ constexpr const char* kJobsPath = "/api/v1/file-search/jobs";
 struct Api {
     Stack& fx;
     yuzu::server::auth::Session session;
+    /// What the Forensics resolver answers for every request: a global grant unless a case says so.
+    ForensicsVisibility forensics{std::in_place, std::nullopt};
     std::vector<std::pair<std::string, std::string>> route_audit; ///< the route's own rows: action, result
     TestRouteSink sink;
 
@@ -747,6 +749,7 @@ struct Api {
             [this](const httplib::Request&) -> std::optional<yuzu::server::auth::Session> {
             return session;
         };
+        deps.forensics_visibility_fn = [this](const httplib::Request&) { return forensics; };
         deps.metrics = &fx.metrics;
         deps.ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
         routes::register_file_search_job_routes(sink, std::move(deps));
@@ -770,6 +773,9 @@ struct Api {
     }
     std::unique_ptr<httplib::Response> status(const std::string& id) {
         return sink.Get(std::string(kJobsPath) + "/" + id);
+    }
+    std::unique_ptr<httplib::Response> results(const std::string& id, const std::string& query = {}) {
+        return sink.Get(std::string(kJobsPath) + "/" + id + "/results" + query);
     }
     std::unique_ptr<httplib::Response> cancel(const std::string& id) {
         return sink.Post(std::string(kJobsPath) + "/" + id + "/cancel", "{}");
@@ -1126,8 +1132,188 @@ TEST_CASE("route 10: an engine session is refused on all three routes and no app
     CHECK(create->status == 403);
     CHECK(api.status("any-job")->status == 403);
     CHECK(api.cancel("any-job")->status == 403);
+    CHECK(api.results("any-job")->status == 403);
     const auto pending = fx.approvals->pending_count_checked();
     REQUIRE(pending.has_value());
     CHECK(*pending == 0); // the approval store holds no new row
     CHECK(active_jobs(fx) == 0);
+}
+
+// ── GET .../results over the production ports and the real stack ────────────
+
+namespace {
+
+/// A job of `ids`, created by alice (an administrator at the time) and settled: every device
+/// answered `ok_answer()`, so each holds one stored match row.
+std::string finished_job(Stack& fx, FileSearchJobRunner& runner,
+                         const std::vector<std::string>& ids = kOneAgent) {
+    const auto made = runner.create(spec(), ids, false, "alice");
+    REQUIRE(made.has_value());
+    runner.tick();
+    for (const auto& queued : fx.sent())
+        fx.ingest(queued.cmd.command_id(), ok_answer());
+    fx.now += 1000;
+    runner.tick();
+    REQUIRE(fx.job(*made).status == "complete");
+    return *made;
+}
+
+std::size_t read_rows(const Stack& fx) {
+    return static_cast<std::size_t>(std::ranges::count_if(
+        fx.audit_rows, [](const AuditEvent& e) { return e.action == "response.forensics.read"; }));
+}
+
+} // namespace
+
+TEST_CASE("results route 1: a reader with the global grant is served the stored row and the device's "
+          "verdict, with one read row",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Api api(fx, runner);
+    const std::string job = finished_job(fx, runner);
+    fx.audit_rows.clear();
+
+    const auto res = api.results(job);
+    REQUIRE(res->status == 200);
+    const json data = data_of(*res);
+    CHECK(data.at("job_id") == job);
+    CHECK(data.at("next_cursor").is_null());
+    REQUIRE(data.at("devices").size() == 1);
+    const json& device = data.at("devices").at(0);
+    CHECK(device.at("agent_id") == kAgent);
+    CHECK(device.at("state") == "done");
+    CHECK(device.at("matches") == 1);
+    REQUIRE(device.at("rows").size() == 1);
+    CHECK(device.at("rows").at(0).get<std::string>().find("/srv/a.log") != std::string::npos);
+
+    REQUIRE(fx.audit_rows.size() == 1);
+    CHECK(fx.audit_rows.front().action == "response.forensics.read");
+    CHECK(fx.audit_rows.front().result == "success");
+    CHECK(fx.audit_rows.front().target_id == job);
+    CHECK(fx.audit_rows.front().detail == "forensics_rows=1 plugins=file_search surface=rest devices=1");
+    CHECK(api.route_audit.empty()); // the route writes none of its own
+    CHECK(fx.metrics.counter("yuzu_file_search_job_results_total", {{"result", "served"}}).value() == 1.0);
+}
+
+TEST_CASE("results route 2: a denied reader and an unknown resolver are two distinct refusals that carry "
+          "no row text, and neither is an empty page",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Api api(fx, runner);
+    const std::string job = finished_job(fx, runner);
+    const auto served = api.results(job);
+    REQUIRE(served->status == 200);
+
+    fx.audit_rows.clear();
+    api.forensics = ForensicsVisibility{std::in_place, authz::deny_all()};
+    const auto denied = api.results(job);
+    CHECK(denied->status == 403);
+    CHECK(reason_of(*denied) == "forensics_read_required");
+    CHECK(denied->body.find("a.log") == std::string::npos);
+    CHECK(denied->body.find(kAgent) == std::string::npos);
+    REQUIRE(fx.audit_rows.size() == 1);
+    CHECK(fx.audit_rows.front().action == "file_search_job.results");
+    CHECK(fx.audit_rows.front().result == "denied");
+    CHECK(read_rows(fx) == 0);
+
+    fx.audit_rows.clear();
+    api.forensics = ForensicsVisibility{std::unexpected(yuzu::server::ForensicsUnknown::RbacUnavailable)};
+    const auto unknown = api.results(job);
+    CHECK(unknown->status == 503);
+    CHECK(reason_of(*unknown) == "unavailable");
+    CHECK(unknown->body.find("a.log") == std::string::npos);
+    CHECK(unknown->body.find(kAgent) == std::string::npos);
+    CHECK(unknown->get_header_value("Retry-After") == "5");
+    REQUIRE(fx.audit_rows.size() == 1);
+    CHECK(fx.audit_rows.front().result == "failure");
+    CHECK(read_rows(fx) == 0);
+
+    CHECK(denied->status != unknown->status);
+    CHECK(reason_of(*denied) != reason_of(*unknown));
+}
+
+TEST_CASE("results route 3: another creator's job and an unknown id are one 404 for a non-administrator, "
+          "each evidenced; an administrator's unknown id is the same body with no row",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    const std::string job = finished_job(fx, runner); // alice's, made as an administrator
+    fx.role = yuzu::server::auth::Role::user;
+    Api mallory(fx, runner, "mallory");
+    fx.audit_rows.clear();
+
+    const auto foreign = mallory.results(job);
+    CHECK(foreign->status == 404);
+    REQUIRE(fx.audit_rows.size() == 1);
+    CHECK(fx.audit_rows.front().action == "file_search_job.results");
+    CHECK(fx.audit_rows.front().result == "denied");
+    CHECK(fx.audit_rows.front().detail == "reason=not_administrator");
+
+    fx.audit_rows.clear();
+    const auto unknown = mallory.results("no-such-job");
+    CHECK(unknown->status == 404);
+    REQUIRE(fx.audit_rows.size() == 1);
+    CHECK(fx.audit_rows.front().result == "denied");
+    CHECK(fx.audit_rows.front().detail == "reason=not_administrator");
+    CHECK(without_correlation_id(*foreign) == without_correlation_id(*unknown));
+    CHECK(foreign->body.find("a.log") == std::string::npos);
+
+    fx.role = yuzu::server::auth::Role::admin;
+    Api admin(fx, runner, "bob");
+    fx.audit_rows.clear();
+    const auto absent = admin.results("no-such-job");
+    CHECK(absent->status == 404);
+    CHECK(without_correlation_id(*absent) == without_correlation_id(*foreign));
+    CHECK(fx.audit_rows.empty());
+    // An administrator reads another creator's job, and that read is evidenced as bob's.
+    const auto theirs = admin.results(job);
+    CHECK(theirs->status == 200);
+    REQUIRE(read_rows(fx) == 1);
+    CHECK(fx.audit_rows.front().principal == "bob");
+}
+
+TEST_CASE("results route 4: two pages of a real job hold every stored row once, in agent id order",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Api api(fx, runner);
+    // Three devices with 2, 0 and 1 stored rows, answered straight into the store.
+    const std::vector<std::string> ids{"agent-0", "agent-1", "agent-2"};
+    const auto made = runner.create(spec(), ids, false, "alice");
+    REQUIRE(made.has_value());
+    const FileSearchJobStore::Fence fence{yuzu::server::kServerBackgroundLeaderLock, fx.epoch};
+    const std::vector<std::vector<std::string>> stored{
+        {"match|/srv/a.log|file", "match|/srv/b.log|file"}, {}, {"match|/srv/c.log|file"}};
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto claimed = fx.jobs->claim_for_dispatch(*made, ids[i], 0, "x-" + ids[i], 1500, fence);
+        REQUIRE((claimed.has_value() && claimed->has_value()));
+        REQUIRE(fx.jobs
+                    ->record_answer(*made, ids[i], "x-" + ids[i], {"done", "", 0, 0, "complete", "", 0},
+                                    stored[i], 1600)
+                    .applied);
+    }
+
+    std::vector<std::string> served_rows;
+    std::vector<std::string> served_devices;
+    std::string query = "?limit=2";
+    for (int page = 0; page < 5; ++page) {
+        const auto res = api.results(*made, query);
+        REQUIRE(res->status == 200);
+        const json data = data_of(*res);
+        for (const auto& device : data.at("devices")) {
+            served_devices.push_back(device.at("agent_id"));
+            for (const auto& row : device.at("rows"))
+                served_rows.push_back(row);
+        }
+        if (data.at("next_cursor").is_null())
+            break;
+        query = "?limit=2&cursor=" + data.at("next_cursor").get<std::string>();
+    }
+    CHECK(served_rows == std::vector<std::string>{"match|/srv/a.log|file", "match|/srv/b.log|file",
+                                                  "match|/srv/c.log|file"});
+    CHECK(std::ranges::is_sorted(served_devices));
+    CHECK(std::set<std::string>(served_devices.begin(), served_devices.end()) ==
+          std::set<std::string>(ids.begin(), ids.end()));
 }

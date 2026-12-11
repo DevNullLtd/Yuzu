@@ -193,6 +193,13 @@ REQUIRED: list[tuple[str, str, str]] = [
      r"(?P<k>dashboard_routes_->set_persist_audit_fn\(audit_fn\);).*?dashboard_routes_->register_routes\(",
      "the dashboard results fragment's response.forensics.read row must be persisted through a real "
      "audit sink (an unwired sink reads as audit-off, not as a failure)"),
+    # NOTE (file-search-job-results-fn): anchors on the field ORDER at the tail of the file search job
+    # routes' Deps initializer (`.metrics`, then the visibility fn, then `.ports`), like the hardware rows
+    # above: update the pattern with a reordering, never "fix" the server to satisfy it.
+    ("file-search-job-results-fn",
+     r"file_search_job_routes::Deps\{.{0,2500}?\.metrics=&metrics_,(?P<k>\." + _VF + r"=" + _VF + r"),\.ports=",
+     "the file search job results route must receive the visibility resolver (an unwired one answers 503, "
+     "never a read)"),
     ("workflow-set",
      r"(?P<k>wf_deps\.forensics_plugins=" + _FP + r";).*?workflow_routes_->register_routes\(",
      "the workflow routes (executions drawer, bundle paths) must receive the plugin set"),
@@ -608,7 +615,7 @@ PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
          r"int sent=0;yuzu::server::DispatchRecordLatch record_latch\{\"operator Guardian push\"\};"
          r"for\(const auto&aid:targets\)\{.{0,1500}?build_classified_command\("
          r"yuzu::server::DispatchCaller\{\.system=true\},\"__guard__\",\"push_rules\",push_command_id,"
-         r"\{\},push\.SerializeAsString\(\),0,0,\{\},\{\},&record_latch\);", 1,
+         r"\{\},\*push_payload,0,0,\{\},\{\},&record_latch\);", 1,
          "the operator Guardian push declares its latch immediately before the per-target loop, "
          "inside the scope of that one push, and hands it to every per-target dispatch"),
         ("prov-no-old-record-api",

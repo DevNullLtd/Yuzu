@@ -59,6 +59,8 @@ struct VerifyHarness {
     /// nullopt ⇒ perm_fn always allows and cohort_fn returns a populated
     /// (non-degraded) read; a test flips this to exercise the degrade path.
     bool cohort_degraded{false};
+    /// When true the group-list read fails (nullopt), as a degraded store would.
+    bool groups_degraded{false};
     /// The `window` the compare asked the cohort store for (-1 = never called).
     int last_window{-1};
 
@@ -75,8 +77,11 @@ struct VerifyHarness {
             perm_calls.push_back({securable_type, op});
             return true;
         };
-        auto groups_fn = []() -> std::vector<std::pair<std::string, std::string>> {
-            return {{"grp_1", "All Devices"}};
+        auto groups_fn =
+            [this]() -> std::optional<std::vector<std::pair<std::string, std::string>>> {
+            if (groups_degraded)
+                return std::nullopt;
+            return std::vector<std::pair<std::string, std::string>>{{"grp_1", "All Devices"}};
         };
         AppPerfCohortFn cohort_fn = [this](std::string_view, std::string_view, std::string_view,
                                            std::string_view,
@@ -123,6 +128,23 @@ TEST_CASE("/fragments/auto/verify: config form gates Infrastructure:Read",
     REQUIRE(h.perm_calls.size() == 1);
     CHECK(h.perm_calls[0].securable_type == "Infrastructure");
     CHECK(h.perm_calls[0].op == "Read");
+}
+
+TEST_CASE("/fragments/auto/verify: a group list that cannot be read says so, not an empty dropdown",
+          "[verify_routes][degrade]") {
+    VerifyHarness ok;
+    auto healthy = ok.sink.Get("/fragments/auto/verify");
+    REQUIRE(healthy);
+    CHECK(healthy->body.find("All Devices") != std::string::npos);
+    CHECK(healthy->body.find("could not be read") == std::string::npos);
+
+    VerifyHarness h;
+    h.groups_degraded = true;
+    auto res = h.sink.Get("/fragments/auto/verify");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find("groups could not be read just now") != std::string::npos);
+    CHECK(res->body.find("All Devices") == std::string::npos);
 }
 
 TEST_CASE("/fragments/auto/verify/run: gates GuaranteedState:Read", "[verify_routes][security]") {

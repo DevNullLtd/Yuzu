@@ -1950,7 +1950,8 @@ bool AuthRoutes::audit_log(const httplib::Request& req, const std::string& actio
         // exactly as `try_persist_audit` does; the raw value stays in the audit row.
         spdlog::warn("audit_log: AuditStore::log failed for action='{}' target_type='{}' "
                      "target_id='{}'",
-                     audit_token(action), audit_token(target_type), audit_token(target_id));
+                     audit_token(action), audit_token(target_type),
+                     audit_token(std::string_view(target_id).substr(0, 256)));
     }
     return ok;
 }

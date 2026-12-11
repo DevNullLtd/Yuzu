@@ -1065,6 +1065,52 @@ TEST_CASE("group-from-results: the Search term alone defines the group (ground-t
     }
 }
 
+TEST_CASE("scope-list: a degraded group read says so instead of dropping the Groups section or "
+          "showing 0 agents",
+          "[pg][server][dashboard][degrade]") {
+    GroupFromResultsHarness h;
+    ManagementGroup g;
+    g.name = "scope-degrade";
+    g.membership_type = "static";
+    const auto created = h.mg.create_group(g);
+    REQUIRE(created.has_value());
+    REQUIRE(h.mg.add_member(*created, "agent-scope-1").has_value());
+
+    auto drop = [&](const char* table) {
+        PgConn conn{PQconnectdb(h.mg_bundle.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult d{PQexec(conn.get(), (std::string("DROP TABLE ") + table + " CASCADE").c_str())};
+        REQUIRE(d.ok());
+    };
+
+    {
+        auto res = h.sink.Get("/fragments/scope-list");
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 200);
+        CHECK(contains(res->body, "scope-degrade"));
+        CHECK(contains(res->body, "1 agent &middot; static"));
+        CHECK_FALSE(contains(res->body, "could not be read"));
+    }
+    // The member counts cannot be read: no "0 agents" for a group that has one.
+    drop("management_group_store.management_group_members");
+    {
+        auto res = h.sink.Get("/fragments/scope-list");
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 200);
+        CHECK(contains(res->body, "Groups could not be read just now"));
+        CHECK_FALSE(contains(res->body, "0 agents &middot; static")); // the group row
+        CHECK(contains(res->body, "All Agents"));
+    }
+    // The group list cannot be read either: still the notice, not a missing section.
+    drop("management_group_store.management_groups");
+    {
+        auto res = h.sink.Get("/fragments/scope-list");
+        REQUIRE(res != nullptr);
+        CHECK(contains(res->body, "Groups could not be read just now"));
+        CHECK(contains(res->body, "All Agents"));
+    }
+}
+
 TEST_CASE("create-group-form: previews the Search-term count and carries q as a hidden field",
           "[pg][server][dashboard][group_from_results][search]") {
     GroupFromResultsHarness h;

@@ -303,6 +303,63 @@ void exec_sql_in_hook(const std::string& dsn, const char* sql) {
 
 } // namespace
 
+TEST_CASE(
+    "management-groups fragment: a group list that cannot be read is not shown as zero groups",
+    "[pg][settings][management-groups][degrade]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    ManagementGroup g;
+    g.name = "still-here";
+    g.membership_type = "static";
+    REQUIRE(h.mgmt_group_store.create_group(g).has_value());
+
+    {
+        std::vector<decltype(h.pool.acquire())> held; // every connection of the store's own pool
+        for (std::size_t i = 0; i < h.pool.size(); ++i) {
+            held.push_back(h.pool.acquire());
+            REQUIRE(held.back());
+        }
+        auto res = h.sink.Get("/fragments/settings/management-groups");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->body.find("could not be read") != std::string::npos);
+        CHECK(res->body.find("Total groups") == std::string::npos);
+    }
+    // With the pool back, the same page lists the group.
+    auto res = h.sink.Get("/fragments/settings/management-groups");
+    REQUIRE(res);
+    CHECK(res->body.find("still-here") != std::string::npos);
+    CHECK(res->body.find("could not be read") == std::string::npos);
+}
+
+TEST_CASE("management-groups fragment: member counts that cannot be read are not shown as zero",
+          "[pg][settings][management-groups][degrade]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    ManagementGroup g;
+    g.name = "counted-group";
+    g.membership_type = "static";
+    const auto gid = h.mgmt_group_store.create_group(g);
+    REQUIRE(gid.has_value());
+    REQUIRE(h.mgmt_group_store.add_member(*gid, "agent-counted-1").has_value());
+
+    {
+        auto res = h.sink.Get("/fragments/settings/management-groups");
+        REQUIRE(res);
+        CHECK(res->body.find("counted-group") != std::string::npos);
+        CHECK(res->body.find("Total memberships: 1") != std::string::npos);
+    }
+    // The group list still reads, but the member table does not: no "Members 0" row, no
+    // "Total memberships: 0".
+    exec_sql(db.dsn(), "DROP TABLE management_group_store.management_group_members CASCADE");
+    auto res = h.sink.Get("/fragments/settings/management-groups");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find("could not be read") != std::string::npos);
+    CHECK(res->body.find("Total memberships") == std::string::npos);
+    CHECK(res->body.find("counted-group") == std::string::npos);
+}
+
 TEST_CASE("management-groups fragment escapes a name containing markup",
           "[pg][settings][management-groups][security]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
@@ -432,9 +489,23 @@ TEST_CASE("Settings group create: refusals decided without a write burn no audit
         CHECK(res->body.find("parent group not found") != std::string::npos);
         CHECK(res->body.find("<img") == std::string::npos);
     }
+    SECTION("a membership_type outside {static, dynamic} (SG-5)") {
+        for (const char* bad : {"manual", "Static", "DYNAMIC", "%20static"}) {
+            INFO("membership_type=" << bad);
+            auto res = h.sink.Post("/api/settings/management-groups",
+                                   std::string("name=Typed&parent_id=&membership_type=") + bad,
+                                   "application/x-www-form-urlencoded");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            CHECK(res->body.find("<span class=\"feedback-error\">membership_type must be "
+                                 "&#39;static&#39; or &#39;dynamic&#39;</span>") !=
+                  std::string::npos);
+        }
+        CHECK(h.group_names().empty());
+    }
     SECTION("hierarchy depth overflow") {
         std::string prev_id;
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 5; ++i) {
             ManagementGroup g;
             g.name = "Chain " + std::to_string(i);
             g.membership_type = "static";
@@ -449,7 +520,7 @@ TEST_CASE("Settings group create: refusals decided without a write burn no audit
         CHECK(res->body.find("<span class=\"feedback-error\">maximum hierarchy depth (5) "
                              "exceeded</span>") != std::string::npos);
         CHECK(res->body.find("<img") == std::string::npos);
-        CHECK(h.group_names().size() == 6);
+        CHECK(h.group_names().size() == 5);
     }
     // Nothing was written: no management_group.create row of any result, and no hook call at all.
     CHECK(h.calls.empty());
@@ -1593,6 +1664,21 @@ TEST_CASE("Settings group delete: a cascade row lost part way stops the writer, 
     CHECK(log.find("3 grant(s) not recorded") != std::string::npos);
     CHECK(log.find(gid + ":u3:Viewer") != std::string::npos);
     CHECK(log.find(gid + ":u1:Viewer") == std::string::npos);
+}
+
+TEST_CASE("Settings group create: an empty membership_type still means static and dynamic is accepted",
+          "[pg][settings][management-groups][mgmt-audit-first][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    auto e = h.sink.Post("/api/settings/management-groups",
+                         "name=EmptyType&parent_id=&membership_type=",
+                         "application/x-www-form-urlencoded");
+    REQUIRE(e);
+    auto d = h.sink.Post("/api/settings/management-groups",
+                         "name=DynType&parent_id=&membership_type=dynamic",
+                         "application/x-www-form-urlencoded");
+    REQUIRE(d);
+    CHECK(h.group_names().size() == 2);
 }
 
 // -- #7274: a confirmed Settings group delete reaps the group's collection settings --------------
