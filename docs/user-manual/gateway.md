@@ -1940,8 +1940,9 @@ registrations admitted just below it.
 What is counted, and for how long. A session being started is counted from the
 moment its `Subscribe` asks for it until its registration is decided, and it
 stays counted for as long as that `Subscribe` is still waiting. While the agent
-supervisor is held up that is however long it lasts: the sessions waiting
-for it keep the bound met and new `Register` calls stay refused. While the
+supervisor is held up that is however long it lasts: if the bound is met, the
+sessions waiting for the supervisor keep it met and new `Register` calls stay
+refused. While the
 registry is held up, a start stays counted for at most the registration wait
 (35 s, a fixed value in the code) and then leaves the count whether or not the
 registry has handled it; if refusals stop while

@@ -1959,9 +1959,10 @@ groups:
             being started as owner_start_backlog_max allows
             (yuzu_gw_register_refused_total{reason="owner_start_backlog"}):
             session starts are not finishing. Refused agents retry by
-            themselves, and refusals that stop within the hold, as during a
-            fleet reconnect, do not fire this. YuzuGatewayProcessBacklogged may
-            not fire in this state, and /readyz does not report it. ACTION:
+            themselves, and refusals that stop within the hold, as when the
+            gateway catches up with a fleet reconnect, do not fire this.
+            YuzuGatewayProcessBacklogged may not fire in this state, and
+            /readyz does not report it. ACTION:
             read yuzu_gw_owner_starts_inflight, yuzu_gw_process_mailbox_len for
             agent_sup and registry, and the gateway's CPU. Leave the bound on.
             Restart the gateway only if the agent supervisor or the registry

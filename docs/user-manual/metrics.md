@@ -206,8 +206,8 @@ Warning. Fires when
 has held for 3 minutes: the gateway keeps refusing `Register` (`UNAVAILABLE`)
 because as many agent sessions are being started as `owner_start_backlog_max`
 allows, and those session starts are not finishing. Refused agents retry by
-themselves, and refusals that stop within the hold, as during a fleet
-reconnect, do not fire it. `YuzuGatewayProcessBacklogged` may not fire in this
+themselves, and refusals that stop within the hold, as when the gateway
+catches up with a fleet reconnect, do not fire it. `YuzuGatewayProcessBacklogged` may not fire in this
 state, and `/readyz` does not report it. The alert clears once no refusal has
 been counted for 2 minutes.
 
