@@ -1398,11 +1398,10 @@ agent library's own wait driven by a small program in place of the daemon, and a
   themselves are exercised by the Windows build and the real-host run.
 - **Real-host case, not yet run:** a second standard user cannot read `kv_store.db` (section 9).
 - **`software_actions`, Windows `list_upgradable`.** Unit tests on every OS cover the winget path,
-  the forwarded variables, the child deadline (a fractional-second remainder stays exact, and 5 seconds
+  the forwarded variables, the child deadline (a fractional-second remainder stays exact, and 7 seconds
   or less spawns nothing), the row keys and the failed-read paths, and read the session declaration
   from the built plugin. The spawn itself is compiled and exercised only on Windows; the real-host
-  figures (the worst healthy run of ten, which confirms the 120-second declaration) are in the pull
-  request that added it.
+  figures (the worst healthy run of ten) are in the pull request that added it.
 - **macOS, unit tests on every OS.** The pure rules (account key, session resolution, the peer
   requirement, message and reply classification, the `launchctl` command lines and exit codes, the
   closed provenance set), the channel state (inbox, acknowledgement, wait slots, containment) with

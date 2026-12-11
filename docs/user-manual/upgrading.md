@@ -88,7 +88,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - **Unattended device.** With nobody signed in, or the task or helper absent, the answer is `status|not_reachable`: a policy or bundle step that reads this action on an unattended device reads `not_reachable`, never an empty list or an "up to date" row.
 - **Rows name the user.** The rows say which account's installed software they list. The read permission is the plugin's ordinary one; no `Forensics:Read` is needed.
 - **Linux and macOS.** The action runs in the agent, not in a session: `session_user` is an ordinary parameter there and is ignored.
-- **Time.** The call is declared with 120 seconds. winget's own ceiling is 60 seconds, and it is stopped 5 seconds before the call's time ends; with 5 seconds or less left it is not started and the answer is `UNAVAILABLE` with `software_actions:no_time_left`.
+- **Time.** The call is declared with 120 seconds. winget's own ceiling is 60 seconds, and its deadline is the call's time left minus 7 seconds when that is shorter; with 7 seconds or less left it is not started and the answer is `UNAVAILABLE` with `software_actions:no_time_left`.
 
 ## ⚠️ Breaking: a `service` tag write no longer creates a `Service: <value>` management group (#6352)
 
