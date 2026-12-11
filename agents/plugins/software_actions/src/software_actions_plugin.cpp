@@ -111,7 +111,8 @@ struct HKeyCloser {
 }
 
 // One process environment variable as UTF-8 (`name` is ASCII), whatever its
-// length; empty when unset, or when its value changed between the two reads.
+// length; empty when unset, or when the value disappeared or grew between the
+// two reads (one that shrank or kept its length returns the fresh value).
 // A stack buffer first, then a std::wstring sized from the length the first
 // call returned (the size needed, terminating NUL included).
 [[nodiscard]] std::string read_env_utf8(std::string_view name) {
