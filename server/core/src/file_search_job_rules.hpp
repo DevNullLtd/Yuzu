@@ -282,6 +282,15 @@ enum class SpecDecision { ok, invalid_root, invalid_pattern, invalid_kinds };
 
 /// The definition id every file search job approval carries (a ticket's `definition_id`).
 inline constexpr std::string_view kApprovalDefinitionId = "file_search_job.create";
+/// A job id as a caller may name one: 1 to 128 of `A-Z a-z 0-9 _ -`, the path segment the REST
+/// routes accept.
+[[nodiscard]] constexpr bool is_valid_job_id(std::string_view id) noexcept {
+    return !id.empty() && id.size() <= 128 && std::ranges::all_of(id, [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '_' || c == '-';
+    });
+}
+
 /// The longest approval id `create` accepts.
 inline constexpr std::size_t kMaxApprovalIdBytes = 128;
 

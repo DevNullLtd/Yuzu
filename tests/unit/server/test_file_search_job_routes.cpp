@@ -1626,9 +1626,17 @@ std::string server_source(const char* file) {
 TEST_CASE("file search job routes: the route source asks no role, builds no caller and intersects "
           "no visibility",
           "[file_search_job][routes]") {
-    const std::string source = server_source("file_search_job_routes.cpp");
-    for (const char* forbidden : {"Role::admin", "admin_for", "DispatchCaller{", "filter_to_scope"})
-        CHECK(source.find(forbidden) == std::string::npos);
+    for (const char* file : {"file_search_job_routes.cpp", "mcp_file_search_job.cpp"}) {
+        INFO(file);
+        const std::string source = server_source(file);
+        for (const char* forbidden : {"Role::admin", "admin_for", "DispatchCaller{", "filter_to_scope"})
+            CHECK(source.find(forbidden) == std::string::npos);
+    }
+    // The MCP tools mint and spend through `routes::start` and read through the ports alone.
+    const std::string tools = server_source("mcp_file_search_job.cpp");
+    for (const char* forbidden :
+         {"submit_typed", "consume_ticket", "->results(", "FileSearchJobStore", "ApprovalManager"})
+        CHECK(tools.find(forbidden) == std::string::npos);
 }
 
 // The status route says its job row and device counts are one snapshot. That holds by the SHAPE of

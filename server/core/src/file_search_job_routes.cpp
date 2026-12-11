@@ -29,13 +29,8 @@ namespace api = file_search_job_api;
 namespace fsj = file_search_job;
 namespace ie = instruction_execute;
 
-constexpr const char* kCreateVerb = "file_search_job.create";
-constexpr const char* kCancelVerb = "file_search_job.cancel";
-constexpr const char* kViewVerb = "file_search_job.view";
-constexpr const char* kResultsVerb = "file_search_job.results";
-/// One increment per answer of the results route, at its three exits (see `handle_results`).
+/// One increment per answer of the results read, at its three exits (see `handle_results`).
 constexpr const char* kResultsMetric = "yuzu_file_search_job_results_total";
-constexpr const char* kTargetType = "FileSearchJob";
 /// The most bytes of a request's User-Agent a job's rows carry.
 constexpr std::size_t kMaxUserAgentBytes = 256;
 

@@ -157,6 +157,13 @@ struct Deps {
 
 // ---- what the REST routes and the MCP tools share ----
 
+/// The audit verbs and target type of the rows both surfaces write.
+inline constexpr const char* kCreateVerb = "file_search_job.create";
+inline constexpr const char* kCancelVerb = "file_search_job.cancel";
+inline constexpr const char* kViewVerb = "file_search_job.view";
+inline constexpr const char* kResultsVerb = "file_search_job.results";
+inline constexpr const char* kTargetType = "FileSearchJob";
+
 /// What `start` answered.
 struct StartOutcome {
     using Kind = file_search_job_api::StartKind;
