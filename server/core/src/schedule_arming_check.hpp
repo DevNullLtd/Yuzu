@@ -31,7 +31,9 @@
 ///     provenance is still known;
 ///   * a missing or unopened `RbacStore` (UNAVAILABLE: the occurrence is held, not denied).
 ///
-/// ONE `rbac_enforcement_label()` snapshot picks the rule. On `kDegraded` (the cached flag says
+/// ONE `rbac_enforcement_label()` snapshot picks the rule. The inputs that arm are those of a
+/// branch on `rbac_enforcement_in_effect()`, which is true for every label but `kDisabled`: only a
+/// "no" read on `kDegraded` is answered UNAVAILABLE. On `kDegraded` (the cached flag says
 /// RBAC is off and cannot be confirmed) the grant is read: a held grant permits, and no grant is
 /// UNAVAILABLE (`kRbacErrEnforcementUnconfirmed`), never a denial, because RBAC may be off, where
 /// the legacy rule can permit what no grant does.
