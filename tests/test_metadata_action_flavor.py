@@ -334,12 +334,17 @@ STDERR_TAIL = 2000
 # Any other OSError is about git, as is one with no errno: git missing, not executable or not a
 # program this system can run, a link loop or a file where a directory should be on its path,
 # or a binary that is busy. On Windows a git.exe that is not a program is EINVAL (read here as
-# git's), but so are two system faults, which are therefore named by their Windows error code
-# (SYSTEM_WINERRORS); and an argument list too long is WinError 206, which Python reports as
+# git's), but so are several system faults, which are therefore named by their Windows error
+# code (SYSTEM_WINERRORS); and an argument list too long is WinError 206, which Python reports as
 # ENOENT (the arguments run_git passes are fixed, so that one does not arise).
 SYSTEM_ERRNOS = (errno.EMFILE, errno.ENFILE, errno.E2BIG, errno.ENOMEM, errno.EAGAIN)
-# ERROR_NO_SYSTEM_RESOURCES and ERROR_COMMITMENT_LIMIT (the paging file is too small).
-SYSTEM_WINERRORS = (1450, 1455)
+# Windows codes for a lack of system resources that CPython reports as EINVAL (measured on
+# Python 3.14): 14 ERROR_OUTOFMEMORY, 155 ERROR_TOO_MANY_TCBS (no more threads), 1450
+# ERROR_NO_SYSTEM_RESOURCES, 1451 ERROR_NONPAGED_SYSTEM_RESOURCES, 1452
+# ERROR_PAGED_SYSTEM_RESOURCES, 1453 ERROR_WORKING_SET_QUOTA, 1454 ERROR_PAGEFILE_QUOTA and 1455
+# ERROR_COMMITMENT_LIMIT (the paging file is too small). The others (8, 1816 and 4, 89) are
+# ENOMEM, EMFILE and EAGAIN, so SYSTEM_ERRNOS covers them.
+SYSTEM_WINERRORS = (14, 155, 1450, 1451, 1452, 1453, 1454, 1455)
 
 
 def stderr_tail(raw):
@@ -1566,8 +1571,8 @@ class SelfTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, r"Not a directory.*; this lint needs git$"):
                     run_git(ROOT, "ls-files", env={"PATH": path_file})
         self.assertEqual(set(SYSTEM_ERRNOS), {errno.EMFILE, errno.ENFILE, errno.E2BIG, errno.ENOMEM, errno.EAGAIN})
-        self.assertEqual(SYSTEM_WINERRORS, (1450, 1455))
-        # On Windows CPython reports both as EINVAL, the errno of a git.exe that is not a program,
+        self.assertEqual(SYSTEM_WINERRORS, (14, 155, 1450, 1451, 1452, 1453, 1454, 1455))
+        # On Windows CPython reports these as EINVAL, the errno of a git.exe that is not a program,
         # so only the Windows code tells them apart (set by hand here, as only Windows sets it).
         system_errors = [OSError(code, os.strerror(code)) for code in SYSTEM_ERRNOS]
         for winerror in SYSTEM_WINERRORS:
