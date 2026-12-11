@@ -76,6 +76,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - A survey form open while the installer runs is closed when the helper is ended and, for an answer-later survey, is shown again once the agent is back; a call's form simply ends.
 
 **Scope of this note.** A supported deployment starts from a fresh database (see "Deployment contract (hard cutover)" in the Forensics section of this page). The bridge has Windows, macOS and Linux backends. On Linux the four dialog actions run in the signed-in user's graphical session through the helper and the user units the package installs (a kernel below 6.5 answers `status|not_reachable`), and answer-later surveys are not built. On macOS the four dialog actions run in the console user's session through the helper and LaunchAgent the loose-lane package installs, and answer `status|not_reachable` in a build that carries no signing identity (every helper is refused until the release is built with one). Several users signed in at once, sign-out and sign-in, a reboot with a survey open, fast user switching on macOS and DPI scales other than the test host's are proved by unit tests only.
+
 ## Behaviour change: on Windows, `software_actions.list_upgradable` answers for each signed-in user
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
