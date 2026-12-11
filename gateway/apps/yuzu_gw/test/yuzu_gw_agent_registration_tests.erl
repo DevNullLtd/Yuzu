@@ -8,7 +8,8 @@
 %%% or busy with a reconnect storm, held the supervisor too: every other
 %%% Subscribe's start_child, and every child EXIT, queued behind it. The
 %%% registration now runs as the agent's first event after init/1 returns.
-%%% `yuzu_gw_agent_sup:start_agent/1' (the Subscribe handler's call) still
+%%% `yuzu_gw_agent_sup:start_agent/2' (the Subscribe handler's call; these
+%%% tests call start_agent/1, which records the start and calls it) still
 %%% answers only once the registration is decided, with the same results as
 %%% before, but it waits in the CALLER, not in the supervisor.
 %%%

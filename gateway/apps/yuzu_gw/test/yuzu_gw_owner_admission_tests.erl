@@ -554,7 +554,10 @@ gateway_test_() ->
                      "of its connection is still counted",
                      fun count_follows_a_session_on_the_move/0}},
       {timeout, 60, {"a Subscribe that names no pending registration records no start",
-                     fun subscribe_without_a_registration_records_nothing/0}}]}.
+                     fun subscribe_without_a_registration_records_nothing/0}},
+      {timeout, 60, {"the Subscribe handler has recorded its start when it asks the "
+                     "connection's quota, and a refusal there leaves no record",
+                     fun start_is_recorded_before_the_quota_is_asked/0}}]}.
 
 setup() ->
     _ = application:stop(yuzu_gw),
@@ -1052,6 +1055,49 @@ subscribe_records_the_start_it_asks_for() ->
     ?assertEqual(ok, wait_until(fun() -> yuzu_gw_owner_admission:backlog() =:= 0 end,
                                 ?PROMPT_MS)),
     ?assertMatch({ok, {_, S}}, yuzu_gw_registry:lookup_local_session(A)).
+
+%% The handler writes its start record before it asks the connection's quota,
+%% so the session holds its slot while the quota is read. The quota check here
+%% looks at the two tables at the moment it is asked, and then refuses: the
+%% entry and the record must be there then, and gone once the Subscribe has
+%% been refused.
+start_is_recorded_before_the_quota_is_asked() ->
+    Test = self(),
+    A = <<"oa-quota-a">>, S = <<"oa-quota-s">>,
+    Conn = spawn(fun conn_loop/0),
+    ets:insert(?TAB, {proc, Conn}),
+    ok = meck:expect(yuzu_gw_conn, key_from_stream, fun(_Stream) -> Conn end),
+    ok = meck:new(yuzu_gw_registry, [passthrough, no_link]),
+    try
+        ok = meck:expect(yuzu_gw_registry, session_admission,
+                         fun(C, Agent) ->
+                                 Test ! {asked, self(), C, Agent,
+                                         ets:lookup(yuzu_gw_owner_start_conns, C),
+                                         yuzu_gw_owner_admission:backlog()},
+                                 {error, session_limit}
+                         end),
+        ok = yuzu_gw_registry:store_pending(S, pending_info(A, Conn)),
+        Handler = subscribe_async(S, Conn),
+        receive
+            {asked, Handler, Conn, A, Entries, Backlog} ->
+                ?assertMatch([{Conn, _Key, A, Handler}], Entries),
+                ?assertEqual(1, Backlog)
+        after 10000 ->
+            error(quota_not_asked)
+        end,
+        receive
+            {subscribe_ended, Handler, Result} ->
+                ?assertMatch({thrown, {grpc_error, {?GRPC_STATUS_UNAVAILABLE, _}}}, Result)
+        after 10000 ->
+            error(subscribe_did_not_end)
+        end,
+        ?assertEqual(0, yuzu_gw_owner_admission:backlog()),
+        ?assertEqual(0, ets:info(yuzu_gw_owner_start_conns, size)),
+        ?assertEqual(error, yuzu_gw_registry:lookup_session(S))
+    after
+        meck:unload(yuzu_gw_registry),
+        meck:delete(yuzu_gw_conn, key_from_stream, 1)
+    end.
 
 %% The acknowledgement of a registration names the process that registered.
 %% The supervisor restarts an owner that ended before it had claimed its row
