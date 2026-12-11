@@ -1522,9 +1522,13 @@ class SelfTest(unittest.TestCase):
             kills.clear()
             outcomes.clear()
             waits = []  # the timeout of each communicate() run_bounded makes
+            # For each communicate(): how many kills came before it, and whether stderr was still
+            # open (on Windows its reader thread closes it at EOF, so that is not checked there).
+            order = []
 
             def communicate_spy(proc, *args, **kwargs):
                 waits.append(kwargs.get("timeout"))
+                order.append((len(kills), os.name == "nt" or not proc.stderr.closed))
                 outcomes.append("raised")  # unless it returns or runs out of time, below
                 try:
                     result = real_communicate(proc, *args, **kwargs)
@@ -1563,6 +1567,10 @@ class SelfTest(unittest.TestCase):
             self.assertEqual(waits, [timeout, drain], "run_bounded's reads did not wait the timeout, then the drain")
             # Nor may a read fail with anything but its time running out while run_bounded goes on.
             self.assertNotIn("raised", outcomes, "a read run_bounded made raised an error, and run_bounded went on")
+            # And the drain read came after the kill, on pipes nothing had closed: so a run_bounded
+            # that kills late, or reads or closes the pipes itself first, does not pass by luck.
+            self.assertEqual(order, [(0, True), (1, True)],
+                             "run_bounded did not read, then kill, then read the still-open pipes")
             return cm.exception.stderr, meter.longest(kills[0], returned)
 
         # A child that overruns: killed and reaped, and its stderr so far kept. Each case runs at
