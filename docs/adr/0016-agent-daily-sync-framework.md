@@ -657,7 +657,7 @@ and 0x1E-terminated. A blob whose first byte is not `0x02` parses exactly as bef
 | `scalar_record` | positions 0-21 = the frozen v1 fields (unchanged order); positions 22-32 appended: `chassis_type`, `chassis_serial`, `chassis_asset_tag`, `chassis_source`, `board_vendor`, `board_product`, `board_serial`, `board_source`, `machine_id_hash`, `machine_id_algorithm`, `machine_id_source`. Missing trailing positions stay blank; extras are ignored. |
 | status record | `status` 1F `<section>` 1F `<level>` 1F `<reason>` — one per registered section, including the three status-only ones (`chassis`, `baseboard`, `machine_id`, whose values are the appended scalars). Last wins. An unregistered section is ignored. |
 | list row | `<kind>` 1F `<c1>` ... `<cn>` — columns per kind below. A short row is padded blank, extra fields are ignored, an unknown kind is ignored. Each blob's ignored tokens (unknown kinds and sections, the scalar record, status records or kinds that carried extra fields) are named in one debug log line, so version skew is diagnosable. |
-| blob ceiling | 96 KiB (98,304 bytes) total, on the server and, equal by contract, on the agent (`kDeviceCiMaxBlobBytes` in `device_ci_kinds.hpp` and in `sync_source_device_ci.hpp`; the two binaries share no header, so each side's test pins its own constant to the literal 98304). The v1 agent's cap moves from 64 KiB to 96 KiB with it; that is behaviour-neutral, as its record is about 1 KiB. Derived from the section registry below, not from a transport limit: a p99 large host is about 25 KiB, and every kind at its row cap with a p99.9-wide row sums to about 77 KiB (table below). A conforming sender never reaches the ceiling (see "A host over the caps"). Every field is clamped to 1,024 bytes. |
+| blob ceiling | 96 KiB (98,304 bytes) total, on the server and, equal by contract, on the agent (`kDeviceCiMaxBlobBytes` in `device_ci_kinds.hpp` and in `sync_source_device_ci.hpp`; the two binaries share no header, so each side's test pins its own constant to the literal 98304). Derived from the section registry below, not from a transport limit: a p99 large host is about 25 KiB, and every kind at its row cap with a p99.9-wide row sums to about 77 KiB (table below). A conforming sender never reaches the ceiling (see "A host over the caps"). Every field is clamped to 1,024 bytes. |
 
 Section registry (one declaration, `server/core/src/device_ci_kinds.hpp`, shared by the
 parser and the store; the agent-side v2 writer MUST apply the same caps). The row budget is the
@@ -783,7 +783,7 @@ fallback flag; this supersedes the 2026-10-29 sentence that the agent change "ma
 additionally gate emission on an ack-advertised capability". The class "a host that cannot
 produce v2" is empty by construction: a hardware plugin without the action (`unknown action`,
 rc 1), a missing `disk_actions` or `san_inventory` plugin and every planned leg each become a
-typed section status, so the 22 base fields always land. The v1 writer is unchanged and stays byte-pinned; the v2 scalar
+typed section status, so the 22 base fields always land. The v1 writer is byte-pinned; the v2 scalar
 record is the same clamp-join over 33 fields, and its first 22 fields equal the v1 blob.
 
 **Independent optional sections.** The 15 original actions keep abort-on-failure (a failed

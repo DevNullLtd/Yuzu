@@ -166,8 +166,8 @@ struct CiActionResult {
 /// mount), drive roots, `/` and `/System/Volumes/*` itself pass through. Never clears `redacted`.
 YUZU_EXPORT std::string redact_mount_points(std::string_view csv, bool& redacted);
 
-/// The twelve section-bearing actions' outcomes (the three pre-existing actions carry their typed
-/// metadata too -- it is retained, never discarded).
+/// The twelve section-bearing actions' outcomes (`processors`, `memory` and `disks` carry their
+/// typed metadata too -- it is retained, never discarded).
 struct CiSectionInputs {
     CiActionResult processors; ///< -> cpu
     CiActionResult memory;     ///< -> dimm
