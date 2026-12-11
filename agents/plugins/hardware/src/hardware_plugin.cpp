@@ -415,54 +415,23 @@ int do_system(yuzu::CommandContext& ctx) {
 
 int do_processors(yuzu::CommandContext& ctx) {
 #ifdef __linux__
+    // The pure parser groups /proc/cpuinfo by physical id and reads the nominal clock (never the live
+    // "cpu MHz" sample: #6863); the two cpufreq attributes it may use come through read_file_fn.
     std::ifstream cpuinfo("/proc/cpuinfo");
-    if (!cpuinfo) {
-        ctx.write_output("cpu|0|unknown|0|0|0|-|-");
-        return 0;
-    }
-    // Collect unique physical CPUs
-    struct CpuInfo {
-        std::string model;
-        int cores = 0;
-        int threads = 0;
-        double mhz = 0.0;
+    const std::string cpuinfo_text =
+        cpuinfo ? std::string((std::istreambuf_iterator<char>(cpuinfo)), std::istreambuf_iterator<char>())
+                : std::string{};
+    const auto read_file_fn = [](const std::string& path) -> std::string {
+        std::ifstream f(path, std::ios::binary);
+        return f ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>())
+                 : std::string{};
     };
-    std::map<int, CpuInfo> cpus; // keyed by physical id
-    int current_phys_id = 0;
-    std::string line;
-    while (std::getline(cpuinfo, line)) {
-        if (line.starts_with("physical id")) {
-            auto pos = line.find(':');
-            if (pos != std::string::npos)
-                current_phys_id = std::stoi(line.substr(pos + 1));
-        } else if (line.starts_with("model name")) {
-            auto pos = line.find(':');
-            if (pos != std::string::npos) {
-                auto val = line.substr(pos + 2);
-                cpus[current_phys_id].model = val;
-            }
-        } else if (line.starts_with("cpu cores")) {
-            auto pos = line.find(':');
-            if (pos != std::string::npos)
-                cpus[current_phys_id].cores = std::stoi(line.substr(pos + 1));
-        } else if (line.starts_with("siblings")) {
-            auto pos = line.find(':');
-            if (pos != std::string::npos)
-                cpus[current_phys_id].threads = std::stoi(line.substr(pos + 1));
-        } else if (line.starts_with("cpu MHz")) {
-            auto pos = line.find(':');
-            if (pos != std::string::npos)
-                cpus[current_phys_id].mhz = std::stod(line.substr(pos + 1));
-        }
-    }
-    if (cpus.empty()) {
+    const auto rows = yuzu::hardware::linuxutil::build_cpu_rows(cpuinfo_text, read_file_fn, {});
+    if (rows.empty()) {
         ctx.write_output("cpu|0|unknown|0|0|0|-|-");
     } else {
-        for (auto& [id, c] : cpus) {
-            // The model is /proc/cpuinfo text: format_cpu_row_sampled escapes a pipe (#7040).
-            ctx.write_output(yuzu::hardware::estate::format_cpu_row_sampled(id, c.model, c.cores,
-                                                                            c.threads, c.mhz));
-        }
+        for (const auto& row : rows)
+            ctx.write_output(row);
     }
 
 #elif defined(__APPLE__)

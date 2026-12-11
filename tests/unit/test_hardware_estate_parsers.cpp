@@ -468,7 +468,8 @@ TEST_CASE("estate: the Linux and macOS cpu rows are written through format_cpu_r
     // LEXICAL, not behavioural: /proc/cpuinfo and sysctl are not injectable, so the two call sites
     // are pinned by reading hardware_plugin.cpp (comments dropped). Reverting either leg to an
     // inline std::format drops the escape again with every other test green; the macOS block is
-    // not compiled on a Linux host, so this is the only check on it that runs here.
+    // not compiled on a Linux host, so this is the only check on it that runs here. The Linux leg's
+    // rows come from the pure build_cpu_rows, whose escape is format_cpu_row's (tested above).
     const auto path = std::filesystem::path(YUZU_PLUGIN_SRC_DIR) / "hardware" / "src" / "hardware_plugin.cpp";
     std::ifstream in(path);
     REQUIRE(in.good());
@@ -484,7 +485,9 @@ TEST_CASE("estate: the Linux and macOS cpu rows are written through format_cpu_r
             ++n;
         return n;
     };
-    CHECK(count("format_cpu_row_sampled(") == 2); // the Linux leg and the macOS leg
+    CHECK(count("format_cpu_row_sampled(") == 1); // the macOS leg; the Linux leg builds its rows with
+                                                  // build_cpu_rows -> format_cpu_row (escapes too)
+    CHECK(count("build_cpu_rows(") == 1);         // the Linux leg
     CHECK(count("{:.0f}|-|-") == 0);               // no inline cpu row format is left
     CHECK(count("std::format(\"cpu|") == 0);       // nor any other inline `cpu|` format call
 }
