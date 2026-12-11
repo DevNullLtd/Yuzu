@@ -755,10 +755,12 @@ process.
 
 ### 8.2 macOS
 
-`message_box`, `input` and `survey` are one native AppKit panel (`NSPanel`), drawn by the helper in the
-console user's session from the same pure form model as Windows (validation, layout, identifiers,
-default button, answer cleaning, outcomes, waits and limits are one copy). `notify` is a transient
-panel from the same process. There is no `osascript` and no subprocess in any of them.
+`message_box`, `input` and `survey` are one native AppKit panel (`NSPanel`), drawn by the helper from
+the same pure form model as Windows (validation, layout, identifiers, default button, answer cleaning,
+outcomes, waits and limits are one copy). `notify` is a transient panel from the same process. The
+helper runs in the console user's session; for a `notify`, `message_box` or `input` call that names a
+user signed in off the console it runs in that user's session (section 3.2), and a survey is drawn in
+the console session only. There is no `osascript` and no subprocess in any of them.
 
 - **Event loop.** The helper's main thread runs `[NSApp run]` with the accessory activation policy
   (no Dock icon, no menu bar). A bare CoreFoundation run loop services the main queue but dispatches no
