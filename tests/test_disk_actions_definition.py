@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """test_disk_actions_definition.py -- pins the definition YAML contract of the two on-demand
-disk_actions actions that are not read on every OS (partitions: read on Windows only, topology:
-planned everywhere) against the literals below, so a gather block added to an on-demand definition, a renamed or reordered result column, or a changed platform set
+disk_actions actions that are not read on every OS (partitions: read on Windows and Linux, topology:
+read on Linux) against the literals below, so a gather block added to an on-demand definition, a renamed or reordered result column, or a changed platform set
 fails here rather than only in a dashboard or in the regenerate-to-pass plugin_doc_gen gate. It
 compares the YAML with the literals below; it does not read the C++.
 
@@ -19,7 +19,7 @@ DEFINITION = REPO_ROOT / "content" / "definitions" / "disk_actions.yaml"
 ALL_OSES = ["windows", "linux", "darwin"]
 
 # action -> (definition id, result columns). row_kind first (status, then the action's own row
-# kind), then the final column schema the leg PRs fill. Each is on-demand: no gather block.
+# kind), then the column schema. Each is on-demand: no gather block.
 PLANNED = {
     "partitions": (
         "crossplatform.storage.partitions",
@@ -44,6 +44,13 @@ def _definition(action: str) -> dict:
 
 
 class DiskActionsPlannedDefinitions(unittest.TestCase):
+    def test_volumes_is_declared_on_all_three_oses(self):
+        spec = _definitions()["crossplatform.storage.volumes"]["spec"]
+        self.assertEqual(spec["platforms"], ALL_OSES)
+        for column in spec["result"]["columns"]:
+            with self.subTest(column=column["name"]):
+                self.assertEqual(column.get("platforms", ALL_OSES), ALL_OSES)
+
     def test_identity_platforms_and_on_demand_contract(self):
         for action, (definition_id, _, _) in PLANNED.items():
             with self.subTest(action=action):

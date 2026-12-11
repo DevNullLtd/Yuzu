@@ -2201,8 +2201,9 @@ and levels the agent sends.
   chassis (type, serial, asset tag), baseboard (vendor, product, serial) and a hashed
   machine-id, each with its source, plus typed per-device rows for CPUs, DIMMs, disks,
   swap, volumes, partitions and storage topology, each section with its own status.
-  Partitions are read on Windows only so far (Linux and macOS report `<os>:planned`, meaning
-  not read; storage topology is planned everywhere). The stored sections are served by
+  Volumes and partitions are read on Linux from the mount table and sysfs (partitions also on
+  Windows), and storage topology on Linux from sysfs, where it reads `constrained` whenever it lists
+  a layer (macOS partitions and macOS and Windows topology report `<os>:planned`, meaning not read). The stored sections are served by
   `GET /api/v1/hardware/{id}` and the MCP `get_hardware_ci` tool (they are not rendered in the
   dashboard Hardware pages yet).
   `blob_version` says which format an agent last sent. A device whose agent is still on
