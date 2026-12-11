@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test_hardware_definition.py -- pins the definition YAML contract of the four planned hardware
+"""test_hardware_definition.py -- pins the definition YAML contract of the four hardware-estate
 actions (chassis, baseboard, swap, machine_id) and of the columns appended to processors and
 memory, against the literals below, so a gather block added to an on-demand definition, a
 renamed or reordered result column, or a changed platform set fails here rather than only in a
@@ -19,17 +19,17 @@ DEFINITION = REPO_ROOT / "content" / "definitions" / "hardware.yaml"
 
 ALL_OSES = ["windows", "linux", "darwin"]
 
-# The four planned actions: row_kind first (status, then the action's own kind), then the final
-# column schema the leg PRs fill. Each is on-demand: no gather block until a sync is wired.
-PLANNED = {
+# The four estate actions: row_kind first (status, then the action's own kind), then the column
+# schema every OS leg fills. Each is on-demand: no gather block until a sync is wired.
+ESTATE = {
     "chassis": ["row_kind", "type", "serial", "asset_tag", "source"],
     "baseboard": ["row_kind", "vendor", "product", "serial", "source"],
     "swap": ["row_kind", "device", "total_mb", "used_mb", "source"],
     "machine_id": ["row_kind", "hash_hex", "algorithm", "source"],
 }
 
-# processors/memory keep their existing columns and append the always-"-" tail; the platform
-# sets are the ones committed (memory's DIMM-only columns are Windows and Linux).
+# processors/memory keep their existing columns and append the identity tail (a value or "-"); the
+# platform sets are the ones committed (memory's DIMM-only columns are Windows and Linux).
 PROCESSORS_COLUMNS = ["index", "model", "cores", "threads", "clock_mhz", "socket_designation", "stepping"]
 PROCESSORS_APPENDED = {"socket_designation": ALL_OSES, "stepping": ALL_OSES}
 MEMORY_COLUMNS = ["slot", "size_mb", "type", "speed_mhz", "manufacturer", "part_number", "serial"]
@@ -53,9 +53,21 @@ def _columns(action: str) -> list:
     return _definition(action)["spec"]["result"]["columns"]
 
 
-class HardwarePlannedDefinitions(unittest.TestCase):
+def _documents_by_action() -> dict:
+    out = {}
+    for chunk in DEFINITION.read_text(encoding="utf-8").split("\n---\n"):
+        for action in ESTATE:
+            if f"id: device.hardware.{action}\n" in chunk:
+                out[action] = chunk
+    return out
+
+
+DEFINITION_TEXT_BY_ACTION = _documents_by_action()
+
+
+class HardwareEstateDefinitions(unittest.TestCase):
     def test_identity_platforms_and_on_demand_contract(self):
-        for action in PLANNED:
+        for action in ESTATE:
             with self.subTest(action=action):
                 doc = _definition(action)
                 spec = doc["spec"]
@@ -64,23 +76,31 @@ class HardwarePlannedDefinitions(unittest.TestCase):
                 self.assertEqual(spec["execution"]["action"], action)
                 self.assertEqual(spec["platforms"], ALL_OSES)
                 self.assertEqual(spec["type"], "question")  # read-only: the catalogue gate relies on it
-                self.assertNotIn("gather", spec)  # on-demand until a sync is wired; planned rows are not worth gathering
+                self.assertNotIn("gather", spec)  # on-demand until a sync is wired
 
     def test_row_kind_leads_and_the_columns_match_the_wire_row(self):
-        for action, expected in PLANNED.items():
+        for action, expected in ESTATE.items():
             with self.subTest(action=action):
                 self.assertEqual([c["name"] for c in _columns(action)], expected)
 
     def test_row_kind_values_are_status_then_the_action_kind(self):
-        for action in PLANNED:
+        for action in ESTATE:
             with self.subTest(action=action):
                 self.assertEqual(_columns(action)[0]["values"], ["status", action])
 
-    def test_every_planned_column_is_declared_on_all_three_oses(self):
-        for action in PLANNED:
+    def test_every_estate_column_is_declared_on_all_three_oses(self):
+        for action in ESTATE:
             for column in _columns(action):
                 with self.subTest(action=action, column=column["name"]):
                     self.assertEqual(column["platforms"], ALL_OSES)
+
+
+    def test_the_linux_leg_is_described_as_read_never_as_planned(self):
+        # Only macOS still answers `macos:planned`; a definition that names `linux:planned` describes
+        # a leg that no longer exists.
+        for action in ESTATE:
+            with self.subTest(action=action):
+                self.assertNotIn("linux:planned", DEFINITION_TEXT_BY_ACTION[action])
 
 
 class HardwareAppendedColumns(unittest.TestCase):

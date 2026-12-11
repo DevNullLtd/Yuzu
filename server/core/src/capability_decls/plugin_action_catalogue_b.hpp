@@ -57,7 +57,7 @@ inline constexpr std::array<CommandCapability, 61> kPluginActionCatalogueB{{
     // ── hardware (agents/plugins/hardware/src/hardware_plugin.cpp) ────────
     // 13 actions, all pure fact-collection (manufacturer/model/BIOS/CPU/
     // memory/disks/drivers/drivers_inventory/serial+UUID, plus chassis/baseboard/swap/machine_id,
-    // which Windows reads and Linux/macOS still answer as planned placeholders)
+    // which Windows and Linux read and macOS still answers as a planned placeholder)
     // — no host-state write anywhere.
     {
         .plugin = "hardware",

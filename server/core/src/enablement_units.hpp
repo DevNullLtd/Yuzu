@@ -241,7 +241,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"hardware", "drivers", kWin | kLin},
     {"hardware", "drivers_inventory", kWin | kLin},
     {"hardware", "system", kWin | kLin | kMac},
-    // chassis/baseboard/swap/machine_id: applicable on every leg (read on Windows, planned on Linux/macOS).
+    // chassis/baseboard/swap/machine_id: applicable on every leg (read on Windows and Linux, planned on macOS).
     {"hardware", "chassis", kWin | kLin | kMac},
     {"hardware", "baseboard", kWin | kLin | kMac},
     {"hardware", "swap", kWin | kLin | kMac},

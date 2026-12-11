@@ -182,8 +182,9 @@ metadata:
   description: >
     Lists installed CPUs with model name, physical core count, logical
     thread count, and clock speed in MHz. Uses Win32_Processor on Windows,
-    /proc/cpuinfo on Linux, sysctlbyname(3) on macOS. Returns one row per physical
-    CPU socket.
+    /proc/cpuinfo on Linux (the socket label from the SMBIOS processor
+    structures, the clock from the model name or cpufreq), sysctlbyname(3) on
+    macOS. Returns one row per physical CPU socket.
   tags: [hardware, inventory, cpu]
 
 spec:
@@ -223,17 +224,17 @@ spec:
         platforms: [windows, linux, darwin]
       - name: clock_mhz
         type: int32
-        description: 'Reported/maximum clock speed in MHz; 0 when the OS exposes no frequency (e.g. Apple Silicon has no hw.cpufrequency). Values: integer, or 0 when unreadable.'
+        description: 'Nominal clock speed in MHz; 0 when the OS exposes no frequency (e.g. Apple Silicon has no hw.cpufrequency). Linux never reads the live "cpu MHz" sample, which moves with load: it takes the "@ 2.60GHz" figure in the CPU model name, else the cpufreq base_frequency, else the cpufreq cpuinfo_max_freq, else 0, so the figure is the same on every run of an unchanged host. Values: integer, or 0 when unreadable.'
         example: "4200"
         platforms: [windows, linux, darwin]
       - name: socket_designation
         type: string
-        description: 'Socket label as the firmware names it (e.g. "U3E1", "CPU 1"); "-" when the firmware reports filler or nothing, and on Linux and macOS until their legs read it. Windows reads Win32_Processor.SocketDesignation. Values: free text, or "-".'
+        description: 'Socket label as the firmware names it (e.g. "U3E1", "CPU 1"); "-" when the firmware reports filler or nothing, and on macOS (no leg reads it). Windows reads Win32_Processor.SocketDesignation. Linux reads the SMBIOS processor structures (the live table, else the start-up snapshot) and pairs them with the packages by order; "-" for every package when the table is unreadable, or the number of populated sockets differs from the number of packages. Values: free text, or "-".'
         example: "FP8"
         platforms: [windows, linux, darwin]
       - name: stepping
         type: string
-        description: 'CPU stepping as a decimal number; "-" when it cannot be read, and on Linux and macOS until their legs read it. Windows derives it from the low nibble of CPUID EAX in Win32_Processor.ProcessorId on x86/x64, and falls back to the class Stepping value elsewhere. Values: a decimal number, or "-".'
+        description: 'CPU stepping as a decimal number; "-" when it cannot be read, and on macOS (no leg reads it). Windows derives it from the low nibble of CPUID EAX in Win32_Processor.ProcessorId on x86/x64, and falls back to the class Stepping value elsewhere; Linux reads the "stepping" line of /proc/cpuinfo, which non-x86 kernels do not print. Values: a decimal number, or "-".'
         example: "10"
         platforms: [windows, linux, darwin]
 
@@ -266,8 +267,10 @@ metadata:
   description: >
     Lists installed memory DIMMs with slot locator, capacity in MB,
     memory type (DDR3/DDR4/DDR5), and speed in MHz. Uses
-    Win32_PhysicalMemory on Windows, dmidecode on Linux (falls back to
-    /proc/meminfo total), sysctlbyname(3) hw.memsize on macOS.
+    Win32_PhysicalMemory on Windows, on Linux the SMBIOS memory device
+    structures (the live table, else the start-up snapshot; used only when the
+    whole list decodes), else dmidecode, else the /proc/meminfo total,
+    sysctlbyname(3) hw.memsize on macOS.
   tags: [hardware, inventory, memory]
 
 spec:
@@ -287,7 +290,7 @@ spec:
     columns:
       - name: slot
         type: string
-        description: 'DIMM locator on Windows/Linux dmidecode, or the fixed literal "total" for an aggregate-only row (macOS always, Linux when dmidecode is unavailable or unprivileged). Values: free text locator, or the literal "total".'
+        description: 'DIMM locator on Windows/Linux (the bank locator when a Linux module has no locator), or the fixed literal "total" for an aggregate-only row (macOS always, Linux when neither the table nor dmidecode gives a complete list). Values: free text locator, or the literal "total".'
         example: "DIMM_A2"
         platforms: [windows, linux]
       - name: size_mb
@@ -307,17 +310,17 @@ spec:
         platforms: [windows, linux]
       - name: manufacturer
         type: string
-        description: 'DIMM manufacturer string as the module reports it; "-" when it reports filler or nothing, and on Linux until its leg reads it. Windows reads Win32_PhysicalMemory.Manufacturer. Values: free text, or "-".'
+        description: 'DIMM manufacturer string as the module reports it; "-" when it reports filler or nothing, and on every Linux row that does not come from the SMBIOS table (the dmidecode and /proc/meminfo rows). Windows reads Win32_PhysicalMemory.Manufacturer. Values: free text, or "-".'
         example: "Micron Technology"
         platforms: [windows, linux]
       - name: part_number
         type: string
-        description: 'DIMM part number, right-trimmed; "-" when the module reports filler or nothing, and on Linux until its leg reads it. Windows reads Win32_PhysicalMemory.PartNumber. Values: free text, or "-".'
+        description: 'DIMM part number, right-trimmed; "-" when the module reports filler or nothing, and on every Linux row that does not come from the SMBIOS table. Windows reads Win32_PhysicalMemory.PartNumber. Values: free text, or "-".'
         example: "CT32G56C46S5.C8BA"
         platforms: [windows, linux]
       - name: serial
         type: string
-        description: 'DIMM serial number as the module reports it; "-" when it reports filler or nothing, and on Linux until its leg reads it. Windows reads Win32_PhysicalMemory.SerialNumber. Values: free text, or "-".'
+        description: 'DIMM serial number as the module reports it; "-" when it reports filler or nothing, and on every Linux row that does not come from the SMBIOS table. Windows reads Win32_PhysicalMemory.SerialNumber. Values: free text, or "-".'
         example: "0A1B2C3D"
         platforms: [windows, linux]
 
@@ -683,14 +686,18 @@ metadata:
   version: 1.0.0
   description: >
     Reports the chassis type, serial number and asset tag. Windows reads them
-    from the SMBIOS System Enclosure structure; a value the firmware leaves as
-    OEM filler is reported as "-"; a text field is capped at 256 bytes. Linux and
-    macOS do not read it yet: every
-    dispatch answers one unsupported status row (linux:planned or macos:planned)
-    until its leg lands, and macOS has no public source and will move to a typed
-    unsupported. It is dispatched by the daily device-record sync: its status is
-    recorded as the chassis section, and the chassis columns of the record fill
-    from the row.
+    from the SMBIOS System Enclosure structure. Linux reads /sys/class/dmi/id;
+    the serial there is root-only, so when the agent is refused it, Linux reads
+    the SMBIOS table instead (the live table, else the start-up snapshot under
+    the agent data directory), and when neither is readable the serial is "-"
+    and the section is constrained (linux:dmi:serial_denied). A host with no
+    /sys/class/dmi/id answers unavailable (linux:dmi:absent). A value the
+    firmware leaves as OEM filler is reported as "-"; a text field is capped at
+    256 bytes. macOS does not read it yet: every dispatch answers one
+    unsupported status row (macos:planned) until its leg lands, and macOS has no
+    public source and will move to a typed unsupported. It is dispatched by the
+    daily device-record sync: its status is recorded as the chassis section, and
+    the chassis columns of the record fill from the row.
   tags: [hardware, inventory, chassis]
 
 spec:
@@ -728,12 +735,12 @@ spec:
         platforms: [windows, linux, darwin]
       - name: asset_tag
         type: string
-        description: 'Chassis asset tag, or "-" when absent. Status rows: the reason token (<os>:planned until the leg lands, a failure token on a degraded read, or "-").'
+        description: 'Chassis asset tag, or "-" when absent. Status rows: the reason token (macos:planned until its leg lands, a failure token on a degraded read, or "-").'
         example: "-"
         platforms: [windows, linux, darwin]
       - name: source
         type: string
-        description: 'Where the value was read from, or "-" when absent. Absent on status rows.'
+        description: 'Where the value was read from, or "-" when absent: smbios (Windows, and the Linux live table), /sys/class/dmi/id or smbios_snapshot (Linux). Absent on status rows.'
         example: "/sys/class/dmi/id"
         platforms: [windows, linux, darwin]
 
@@ -762,14 +769,19 @@ metadata:
   version: 1.0.0
   description: >
     Reports the baseboard (motherboard) vendor, product and serial number.
-    Windows reads them from the SMBIOS Baseboard structure; a value the firmware
-    leaves as OEM filler is reported as "-"; a text field is capped at 256 bytes.
-    Linux and macOS do not read it yet:
-    every dispatch answers one unsupported status row (linux:planned or
-    macos:planned) until its leg lands, and macOS has no public source and will
-    move to a typed unsupported. It is dispatched by the daily device-record
-    sync: its status is recorded as the baseboard section, and the baseboard
-    columns of the record fill from the row.
+    Windows reads them from the SMBIOS Baseboard structure. Linux reads
+    /sys/class/dmi/id; the serial there is root-only, so when the agent is
+    refused it, Linux reads the SMBIOS table instead (the live table, else the
+    start-up snapshot under the agent data directory), and when neither is
+    readable the serial is "-" and the section is constrained
+    (linux:dmi:serial_denied). A host with no /sys/class/dmi/id answers
+    unavailable (linux:dmi:absent). A value the firmware leaves as OEM filler is
+    reported as "-"; a text field is capped at 256 bytes. macOS does not read it
+    yet: every dispatch answers one unsupported status row (macos:planned) until
+    its leg lands, and macOS has no public source and will move to a typed
+    unsupported. It is dispatched by the daily device-record sync: its status is
+    recorded as the baseboard section, and the baseboard columns of the record
+    fill from the row.
   tags: [hardware, inventory, baseboard]
 
 spec:
@@ -807,12 +819,12 @@ spec:
         platforms: [windows, linux, darwin]
       - name: serial
         type: string
-        description: 'Baseboard serial number, or "-" when absent. Status rows: the reason token (<os>:planned until the leg lands, a failure token on a degraded read, or "-").'
+        description: 'Baseboard serial number, or "-" when absent. Status rows: the reason token (macos:planned until its leg lands, a failure token on a degraded read, or "-").'
         example: "-"
         platforms: [windows, linux, darwin]
       - name: source
         type: string
-        description: 'Where the value was read from, or "-" when absent. Absent on status rows.'
+        description: 'Where the value was read from, or "-" when absent: smbios (Windows, and the Linux live table), /sys/class/dmi/id or smbios_snapshot (Linux). Absent on status rows.'
         example: "/sys/class/dmi/id"
         platforms: [windows, linux, darwin]
 
@@ -844,11 +856,15 @@ metadata:
     reads Win32_PageFileUsage; the total is the configured maximum when the page
     file has one (Win32_PageFileSetting), else the current allocation, which a
     system-managed page file grows under memory pressure. No page file is a
-    definitive answer (a supported status row and no data rows). Linux and macOS
-    do not read it yet: every dispatch answers one unsupported status row
-    (linux:planned or macos:planned) until its leg lands. It is dispatched by the
-    daily device-record sync: its status is recorded as the swap section, and its
-    rows land in that section (used size is live telemetry and is not recorded).
+    definitive answer (a supported status row and no data rows). Linux reads
+    /proc/swaps (sizes are KiB in the file and MB in the row): a malformed line
+    makes the section constrained and keeps the valid rows
+    (linux:swap:malformed_rows), and a file whose first line is not the kernel's
+    header is unavailable (linux:swap:unrecognised), never an empty answer.
+    macOS does not read it yet: every dispatch answers one unsupported status
+    row (macos:planned) until its leg lands. It is dispatched by the daily
+    device-record sync: its status is recorded as the swap section, and its rows
+    land in that section (used size is live telemetry and is not recorded).
   tags: [hardware, inventory, swap]
 
 spec:
@@ -886,7 +902,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: used_mb
         type: string
-        description: 'Used size in MB, or "-" when unread. Status rows: the reason token (<os>:planned until the leg lands, a failure token on a degraded read, or "-").'
+        description: 'Used size in MB, or "-" when unread. Status rows: the reason token (macos:planned until its leg lands, a failure token on a degraded read, or "-").'
         example: "512"
         platforms: [windows, linux, darwin]
       - name: source
@@ -923,13 +939,16 @@ metadata:
     identifier never leaves the host. The hash is an HMAC-SHA256 under a fixed,
     public, versioned label, so it is stable across reinstalls of the agent and
     is not secret from a party that already holds the raw identifier. Windows
-    reads the registry MachineGuid. Linux and macOS do not read it yet: every
-    dispatch answers one unsupported status row (linux:planned or macos:planned)
-    until its leg lands, and macOS has no source beyond the hardware UUID that
-    device.hardware.system reports and will move to a typed unsupported. It is
-    dispatched by the daily device-record sync: its status is recorded as the
-    machine id section, and the hashed machine id column of the record fills
-    from the row.
+    reads the registry MachineGuid and Linux reads /etc/machine-id (32 hex
+    digits; an absent, empty or malformed file, or the all-zero id, is
+    unavailable with linux:machine_id:absent, :empty or :invalid, and a refused
+    or failed read is linux:machine_id:denied or :read_failed). macOS does not
+    read it yet: every dispatch answers one unsupported status row
+    (macos:planned) until its leg lands, and macOS has no source beyond the
+    hardware UUID that device.hardware.system reports and will move to a typed
+    unsupported. It is dispatched by the daily device-record sync: its status is
+    recorded as the machine id section, and the hashed machine id column of the
+    record fills from the row.
   tags: [hardware, inventory, machine-id]
 
 spec:
@@ -967,7 +986,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: source
         type: string
-        description: 'Where the identifier was read from, or "-" when absent. Status rows: the reason token (<os>:planned until the leg lands, a failure token on a degraded read, or "-").'
+        description: 'Where the identifier was read from (registry on Windows, /etc/machine-id on Linux), or "-" when absent. Status rows: the reason token (macos:planned until its leg lands, a failure token on a degraded read, or "-").'
         example: "/etc/machine-id"
         platforms: [windows, linux, darwin]
 
