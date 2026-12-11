@@ -1481,6 +1481,8 @@ TEST_CASE("MCP: a supervised administrator's create takes the job's one approval
     CHECK(row.origin == ApprovalOrigin::kFileSearchJob);
     CHECK(active_jobs(fx) == 0);
 
+    // The submitter, an administrator, cannot approve her own request: a different person must.
+    CHECK_FALSE(fx.approvals->approve(ticket, "alice", "").has_value());
     REQUIRE(fx.approvals->approve(ticket, "second-reviewer", "").has_value());
     const auto started =
         mcp.ok("create_file_search_job", Api::body_for(kOneAgent, "/srv", "*.log", ticket));
