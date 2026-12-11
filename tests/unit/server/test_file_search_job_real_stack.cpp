@@ -1491,6 +1491,26 @@ TEST_CASE("MCP: a supervised administrator's create takes the job's one approval
     CHECK(pending_approvals(fx) == 0);
 }
 
+TEST_CASE("MCP: an approved ticket presented with another request is refused and stays unspent",
+          "[pg][file_search_job][mcp]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Mcp mcp(fx, runner, "supervised");
+    const std::string ticket =
+        mcp.ok("create_file_search_job", Api::body_for(kOneAgent)).at("approval_id");
+    REQUIRE(fx.approvals->approve(ticket, "second-reviewer", "").has_value());
+
+    // The ticket names the pattern it was minted for, and no other.
+    CHECK(mcp.refused("create_file_search_job", Api::body_for(kOneAgent, "/srv", "*.txt", ticket)) ==
+          "approval_refused");
+    CHECK(approval_row(*fx.approvals, ticket).consumed_at == 0);
+    CHECK(active_jobs(fx) == 0);
+
+    // The request it was minted for still spends it.
+    CHECK(mcp.ok("create_file_search_job", Api::body_for(kOneAgent, "/srv", "*.log", ticket))
+              .at("status") == "started");
+}
+
 TEST_CASE("MCP and REST spend each other's approval ids", "[pg][file_search_job][mcp]") {
     Stack fx;
     auto runner = fx.make_runner();
