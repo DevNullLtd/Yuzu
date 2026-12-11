@@ -218,9 +218,7 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 
 **Policy fragment re-approve with its twins pending (WP06 F4).** `POST /api/policy-fragments/{id}/reapprove` (replace the record of the `plugin.action` each of a fragment's instructions is approved for) is a legacy route with no v1 or MCP twin. `scripts/ci/api-parity/compliance-policy.json` carries an `exception:#4334 revisit:2027-03-31` row for it, pinned in `STRICT_EXCEPTION_PINS`; its twins follow the policy-family twin work in #4334. The row counts untwinned (the baseline rose from 195 to 196); the exception is the 2026-12-02 entry of the exception ledger in `docs/adr/1005-headless-platform-use-case-engines.md`.
 
-**File search job routes with their MCP twins owed (exception).** `POST /api/v1/file-search/jobs` (start a fleet file search job, or ask for the approval it needs), `GET /api/v1/file-search/jobs/{id}` (its state and device counts) and `POST /api/v1/file-search/jobs/{id}/cancel` are REST v1 capabilities whose MCP tools are owed. `scripts/ci/api-parity/executions.json` keys one `exception:#8532 revisit:2027-01-31` row on each route (the v1-keyed shape described above), pinned in `STRICT_EXCEPTION_PINS`; the strict shape needs an issue number and no issue tracks these tools yet, so `#8532` (an MCP approval-surface issue) is named only to satisfy it, and the rows, pins and this paragraph take the tracker's number once it is filed, and the exception is recorded in the 2026-12-08 entry of `docs/adr/1005-headless-platform-use-case-engines.md`. The three rows count untwinned, which is why the baseline above rose from 196 to 199: a reviewed decision, not a missing twin. A tool calls the same `FileSearchJobRunner` entry points as the routes, so the gate, the approval flow and the audit rows are specified once, and it refuses an engine principal before it starts a job.
-
-**File search job results route with its MCP twin owed (exception).** `GET /api/v1/file-search/jobs/{id}/results` (one page of a job's stored match rows with the verdict of each device) is a REST v1 capability whose MCP tool is owed and tracked by `#10065`. `scripts/ci/api-parity/executions.json` keys one `exception:#10065 revisit:2027-01-31` row on the route, pinned in `STRICT_EXCEPTION_PINS`, and the exception is recorded in the 2026-12-10 entry of `docs/adr/1005-headless-platform-use-case-engines.md`. The row counts untwinned, so the baseline above rose from 197 to 198: a reviewed decision, not a missing twin. A tool calls `FileSearchJobRunner::results`, so the global `Forensics:Read` check and the audit rows are specified once, and it refuses an engine principal.
+**File search job routes and their MCP twins.** `POST /api/v1/file-search/jobs`, `GET /api/v1/file-search/jobs/{id}`, `POST /api/v1/file-search/jobs/{id}/cancel` and `GET /api/v1/file-search/jobs/{id}/results` are twinned by the MCP tools `create_file_search_job`, `get_file_search_job`, `cancel_file_search_job` and `get_file_search_job_results`, which call the same ports as the routes (#10065). The 2026-12-11 entry of `docs/adr/1005-headless-platform-use-case-engines.md` removes their four exception rows and records where the tools' gates differ from the routes'.
 
 ## Summary
 
@@ -238,7 +236,7 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | auto-verify | 3 | 1 | 2 |
 | network | 3 | 2 | 1 |
 | viz | 2 | 2 | 0 |
-| executions | 10 | 0 | 10 |
+| executions | 6 | 0 | 6 |
 | scope-result-sets | 1 | 0 | 1 |
 | instructions | 27 | 22 | 5 |
 | compliance-policy | 23 | 5 | 18 |
@@ -252,11 +250,11 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | enrollment | 21 | 4 | 17 |
 | crypto | 5 | 5 | 0 |
 | other | 82 | 34 | 48 |
-| **Total** | **359** | **163** | **196** |
+| **Total** | **355** | **163** | **192** |
 
 Registered `/api/vN/*` routes: 319. OpenAPI `paths` entries: 318. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 261.
 
-Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 196. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 66.
+Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 192. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 66.
 
 <!-- END GENERATED -->
 
