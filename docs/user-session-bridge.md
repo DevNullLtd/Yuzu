@@ -1397,6 +1397,12 @@ agent library's own wait driven by a small program in place of the daemon, and a
   the helper's end of the pipe and the form shell. The unit suites cover their decisions; the calls
   themselves are exercised by the Windows build and the real-host run.
 - **Real-host case, not yet run:** a second standard user cannot read `kv_store.db` (section 9).
+- **`software_actions`, Windows `list_upgradable`.** Unit tests on every OS cover the winget path,
+  the forwarded variables, the child deadline (a fractional-second remainder stays exact, and 5 seconds
+  or less spawns nothing), the row keys and the failed-read paths, and read the session declaration
+  from the built plugin. The spawn itself is compiled and exercised only on Windows; the real-host
+  figures (the worst healthy run of ten, which confirms the 120-second declaration) are in the pull
+  request that added it.
 - **macOS, unit tests on every OS.** The pure rules (account key, session resolution, the peer
   requirement, message and reply classification, the `launchctl` command lines and exit codes, the
   closed provenance set), the channel state (inbox, acknowledgement, wait slots, containment) with
@@ -1467,4 +1473,5 @@ agent library's own wait driven by a small program in place of the daemon, and a
 | Native forms | `agents/plugins/interaction/src/interaction_form_model.hpp`, `interaction_form_win.cpp`, `interaction_form_mac.mm`, `interaction_form_tools.hpp` (the Linux tool argv, display check and classification, portable), `interaction_form_linux.cpp`, `interaction_form_run.hpp` (the settle-once state of one form, portable) |
 | Installers and CLI | `deploy/packaging/windows/yuzu-agent.iss`, `agents/core/src/main.cpp`, `deploy/packaging/macos/` (`com.yuzu.session-helper.plist`, `com.yuzu.agent.plist`, `build-pkg.sh`, `preinstall`, `postinstall`, `uninstall.sh`), `deploy/packaging/debian/` and `deploy/packaging/rpm/` (the helper, the user units and the sign-in reach scripts), `.github/workflows/release.yml` (signing, the requirement check, the Linux archive) and `pre-release.yml` (the install check) |
 | Server rows | `server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp`, `enablement_units.hpp` |
+| Other consumers | `agents/plugins/software_actions/src/software_actions_plugin.cpp` (`kSessionActions`, the Windows leg of `do_list_upgradable`), `software_actions_parsers.hpp` (`winget_path_from`, `winget_child_env`, `winget_child_deadline`) |
 | Gates | `tests/test_session_route_wiring_lexical.py` (including the macOS rules and the release requirement), `tests/test_macos_deployment_target.py`, `tests/test_macos_app_packaging.py`, `tests/test_linux_session_units.py`, `scripts/ci/check-plugin-spawn-lexical.sh`, `tests/test_bounded_os_call_lexical.py`, `tests/test_file_search_read_tier_tripwire.py` |

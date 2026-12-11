@@ -18,8 +18,11 @@ only (section 9).
   what they answer.
 - It does this by starting a small helper program inside that person's own session, only when there
   is something to show, and by treating everything the helper sends back as untrusted.
-- Today one plugin uses it, `interaction` (notifications, message boxes, input prompts and surveys),
-  on Windows, macOS and Linux.
+- Today two plugins use it. `interaction` (notifications, message boxes, input prompts and surveys)
+  runs on Windows, macOS and Linux. `software_actions` uses it on Windows only, for
+  `list_upgradable`: winget is installed per user, so each signed-in person's upgrade list is read in
+  that person's own session and the answer names the person. With nobody signed in, the answer is
+  `status|not_reachable`.
 
 ## 2. Why it exists
 

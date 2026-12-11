@@ -360,3 +360,13 @@ The `file_search` plugin gains two optional filters, `version` and `product`. Wi
 - No new privilege is taken and no helper is involved. A per-user read of file content, or of per-session state, still needs the helper tiers decided above and is not covered by this Update.
 
 This Update changes nothing about the three-tier partition, the no-arbitrary-exec invariant or the de-escalation-only principle.
+
+## Update (2026-12-11) -- the user-session bridge: `software_actions.list_upgradable` on Windows
+
+`software_actions` is a consumer of the seam the 2026-11-28 Update describes. Its `list_upgradable` action is declared as a Windows session action (`os_mask` Windows, 120 seconds, no collector): on Windows the call runs in the helper, in each signed-in user's session, where `%LOCALAPPDATA%` is that user's and the winget App Execution Alias resolves; on Linux and macOS it runs in the daemon and a `session_user` parameter is an ordinary parameter. This Update names each clause it fills in.
+
+**The consumer table (2026-11-28).** The `software_actions` row's `list_upgradable` Windows leg runs in the helper. The per-user file and registry reads that table keeps in the daemon are unchanged: this leg reads no file and no hive of the user, it starts the user's own `winget.exe` as that user.
+
+**Decision 6, the spawn.** The one spawn is `software_actions/list_upgradable_windows#1` (`docs/agent-spawn-sink-manifest.md`), a rung-2 argv spawn of the bounded runner made by the helper. The runner's child environment is a clear slate, so the user's `LOCALAPPDATA`, `APPDATA`, `USERPROFILE`, `TEMP` and `TMP` are passed by name; the child has no console window; its deadline is the smaller of 60 seconds and the call's time left minus 5 seconds, unrounded, and none is started with 5 seconds or less left.
+
+**Identity.** The rows are the signed-in user's own winget view and carry that user's `user|` and `session|` rows; the read permission is the plugin's ordinary one. A program of the same user can answer the call, as the 2026-11-28 Update accepts for every session action; nothing decides security on this data.

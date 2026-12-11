@@ -76,6 +76,20 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - A survey form open while the installer runs is closed when the helper is ended and, for an answer-later survey, is shown again once the agent is back; a call's form simply ends.
 
 **Scope of this note.** A supported deployment starts from a fresh database (see "Deployment contract (hard cutover)" in the Forensics section of this page). The bridge has Windows, macOS and Linux backends. On Linux the four dialog actions run in the signed-in user's graphical session through the helper and the user units the package installs (a kernel below 6.5 answers `status|not_reachable`), and answer-later surveys are not built. On macOS the four dialog actions run in the console user's session through the helper and LaunchAgent the loose-lane package installs, and answer `status|not_reachable` in a build that carries no signing identity (every helper is refused until the release is built with one). Several users signed in at once, sign-out and sign-in, a reboot with a survey open, fast user switching on macOS and DPI scales other than the test host's are proved by unit tests only.
+## Behaviour change: on Windows, `software_actions.list_upgradable` answers for each signed-in user
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+**In short.** Affected: anyone who reads `device.software_actions.list_upgradable` on Windows, including policies, bundles and workflows that call it. To do: read each block of rows as one signed-in user's winget view; treat `status|not_reachable` on an unattended device as "nobody was signed in to ask", not as a failure of the agent.
+
+**What this build does.**
+
+- **Per-user answer.** On Windows `list_upgradable` runs `winget upgrade` in each signed-in user's session through the user-session bridge (`yuzu-session-helper.exe`, started by the scheduled task `YuzuSessionHelper`), because winget is installed per user. The agent service account has no winget. A call reaches every signed-in user, or the one named by the new `session_user` parameter, and each reached session's rows start with an agent-written `user|<account>` row and a `session|<id>` row, followed by that user's `upgradable|...` rows.
+- **Unattended device.** With nobody signed in, or the task or helper absent, the answer is `status|not_reachable`: a policy or bundle step that reads this action on an unattended device reads `not_reachable`, never an empty list or an "up to date" row.
+- **Rows name the user.** The rows say which account's installed software they list. The read permission is the plugin's ordinary one; no `Forensics:Read` is needed.
+- **Linux and macOS.** The action runs in the agent, not in a session: `session_user` is an ordinary parameter there and is ignored.
+- **Time.** The call is declared with 120 seconds. winget's own ceiling is 60 seconds, and it is stopped 5 seconds before the call's time ends; with 5 seconds or less left it is not started and the answer is `UNAVAILABLE` with `software_actions:no_time_left`.
+
 ## ⚠️ Breaking: a `service` tag write no longer creates a `Service: <value>` management group (#6352)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
