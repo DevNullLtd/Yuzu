@@ -1483,3 +1483,27 @@ TEST_CASE("capability catalogue: msi_packages.installer_records pins its exact c
     CHECK(classified->securable == "Inventory");
     CHECK(classified->execute_gate == ExecuteGate::None);
 }
+
+/// Exact-row pin for `san_inventory`: both actions are ReadOnly/None on the `Inventory` securable
+/// with no execute gate. The generic invariants above accept any seeded securable and any dispatch
+/// class, so only this pin catches a silent re-typing.
+TEST_CASE("capability catalogue: san_inventory.fc_hba and san_inventory.iscsi pin their exact "
+          "classification",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_san_inventory();
+    REQUIRE(rows.size() == 2);
+    for (const auto action : {"fc_hba", "iscsi"}) {
+        INFO("action " << action);
+        const auto it =
+            std::find_if(rows.begin(), rows.end(), [&](const auto& r) { return r.action == action; });
+        REQUIRE(it != rows.end());
+        CHECK(it->plugin == "san_inventory");
+        CHECK(it->dispatch_class == DispatchClass::ReadOnly);
+        CHECK(it->mutability == Mutability::None);
+        CHECK(it->securable == "Inventory");
+        CHECK(it->operation == authz::Operation::Read);
+        CHECK(it->risk_tier == authz::RiskTier::Low);
+        CHECK_FALSE(it->system_reserved);
+        CHECK(it->execute_gate == ExecuteGate::None);
+    }
+}
