@@ -31,6 +31,7 @@
 #include "capability_decls/plugin_action_catalogue_execution_artifacts.hpp"
 #include "capability_decls/plugin_action_catalogue_windows_optional_features.hpp"
 #include "capability_decls/plugin_action_catalogue_peripherals.hpp"
+#include "capability_decls/plugin_action_catalogue_san_inventory.hpp"
 #include "capability_decls/plugin_action_catalogue_printing.hpp"
 #include "capability_decls/plugin_action_catalogue_browser_policy.hpp"
 #include "capability_decls/plugin_action_catalogue_update_source_trust.hpp"
@@ -166,6 +167,7 @@ struct LabeledSpan {
         {"execution_artifacts", capdecls::plugin_action_catalogue_execution_artifacts(), false},
         {"windows_optional_features", capdecls::plugin_action_catalogue_windows_optional_features(), false},
         {"peripherals", capdecls::plugin_action_catalogue_peripherals(), false},
+        {"san_inventory", capdecls::plugin_action_catalogue_san_inventory(), false},
         {"printing", capdecls::plugin_action_catalogue_printing(), false},
         {"browser_policy", capdecls::plugin_action_catalogue_browser_policy(), false},
         {"update_source_trust", capdecls::plugin_action_catalogue_update_source_trust(), false},
@@ -211,6 +213,7 @@ struct LabeledSpan {
         capdecls::plugin_action_catalogue_execution_artifacts(),
         capdecls::plugin_action_catalogue_windows_optional_features(),
         capdecls::plugin_action_catalogue_peripherals(),
+        capdecls::plugin_action_catalogue_san_inventory(),
         capdecls::plugin_action_catalogue_printing(),
         capdecls::plugin_action_catalogue_browser_policy(),
         capdecls::plugin_action_catalogue_update_source_trust(),
