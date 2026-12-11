@@ -1943,8 +1943,9 @@ groups:
       # /readyz does not report it. So this fires when refusals for that reason
       # were counted in every 2-minute window for 3 minutes. At a 15 s scrape
       # that can be after about 90 s of refusals, and the expression stays true
-      # for up to about 2 minutes after the last one; it is not true while
-      # refusals are counted less often than about once per 2-minute window.
+      # for up to about 2 minutes after the last one; it does not stay true for
+      # the 3-minute hold while refusals are counted less often than about once
+      # per 2-minute window.
       # No job matcher, like the other yuzu_gw_* rules: the series is selected
       # by its name under whatever job name the gateway is scraped. The series
       # is pre-seeded at 0 (yuzu_gw_telemetry.erl), so the first refusal of a
