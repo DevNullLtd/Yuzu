@@ -7,10 +7,10 @@
 /// reported (`InventoryStore`, distinct from the daily-sync
 /// `SoftwareInventoryStore`/`DeviceInventoryStore` pair — ADR-0016 — and from
 /// the `/inventory` dashboard's `InventoryRoutes` class, which reads THOSE
-/// two typed stores, not this one). Every handler body is copied verbatim
-/// from server.cpp; the changes are the receiver (`web_server_->` ->
-/// `sink.`) and the member access (`inventory_store_.` -> `deps.store->`);
-/// the gate was later moved from a plain permission check onto the fleet-read gate (see GATE).
+/// two typed stores, not this one). The handler bodies were extracted from
+/// server.cpp (receiver `web_server_->` -> `sink.`, member access
+/// `inventory_store_.` -> `deps.store->`); since then the gate moved from a plain permission
+/// check onto the fleet-read gate (see GATE) and the store reads take the scope (see CONFINEMENT).
 ///
 /// NAMESPACE: `yuzu::server::data_inventory`, not `yuzu::server::inventory`
 /// — deliberately, to avoid colliding with `InventoryDeviceRow` (`inventory_types.hpp`) /
@@ -36,12 +36,17 @@
 /// closure is a 503, never an unrestricted read. The gate REPLACES a permission check; never stack
 /// a `perm_fn` in front of it.
 ///
-/// CONFINEMENT: the scope is the store's `agent_ids` pushdown, so a device outside the caller's
-/// scope reads exactly like one that has reported nothing: the same 404 on the single-record
-/// route, no rows on `query`, and `tables` counts only the caller's devices. Wire shapes
-/// (`{tables,count}`, `{results,count,...}`), the poison exclusion and the legacy error envelope
-/// (no A4 `retry_after_ms` on a store degrade) are unchanged; there is deliberately no `offset`
-/// here (the versioned twin pages).
+/// CONFINEMENT: the scope is the store's `InventoryAgentScope` pushdown, so a device outside the
+/// caller's scope reads exactly like one that has reported nothing: the same 404 on the
+/// single-record route, no rows on `query`, and `tables` counts only the caller's devices. Wire
+/// shapes (`{tables,count}`, `{results,count,...}`), the poison exclusion and the legacy error
+/// envelope (no A4 `retry_after_ms` on a store degrade) are unchanged; there is deliberately no
+/// `offset` here (the versioned twin pages).
+///
+/// REQUEST IDS: an `agent_id` or `plugin` (path segment or `query` body) carrying a byte below
+/// 0x20, or an `agent_id` over 256 bytes, is a 400 before any store call
+/// (`inventory_read::validate_request_ids`). The routes otherwise keep their own request parsing,
+/// which is not the versioned twins' (`inventory_model.hpp`).
 
 #include "authz_gates.hpp" // authz::FleetReadGate
 

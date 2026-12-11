@@ -388,6 +388,55 @@ TEST_CASE("POST /api/inventory/query: happy path filters by agent_id",
     CHECK(body["results_excluded_by_poison"] == 0);
 }
 
+// A NUL or another byte below 0x20 cannot be bound by the store. Without the shared refusal an
+// UNRESTRICTED caller's id reaches the store and the route answers a degraded 503 for a permanent
+// error. The legacy routes keep their own body shape (code + message + meta, no retry hint).
+// Kills: removing `validate_request_ids` from the single-record handler or from the query handler:
+// each answers a non-400.
+TEST_CASE("data_inventory_routes: an agent_id or plugin with a NUL or control byte is a 400, "
+          "before any store read",
+          "[server][routes][data_inventory_routes][rest][pg][security]") {
+    PgHarness h;
+    h.store->upsert("agent-a", "src_a", R"({"n":1})", 100);
+    const std::string agent_msg = "agent_id must be at most 256 bytes with no byte below 0x20";
+    const std::string plugin_msg = "plugin must not contain a byte below 0x20";
+    const auto check_400 = [&](const std::unique_ptr<httplib::Response>& res,
+                               const std::string& message) {
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        const auto j = json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j.at("error").at("code") == 400);
+        CHECK(j.at("error").at("message") == message);
+        CHECK(j.at("meta").at("api_version") == "v1");
+        CHECK_FALSE(j.at("error").contains("retry_after_ms"));
+    };
+
+    for (const char* esc : {R"(\u0000)", R"(\u001f)", R"(\n)"}) {
+        INFO(esc);
+        check_400(h.sink.Post("/api/inventory/query", std::string(R"({"agent_id":"ab)") + esc +
+                                                          R"(cd"})"),
+                  agent_msg);
+        check_400(h.sink.Post("/api/inventory/query", std::string(R"({"plugin":"ab)") + esc +
+                                                          R"(cd"})"),
+                  plugin_msg);
+    }
+    for (const char byte : {'\0', '\x1f', '\x01'}) {
+        const std::string id = std::string("ab") + byte + "cd";
+        INFO(static_cast<int>(byte));
+        check_400(h.sink.Get("/api/inventory/" + id + "/src_a"), agent_msg);
+        check_400(h.sink.Get("/api/inventory/agent-a/" + id), plugin_msg);
+    }
+    check_400(h.sink.Get("/api/inventory/" + std::string(257, 'a') + "/src_a"), agent_msg);
+
+    // A normal id still reads; an absent one is a 404, not a 400.
+    auto ok = h.sink.Post("/api/inventory/query", R"({"agent_id":"agent-a","plugin":"src_a"})");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK(h.sink.Get("/api/inventory/agent-a/src_a")->status == 200);
+    CHECK(h.sink.Get("/api/inventory/ghost/src_a")->status == 404);
+}
+
 TEST_CASE("POST /api/inventory/query: since and until are presence-tracked and until of zero and "
           "malformed bounds are a 400 (#4644)",
           "[server][routes][data_inventory_routes][rest][pg]") {

@@ -3097,6 +3097,50 @@ TEST_CASE("POST /api/v1/inventory/evaluate: a poisoned record is flagged via "
     CHECK(body["results_excluded_by_poison"] == 1);
 }
 
+// UP-9 / CH-9: an evaluation over a read that hit its 5000-row cap says so. The matches it returns
+// are then those of the newest 5000 records only, and the flag is the only signal that devices
+// beyond them were not read, so a caller must never see a cap-limited answer without it.
+// Kills: the evaluate route dropping `result_truncated_by_cap` (or the `&inv_truncated` it passes
+// to the store): the 5001-row case goes red; and raising the flag on a read that was not cut: the
+// 4999-row case goes red.
+TEST_CASE("POST /api/v1/inventory/evaluate: a read cut at the 5000-row cap is flagged "
+          "result_truncated_by_cap, a read under it is not",
+          "[pg][result_set][inventory][inventory_eval]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    const auto seed = [&](int first, int last) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+            "SELECT 'agent-' || g, 'custom', '{\"field1\":\"match\"}', g "
+            "FROM generate_series($1::int, $2::int) AS g",
+            std::vector<std::string>{std::to_string(first), std::to_string(last)});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    };
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    const std::string body =
+        R"({"conditions":[{"plugin":"custom","field":"field1","op":"exists","value":""}]})";
+
+    seed(1, 4999);
+    int status = 0;
+    auto under = h.post("/api/v1/inventory/evaluate", body, status);
+    REQUIRE(status == 200);
+    CHECK(under["data"].size() == 4999);
+    CHECK_FALSE(under.contains("result_truncated_by_cap"));
+
+    seed(5000, 5001); // 5001 rows now: one more than the read's cap
+    auto over = h.post("/api/v1/inventory/evaluate", body, status);
+    REQUIRE(status == 200);
+    CHECK(over["data"].size() == 5000); // the newest 5000 only
+    REQUIRE(over.contains("result_truncated_by_cap"));
+    CHECK(over["result_truncated_by_cap"] == true);
+}
+
 // #4496: the healthy-only sibling of the test above - proves the field is
 // absent, not merely 0-but-present-as-a-false-positive, when nothing was
 // excluded (same "absent when zero" convention as `result_truncated_by_cap`

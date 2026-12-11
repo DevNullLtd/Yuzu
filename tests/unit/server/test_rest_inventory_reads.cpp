@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -547,4 +548,159 @@ TEST_CASE("REST inventory reads: a store degrade is a 503 with an honest retry h
         CHECK(j.at("error").at("remediation") == "retry the request");
         CHECK_FALSE(j.contains("data"));
     }
+}
+
+// -- The stored text reaches the client untouched --------------------------------------------------
+
+namespace {
+
+// A blob a DOM round-trip would change: a duplicate key, an integer beyond 64 bits, an exponent
+// spelling, a trailing zero, a non-ASCII character and an escaped NUL (the two characters
+// backslash-u, never a NUL byte).
+const std::string kFidelityBlob =
+    R"({"x":1,"x":2,"n":123456789012345678901234567890,"e":1E2,"f":1.50,"u":"é\u0000","z":[0.10,1e-7]})";
+
+// `{"agent_id":..,"plugin":..,"data":<stored text>,"collected_at":N}`: the substring a record holds.
+std::string record_text(const std::string& agent, const std::string& plugin,
+                        const std::string& stored, std::int64_t at) {
+    return R"({"agent_id":")" + agent + R"(","plugin":")" + plugin + R"(","data":)" + stored +
+           R"(,"collected_at":)" + std::to_string(at) + "}";
+}
+
+} // namespace
+
+// Kills: re-serialising the stored text through a DOM on either route (the duplicate key collapses,
+// the big integer becomes a double, 1E2 becomes 100.0): the byte comparison goes red. The check is
+// on the raw response substring, never on a parsed value.
+TEST_CASE("REST inventory reads: a stored blob is served byte for byte on query and on get",
+          "[rest][inventory_reads][pg]") {
+    REQUIRE_PG_RIG(rig);
+    rig.store->upsert("agent-a", "src_f", kFidelityBlob, 300);
+    ReadsHarness h{&*rig.store};
+
+    auto q = h.sink.Post("/api/v1/inventory/query", R"({"plugin":"src_f"})");
+    REQUIRE(q);
+    REQUIRE(q->status == 200);
+    CHECK(q->body.find(record_text("agent-a", "src_f", kFidelityBlob, 300)) != std::string::npos);
+    CHECK(json::parse(q->body, nullptr, false).is_object()); // and the whole response still parses
+
+    auto g = h.sink.Get("/api/v1/inventory/agent-a/src_f");
+    REQUIRE(g);
+    REQUIRE(g->status == 200);
+    CHECK(g->body.find(record_text("agent-a", "src_f", kFidelityBlob, 300)) != std::string::npos);
+    CHECK(json::parse(g->body, nullptr, false).is_object());
+}
+
+TEST_CASE("REST inventory reads: whitespace around a stored blob is trimmed, nothing inside is",
+          "[rest][inventory_reads][pg]") {
+    REQUIRE_PG_RIG(rig);
+    rig.store->upsert("agent-a", "src_w", "  \n{ \"a\" :  [1,\n 2] }\t\n", 300);
+    ReadsHarness h{&*rig.store};
+    auto g = h.sink.Get("/api/v1/inventory/agent-a/src_w");
+    REQUIRE(g);
+    REQUIRE(g->status == 200);
+    CHECK(g->body.find(record_text("agent-a", "src_w", "{ \"a\" :  [1,\n 2] }", 300)) !=
+          std::string::npos);
+}
+
+// Kills: a key-count bound coming back (the 5,000-key blob would be excluded from the page and
+// answer 404 on get), and a DOM parse (a 5,000-key object would no longer be byte-identical).
+TEST_CASE("REST inventory reads: a blob with many keys is served, never excluded or a 404",
+          "[rest][inventory_reads][pg]") {
+    REQUIRE_PG_RIG(rig);
+    std::string wide = "{";
+    for (int i = 0; i < 5000; ++i)
+        wide += (i ? ",\"k" : "\"k") + std::to_string(i) + "\":1";
+    wide += "}";
+    rig.store->upsert("agent-w", "src_w", wide, 300);
+    ReadsHarness h{&*rig.store};
+
+    auto q = h.sink.Post("/api/v1/inventory/query", R"({"plugin":"src_w"})");
+    REQUIRE(q);
+    REQUIRE(q->status == 200);
+    CHECK(q->body.find(record_text("agent-w", "src_w", wide, 300)) != std::string::npos);
+    const auto j = json::parse(q->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j.at("results_excluded_by_poison") == 0);
+    CHECK(j.at("pagination").at("total") == 1);
+
+    auto g = h.sink.Get("/api/v1/inventory/agent-w/src_w");
+    REQUIRE(g);
+    CHECK(g->status == 200);
+    CHECK(g->body.find(record_text("agent-w", "src_w", wide, 300)) != std::string::npos);
+}
+
+TEST_CASE("REST inventory reads: text that is not JSON is served as a JSON string, valid or not "
+          "as a whole",
+          "[rest][inventory_reads][pg]") {
+    REQUIRE_PG_RIG(rig);
+    rig.store->upsert("agent-t", "src_t", "not json {\"a\":\"q\\\"\"", 300);
+    rig.store->upsert("agent-u", "src_u", "{\"a\":1} trailing", 200);
+    ReadsHarness h{&*rig.store};
+    auto q = h.sink.Post("/api/v1/inventory/query", R"({"limit":10})");
+    REQUIRE(q);
+    REQUIRE(q->status == 200);
+    const auto j = json::parse(q->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    REQUIRE(j.at("data").size() == 2);
+    CHECK(j.at("data").at(0).at("data") == "not json {\"a\":\"q\\\"\"");
+    CHECK(j.at("data").at(1).at("data") == "{\"a\":1} trailing");
+}
+
+// -- A request id carrying a control byte is a 400 before any store read ----------------------------
+
+// A NUL cannot be bound by the store. Without the shared refusal an UNRESTRICTED caller's NUL
+// reaches the store and the route answers a degraded 503 with a retry hint for a permanent error.
+// Kills: removing `validate_request_ids` from parse_query_args (query), from the single-record
+// handler (get) or from evaluate: each answers 503, not 400.
+TEST_CASE("REST inventory reads: an agent_id or plugin with a NUL or control byte is a 400 with "
+          "the shared message, on query, get and evaluate",
+          "[rest][inventory_reads][pg][security]") {
+    REQUIRE_PG_RIG(rig);
+    rig.store->upsert("agent-a", "src_a", R"({"n":1})", 100);
+    ReadsHarness h{&*rig.store};
+
+    const std::string agent_msg = "agent_id must be at most 256 bytes with no byte below 0x20";
+    const std::string plugin_msg = "plugin must not contain a byte below 0x20";
+    const auto check_400 = [&](const std::unique_ptr<httplib::Response>& res,
+                               const std::string& message) {
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        const auto j = json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j.at("error").at("code") == 400);
+        CHECK(j.at("error").at("message") == message);
+        CHECK(j.at("error").at("retry_after_ms").is_null()); // permanent: never a retry hint
+        CHECK_FALSE(j.contains("data"));
+    };
+
+    // JSON escapes carry the control bytes in a body (a raw control byte is not valid JSON).
+    for (const char* esc : {R"(\u0000)", R"(\u001f)", R"(\n)"}) {
+        INFO(esc);
+        check_400(h.sink.Post("/api/v1/inventory/query", std::string(R"({"agent_id":"ab)") + esc +
+                                                              R"(cd"})"),
+                  agent_msg);
+        check_400(h.sink.Post("/api/v1/inventory/query", std::string(R"({"plugin":"ab)") + esc +
+                                                              R"(cd"})"),
+                  plugin_msg);
+        check_400(h.sink.Post("/api/v1/inventory/evaluate",
+                              std::string(R"({"conditions":[],"agent_id":"ab)") + esc + R"(cd"})"),
+                  agent_msg);
+    }
+    // Path segments carry the raw bytes.
+    for (const char byte : {'\0', '\x1f', '\x01'}) {
+        const std::string id = std::string("ab") + byte + "cd";
+        INFO(static_cast<int>(byte));
+        check_400(h.sink.Get("/api/v1/inventory/" + id + "/src_a"), agent_msg);
+        check_400(h.sink.Get("/api/v1/inventory/agent-a/" + id), plugin_msg);
+    }
+    // An agent_id over 256 bytes is refused on the same rule.
+    check_400(h.sink.Get("/api/v1/inventory/" + std::string(257, 'a') + "/src_a"), agent_msg);
+
+    // A normal id still reads, and so does an absent one (a 404, not a 400).
+    auto ok = h.sink.Post("/api/v1/inventory/query", R"({"agent_id":"agent-a","plugin":"src_a"})");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK(h.sink.Get("/api/v1/inventory/agent-a/src_a")->status == 200);
+    CHECK(h.sink.Get("/api/v1/inventory/ghost/src_a")->status == 404);
 }

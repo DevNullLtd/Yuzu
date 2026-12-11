@@ -699,7 +699,7 @@ std::string tool_result_split(std::string_view content_text, std::string_view st
 std::string inventory_page_result(const inventory_read::Page& page, bool store_truncated,
                                   bool confined) {
     JObj o;
-    o.raw("results", inventory_read::json_text(page.records));
+    o.raw("results", page.records_json);
     if (confined)
         o.add("scope_basis", "authority_scoped");
     o.add("result_truncated_by_cap", store_truncated);
@@ -1010,14 +1010,14 @@ static const ToolDef kTools[] = {
      "that the paging ceiling was reached and the query must be narrowed with `since`/`until`, "
      "`plugin` or `agent_id`), `result_truncated_by_cap` (the row limit or the 8 MiB response "
      "budget was reached: more rows may exist), `results_excluded_by_poison` (rows left out "
-     "because the stored blob nests too deeply or holds an object of more than 2000 keys) and, "
+     "because the stored blob nests too deeply) and, "
      "when one row alone exceeds the response budget, `results_excluded_by_size`. Paging is best "
      "effort: a row written or removed between two pages moves the boundary. A wrong-typed "
      "argument is an error, never ignored. Requires Inventory:Read; a management-group-confined "
      "caller reads only its own devices' rows (the scope is applied before `limit` and `offset`, so "
      "a page is full of them and `scope_basis` is `authority_scoped`). A service-scoped token is "
-     "refused. An unavailable store is a retryable error "
-     "(`retry_after_ms`), never an empty result.",
+     "refused. A degraded read is a retryable error (`retry_after_ms`); a store that is not "
+     "available answers a plain internal error. Never an empty result.",
      R"({"type":"object","properties":{"agent_id":{"type":"string","maxLength":256,"description":"Only this agent's rows"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's rows"},"since":{"type":"integer","minimum":0,"description":"Inclusive lower bound on the collection time, epoch seconds"},"until":{"type":"integer","minimum":1,"description":"Inclusive upper bound on the collection time, epoch seconds"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Page size, 1..1000. Above 1000 is clamped to 1000; below 1 or not an integer is an error"},"offset":{"type":"integer","minimum":0,"maximum":100000,"default":0,"description":"Rows to skip; use the previous page's next_offset. Never clamped: above 100000 is an error"}}})",
      R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_offset":{"type":["integer","null"],"description":"The offset of the next page, or null when there is none to name"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_offset","results_excluded_by_poison"]})j"},
 
@@ -1026,8 +1026,8 @@ static const ToolDef kTools[] = {
      "agents that reported each and the latest collection time. The typed daily-sync sources are "
      "not listed; use their typed tools. Requires Inventory:Read; a management-group-confined caller "
      "sees the counts and times over its own devices only (`scope_basis` is `authority_scoped`). A "
-     "service-scoped token is refused. An unavailable store is a retryable error "
-     "(`retry_after_ms`), never an empty list.",
+     "service-scoped token is refused. A degraded read is a retryable error (`retry_after_ms`); a "
+     "store that is not available answers a plain internal error. Never an empty list.",
      R"({"type":"object","properties":{}})",
      R"j({"type":"object","properties":{"tables":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"agent_count":{"type":"integer"},"last_collected":{"type":"integer"}},"required":["plugin","agent_count","last_collected"]}},"scope_basis":{"type":"string","description":"authority_scoped when the list was narrowed to the caller's authority"}},"required":["tables"]})j"},
 
@@ -1041,8 +1041,8 @@ static const ToolDef kTools[] = {
      "`results_excluded_by_poison` and, when set, `results_excluded_by_size`. A wrong-typed "
      "argument is an error, never ignored. Requires Inventory:Read; an agent outside a "
      "management-group-confined caller's scope reads as one with no data (an empty `results`). A "
-     "service-scoped token is refused. An unavailable store is a retryable error "
-     "(`retry_after_ms`), never an empty result.",
+     "service-scoped token is refused. A degraded read is a retryable error (`retry_after_ms`); a "
+     "store that is not available answers a plain internal error. Never an empty result.",
      R"({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Agent ID"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's row"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":1000,"description":"Page size, 1..1000. Above 1000 is clamped to 1000; below 1 or not an integer is an error"},"offset":{"type":"integer","minimum":0,"maximum":100000,"default":0,"description":"Rows to skip; use the previous page's next_offset"}},"required":["agent_id"]})",
      R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_offset":{"type":["integer","null"],"description":"The offset of the next page, or null when there is none to name"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_offset","results_excluded_by_poison"]})j"},
 
@@ -1507,7 +1507,7 @@ static const ToolDef kTools[] = {
      R"j("workflow_id":{"type":"string","maxLength":128,"pattern":"^[A-Za-z0-9_-]{1,128}$","description":"Exact workflow filter"},)j"
      R"j("status":{"type":"string","enum":["pending","running","completed","failed","cancelled"],"description":"Exact status filter"},)j"
      R"j("since":{"type":"integer","minimum":0,"maximum":9007199254740992,"description":"Runs started at or after this epoch second"},)j"
-     R"j("until":{"type":"integer","minimum":1,"maximum":9007199254740992,"description":"Runs started strictly before this epoch second; must not be before since"},)j"
+     R"j("until":{"type":"integer","minimum":0,"maximum":9007199254740992,"description":"Runs started strictly before this epoch second; must not be before since"},)j"
      R"j("limit":{"type":"integer","default":50,"minimum":1,"maximum":500,"description":"Page size; above 500 is clamped"},)j"
      R"j("cursor":{"type":"string","maxLength":2048,"description":"next_cursor from the previous page; not combinable with latest_per_workflow"},)j"
      R"j("latest_per_workflow":{"type":"boolean","default":false,"description":"At most one (the newest visible) run per workflow, ordered by workflow_id"})j"

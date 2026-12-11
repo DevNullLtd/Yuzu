@@ -1,8 +1,8 @@
 /**
  * test_inventory_model.cpp - the pure shared generic-inventory read model
  * (inventory_model.{hpp,cpp}): request parsing, the agent-scope derivation, the record and table
- * projections, the depth guard and the next-offset arithmetic. No Postgres: every input is a plain
- * value.
+ * projections (the stored text is spliced verbatim), the depth guard and the next-offset
+ * arithmetic. No Postgres: every input is a plain value.
  */
 
 #include "inventory_model.hpp"
@@ -50,6 +50,25 @@ std::string wide_object(std::size_t n) {
         s += "\"k" + std::to_string(i) + "\":1";
     }
     return s + "}";
+}
+
+// The page's records as a parsed array (for structure checks; byte checks use records_json).
+json page_records(const Page& page) {
+    const auto j = json::parse(page.records_json, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    REQUIRE(j.is_array());
+    return j;
+}
+
+// The exact bytes the page holds for one row's `data`, for a blob stored as `stored`.
+std::string data_bytes(const std::string& stored) {
+    const auto t = project_record(rec("a", "p", stored, 1));
+    REQUIRE(t.has_value());
+    const std::string head = R"({"agent_id":"a","plugin":"p","data":)";
+    const std::string tail = R"(,"collected_at":1})";
+    REQUIRE(t->starts_with(head));
+    REQUIRE(t->ends_with(tail));
+    return t->substr(head.size(), t->size() - head.size() - tail.size());
 }
 
 InventoryPageInfo info(bool row_limit, bool byte_capped, std::int64_t candidates,
@@ -251,6 +270,57 @@ TEST_CASE("parse_get_args: limit and offset follow the same rules, maximum 1000"
     CHECK(off.error().message == "offset must be between 0 and 100000");
 }
 
+// ── request ids: control bytes are refused before any store call ─────────────
+
+TEST_CASE("request ids: a NUL or another byte below 0x20 is refused on every parser",
+          "[inventory_model]") {
+    const std::string nul("ab\0cd", 5);
+    const std::string unit_sep = "ab\x1f";
+    const std::string newline = "ab\ncd";
+    for (const std::string& bad : {nul, unit_sep, newline, std::string("\x01")}) {
+        INFO(bad.size());
+        SECTION("query agent_id") {
+            const auto a = parse_query_args(json{{"agent_id", bad}});
+            REQUIRE_FALSE(a.has_value());
+            CHECK(a.error().field == "agent_id");
+            CHECK(a.error().message == "agent_id must be at most 256 bytes with no byte below 0x20");
+        }
+        SECTION("query plugin") {
+            const auto a = parse_query_args(json{{"plugin", bad}});
+            REQUIRE_FALSE(a.has_value());
+            CHECK(a.error().field == "plugin");
+            CHECK(a.error().message == "plugin must not contain a byte below 0x20");
+        }
+        SECTION("get agent_id") {
+            const auto a = parse_get_args(json{{"agent_id", bad}});
+            REQUIRE_FALSE(a.has_value());
+            CHECK(a.error().field == "agent_id");
+            CHECK(a.error().message == "agent_id must be at most 256 bytes with no byte below 0x20");
+        }
+        SECTION("get plugin") {
+            const auto a = parse_get_args(json{{"agent_id", "a"}, {"plugin", bad}});
+            REQUIRE_FALSE(a.has_value());
+            CHECK(a.error().field == "plugin");
+        }
+        SECTION("the path-segment helper") {
+            REQUIRE(validate_request_ids(bad, "p").has_value());
+            REQUIRE(validate_request_ids("a", bad).has_value());
+            CHECK(validate_request_ids(bad, "p")->message ==
+                  "agent_id must be at most 256 bytes with no byte below 0x20");
+        }
+    }
+}
+
+TEST_CASE("request ids: an agent_id over 256 bytes is refused, 256 is kept, a normal id passes",
+          "[inventory_model]") {
+    CHECK(validate_request_ids(std::string(256, 'a'), "p") == std::nullopt);
+    REQUIRE(validate_request_ids(std::string(257, 'a'), "p").has_value());
+    CHECK(validate_request_ids("agent-1", "hardware_info") == std::nullopt);
+    CHECK(validate_request_ids("", "") == std::nullopt); // empty is each caller's own rule
+    CHECK(parse_query_args(json{{"agent_id", std::string(257, 'a')}}).has_value() == false);
+    CHECK(parse_query_args(json{{"agent_id", "agent-1"}, {"plugin", "hardware_info"}}).has_value());
+}
+
 // ── effective_agent_set ──────────────────────────────────────────────────────
 
 TEST_CASE("effective_agent_set: the truth table", "[inventory_model]") {
@@ -289,42 +359,100 @@ TEST_CASE("effective_agent_set: the truth table", "[inventory_model]") {
 
 // ── projections ──────────────────────────────────────────────────────────────
 
-TEST_CASE("project_record: data is a JSON value when valid, a string otherwise",
+TEST_CASE("project_record: data is the stored text spliced verbatim when valid JSON",
           "[inventory_model]") {
-    SECTION("valid JSON is embedded as a value, key order preserved") {
-        const auto j = project_record(rec("agent-1", "hardware_info", R"({"z":1,"a":[1,2]})", 42));
-        REQUIRE(j.has_value());
-        CHECK(json_text(*j) ==
-              R"({"agent_id":"agent-1","plugin":"hardware_info","data":{"z":1,"a":[1,2]},)"
-              R"("collected_at":42})");
-        CHECK((*j)["data"].is_object());
+    const auto j = project_record(rec("agent-1", "hardware_info", R"({"z":1,"a":[1,2]})", 42));
+    REQUIRE(j.has_value());
+    CHECK(*j == R"({"agent_id":"agent-1","plugin":"hardware_info","data":{"z":1,"a":[1,2]},)"
+                R"("collected_at":42})");
+}
+
+TEST_CASE("project_record: the stored text reaches the client byte for byte",
+          "[inventory_model]") {
+    // A duplicate key, an integer beyond 64 bits, an exponent spelling, a non-ASCII character and
+    // an escaped NUL: re-serialising through a DOM would change every one of these.
+    const std::string stored =
+        R"({"x":1,"x":2,"n":123456789012345678901234567890,"e":1E2,"u":"é\u0000","f":1.50,)"
+        R"("big":-9223372036854775809,"z":[0.10,1e-7]})";
+    CHECK(data_bytes(stored) == stored);
+
+    // The same blob inside a page.
+    const auto page = project_page({rec("a", "p", stored, 7)}, InventoryPageInfo{}, 0);
+    CHECK(page.records_json == R"([{"agent_id":"a","plugin":"p","data":)" + stored +
+                                   R"(,"collected_at":7}])");
+}
+
+TEST_CASE("project_record: only ASCII JSON whitespace around the stored text is trimmed",
+          "[inventory_model]") {
+    CHECK(data_bytes(" \t\r\n{ \"a\" :  [1,\n 2] }\n\r\t ") == "{ \"a\" :  [1,\n 2] }");
+    // A non-ASCII space is not JSON whitespace, so that text is not a JSON value at all.
+    const auto text = data_bytes(std::string("\xC2\xA0{\"a\":1}"));
+    CHECK(text.front() == '"');
+}
+
+TEST_CASE("project_record: a bare JSON scalar is spliced as a scalar", "[inventory_model]") {
+    CHECK(data_bytes("17") == "17");
+    CHECK(data_bytes("1E2") == "1E2");
+    CHECK(data_bytes("true") == "true");
+    CHECK(data_bytes("null") == "null");
+    CHECK(data_bytes(R"("text")") == R"("text")");
+    CHECK(data_bytes("[]") == "[]");
+}
+
+TEST_CASE("project_record: text that is not valid JSON is a JSON string", "[inventory_model]") {
+    SECTION("garbage, truncation, trailing text, two values, comments") {
+        for (const std::string bad : {std::string("not json {"), std::string("{\"a\":"),
+                                      std::string("{\"a\":1} x"), std::string("{} {}"),
+                                      std::string("{\"a\":1,}"), std::string("[1,2"),
+                                      std::string("// c\n{}"), std::string("NaN")}) {
+            INFO(bad);
+            const auto text = data_bytes(bad);
+            const auto parsed = json::parse(text, nullptr, false);
+            REQUIRE_FALSE(parsed.is_discarded());
+            REQUIRE(parsed.is_string());
+            CHECK(parsed.get<std::string>() == bad);
+        }
     }
-    SECTION("text that is not JSON becomes a JSON string") {
-        const auto j = project_record(rec("a", "p", "not json {", 1));
-        REQUIRE(j.has_value());
-        CHECK((*j)["data"].is_string());
-        CHECK((*j)["data"].get<std::string>() == "not json {");
+    SECTION("empty and whitespace-only text are strings") {
+        for (const std::string bad : {std::string(), std::string("   "), std::string("\n")}) {
+            const auto parsed = json::parse(data_bytes(bad), nullptr, false);
+            REQUIRE(parsed.is_string());
+            CHECK(parsed.get<std::string>() == bad);
+        }
     }
-    SECTION("a bare scalar blob is a scalar value, not a string") {
-        const auto j = project_record(rec("a", "p", "17", 1));
-        REQUIRE(j.has_value());
-        CHECK((*j)["data"].is_number_integer());
+    SECTION("a byte-order mark is not JSON here: it would put three bytes before the value") {
+        const std::string bom = std::string("\xEF\xBB\xBF") + R"({"a":1})";
+        const auto parsed = json::parse(data_bytes(bom), nullptr, false);
+        REQUIRE(parsed.is_string());
+        CHECK(parsed.get<std::string>() == bom);
     }
-    SECTION("invalid UTF-8 in a non-JSON blob serialises with a replacement, never throws") {
-        const auto j = project_record(rec("a", "p", std::string("bad \xff byte"), 1));
-        REQUIRE(j.has_value());
-        std::string text;
-        REQUIRE_NOTHROW(text = json_text(*j));
-        CHECK(text.find("bad") != std::string::npos);
+    SECTION("invalid UTF-8 is not JSON: served as a string with a replacement, never thrown") {
+        // Invalid bytes inside what would otherwise be a valid object.
+        const std::string bad = std::string("{\"a\":\"bad \xff byte\"}");
+        std::optional<std::string> text;
+        REQUIRE_NOTHROW(text = project_record(rec("a", "p", bad, 1)));
+        REQUIRE(text.has_value());
+        const auto parsed = json::parse(*text, nullptr, false);
+        REQUIRE_FALSE(parsed.is_discarded()); // the response stays valid JSON
+        REQUIRE(parsed.at("data").is_string());
+        CHECK(parsed.at("data").get<std::string>().find("bad") != std::string::npos);
     }
+}
+
+TEST_CASE("project_record: agent_id and plugin are escaped", "[inventory_model]") {
+    const auto text = project_record(rec("a\"b\\c\n", "p\td", "{}", 3));
+    REQUIRE(text.has_value());
+    const auto parsed = json::parse(*text, nullptr, false);
+    REQUIRE_FALSE(parsed.is_discarded());
+    CHECK(parsed.at("agent_id").get<std::string>() == "a\"b\\c\n");
+    CHECK(parsed.at("plugin").get<std::string>() == "p\td");
+    CHECK(parsed.at("data").is_object());
 }
 
 TEST_CASE("depth guard: a blob at the bound is kept, one past it is excluded",
           "[inventory_model]") {
     // The shared bound is 32 nested containers.
-    const auto at_bound = project_record(rec("a", "p", nested(32), 1));
-    REQUIRE(at_bound.has_value());
-    CHECK((*at_bound)["data"].is_object());
+    CHECK(data_bytes(nested(32)) == nested(32));
 
     const auto past = project_record(rec("a", "p", nested(33), 1));
     CHECK_FALSE(past.has_value());
@@ -333,10 +461,26 @@ TEST_CASE("depth guard: a blob at the bound is kept, one past it is excluded",
     CHECK_FALSE(project_record(rec("a", "p", nested(5000), 1)).has_value());
 
     // Brackets inside a string do not count toward depth.
-    const auto in_string = project_record(rec("a", "p", std::string(R"({"s":")") +
-                                                             std::string(100, '[') + R"("})",
-                                              1));
-    REQUIRE(in_string.has_value());
+    const std::string in_string = std::string(R"({"s":")") + std::string(100, '[') + R"("})";
+    CHECK(data_bytes(in_string) == in_string);
+}
+
+TEST_CASE("a blob with many keys is served, never excluded", "[inventory_model]") {
+    // There is no key-count bound: the stored text is validated by a parse that builds no tree and
+    // then spliced, so the width of an object costs nothing beyond the bytes themselves.
+    for (const std::size_t n : {std::size_t{2000}, std::size_t{2001}, std::size_t{5000},
+                                std::size_t{200000}}) {
+        INFO(n);
+        const auto stored = wide_object(n);
+        CHECK(data_bytes(stored) == stored);
+    }
+    const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 5),
+                                            rec("wide", "p", wide_object(5000), 4),
+                                            rec("c", "p", "{}", 3)};
+    const auto page = project_page(rows, info(true, false, 3, 3), 10);
+    CHECK(page.count == 3);
+    CHECK(page.excluded_by_poison == 0);
+    CHECK(page_records(page).size() == 3);
 }
 
 TEST_CASE("project_tables: plugin, agent_count, last_collected in order", "[inventory_model]") {
@@ -362,12 +506,12 @@ TEST_CASE("project_page: a complete page has no next_offset and no truncation",
     const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 3), rec("b", "p", "{}", 2)};
     const auto page = project_page(rows, info(false, false, 2, 2), 0);
     CHECK(page.count == 2);
-    CHECK(page.records.size() == 2);
+    CHECK(page_records(page).size() == 2);
     CHECK(page.excluded_by_poison == 0);
     CHECK(page.excluded_by_size == 0);
     CHECK_FALSE(page.truncated);
     CHECK_FALSE(page.next_offset.has_value());
-    CHECK(json_text(page.records) ==
+    CHECK(page.records_json ==
           R"([{"agent_id":"a","plugin":"p","data":{},"collected_at":3},)"
           R"({"agent_id":"b","plugin":"p","data":{},"collected_at":2}])");
 }
@@ -415,11 +559,12 @@ TEST_CASE("project_page: a poison-shortened page still advances past the exclude
     const auto page = project_page(rows, info(true, false, 3, 3), 0);
     CHECK(page.count == 2);
     CHECK(page.excluded_by_poison == 1);
-    CHECK(page.records.size() == 2);
+    const auto kept = page_records(page);
+    CHECK(kept.size() == 2);
     CHECK(page.truncated);
     REQUIRE(page.next_offset.has_value());
     CHECK(*page.next_offset == 3); // the store consumed three rows, the poisoned one included
-    for (const auto& r : page.records)
+    for (const auto& r : kept)
         CHECK(r["agent_id"].get<std::string>() != "poisoned");
 }
 
@@ -437,62 +582,7 @@ TEST_CASE("project_page: an unaddressable next page is withheld, truncation stil
 TEST_CASE("project_page: an empty permitted set is an empty, complete page", "[inventory_model]") {
     const auto page = project_page({}, InventoryPageInfo{}, 0);
     CHECK(page.count == 0);
-    CHECK(json_text(page.records) == "[]");
+    CHECK(page.records_json == "[]");
     CHECK_FALSE(page.truncated);
     CHECK_FALSE(page.next_offset.has_value());
-}
-
-// ── key-count bound ─────────────────────────────────────────────────────────
-
-TEST_CASE("project_record: an object at the key bound is kept, one above it is excluded",
-          "[inventory_model]") {
-    const auto at = project_record(rec("a", "p", wide_object(kMaxObjectKeys), 1));
-    REQUIRE(at.has_value());
-    CHECK((*at)["data"].size() == kMaxObjectKeys);
-    CHECK_FALSE(project_record(rec("a", "p", wide_object(kMaxObjectKeys + 1), 1)).has_value());
-}
-
-TEST_CASE("project_record: the key bound is per object, not per blob", "[inventory_model]") {
-    // Two objects, each at the bound, inside an array and a parent object: 4,000+ keys in all.
-    const std::string blob = "{\"x\":" + wide_object(kMaxObjectKeys) + ",\"y\":[" +
-                             wide_object(kMaxObjectKeys) + "]}";
-    CHECK(project_record(rec("a", "p", blob, 1)).has_value());
-    // An oversized object nested below an array is still found.
-    const std::string deep = "[[{\"ok\":1}," + wide_object(kMaxObjectKeys + 1) + "]]";
-    CHECK_FALSE(project_record(rec("a", "p", deep, 1)).has_value());
-}
-
-TEST_CASE("project_record: key text inside strings and invalid JSON do not count",
-          "[inventory_model]") {
-    // A string value full of key-looking text is one string, not keys.
-    std::string noisy = "\"";
-    for (std::size_t i = 0; i < kMaxObjectKeys + 10; ++i)
-        noisy += "\\\"k\\\":1,";
-    noisy += "\"";
-    CHECK(project_record(rec("a", "p", noisy, 1)).has_value());
-    // Text that is not JSON is served as a string, never excluded by the pre-pass.
-    const auto bad = project_record(rec("a", "p", "{not json", 1));
-    REQUIRE(bad.has_value());
-    CHECK((*bad)["data"] == "{not json");
-}
-
-TEST_CASE("project_page: an over-wide row is excluded and next_offset still advances",
-          "[inventory_model]") {
-    const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 5),
-                                            rec("wide", "p", wide_object(kMaxObjectKeys + 1), 4),
-                                            rec("c", "p", wide_object(kMaxObjectKeys), 3)};
-    const auto page = project_page(rows, info(true, false, 3, 3), 10);
-    CHECK(page.count == 2);
-    CHECK(page.excluded_by_poison == 1);
-    REQUIRE(page.records.size() == 2);
-    CHECK(page.records[0]["agent_id"] == "a");
-    CHECK(page.records[1]["agent_id"] == "c");
-    REQUIRE(page.next_offset.has_value());
-    CHECK(*page.next_offset == 13); // the store consumed all three rows, the wide one included
-}
-
-TEST_CASE("project_record: a hostile wide object is bounded in time", "[inventory_model]") {
-    // 200,000 keys parsed into an ordered_json took 20 s before the bound; the pre-pass refuses
-    // it without building the tree. The assertion is the exclusion, not a wall clock.
-    CHECK_FALSE(project_record(rec("a", "p", wide_object(200000), 1)).has_value());
 }

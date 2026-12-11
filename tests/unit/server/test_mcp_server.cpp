@@ -53687,9 +53687,11 @@ TEST_CASE("MCP inventory tools: query_inventory on the shared model",
         CHECK(mcp_inventory_keys(mcp_inventory_text(nlohmann::json::parse(res->body))) == all);
     }
 
-    SECTION("a poisoned row is excluded and counted, and next_offset advances past it") {
-        // 33 levels of nesting is over the shared depth bound; the 2,001-key object is over the
-        // key bound. Both rows are newest, so they sort first.
+    SECTION("a too-deep row is excluded and counted, a many-key row is served, and next_offset "
+            "advances past the excluded one") {
+        // 33 levels of nesting is over the shared depth bound. A 5,000-key object has no bound
+        // of its own: it is validated and spliced like any other blob. Both rows are newer than
+        // the seeded ones, so they sort first.
         std::string deep;
         for (int i = 0; i < 33; ++i)
             deep += R"({"a":)";
@@ -53698,17 +53700,18 @@ TEST_CASE("MCP inventory tools: query_inventory on the shared model",
             deep += "}";
         inventory.upsert("agent-p", "deep", deep, 300);
         std::string wide = "{";
-        for (int i = 0; i < 2001; ++i)
+        for (int i = 0; i < 5000; ++i)
             wide += (i ? ",\"k" : "\"k") + std::to_string(i) + "\":1";
         wide += "}";
         inventory.upsert("agent-w", "wide", wide, 200);
 
         const auto payload = mcp_inventory_text(
             mcp_inventory_call(ts, "query_inventory", {{"limit", 3}}));
-        CHECK(mcp_inventory_keys(payload) == std::vector<std::string>{all[0]});
-        CHECK(payload["results_excluded_by_poison"] == 2);
+        CHECK(mcp_inventory_keys(payload) == std::vector<std::string>{"agent-w/wide", all[0]});
+        CHECK(payload["results_excluded_by_poison"] == 1);
         CHECK(payload["result_truncated_by_cap"] == true);
-        CHECK(payload["next_offset"] == 3); // the store consumed three rows, two of them excluded
+        CHECK(payload["next_offset"] == 3); // the store consumed three rows, one of them excluded
+        CHECK(payload["results"][0]["data"].size() == 5000);
         const auto rest = mcp_inventory_text(
             mcp_inventory_call(ts, "query_inventory", {{"limit", 3}, {"offset", 3}}));
         CHECK(mcp_inventory_keys(rest) == std::vector<std::string>{all[1], all[2]});
@@ -53789,6 +53792,142 @@ TEST_CASE("MCP inventory tools: get_agent_inventory and list_inventory_tables on
         CHECK_FALSE(payload.contains("scope_basis"));
         CHECK(body["result"]["structuredContent"] == payload);
     }
+}
+
+namespace {
+// The raw HTTP response of an inventory tool call (the byte-level tests read its body directly).
+std::unique_ptr<httplib::Response> mcp_inventory_raw(McpTestServer& ts, const std::string& tool,
+                                                     const nlohmann::json& args) {
+    const nlohmann::json req = {{"jsonrpc", "2.0"},
+                                {"method", "tools/call"},
+                                {"id", 1},
+                                {"params", {{"name", tool}, {"arguments", args}}}};
+    auto res = ts.call(req.dump());
+    REQUIRE(res);
+    return res;
+}
+
+// A stored blob a DOM round-trip would change (a repeated key, an integer beyond 64 bits, an
+// exponent spelling, a trailing zero, an escaped NUL spelled backslash-u) that also carries every
+// character a JSON string must escape when the tool's text is embedded in the response: a quote, a
+// backslash, a non-ASCII character, and raw newlines and tabs between tokens (legal JSON
+// whitespace, which a stored pretty-printed blob has).
+const std::string kMcpFidelityBlob =
+    "{\n\t\"x\":1, \"x\":2,\n\t\"n\":123456789012345678901234567890, \"e\":1E2, \"f\":1.50,\n"
+    "\t\"q\":\"say \\\"hi\\\" \\\\ back\\nslash\", \"u\":\"é\\u0000\"\n}";
+
+std::string mcp_record_text(const std::string& agent, const std::string& plugin,
+                            const std::string& stored, std::int64_t at) {
+    return R"({"agent_id":")" + agent + R"(","plugin":")" + plugin + R"(","data":)" + stored +
+           R"(,"collected_at":)" + std::to_string(at) + "}";
+}
+} // namespace
+
+// Kills: serving `data` through a DOM (the repeated key collapses, the big integer becomes a
+// double, 1E2 becomes 100.0) on either tool, and an embedding that does not escape the stored
+// text inside content[0].text. The assertions compare raw substrings, never a parsed value:
+//   - structuredContent is spliced into the response body, so the record text is a substring of
+//     the response body itself;
+//   - content[0].text carries the same body as a JSON STRING, so after the response is parsed
+//     once and the text field read, the record text is a substring of that decoded string.
+TEST_CASE("MCP inventory tools: the stored blob reaches the client byte for byte on query_inventory "
+          "and get_agent_inventory",
+          "[pg][mcp][integration][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_rbac_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    inventory.upsert("agent-f", "src_f", kMcpFidelityBlob, 300);
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.start();
+    const auto expected = mcp_record_text("agent-f", "src_f", kMcpFidelityBlob, 300);
+
+    for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"query_inventory", {{"plugin", "src_f"}}},
+             {"get_agent_inventory", {{"agent_id", "agent-f"}}}}) {
+        INFO(tool);
+        const auto res = mcp_inventory_raw(ts, tool, args);
+        CHECK(res->body.find(expected) != std::string::npos);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded()); // the response as a whole is still valid JSON
+        const auto text = body["result"]["content"][0]["text"].get<std::string>();
+        CHECK(text.find(expected) != std::string::npos);
+        // content[0].text and structuredContent are the same body.
+        CHECK(nlohmann::json::parse(text) == body["result"]["structuredContent"]);
+    }
+}
+
+// Kills: a NUL or another control byte in an agent_id or plugin reaching the store (an
+// unrestricted caller would get the degraded -32603 instead of -32602), on either tool.
+TEST_CASE("MCP inventory tools: an agent_id or plugin with a NUL or control byte is -32602 with "
+          "the shared message, before any store read",
+          "[pg][mcp][integration][inventory][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_rbac_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    mcp_seed_inventory(inventory);
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.start();
+
+    const std::string agent_msg = "agent_id must be at most 256 bytes with no byte below 0x20";
+    const std::string plugin_msg = "plugin must not contain a byte below 0x20";
+    for (const std::string bad : {std::string("ab\0cd", 5), std::string("ab\x1f"),
+                                  std::string("ab\ncd")}) {
+        INFO(bad.size());
+        for (const auto& [tool, args, message] :
+             std::vector<std::tuple<std::string, nlohmann::json, std::string>>{
+                 {"query_inventory", {{"agent_id", bad}}, agent_msg},
+                 {"query_inventory", {{"plugin", bad}}, plugin_msg},
+                 {"get_agent_inventory", {{"agent_id", bad}}, agent_msg},
+                 {"get_agent_inventory", {{"agent_id", "agent-a"}, {"plugin", bad}}, plugin_msg}}) {
+            INFO(tool << " " << args.dump());
+            const auto body = mcp_inventory_call(ts, tool, args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+            CHECK(body["error"]["message"] == message);
+        }
+    }
+    CHECK(ts.audit_log.empty()); // a refused id writes no row
+
+    // A normal id still reads.
+    CHECK(mcp_inventory_keys(mcp_inventory_text(mcp_inventory_call(
+              ts, "query_inventory", {{"agent_id", "agent-a"}, {"plugin", "hardware"}}))) ==
+          std::vector<std::string>{"agent-a/hardware"});
+}
+
+// Kills: get_agent_inventory taking the query default of 100 instead of its own 1000 when no
+// `limit` is named (150 rows come back as 100), and the query default changing to 1000.
+TEST_CASE("MCP inventory tools: get_agent_inventory defaults to a page of 1000, query_inventory "
+          "to 100",
+          "[pg][mcp][integration][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_rbac_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    for (int i = 0; i < 150; ++i)
+        inventory.upsert("agent-many", "src_" + std::to_string(1000 + i), R"({"n":1})", 1000 + i);
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.start();
+
+    const auto get = mcp_inventory_text(
+        mcp_inventory_call(ts, "get_agent_inventory", {{"agent_id", "agent-many"}}));
+    CHECK(get["results"].size() == 150);
+    CHECK(get["next_offset"].is_null());
+    const auto query = mcp_inventory_text(
+        mcp_inventory_call(ts, "query_inventory", {{"agent_id", "agent-many"}}));
+    CHECK(query["results"].size() == 100);
+    CHECK(query["next_offset"] == 100);
+    // An explicit limit still wins on get_agent_inventory.
+    CHECK(mcp_inventory_text(mcp_inventory_call(
+                              ts, "get_agent_inventory", {{"agent_id", "agent-many"}, {"limit", 7}}))["results"]
+              .size() == 7);
 }
 
 TEST_CASE("MCP inventory tools: an unwired store is -32603 and a degraded one is a retryable "
@@ -70146,7 +70285,9 @@ struct InventoryMcpRealGate {
     yuzu::test::ResponseExecutionAuthzPgRig authz;
     yuzu::server::InventoryStore inventory;
     McpTestServer ts;
-    int gate_calls{0};
+    // Atomic: the gate closure runs on an httplib worker thread when the server is reached over a
+    // socket, and the test thread reads the count.
+    std::atomic<int> gate_calls{0};
 
     explicit InventoryMcpRealGate(const std::string& dsn) : authz{dsn}, inventory{authz.pool} {
         REQUIRE(inventory.is_open());
@@ -70316,7 +70457,9 @@ TEST_CASE("MCP inventory tools (real gate): RBAC off leaves every device visible
     auto q = rig.call("query_inventory", nlohmann::json::object());
     REQUIRE(q);
     const auto qp = mcp_inventory_text(nlohmann::json::parse(q->body));
-    CHECK(inv_keys(qp).size() == 5);
+    CHECK(inv_keys(qp) == std::vector<std::string>{"carl-agent/hw", "alice-agent/net",
+                                                   "alice-agent/hw", "bob-agent/net",
+                                                   "bob-agent/hw"});
     CHECK_FALSE(qp.contains("scope_basis"));
 }
 
@@ -70336,6 +70479,32 @@ TEST_CASE("MCP inventory tools (real gate): no grant at all is refused by the ga
         CHECK_FALSE(inv_body_has_foreign(res->body));
         CHECK(res->body.find("MARK-") == std::string::npos);
     }
+}
+
+// A request whose credential does not resolve is the normal 401 for every tool and writes no
+// inventory row. Kills: a handler that reads before the session is resolved.
+TEST_CASE("MCP inventory tools (real gate): an unauthenticated request is a 401 with no rows and "
+          "no gate call",
+          "[pg][mcp][integration][security][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_globally(); // a grant must not matter: there is no session to hold it
+    rig.ts.start("operator");
+    rig.started = true;
+    rig.ts.mock_auth_enabled = false;
+
+    for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"query_inventory", nlohmann::json::object()},
+             {"list_inventory_tables", nlohmann::json::object()},
+             {"get_agent_inventory", {{"agent_id", "bob-agent"}}}}) {
+        INFO(tool);
+        auto res = rig.call(tool, args);
+        REQUIRE(res);
+        CHECK(res->status == 401);
+        CHECK(res->body.find("MARK-") == std::string::npos);
+    }
+    CHECK(rig.gate_calls == 0);
+    CHECK(rig.ts.audit_log.empty());
 }
 
 // Kills: swapping a handler back to a stacked perm_fn; dropping the C8 default-deny class (the
@@ -70378,6 +70547,12 @@ TEST_CASE("MCP inventory tools (real gate): a degraded RBAC read is a 503 with r
                                       /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
                                       /*analytics_store=*/nullptr, rig.authz.oidc_mu,
                                       rig.authz.oidc_provider);
+    // `degraded` is destroyed before `rig`: the gate closure below holds a reference to it, so it
+    // is cleared on every exit, a failed REQUIRE included.
+    struct ClearGate {
+        InventoryMcpRealGate& rig;
+        ~ClearGate() { rig.ts.fleet_read_fn_for_test = {}; }
+    } clear_gate{rig};
     rig.ts.fleet_read_fn_for_test = [&degraded](const httplib::Request& req, httplib::Response& res,
                                                 const std::string& type, const std::string& op)
         -> yuzu::server::authz::FleetReadGate {

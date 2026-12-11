@@ -31,6 +31,7 @@
 #include "audit_store.hpp"
 #include "auth_routes.hpp"
 #include "data_inventory_routes.hpp"
+#include "engine_principal_store.hpp"
 #include "inventory_store.hpp"
 #include "pg/pg_pool.hpp"
 #include "rest_api_v1.hpp"
@@ -45,6 +46,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <initializer_list>
 #include <memory>
@@ -100,7 +102,9 @@ struct Rig {
     RestApiV1 api;
     yuzu::server::test::TestRouteSink sink; // declared AFTER the route owner it registers
 
-    int gate_calls{0}; // how many times the fleet-read gate was entered
+    // How many times the fleet-read gate was entered. Atomic: an httplib worker thread increments
+    // it when a route is served over a socket, and the test thread reads it.
+    std::atomic<int> gate_calls{0};
 
     Rig(const std::string& dsn, Wire wire = Wire::Real, InventoryStore* store_override = nullptr)
         : rig{dsn}, audit_pool{{.conninfo = dsn, .size = 2}}, audit_store{audit_pool},
@@ -423,6 +427,133 @@ TEST_CASE("inventory REST (real gate): a group-only caller reads exactly its own
     CHECK(r.audit_rows("inventory.generic.access_denied").empty());
 }
 
+// Kills (each applied alone to production, this case went red, then reverted): dropping the
+// `q.agent_id` assignment, or the `q.plugin` assignment, in POST /api/v1/inventory/query; dropping
+// the `iq.agent_id` assignment in POST /api/v1/inventory/evaluate. An UNRESTRICTED caller (gary,
+// a global grant) is the one whose named device or source is only the store's own filter: nothing
+// else narrows it, so a dropped assignment hands back the whole fleet.
+TEST_CASE("inventory REST (real gate): an unrestricted caller's named agent_id and plugin narrow "
+          "the read on query and evaluate",
+          "[inventory_reads][authz][pg][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
+    Rig r{db.dsn()};
+    const auto gary = r.mint("gary");
+
+    auto by_agent = r.query(gary, R"({"agent_id":"alice-agent"})");
+    REQUIRE(by_agent.status == 200);
+    CHECK(keys_of(by_agent.j) == Keys{"alice-agent/net", "alice-agent/hw"});
+
+    auto by_plugin = r.query(gary, R"({"plugin":"net"})");
+    REQUIRE(by_plugin.status == 200);
+    CHECK(keys_of(by_plugin.j) == Keys{"carl-agent/net", "alice-agent/net", "bob-agent/net"});
+
+    auto both = r.query(gary, R"({"agent_id":"carl-agent","plugin":"hw"})");
+    REQUIRE(both.status == 200);
+    CHECK(keys_of(both.j) == Keys{"carl-agent/hw"});
+
+    // evaluate with no agent_id matches every device holding the field; with one it matches only
+    // that device.
+    CHECK(matched_agents(r.evaluate(gary).j) ==
+          Keys{"alice-agent", "bob-agent", "bob-agent-2", "carl-agent"});
+    auto named = r.evaluate(gary, R"(,"agent_id":"alice-agent")");
+    REQUIRE(named.status == 200);
+    CHECK(matched_agents(named.j) == Keys{"alice-agent"});
+
+    // The same two filters on the legacy query route.
+    CHECK(lkeys_of(r.lquery(gary, R"({"agent_id":"alice-agent"})").j) ==
+          Keys{"alice-agent/net", "alice-agent/hw"});
+    CHECK(lkeys_of(r.lquery(gary, R"({"plugin":"net"})").j) ==
+          Keys{"carl-agent/net", "alice-agent/net", "bob-agent/net"});
+}
+
+// A request with no credential, or one that does not resolve to a session, is the normal 401 on
+// every route and leaves no denial row: the refusal is the auth layer's, before any inventory
+// logic. Kills: a route that reads before authenticating (it would answer 200 with MARK rows).
+TEST_CASE("inventory REST (real gate): an unauthenticated request is a 401 on all seven routes "
+          "and writes no inventory.generic row",
+          "[inventory_reads][authz][pg][security][data_inventory_routes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
+    Rig r{db.dsn()};
+
+    for (const std::string token : {std::string(), std::string("not-a-real-token")}) {
+        INFO("token=" << token);
+        for (const auto& res : {r.query(token), r.tables(token), r.single(token, "bob-agent", "hw"),
+                                r.evaluate(token), r.lquery(token), r.ltables(token),
+                                r.lsingle(token, "bob-agent", "hw")}) {
+            CHECK(res.status == 401);
+            CHECK(has_none_of(res.body, {"MARK-", "bob-agent"}));
+        }
+    }
+    CHECK(r.gate_calls == 0); // the gate is never reached without a session
+    CHECK(r.audit_rows("inventory.generic.access_denied").empty());
+}
+
+// Engine principals are default-deny and RBAC-only (ADR-0031): with no grant an engine session is
+// refused by the fleet-read gate on every route (here with RBAC on, the rig's state), and the
+// refusal is the gate's own `auth.fleet_read_required` row, not the service-scoped deny's. With a
+// GLOBAL Inventory:Read grant assigned to the engine it reads.
+// Asserts: the 403s, the exact audit row the gate writes, and that the service-scoped action is
+// not written for an engine. The gate's engine branch with RBAC off is covered at the chokepoint
+// (test_engine_principal_integration.cpp, not repeated here).
+TEST_CASE("inventory REST (real gate): an engine principal is refused without a grant and reads "
+          "with a global one, on the versioned and the legacy routes",
+          "[inventory_reads][authz][pg][security][engine_principal][data_inventory_routes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
+    Rig r{db.dsn()};
+    EnginePrincipalStore engines{r.rig.pool};
+    REQUIRE(engines.is_open());
+    r.rig.api_tokens->set_engine_referent_check(
+        [&engines](const std::string& id) { return engines.get_for_auth(id).status; });
+    r.auth->set_engine_principal_store(&engines);
+    // `engines` is destroyed before `r`: leave no dangling pointer in the rig's shared objects.
+    struct Unhook {
+        Rig& r;
+        ~Unhook() {
+            r.rig.api_tokens->set_engine_referent_check({});
+            r.auth->set_engine_principal_store(nullptr);
+        }
+    } unhook{r};
+
+    REQUIRE(engines.create("Inventory Engine", "mina", "inventory rig", "internal", "admin",
+                           "engine:inv").has_value());
+    const auto expires = std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count() +
+                         3600;
+    auto minted = r.rig.api_tokens->create_token("engine-token", "engine:inv", expires, "",
+                                                 "readonly", "engine");
+    REQUIRE(minted.has_value());
+    const std::string engine = *minted;
+
+    SECTION("no grant: refused by the fleet-read gate") {
+        for (const auto& res : {r.query(engine), r.tables(engine), r.single(engine, "bob-agent", "hw"),
+                                r.evaluate(engine), r.lquery(engine), r.ltables(engine),
+                                r.lsingle(engine, "bob-agent", "hw")}) {
+            CHECK(res.status == 403);
+            CHECK(has_none_of(res.body, {"MARK-", "bob-agent"}));
+        }
+        CHECK(r.gate_calls == 7); // every route reached the gate, and the gate refused
+        // One `auth.fleet_read_required` denied row per refusal, written by the gate itself
+        // (an engine principal is RBAC-only and has no grant). Not the service-scoped row,
+        // which is for a scoped token only.
+        const auto rows = r.audit_rows("auth.fleet_read_required");
+        REQUIRE(rows.size() == 7);
+        for (const auto& row : rows) {
+            CHECK(row.result == "denied");
+            CHECK(row.principal == "engine:inv");
+            CHECK(row.detail == "engine principal denied Inventory:Read");
+        }
+        CHECK(r.audit_rows("inventory.generic.access_denied").empty());
+    }
+    SECTION("a global Inventory:Read grant on the engine admits it unfiltered") {
+        REQUIRE(r.rig.rbac.assign_role({"engine", "engine:inv", "InventoryReaderRest"}).has_value());
+        auto q = r.query(engine);
+        REQUIRE(q.status == 200);
+        CHECK(keys_of(q.j) == kFleetOrder);
+        CHECK(r.ltables(engine).status == 200);
+    }
+}
+
 // Kills: moving the confinement from the store query to a post-filter (the page would be short:
 // the six foreign rows sort ahead of bob's and fill every early page).
 TEST_CASE("inventory REST (real gate): a confined page is FULL after confinement and the pages "
@@ -512,6 +643,10 @@ TEST_CASE("inventory REST (real gate): a service-scoped token is refused deny-fi
         CHECK_FALSE(res.j["error"].contains("permission"));
         CHECK(res.body.find("Inventory:Read") == std::string::npos);
         CHECK(has_none_of(res.body, {"MARK-"}));
+        // The A4 message is the helper's `message` argument, not its `detail` (a swapped pair
+        // would put the audit detail text on the wire).
+        CHECK(res.j["error"].at("message") ==
+              "service-scoped tokens may not read the generic inventory");
     }
     // Deny-first: the fleet-read gate was never entered.
     CHECK(r.gate_calls == 0);
@@ -523,6 +658,10 @@ TEST_CASE("inventory REST (real gate): a service-scoped token is refused deny-fi
         CHECK(row.target_type == "Inventory");
         CHECK(row.target_id.empty());
         CHECK(row.principal == "gary");
+        // The row's detail is the helper's `detail` argument (then `; cid=<id>`), not its
+        // `message`: the two strings differ, so a swapped pair fails here and above.
+        CHECK(row.detail.starts_with("service-scoped token denied on the generic inventory reads; "
+                                     "cid="));
     }
     // The refusal is not also audited under the permission gate's own action.
     CHECK(r.audit_rows("auth.permission_required").empty());
@@ -568,7 +707,7 @@ TEST_CASE("inventory REST (real gate): a degraded RBAC read is a 503 with retry_
     }
 }
 
-TEST_CASE("inventory REST (real gate): an unwired fleet-read gate is a 503 with retry_after_ms "
+TEST_CASE("inventory REST (real gate): an unwired fleet-read gate is a 503 with no retry hint "
           "and no store read",
           "[inventory_reads][authz][pg][security]") {
     YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
@@ -580,7 +719,8 @@ TEST_CASE("inventory REST (real gate): an unwired fleet-read gate is a 503 with 
         CHECK(res.status == 503);
         REQUIRE(res.j.is_object());
         CHECK(res.j.at("error").at("message") == "service unavailable");
-        CHECK(res.j.at("error").at("retry_after_ms") == 5000);
+        // A wiring fault is permanent: a retry hint would send a client into a loop.
+        CHECK(res.j.at("error").at("retry_after_ms").is_null());
         CHECK_FALSE(res.j.contains("data"));
         CHECK(has_none_of(res.body, {"MARK-"}));
     }

@@ -6599,6 +6599,18 @@ test('software lifecycle wiring lexical',
   suite: 'docs',
   timeout: 30,
 )
+# Generic inventory fleet-read wiring: the legacy /api/inventory/* routes keep the loud fleet-read
+# gate and the service-scope deny, and every production inventory-store read passes its scope
+# through inventory_read::effective_agent_set except the one allow-listed unrestricted site (the
+# Software page sources panel, behind a global Inventory:Read probe). Every unit test injects its
+# own gate and scope, so a rewired closure or a `std::nullopt` scope leaves them green. Carries its
+# own in-memory mutation self-test. No build required.
+test('inventory scope wiring lexical',
+  _python3_test,
+  args: [files('test_inventory_scope_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
 # SAM-17: the software lookup routes' hostname roster must be handed to RestApiV1 before
 # register_routes(); an unset function leaves every hostname null with no other signal.
 test('software lookup wiring lexical',

@@ -3,10 +3,13 @@
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: the shared depth guard
 #include "query_int_parse.hpp"
 
+#include <yuzu/server/auth.hpp> // auth::agent_id_is_audit_safe / is_audit_safe_bytes
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cstddef>
+#include <string_view>
 #include <vector>
 
 namespace yuzu::server::inventory_read {
@@ -46,13 +49,10 @@ using ordered_json = nlohmann::ordered_json;
     return std::nullopt;
 }
 
-// A SAX handler that builds nothing and stops at the first object holding more than
-// `kMaxObjectKeys` keys. The depth guard has already run, so the per-object counter stack is at
-// most `kMcpMaxJsonDepth` deep.
-class KeyBoundHandler final : public nlohmann::json::json_sax_t {
+// A SAX handler that builds nothing: every event is accepted, and a parse error stops the scan.
+// Running the grammar and UTF-8 checks through it validates a blob without creating a tree.
+class ValidityHandler final : public nlohmann::json::json_sax_t {
 public:
-    [[nodiscard]] bool exceeded() const noexcept { return exceeded_; }
-
     bool null() override { return true; }
     bool boolean(bool) override { return true; }
     bool number_integer(number_integer_t) override { return true; }
@@ -60,63 +60,98 @@ public:
     bool number_float(number_float_t, const string_t&) override { return true; }
     bool string(string_t&) override { return true; }
     bool binary(binary_t&) override { return true; }
-    bool start_object(std::size_t) override {
-        counts_.push_back(0);
-        return true;
-    }
-    bool key(string_t&) override {
-        if (++counts_.back() > kMaxObjectKeys) {
-            exceeded_ = true;
-            return false;
-        }
-        return true;
-    }
-    bool end_object() override {
-        counts_.pop_back();
-        return true;
-    }
+    bool start_object(std::size_t) override { return true; }
+    bool key(string_t&) override { return true; }
+    bool end_object() override { return true; }
     bool start_array(std::size_t) override { return true; }
     bool end_array() override { return true; }
     bool parse_error(std::size_t, const std::string&, const nlohmann::json::exception&) override {
         return false;
     }
-
-private:
-    std::vector<std::size_t> counts_;
-    bool exceeded_{false};
 };
 
-// True when some object in the stored text has more than `kMaxObjectKeys` keys. Text that is not
-// valid JSON stops the scan early and reports false: it is served as a string, never parsed.
-[[nodiscard]] bool has_oversized_object(const std::string& stored) {
-    KeyBoundHandler handler;
-    (void)nlohmann::json::sax_parse(stored, &handler);
-    return handler.exceeded();
+// ASCII JSON whitespace, the four bytes the JSON grammar allows around a value.
+[[nodiscard]] bool is_json_ws(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
-// Project the stored text as a JSON value, or std::nullopt when it cannot be served safely. Both
-// checks run on the raw text BEFORE the tree is built: a too-deep blob parses cleanly and then
-// dump() would recurse without bound, and an object with very many keys makes the order-preserving
-// parse quadratic (see `kMaxObjectKeys`). Text that is not valid JSON becomes a JSON string.
-[[nodiscard]] std::optional<ordered_json> data_value(const std::string& stored) {
-    if (mcp::json_exceeds_depth(stored, mcp::kMcpMaxJsonDepth) || has_oversized_object(stored))
-        return std::nullopt;
-    auto parsed = ordered_json::parse(stored, nullptr, /*allow_exceptions=*/false);
-    if (parsed.is_discarded())
-        return ordered_json(stored);
-    return parsed;
+[[nodiscard]] std::string_view trim_json_ws(std::string_view s) noexcept {
+    while (!s.empty() && is_json_ws(s.front()))
+        s.remove_prefix(1);
+    while (!s.empty() && is_json_ws(s.back()))
+        s.remove_suffix(1);
+    return s;
 }
 
-[[nodiscard]] ordered_json record_json(const InventoryRecord& r, ordered_json data) {
-    ordered_json o = ordered_json::object();
-    o["agent_id"] = r.agent_id;
-    o["plugin"] = r.plugin;
-    o["data"] = std::move(data);
-    o["collected_at"] = r.collected_at;
-    return o;
+// True when `text` is one complete, valid JSON value (strict grammar, valid UTF-8). Builds no tree.
+// The nlohmann lexer silently skips a leading UTF-8 byte-order mark, which would put those three
+// bytes in front of a spliced value, so a BOM-prefixed text is not treated as JSON here.
+[[nodiscard]] bool is_valid_json_text(std::string_view text) noexcept {
+    if (text.starts_with("\xEF\xBB\xBF"))
+        return false;
+    try {
+        ValidityHandler handler;
+        const char* first = text.data();
+        return nlohmann::json::sax_parse(first, first + text.size(), &handler);
+    } catch (...) {
+        return false;
+    }
+}
+
+// How a stored blob is served.
+enum class DataKind {
+    Excluded, // nests deeper than the shared bound: left out and counted
+    Json,     // valid JSON text: spliced verbatim (the trimmed view)
+    Text,     // not valid JSON: served as a JSON string holding the stored text
+};
+
+struct DataPlan {
+    DataKind kind{DataKind::Text};
+    std::string_view spliced; // set for Json: the stored text without the surrounding whitespace
+};
+
+// The depth guard runs on the raw text first, then the non-materialising validity check.
+[[nodiscard]] DataPlan plan_data(const std::string& stored) {
+    if (mcp::json_exceeds_depth(stored, mcp::kMcpMaxJsonDepth))
+        return {DataKind::Excluded, {}};
+    const auto trimmed = trim_json_ws(stored);
+    if (is_valid_json_text(trimmed))
+        return {DataKind::Json, trimmed};
+    return {DataKind::Text, {}};
+}
+
+// Append `s` as a JSON string. Invalid UTF-8 is replaced, never thrown.
+void append_json_string(std::string& out, const std::string& s) {
+    out += ordered_json(s).dump(-1, ' ', false, ordered_json::error_handler_t::replace);
+}
+
+// One record, `{"agent_id":..,"plugin":..,"data":..,"collected_at":..}`, in that order.
+void append_record(std::string& out, const InventoryRecord& r, const DataPlan& plan) {
+    out += "{\"agent_id\":";
+    append_json_string(out, r.agent_id);
+    out += ",\"plugin\":";
+    append_json_string(out, r.plugin);
+    out += ",\"data\":";
+    if (plan.kind == DataKind::Json)
+        out.append(plan.spliced);
+    else
+        append_json_string(out, r.data_json);
+    out += ",\"collected_at\":";
+    out += std::to_string(r.collected_at);
+    out += '}';
 }
 
 } // namespace
+
+std::optional<ParseError> validate_request_ids(const std::string& agent_id,
+                                               const std::string& plugin) {
+    if (!auth::agent_id_is_audit_safe(agent_id))
+        return ParseError{"agent_id", "agent_id must be at most 256 bytes with no byte below 0x20"};
+    // No length rule for a plugin name here (its callers have none): only the control-byte rule.
+    if (!auth::is_audit_safe_bytes(plugin, plugin.size()))
+        return ParseError{"plugin", "plugin must not contain a byte below 0x20"};
+    return std::nullopt;
+}
 
 std::expected<QueryArgs, ParseError> parse_query_args(const nlohmann::json& obj) {
     if (auto e = require_object(obj))
@@ -130,6 +165,8 @@ std::expected<QueryArgs, ParseError> parse_query_args(const nlohmann::json& obj)
         // The helper reports `since` problems first; name the field from its own message.
         return std::unexpected(ParseError{err->starts_with("since") ? "since" : "until", *err});
     }
+    if (auto e = validate_request_ids(a.agent_id, a.plugin))
+        return std::unexpected(std::move(*e));
     if (auto e = read_page_window(obj, kMaxQueryLimit, a.limit, a.offset))
         return std::unexpected(std::move(*e));
     return a;
@@ -144,6 +181,8 @@ std::expected<GetArgs, ParseError> parse_get_args(const nlohmann::json& obj) {
     if (a.agent_id.empty())
         return std::unexpected(ParseError{"agent_id", "agent_id is required"});
     if (auto e = read_optional_string(obj, "plugin", a.plugin))
+        return std::unexpected(std::move(*e));
+    if (auto e = validate_request_ids(a.agent_id, a.plugin))
         return std::unexpected(std::move(*e));
     if (auto e = read_page_window(obj, kMaxGetAgentLimit, a.limit, a.offset))
         return std::unexpected(std::move(*e));
@@ -167,16 +206,19 @@ InventoryAgentScope effective_agent_set(const authz::VisibleSet& visible,
 Page project_page(const std::vector<InventoryRecord>& rows, const InventoryPageInfo& info,
                   int offset) {
     Page page;
-    page.records = ordered_json::array();
+    page.records_json = "[";
     for (const auto& r : rows) {
-        auto data = data_value(r.data_json);
-        if (!data) {
+        const auto plan = plan_data(r.data_json);
+        if (plan.kind == DataKind::Excluded) {
             ++page.excluded_by_poison;
             continue;
         }
-        page.records.push_back(record_json(r, std::move(*data)));
+        if (page.count > 0)
+            page.records_json += ',';
+        append_record(page.records_json, r, plan);
+        ++page.count;
     }
-    page.count = page.records.size();
+    page.records_json += ']';
     page.truncated = info.row_limit_reached || info.byte_capped;
     if (!page.truncated)
         return page;
@@ -195,11 +237,13 @@ Page project_page(const std::vector<InventoryRecord>& rows, const InventoryPageI
     return page;
 }
 
-std::optional<ordered_json> project_record(const InventoryRecord& row) {
-    auto data = data_value(row.data_json);
-    if (!data)
+std::optional<std::string> project_record(const InventoryRecord& row) {
+    const auto plan = plan_data(row.data_json);
+    if (plan.kind == DataKind::Excluded)
         return std::nullopt;
-    return record_json(row, std::move(*data));
+    std::string out;
+    append_record(out, row, plan);
+    return out;
 }
 
 ordered_json project_tables(const std::vector<InventoryTable>& tables) {

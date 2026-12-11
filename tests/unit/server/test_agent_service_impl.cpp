@@ -2275,9 +2275,9 @@ TEST_CASE("ProxyInventory: device_ci is NOT double-stored into the generic Inven
           "[pg][agent_service][gateway][inventory][device_ci]") {
     // Regression for the round-2 H1: the gateway generic-blob loop must skip every
     // TYPED source (is_typed_inventory_source) — else device_ci's serial/UUID/MAC
-    // lands in the generic InventoryStore, which is read on Infrastructure:Read,
-    // bypassing the new Inventory:Read securable (and breaking direct/gateway parity,
-    // since the direct path has no generic loop).
+    // lands in the generic InventoryStore, whose reads are gated as generic blobs
+    // (Inventory:Read) rather than through the typed source's own reader (and breaking
+    // direct/gateway parity, since the direct path has no generic loop).
     using yuzu::server::detail::GatewayUpstreamServiceImpl;
     using yuzu::server::InventoryStore;
     YUZU_REQUIRE_PG_DB_TPL(db, inventory_h1_tpl);
@@ -2291,7 +2291,7 @@ TEST_CASE("ProxyInventory: device_ci is NOT double-stored into the generic Inven
     GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
                                            &h.metrics};
 
-    InventoryStore inv{pool}; // the generic blob store (read on Infrastructure:Read)
+    InventoryStore inv{pool}; // the generic blob store (read on Inventory:Read)
     REQUIRE(inv.is_open());
     gateway_svc.set_inventory_store(&inv);
 
@@ -2328,7 +2328,7 @@ TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the gene
     // (ADR-0024 Decision 5 / roadmap C-9 pattern): the gateway generic-blob loop
     // must skip every TYPED source (is_typed_inventory_source) — else detected-
     // licence rows (incl. `user_ref`, the ADR-0024 D11 pseudonym) land in the
-    // generic InventoryStore, which is read on Infrastructure:Read, bypassing
+    // generic InventoryStore, which is read on Inventory:Read, bypassing
     // the SoftwareLicensing securable (and breaking direct/gateway parity,
     // since the direct path has no generic loop).
     using yuzu::server::detail::GatewayUpstreamServiceImpl;
@@ -2342,7 +2342,7 @@ TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the gene
     GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
                                            &h.metrics};
 
-    InventoryStore inv{pool}; // the generic blob store (read on Infrastructure:Read)
+    InventoryStore inv{pool}; // the generic blob store (read on Inventory:Read)
     REQUIRE(inv.is_open());
     gateway_svc.set_inventory_store(&inv);
     // No SoftwareLicensingStore wired — the skip must hold regardless of the
@@ -2487,7 +2487,7 @@ TEST_CASE("ProxyInventory: app_usage is NOT double-stored into the generic Inven
     GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
                                            &h.metrics};
 
-    InventoryStore inv{pool}; // the generic blob store (read on Infrastructure:Read)
+    InventoryStore inv{pool}; // the generic blob store (read on Inventory:Read)
     REQUIRE(inv.is_open());
     gateway_svc.set_inventory_store(&inv);
     AppUsageStore usage{pool};

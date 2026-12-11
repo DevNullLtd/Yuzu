@@ -10,8 +10,9 @@
 /// "INTENTIONAL ASYMMETRY"), so a typed source that also lands in the generic store
 /// (a) breaks direct/gateway parity (ADR-0016 §5), and (b) **leaks it past its own
 /// securable** — the generic store is read by `query_inventory`/`get_agent_inventory`
-/// on `Infrastructure:Read`, not the per-source gate (e.g. `Inventory:Read`), so the
-/// device_ci serial/UUID/MAC would be readable without `Inventory:Read`.
+/// on `Inventory:Read`, not a typed source's own securable (e.g. `SoftwareLicensing` or
+/// `Forensics`, named below), so a typed row in the generic store would be readable through the
+/// generic gate instead.
 ///
 /// ADDING A TYPED SOURCE = add its wire key to `kTypedInventorySources` (one place),
 /// or it silently double-stores into the generic store on the gateway path.
@@ -23,7 +24,7 @@
 /// - the read filter in `InventoryStore::list_tables`/`get`/`query`/`count`, which excludes
 ///   every source here in SQL, so a stray row (an older server, or a server rolled
 ///   back below the change that added the source) is never readable through the
-///   generic store's `Infrastructure:Read`/`Inventory:Read` surface.
+///   generic store's `Inventory:Read` surface.
 
 #include <algorithm>
 #include <array>
@@ -38,12 +39,12 @@ inline constexpr std::array<std::string_view, 6> kTypedInventorySources = {
     // software_licensing (ADR-0024 Decision 5): registered in the SAME change
     // as its seam (software_licensing_ingestion) — omission would double-store
     // detected-licence rows (incl. `user_ref`) into the generic store on the
-    // gateway path, readable under Infrastructure:Read, i.e. a leak past the
+    // gateway path, readable under Inventory:Read, i.e. a leak past the
     // SoftwareLicensing securable.
     "software_licensing",
     // app_usage (Wave 7b, Part 20): registered before any agent could send it, so
     // a gateway-proxied blob never lands in the generic InventoryStore, readable
-    // under Infrastructure:Read, i.e. a leak past the Forensics securable.
+    // under Inventory:Read, i.e. a leak past the Forensics securable.
     "app_usage",
     // certificate_inventory (ADR-0070 D12, slice-2 PR 2a-1): reserved BEFORE the
     // source or its store exists. Until the seam lands its only effects are the

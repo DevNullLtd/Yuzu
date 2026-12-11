@@ -1,7 +1,7 @@
 #include "data_inventory_routes.hpp"
 
 #include "http_route_sink.hpp"
-#include "inventory_model.hpp" // inventory_read::effective_agent_set
+#include "inventory_model.hpp" // inventory_read::effective_agent_set, validate_request_ids
 #include "inventory_store.hpp"
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
 #include "on_behalf_guard.hpp" // onbehalf::sanitize_for_log
@@ -14,6 +14,15 @@
 namespace yuzu::server::data_inventory {
 
 namespace {
+
+// The legacy error envelope for a refused request id; the message is the shared model's.
+void write_bad_request(httplib::Response& res, const std::string& message) {
+    res.status = 400;
+    res.set_content(nlohmann::json{{"error", {{"code", 400}, {"message", message}}},
+                                   {"meta", {{"api_version", "v1"}}}}
+                        .dump(),
+                    "application/json");
+}
 
 constexpr const char* kUnavailableBody =
     R"({"error":{"code":503,"message":"service unavailable"},"meta":{"api_version":"v1"}})";
@@ -96,6 +105,12 @@ void register_data_inventory_routes(HttpRouteSink& sink, Deps deps) {
         }
         auto agent_id = req.matches[1].str();
         auto plugin = req.matches[2].str();
+        // A NUL or another byte below 0x20 cannot be bound by the store: refuse it before any
+        // store call, with the message every surface shares.
+        if (const auto bad = inventory_read::validate_request_ids(agent_id, plugin)) {
+            write_bad_request(res, bad->message);
+            return;
+        }
         auto record = deps.store->get(agent_id, plugin,
                                         inventory_read::effective_agent_set(scope, agent_id));
         if (!record.has_value()) {
@@ -172,6 +187,10 @@ void register_data_inventory_routes(HttpRouteSink& sink, Deps deps) {
         InventoryQuery q;
         q.agent_id = body.value("agent_id", "");
         q.plugin = body.value("plugin", "");
+        if (const auto bad = inventory_read::validate_request_ids(q.agent_id, q.plugin)) {
+            write_bad_request(res, bad->message);
+            return;
+        }
         // #4644: since/until are presence-tracked: omitted is unbounded, a supplied value must be
         // a JSON integer (`since >= 0`, `until >= 1`), else 400. `body.value()` threw on a
         // wrong-typed value and treated an explicit 0 as "unbounded".
