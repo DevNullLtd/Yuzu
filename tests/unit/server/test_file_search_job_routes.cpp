@@ -372,6 +372,18 @@ TEST_CASE("file search job routes: the status body holds the request, the state 
     CHECK(ended.at("completed_at_ms") == 5000);
 }
 
+TEST_CASE("file search job routes: the create and cancel bodies hold the fields each answer has",
+          "[file_search_job][routes]") {
+    CHECK(api::start_json(api::StartKind::started, "job-1") ==
+          json{{"status", "started"}, {"job_id", "job-1"}});
+    CHECK(api::start_json(api::StartKind::joined, "job-1") ==
+          json{{"status", "joined"}, {"job_id", "job-1"}});
+    CHECK(api::start_json(api::StartKind::pending_approval, "A1B2") ==
+          json{{"status", "pending_approval"}, {"approval_id", "A1B2"}});
+    CHECK(api::cancel_json("job-1", {"cancelled", "cancelled", true}) ==
+          json{{"job_id", "job-1"}, {"status", "cancelled"}, {"reason", "cancelled"}, {"changed", true}});
+}
+
 // ── the routes over fake ports ──────────────────────────────────────────────
 
 namespace {
