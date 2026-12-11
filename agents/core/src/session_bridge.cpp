@@ -1544,6 +1544,7 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
         last_list_w = env.wall();
         if (listing.state == ListingState::usable) {
             have_sessions = true;
+            // `.targets` only: a survey never reaches a background session (SessionListing::background).
             for (const auto& t : listing.targets)
                 sessions.push_back({t.session_id, t.account, t.user_key});
         }
@@ -1665,6 +1666,7 @@ RouteReply SessionBridge::Impl::defer(const RouteRequest& request) {
     if (listing.state == ListingState::too_many)
         return error_reply("too many sessions (limit 32)", YUZU_RESULT_STATUS_CONSTRAINED,
                            YUZU_RESULT_COMPLETENESS_PARTIAL, "bridge:too_many_sessions");
+    // `.targets` only: a survey never reaches a background session (SessionListing::background).
     auto members = stream::plan_audience(listing.targets, session_user);
     if (!members)
         return error_reply(members.error(), YUZU_RESULT_STATUS_CONSTRAINED,
