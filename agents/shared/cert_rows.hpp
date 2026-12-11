@@ -328,6 +328,23 @@ inline constexpr KeyInfo kKeyTable[] = {
     {"file.changed", FieldType::time, KeyWhere::prop, "file change time"},
     {"container.format", FieldType::text, KeyWhere::prop, "format of the file a scanned certificate came from: pem, der, pkcs7, pkcs12, jks, jceks, bks, cert9, ssh_authorized_keys, ssh_known_hosts, ssh_public_key, openpgp or gnupg_keybox"},
     {"ks.opened_with", FieldType::text, KeyWhere::prop, "how a keystore was opened or verified: operator_password (the secret the scan names by reference), no_password, empty_password, default_password or not_verified (never the password)"},
+    // ---- carried certificates: JWK keys, the signature a certificate came from, profiles and container layers ----
+    {"jwk.kty", FieldType::text, KeyWhere::field, "JWK key type: RSA, EC or OKP"},
+    {"jwk.crv", FieldType::text, KeyWhere::field, "JWK curve of an EC or OKP key"},
+    {"jwk.kid", FieldType::text, KeyWhere::prop, "the key id a JWK file gives the key (printable ASCII)"},
+    {"jwk.use", FieldType::text, KeyWhere::prop, "the use a JWK file gives the key, such as sig or enc (printable ASCII)"},
+    {"jwk.alg", FieldType::text, KeyWhere::prop, "the algorithm a JWK file gives the key (printable ASCII)"},
+    {"sign.role", FieldType::text, KeyWhere::prop, "what a certificate is for in the signature that carries it: signer, chain, timestamp_signer or timestamp_chain"},
+    {"sign.format", FieldType::text, KeyWhere::prop, "the kind of signature that carries a certificate: authenticode (a PE image), macho (a Mach-O code signature) or catalogue (a .cat file)"},
+    {"profile.kind", FieldType::text, KeyWhere::prop, "the profile a certificate payload came from: configuration or provisioning"},
+    {"profile.payload", FieldType::text, KeyWhere::prop, "the payload type of a profile certificate: root, pkcs1, pem, pkcs12 or developer"},
+    {"image.store", FieldType::text, KeyWhere::prop, "the container store a layer belongs to: docker_overlay2 or containers_storage"},
+    {"image.id", FieldType::text, KeyWhere::prop, "the id of an image whose layer holds the file (64 lowercase hex digits)"},
+    {"image.name", FieldType::text, KeyWhere::prop, "the first tag that reaches the layer, absent for an untagged image"},
+    {"image.refs", FieldType::integer, KeyWhere::prop, "how many tags reach the layer"},
+    {"image.layer", FieldType::text, KeyWhere::prop, "the layer: its diff id (Docker) or layer id (containers storage), 64 lowercase hex digits"},
+    {"image.container", FieldType::text, KeyWhere::prop, "the container id, when the layer is that container's writable layer"},
+    {"image.path", FieldType::text, KeyWhere::prop, "the path of the file below the layer's root, starting with /"},
     {"java.entry_type", FieldType::text, KeyWhere::prop, "Java keystore entry: trusted_certificate or key_entry_chain (the key itself is never parsed)"},
     {"p12.friendly_name", FieldType::text, KeyWhere::prop, "PKCS#12 friendly name of the certificate's bag"},
     {"p12.local_key_id", FieldType::bytes, KeyWhere::prop, "PKCS#12 local key id of the certificate's bag"},
@@ -365,7 +382,7 @@ inline constexpr KeyInfo kKeyTable[] = {
     {"occ.user", FieldType::text, KeyWhere::occ_column, "user of a per-user place"},
     {"occ.container", FieldType::text, KeyWhere::occ_column, "container (service) of a place"},
     {"occ.alias", FieldType::text, KeyWhere::occ_column, "alias in the store"},
-    {"kind", FieldType::text, KeyWhere::object, "x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc"},
+    {"kind", FieldType::text, KeyWhere::object, "x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk"},
 };
 
 /// Keys with a part the table cannot spell: a dotted OID or a property id after the prefix.
