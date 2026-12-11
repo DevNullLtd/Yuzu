@@ -1905,6 +1905,8 @@ groups:
             in the backlog instead of failing.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#gateway-runtime-metrics-5695"
 
+      # The hold is 3 minutes (owner ruling 2026-12-10; it was 10 minutes). The
+      # threshold of 10,000 queued messages is unchanged.
       - alert: YuzuGatewayProcessBacklogged
         expr: |
           yuzu_gw_process_mailbox_len > 10000
@@ -1923,11 +1925,50 @@ groups:
             heartbeat_buffer, the server is slow or unreachable (check the
             server and YuzuGatewayUpstreamSlow); registry, agent_sup or pg,
             registrations are arriving faster than they are handled (look for
-            agents reconnecting in a loop); router, commands are being fanned
+            agents reconnecting in a loop, and read
+            yuzu_gw_owner_starts_inflight and
+            yuzu_gw_register_refused_total{reason="owner_start_backlog"}:
+            see YuzuGatewayOwnerStartBacklogShedding); router, commands are being fanned
             out faster than they complete (slow the dispatching side); logger,
             the gateway is logging too much (raise its log level). The runbook
             lists the steps per process.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#gateway-runtime-metrics-5695"
+
+      # yuzu_gw_register_refused_total{reason="owner_start_backlog"}: the
+      # gateway refuses a Register while as many agent sessions are being
+      # started as owner_start_backlog_max allows. Refused agents retry by
+      # themselves, so refusals during a fleet reconnect stop once the gateway
+      # has caught up. Refusals that go on mean session starts are not
+      # finishing; YuzuGatewayProcessBacklogged may not fire in that state and
+      # /readyz does not report it. So this fires when refusals for that reason
+      # were counted in every 2-minute window for 3 minutes. The series is
+      # pre-seeded at 0 (yuzu_gw_telemetry.erl), so the first refusal of a
+      # gateway process is a 0 -> 1 step that increase() sees, and a restart
+      # (the counter back at 0) is not an increase.
+      - alert: YuzuGatewayOwnerStartBacklogShedding
+        expr: |
+          sum by (job, instance) (increase(yuzu_gw_register_refused_total{job="yuzu-gateway",reason="owner_start_backlog"}[2m])) > 0
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway {{ $labels.instance }}: Register has been refused for 3 minutes because session starts are not finishing"
+          description: >-
+            {{ $labels.instance }} has kept refusing new Register calls
+            (UNAVAILABLE) for 3 minutes because as many agent sessions are
+            being started as owner_start_backlog_max allows
+            (yuzu_gw_register_refused_total{reason="owner_start_backlog"}):
+            session starts are not finishing. Refused agents retry by
+            themselves, and refusals that stop within the hold, as during a
+            fleet reconnect, do not fire this. YuzuGatewayProcessBacklogged may
+            not fire in this state, and /readyz does not report it. ACTION:
+            read yuzu_gw_owner_starts_inflight, yuzu_gw_process_mailbox_len for
+            agent_sup and registry, and the gateway's CPU. Leave the bound on.
+            Restart the gateway only if the agent supervisor or the registry
+            does not resume: a restart disconnects every agent the gateway
+            holds, and agents without the #5183 fix stay wedged after it. The
+            runbook has the steps.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#yuzugatewayownerstartbacklogshedding"
 
       # yuzu_gw_agent_owner_restarts_total{outcome} (OWNER-RESTART, #5695): an
       # agent's owner process (yuzu_gw_agent) that dies abnormally is restarted
