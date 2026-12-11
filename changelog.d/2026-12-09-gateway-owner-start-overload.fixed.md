@@ -13,7 +13,7 @@
   `UNAVAILABLE` before the server is asked, counted in
   `yuzu_gw_register_refused_total{reason="owner_start_backlog"}`; the agent
   retries. A session stays counted for as long as its `Subscribe` is still
-  waiting, and the number is exported as `yuzu_gw_owner_starts_in_flight`. The
+  waiting, and the number is exported as `yuzu_gw_owner_starts_inflight`. The
   refusal carries a retry delay in the trailer field
   `x-yuzu-retry-after-ms` (setting `register_retry_hint_ms`, default 5000 ms,
   longer the further the gateway is behind, 0 = not sent); no agent daemon

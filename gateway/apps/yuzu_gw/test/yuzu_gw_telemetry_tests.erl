@@ -875,14 +875,14 @@ owner_start_bound_families_test_() ->
            ?assert(is_integer(prometheus_counter:value(yuzu_gw_register_refused_total,
                                                        [<<"owner_start_backlog">>]))),
            ?assert(is_integer(prometheus_counter:value(yuzu_gw_agent_stale_starts_total, []))),
-           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_owner_starts_in_flight, []))
+           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_owner_starts_inflight, []))
        end},
       {"the starts in flight are a gauge that follows its event",
        fun() ->
            telemetry:execute([yuzu, gw, owner_starts, in_flight], #{count => 7}, #{}),
-           ?assertEqual(7, prometheus_gauge:value(yuzu_gw_owner_starts_in_flight, [])),
+           ?assertEqual(7, prometheus_gauge:value(yuzu_gw_owner_starts_inflight, [])),
            telemetry:execute([yuzu, gw, owner_starts, in_flight], #{count => 0}, #{}),
-           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_owner_starts_in_flight, []))
+           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_owner_starts_inflight, []))
        end},
       {"the shedding reason moves its own Register series",
        fun() ->
@@ -905,7 +905,7 @@ owner_start_bound_families_test_() ->
        fun() ->
            assert_scrape_has([<<"yuzu_gw_register_refused_total{reason=\"owner_start_backlog\"} ">>,
                               <<"# HELP yuzu_gw_agent_stale_starts_total ">>,
-                              <<"yuzu_gw_owner_starts_in_flight ">>,
+                              <<"yuzu_gw_owner_starts_inflight ">>,
                               <<"owner starts in flight are at or above">>])
        end}
      ]}.

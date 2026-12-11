@@ -324,7 +324,7 @@ handle_event([yuzu, gw, register, refused], #{count := N}, Meta, _Config) ->
 handle_event([yuzu, gw, agent, stale_start], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_agent_stale_starts_total, N);
 handle_event([yuzu, gw, owner_starts, in_flight], #{count := N}, _Meta, _Config) ->
-    prometheus_gauge:set(yuzu_gw_owner_starts_in_flight, [], N);
+    prometheus_gauge:set(yuzu_gw_owner_starts_inflight, [], N);
 
 %% #4632: size of the notify pending store and the number of NotifyStreamStatus
 %% workers the upstream gen_server tracks, reported together because every
@@ -875,7 +875,7 @@ metric_specs() ->
                    "does not emit today. These refusals never reach the circuit "
                    "breaker or yuzu_gw_upstream_rpc_errors_total."}]},
         {gauge, [
-            {name, yuzu_gw_owner_starts_in_flight},
+            {name, yuzu_gw_owner_starts_inflight},
             {labels, []},
             {help, "Agent session starts in flight: asked for by a Subscribe and not "
                    "yet registered, refused or ended. The number the gateway compares "
@@ -1616,7 +1616,7 @@ seed_metrics() ->
     [prometheus_counter:inc(yuzu_gw_register_refused_total, [R], 0)
      || R <- [<<"agent_id_length">>, <<"owner_start_backlog">>, <<"unknown">>]],
     prometheus_counter:inc(yuzu_gw_agent_stale_starts_total, 0),
-    prometheus_gauge:set(yuzu_gw_owner_starts_in_flight, [], 0),
+    prometheus_gauge:set(yuzu_gw_owner_starts_inflight, [], 0),
     %% A series that first appears already at 1 is invisible to increase(), so
     %% without these the FIRST open of a gateway process never raised
     %% YuzuGatewayUpstreamCircuitOpened -- and a crash-looping gateway opens
