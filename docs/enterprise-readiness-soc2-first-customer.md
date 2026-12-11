@@ -253,41 +253,38 @@ campaign open inside the write transaction. The detail is in `docs/security-revi
 
 **Addendum — service-scoped token fleet-wide confinement, durably closed
 (CC6.1/CC6.3, guardian-confinement-2298 PR 3 — "the flip", 2026-08-18).**
-`require_permission`'s service-scoped branch previously admitted any
-operation the `ITServiceOwner` role granted — since that role holds broad
-CRUD across most securables, a token bound to one IT service's agents
-could, in practice, reach fleet-wide data with no per-agent narrowing,
-across every route gated this way (not an enumerated list). The
-`ITServiceOwner` ceiling described here applied on those two gates only; the
-fleet-read gate (`require_fleet_read`) did not apply it until the #3526 addendum
-below. This PR
-inverts the default: a `(securable, operation)` pair must now also clear a
-server-side allow-list that ships **empty**, so a route not yet migrated
-to real per-request confinement denies a service-scoped token outright
-rather than admitting it unfiltered — including routes not yet found.
-Mirrored at the MCP `tools/call` layer via `ServiceScopeClass`. This
+`require_permission`'s service-scoped branch admits a `(securable, operation)`
+pair only when the pair also clears a server-side allow-list that ships
+**empty**, so a route not yet migrated to real per-request confinement denies
+a service-scoped token outright rather than admitting it unfiltered —
+including routes not yet found. The default is deny because the
+`ITServiceOwner` role holds broad CRUD across most securables: admitting
+whatever that role grants would let a token bound to one IT service's agents
+reach fleet-wide data with no per-agent narrowing, across every route gated
+this way (not an enumerated list). The `ITServiceOwner` ceiling applies on
+those two gates; the fleet-read gate (`require_fleet_read`) applies it as the
+#3526 addendum below records. Mirrored at the MCP `tools/call` layer via `ServiceScopeClass`. This
 closes the confinement class the "Narrowed 2026-08-14" clause of "The
 machine-health audit exemption" bullet above (Workstream E) narrowed
 piecemeal, and is the durable fix that `docs/user-manual/server-admin.md`'s
 matching PR2 Upgrade Notes entry's own **"This note does not claim the
 underlying class is fully closed"** caveat anticipated. **For any
-assessment covering a period before this PR, treat a service-scoped token
+assessment period that ends before 2026-08-18, treat a service-scoped token
 as having had the reach of its minting principal's `ITServiceOwner`
 grants, not the reach of its own service tag, on any route gated solely
 by `require_permission`/`require_scoped_permission` that lacked its own
-per-request confinement.** Three items this PR identifies but does not
-itself close, to be filed as follow-up issues at this PR's landing: (1)
+per-request confinement.** Three items remain open: (1)
 whoever can set an agent's `service` tag effectively moves that agent's
-scope membership — this PR does not harden that write path (ADR-1006
+scope membership, and that write path is not hardened (ADR-1006
 Consequences); (2) a known remainder of the per-file `deny_service_scoped_*`
 family (`PreflightRoutes`, `schedule_routes.*`, and inline checks in
-device/network/inventory/Echo routes) still names a `.permission` that
+device/network/inventory/Echo routes) names a `.permission` that
 cannot admit a service-scoped caller — the same false-self-remediation
-defect this PR's own hardening round found and fixed in five sibling
-sites (`.claude/routed-concerns-access-control.md` clause 5); (3) the ~15 pre-existing per-file
-`deny_service_scoped_*` helpers and the 7 MCP double-deny sites this
-default-deny makes redundant are scheduled for Phase 2 consolidation, not
-retired here. Full design: `docs/adr/1006-service-scope-default-deny.md`;
+defect the flip's hardening round found and fixed in five sibling
+sites (`.claude/routed-concerns-access-control.md` clause 5); (3) the ~15 per-file
+`deny_service_scoped_*` helpers and the 7 MCP double-deny sites the
+default-deny makes redundant are scheduled for Phase 2 consolidation and
+remain in place. Full design: `docs/adr/1006-service-scope-default-deny.md`;
 closed route inventory:
 `docs/security-reviews/service-scope-flip-route-inventory-2026-08.md`.
 
@@ -299,11 +296,11 @@ unrelated confinement fix on 2026-09-12 (`606b9ec72`, closing a real
 management-group scoping gap on this same route) replaced the route's
 `require_permission` gate with the ADR-0017 `fleet_read_fn` admit-then-filter
 chokepoint, whose service-scope branch admits-and-confines a service-scoped
-caller UNDER RBAC-ON rather than denying it outright (it still hard-403s
+caller UNDER RBAC-ON rather than denying it outright (it hard-403s
 under RBAC-off, same as `require_permission`) — silently reopening the
 cross-service-reach class the flip had closed, on this one route, in
-RBAC-enabled deployments only. #4980 closed it again with a dedicated
-`deny_fleet_wide_service_scoped` call that no longer depends on which
+RBAC-enabled deployments only. #4980 closed that gap with a dedicated
+`deny_fleet_wide_service_scoped` call that does not depend on which
 underlying gate this route uses, matching the route's 8 non-dispatch
 siblings. **For any assessment covering the period 2026-09-12 through
 #4980's merge, on a deployment with RBAC enabled, treat this one route as
@@ -406,12 +403,12 @@ the credential; no measurement exists of whether any deployment issued
 service-scoped tokens that used the channel.
 Risk-register entry (closed by #4309): an elevated cookie session's replay ring
 was readable by a non-elevated credential of the same class that held the session
-id. JIT elevation is per-request state outside the class. `/mcp/v1/` now refuses
+id. JIT elevation is per-request state outside the class. `/mcp/v1/` refuses
 every credential with no MCP tier (`403`, `-32003`, audited `mcp.session.reject`
 `reason=tier_required`; audit row rate-limited, counter complete), which includes the only credential kind that can be
-elevated, so a cookie session can no longer hold an `/mcp/v1/` session; for a
-period before that change the residual stood as described. The session id should
-still be protected like a credential.
+elevated, so a cookie session cannot hold an `/mcp/v1/` session; for an
+assessment period covered by builds that predate #4309 the residual stood as
+described. The session id should be protected like a credential.
 **Audit-period disclosure (#4309).** Before this change a human principal with an
 empty MCP tier (a cookie session or an API token minted without `mcp_tier`) could
 call the MCP tool surface without the tier ceiling or the supervised-tier approval
@@ -487,9 +484,9 @@ credential being confirmed: the confirm call (REST and MCP) requires the
 successor `token_id` the rotate response returned, a stale or mismatched id is
 rejected with no state change, and the success audit row records
 `token_id=<confirmed id>` — binding the attestation evidence to one specific
-credential. This closes a rotation-confirm replay hazard (a blind retry of an
-old confirm landing after a second rotation started could previously revoke
-that later rotation's still-live credential). Credit as a CC6.3
+credential. This prevents a rotation-confirm replay hazard: a blind retry of an
+old confirm that lands after a second rotation started cannot revoke
+that later rotation's still-live credential. Credit as a CC6.3
 credential-rotation control with per-credential attestation evidence; the
 operator-facing flow is `docs/user-manual/engine-principals.md` §4 and the
 audit contract is the `engine_principal.credential.confirm` row in
@@ -535,17 +532,16 @@ surface (CC6.1/CC6.3, #1788/ADR-0033).** Every operator-facing dispatch path —
 `execute_instruction`/`execute_bundle`/`execute_instruction_definition`, REST
 `POST /api/v1/bundles`, REST `POST /api/v1/instructions/{id}/execute`, the dashboard execute route, Echo `purge_source`,
 `POST /api/instructions|workflows/{id}/execute`, REST `POST /api/v1/workflows/{id}/execute`, MCP `execute_workflow`, and `/auto` deployment
-staging/execution (`DeploymentRoutes`, joined this release — previously
-dispatched under system authority with no per-device confinement at all) —
-now intersects its resolved
+staging/execution (`DeploymentRoutes`) —
+intersects its resolved
 target set against ONE derived visibility decision (`derive_exec_visible` →
-`dispatch_confined_arms`) before sending, instead of four independently
-hand-rolled arm-classification copies. A service-scoped token is confined to
+`dispatch_confined_arms`) before sending; no surface keeps its own
+arm-classification copy. A service-scoped token is confined to
 devices tagged with its own service on every one of those surfaces; a global
 administrator, a JIT-elevated session, or a legacy-RBAC-disabled admin remains
 full-fleet (their actual authority, not a bypass); the derivation fails
 **closed** (a present-empty visible set, never "unfiltered") if the underlying
-store is unavailable. (2026-08-17: "unavailable" now also covers a mid-scan
+store is unavailable. (2026-08-17: "unavailable" also covers a mid-scan
 read failure on an otherwise-reachable tag store, not just prepare-time/
 connection failures — `TagStore::agents_with_tag_checked`, closed by the
 PR #3216's hardening round.) Credit as a CC6.1
