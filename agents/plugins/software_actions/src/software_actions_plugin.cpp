@@ -110,15 +110,23 @@ struct HKeyCloser {
     return static_cast<int>(subkey_count);
 }
 
-// One process environment variable as UTF-8 (`name` is ASCII); empty when
-// unset or too long.
+// One process environment variable as UTF-8 (`name` is ASCII), whatever its
+// length; empty when unset, or when its value changed between the two reads.
+// A stack buffer first, then a std::wstring sized from the length the first
+// call returned (the size needed, terminating NUL included).
 [[nodiscard]] std::string read_env_utf8(std::string_view name) {
     const std::wstring wname(name.begin(), name.end());
-    wchar_t buf[MAX_PATH]{};
-    const DWORD n = GetEnvironmentVariableW(wname.c_str(), buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH)
+    wchar_t stack_buf[MAX_PATH]{};
+    const DWORD n = GetEnvironmentVariableW(wname.c_str(), stack_buf, MAX_PATH);
+    if (n == 0)
         return {};
-    return yuzu::win::from_wide(buf, static_cast<int>(n));
+    if (n < MAX_PATH)
+        return yuzu::win::from_wide(stack_buf, static_cast<int>(n));
+    std::wstring buf(n, L'\0');
+    const DWORD n2 = GetEnvironmentVariableW(wname.c_str(), buf.data(), n);
+    if (n2 == 0 || n2 >= n)
+        return {};
+    return yuzu::win::from_wide(buf.c_str(), static_cast<int>(n2));
 }
 
 // winget ships as a per-user App Execution Alias at
