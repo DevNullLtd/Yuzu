@@ -1501,8 +1501,8 @@ TEST_CASE("MCP: an approved ticket presented with another request is refused and
     REQUIRE(fx.approvals->approve(ticket, "second-reviewer", "").has_value());
 
     // The ticket names the pattern it was minted for, and no other.
-    CHECK(mcp.refused("create_file_search_job", Api::body_for(kOneAgent, "/srv", "*.txt", ticket)) ==
-          "approval_refused");
+    CHECK(mcp.refused("create_file_search_job",
+                      Api::body_for(kOneAgent, "/srv", "*.txt", ticket)) == "approval_refused");
     CHECK(approval_row(*fx.approvals, ticket).consumed_at == 0);
     CHECK(active_jobs(fx) == 0);
 

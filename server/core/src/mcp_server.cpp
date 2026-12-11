@@ -22376,8 +22376,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     bool audit_ok = a->audit_ok;
                     // A refusal of the arguments writes no row, as for the other strict tools.
                     if (a->reason != "invalid_request") {
-                        // `denied` is a refusal the caller caused, `failure` a server fault (#2445):
-                        // every answer but an internal error, and a full approval queue.
+                        // `denied` is a refusal the caller caused, `failure` a server fault
+                        // (#2445): every answer but an internal error, and a full approval queue.
                         const bool denied =
                             a->code != kInternalError || a->reason == "approval_queue_full";
                         const bool row = mcp_audit(

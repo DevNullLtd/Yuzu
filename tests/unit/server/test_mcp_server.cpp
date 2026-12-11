@@ -70975,7 +70975,9 @@ TEST_CASE("MCP file search job: a refusal is audited denied unless it is a serve
     };
     const std::vector<Refused> cases{
         {"supervised",
-         [](FileSearchJobFakes& f) { f.pending = yuzu::server::instruction_execute::kSubmitterPendingCap; },
+         [](FileSearchJobFakes& f) {
+             f.pending = yuzu::server::instruction_execute::kSubmitterPendingCap;
+         },
          mcp::kTierDenied, "approval_cap_reached", "denied"},
         {"supervised", [](FileSearchJobFakes& f) { f.mint_failure = SubmitFailure::kQueueFull; },
          mcp::kInternalError, "approval_queue_full", "denied"},
