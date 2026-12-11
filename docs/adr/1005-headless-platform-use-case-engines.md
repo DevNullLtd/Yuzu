@@ -2813,11 +2813,11 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        approval at the supervised tier; they take the same permissions as the
        routes (results `Forensics:Read` too), and `readonly` is refused as on
        the routes.
-     - **What changes in the gate model.** `kApprovalExemptTools`
-       (`mcp_policy.hpp`) holds three names instead of one, with
-       `create_file_search_job` and `cancel_file_search_job` added. The two
-       reads are declared `{Execution, Read}` in the tool security table with
-       the `Execution:Execute` check in the handler, so `--mcp-read-only` serves
+     - **The gate model.** `kApprovalExemptTools` (`mcp_policy.hpp`) holds
+       three names: `cancel_execution`, `create_file_search_job` and
+       `cancel_file_search_job`. The two reads are declared
+       `{Execution, Read}` in the tool security table with the
+       `Execution:Execute` check in the handler, so `--mcp-read-only` serves
        them and refuses create and cancel. The routes refuse a supervised-tier
        token on all four, so for that tier the tools admit more than the routes:
        a recorded difference.
