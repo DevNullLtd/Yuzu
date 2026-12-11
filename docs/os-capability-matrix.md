@@ -826,6 +826,12 @@ implementation is.
 | runtimes | python | linux | constrained | 1 | single-level listing of /usr/bin and /usr/local/bin for python3.<minor> regular files; version is major.minor from the name (patch level not read); network mounts skipped via /proc/self/mountinfo | patch level unavailable without running the interpreter |
 | runtimes | python | macos | supported | 1 | single-level listing of /Library/Frameworks/Python.framework/Versions; version from each version's Resources/Info.plist; network mounts skipped via getmntinfo_r_np | - |
 | runtimes | python | windows | supported | 1 | HKLM\\SOFTWARE\\Python\\PythonCore\\<tag> Version/SysVersion/InstallPath in both registry views (PEP 514); per-user hives never read | - |
+| san_inventory | fc_hba | linux | planned | 1 | /sys/class/fc_host | not read yet: one unsupported status row, linux:planned |
+| san_inventory | fc_hba | macos | planned | 1 | no source ruled; stays planned | not read yet: one unsupported status row, macos:planned |
+| san_inventory | fc_hba | windows | planned | 1 | WMI Fibre Channel adapter classes | not read yet: one unsupported status row, windows:planned |
+| san_inventory | iscsi | linux | planned | 1 | /sys/class/iscsi_session + /sys/class/iscsi_connection | not read yet: one unsupported status row, linux:planned |
+| san_inventory | iscsi | macos | planned | 1 | no source ruled; stays planned | not read yet: one unsupported status row, macos:planned |
+| san_inventory | iscsi | windows | planned | 1 | WMI iSCSI initiator session class | not read yet: one unsupported status row, windows:planned |
 | sccm | client_version | linux | unsupported | - | - | - |
 | sccm | client_version | macos | unsupported | - | - | - |
 | sccm | client_version | windows | supported | 1 | registry+scm | - |
