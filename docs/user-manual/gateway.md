@@ -1929,13 +1929,14 @@ gateway is not logged, and reads as the default):
 
 Every agent session is started through one supervisor process and then one
 registry process. When either is behind (a fleet reconnecting faster than the
-gateway can start sessions, or one of the two held up), a session whose start
-waits longer than its agent does is abandoned by the agent, which registers
-again. With the bound the gateway stops taking new registrations until it has
-caught up, so the registrations it does take are finished while their agent
-still waits. A `Subscribe` is never refused for this bound (its `Register` was
-already accepted by the server), so the number can pass the bound by the
-registrations admitted just below it.
+gateway can start sessions, or one of the two held up), sessions wait longer to
+start; an agent whose connection ends while its session waits registers again,
+and the start it left is dropped when the gateway reaches it. With the bound the
+gateway stops taking new registrations until it has caught up, so the
+registrations it does take are finished while their agent still waits. A
+`Subscribe` is never refused for this bound (its `Register` was already accepted
+by the server), so the number can pass the bound by the registrations admitted
+just below it.
 
 What is counted, and for how long. A session being started is counted from the
 moment its `Subscribe` asks for it until its registration is decided, and it

@@ -165,8 +165,8 @@ Each case also checks invariants that involve no timing:
 not succeed as a failure. Since the bound on agent sessions being started
 (`owner_start_backlog_max`, default 4000; see the Gateway guide), the gateway
 refuses `Register` on purpose (`UNAVAILABLE`) while that many sessions are
-being started, and the simulated fleet reconnects in step. At the CI size of
-500 agents the bound cannot be reached. At a size above the bound
+being started, and the simulated fleet reconnects in step. The CI size is 500
+agents, below the default bound of 4000. At a size above the bound
 `no_register_failures_after_restart` can fail for refusals that are intended:
 the report's `register_failure_reasons_after_restart` names the reason of each
 failed attempt, and the suite does not yet count these refusals apart from
