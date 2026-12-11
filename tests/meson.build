@@ -2268,6 +2268,7 @@ if build_server
       'unit/server/test_baseline_store.cpp',
       'unit/server/test_guardian_push_builder.cpp',
       'unit/server/test_guardian_resilience_schema.cpp',
+      'unit/server/test_guardian_rule_body_shape.cpp', # SG-5: the shared Guardian rule type table and value sets
       'unit/server/test_guardian_routes.cpp',
       'unit/server/test_dex_routes.cpp',
       'unit/server/test_dex_dashboard_golden.cpp', # WS-A4 PR-1: pins /dex fragment HTML before the DexApi rewire

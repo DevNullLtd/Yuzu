@@ -5,6 +5,7 @@
 #include "audit_store.hpp"
 #include "capability_decls/plugin_action_catalogue_file_search.hpp"
 #include "forensics_read_audit.hpp"
+#include "plugin_config_store.hpp"
 #include "reserved_definition_id.hpp"
 #include "response_store.hpp"
 #include "secure_random.hpp"
@@ -12,6 +13,8 @@
 
 #include <yuzu/log_token.hpp>
 #include <yuzu/server/auth.hpp>
+
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -47,6 +50,7 @@ static_assert(fsj::kApprovalDefinitionId.starts_with(kFileSearchJobDefinitionPre
 constexpr std::string_view kCreateVerb = "file_search_job.create";
 constexpr std::string_view kCancelVerb = "file_search_job.cancel";
 constexpr std::string_view kEndVerb = "file_search_job.end";
+constexpr std::string_view kResultsVerb = "file_search_job.results";
 /// The most bytes of any one caller-supplied text a row carries, before it is neutralised.
 constexpr std::size_t kAuditValueCap = 256;
 
@@ -113,6 +117,35 @@ struct Authority {
 
 } // namespace
 
+std::size_t results_fit(std::span<const FileSearchJobStore::ResultsEntry> entries,
+                        std::string_view job_id) {
+    // The same dump the route makes of the body (compact, invalid UTF-8 replaced), so the measure
+    // cannot drift from what is served.
+    const auto wire = [](std::string_view text) {
+        return nlohmann::json(std::string(text))
+            .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)
+            .size();
+    };
+    const std::size_t overhead = fsj::kResultsEnvelopeBytes + wire(job_id);
+    const std::size_t budget =
+        overhead < fsj::kResultsPageBytes ? fsj::kResultsPageBytes - overhead : 0;
+    std::size_t used = 0;
+    std::size_t kept = 0;
+    for (const auto& e : entries) {
+        std::size_t weight = 0;
+        if (kept == 0 || entries[kept - 1].agent_id != e.agent_id)
+            weight += fsj::kResultsDeviceFixedBytes + wire(e.agent_id) + wire(e.state) +
+                      wire(e.reason) + wire(e.coverage);
+        if (e.seq >= 0)
+            weight += wire(e.row) + 1; // the row's text and the comma before it
+        if (kept > 0 && used + weight > budget)
+            break;
+        used += weight;
+        ++kept;
+    }
+    return kept;
+}
+
 /// What one tick carries from job to job.
 struct FileSearchJobRunner::Pass {
     std::int64_t now{0};
@@ -164,6 +197,17 @@ read_slice_chunks(const ResponseStore& store, const ForensicsPluginSet* plugins,
     }
 }
 
+std::expected<bool, std::string> file_search_job_kill_switch_allows(const PluginConfigStore* store,
+                                                                    std::string_view plugin,
+                                                                    std::string_view action) {
+    if (store == nullptr)
+        return std::unexpected(std::string("plugin config store not wired"));
+    const auto decision = store->kill_switch_decision_checked(plugin, action);
+    if (!decision)
+        return std::unexpected(std::string(PluginConfigStore::to_string(decision.error())));
+    return decision->has_value();
+}
+
 std::expected<bool, std::string>
 file_search_job_approval_covers(const ApprovalManager* approvals, const std::string& approval_id,
                                 const std::string& creator, const std::string& subject) {
@@ -196,6 +240,9 @@ FileSearchJobRunner::FileSearchJobRunner(Deps deps) : d_(std::move(deps)) {
         d_.on_job_end = [](const JobEnd&) {};
     if (!d_.on_tick)
         d_.on_tick = [](const TickReport&) {};
+    if (!d_.on_refusal_unconfirmed)
+        d_.on_refusal_unconfirmed = [](const std::string&, std::string_view, const std::string&) {
+        };
     if (!d_.mono_ms) {
         d_.mono_ms = [] {
             return static_cast<std::int64_t>(
@@ -232,8 +279,8 @@ FileSearchJobRunner::judge(const JobSpec& spec, std::vector<std::string> targets
     if (visible->has_value()) // a present set is Denied; only nullopt is a global grant
         return refuse("forensics_read_required");
     // The creator must also be one the dispatch chokepoint will send the slice for: a job whose
-    // every slice would be refused is never minted an approval or spent one. The tick does not ask
-    // this again; the chokepoint decides each send.
+    // every slice would be refused is never minted an approval or spent one. The tick asks
+    // `arming_check` again only when the chokepoint refuses a slice for permission.
     if (!d_.arming_check)
         return refuse("unavailable");
     const auto armed = d_.arming_check(
@@ -457,6 +504,71 @@ FileSearchJobRunner::cancel(const std::string& job_id, const std::string& actor,
     }
     static_cast<void>(d_.audit(row("failure", "unavailable")));
     return refuse("unavailable");
+}
+
+std::expected<FileSearchJobStore::ResultsPage, std::string>
+FileSearchJobRunner::results(const std::string& job_id, const std::string& actor,
+                             const ForensicsVisibility& reader, const ResultsRequest& request,
+                             ForensicsSurface surface, const Origin& origin) {
+    const auto refuse = [](std::string_view token) { return std::unexpected(std::string(token)); };
+    if (!d_.audit)
+        return refuse("unavailable");
+    const auto row = [&](std::string_view action, std::string_view result, std::string detail) {
+        return job_event(d_.now_ms(), actor, origin, action, result, bounded_token(job_id),
+                         std::move(detail));
+    };
+    const auto refusal_row = [&](std::string_view result, std::string_view reason) {
+        return row(kResultsVerb, result, "reason=" + ::yuzu::log_token(reason));
+    };
+    // Authority first, and before any store is read: an unentitled caller learns nothing about
+    // whether a job id exists.
+    if (!reader) {
+        static_cast<void>(d_.audit(refusal_row("failure", "forensics_unavailable")));
+        return refuse("unavailable");
+    }
+    if (reader->has_value()) { // a present set is Denied; only nullopt is a global grant
+        static_cast<void>(d_.audit(refusal_row("denied", "forensics_read_required")));
+        return refuse("forensics_read_required");
+    }
+    const Lookup found = find_for(job_id, actor);
+    switch (found.kind) {
+    case Lookup::Kind::unavailable:
+        static_cast<void>(d_.audit(refusal_row("failure", "lookup_unavailable")));
+        return refuse("unavailable");
+    case Lookup::Kind::hidden:
+        // The same answer as an unknown id, with the refusal evidenced.
+        static_cast<void>(d_.audit(refusal_row("denied", "not_administrator")));
+        return refuse("not_found");
+    case Lookup::Kind::absent:
+        return refuse("not_found"); // nothing was refused: no row
+    case Lookup::Kind::found:
+        break;
+    }
+    auto read = d_.store->read_results_page(job_id, request.after, request.limit,
+                                            fsj::kResultsPageBytes);
+    if (!read) {
+        static_cast<void>(d_.audit(refusal_row("failure", "store_unavailable")));
+        return refuse("unavailable");
+    }
+    FileSearchJobStore::ResultsPage page = std::move(*read);
+    if (const std::size_t kept = results_fit(page.entries, job_id); kept < page.entries.size()) {
+        page.entries.resize(kept);
+        page.more = true;
+    }
+    // Evidence of what was served, one row a page, and no page without it.
+    std::size_t devices = 0;
+    ForensicsServed served;
+    served.plugins.emplace(kSliceCapability.plugin);
+    for (std::size_t i = 0; i < page.entries.size(); ++i) {
+        if (i == 0 || page.entries[i - 1].agent_id != page.entries[i].agent_id)
+            ++devices;
+        if (page.entries[i].seq >= 0)
+            ++served.rows;
+    }
+    if (!d_.audit(row(kForensicsReadVerb, "success",
+                      served.detail(surface) + " devices=" + std::to_string(devices))))
+        return refuse("audit_unavailable");
+    return page;
 }
 
 std::expected<FileSearchJobStore::JobView, std::string>
@@ -860,13 +972,43 @@ bool FileSearchJobRunner::admit(FileSearchJobStore::JobRow& job,
             std::ranges::find(outcome.not_sent, claimed->agent_id) == outcome.not_sent.end())
             continue;
         d_.store->revert_claim(job.job_id, claimed->agent_id, claimed->execution_id, d_.now_ms());
-        // A refusal sends nothing and never ends the job: the chokepoint fails
-        // closed, so a store it could not read looks like a refusal. The job waits
-        // for its next tick.
-        if (outcome.denied)
+        // A refusal sends nothing. The chokepoint fails closed, so a store it could not read looks
+        // like a refusal: the job ends only when the read behind the reason answers "no".
+        if (outcome.denied) {
+            rule_on_refusal(job, outcome.denied->reason, parameters, pass);
             return true;
+        }
     }
     return true;
+}
+
+void FileSearchJobRunner::rule_on_refusal(
+    const FileSearchJobStore::JobRow& job, detail::DispatchDenialReason reason,
+    const std::unordered_map<std::string, std::string>& parameters, const Pass& pass) {
+    const fsj::RefusalAsk ask = fsj::refusal_ask(reason);
+    std::expected<bool, std::string> permitted = std::unexpected(std::string("no read is wired"));
+    switch (ask) {
+    case fsj::RefusalAsk::None:
+        return; // no question to ask: the job is held
+    case fsj::RefusalAsk::SendPermission:
+        if (d_.arming_check)
+            permitted = d_.arming_check(job.created_by, std::string(kSliceCapability.plugin),
+                                        std::string(kSliceCapability.action), parameters);
+        break;
+    case fsj::RefusalAsk::CreatorAccount:
+        if (d_.creator_exists)
+            permitted = d_.creator_exists(job.created_by);
+        break;
+    case fsj::RefusalAsk::KillSwitch:
+        if (d_.kill_switch_allows)
+            permitted = d_.kill_switch_allows(kSliceCapability.plugin, kSliceCapability.action);
+        break;
+    }
+    if (const std::string_view end = fsj::refusal_verdict(ask, permitted); !end.empty())
+        finish(job, "failed", end, pass.now);
+    else
+        d_.on_refusal_unconfirmed(job.job_id, detail::to_string(reason),
+                                  permitted ? "the read answers permitted" : permitted.error());
 }
 
 } // namespace yuzu::server

@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <nlohmann/json.hpp>
+
 #include <chrono>
 #include <functional>
 #include <string>
@@ -101,6 +103,39 @@ TEST_CASE("build_agent_push: empty scope_expr is fleet-wide, never consults the 
                                            /*full_sync=*/false, /*generation=*/1);
     CHECK_FALSE(push.full_sync());
     CHECK(rule_ids(push) == std::vector<std::string>{"fleet"});
+}
+
+// #8952 G8-ch-1: the one serialization seam refuses an over-limit push whole.
+TEST_CASE("serialize_push_bounded: a push over the limit is refused whole and counted; at the "
+          "limit it is the full message",
+          "[guardian_push_builder][sg5]") {
+    yuzu::MetricsRegistry metrics;
+    auto push = guardian::build_agent_push({row("r1", "windows", ""), row("r2", "windows", "")},
+                                           "windows", always_in_scope, /*full_sync=*/true, 5);
+    REQUIRE(push.rules_size() == 2);
+    const std::size_t size = push.ByteSizeLong();
+    REQUIRE(size > 0);
+
+    auto at_limit = guardian::serialize_push_bounded(push, size, &metrics);
+    REQUIRE(at_limit.has_value());
+    CHECK(at_limit->size() == size);
+    ::yuzu::guardian::v1::GuaranteedStatePush parsed;
+    REQUIRE(parsed.ParseFromString(*at_limit));
+    CHECK(parsed.rules_size() == 2);  // every rule, never a truncated list
+    CHECK(parsed.full_sync());
+    CHECK(metrics.counter("yuzu_guardian_push_refused_total", {{"reason", "too_large"}}).value() ==
+          0.0);
+
+    auto over = guardian::serialize_push_bounded(push, size - 1, &metrics);
+    CHECK_FALSE(over.has_value());
+    CHECK(metrics.counter("yuzu_guardian_push_refused_total", {{"reason", "too_large"}}).value() ==
+          1.0);
+    // Every call observed the real size, refused or not.
+    CHECK(metrics.histogram("yuzu_guardian_push_bytes").snapshot().count == 2);
+
+    // A null registry is allowed and changes nothing about the answer.
+    CHECK(guardian::serialize_push_bounded(push, size, nullptr).has_value());
+    CHECK_FALSE(guardian::serialize_push_bounded(push, size - 1, nullptr).has_value());
 }
 
 TEST_CASE("build_agent_push: spec_json round-trips into typed proto blocks",
@@ -1464,4 +1499,50 @@ TEST_CASE("push_scope_is_fleet_wide: only an empty scope is fleet-wide; an expre
     // Whitespace is not empty here: the scope parser refuses it (see test_scope_engine.cpp), so it
     // never reaches the fan-out as fleet-wide.
     CHECK_FALSE(guardian::push_scope_is_fleet_wide("   "));
+}
+
+TEST_CASE("build_agent_push: an enabled rule no agent can arm is delivered and counted",
+          "[guardian_push_builder][sg5]") {
+    yuzu::MetricsRegistry metrics;
+    auto legacy = row("legacy", "windows", "");
+    legacy.spec_json.clear();
+    auto mismatched = row("mismatch", "windows", "");
+    mismatched.spec_json =
+        R"({"spark":{"type":"file-change","params":{}},"assertion":{"type":"service-running","params":{}},)"
+        R"("remediation":{"type":"alert-only"}})";
+    auto push = guardian::build_agent_push({legacy, mismatched, row("fine", "windows", "")},
+                                           "windows", always_in_scope, true, 1, &metrics);
+    CHECK(push.rules_size() == 3); // delivery is unchanged
+    CHECK(metrics.counter("yuzu_guardian_push_rule_unarmable_total",
+                          {{"reason", "no_structured_spec"}}).value() == 1.0);
+    CHECK(metrics.counter("yuzu_guardian_push_rule_unarmable_total",
+                          {{"reason", "unarmable_spec"}}).value() == 1.0);
+}
+
+// #8952 G10-up-6: the create-time estimate (`rule_push_cost_bytes`) must not fall below the real
+// serialized size, or the size gate at create would admit a set the send-time check withholds.
+// Checked over rules of different shapes, from a bare spec to a many-parameter one.
+TEST_CASE("rule_push_cost_bytes: the estimate is at least the serialized size of the push it "
+          "describes",
+          "[guardian_push_builder][sg5]") {
+    for (const int params : {0, 1, 8, 64, 512}) {
+        std::vector<GuaranteedStateRuleRow> rules;
+        for (int i = 0; i < 6; ++i) {
+            auto r = row("rule-" + std::to_string(i), "", i % 2 ? "tag:a" : "");
+            nlohmann::json spec = nlohmann::json::parse(r.spec_json);
+            for (int p = 0; p < params; ++p)
+                spec["spark"]["params"]["k" + std::to_string(p)] = "v" + std::to_string(p);
+            r.spec_json = spec.dump();
+            r.name = "a rule name of ordinary length number " + std::to_string(i);
+            rules.push_back(std::move(r));
+        }
+        std::size_t estimate = 0;
+        for (const auto& r : rules)
+            estimate += rule_push_cost_bytes(r);
+        auto push = guardian::build_agent_push(rules, "windows", always_in_scope,
+                                               /*full_sync=*/true, /*generation=*/1);
+        REQUIRE(push.rules_size() == static_cast<int>(rules.size()));
+        INFO("params per rule: " << params);
+        CHECK(push.ByteSizeLong() <= estimate);
+    }
 }
