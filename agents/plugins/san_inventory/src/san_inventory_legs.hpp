@@ -7,7 +7,9 @@
  *   fc_hba|port_wwn|node_wwn|model|driver|source|speed|state
  *   iscsi|initiator_name|target|portal|source|state
  * port_wwn and node_wwn are 16 lower-case hex digits with no separators. No row carries a
- * credential.
+ * credential. A host with no adapter or no session emits no data row: the status row stands
+ * alone, never a placeholder data row (the device_ci writer filters no placeholder for these two
+ * kinds, so one would be stored as an adapter or a session).
  */
 #pragma once
 
@@ -28,8 +30,10 @@ struct Legs {
 };
 
 /// An unknown action writes `unknown action: <name>` and returns 1. A leg that throws gets one
-/// `unsupported` status row named for its action; if writing that row throws too, the dispatch
-/// returns 1 rather than unwinding across the plugin ABI.
+/// `unsupported` status row named for its action, or for `fc_hba` when the throw came before an
+/// action was recognised (writing the unknown-action line itself failed), and the dispatch returns
+/// 0. If writing that row throws too, the dispatch returns 1 rather than unwinding across the
+/// plugin ABI.
 inline int execute_action(yuzu::CommandContext& ctx, std::string_view action, const Legs& legs,
                           std::string_view leg_exception_token) {
     std::string_view known = "fc_hba";
