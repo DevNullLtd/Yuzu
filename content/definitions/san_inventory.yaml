@@ -58,14 +58,14 @@ spec:
         description: >-
           Port World Wide Name, 16 lower-case hex digits with no separators. Status
           rows: the action name.
-        example: "10000090fa9b3c1d"
+        example: "0123456789abcdef"
         platforms: [windows, linux, darwin]
       - name: node_wwn
         type: string
         description: >-
           Node World Wide Name, 16 lower-case hex digits with no separators. Status
           rows: the level (unsupported).
-        example: "20000090fa9b3c1d"
+        example: "fedcba9876543210"
         platforms: [windows, linux, darwin]
       - name: model
         type: string
@@ -77,7 +77,7 @@ spec:
         type: string
         description: >-
           Driver name, or "-". Absent on status rows.
-        example: "lpfc"
+        example: "example_fc"
         platforms: [windows, linux, darwin]
       - name: source
         type: string
@@ -152,7 +152,7 @@ spec:
         description: >-
           Initiator name of this device; it can contain the host name. Status rows:
           the action name.
-        example: "iqn.1991-05.com.microsoft:host01"
+        example: "iqn.2001-04.com.example:host1"
         platforms: [windows, linux, darwin]
       - name: target
         type: string
