@@ -412,8 +412,10 @@ response or a token is valid or authentic. **Entries are counted and never liste
 (`crl.entries`), the trusted subjects of a trust list (`ctl.entries`) and the single responses of an OCSP response
 (`ocsp.responses`, `ocsp.good`, `ocsp.revoked`, `ocsp.unknown`) are found by walking the TLVs, which cannot run past the
 object, and counted, so the size of a record does not depend on how many there are; the serial numbers of the revoked
-entries and the certificates a response or a trust list carries are not emitted. **No URL an object names is ever
-fetched** (a distribution point, an authority information access address, a responder, a time-stamp authority): the plugin
+entries are not emitted, and an object's record never lists the certificates it carries. The certificates an OCSP response
+carries are not emitted; those a trust list or a timestamp token carries are emitted as `x509` objects after it (D10b).
+**No URL an object names is ever fetched**
+(a distribution point, an authority information access address, a responder, a time-stamp authority): the plugin
 and the shared decoders name no network client, and `tests/test_certificates_no_key_material.py` fails on a spelling of one.
 
 **A certificate request.** Only the `extensionRequest` attribute of a request is entered (its subject alternative names
@@ -582,7 +584,8 @@ one. A PEM file holds them in blocks labelled `X509 CRL`, `CERTIFICATE REQUEST`,
 `ATTRIBUTE CERTIFICATE`, one object per block beside the certificate blocks; every other label is counted and never
 decoded. A DER file that is no certificate, PKCS#7 or PKCS#12 is the first of the decoders for `crl`, `csr`, `attr_cert`,
 `ocsp_response`, `ctl` and `timestamp_token`, in that order, that accepts its bytes; a SignedData that carries a trust list or a
-timestamp token is that object, with the certificates it carries after it. A tier 2 file that starts with the two bytes
+timestamp token is that object, with the certificates it carries after it. A `.cat` file is read as a signed catalogue,
+not as a trust list: it gives its signer certificates and no `ctl` object. A tier 2 file that starts with the two bytes
 `0x7F 0x21` of a card verifiable certificate is a hit and is read as a `cvc`. A file with a relatives extension that no
 decoder accepts is `partial` with `unreadable_file` (`over_object_bound` when it is over the object bound), never a clean
 answer. A directory named `.ssh` or `.gnupg` opens only the file names listed above, whatever extension a file has, so a file
