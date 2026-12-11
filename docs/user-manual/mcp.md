@@ -452,8 +452,11 @@ including every sign-in setting, stay out of an MCP-tier token's reach.
 `cancel_execution` is the fourth: it only marks one execution cancelled in the server's tracker
 (nothing is sent to a device and nothing running is stopped), it writes an `attempted`
 `execution.cancel` audit row before the change, and it is on the server's closed
-approval-exempt list (`kApprovalExemptTools`, with the two file search job tools). The exemption is MCP only: the REST
-twin `POST /api/v1/executions/{id}/cancel` still refuses a supervised-tier token.
+approval-exempt list (`kApprovalExemptTools`). `cancel_file_search_job` is the fifth: it only stops
+a file search job's further work, and it is on the same list; `create_file_search_job` is also on it,
+but it is not an unticketed write, because it takes the file search job's own approval. The exemption
+is MCP only: the REST twins `POST /api/v1/executions/{id}/cancel` and
+`POST /api/v1/file-search/jobs/{id}/cancel` still refuse a supervised-tier token.
 
 Use the supervised tier for automation pipelines where an AI assistant proposes
 changes that a human reviews and approves.

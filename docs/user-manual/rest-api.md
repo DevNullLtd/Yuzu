@@ -8778,7 +8778,7 @@ To run the work again on devices, dispatch it.
 **Permission:** `Execution:Execute` and `Execution:Read` (the target-visibility check runs through
 the fleet-read gate), in that order. A service-scoped API token is refused (`403`). A supervised-tier
 MCP token that calls these REST routes is refused (`403`, approval required on this transport); the
-MCP `cancel_execution` tool is the one that is exempt from the approval ticket (see `docs/mcp-server.md`).
+MCP `cancel_execution` tool is one of the three exempt from the approval ticket (see `docs/mcp-server.md`).
 Step-up: cancel is classified "cancels a pending record" and the v1 rerun "creates a pending rerun record" (each sends nothing
 to any device; the legacy rerun route keeps the class "execution dispatch"); none asks for a fresh MFA proof.
 
