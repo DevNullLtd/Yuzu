@@ -190,7 +190,7 @@ int do_list_upgradable(yuzu::CommandContext& ctx) {
         return 1;
     }
     // This leg runs in the signed-in user's session (kSessionActions), inside
-    // the call's own deadline: the child is reaped before the call is.
+    // the call's own deadline: the wait ends before the call's time does.
     const auto child_deadline = yuzu::software_actions::winget_child_deadline(ctx.time_left_ms());
     if (!child_deadline) {
         ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,

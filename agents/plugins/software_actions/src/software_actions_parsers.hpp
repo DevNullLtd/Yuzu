@@ -557,14 +557,19 @@ template <typename Lookup>
     return env;
 }
 
-/// The winget child's deadline inside one bounded call: at most 60 s, and 5 s
+/// The winget child's deadline inside one bounded call: at most 60 s, and 7 s
 /// short of the time the host leaves (`time_left_ms`, -1 when it set none), so
-/// the child is reaped before the call's own deadline. Unrounded. nullopt when
-/// 5 s or less remain: no child is spawned.
+/// the wait ends before the call's own deadline. The runner starts its clock
+/// after it has launched the child and, once the deadline kills it, drains
+/// the output for up to 2 s more; 5 s is the room the launch and the answer
+/// need (guide section 12.2 rule 7). Unrounded. nullopt when 7 s or less
+/// remain: no child is spawned.
 [[nodiscard]] inline std::optional<std::chrono::milliseconds>
 winget_child_deadline(std::int64_t time_left_ms) {
     constexpr std::chrono::milliseconds kCeiling{60'000};
-    constexpr std::chrono::milliseconds kMargin{5'000};
+    constexpr std::chrono::milliseconds kRunnerDrain{2'000};
+    constexpr std::chrono::milliseconds kAnswerRoom{5'000};
+    constexpr std::chrono::milliseconds kMargin = kRunnerDrain + kAnswerRoom;
     if (time_left_ms < 0)
         return kCeiling;
     const std::chrono::milliseconds left{time_left_ms};

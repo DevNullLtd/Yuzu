@@ -491,18 +491,19 @@ TEST_CASE("generic nonempty-line count (rpm -qa / pkgutil --pkgs)", "[software_a
 
 // ── winget in the signed-in user's session ─────────────────────────────────
 
-TEST_CASE("winget_child_deadline: 60 s ceiling, 5 s short of the time left, unrounded",
+TEST_CASE("winget_child_deadline: 60 s ceiling, 7 s short of the time left, unrounded",
           "[software_actions]") {
     using std::chrono::milliseconds;
     CHECK(winget_child_deadline(-1) == milliseconds{60'000});
     CHECK(winget_child_deadline(100'000) == milliseconds{60'000});
-    CHECK(winget_child_deadline(65'000) == milliseconds{60'000});
-    CHECK(winget_child_deadline(40'000) == milliseconds{35'000});
+    CHECK(winget_child_deadline(67'000) == milliseconds{60'000});
+    CHECK(winget_child_deadline(40'000) == milliseconds{33'000});
     // A fractional-second remainder stays exact: rounding up would let the child
     // outlive the call's own deadline.
-    CHECK(winget_child_deadline(12'500) == milliseconds{7'500});
-    CHECK(winget_child_deadline(5'001) == milliseconds{1});
-    CHECK_FALSE(winget_child_deadline(5'000).has_value());
+    CHECK(winget_child_deadline(12'500) == milliseconds{5'500});
+    CHECK(winget_child_deadline(7'001) == milliseconds{1});
+    // 7 s = the runner's 2 s drain after a kill + 5 s for the launch and the answer.
+    CHECK_FALSE(winget_child_deadline(7'000).has_value());
     CHECK_FALSE(winget_child_deadline(0).has_value());
 }
 
