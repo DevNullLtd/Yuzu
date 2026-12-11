@@ -147,7 +147,7 @@ status or token changes and again after Sync now, a server request, or a restart
 the agent, not on every quiet day. The component walk has its own 45-second budget inside the
 60-second stop of the sync thread (see "Bounds, per collection cycle").
 
-**`device_ci` sections.** The seven optional section actions of `device_ci` each run on a detached
+**`device_ci` sections.** The nine optional section actions of `device_ci` each run on a detached
 worker under 60 seconds, one at a time, through the same call and the same agent-lifetime set of
 single-flight flags as the installed-software actions:
 
@@ -155,6 +155,8 @@ single-flight flags as the installed-software actions:
 |---|---|---|---|
 | `chassis`, `baseboard`, `swap`, `machine_id` | `hardware` | Worker | 60 seconds |
 | `volumes`, `partitions`, `topology` | `disk_actions` | Worker | 60 seconds |
+| `fc_hba` (every OS answers `planned`) | `san_inventory` | Worker | 60 seconds |
+| `iscsi` (every OS answers `planned`) | `san_inventory` | Worker | 60 seconds |
 
 On Windows the `volumes` action makes its OS calls on a separate bounded worker in the agent core,
 under a 15-second deadline for the whole walk of the host's volumes.

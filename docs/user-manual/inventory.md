@@ -2200,9 +2200,10 @@ and levels the agent sends.
 - **Versioned record (v2).** The server also stores a versioned record that adds
   chassis (type, serial, asset tag), baseboard (vendor, product, serial) and a hashed
   machine-id, each with its source, plus typed per-device rows for CPUs, DIMMs, disks,
-  swap, volumes, partitions and storage topology, each section with its own status.
-  Partitions are read on Windows only so far (Linux and macOS report `<os>:planned`, meaning
-  not read; storage topology is planned everywhere). The stored sections are served by
+  swap, volumes, partitions, storage topology, Fibre Channel adapters and iSCSI sessions, each
+  section with its own status. Partitions are read on Windows only so far (Linux and macOS report
+  `<os>:planned`, meaning not read; storage topology, Fibre Channel adapters and iSCSI sessions are
+  planned everywhere). The stored sections are served by
   `GET /api/v1/hardware/{id}` and the MCP `get_hardware_ci` tool (they are not rendered in the
   dashboard Hardware pages yet).
   `blob_version` says which format an agent last sent. A device whose agent is still on
