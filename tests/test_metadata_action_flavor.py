@@ -360,7 +360,7 @@ def run_git(root, *args, env=None, note=""):
     """stdout of `git -C root *args`, or RuntimeError when git cannot start, fails (its stderr kept) or overruns.
 
     `note` (repo_env()'s account of what it removed) is appended to the message of a git that failed or
-    overran; one that could not be started gets none, since the environment did not stop it.
+    overran; one that could not be started gets none, as removing those variables cannot stop git starting.
     """
     try:
         return run_bounded(["git", *GIT_CONFIG_ARGS, "-C", str(root), *args], env=env, timeout=GIT_TIMEOUT)
@@ -1561,12 +1561,16 @@ class SelfTest(unittest.TestCase):
                 run_git(ROOT, "ls-files")
             self.assertEqual(str(cm.exception), f"git could not be started for `git ls-files` in {ROOT}: {error}; "
                                                 f"this lint needs git")
+        # A start failure carries no `note` (it is not about the removed variables).
         with mock.patch(f"{__name__}.run_bounded", side_effect=OSError("no errno")), \
-                self.assertRaisesRegex(RuntimeError, r": no errno; this lint needs git$"):
-            run_git(ROOT, "ls-files")
-        if os.name != "nt":  # a real start failure: the only PATH entry is a file, so exec fails with ENOTDIR
-            with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
-                path_file = os.path.join(tmp, "file")
+                self.assertRaisesRegex(RuntimeError, r": no errno; this lint needs git$") as cm:
+            run_git(ROOT, "ls-files", note=" (NOTE)")
+        self.assertNotIn("NOTE", str(cm.exception))
+        # A real start failure: the only PATH entry is a file, so exec fails with ENOTDIR. Not on
+        # Windows, nor when the scratch path holds the PATH separator, which would split the entry.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
+            path_file = os.path.join(tmp, "file")
+            if os.name != "nt" and os.pathsep not in path_file:
                 Path(path_file).touch()
                 with self.assertRaisesRegex(RuntimeError, r"Not a directory.*; this lint needs git$"):
                     run_git(ROOT, "ls-files", env={"PATH": path_file})
@@ -1589,8 +1593,9 @@ class SelfTest(unittest.TestCase):
         # A value the OS cannot pass to a process is named as that, not as a missing git: a NUL
         # in an argument (real, not mocked), and a value that cannot be encoded.
         with self.assertRaisesRegex(RuntimeError, r"git could not be started for `git ls-files` in .*; an argument "
-                                                  r"or environment value cannot be passed to a process$"):
-            run_git(ROOT, "ls-files", "a\0b")
+                                                  r"or environment value cannot be passed to a process$") as cm:
+            run_git(ROOT, "ls-files", "a\0b", note=" (NOTE)")
+        self.assertNotIn("NOTE", str(cm.exception))
         unencodable = UnicodeEncodeError("utf-8", "\udcff", 0, 1, "surrogates not allowed")
         with mock.patch(f"{__name__}.run_bounded", side_effect=unencodable):
             with self.assertRaisesRegex(RuntimeError, r"surrogates not allowed; an argument or environment value"):
