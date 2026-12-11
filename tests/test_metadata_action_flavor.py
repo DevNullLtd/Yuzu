@@ -881,14 +881,15 @@ class StallMeter:
 def overrun_verdict(ready, faults, stall, drain):
     """What an overrun self-test attempt shows: "pass", "retry" or "fail".
 
-    `ready` says the case's marker was there in time: the child's by the timeout (it had done
-    what the case checks), and for the late-write case the writer's too by the call's return
-    (it had written); `faults` are the checks that failed, and a check that needs the marker is
-    made only when it was there; `stall` is the StallMeter's longest stall between the kill and
+    `ready` says the case could check what it checks: the child's marker was there by the
+    timeout (it had done what the case checks), and for the late-write case the drain read also
+    ended at the pipes' close, not at its time limit (the writer had written and exited);
+    `faults` are the checks that failed, and a check that needs the case ready is made only when
+    it was; `stall` is the StallMeter's longest stall between the kill and
     the call's return. That window holds run_bounded's drain of what the child wrote, and after a
     drain that ran out also its wait for the child. A failed check is retried only when that
     stall was at least the drain, which could explain it; otherwise it fails at once, marker or
-    not. With no failed check, a missing marker proves nothing: retried. A child starved on its
+    not. With no failed check, a case not ready proves nothing: retried. A child starved on its
     own, left exiting past the wait, is not measured, so its reap check reads as a fault (a
     false red, #10158).
     """
@@ -1498,32 +1499,40 @@ class SelfTest(unittest.TestCase):
                 history.append(f"{timeout} s timeout: {'; '.join(faults)} (the longest stall the meter measured "
                                f"between the kill and the return was {stall:.2f} s, against the {drain} s drain)")
             else:
-                history.append(f"{timeout} s timeout: the case's marker was not there in time")
+                history.append(f"{timeout} s timeout: the case was not ready (its child's marker was late, "
+                               "or the late-write drain read ran out of time)")
             if verdict == "fail":
                 self.fail("a fault in run_bounded, or a child starved on its own or the test's thread stalled alone "
                           "(neither is measured: a re-run tells them apart), as no stall the meter measured as long "
                           "as the drain explains it: " + " | ".join(history))
-        self.fail("not conclusive: on every attempt the case's marker was late or the meter measured a stall as long "
+        self.fail("not conclusive: on every attempt the case was not ready or the meter measured a stall as long "
                   "as the drain (a loaded runner, or a fault that coincided with such a stall; re-run): "
                   + " | ".join(history))
 
     def test_git_overrun_and_failure_are_errors(self):
         py = sys.executable
-        procs, kills = [], []  # the Popen run_bounded makes and when it kills it, in the spied cases
+        # The Popen run_bounded makes, when it kills it, and how each of its reads ended ("ran out",
+        # "returned" or "raised"), in the spied cases.
+        procs, kills, outcomes = [], [], []
         real_popen, real_kill, real_communicate = subprocess.Popen, subprocess.Popen.kill, subprocess.Popen.communicate
 
-        def overrun(argv, timeout, drain, after_kill=None, at_return=None):
-            """run_bounded(argv), which must overrun, under the spies and a StallMeter: (its stderr, the stall).
-
-            at_return, if given, is called as soon as the call has returned, before anything else.
-            """
+        def overrun(argv, timeout, drain, after_kill=None):
+            """run_bounded(argv), which must overrun, under the spies and a StallMeter: (its stderr, the stall)."""
             procs.clear()
             kills.clear()
+            outcomes.clear()
             waits = []  # the timeout of each communicate() run_bounded makes
 
             def communicate_spy(proc, *args, **kwargs):
                 waits.append(kwargs.get("timeout"))
-                return real_communicate(proc, *args, **kwargs)
+                outcomes.append("raised")  # unless it returns or runs out of time, below
+                try:
+                    result = real_communicate(proc, *args, **kwargs)
+                except subprocess.TimeoutExpired:
+                    outcomes[-1] = "ran out"
+                    raise
+                outcomes[-1] = "returned"
+                return result
 
             def popen_spy(*args, **kwargs):
                 procs.append(real_popen(*args, **kwargs))
@@ -1545,8 +1554,6 @@ class SelfTest(unittest.TestCase):
                         mock.patch.object(subprocess, "Popen", side_effect=popen_spy), \
                         self.assertRaises(subprocess.TimeoutExpired) as cm:
                     run_bounded(argv, timeout=timeout, drain=drain)
-                if at_return:
-                    at_return()
                 returned = time.monotonic()
             self.assertGreaterEqual(returned - start, timeout, "the call returned before its timeout")
             self.assertLess(returned - start, GRANDCHILD_LIFE - 5)
@@ -1554,6 +1561,8 @@ class SelfTest(unittest.TestCase):
             self.assertEqual(len(kills), 1, "run_bounded did not kill the overrunning child once")
             # Timing-free: the read after the kill waits the whole drain, never less.
             self.assertEqual(waits, [timeout, drain], "run_bounded's reads did not wait the timeout, then the drain")
+            # Nor may a read fail with anything but its time running out while run_bounded goes on.
+            self.assertNotIn("raised", outcomes, "a read run_bounded made raised an error, and run_bounded went on")
             return cm.exception.stderr, meter.longest(kills[0], returned)
 
         # A child that overruns: killed and reaped, and its stderr so far kept. Each case runs at
@@ -1633,36 +1642,34 @@ class SelfTest(unittest.TestCase):
                 self.overrun_case(OVERRUN_ATTEMPTS["held_pipes"][0], held_pipes(child_exits))
 
         # A child whose stderr gets more after the kill: its grandchild, holding the pipes, writes
-        # once the test sees run_bounded kill the child, leaves a marker, then exits, closing them.
-        # Only the drain can read those bytes, so a run_bounded that skips its drain read fails
-        # here on an idle machine with no stall involved (one that cuts it short fails the check
-        # in overrun()). A correct drain ends at that close. The check is made only when the
-        # writer's marker was there as the call returned: a writer starved past the drain had not
-        # written, which proves nothing and is retried.
+        # once the test sees run_bounded kill the child, then exits, closing them. Only the drain
+        # can read those bytes, so a run_bounded that skips its drain read, or ends it before that
+        # close, fails here with no stall involved (one that cuts its time short fails the check in
+        # overrun()). A correct drain read ends at that close, after the write, and the stderr
+        # check is made only when it did: a drain read that ran out of time (the writer starved
+        # past it, or the test process stalled for it) proves nothing and is retried.
         def late_write(timeout, drain):
             with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
-                spawned, killed, wrote = (os.path.join(tmp, name) for name in ("spawned", "killed", "wrote"))
+                spawned, killed = os.path.join(tmp, "spawned"), os.path.join(tmp, "killed")
                 writer = (f"import os, sys, time\nend = time.monotonic() + {GRANDCHILD_LIFE}\n"
                           f"while time.monotonic() < end and os.path.isdir({tmp!r}) "
                           f"and not os.path.exists({killed!r}):\n    time.sleep(0.01)\n"
                           f"if os.path.exists({killed!r}):\n"
-                          "    sys.stderr.write('late'); sys.stderr.flush()\n"
-                          f"    open({wrote!r}, 'w').close()\n")
+                          "    sys.stderr.write('late'); sys.stderr.flush()\n")
                 child = ("import subprocess, sys, time\n"
                          "sys.stderr.write('started'); sys.stderr.flush()\n"
                          f"subprocess.Popen([sys.executable, '-c', {writer!r}], stdout=sys.stdout, "
                          "stderr=sys.stderr)\n"
                          f"open({spawned!r}, 'w').close()\n"
                          f"time.sleep({GRANDCHILD_LIFE})\n")
-                written = []
-                err, stall = overrun([py, "-c", child], timeout, drain, after_kill=Path(killed).touch,
-                                     at_return=lambda: written.append(os.path.exists(wrote)))
-                ready = os.path.exists(spawned) and written[0]
+                err, stall = overrun([py, "-c", child], timeout, drain, after_kill=Path(killed).touch)
+                ready = os.path.exists(spawned) and outcomes == ["ran out", "returned"]
             faults = []
             if procs[0].returncode is None:
                 faults.append("the child was not reaped")
             if ready and err != b"startedlate":
-                faults.append(f"the stderr written after the kill was not all read: {err!r}")
+                faults.append("the stderr written after the kill was not all read (or the writer died before "
+                              f"writing it): {err!r}")
             return ready, faults, stall
 
         self.overrun_case(OVERRUN_ATTEMPTS["late_write"][0], late_write)
