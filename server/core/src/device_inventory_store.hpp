@@ -12,7 +12,8 @@
 /// fleet reads gets its own born-on-PG store. Device-CI is **1:1 per agent**
 /// (unlike software's 1:N rows), so the parent is a single row, replaced wholesale on
 /// change. The v2 blob adds typed per-kind child tables (cpu, dimm, disk, swap, volume,
-/// partition, topology) and a per-section status table, replaced in the same transaction.
+/// partition, topology, fc_hba, iscsi) and a per-section status table, replaced in the same
+/// transaction.
 ///
 /// Substrate contract (ADR-0008/0012): holds a `pg::PgPool&`, migrates at
 /// construction on a pinned lease, schema-qualifies every runtime statement, uses
@@ -219,8 +220,8 @@ public:
     [[nodiscard]] std::optional<std::int64_t> device_ci_watermark();
 
     /// One agent's v2 per-section statuses + list rows (cpu, dimm, disk, swap, volume,
-    /// partition, topology; chassis/baseboard/machine_id carry a status only), in the
-    /// registry order of `device_ci_kinds.hpp`. Read in ONE REPEATABLE READ transaction so
+    /// partition, topology, fc_hba, iscsi; chassis/baseboard/machine_id carry a status only), in
+    /// the registry order of `device_ci_kinds.hpp`. Read in ONE REPEATABLE READ transaction so
     /// every section is from the same replace generation. An empty vector means nothing is
     /// stored (a v1 agent, or no record) — NOT "the device has none"; a store/pool/query
     /// failure is `std::unexpected(CiReadError::kDegraded)`, never an empty success.
