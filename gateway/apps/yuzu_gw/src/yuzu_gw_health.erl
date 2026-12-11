@@ -199,7 +199,9 @@ readiness_check() ->
     AllOk = lists:all(fun({_, V}) -> V end, Checks),
     ChecksJson = build_checks_json(Checks),
     Status = case AllOk of true -> <<"ready">>; false -> <<"not_ready">> end,
-    Body = <<"{\"status\":\"", Status/binary, "\",\"checks\":{", ChecksJson/binary, "}}">>,
+    EndpointsJson = endpoints_json(),
+    Body = <<"{\"status\":\"", Status/binary, "\",\"checks\":{", ChecksJson/binary,
+             "},\"upstream_endpoints\":", EndpointsJson/binary, "}">>,
     case AllOk of
         true  -> {200, Body};
         false -> {503, Body}
@@ -257,16 +259,61 @@ check_upstream_tls_files() ->
 %% a call queues behind the RPC in progress, so against a slow server it waited
 %% out its 5 s timeout and /readyz answered 503 with the breaker closed (#5680).
 %% Not running is not ready: circuit_state_now/0 then exits, as a call would.
+%%
+%% With one upstream endpoint the check is the breaker's state, as ever. With
+%% several (#5648) the gateway is ready while AT LEAST ONE endpoint is usable (its
+%% breaker not open and a connection up): one hung server replica does not take a
+%% gateway out of rotation while the other answers. Read from the endpoint cell,
+%% never by a call into the upstream process.
 check_circuit_breaker() ->
     try
-        case yuzu_gw_upstream:circuit_state_now() of
-            closed    -> {<<"circuit_breaker">>, true};
-            half_open -> {<<"circuit_breaker">>, true};  % allowing probes
-            open      -> {<<"circuit_breaker">>, false}
+        case upstream_endpoints() of
+            [_, _ | _] = Eps ->
+                {<<"circuit_breaker">>, lists:any(fun(#{usable := U}) -> U end, Eps)};
+            _ ->
+                case yuzu_gw_upstream:circuit_state_now() of
+                    closed    -> {<<"circuit_breaker">>, true};
+                    half_open -> {<<"circuit_breaker">>, true};  % allowing probes
+                    open      -> {<<"circuit_breaker">>, false}
+                end
         end
     catch
         _:_ -> {<<"circuit_breaker">>, false}
     end.
+
+%% Each upstream endpoint's breaker, for the response body and the check above;
+%% empty when the upstream process is not running.
+upstream_endpoints() ->
+    try yuzu_gw_upstream:endpoint_states()
+    catch _:_ -> []
+    end.
+
+%% The per-endpoint detail of the response (#5648): one object per endpoint, so a
+%% probe or an operator can read WHICH endpoint is open from the same answer.
+endpoints_json() ->
+    Items = [begin
+                 Connected = case C of
+                                 true -> <<"true">>;
+                                 false -> <<"false">>;
+                                 _ -> <<"null">>
+                             end,
+                 iolist_to_binary(
+                   [<<"{\"endpoint\":\"">>, json_text(Label), <<"\",\"state\":\"">>,
+                    atom_to_binary(State, utf8), <<"\",\"connected\":">>, Connected,
+                    <<",\"usable\":">>, atom_to_binary(U, utf8), <<"}">>])
+             end || #{endpoint := Label, state := State, connected := C, usable := U}
+                        <- upstream_endpoints()],
+    iolist_to_binary([<<"[">>, lists:join(<<",">>, Items), <<"]">>]).
+
+%% A label is host:port from the gateway's own configuration; escape what JSON
+%% cannot carry bare anyway.
+json_text(Bin) ->
+    << <<(case C of
+              $"  -> <<"\\\"">>;
+              $\\ -> <<"\\\\">>;
+              _ when C < 16#20 -> <<"?">>;
+              _   -> <<C/utf8>>
+          end)/binary>> || <<C/utf8>> <= unicode:characters_to_binary(Bin) >>.
 
 build_checks_json(Checks) ->
     Pairs = lists:map(fun({Name, Val}) ->
