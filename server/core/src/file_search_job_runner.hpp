@@ -68,8 +68,8 @@
 ///     refusal alone ends nothing: the runner then asks the three-state read behind the reason
 ///     (`file_search_job::refusal_ask`). A definite "no" ends the job `failed`:
 ///     `file_retrieval_read_denied` (the creator may not send the search),
-///     `creator_account_not_found` (no such account) or `kill_switched` (the search is off for
-///     every OS). Anything else (a reason that asks nothing, a read that could not answer or is
+///     `creator_account_not_found` (no such account, or a deactivated one) or `kill_switched`
+///     (the search is off for every OS). Anything else (a reason that asks nothing, a read that could not answer or is
 ///     not wired, or one that answers permitted) holds the job.
 ///
 /// The trial window (file_search_job_rules.hpp, kCanaryWindowMs) opens at the first trial
@@ -273,8 +273,8 @@ public:
             const std::unordered_map<std::string, std::string>& parameters)>
             arming_check;
         /// Does the account of the stored creator still exist? Asked only to confirm a slice the
-        /// chokepoint refused as an anonymous operator. false = no such account; unexpected = the
-        /// auth store could not answer. Unset = unanswerable.
+        /// chokepoint refused as an anonymous operator. false = no such account, or a deactivated
+        /// one; unexpected = the auth store could not answer. Unset = unanswerable.
         std::function<std::expected<bool, std::string>(const std::string& username)> creator_exists;
         /// Is `plugin.action` on for some OS? Asked only to confirm a slice the chokepoint refused
         /// as kill-switched. false = off for every OS; unexpected = the switch could not be read.
