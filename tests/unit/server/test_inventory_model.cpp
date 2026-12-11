@@ -277,7 +277,9 @@ TEST_CASE("request ids: a NUL or another byte below 0x20 is refused on every par
     const std::string nul("ab\0cd", 5);
     const std::string unit_sep = "ab\x1f";
     const std::string newline = "ab\ncd";
-    for (const std::string& bad : {nul, unit_sep, newline, std::string("\x01")}) {
+    // GENERATE reruns the whole case per value, so every SECTION below runs for every byte.
+    const std::string bad = GENERATE_COPY(values<std::string>({nul, unit_sep, newline, std::string("\x01")}));
+    {
         INFO(bad.size());
         SECTION("query agent_id") {
             const auto a = parse_query_args(json{{"agent_id", bad}});
@@ -317,6 +319,9 @@ TEST_CASE("request ids: an agent_id over 256 bytes is refused, 256 is kept, a no
     REQUIRE(validate_request_ids(std::string(257, 'a'), "p").has_value());
     CHECK(validate_request_ids("agent-1", "hardware_info") == std::nullopt);
     CHECK(validate_request_ids("", "") == std::nullopt); // empty is each caller's own rule
+    // The boundary: a space (0x20) is kept and DEL (0x7f) is kept, matching auth::is_audit_safe_bytes.
+    CHECK(validate_request_ids("a b", "p b") == std::nullopt);
+    CHECK(validate_request_ids("a\x7f", "p\x7f") == std::nullopt);
     CHECK(parse_query_args(json{{"agent_id", std::string(257, 'a')}}).has_value() == false);
     CHECK(parse_query_args(json{{"agent_id", "agent-1"}, {"plugin", "hardware_info"}}).has_value());
 }
@@ -425,6 +430,14 @@ TEST_CASE("project_record: text that is not valid JSON is a JSON string", "[inve
         const auto parsed = json::parse(data_bytes(bom), nullptr, false);
         REQUIRE(parsed.is_string());
         CHECK(parsed.get<std::string>() == bom);
+    }
+    SECTION("a complete value followed by a NUL and more bytes is not JSON: the NUL ends nlohmann's input") {
+        for (const std::string bad : {std::string("{\"a\":1}\0,\"evil\":1}", 17), std::string("{}\0", 3),
+                                      std::string("[1]\0[2", 6)}) {
+            const auto parsed = json::parse(data_bytes(bad), nullptr, false);
+            REQUIRE(parsed.is_string());
+            CHECK(parsed.get<std::string>() == bad);
+        }
     }
     SECTION("invalid UTF-8 is not JSON: served as a string with a replacement, never thrown") {
         // Invalid bytes inside what would otherwise be a valid object.

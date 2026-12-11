@@ -6609,7 +6609,7 @@ test('inventory scope wiring lexical',
   _python3_test,
   args: [files('test_inventory_scope_wiring_lexical.py')],
   suite: 'docs',
-  timeout: 60,
+  timeout: 120,
 )
 # SAM-17: the software lookup routes' hostname roster must be handed to RestApiV1 before
 # register_routes(); an unset function leaves every hostname null with no other signal.

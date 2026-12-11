@@ -15489,7 +15489,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!args.contains("limit"))
                     parsed->limit = inventory_read::kMaxGetAgentLimit;
                 const std::string agent_id = parsed->agent_id;
-                if (refuse_unsafe_agent_id(agent_id)) // the success row below carries the id
+                if (refuse_unsafe_agent_id(agent_id)) // defence in depth: parse_get_args has refused unsafe ids already
                     return;
                 InventoryQuery iq;
                 iq.agent_id = agent_id;

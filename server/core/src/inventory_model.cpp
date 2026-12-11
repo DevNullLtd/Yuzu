@@ -89,6 +89,11 @@ public:
 [[nodiscard]] bool is_valid_json_text(std::string_view text) noexcept {
     if (text.starts_with("\xEF\xBB\xBF"))
         return false;
+    // The nlohmann lexer treats a NUL byte as end of input, so a complete value followed by a NUL
+    // and more bytes would pass the strict check and be spliced whole. A NUL is never valid JSON
+    // outside an escape, so refuse it up front.
+    if (text.find('\0') != std::string_view::npos)
+        return false;
     try {
         ValidityHandler handler;
         const char* first = text.data();
