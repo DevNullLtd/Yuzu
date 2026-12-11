@@ -130,6 +130,19 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - **What it never does.** It never parses or returns a private key and fetches no secret: it takes no `keystore_secret_ref`, and the keystore passwords it tries are none, empty and the Java default. It does not walk a network or pseudo filesystem, a private namespace, a second mount of one filesystem or a mount beneath a network mount, and the per-user profile directories of Windows are not read, nor on macOS a profile directory under `/Users/<name>` (not `/Users/Shared`), `/private/var/root` or the same paths below `/Volumes/<volume>`; a macOS home kept anywhere else is read, and so are the Linux home directories. Each refusal is a coverage row, `not_attempted` (`partial` for the macOS data volume), so a walk from the root of a system reads `partial` wherever a mount is refused. One walk runs at a time on a device.
 - **What you need to do:** nothing; to use it, run the instruction with an administrator or an approval.
 
+## New actions: `printing.printer_connections` and `network_config.mapped_drives` (Windows reads of the signed-in user's own settings)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+- **What changed.** On Windows, `printing.printer_connections` lists the network printers the signed-in user has connected, `network_config.mapped_drives` lists that user's mapped network drives, and `network_config.proxy` reads that user's own proxy settings. All three run in the user-session helper (see the interaction entry above), as the user, never in the agent service. Both new actions are read-only and answer within 30 seconds.
+- **Who can run them.** Anyone who holds the read permission of the plugin's other read actions: `Inventory:Read` for `printing.printer_connections`, `Infrastructure:Read` for `network_config.mapped_drives`. Neither is gated, and neither reads through the Forensics tier.
+- **They ship on.** The server seeds no kill switch. To turn one off, `PUT /api/v1/plugin-config/<plugin>/kill-switch?action=<action> {"enabled":false}` (`PluginConfig:Write`), or add `&os=windows`.
+- **Rows name the user.** Each signed-in user's rows start with an agent-written `user|<account>` row and a `session|<id>` row, so the rows of one device can belong to several people. A `session_user` parameter selects one account.
+- **An unattended device.** With nobody signed in, or the helper absent, the answer is `status|not_reachable`: nothing was read, which is not the same as "no printers", "no drives" or "no proxy". A policy or bundle step that reads one of these actions sees that status, so a compliance check built on it should treat `not_reachable` as unknown, never as a pass or an empty list.
+- **`vuln_scan` on Windows.** Per-user installs stay a read of each profile's registry hive by the agent service, not a helper call. When a profile is signed out and its hive cannot be read, `vuln_scan` answers CONSTRAINED, not a clean result; treat a constrained scan as incomplete.
+- **What you need to do:** nothing; read `status|not_reachable` as "nobody was reached".
+- **Not breaking:** nothing is removed or renamed.
+
 ## Behaviour change: the gateway's memory reclaim waits for a reconnect storm to settle
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every gateway runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.

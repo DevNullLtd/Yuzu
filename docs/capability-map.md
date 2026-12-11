@@ -272,13 +272,13 @@ Implemented as a special-purpose tag via the device tagging system (`TagStore`).
 
 ### 3.8 Mapped Drive History :large_orange_diamond: `T3`
 
-`mapdrive` Echo capture source (`agents/plugins/echo/src/echo_mapdrive_collector.cpp`). Tracks network-share mappings in **both** directions — outbound (drives this host maps to remote shares) and inbound (remote hosts mapping this host's shares, the lateral-movement signal) — via a `direction` column. A one-time init backfill seeds **historical** mappings (`origin='historical'`) from persistent artifacts; the periodic `collect_slow` leg snapshot-diffs current state (`appeared`/`removed`). Windows: outbound `WNetEnumResourceW`; outbound history from registry `Network`/MRU/`MountPoints2` across offline profiles; inbound `NetSessionEnum` (needs local-admin/Server-Operator); inbound history from Security event log 4624/4634. Linux: outbound `/proc/mounts` + `/etc/fstab`; inbound `smbstatus` + Samba logs. On by default (`mapdrive_enabled`) — rows carry usernames + share paths. Queryable via `$MapDrive_Hourly` and `$MapDrive_Daily`. The `shares` plugin is the complement on the serving side: it reports the shares this host serves over SMB/NFS (on Linux as configured, on Windows the live Server-service shares; names and paths, never ACLs), not the mappings and sessions mapdrive observes.
+`mapdrive` Echo capture source (`agents/plugins/echo/src/echo_mapdrive_collector.cpp`). Tracks network-share mappings in **both** directions — outbound (drives this host maps to remote shares) and inbound (remote hosts mapping this host's shares, the lateral-movement signal) — via a `direction` column. A one-time init backfill seeds **historical** mappings (`origin='historical'`) from persistent artifacts; the periodic `collect_slow` leg snapshot-diffs current state (`appeared`/`removed`). Windows: outbound `WNetEnumResourceW`; outbound history from registry `Network`/MRU/`MountPoints2` across offline profiles; inbound `NetSessionEnum` (needs local-admin/Server-Operator); inbound history from Security event log 4624/4634. Linux: outbound `/proc/mounts` + `/etc/fstab`; inbound `smbstatus` + Samba logs. The `network_config` plugin's Windows `mapped_drives` action is the on-demand read of the signed-in user's current mappings (user-session helper, rows name the user, `status|not_reachable` when nobody is signed in); it is separate from this capture source, which runs in the agent service. On by default (`mapdrive_enabled`) — rows carry usernames + share paths. Queryable via `$MapDrive_Hourly` and `$MapDrive_Daily`. The `shares` plugin is the complement on the serving side: it reports the shares this host serves over SMB/NFS (on Linux as configured, on Windows the live Server-service shares; names and paths, never ACLs), not the mappings and sessions mapdrive observes.
 
 > **Gap:** macOS has an outbound live leg only (`getfsstat`, `classify_macos_mounts`); macOS history and inbound are not collected. Linux inbound requires Samba installed; Windows inbound-history over-captures (all type-3 network logons, not only SMB).
 
 ### 3.9 Printer Inventory :white_check_mark: `T3` *(verified 2026-09-15)*
 
-`printing` agent plugin. `printers`/`jobs` enumerate local/connected printers and their not-completed queued jobs via IPP over the CUPS Unix socket (macOS/Linux) or winspool (Windows) — no libcups. `clear_queue` cancels exactly one job (Destructive/Irreversible, admin-or-approval) with no purge-all path; it is supported on Windows and constrained on macOS and Linux, where the agent runs unprivileged and cupsd refuses (403) to cancel a job the agent does not own. See `agents/plugins/printing/README.md`.
+`printing` agent plugin. `printers`/`jobs` enumerate local/connected printers and their not-completed queued jobs via IPP over the CUPS Unix socket (macOS/Linux) or winspool (Windows) — no libcups. `clear_queue` cancels exactly one job (Destructive/Irreversible, admin-or-approval) with no purge-all path; it is supported on Windows and constrained on macOS and Linux, where the agent runs unprivileged and cupsd refuses (403) to cancel a job the agent does not own. `printer_connections` is Windows-only: it lists the network printers the signed-in user has connected, runs in the user-session helper as that user (rows name the user; `status|not_reachable` when nobody is signed in), and is read-only. See `agents/plugins/printing/README.md`.
 
 ### 3.10 Device Tagging (Key-Value Metadata) :white_check_mark: `T2` *(verified 2026-09-10)*
 
@@ -304,7 +304,7 @@ Implemented as a special-purpose tag via the device tagging system (`TagStore`).
 
 ### 4.1 IP Address and Interface Enumeration :white_check_mark: `T1`
 
-`network_config` plugin (cross-platform).
+`network_config` plugin (cross-platform). On Windows, `proxy` reads the signed-in user's own proxy settings and `mapped_drives` lists that user's mapped network drives; both run in the user-session helper as that user (rows name the user, `status|not_reachable` when nobody is signed in), and `mapped_drives` is read-only and Windows-only.
 
 ### 4.2 TCP Connection Listing :white_check_mark: `T1`
 
@@ -604,6 +604,8 @@ restarts, then periodic freshness re-checks), yet match identity is still
 product-name based, not vendor/CPE-precise (false positives from name
 collisions possible; vendor precision pending ADR-0018). See
 `docs/vuln-scan-roadmap.md`.
+
+On Windows, per-user installs are read by the agent service from each profile's registry hive (not through the user-session helper); a profile that is signed out and whose hive cannot be read makes the answer CONSTRAINED, not a clean result.
 
 > **ADR-1005 grandfathered surface #2.** The server-side NVD sync + CVE
 > matching is in-server *interpretation* under ADR-1005's boundary test and is
