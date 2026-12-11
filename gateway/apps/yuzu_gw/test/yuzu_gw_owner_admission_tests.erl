@@ -59,6 +59,8 @@ bounds_test_() ->
        fun record_is_written_before_the_row/0},
       {"a bound of 0 bounds nothing",
        fun zero_is_unbounded/0},
+      {"an unusable bound reads as the default, 4000, at every Register",
+       fun invalid_bound_reads_as_the_default/0},
       {"the record of a start in flight names its session's connection",
        fun in_flight_session_lookup/0},
       {"a record whose handler is alive is never swept, whatever its age",
@@ -249,6 +251,33 @@ zero_is_unbounded() ->
     ?assertEqual(200, yuzu_gw_owner_admission:backlog()),
     ?assertEqual(ok, yuzu_gw_owner_admission:register_admission()),
     [yuzu_gw_owner_admission:start_done(K) || K <- Keys],
+    ok.
+
+%% An owner_start_backlog_max that is not an integer in 0..1000000 reads as the
+%% default, 4000, each time a Register is checked: with 3999 starts in flight a
+%% Register is admitted, with 4000 it is refused. (A value read as 0 would
+%% admit at 4000; a read that crashed would fail every Register.) The unset
+%% key first: the same bound.
+invalid_bound_reads_as_the_default() ->
+    [ok = yuzu_gw_owner_admission:start_begin(make_ref(), <<"s">>, conn_a, <<"oa-agent">>)
+     || _ <- lists:seq(1, 3999)],
+    Check = fun(Setting) ->
+                    Last = make_ref(),
+                    ?assertEqual({Setting, ok},
+                                 {Setting, yuzu_gw_owner_admission:register_admission()}),
+                    ok = yuzu_gw_owner_admission:start_begin(Last, <<"s">>, conn_a,
+                                                             <<"oa-agent">>),
+                    ?assertEqual({Setting, {busy, owner_start_backlog}},
+                                 {Setting, yuzu_gw_owner_admission:register_admission()}),
+                    ?assert(is_integer(yuzu_gw_owner_admission:retry_delay_ms())),
+                    ok = yuzu_gw_owner_admission:start_done(Last)
+            end,
+    Check(unset),
+    [begin
+         application:set_env(yuzu_gw, owner_start_backlog_max, Bad),
+         Check(Bad)
+     end || Bad <- [-1, 1000001, 4000.0, "4000", <<"4000">>, not_a_number, undefined,
+                    {4000}, [4000]]],
     ok.
 
 in_flight_session_lookup() ->
