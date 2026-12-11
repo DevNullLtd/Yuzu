@@ -69,8 +69,8 @@
 ///     (`file_search_job::refusal_ask`). A definite "no" ends the job `failed`:
 ///     `file_retrieval_read_denied` (the creator may not send the search),
 ///     `creator_account_not_found` (no such account, or a deactivated one) or `kill_switched`
-///     (the search is off for every OS). Anything else (a reason that asks nothing, a read that could not answer or is
-///     not wired, or one that answers permitted) holds the job.
+///     (the search is off for every OS). Anything else (a reason that asks nothing, a read that
+///     could not answer or is not wired, or one that answers permitted) holds the job.
 ///
 /// The trial window (file_search_job_rules.hpp, kCanaryWindowMs) opens at the first trial
 /// dispatch the chokepoint did not refuse, sent or not, and not at creation, so a job that was

@@ -129,8 +129,9 @@ using StoredUserRead = std::function<std::expected<auth::UserEntry, AuthDBError>
 /// Does the account of a stored creator still exist, from ONE auth-store read? The file search job
 /// tick asks it when the dispatch chokepoint refuses a slice as an anonymous operator. true = it
 /// resolves, whatever its role; false = no such account or a deactivated one, a name the store will
-/// never accept, or an empty name (which reads nothing); unexpected = the store could not answer. `unwired` is the
-/// answer when no auth store is wired. Pure with respect to its inputs: the read is the caller's.
+/// never accept, or an empty name (which reads nothing); unexpected = the store could not answer.
+/// `unwired` is the answer when no auth store is wired. Pure with respect to its inputs: the read
+/// is the caller's.
 [[nodiscard]] inline ArmingResult stored_creator_exists(const std::string& username,
                                                         const StoredUserRead& read_user,
                                                         const ArmingResult& unwired) {
