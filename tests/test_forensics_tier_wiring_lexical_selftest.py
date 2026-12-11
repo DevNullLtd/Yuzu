@@ -409,7 +409,7 @@ def main() -> int:
     latch_mutations = [
         # (pin id, file, regex over the raw source, replacement, what it models)
         ("prov-latch-guardian-loop", "server.cpp",
-         r"(push\.SerializeAsString\(\),[^;]*?\{\}, )&record_latch\)", r"\1nullptr)",
+         r"(\*push_payload,[^;]*?\{\}, )&record_latch\)", r"\1nullptr)",
          "the operator Guardian push loop dispatches without its latch"),
         ("prov-latch-passed-once", "server.cpp",
          r"build_classified_command\(caller, plugin, action, command_id\);",

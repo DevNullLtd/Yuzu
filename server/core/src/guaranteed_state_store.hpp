@@ -447,7 +447,28 @@ public:
     // rule_id) are reported as an error prefixed with `kConflictPrefix` so
     // REST handlers map them to HTTP 409 (see `store_errors.hpp`).
     std::expected<void, std::string> create_rule(const GuaranteedStateRuleRow& row);
-    std::expected<void, std::string> update_rule(const GuaranteedStateRuleRow& row);
+    /// The text (after `kConflictPrefix`) `update_rule` answers when `expected` is given and the
+    /// stored rule no longer equals it. Callers compare against this to word their remediation.
+    static constexpr std::string_view kRuleModifiedSinceRead =
+        "rule changed since it was read; read it again and retry";
+    /// Write `row` over the stored rule of the same id.
+    ///
+    /// `expected`, when given, is the row the caller read and built `row` from: the UPDATE then
+    /// lands only while the stored rule still equals it in every column the update writes, and in
+    /// `created_at`, and in its row token (`GuaranteedStateRuleRow::row_token`, the row's `xmin`
+    /// as read: every get_rule / list_rules row carries it), and otherwise answers a conflict
+    /// (`kRuleModifiedSinceRead`) with nothing written. The row token is what refuses a write over
+    /// a rule that was deleted and created again under the same `rule_id` (#8952 D-up-2), even
+    /// within one second and with identical content; `created_at` alone could not, at one-second
+    /// resolution. The token also changes on every update, so a write over a rule updated since
+    /// it was read is a conflict even when the update left every column as it was (measured on
+    /// PostgreSQL). It is a 32-bit transaction id, so it repeats only after about four billion
+    /// transactions. The content comparison refuses the lost update of two parallel edits,
+    /// including an enable/disable that rewrites the whole row with the version unchanged
+    /// (D-up-1). A missing rule is still `not found`. Without it the write is last-writer-wins. Every production writer (REST PUT, MCP update, dashboard
+    /// edit, dashboard enable/disable) passes it.
+    std::expected<void, std::string> update_rule(const GuaranteedStateRuleRow& row,
+                                                 const GuaranteedStateRuleRow* expected = nullptr);
     std::expected<void, std::string> delete_rule(const std::string& rule_id);
     /// Decommission erasure (ADR-0024 Decision 11 cascade member, #5675). One transaction in the
     /// census writers' lock order: the agent's `guardian_agent_order` row is deleted first, then

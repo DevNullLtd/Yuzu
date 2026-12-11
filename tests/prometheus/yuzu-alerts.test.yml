@@ -3793,8 +3793,8 @@ tests:
   # `sum(increase(yuzu_server_guardian_reconciles_total{result="degraded"}
   # [10m])) > 0` OR `sum(increase(yuzu_server_guardian_reconcile_exceptions_total
   # [10m])) > 0`, for: 10m, warning. The reconciles counter family is
-  # pre-seeded to 0 for all seven results and the exceptions counter to 0, so
-  # the healthy shape is eight flat series.
+  # pre-seeded to 0 for all eight results (push_too_large included) and the exceptions
+  # counter to 0, so the healthy shape is nine flat series.
 
   # CASE: a store outage that keeps aborting reconciles pages, and only the
   # degraded series counts: the sent series climbing alongside it is the
@@ -3980,6 +3980,118 @@ tests:
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGuardianReconcileDegraded"}'
         eval_time: 30m
+        exp_samples: []
+
+  # ── YuzuGuardianPushWithheld ─────────────────────────────────────────────
+  #
+  # `sum(increase(yuzu_guardian_push_refused_total{reason="too_large"}[10m])) > 0`,
+  # for: 15m, warning. The counter is pre-seeded to 0 at boot. The reconciles
+  # counter's push_too_large result moves alongside it but is NOT what the rule
+  # watches (the refused counter is the one with a reason label to select).
+
+  # CASE: a standing condition (an over-limit agent looked at on every slot) keeps
+  # the counter rising and pages. for: 15m pinned both sides: the increase is
+  # positive from t=1m, so firing begins ~t=16m: not firing at 15m, firing at 20m
+  # and at 35m.
+  - interval: 1m
+    name: guardian push withheld - a standing over-limit set pages
+    input_series:
+      - series: 'yuzu_guardian_push_refused_total{job="yuzu",instance="s1",reason="too_large"}'
+        values: "0+1x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing", severity="warning"}'
+            value: 1
+
+  # CASE: one operator push that skipped agents (the counter moves once, then is
+  # flat) must not page: the [10m] window holds the rise for ~9 minutes, shorter
+  # than the 15m hold, so the alert is pending and never firing.
+  - interval: 1m
+    name: guardian push withheld - one isolated refusal stays quiet
+    input_series:
+      - series: 'yuzu_guardian_push_refused_total{job="yuzu",instance="s1",reason="too_large"}'
+        values: "0 0 1x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="pending"}'
+        eval_time: 8m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="pending", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE: the reason="too_large" matcher and the counter choice are load-bearing:
+  # the reconcile counter's push_too_large result climbing with the refused
+  # counter flat at its pre-seeded 0, and a refused series with any other reason
+  # climbing, both stay quiet.
+  - interval: 1m
+    name: guardian push withheld - other series climbing stay quiet
+    input_series:
+      - series: 'yuzu_guardian_push_refused_total{job="yuzu",instance="s1",reason="too_large"}'
+        values: "0x40"
+      - series: 'yuzu_guardian_push_refused_total{job="yuzu",instance="s1",reason="other"}'
+        values: "0+3x40"
+      - series: 'yuzu_server_guardian_reconciles_total{job="yuzu",instance="s1",result="push_too_large"}'
+        values: "0+5x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianPushWithheld"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE: two replicas withholding at once are one signal (the rule sums over
+  # instances, so the alert carries no instance label and pages once).
+  - interval: 1m
+    name: guardian push withheld - two climbing replicas page once
+    input_series:
+      - series: 'yuzu_guardian_push_refused_total{job="yuzu",instance="s1",reason="too_large"}'
+        values: "0+1x40"
+      - series: 'yuzu_guardian_push_refused_total{job="yuzu",instance="s2",reason="too_large"}'
+        values: "0+2x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing", severity="warning"}'
+            value: 1
+
+  # CASE: a replica restart resets its counter to 0. A climbing replica that restarts
+  # mid-run keeps climbing and still pages; a flat one that restarts stays quiet (a
+  # drop is a reset, not a negative increase).
+  - interval: 1m
+    name: guardian push withheld - a counter reset pages only if the climb continues
+    input_series:
+      - series: 'yuzu_guardian_push_refused_total{job="yuzu",instance="s1",reason="too_large"}'
+        values: "0+1x10 0+1x30"
+      - series: 'yuzu_guardian_push_refused_total{job="yuzu",instance="s2",reason="too_large"}'
+        values: "0x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianPushWithheld", alertstate="firing", severity="warning"}'
+            value: 1
+  - interval: 1m
+    name: guardian push withheld - a flat counter that restarts stays quiet
+    input_series:
+      - series: 'yuzu_guardian_push_refused_total{job="yuzu",instance="s1",reason="too_large"}'
+        values: "7x10 0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianPushWithheld"}'
+        eval_time: 35m
         exp_samples: []
 
   # ── YuzuGuardianAgentGenerationAhead ─────────────────────────────────────
