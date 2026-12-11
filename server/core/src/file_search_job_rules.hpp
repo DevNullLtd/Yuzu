@@ -14,11 +14,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "dispatch_denial.hpp" // detail::DispatchDenialReason
 
 namespace yuzu::server::file_search_job {
 
@@ -81,6 +84,36 @@ inline constexpr std::size_t kMaxAnswerBytes = 16u * 1024 * 1024;
 /// include), so no row the plugin can send is refused. Three layers use this one number: the answer
 /// rule below, the refusal in the store's record_answer, and the column CHECK of migration 3.
 inline constexpr std::size_t kMaxMatchRowBytes = 192u * 1024;
+
+/// The results reader's page: entries (a match row, or a device with no match row) served by default
+/// and at most, and the bytes of one response page. The 4 MiB cap bounds the stored row bytes in the
+/// store's one statement (memory) and the whole serialized response body in the runner (wire).
+inline constexpr int kResultsDefaultRows = 200;
+inline constexpr int kResultsMaxRows = 1000;
+inline constexpr std::size_t kResultsPageBytes = 4u * 1024 * 1024;
+/// Characters of a device's `reason` a results page carries; the page read cuts it in SQL.
+inline constexpr int kResultsReasonChars = 256;
+/// What a results response body holds besides its devices: its fixed text and the longest cursor
+/// token (`fr1:`, a key of at most two digits, `:` and a 256-byte agent id in base64url, 351 bytes
+/// quoted). The job id's own text is subtracted separately.
+inline constexpr std::size_t kResultsEnvelopeBytes = 1024;
+/// What one device object holds besides the text of its agent id, state, reason and coverage: its
+/// keys, its two numbers, its punctuation and the comma before it (95 bytes, spelled out).
+inline constexpr std::size_t kResultsDeviceFixedBytes = 128;
+static_assert(kResultsDefaultRows >= 1 && kResultsDefaultRows <= kResultsMaxRows,
+              "the default page is inside the allowed range");
+static_assert(kMaxMatchRowBytes < kResultsPageBytes,
+              "the one entry a page always holds fits the page's byte cap");
+// One longest entry always fits a page with its envelope. A byte or character of text is at worst
+// six bytes on the wire (a control character's JSON escape); the row is capped by the table's CHECK
+// (kMaxMatchRowBytes), the agent id by the longest id the server accepts (256 bytes), the reason by
+// the SQL cut, the state by its CHECK (`in_flight` is the longest value) and the coverage is written only as `complete`,
+// `partial` or empty. A row's comma is one more byte, and the job id (at most 128 bytes) is
+// subtracted by `results_fit`.
+static_assert(6 * (kMaxMatchRowBytes + 256 + std::size_t{kResultsReasonChars} + 9 + 8) + 1 +
+                      kResultsDeviceFixedBytes + kResultsEnvelopeBytes + 6 * 128 <=
+                  kResultsPageBytes,
+              "one longest entry plus the envelope fits a results page");
 
 /// True once a tick that began at `started_ms` has spent its budget at `now_ms` (the same monotonic
 /// clock for both; zero is a valid reading).
@@ -600,6 +633,59 @@ struct CanaryVerdict {
     if (window_passed)
         return {CanaryAction::fail, std::string(kReasonCanaryNoAnswer)};
     return {};
+}
+
+// ---- a refused slice ----
+
+/// The three-state question a refused slice asks before its job may be ended.
+enum class RefusalAsk { None, SendPermission, CreatorAccount, KillSwitch };
+
+/// What the dispatch chokepoint's refusal reason asks. The chokepoint fails closed, so a refusal on
+/// its own does not say whether the answer behind it is "no" or could not be read. `None` = no
+/// question is asked and the job is held. No `default:` arm: a reason added without a ruling is a
+/// build failure.
+[[nodiscard]] constexpr RefusalAsk refusal_ask(detail::DispatchDenialReason reason) noexcept {
+    using Reason = detail::DispatchDenialReason;
+    switch (reason) {
+    case Reason::Forbidden:
+        return RefusalAsk::SendPermission;
+    case Reason::AnonymousOperator:
+        return RefusalAsk::CreatorAccount;
+    case Reason::KillSwitched:
+        return RefusalAsk::KillSwitch;
+    case Reason::Unclassified:
+    case Reason::Ambiguous:
+    case Reason::ApprovalRequired:
+    case Reason::SecretNotConfigured:
+    case Reason::SecretUnavailable:
+        return RefusalAsk::None;
+    }
+    return RefusalAsk::None;
+}
+
+/// The reason a job ends with when the question's answer is a definite "no". Empty for `None`.
+[[nodiscard]] constexpr std::string_view refusal_end_reason(RefusalAsk ask) noexcept {
+    switch (ask) {
+    case RefusalAsk::SendPermission:
+        return "file_retrieval_read_denied";
+    case RefusalAsk::CreatorAccount:
+        return "creator_account_not_found";
+    case RefusalAsk::KillSwitch:
+        return detail::to_string(detail::DispatchDenialReason::KillSwitched); // the denial token
+    case RefusalAsk::None:
+        return {};
+    }
+    return {};
+}
+
+/// The end reason of a refused slice, given the answer to its question (true = the send is
+/// permitted). Empty = the job is held: only a definite "no" ends it, never an answer that could
+/// not be determined and never one that disagrees with the refusal.
+[[nodiscard]] inline std::string_view
+refusal_verdict(RefusalAsk ask, const std::expected<bool, std::string>& permitted) noexcept {
+    if (!permitted.has_value() || *permitted)
+        return {};
+    return refusal_end_reason(ask);
 }
 
 } // namespace yuzu::server::file_search_job

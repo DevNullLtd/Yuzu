@@ -788,7 +788,7 @@ const char* const kGuardianDetailPageTemplate =
           title: 'Edit Guard',
           body: ['Mode: ' + mode + ' (read-only). A Guard’s mode is fixed at creation; '
                  + 'create a new Guard for a different posture.'],
-          note: 'Saving bumps the version. Last write wins: there is no check for a concurrent edit.',
+          note: 'Saving bumps the version. This dialog does not check for a concurrent edit: if another operator saved this Guard after you opened it, your save replaces theirs. Reopen the Guard to see its current values.',
           fields: [
             { name: 'name', label: 'Name', type: 'text', required: true, maxlength: 128,
               value: b.getAttribute('data-gp-name') },

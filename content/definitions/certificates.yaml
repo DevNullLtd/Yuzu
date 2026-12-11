@@ -587,9 +587,9 @@ spec:
       kind:
         type: string
         displayName: Object Kind
-        description: Keep objects of this kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc).
+        description: Keep objects of this kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk).
         validation:
-          enum: ["x509", "ssh_cert", "ssh_key", "openpgp", "crl", "ctl", "csr", "attr_cert", "ocsp_response", "timestamp_token", "cvc"]
+          enum: ["x509", "ssh_cert", "ssh_key", "openpgp", "crl", "ctl", "csr", "attr_cert", "ocsp_response", "timestamp_token", "cvc", "jwk"]
       key_present:
         type: string
         displayName: Key Associated
@@ -615,7 +615,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
@@ -909,17 +909,62 @@ metadata:
     directory is not opened; macOS, /private/etc, /opt, /usr/local/etc, the Java virtual machines and
     /Library/Application Support; Windows, ProgramData, the Java, Eclipse Adoptium, Amazon Corretto, Zulu, OpenJDK,
     Apache Software Foundation, OpenVPN and PostgreSQL directories under Program Files and Program Files (x86), and the nginx, Apache and XAMPP configuration
-    directories of the system drive. The per-user profile directories of Windows and macOS are not read
+    directories of the system drive. On Linux the container stores are read as two sources of their own,
+    scan:container_layers:docker_overlay2 (Docker overlay2, /var/lib/docker) and
+    scan:container_layers:containers_storage (/var/lib/containers/storage), whatever the stores hold. A store
+    is resolved once per slice from its own metadata files on disk (no runtime socket is opened and no layer
+    is mounted): which image and which tags reach each layer, and each container's writable layer. The store
+    root, the directory that holds the layers and every metadata directory it lists must be owned by uid 0,
+    and so must every metadata file, which also has exactly one link; the owner and the link count are those
+    the read or listing itself reports. A store root or the directory that holds the layers that uid 0 does not own
+    makes the store inaccessible with owner_or_link_refused, and metadata that it does not own is not used and makes the
+    store partial with owner_or_link_refused. The layers are read in key order, six directory levels below
+    each layer's root, by the rules of a machine root with two differences: a layer is never given the
+    keystore password, and a link in a layer is not read and ends its store partial with
+    reparse_point_not_read. At most 1,024 layers of a store are read; each slice resolves the store again,
+    reading at most 8,192 files and listings and 64 MiB of metadata (a second read of a file is charged), joining
+    images to layers in at most 1,048,576 steps (each layer an image visits and each tag it inserts counts one)
+    and taking at most 10 seconds, and a bound reached is partial with walk_budget (a resolve that the time
+    cuts in every slice is partial with no_progress). A layer
+    that appears between two slices of one run below the position of that run is not read by it, and a layer
+    that is gone is skipped. Each certificate found in a layer carries image.store, image.id, image.name,
+    image.refs, image.layer, image.container and image.path, under the source id of its store. A store that is
+    not there is complete with absent, a store the account may not read is inaccessible with
+    permission_denied (a packaged agent on an unprivileged account reports that), and macOS and Windows
+    report one row for the stores, scan:container_layers, unsupported with not_supported_here. The per-user
+    profile directories of Windows and macOS are not read
     and are named in one coverage row, not_attempted with the reason user_dir_unmeasured. Which files
     are read: a file named like a certificate or keystore (the extensions pem, crt, cer, der, p7b, p7c,
-    spc, p12, pfx, jks, jceks, keystore, truststore, bks, ks, crl, csr, req, p10, stl, tsr, tst, ocsp,
-    cvcert and cvc, and the names cacerts, jssecacerts,
-    cert9.db, authorized_keys, authorized_keys2, administrators_authorized_keys, known_hosts and
+    spc, p12, pfx, jks, jceks, keystore, truststore, bks, ks, cat, jwk, jwks, mobileconfig, mobileprovision,
+    provisionprofile, crl, csr, req, p10, stl, tsr, tst, ocsp, cvcert and cvc, and the names cacerts, jssecacerts,
+    cert9.db, jwks.json, authorized_keys, authorized_keys2, administrators_authorized_keys, known_hosts and
     ssh_known_hosts) is read in full, at most 16 MiB; a file with no extension, the extension pub, gpg, pgp, asc or kbx, or a configuration,
     text, json, xml, yaml or similar extension is read only when its first 64 KiB hold a certificate,
     PKCS#7 or OpenPGP public key PEM block or an SSH public key line at the start of a line, a binary
     OpenPGP public keyring header, a GnuPG keybox header, a DER sequence or a keystore magic; every
-    other file, the file secring.gpg and every file with the extension .key, is never opened. Formats read: PEM and
+    other file, the file secring.gpg and every file with the extension .key, is never opened. A file with
+    the extension exe, dll, sys, ocx, cpl, efi, mui or dylib whose first 64 KiB are a Windows PE header or a
+    Mach-O header is never read whole: its headers and the region that holds its code signature are read,
+    each signature region twice and compared (a PE table entry of another type than PKCS#7 makes the file
+    partial with format_unsupported; more than 16 PKCS#7 entries, a universal Mach-O image of more than 16
+    architectures and more than 4,096 certificates in one image make it partial with walk_budget), and each
+    certificate the signature carries is reported with
+    sign.role (signer, chain, timestamp_signer or timestamp_chain) and sign.format (authenticode or macho); a
+    cat catalogue is read in full and reported the same way, with the format catalogue. A signature is read
+    and never verified, an image with no signature or an ad hoc one reports nothing, and a signature region
+    over 4 MiB is partial with over_object_bound and is not read. A JWK or JWKS file is read for its public
+    keys only (kind jwk, with kid, use and alg as properties of the occurrence, and the certificate of each
+    x5c entry as an x509 object); a file with a private member anywhere (a member named d, p, q, dp, dq,
+    qi, oth or k, so an oct entry that holds k included) is partial with format_unsupported and reports
+    nothing; an entry or an x5c entry that does not read is left out, the file is partial with
+    format_unsupported and the rest is reported; a file over 8 MiB, deeper than 16 levels, with more than
+    65,536 values or with more than 1,024 entries in keys is unsupported with format_unsupported. The five
+    keys of a JWK object are jwk.kty, jwk.crv, jwk.kid, jwk.use and jwk.alg. A configuration or provisioning
+    profile reports its certificate payloads only (profile.kind and profile.payload): a signed profile is
+    unwrapped, a binary property list is unsupported with format_unsupported, a property list over 1 MiB, a
+    second array of payloads, a payload named twice and a certificate payload with no data make the file
+    partial with format_unsupported (the certificates read before are kept), a PKCS#12 payload is tried
+    with no delivered password and the password the profile carries is never read. Formats read: PEM and
     DER certificates, PKCS#7, PKCS#12, JKS, JCEKS, BKS and NSS cert9, SSH public keys and SSH
     certificates (authorized_keys, known_hosts and public key lines), OpenPGP public keyrings (binary
     or armored) and the OpenPGP keys of GnuPG keyboxes (a .kbx keybox is read, its X.509 blobs are
@@ -1139,9 +1184,9 @@ spec:
       kind:
         type: string
         displayName: Object Kind
-        description: Keep objects of this kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc).
+        description: Keep objects of this kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk).
         validation:
-          enum: ["x509", "ssh_cert", "ssh_key", "openpgp", "crl", "ctl", "csr", "attr_cert", "ocsp_response", "timestamp_token", "cvc"]
+          enum: ["x509", "ssh_cert", "ssh_key", "openpgp", "crl", "ctl", "csr", "attr_cert", "ocsp_response", "timestamp_token", "cvc", "jwk"]
       key_present:
         type: string
         displayName: Key Associated
@@ -1167,7 +1212,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
@@ -1279,17 +1324,26 @@ metadata:
     user_dir_unmeasured; on macOS that is a path rule (/Users/<name> except /Users/Shared, /private/var/root
     and the same paths below a volume mounted at /Volumes/<name>), so a macOS home kept anywhere else is
     read; the home directories of Linux are read. On Windows a reparse point is skipped and reported partial
-    with reparse_point_not_read; on Linux and macOS a symbolic link is not followed and is not reported.
+    with reparse_point_not_read; on Linux and macOS a symbolic link is not followed and is not reported,
+    except in a layer of a container store, where it ends the store partial with reparse_point_not_read as in scan.
     Which files are read: a file named like a certificate or keystore (the extensions pem, crt, cer, der,
-    p7b, p7c, spc, p12, pfx, jks, jceks, keystore, truststore, bks, ks, crl, csr, req, p10, stl, tsr, tst,
-    ocsp, cvcert and cvc, and the names cacerts,
-    jssecacerts, cert9.db, authorized_keys, authorized_keys2, administrators_authorized_keys, known_hosts
+    p7b, p7c, spc, p12, pfx, jks, jceks, keystore, truststore, bks, ks, cat, jwk, jwks, mobileconfig,
+    mobileprovision, provisionprofile, crl, csr, req, p10, stl, tsr, tst, ocsp, cvcert and cvc, and the names cacerts,
+    jssecacerts, cert9.db, jwks.json, authorized_keys, authorized_keys2, administrators_authorized_keys, known_hosts
     and ssh_known_hosts) is read in full, at most 16 MiB; a file with no extension, the extension pub, gpg,
     pgp, asc or kbx, or a configuration, text, json, xml, yaml or similar extension is read only when its
     first 64 KiB hold a certificate, PKCS#7 or OpenPGP public key PEM block or an SSH public key line at the
     start of a line, a binary OpenPGP public keyring header, a GnuPG keybox header, a DER sequence or a
     keystore magic; any other file, the file secring.gpg and any file with the extension .key, is never
-    opened. A directory named .ssh or .gnupg that the walk meets is read as scan reads one: by file name
+    opened. A file with the extension exe, dll, sys, ocx, cpl, efi, mui or dylib whose first 64 KiB are a
+    Windows PE header or a Mach-O header is never read whole: its headers and the region that holds its code
+    signature are read, each signature region twice and compared, and the certificates of the signature are
+    reported as scan reports them, with their role and the format of the signature; a signature is read and
+    never verified. The walk reads a JWK or JWKS file for its public keys only and a configuration or
+    provisioning profile for its certificate payloads only, as scan does, and its scan stage reads the
+    container stores that Linux keeps on disk (Docker overlay2 and containers/storage) as scan does, which a
+    macOS or Windows walk reports as unsupported with not_supported_here. A directory named .ssh or .gnupg
+    that the walk meets is read as scan reads one: by file name
     only, and a file there is parsed only when root or the owner of its own directory owns it and it has one
     link (a directory whose owner is not known, as on Windows, refuses its files before any read); otherwise
     it is partial with owner_or_link_refused, and a certificate file or any other file in such a directory
@@ -1498,9 +1552,9 @@ spec:
       kind:
         type: string
         displayName: Object Kind
-        description: Keep objects of this kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc).
+        description: Keep objects of this kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk).
         validation:
-          enum: ["x509", "ssh_cert", "ssh_key", "openpgp", "crl", "ctl", "csr", "attr_cert", "ocsp_response", "timestamp_token", "cvc"]
+          enum: ["x509", "ssh_cert", "ssh_key", "openpgp", "crl", "ctl", "csr", "attr_cert", "ocsp_response", "timestamp_token", "cvc", "jwk"]
       key_present:
         type: string
         displayName: Key Associated
@@ -1526,7 +1580,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token or cvc). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware, file or disk). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware, file or disk). discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
