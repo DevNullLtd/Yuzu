@@ -22,6 +22,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <string>
+#include <string_view>
+#include <vector>
+
 using namespace yuzu::software_actions;
 
 // ── Windows: winget upgrade ────────────────────────────────────────────────
@@ -482,4 +487,77 @@ TEST_CASE("generic nonempty-line count (rpm -qa / pkgutil --pkgs)", "[software_a
     CHECK(count_nonempty_lines("") == 0);
     // A single trailing blank line must not be counted as a record.
     CHECK(count_nonempty_lines("pkg.one\n\n") == 1);
+}
+
+// ── winget in the signed-in user's session ─────────────────────────────────
+
+TEST_CASE("winget_child_deadline: 60 s ceiling, 5 s short of the time left, unrounded",
+          "[software_actions]") {
+    using std::chrono::milliseconds;
+    CHECK(winget_child_deadline(-1) == milliseconds{60'000});
+    CHECK(winget_child_deadline(100'000) == milliseconds{60'000});
+    CHECK(winget_child_deadline(65'000) == milliseconds{60'000});
+    CHECK(winget_child_deadline(40'000) == milliseconds{35'000});
+    // A fractional-second remainder stays exact: rounding up would let the child
+    // outlive the call's own deadline.
+    CHECK(winget_child_deadline(12'500) == milliseconds{7'500});
+    CHECK(winget_child_deadline(5'001) == milliseconds{1});
+    CHECK_FALSE(winget_child_deadline(5'000).has_value());
+    CHECK_FALSE(winget_child_deadline(0).has_value());
+}
+
+TEST_CASE("winget_child_env: forwards exactly the five profile variables that are set",
+          "[software_actions]") {
+    std::vector<std::string> asked;
+    const auto env = winget_child_env([&](std::string_view name) -> std::string {
+        asked.emplace_back(name);
+        if (name == "LOCALAPPDATA")
+            return "C:\\Users\\a\\AppData\\Local";
+        if (name == "TEMP")
+            return "C:\\Users\\a\\AppData\\Local\\Temp";
+        if (name == "APPDATA")
+            return ""; // set but empty: left out
+        if (name == "PATH")
+            return "never asked";
+        return {}; // USERPROFILE, TMP: unset
+    });
+    REQUIRE(env.size() == 2);
+    CHECK(env[0].first == "LOCALAPPDATA");
+    CHECK(env[0].second == "C:\\Users\\a\\AppData\\Local");
+    CHECK(env[1].first == "TEMP");
+    CHECK(asked == std::vector<std::string>{"LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP"});
+}
+
+TEST_CASE("winget_path_from: empty stays empty, a value gains the alias path", "[software_actions]") {
+    CHECK(winget_path_from("").empty());
+    CHECK(winget_path_from("C:\\Users\\a\\AppData\\Local") ==
+          "C:\\Users\\a\\AppData\\Local\\Microsoft\\WindowsApps\\winget.exe");
+}
+
+TEST_CASE("winget rows: the key is fixed ASCII and a non-ASCII name stays in the value",
+          "[software_actions]") {
+    constexpr std::string_view out =
+        "Name               Id                        Version      Available    Source\n"
+        "-----------------------------------------------------------------------------\n"
+        "Caf\xC3\xA9 Tool          Cafe.Tool                 1.0          1.1          winget\n";
+    const auto parsed = parse_winget_upgrade(out);
+    REQUIRE(parsed.rows.size() == 1);
+    const auto& r = parsed.rows[0];
+    const std::string line = "upgradable|" + r.name + "|" + r.current_version + "|" + r.available_version;
+    const auto key = line.substr(0, line.find('|'));
+    CHECK(key == "upgradable");
+    for (unsigned char c : key)
+        CHECK((c >= 0x21 && c <= 0x7E));
+    CHECK(r.name == "Caf\xC3\xA9 Tool");
+}
+
+TEST_CASE("winget: a table truncated before its separator is never an up-to-date claim",
+          "[software_actions]") {
+    const auto parsed = parse_winget_upgrade(
+        "Name               Id                        Version      Available    Source\n");
+    CHECK(parsed.rows.empty());
+    CHECK_FALSE(winget_up_to_date_claimable(parsed.rows.empty(), /*exit_code=*/0,
+                                            parsed.separator_found, /*table_incomplete=*/false));
+    // And the capture the runner flagged truncated is not usable at all.
+    CHECK_FALSE(capture_is_complete(true, false, /*output_truncated=*/true, true));
 }

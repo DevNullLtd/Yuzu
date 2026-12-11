@@ -110,6 +110,17 @@ struct HKeyCloser {
     return static_cast<int>(subkey_count);
 }
 
+// One process environment variable as UTF-8 (`name` is ASCII); empty when
+// unset or too long.
+[[nodiscard]] std::string read_env_utf8(std::string_view name) {
+    const std::wstring wname(name.begin(), name.end());
+    wchar_t buf[MAX_PATH]{};
+    const DWORD n = GetEnvironmentVariableW(wname.c_str(), buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH)
+        return {};
+    return yuzu::win::from_wide(buf, static_cast<int>(n));
+}
+
 // winget ships as a per-user App Execution Alias at
 // %LOCALAPPDATA%\\Microsoft\\WindowsApps\\winget.exe. That alias is a ZERO-BYTE
 // IO_REPARSE_TAG_APPEXECLINK reparse point, NOT a PE image -- verified on a
@@ -125,12 +136,7 @@ struct HKeyCloser {
 // an APPEXECLINK. A genuinely absent winget then surfaces as the runner's own
 // spawn_error -> UNAVAILABLE, which is distinguishable from a winget that ran.
 [[nodiscard]] std::string winget_candidate_path() {
-    wchar_t buf[MAX_PATH]{};
-    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH)
-        return {};
-    return yuzu::win::from_wide(buf, static_cast<int>(n)) +
-           "\\Microsoft\\WindowsApps\\winget.exe";
+    return yuzu::software_actions::winget_path_from(read_env_utf8("LOCALAPPDATA"));
 }
 
 #endif // _WIN32
