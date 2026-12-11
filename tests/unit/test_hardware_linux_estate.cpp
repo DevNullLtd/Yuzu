@@ -9,7 +9,9 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include "hardware_estate_linux.hpp" // read_dmi_snapshot (POSIX)
 #include "hardware_linux_estate.hpp"
+#include "test_helpers.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -19,6 +21,11 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace lx = yuzu::hardware::linuxestate;
 namespace est = yuzu::hardware::estate;
@@ -469,3 +476,84 @@ TEST_CASE("linux estate: a /proc/swaps that is not recognised is unavailable, ne
         CHECK(r.rows.empty());
     }
 }
+
+// -- read_dmi_snapshot: the untrusted start-up copy (#6782) -----------------------------------
+//
+// Real syscalls against a real temp tree: the symlink, non-regular and over-cap refusals are kernel
+// open-flag behaviour an injected reader cannot show (precedent: test_posix_secure_read.cpp). Each case
+// is a handful of tiny files, and the FIFO is never opened for a write, so nothing here can block.
+
+#if !defined(_WIN32)
+namespace {
+
+void write_file(const fs::path& p, const std::string& body) {
+    std::ofstream f(p, std::ios::binary);
+    f << body;
+}
+
+/// A data_dir holding `dmi/`, as the packaged unit lays it out.
+struct SnapshotTree {
+    yuzu::test::TempDir tmp{"yuzu_test_hwdmi_"};
+    fs::path dmi;
+    SnapshotTree() : dmi(tmp.path / "dmi") {
+        REQUIRE(fs::create_directories(dmi));
+    }
+    std::string dir() const { return tmp.path.string(); }
+};
+
+} // namespace
+
+TEST_CASE("linux estate: read_dmi_snapshot reads a regular file", "[hardware_linux_estate][snapshot]") {
+    SnapshotTree t;
+    const std::string body = read_fixture_body();
+    write_file(t.dmi / "DMI", body);
+    const auto r = lx::read_dmi_snapshot(t.dir());
+    REQUIRE(r);
+    CHECK(*r == body);
+    // a trailing separator on the configured directory still reaches the same file
+    CHECK(lx::read_dmi_snapshot(t.dir() + "/") == r);
+}
+
+TEST_CASE("linux estate: read_dmi_snapshot refuses a link, a FIFO, a directory and a missing file",
+          "[hardware_linux_estate][snapshot]") {
+    SnapshotTree t;
+    write_file(t.tmp.path / "elsewhere", "secret table");
+
+    SECTION("DMI is a symlink") {
+        fs::create_symlink(t.tmp.path / "elsewhere", t.dmi / "DMI");
+        CHECK_FALSE(lx::read_dmi_snapshot(t.dir()));
+    }
+    SECTION("DMI is a FIFO (never opened for writing: the read must return)") {
+        REQUIRE(::mkfifo((t.dmi / "DMI").c_str(), 0600) == 0);
+        CHECK_FALSE(lx::read_dmi_snapshot(t.dir()));
+    }
+    SECTION("DMI is a directory") {
+        REQUIRE(fs::create_directory(t.dmi / "DMI"));
+        CHECK_FALSE(lx::read_dmi_snapshot(t.dir()));
+    }
+    SECTION("DMI does not exist") {
+        CHECK_FALSE(lx::read_dmi_snapshot(t.dir()));
+    }
+    SECTION("the dmi directory is a symlink") {
+        fs::remove_all(t.dmi);
+        fs::create_directory(t.tmp.path / "real_dmi");
+        write_file(t.tmp.path / "real_dmi" / "DMI", "table");
+        fs::create_directory_symlink(t.tmp.path / "real_dmi", t.dmi);
+        CHECK_FALSE(lx::read_dmi_snapshot(t.dir()));
+    }
+    SECTION("the dmi directory does not exist") {
+        fs::remove_all(t.dmi);
+        CHECK_FALSE(lx::read_dmi_snapshot(t.dir()));
+    }
+}
+
+TEST_CASE("linux estate: read_dmi_snapshot reads at most 1 MiB", "[hardware_linux_estate][snapshot]") {
+    SnapshotTree t;
+    write_file(t.dmi / "DMI", std::string(lx::kTableCap, 'x'));
+    const auto at_cap = lx::read_dmi_snapshot(t.dir());
+    REQUIRE(at_cap);
+    CHECK(at_cap->size() == lx::kTableCap);
+    write_file(t.dmi / "DMI", std::string(lx::kTableCap + 1, 'x'));
+    CHECK_FALSE(lx::read_dmi_snapshot(t.dir())); // refused whole, never a truncated table
+}
+#endif // !_WIN32

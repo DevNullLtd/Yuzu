@@ -12,9 +12,9 @@
  *                    (Windows + Linux; one unsupported status row on macOS).
  *   "system"       — Serial number + system UUID (CMDB correlation key).
  *   "chassis", "baseboard", "swap", "machine_id" — the hardware-estate actions. Windows reads
- *                    them (hardware_estate_win.cpp); Linux and macOS still answer one
- *                    `status|<action>|unsupported|<os>:planned` row until their legs land (the
- *                    dispatch line in dispatch()).
+ *                    them (hardware_estate_win.cpp) and Linux reads them (hardware_estate_linux.cpp);
+ *                    macOS still answers one `status|<action>|unsupported|macos:planned` row until its
+ *                    leg lands (the dispatch line in dispatch()).
  *
  * Output is pipe-delimited, one field per line via write_output():
  *   key|value   (for scalar actions)
@@ -27,6 +27,7 @@
 #include "hardware_estate_legs.hpp"    // chassis/baseboard/swap/machine_id Kind
 #include "hardware_estate_parsers.hpp"  // pure field hygiene shared by every OS leg
 #include "hardware_estate_win.hpp"      // run_windows (Windows builds only)
+#include "hardware_estate_linux.hpp"    // run_linux, read_system_dmi_table (Linux builds only)
 #include "hardware_wmi_rows.hpp"        // shared WMI row accessors (Windows builds only)
 #include "hardware_drivers_inventory.hpp" // drivers_inventory: pure compose + Linux read shell
 
@@ -53,6 +54,7 @@
 
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess/probe_tool_path (Wave 3, ADR-3002)
 
+#include "hardware_linux_estate.hpp" // dimm_rows_from_table, socket_designations
 #include "hardware_linux_parsers.hpp"
 #endif
 
@@ -413,7 +415,7 @@ int do_system(yuzu::CommandContext& ctx) {
 
 // ── processors action ─────────────────────────────────────────────────────
 
-int do_processors(yuzu::CommandContext& ctx) {
+int do_processors(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_dir) {
 #ifdef __linux__
     // The pure parser groups /proc/cpuinfo by physical id and reads the nominal clock (never the live
     // "cpu MHz" sample: #6863); the two cpufreq attributes it may use come through read_file_fn.
@@ -426,7 +428,13 @@ int do_processors(yuzu::CommandContext& ctx) {
         return f ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>())
                  : std::string{};
     };
-    const auto rows = yuzu::hardware::linuxutil::build_cpu_rows(cpuinfo_text, read_file_fn, {});
+    // The socket designation comes from the SMBIOS type 4 structures, paired by ordinal with the
+    // packages; socket_designations answers {} (every socket "-") when the two lists do not agree.
+    std::vector<std::string> sockets;
+    if (const auto table = yuzu::hardware::linuxestate::read_system_dmi_table(data_dir))
+        sockets = yuzu::hardware::linuxestate::socket_designations(
+            table->table, yuzu::hardware::linuxutil::parse_cpuinfo(cpuinfo_text).size());
+    const auto rows = yuzu::hardware::linuxutil::build_cpu_rows(cpuinfo_text, read_file_fn, sockets);
     if (rows.empty()) {
         ctx.write_output("cpu|0|unknown|0|0|0|-|-");
     } else {
@@ -493,9 +501,12 @@ int do_processors(yuzu::CommandContext& ctx) {
 
 // ── memory action ─────────────────────────────────────────────────────────
 
-int do_memory(yuzu::CommandContext& ctx) {
+int do_memory(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_dir) {
 #ifdef __linux__
-    // Try dmidecode first (needs root), fall back to /proc/meminfo.
+    // Ladder: the SMBIOS type 17 structures read in-process (the live table, else the start-up
+    // snapshot); then dmidecode (needs root); then the /proc/meminfo total. The table rung is all or
+    // nothing: this action carries no status row, so a partial DIMM list would read as a smaller RAM
+    // total, and an incomplete table falls through to the next rung.
     // hardware/do_memory#1 — dmidecode runs unprivileged here: it typically
     // fails EPERM/empty (docs/agent-spawn-sink-manifest.md), and the
     // existing EPERM->empty->/proc/meminfo fallback is preserved exactly
@@ -505,7 +516,10 @@ int do_memory(yuzu::CommandContext& ctx) {
     auto dmidecode_path =
         yuzu::agent::probe_tool_path({"/usr/sbin/dmidecode", "/sbin/dmidecode"});
     std::vector<std::string> dimm_rows;
-    if (!dmidecode_path.empty()) {
+    if (const auto table = yuzu::hardware::linuxestate::read_system_dmi_table(data_dir))
+        if (auto rows = yuzu::hardware::linuxestate::dimm_rows_from_table(table->table))
+            dimm_rows = std::move(*rows);
+    if (dimm_rows.empty() && !dmidecode_path.empty()) {
         auto res = yuzu::agent::run_bounded_subprocess(
             {dmidecode_path, "-t", "memory"},
             yuzu::agent::SubprocessOptions{.deadline = std::chrono::seconds(10)});
@@ -856,9 +870,10 @@ int do_drivers_inventory(yuzu::CommandContext& ctx) {
 // stays CONSTRAINED on Linux/macOS: both return a value, but only the
 // aggregate total, not full per-DIMM detail, without additional privilege /
 // API surface. The four hardware-estate actions (chassis/baseboard/swap/
-// machine_id) are read on Windows (rung 1, hardware_estate_win.cpp) and still
-// PLANNED on Linux and macOS (rung 1): there a dispatch answers one
-// unsupported status row, `<os>:planned`, and reads nothing.
+// machine_id) are read on Windows (rung 1, hardware_estate_win.cpp) and on Linux (rung 1,
+// hardware_estate_linux.cpp; chassis and baseboard CONSTRAINED because their serials are root-only)
+// and still PLANNED on macOS (rung 1): there a dispatch answers one unsupported status row,
+// `macos:planned`, and reads nothing.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "manufacturer",
@@ -892,7 +907,11 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     },
     {
         /* .action      = */ "processors",
-        /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "/proc/cpuinfo", nullptr},
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "/proc/cpuinfo + cpufreq base_frequency/cpuinfo_max_freq (nominal clock) + SMBIOS type 4 "
+         "(socket designation)",
+         nullptr},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "sysctlbyname(machdep.cpu.*, hw.*cpu*)", nullptr},
         /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_Processor", nullptr},
@@ -900,9 +919,11 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "memory",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 2, "run_bounded_subprocess(dmidecode -t memory)",
-         "falls back to the aggregate MemTotal from /proc/meminfo (no per-DIMM detail) when "
-         "dmidecode is unavailable or unprivileged"},
+        {YUZU_SUPPORT_CONSTRAINED, 2,
+         "SMBIOS type 17 from /sys/firmware/dmi/tables/DMI or the start-up snapshot; else "
+         "run_bounded_subprocess(dmidecode -t memory)",
+         "falls back to the aggregate MemTotal from /proc/meminfo (no per-DIMM detail) when the "
+         "table is unreadable or incomplete and dmidecode is unavailable or unprivileged"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1, "sysctlbyname(hw.memsize)",
          "aggregate total only, no per-DIMM breakdown (macOS has no public per-DIMM API)"},
@@ -960,9 +981,11 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "chassis",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_PLANNED, 1,
-         "/sys/class/dmi/id/chassis_{type,serial,asset_tag} + SMBIOS type 3",
-         "not read yet: one unsupported status row, linux:planned"},
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "/sys/class/dmi/id/chassis_{type,serial,asset_tag}; SMBIOS type 3 from the DMI table or the "
+         "start-up snapshot when the serial is refused",
+         "the serial is root-only: without CAP_DAC_READ_SEARCH and a snapshot it reads '-' and the "
+         "section is constrained (linux:dmi:serial_denied)"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_PLANNED, 1,
          "no public source on Apple hardware; a later change declares it unsupported",
@@ -974,9 +997,11 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "baseboard",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_PLANNED, 1,
-         "/sys/class/dmi/id/board_{vendor,name,serial} + SMBIOS type 2",
-         "not read yet: one unsupported status row, linux:planned"},
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "/sys/class/dmi/id/board_{vendor,name,serial}; SMBIOS type 2 from the DMI table or the "
+         "start-up snapshot when the serial is refused",
+         "the serial is root-only: without CAP_DAC_READ_SEARCH and a snapshot it reads '-' and the "
+         "section is constrained (linux:dmi:serial_denied)"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_PLANNED, 1,
          "no public source on Apple hardware; a later change declares it unsupported",
@@ -988,8 +1013,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "swap",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_PLANNED, 1, "/proc/swaps",
-         "not read yet: one unsupported status row, linux:planned"},
+        {YUZU_SUPPORT_SUPPORTED, 1, "/proc/swaps", nullptr},
         /* .macos_leg   = */
         {YUZU_SUPPORT_PLANNED, 1, "sysctlbyname(vm.swapusage)",
          "not read yet: one unsupported status row, macos:planned"},
@@ -999,8 +1023,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "machine_id",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_PLANNED, 1, "keyed hash of /etc/machine-id",
-         "not read yet: one unsupported status row, linux:planned"},
+        {YUZU_SUPPORT_SUPPORTED, 1, "HMAC-SHA256 (fixed public label) of /etc/machine-id", nullptr},
         /* .macos_leg   = */
         {YUZU_SUPPORT_PLANNED, 1,
          "no public source beyond the hardware UUID `system` already reports; a later "
@@ -1038,7 +1061,12 @@ public:
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
     }
 
-    yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override { return {}; }
+    yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
+        // The Linux table rung reads the start-up snapshot under agent.data_dir (CommandContext has no
+        // config accessor, so it is captured here). "" = none configured: no snapshot path is guessed.
+        data_dir_ = std::string{ctx.get_config("agent.data_dir")};
+        return {};
+    }
 
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
 
@@ -1059,9 +1087,9 @@ private:
         if (action == "bios")
             return do_bios(ctx);
         if (action == "processors")
-            return do_processors(ctx);
+            return do_processors(ctx, data_dir_);
         if (action == "memory")
-            return do_memory(ctx);
+            return do_memory(ctx, data_dir_);
         if (action == "disks")
             return do_disks(ctx);
         if (action == "drivers")
@@ -1073,6 +1101,8 @@ private:
         if (auto k = yuzu::hardware::estate::parse_kind(action)) {
 #ifdef _WIN32
             return yuzu::hardware::estate::run_windows(ctx, *k);
+#elif defined(__linux__)
+            return yuzu::hardware::linuxestate::run_linux(ctx, *k, data_dir_);
 #else
             return yuzu::shared::report_planned(ctx, yuzu::hardware::estate::kind_name(*k));
 #endif
@@ -1081,6 +1111,8 @@ private:
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;
     }
+
+    std::string data_dir_; ///< agent.data_dir, captured in init()
 };
 
 YUZU_PLUGIN_EXPORT(HardwarePlugin)
