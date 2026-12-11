@@ -10,8 +10,8 @@
 /// reconstructs byte-for-byte.
 ///
 /// **Machine scope only** — no per-user data (ADR-0016 §8). **Deliberately excludes
-/// volatile telemetry** (disk free space, uptime, IP addresses): those flap between
-/// cycles, which would flip the content hash every sync and defeat the hash-skip
+/// volatile telemetry** (disk free space, uptime, the device's own IP addresses): those flap
+/// between cycles, which would flip the content hash every sync and defeat the hash-skip
 /// protocol (the network-kindness the framework exists for). Only stable identity /
 /// firmware / fixed-hardware / OS-version facts are in the CI record.
 

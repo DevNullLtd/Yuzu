@@ -640,7 +640,7 @@ The `device_ci` source collects the machine's stable hardware and OS identity as
 
 It is collected via the existing `hardware` (incl. a new `system` action for
 serial + UUID), `device_identity`, `os_info`, and `network_config` plugins. It
-**excludes volatile telemetry** — free disk space, uptime, IP addresses —
+**excludes volatile telemetry** — free disk space, uptime, the device's own IP addresses —
 deliberately: those change between cycles and would flip the content hash every
 sync, defeating the hash-skip protocol.
 
