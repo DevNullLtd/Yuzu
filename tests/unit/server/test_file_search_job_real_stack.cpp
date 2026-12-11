@@ -615,6 +615,10 @@ TEST_CASE("the chokepoint and the confirming read share one kill switch store: s
     CHECK(fx.sent().empty());
     CHECK(fx.job(*made).status == (switched_off ? "failed" : "running"));
     CHECK(fx.job(*made).reason == (switched_off ? "kill_switched" : ""));
+    // No store wired is unanswerable, never a definite "off".
+    CHECK_FALSE(
+        yuzu::server::file_search_job_kill_switch_allows(nullptr, "file_search", "search")
+            .has_value());
 }
 
 TEST_CASE("a real ticket covers a job: create succeeds for a non-administrator and the slice is sent "
