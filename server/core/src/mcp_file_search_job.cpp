@@ -29,6 +29,8 @@ int rpc_code_for(int http) noexcept {
     case 401:
     case 403:
         return kPermissionDenied;
+    case 429: // approval_cap_reached: -32004 on every tool that mints an approval
+        return kTierDenied;
     default:
         return kInternalError;
     }

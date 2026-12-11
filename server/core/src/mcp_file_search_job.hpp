@@ -62,7 +62,8 @@ struct Answer {
 };
 
 /// The JSON-RPC code for a refusal table row's HTTP status: 400 and 404 are invalid params, 401 and
-/// 403 permission denied, anything else an internal error.
+/// 403 permission denied, 429 (a full approval bound) tier denied, as the other tools that mint an
+/// approval answer it, anything else an internal error.
 [[nodiscard]] int rpc_code_for(int http) noexcept;
 
 // Each returns nullopt when a callback of `Caller` has already written the response.

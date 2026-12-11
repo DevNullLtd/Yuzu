@@ -112,7 +112,8 @@ required.
 > **The four file search job MCP tools** (`create_file_search_job`, `get_file_search_job`,
 > `cancel_file_search_job`, `get_file_search_job_results`) write their `file_search_job.*` and
 > `response.forensics.read` rows as the REST routes do, plus one `mcp.<tool>` row: `success`
-> (`detail` `job_id=<id>` when the answer names a job), or `denied` / `failure` with `detail`
+> (`detail` `job_id=<id>` when the answer names a job), `denied` for a refusal the caller caused
+> (a full approval queue included) or `failure` for a server fault, with `detail`
 > `reason=<token>` (`reason=tier` for a tier refusal). A refusal that comes before the handler
 > (read-only mode, a service-scoped token, the MCP tier) writes the `mcp.<tool>` row only. A
 > refused argument (`reason` `invalid_request`) writes no row. `audit_persisted:false` on a

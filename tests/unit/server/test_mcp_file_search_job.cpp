@@ -360,6 +360,8 @@ TEST_CASE("mcp file search job: at supervised tier a create takes the job's own 
         const auto out = rig.run(&tools::create, create_args());
         REQUIRE(out.has_value());
         CHECK(out->reason == "approval_cap_reached");
+        CHECK(out->code == mcp::kTierDenied); // as every other tool that mints an approval
+        CHECK(out->retry_after_ms == -1);
         CHECK(rig.refused("approval_cap_reached") == 1.0);
         CHECK(rig.calls == Calls{"precheck", "pending_count_for"});
     }
@@ -505,7 +507,7 @@ TEST_CASE("mcp file search job: every refusal token is answered as the table say
     CHECK(tools::rpc_code_for(400) == mcp::kInvalidParams);
     CHECK(tools::rpc_code_for(404) == mcp::kInvalidParams);
     CHECK(tools::rpc_code_for(403) == mcp::kPermissionDenied);
-    CHECK(tools::rpc_code_for(429) == mcp::kInternalError);
+    CHECK(tools::rpc_code_for(429) == mcp::kTierDenied);
     CHECK(tools::rpc_code_for(500) == mcp::kInternalError);
     CHECK(tools::rpc_code_for(503) == mcp::kInternalError);
     for (const api::Refusal& r : api::kRefusals) {

@@ -70794,6 +70794,8 @@ struct FileSearchJobFakes {
     std::string create_refusal; ///< non-empty: `create` answers it
     std::optional<yuzu::server::FileSearchJobStore::JobRow> started;
     bool cancel_changes{true};
+    int pending{0}; ///< what the per-account pending count answers
+    std::optional<yuzu::server::SubmitFailure> mint_failure; ///< set: `mint` fails with it
     yuzu::server::FileSearchJobStore::ResultsPage page;
 
     yuzu::server::mcp::file_search_job_tools::Deps deps() {
@@ -70837,11 +70839,13 @@ struct FileSearchJobFakes {
         d.ports.pending_count_for =
             [this](const std::string&) -> std::expected<int, yuzu::server::StoreReadError> {
             calls.push_back("pending_count_for");
-            return 0;
+            return pending;
         };
         d.ports.mint = [this](const std::string&, const std::string&)
             -> std::expected<std::string, yuzu::server::SubmitError> {
             calls.push_back("mint");
+            if (mint_failure)
+                return std::unexpected(yuzu::server::SubmitError{.kind = *mint_failure});
             return std::string("A1B2C3D4E5F6G7H8");
         };
         d.ports.view = [this](const std::string& id, const std::string&)
@@ -70955,6 +70959,52 @@ TEST_CASE("MCP file search job: the tier decides, and no read or cancel needs a 
                                             file_search_job_tool_list().front().args);
     CHECK(body["result"]["structuredContent"]["status"] == "pending_approval");
     CHECK(fakes.calls == std::vector<std::string>{"precheck", "pending_count_for", "mint"});
+}
+
+TEST_CASE("MCP file search job: a refusal is audited denied unless it is a server fault, and the "
+          "full approval bound answers -32004 as every approval-minting tool does",
+          "[mcp][file_search_job]") {
+    namespace mcp = yuzu::server::mcp;
+    using yuzu::server::SubmitFailure;
+    struct Refused {
+        const char* tier;
+        std::function<void(FileSearchJobFakes&)> arrange;
+        int code;
+        const char* reason;
+        const char* row;
+    };
+    const std::vector<Refused> cases{
+        {"supervised",
+         [](FileSearchJobFakes& f) { f.pending = yuzu::server::instruction_execute::kSubmitterPendingCap; },
+         mcp::kTierDenied, "approval_cap_reached", "denied"},
+        {"supervised", [](FileSearchJobFakes& f) { f.mint_failure = SubmitFailure::kQueueFull; },
+         mcp::kInternalError, "approval_queue_full", "denied"},
+        {"supervised", [](FileSearchJobFakes& f) { f.mint_failure = SubmitFailure::kStoreError; },
+         mcp::kInternalError, "approval_submit_failed", "failure"},
+        {"operator", [](FileSearchJobFakes& f) { f.create_refusal = "invalid_root"; },
+         mcp::kInvalidParams, "invalid_root", "denied"},
+        {"operator", [](FileSearchJobFakes& f) { f.create_refusal = "unavailable"; },
+         mcp::kInternalError, "unavailable", "failure"}};
+    for (const auto& c : cases) {
+        INFO(c.tier << " " << c.reason);
+        FileSearchJobFakes fakes;
+        c.arrange(fakes);
+        McpTestServer ts;
+        ts.file_search_job_deps_for_test = fakes.deps();
+        ts.start(c.tier);
+        const auto body = call_file_search_tool(ts, "create_file_search_job",
+                                                file_search_job_tool_list().front().args);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == c.code);
+        CHECK(body["error"]["data"]["reason"] == c.reason);
+        CHECK(ts.audit_log.back() == std::string("mcp.create_file_search_job|") + c.row);
+        // Only the tier refusal, which has no reason token, is told to change tier.
+        CHECK(body["error"]["data"]["remediation"].is_null());
+        if (std::string_view(c.reason) == "approval_cap_reached") {
+            CHECK(body["error"]["data"]["retry_after_ms"].is_null());
+            CHECK(fakes.calls == std::vector<std::string>{"precheck", "pending_count_for"});
+        }
+    }
 }
 
 TEST_CASE("MCP file search job: --mcp-read-only serves the reads and refuses create and cancel",

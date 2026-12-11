@@ -2063,10 +2063,10 @@ elapsed, treat it as a `-32003` and request a fresh ticket.
 ### -32603 `approval_unavailable` / `approval_queue_full`: the approval could not be created
 
 **Symptom**: The first call of an approval-gated tool (the ticket-minting call), or a call of
-`execute_instruction_definition` whose definition needs approval, returns `-32603` with
-`error.data.reason` `approval_unavailable` or `approval_queue_full` instead of the `-32006` ticket
-or the `pending_approval` result. No approval or ticket was created, so there is nothing to poll or
-recall.
+`execute_instruction_definition` or `create_file_search_job` that must ask for an approval, returns
+`-32603` with `error.data.reason` `approval_unavailable` or `approval_queue_full` instead of the
+`-32006` ticket or the `pending_approval` result. No approval or ticket was created, so there is
+nothing to poll or recall.
 
 **Cause**: `approval_unavailable` means the approval system could not be used: the principal's
 pending-approval count could not be read (a pool timeout or query failure on the approval store),
@@ -2081,9 +2081,9 @@ fault, so retry after that interval; `null` is a server wiring defect that a ret
 report it to the server operator. For `approval_queue_full`, `retry_after_ms` is `null` because
 only a reviewer deciding pending approvals (or the 7-day expiry) frees a slot: ask a reviewer to work
 the queue instead of retrying. A principal that already holds about 25 pending approvals gets
-`-32004` `approval_cap_reached` (also `retry_after_ms: null`) until its own pending requests are
-decided or expire, and a store fault while creating the approval is `-32603` `approval_submit_failed`
-with `retry_after_ms: 5000`.
+`-32004` `approval_cap_reached` (also `retry_after_ms: null`, on `create_file_search_job` too) until
+its own pending requests are decided or expire, and a store fault while creating the approval is
+`-32603` `approval_submit_failed` with `retry_after_ms: 5000`.
 
 ### -32602: Invalid params
 

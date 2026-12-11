@@ -22376,16 +22376,20 @@ McpServer::HandlerFn McpServer::build_handler(
                     bool audit_ok = a->audit_ok;
                     // A refusal of the arguments writes no row, as for the other strict tools.
                     if (a->reason != "invalid_request") {
-                        const bool denied = a->code == kPermissionDenied || a->code == kTierDenied ||
-                                            a->reason == "not_found";
+                        // `denied` is a refusal the caller caused, `failure` a server fault (#2445):
+                        // every answer but an internal error, and a full approval queue.
+                        const bool denied =
+                            a->code != kInternalError || a->reason == "approval_queue_full";
                         const bool row = mcp_audit(
                             denied ? "denied" : "failure",
                             "reason=" + (a->reason.empty() ? std::string("tier") : a->reason));
                         audit_ok = row && audit_ok;
                     }
+                    // Only the tier refusal (no reason token) is told to change tier.
                     res.set_content(
                         a4_error(a->code, a->message,
-                                 a->code == kTierDenied ? kTierRemediation : std::string_view{},
+                                 a->code == kTierDenied && a->reason.empty() ? kTierRemediation
+                                                                             : std::string_view{},
                                  static_cast<long>(a->retry_after_ms), {}, audit_ok, a->reason),
                         "application/json");
                     return;
