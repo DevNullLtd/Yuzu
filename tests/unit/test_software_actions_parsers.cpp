@@ -26,6 +26,7 @@
 #include <chrono>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::software_actions;
@@ -528,6 +529,14 @@ TEST_CASE("winget_child_env: forwards exactly the five profile variables that ar
     CHECK(env[0].second == "D:\\profile\\Local");
     CHECK(env[1].first == "TEMP");
     CHECK(asked == std::vector<std::string>{"LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP"});
+
+    // Every name set: all five are forwarded, with their own values, in this order.
+    const auto all = winget_child_env([](std::string_view name) { return "v:" + std::string(name); });
+    const std::vector<std::pair<std::string, std::string>> expected = {
+        {"LOCALAPPDATA", "v:LOCALAPPDATA"}, {"APPDATA", "v:APPDATA"}, {"USERPROFILE", "v:USERPROFILE"},
+        {"TEMP", "v:TEMP"},                 {"TMP", "v:TMP"},
+    };
+    CHECK(all == expected);
 }
 
 TEST_CASE("winget_path_from: empty stays empty, a value gains the alias path", "[software_actions]") {
