@@ -1565,7 +1565,8 @@ class SelfTest(unittest.TestCase):
         with mock.patch(f"{__name__}.run_bounded", side_effect=OSError("no errno")), \
                 self.assertRaisesRegex(RuntimeError, r": no errno; this lint needs git$") as cm:
             run_git(ROOT, "ls-files", note=" (NOTE)")
-        self.assertNotIn("NOTE", str(cm.exception))
+        self.assertEqual(str(cm.exception), f"git could not be started for `git ls-files` in {ROOT}: no errno; this "
+                                            f"lint needs git")
         # A real start failure: the only PATH entry is a file, so exec fails with ENOTDIR. Not on
         # Windows, nor when the scratch path holds the PATH separator, which would split the entry.
         with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
@@ -1595,7 +1596,10 @@ class SelfTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"git could not be started for `git ls-files` in .*; an argument "
                                                   r"or environment value cannot be passed to a process$") as cm:
             run_git(ROOT, "ls-files", "a\0b", note=" (NOTE)")
-        self.assertNotIn("NOTE", str(cm.exception))
+        # The whole message, so a `note` anywhere in it fails (CPython says "byte" on POSIX, "character" on Windows).
+        self.assertRegex(str(cm.exception), rf"\Agit could not be started for `git ls-files` in {re.escape(str(ROOT))}: "
+                                            rf"embedded null (byte|character); an argument or environment value cannot "
+                                            rf"be passed to a process\Z")
         unencodable = UnicodeEncodeError("utf-8", "\udcff", 0, 1, "surrogates not allowed")
         with mock.patch(f"{__name__}.run_bounded", side_effect=unencodable):
             with self.assertRaisesRegex(RuntimeError, r"surrogates not allowed; an argument or environment value"):
