@@ -20,6 +20,18 @@
 // the file source checks. A tier 2 hit that no reader claims reports nothing: only a tier 1 name, or a keystore name,
 // is `unsupported` when unread.
 //
+// SIGNED FILES. A tier 2 file whose first bytes are a PE or a Mach-O image (the `.exe`, `.dll`, `.sys`, `.ocx`, `.cpl`, `.efi`,
+// `.mui` and `.dylib` names) is never read whole: file_reader reads its headers and its signature regions by range and hands
+// each region to signature_parser, so the certificates a signed binary carries are reported with the role each has
+// (`sign.role`) and the format of the signature (`sign.format`). A `.cat` catalogue is a tier 1 name read whole and given the
+// same roles. A signature is read, never verified; an unsigned or ad hoc signed image yields nothing.
+//
+// JWK AND PROFILE FILES. A JWK or JWKS file (`.jwk`, `.jwks`, `jwks.json`) yields public keys only, each as a `jwk` object
+// with the `kid`, `use` and `alg` the file gives it, and the certificate of every `x5c` entry as an `x509` object; a private
+// member anywhere refuses the whole file. A configuration or provisioning profile (`.mobileconfig`, `.mobileprovision`,
+// `.provisionprofile`) yields its certificate payloads only, after a signed profile is unwrapped, and its own password is
+// never read.
+//
 // THE RELATIVES OF THE CERTIFICATE (a revocation list, a certification request, an attribute certificate, an OCSP
 // response, a trust list, a timestamp token, a card verifiable certificate) are read from the files that hold them. Their
 // extensions are tier 1 names (kRelativeExtensions), so no tier 2 file is opened for one, and a per-user key directory
@@ -34,22 +46,35 @@
 // limit, could hold a worker far past the action's deadline.
 #pragma once
 
+#include "certificates_container_layers.hpp"
 #include "certificates_discover.hpp"
 #include "certificates_keystore_bks.hpp"
 #include "certificates_keystore_java.hpp"
 #include "certificates_keystore_nss.hpp"
 #include "certificates_keystore_pkcs.hpp"
+#include "certificates_profiles.hpp"
 #include "certificates_ssh_openpgp.hpp"
+
+#include <cert_cms.hpp>
+#include <cert_jwk.hpp>
+#include <network_fstype.hpp>
+
+#include <openssl/crypto.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -59,12 +84,17 @@ namespace cd = ::yuzu::certificates_discover;
 namespace keystore = ::yuzu::certificates_keystore;
 namespace ssh = ::yuzu::certificates_ssh_openpgp;
 namespace shc = ::yuzu::shared::cert;
+namespace cms = ::yuzu::shared::cert::cms;
+namespace jwk = ::yuzu::shared::cert::jwk;
+namespace profiles = ::yuzu::certificates_profiles;
+namespace layers = ::yuzu::certificates_layers;
 
 // ---- candidates ----
 
-inline constexpr std::array<std::string_view, 25> kTier1Extensions = {
+inline constexpr std::array<std::string_view, 31> kTier1Extensions = {
     ".pem", ".crt", ".cer", ".der", ".p7b", ".p7c", ".spc",
     ".p12", ".pfx", ".jks", ".jceks", ".keystore", ".truststore", ".bks", ".ks",
+    ".cat", ".jwk", ".jwks", ".mobileconfig", ".mobileprovision", ".provisionprofile",
     ".crl", ".csr", ".req", ".p10", ".stl", ".tsr", ".tst", ".ocsp", ".cvcert", ".cvc",
 };
 /// The extensions of the relatives of the certificate: the last ten of kTier1Extensions, the files whose content a
@@ -75,13 +105,15 @@ inline constexpr std::array<std::string_view, 10> kRelativeExtensions = {
 static_assert(std::ranges::all_of(kRelativeExtensions,
                                   [](std::string_view e) { return std::ranges::find(kTier1Extensions, e) != kTier1Extensions.end(); }),
               "a relatives extension is a tier 1 name");
-inline constexpr std::array<std::string_view, 8> kTier1Names = {
+inline constexpr std::array<std::string_view, 9> kTier1Names = {
     "cacerts", "jssecacerts", "cert9.db", "authorized_keys", "authorized_keys2", "administrators_authorized_keys",
-    "known_hosts", "ssh_known_hosts",
+    "known_hosts", "ssh_known_hosts", "jwks.json",
 };
-inline constexpr std::array<std::string_view, 17> kTier2Extensions = {
+/// The executable images among them (`.exe` to `.dylib`) are read by range, never whole (file_reader).
+inline constexpr std::array<std::string_view, 25> kTier2Extensions = {
     ".conf", ".cnf", ".cfg", ".config", ".ini", ".yaml", ".yml", ".json", ".xml", ".properties", ".ovpn", ".txt",
     ".pub", ".gpg", ".pgp", ".asc", ".kbx",
+    ".exe", ".dll", ".sys", ".ocx", ".cpl", ".efi", ".mui", ".dylib",
 };
 /// Never opened in any rule: the name of a keyring that holds secret keys (a `.gpg` file is otherwise a candidate).
 inline constexpr std::array<std::string_view, 1> kNeverOpenedNames = {"secring.gpg"};
@@ -136,8 +168,9 @@ inline constexpr std::array<std::string_view, 5> kCertificatePemLabels = {
 /// The property that names the format of the file a certificate came from (a key of cert_rows.hpp's kKeyTable).
 inline constexpr std::string_view kContainerFormatKey = "container.format";
 
-/// What the first bytes of a file are.
-enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, cvc };
+/// What the first bytes of a file are. `pe` and `macho` are executable images (cd::binary_format_of), which are read by
+/// range and never whole.
+enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, pe, macho, cvc };
 
 /// True when `text` holds the BEGIN marker of a certificate or PKCS#7 block at the start of a line (the line rule
 /// scan_pem applies), so the PEM readers would find a block to read.
@@ -154,6 +187,11 @@ enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, cvc
 
 [[nodiscard]] inline Magic sniff_magic(std::string_view b) {
     const auto starts = [&](std::string_view m) { return b.size() >= m.size() && b.substr(0, m.size()) == m; };
+    switch (cd::binary_format_of(b)) { // the one classification file_reader asks too
+    case cd::BinaryFormat::pe: return Magic::pe;
+    case cd::BinaryFormat::macho: return Magic::macho;
+    case cd::BinaryFormat::none: break;
+    }
     if (shc::keybox_magic(b))
         return Magic::keybox;
     if (starts("\xFE\xED\xFE\xED"))
@@ -178,10 +216,13 @@ enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, cvc
 /// FileRoot::sniff_hit of the scan roots: a tier 2 file is read in full when its first bytes hold a binary magic, an
 /// SSH public key line at the start of a line, or a certificate, PKCS#7 or OpenPGP public key PEM block at the start of
 /// a line. A PEM marker of any other label (a private key above all) is no hit, so such a file gets no read beyond the
-/// sniff. The sniff parses nothing: it looks at the first 64 KiB of a file and decides whether the file is read.
+/// sniff. An executable image is no hit either: it is read by range, never whole. The sniff parses nothing: it looks at
+/// the first 64 KiB of a file and decides whether the file is read.
 [[nodiscard]] inline bool sniff_hit(std::string_view first_bytes) {
     const Magic m = sniff_magic(first_bytes);
-    return m == Magic::pem ? has_certificate_pem(first_bytes) : m != Magic::none;
+    if (m == Magic::pem)
+        return has_certificate_pem(first_bytes);
+    return m != Magic::none && m != Magic::pe && m != Magic::macho;
 }
 
 // ---- the key-derivation work budget ----
@@ -222,7 +263,7 @@ inline constexpr std::string_view kKeystoreSecretParam = "keystore_secret_ref";
 
 namespace detail {
 
-[[nodiscard]] inline std::span<const unsigned char> as_bytes(const std::string& s) noexcept {
+[[nodiscard]] inline std::span<const unsigned char> as_bytes(std::string_view s) noexcept {
     return {reinterpret_cast<const unsigned char*>(s.data()), s.size()};
 }
 
@@ -319,6 +360,276 @@ inline void add_pem_relatives(const std::string& text, cd::ParsedFile& out) {
            lower == "jssecacerts";
 }
 
+// ---- the certificates of a signature ----
+
+inline constexpr std::string_view kSignRoleKey = "sign.role";
+inline constexpr std::string_view kSignFormatKey = "sign.format";
+
+[[nodiscard]] inline std::string_view role_token(cms::Role role) noexcept {
+    switch (role) {
+    case cms::Role::signer: return "signer";
+    case cms::Role::chain: return "chain";
+    case cms::Role::timestamp_signer: return "timestamp_signer";
+    case cms::Role::timestamp_chain: return "timestamp_chain";
+    }
+    return "chain";
+}
+
+[[nodiscard]] inline std::string_view bytes_view(const std::vector<unsigned char>& v) noexcept {
+    return {reinterpret_cast<const char*>(v.data()), v.size()};
+}
+
+[[nodiscard]] inline std::string_view bytes_view(std::span<const unsigned char> v) noexcept {
+    return {reinterpret_cast<const char*>(v.data()), v.size()};
+}
+
+/// A PE certificate-table entry is aligned to eight bytes, and an entry whose dwLength includes that alignment hands the
+/// reader 1 to 7 zero bytes after its ContentInfo. The strict readers refuse a byte after the ContentInfo, so the PE blob
+/// is narrowed to the length of its ContentInfo when what follows is 1 to 7 zero bytes and nothing else: a longer tail or
+/// a byte that is not zero is left in place and read as the fault it is. A view of the same buffer: nothing is copied.
+[[nodiscard]] inline std::string_view without_pe_padding(std::string_view blob) noexcept {
+    constexpr std::size_t kMaxPad = 7;
+    const auto length = cms::content_info_length(as_bytes(blob));
+    if (!length || *length >= blob.size() || blob.size() - *length > kMaxPad)
+        return blob;
+    const std::string_view tail = blob.substr(*length);
+    if (tail.find_first_not_of('\0') != std::string_view::npos)
+        return blob;
+    return blob.substr(0, *length);
+}
+
+/// The certificates of one CMS SignedData and what each is for, from two inputs that are both always read. The outer set
+/// of the PKCS#7 reader (parse_pkcs7_der, which enumerates only the outer SignedData's certificate set) comes first, in its
+/// order; then every certificate cms::signer_roles returns whose bytes are not already an object (a certificate carried only
+/// inside a timestamp token or a nested signature), in its order. `sign.role` comes from the walker's entry with equal bytes
+/// (a certificate it did not return has none) and `sign.format` is `format` (`authenticode`, `macho` or `catalogue`). Offsets
+/// are the blob's own (0): the reader adds the blob's place in the file, so one certificate held by two signatures of a file is
+/// two occurrences. Completeness: a walk that ended at the depth or count bound is `partial|walk_budget`, one that met a
+/// malformed part `partial|format_unsupported`, and the certificates found are reported in both; a walk that threw (an
+/// allocation failure) and a blob neither input reads are `partial|unreadable_file`. The SignedData is read and never verified.
+[[nodiscard]] inline cd::ParsedFile signed_data_objects(std::string_view blob, std::string_view format) {
+    cd::ParsedFile out;
+    std::optional<cd::ParsedFile> outer = keystore::parse_pkcs7_der(blob);
+    const cms::Roles roles = cms::signer_roles(as_bytes(blob));
+    if (!outer && roles.certs.empty() && roles.stop == cms::Stop::malformed) {
+        cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+        return out;
+    }
+    if (outer)
+        out = std::move(*outer);
+    // room for every object first: the views below point into the objects' own buffers and stay valid while none is moved
+    out.objects.reserve(std::min(cd::kMaxCertsPerContainer, out.objects.size() + roles.certs.size()));
+    std::unordered_map<std::string_view, cms::Role> role_of;
+    for (const cms::RoledCert& rc : roles.certs)
+        role_of.emplace(bytes_view(rc.der), rc.role);
+    std::unordered_set<std::string_view> held;
+    for (cd::FileObject& o : out.objects) {
+        held.insert(bytes_view(o.der));
+        if (const auto it = role_of.find(bytes_view(o.der)); it != role_of.end())
+            o.props.push_back(keystore::text_prop(std::string(kSignRoleKey), role_token(it->second)));
+    }
+    for (const cms::RoledCert& rc : roles.certs) {
+        if (held.contains(bytes_view(rc.der)))
+            continue;
+        if (out.objects.size() >= cd::kMaxCertsPerContainer) {
+            cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
+            break;
+        }
+        cd::FileObject o;
+        o.der.assign(rc.der.begin(), rc.der.end());
+        o.offset = 0;
+        o.props.push_back(keystore::text_prop(std::string(kSignRoleKey), role_token(rc.role)));
+        out.objects.push_back(std::move(o));
+    }
+    std::size_t index = 0;
+    for (cd::FileObject& o : out.objects) {
+        o.index = index++;
+        o.props.push_back(keystore::text_prop(std::string(kSignFormatKey), format));
+    }
+    switch (roles.stop) {
+    case cms::Stop::none: break;
+    case cms::Stop::depth:
+    case cms::Stop::count: cd::detail::push_unique(out.gaps, {"partial", "walk_budget"}); break;
+    case cms::Stop::malformed: cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"}); break;
+    case cms::Stop::failed: cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); break;
+    }
+    return out;
+}
+
+/// A `.cat` catalogue: a PKCS#7 SignedData, so every certificate it carries with its role, and `container.format` `pkcs7`.
+[[nodiscard]] inline cd::ParsedFile parse_catalogue(const std::string& bytes) {
+    cd::ParsedFile out = signed_data_objects(bytes, "catalogue");
+    set_format(out, "pkcs7");
+    return out;
+}
+
+// ---- JWK and JWKS files ----
+
+inline constexpr std::string_view kJwkKidKey = "jwk.kid";
+inline constexpr std::string_view kJwkUseKey = "jwk.use";
+inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
+
+[[nodiscard]] inline bool is_jwk_name(const std::string& lower) {
+    const std::string_view ext = extension_of(lower);
+    return ext == ".jwk" || ext == ".jwks" || lower == "jwks.json";
+}
+
+/// A JWK or JWKS file: each public key as a `jwk` object (its id is the digest of the key's RFC 7638 thumbprint input) with
+/// the `kid`, `use` and `alg` its own entry gives as properties of the occurrence, then the certificate of every `x5c` entry
+/// of every key as an `x509` object. The key's position in the file is its index, so two entries with one thumbprint are two
+/// occurrences, and a certificate held by two keys is two as well. A private member anywhere refuses the whole file
+/// (`partial|format_unsupported`, no object); a file that is not a JWK or a JWKS is `unsupported|format_unsupported`; a
+/// file in which an entry or an `x5c` entry did not read (jwk::JwkFile::dropped) is `partial|format_unsupported` with the keys
+/// and certificates that did. The canonical bytes and the certificates are derived from the text, so no object has an
+/// offset in the file.
+[[nodiscard]] inline cd::ParsedFile parse_jwk_text(const std::string& bytes) {
+    cd::ParsedFile out;
+    const jwk::JwkFile file = jwk::parse_jwk_file(bytes);
+    if (file.private_seen) {
+        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        return out;
+    }
+    if (!file.ok) {
+        cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
+        return out;
+    }
+    if (file.dropped)
+        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+    const auto room = [&] {
+        if (out.objects.size() < cd::kMaxCertsPerContainer)
+            return true;
+        cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
+        return false;
+    };
+    std::size_t index = 0;
+    for (const jwk::JwkKey& key : file.keys) {
+        if (!room())
+            return out;
+        cd::FileObject o;
+        o.der.assign(key.canonical.begin(), key.canonical.end());
+        o.kind = shc::Kind::jwk;
+        o.offset.reset();
+        o.index = index++;
+        const auto add = [&o](std::string_view name, std::string_view value, std::size_t over) {
+            if (over != 0) // over the bound: the row says so and carries no byte (ADR-3010 D7)
+                o.props.push_back({std::string(name), shc::FieldType::text, {}, over, true});
+            else if (!value.empty())
+                o.props.push_back(keystore::text_prop(std::string(name), value));
+        };
+        add(kJwkKidKey, key.kid, key.kid_over);
+        add(kJwkUseKey, key.use, key.use_over);
+        add(kJwkAlgKey, key.alg, key.alg_over);
+        out.objects.push_back(std::move(o));
+    }
+    for (const jwk::JwkKey& key : file.keys) {
+        for (const std::string& der : key.x5c) {
+            if (!room())
+                return out;
+            cd::FileObject o;
+            o.der.assign(der.begin(), der.end());
+            o.offset.reset();
+            o.index = index++;
+            out.objects.push_back(std::move(o));
+        }
+    }
+    return out;
+}
+
+// ---- configuration and provisioning profiles ----
+
+inline constexpr std::string_view kProfileKindKey = "profile.kind";
+inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
+
+[[nodiscard]] inline bool is_profile_name(const std::string& lower) {
+    const std::string_view ext = extension_of(lower);
+    return ext == ".mobileconfig" || ext == ".mobileprovision" || ext == ".provisionprofile";
+}
+
+/// Zeroes the payload buffers of a parsed profile when it goes out of scope, a throw included.
+struct WipeProfileOnExit {
+    profiles::Profile& profile;
+    ~WipeProfileOnExit() {
+        for (profiles::ProfileCert& c : profile.certs)
+            OPENSSL_cleanse(c.bytes.data(), c.bytes.size());
+    }
+};
+
+[[nodiscard]] inline std::string_view payload_token(profiles::Payload p) noexcept {
+    switch (p) {
+    case profiles::Payload::root: return "root";
+    case profiles::Payload::pkcs1: return "pkcs1";
+    case profiles::Payload::pem: return "pem";
+    case profiles::Payload::pkcs12: return "pkcs12";
+    case profiles::Payload::developer: return "developer";
+    }
+    return "root";
+}
+
+/// A configuration or provisioning profile: only its certificate payloads leave it (certificates_profiles.hpp), each with
+/// `profile.kind` and `profile.payload`. A signed profile (a CMS SignedData) is unwrapped to its property list first; a
+/// SignedData that cms::read_signed_data does not read (a segmented eContent included) is `partial|format_unsupported` for
+/// the file, never a silent miss, and a binary property list is `unsupported|format_unsupported`. A root, pkcs1, pem or
+/// developer payload is read by the certificate parser. A pkcs12 payload is read with NO delivered password (the profile's
+/// own password is never read, so a locked one is `keystore_locked`). A payload is a certificate to this reader, never a
+/// place: no object has an offset. The unwrapped plist, every payload buffer and `scratch` are wiped on every exit.
+[[nodiscard]] inline cd::ParsedFile parse_profile_file(const std::string& name, std::string& bytes, KdfBudget& budget,
+                                                      std::string& scratch) {
+    cd::ParsedFile out;
+    std::string unwrapped; // the property list of a signed profile
+    const cd::WipeOnExit wipe_unwrapped{unwrapped};
+    std::string_view plist = bytes;
+    if (!bytes.empty() && static_cast<unsigned char>(bytes[0]) == 0x30) { // a DER SEQUENCE: the SignedData of a signed profile
+        const auto signed_data = cms::read_signed_data(as_bytes(bytes));
+        if (!signed_data) {
+            cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+            return out;
+        }
+        unwrapped.assign(reinterpret_cast<const char*>(signed_data->econtent.data()), signed_data->econtent.size());
+        plist = unwrapped;
+    }
+    profiles::Profile profile = profiles::parse_profile(plist);
+    const WipeProfileOnExit wipe_profile{profile};
+    if (profile.over_bound) { // a bound reached (ADR-3010 D10b): partial, never unsupported
+        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        return out;
+    }
+    if (profile.binary_plist || profile.kind.empty()) {
+        cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
+        return out;
+    }
+    std::size_t index = 0;
+    for (profiles::ProfileCert& payload : profile.certs) {
+        cd::ParsedFile part;
+        if (payload.payload == profiles::Payload::pkcs12) {
+            auto p12 = keystore::parse_pkcs12(payload.bytes, budget, scratch, nullptr);
+            if (p12)
+                part = std::move(*p12);
+            else
+                cd::detail::push_unique(part.gaps, {"partial", "format_unsupported"});
+        } else {
+            part = cd::parse_cert_file(name, payload.bytes);
+            if (part.objects.empty() && part.gaps.empty()) // a payload that is no certificate is no silent miss
+                cd::detail::push_unique(part.gaps, {"partial", "format_unsupported"});
+        }
+        for (cd::FileObject& o : part.objects) {
+            if (out.objects.size() >= cd::kMaxCertsPerContainer) {
+                cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
+                break;
+            }
+            o.offset.reset();
+            o.index = index++;
+            o.props.push_back(keystore::text_prop(std::string(kProfileKindKey), profile.kind));
+            o.props.push_back(keystore::text_prop(std::string(kProfilePayloadKey), payload_token(payload.payload)));
+            out.objects.push_back(std::move(o));
+        }
+        for (cd::SourceStatus& g : part.gaps)
+            cd::detail::push_unique(out.gaps, std::move(g));
+    }
+    if (!profile.ok)
+        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"}); // a bound or a payload that did not read
+    return out;
+}
+
 } // namespace detail
 
 /// A candidate read in full, by its magic: PEM (certificate blocks, and PKCS#7 blocks), a DER certificate, a DER
@@ -344,6 +655,17 @@ inline void add_pem_relatives(const std::string& text, cd::ParsedFile& out) {
         else if (!tier2)
             cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
     };
+    // the names of a catalogue, a JWK file and a profile are read by their own reader, whatever the first bytes are
+    {
+        const std::string lower = lower_of(name);
+        if (extension_of(lower) == ".cat")
+            return detail::parse_catalogue(bytes);
+        if (detail::is_jwk_name(lower))
+            return detail::parse_jwk_text(bytes);
+        if (detail::is_profile_name(lower))
+            return detail::parse_profile_file(name, bytes, budget, scratch);
+    }
+
     // the DER of a relative that no decoder before it claimed: the object of the first decoder that accepts the bytes
     const auto relative_der = [&] {
         const auto kind = detail::first_accepting(bytes, detail::kRelativeKinds);
@@ -456,6 +778,10 @@ inline void add_pem_relatives(const std::string& text, cd::ParsedFile& out) {
         }
         return out;
     }
+    case Magic::pe:
+    case Magic::macho: // an image is read by range (file_reader); a tier 1 name that holds one is no certificate file
+        unsupported();
+        return out;
     case Magic::none: break;
     }
     if (detail::has_keystore_extension(name)) {
@@ -491,6 +817,17 @@ inline void add_pem_relatives(const std::string& text, cd::ParsedFile& out) {
 [[nodiscard]] inline cd::FileParser scan_parser(std::function<bool()> stop, const char* operator_password) {
     return [stop = std::move(stop), operator_password](const std::string& name, std::string& bytes) {
         return parse_scan_file(name, bytes, stop, operator_password);
+    };
+}
+
+/// The FileRoot::parse_signature of a scan root and of a walk unit: the certificates of one signature blob of a PE or
+/// Mach-O image, each with its role and `authenticode` or `macho` as the format. A PE blob is read without the zero
+/// padding of its table entry (detail::without_pe_padding); a Mach-O blob is read as it is. Nothing is verified.
+[[nodiscard]] inline cd::SignatureParser signature_parser() {
+    return [](const std::string&, cd::BinaryFormat format, std::string& blob) {
+        if (format == cd::BinaryFormat::pe)
+            return detail::signed_data_objects(detail::without_pe_padding(blob), "authenticode");
+        return detail::signed_data_objects(blob, "macho");
     };
 }
 
@@ -770,17 +1107,13 @@ struct LocalUsers {
     };
 }
 
-/// The source of one root: a walk over the shared file source with the scan's candidate rule, sniff, parser and the
-/// #9364 control. A root that is not a valid root (a `..` component, a relative path) opens nothing: it is a
-/// failed source, never a walk of wherever it resolves. A root with no `admit` rule reads a per-user key directory below
-/// it by file name only and under the owner and one-link rule (FileRoot::key_dir), and leaves to a dedicated root of the
-/// plan the key directory that root reads (ScanRoot::left_to).
-[[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password) {
-    const std::string id = "scan:" + root.path;
-    if (!valid_root(root.path))
-        return status_source(id, {"inaccessible", "read_failed"});
+/// The file source of one root: the shared file source with the scan's candidate rule, sniff, parser and the #9364
+/// control, under the id `scan:<path>`. A root with no `admit` rule reads a per-user key directory below it by file name
+/// only and under the owner and one-link rule (FileRoot::key_dir), and leaves to a dedicated root of the plan the key
+/// directory that root reads (ScanRoot::left_to). The root's path must be valid (valid_root): the callers check it.
+[[nodiscard]] inline cd::FileRoot scan_file_root(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password) {
     cd::FileRoot fr;
-    fr.id = id;
+    fr.id = "scan:" + root.path;
     fr.kind = std::string(cd::kScanSourceKinds[0]);
     fr.root = root.path;
     fr.store_id = root.path;
@@ -805,12 +1138,339 @@ struct LocalUsers {
     if (root.key_sibling)
         fr.key_sibling = ssh::ssh_key_sibling;
     fr.sniff_hit = sniff_hit;
+    fr.parse_signature = signature_parser();
     fr.verify_multi_chunk = true;
+    return fr;
+}
+
+/// The source of one root: a walk over scan_file_root. A root that is not a valid root (a `..` component, a relative
+/// path) opens nothing: it is a failed source, never a walk of wherever it resolves.
+[[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password) {
+    const std::string id = "scan:" + root.path;
+    if (!valid_root(root.path))
+        return status_source(id, {"inaccessible", "read_failed"});
+    cd::FileRoot fr = scan_file_root(root, leg, operator_password);
     cd::Source s;
     s.id = id;
     s.kind = fr.kind;
     s.read = cd::file_reader(std::move(fr), leg);
     return s;
+}
+
+// ---- container layers (ADR-3010 container source) ----
+//
+// The plan holds exactly two sources for the container stores of a Linux host, whatever the stores hold: a source id is
+// part of the plan hash a cursor carries, so a source per layer would end a paged run with `bad_cursor` whenever a
+// container started or stopped between two slices. Each source resolves its store (resolve_layers, which uses only the
+// store's own metadata files, never a runtime socket) once per slice and then reads the layers it names, in key order,
+// each as a walk of its root under the machine roots' candidate, sniff and key-directory rules and a parser with NO
+// delivered secret: a layer's files belong to whoever built the image, so a keystore password the operator delivered for
+// the host is never tried on one.
+
+/// The walk depth below a layer's root.
+inline constexpr std::size_t kLayerDepth = 6;
+/// The time one resolve of a store may take on the leg's clock. A resolve cut by it delivers nothing and moves nowhere,
+/// so the engine ends the source `partial` with `no_progress`; one cut by the action's stop is retried by the next slice.
+inline constexpr std::chrono::seconds kLayerResolveBudget{10};
+
+struct LayerStore {
+    std::string_view id; ///< the source id: fixed, never derived from what the store holds
+    std::string_view root;
+    layers::StoreKind kind;
+};
+
+inline constexpr std::array<LayerStore, 2> kLayerStores = {{
+    {"scan:container_layers:docker_overlay2", "/var/lib/docker", layers::StoreKind::docker_overlay2},
+    {"scan:container_layers:containers_storage", "/var/lib/containers/storage", layers::StoreKind::containers_storage},
+}};
+
+/// The one row that says the container stores of Windows and macOS are not read.
+[[nodiscard]] inline cd::Source container_layers_unsupported_source() {
+    return status_source("scan:container_layers", {"unsupported", "not_supported_here"});
+}
+
+/// The boundary of resolve_layers over the leg: every byte comes from the leg's bounded content read and every listing
+/// from its listing, and the owner and link count handed back are those of the read or listing that delivered the data,
+/// never of a separate lookup by path. `stop` is asked before every call by the header and between the chunks of a read.
+/// A read of `cap` bytes asks for one more: a file longer than its cap is delivered as `over` with no byte of it.
+/// Every chunk call opens the file again by path, so only the bytes of one call rest on one handle (ADR-3010 D10f): a
+/// file assembled from more than one chunk call is read a second time and compared byte for byte, in the order
+/// file_reader classifies its own second read (the first read before the second, the second before the compare), and a
+/// difference is `changed`: nothing of the file is delivered. The second read is asked for one byte past the first, and
+/// is made only when both fit in `room`; when they do not, the file is `over`. `read_bytes` is every byte a chunk call
+/// delivered, a read that then failed included, plus the size asked by a chunk call that failed `changed`, `io` or
+/// `unanswered` (it may have read bytes it did not hand back).
+[[nodiscard]] inline layers::StoreFs layer_store_fs(const cd::FileLeg& leg, std::function<bool()> stop) {
+    layers::StoreFs fs;
+    fs.stop = stop;
+    fs.read_small = [leg, stop = std::move(stop)](std::string_view path, std::size_t cap, std::size_t room) {
+        layers::ReadSmall out;
+        const std::string file(path);
+        std::size_t chunk_calls = 0; // chunk calls that delivered bytes
+        const auto read_whole = [&](std::size_t max_bytes) {
+            cd::rd::ReadBudget budget;
+            budget.max_bytes = max_bytes;
+            budget.chunk_bytes = cd::kFileChunkBytes;
+            budget.deadline = leg.now() + cd::kFileReadDeadline;
+            return cd::rd::read_bounded(
+                [&](std::uint64_t offset, std::size_t n) {
+                    cd::rd::Chunk c = leg.read_chunk(file, offset, n);
+                    if (c.status == cd::rd::ReadStatus::ok && !c.bytes.empty())
+                        ++chunk_calls;
+                    // counted here: a failed read hands back none of its bytes. A chunk call that itself failed in a
+                    // way the OS may already have read (`changed`, `io`, `unanswered`) delivers none, so it is charged
+                    // the size it asked for (ADR-3010 D10a: each byte read is charged).
+                    const bool may_have_read = c.status == cd::rd::ReadStatus::changed ||
+                                               c.status == cd::rd::ReadStatus::io ||
+                                               c.status == cd::rd::ReadStatus::unanswered;
+                    out.read_bytes += may_have_read ? (std::max)(n, c.bytes.size()) : c.bytes.size();
+                    return c;
+                },
+                0, budget, leg.now, stop);
+        };
+        cd::rd::ReadResult read = read_whole(cap + 1); // one byte past the cap says the file is over it
+        const cd::WipeOnExit wipe{read.bytes};
+        switch (read.stop) {
+        case cd::rd::ReadStop::complete:
+        case cd::rd::ReadStop::budget_bytes: break;
+        case cd::rd::ReadStop::failed:
+            out.state = read.status == cd::rd::ReadStatus::not_found           ? layers::ReadState::absent
+                        : read.status == cd::rd::ReadStatus::permission_denied ? layers::ReadState::permission_denied
+                                                                                : layers::ReadState::failed;
+            return out;
+        case cd::rd::ReadStop::stopped:
+        case cd::rd::ReadStop::budget_time: out.state = layers::ReadState::stopped; return out; // cut: the header ends the resolve
+        }
+        out.state = layers::ReadState::ok;
+        if (read.bytes.size() > cap) { // over: the bytes stay in `read`, which the guard wipes; none is delivered or compared
+            out.over = true;
+            return out;
+        }
+        if (chunk_calls > 1) {
+            if (out.read_bytes > room || read.bytes.size() + 1 > room - out.read_bytes) {
+                out.over = true; // the second read does not fit in what the store has left: the file is not used
+                return out;
+            }
+            chunk_calls = 0;
+            cd::rd::ReadResult again = read_whole(read.bytes.size() + 1); // a byte more than the first is a change
+            const cd::WipeOnExit wipe_again{again.bytes};
+            // The second read is classified BEFORE its content is compared: one that failed (a file gone, or not a
+            // regular file when read again, is a change) or was cut is that, never a content change.
+            switch (again.stop) {
+            case cd::rd::ReadStop::complete:
+            case cd::rd::ReadStop::budget_bytes: break;
+            case cd::rd::ReadStop::failed:
+                out.state = again.status == cd::rd::ReadStatus::permission_denied ? layers::ReadState::permission_denied
+                            : (again.status == cd::rd::ReadStatus::not_found || again.status == cd::rd::ReadStatus::link ||
+                               again.status == cd::rd::ReadStatus::not_regular || again.status == cd::rd::ReadStatus::changed)
+                                ? layers::ReadState::changed
+                                : layers::ReadState::failed;
+                return out;
+            case cd::rd::ReadStop::stopped:
+            case cd::rd::ReadStop::budget_time: out.state = layers::ReadState::stopped; return out;
+            }
+            if (again.stop != read.stop || again.bytes != read.bytes) { // both buffers are in memory: compared as they are
+                out.state = layers::ReadState::changed;
+                return out;
+            }
+        }
+        out.bytes = std::move(read.bytes);
+        if (read.stamp) {
+            out.owner = read.stamp->owner;
+            out.links = read.stamp->links;
+        }
+        return out;
+    };
+    fs.list_dir = [leg](std::string_view path, std::size_t cap) {
+        layers::ListDir out;
+        const std::string dir(path);
+        const cd::fsw::ListResult listed = leg.fs.list(dir, cap);
+        if (listed.error) {
+            // a missing directory is `absent`: the listing has no cause for it, so the root check says what it is
+            out.state = listed.cause == cd::fsw::ListError::permission_denied              ? layers::ReadState::permission_denied
+                        : leg.root_state(dir) == cd::fsw::RootState::not_found ? layers::ReadState::absent
+                                                                                : layers::ReadState::failed;
+            return out;
+        }
+        out.state = layers::ReadState::ok;
+        out.names.reserve(listed.entries.size());
+        for (const cd::fsw::DirEntry& entry : listed.entries)
+            out.names.push_back(entry.name);
+        out.owner = listed.owner;
+        out.truncated = listed.truncated;
+        return out;
+    };
+    return fs;
+}
+
+namespace detail {
+
+/// What one store source holds between its reads within one slice.
+struct LayerRun {
+    std::optional<layers::Layers> answer; ///< resolved on the first read that was not cut
+    bool gaps_given = false;
+};
+
+/// A position inside a store source: the layer's key and, after a `|`, the position inside that layer's own walk.
+[[nodiscard]] inline std::string layer_position(std::string_view key, std::string_view inner) {
+    std::string out(key);
+    if (!inner.empty()) {
+        out += '|';
+        out += inner;
+    }
+    return out;
+}
+
+inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
+    const auto add = [&](std::string_view key, std::string_view value, shc::FieldType type = shc::FieldType::text) {
+        if (!value.empty())
+            item.occ.props.push_back({std::string(key), type, std::string(value), value.size(), false});
+    };
+    add("image.store", layer.store);
+    add("image.id", layer.image_id);
+    add("image.name", layer.image_name);
+    if (layer.image_refs != 0)
+        add("image.refs", std::to_string(layer.image_refs), shc::FieldType::integer);
+    add("image.layer", layer.layer);
+    add("image.container", layer.container);
+    const std::string_view path = item.occ.store_or_path;
+    if (path.size() > layer.path.size() && path.starts_with(layer.path) && path[layer.path.size()] == '/')
+        add("image.path", path.substr(layer.path.size()));
+}
+
+/// One read of a store source. `position` is empty at the start of the store, else a layer's key and the position
+/// inside that layer (layer_position).
+[[nodiscard]] inline cd::Chunk read_layer_store(LayerRun& run, const LayerStore& store, const cd::FileLeg& leg,
+                                                const std::string& position, std::size_t max_items, std::size_t max_bytes) {
+    cd::Chunk chunk;
+    if (!run.answer) {
+        // the resolve's stop: the action's own, or the resolve's time budget on the leg's clock; `stopped` says which
+        const auto cut_at = leg.now() + kLayerResolveBudget;
+        const auto stopped = std::make_shared<bool>(false);
+        layers::Layers resolved = layers::resolve_layers(
+            layer_store_fs(leg,
+                           [leg, cut_at, stopped] {
+                               if (leg.stop && leg.stop())
+                                   *stopped = true;
+                               return *stopped || leg.now() >= cut_at;
+                           }),
+            store.root, store.kind);
+        if (resolved.interrupted || *stopped) { // a cut resolve is never used in part: the next read resolves again
+            chunk.finished = false;
+            chunk.end_position = position;
+            chunk.interrupted = *stopped; // the budget alone is a read that moves nowhere, which the engine bounds
+            return chunk;
+        }
+        run.answer = std::move(resolved);
+    }
+    const layers::Layers& answer = *run.answer;
+    if (answer.state == "inaccessible") {
+        chunk.ok = false;
+        chunk.failure = {answer.state, answer.reason};
+        return chunk;
+    }
+    if (answer.state == "complete" && answer.reason == "absent") {
+        chunk.complete_reason = "absent";
+        return chunk;
+    }
+    if (!run.gaps_given) { // the store's own gaps, once per slice
+        run.gaps_given = true;
+        if (answer.state == "partial") {
+            chunk.gaps.push_back({answer.state, answer.reason});
+            for (const auto& [state, reason] : answer.more)
+                chunk.gaps.push_back({state, reason});
+        }
+    }
+    // the first layer whose key is not below the position: a layer that is gone starts the next one from its beginning,
+    // and a layer that appeared below the position is not read by this run
+    const std::string key = position.substr(0, position.find('|'));
+    const auto at = position.empty() ? answer.roots.begin()
+                                     : std::ranges::lower_bound(answer.roots, key, {}, &layers::LayerRoot::key);
+    if (at == answer.roots.end())
+        return chunk;
+    const layers::LayerRoot& layer = *at;
+    const std::string inner = at->key == key && position.size() > key.size() ? position.substr(key.size() + 1) : std::string{};
+    cd::FileRoot fr = scan_file_root({layer.path, kLayerDepth}, leg, nullptr);
+    fr.id = std::string(store.id);
+    fr.links_are_gaps = true; // a link in a layer is never read: it is a gap, so a layer with one does not read complete
+    cd::Chunk read = cd::file_reader(std::move(fr), leg)(inner, max_items, max_bytes);
+    if (!read.ok) { // that layer gave no answer: a gap on the store, and the read goes on with the next layer
+        chunk.gaps.push_back({"partial", read.failure.reason});
+    } else {
+        for (cd::SourceStatus& gap : read.gaps)
+            chunk.gaps.push_back(std::move(gap));
+        chunk.restarted = read.restarted;
+        for (cd::Item& item : read.items) {
+            add_layer_props(item, layer);
+            item.position_before = layer_position(layer.key, item.position_before);
+            chunk.items.push_back(std::move(item));
+        }
+        if (read.interrupted || !read.finished) {
+            chunk.interrupted = read.interrupted;
+            chunk.finished = false;
+            chunk.end_position = layer_position(layer.key, read.end_position);
+            return chunk;
+        }
+    }
+    const auto next = std::next(at);
+    chunk.finished = next == answer.roots.end();
+    if (!chunk.finished)
+        chunk.end_position = next->key;
+    return chunk;
+}
+
+} // namespace detail
+
+/// The source of one container store. The store is resolved on the first read of a slice and held for the rest of it.
+[[nodiscard]] inline cd::Source container_layer_source(const LayerStore& store, const cd::FileLeg& leg) {
+    cd::Source s;
+    s.id = std::string(store.id);
+    s.kind = std::string(cd::kScanSourceKinds[0]);
+    s.read = [store, leg, run = std::make_shared<detail::LayerRun>()](const std::string& position, std::size_t max_items,
+                                                                        std::size_t max_bytes) {
+        return detail::read_layer_store(*run, store, leg, position, max_items, max_bytes);
+    };
+    return s;
+}
+
+/// The Linux plan over the two tables its shell read, each as text or `nullopt` for a read that failed (ADR-3010 D10a).
+/// Platform-neutral: the shell owns every OS read and `make_leg` builds the leg from the network mounts. A mount table
+/// that cannot be had in full refuses every root and both container stores (`inaccessible` / `read_failed`) rather than
+/// read as "no network mounts"; a passwd that cannot be read is one failed `scan:users` source.
+[[nodiscard]] inline std::vector<cd::Source>
+linux_scan_plan(const std::optional<std::string>& mountinfo, const std::optional<std::string>& passwd,
+                const std::function<cd::FileLeg(std::vector<std::string>)>& make_leg, const char* operator_password) {
+    std::vector<cd::Source> plan;
+
+    const bool table_ok = mountinfo.has_value();
+    std::vector<std::string> mounts;
+    if (table_ok)
+        mounts = yuzu::shared::network_mount_points(*mountinfo, /*strict=*/true);
+    const cd::FileLeg leg = make_leg(std::move(mounts));
+
+    // The local users (uid 0 and from 1000, at most kMaxScanUsers). A file that cannot be read is one failed source;
+    // past the limit, or for a home whose path cannot be used, the rest is a gap on a source of its own.
+    LocalUsers users;
+    std::optional<cd::Source> users_gap;
+    if (passwd) {
+        users = local_user_homes(*passwd);
+        if (users.truncated || users.dropped != 0)
+            users_gap = status_source("scan:users", {"partial", "walk_budget"}, /*finished_gap=*/true);
+    } else {
+        users_gap = status_source("scan:users", {"inaccessible", "read_failed"});
+    }
+
+    for (const ScanRoot& root : linux_roots(users.users))
+        plan.push_back(table_ok ? scan_source(root, leg, operator_password)
+                                : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
+    // The two container stores, always: their ids do not depend on what a store holds (a cursor names the plan), and the
+    // stores' own metadata is read under the leg's mount rule like every other root.
+    for (const LayerStore& store : kLayerStores)
+        plan.push_back(table_ok ? container_layer_source(store, leg)
+                                : status_source(std::string(store.id), {"inaccessible", "read_failed"}));
+    if (users_gap)
+        plan.push_back(std::move(*users_gap));
+    return plan;
 }
 
 /// The sources of this OS, in plan order. Defined by the one shell compiled for it

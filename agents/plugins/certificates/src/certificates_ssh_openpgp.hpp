@@ -2,8 +2,9 @@
 // of an object by its kind; the parsers that read one key file (SSH key lines, an OpenPGP keyring, a GnuPG keybox) into
 // file objects and coverage gaps; the admit rules of the key directories; and the tables and source builders of
 // discover's machine key directories. The decoders themselves are pure and live in agents/shared (cert_x509.hpp,
-// cert_ssh.hpp over cert_ssh_blob.hpp, cert_openpgp.hpp, cert_keybox.hpp, and the relatives of the certificate:
-// cert_revocation.hpp, cert_request.hpp, cert_cvc.hpp, cert_signed_relatives.hpp); this header adapts them to the slice driver
+// cert_ssh.hpp over cert_ssh_blob.hpp, cert_openpgp.hpp, cert_keybox.hpp, cert_jwk.hpp for a JSON Web Key, and the
+// relatives of the certificate: cert_revocation.hpp, cert_request.hpp, cert_cvc.hpp, cert_signed_relatives.hpp); this
+// header adapts them to the slice driver
 // (certificates_discover.hpp), which carries each object's kind from the source that found it to the decode.
 //
 // PRIVACY AND TOTALITY of what these kinds return are stated where they are decided: the decoders' header banners
@@ -14,6 +15,7 @@
 #include "certificates_discover.hpp"
 
 #include <cert_cvc.hpp>
+#include <cert_jwk.hpp>
 #include <cert_keybox.hpp>
 #include <cert_openpgp.hpp>
 #include <cert_request.hpp>
@@ -70,6 +72,11 @@ namespace cd = ::yuzu::certificates_discover;
         return stamped(sc::decode_timestamp_token(bytes));
     case sc::Kind::cvc:
         return stamped(sc::decode_cvc(bytes));
+    case sc::Kind::jwk: {
+        sc::ObjectRecord rec = sc::jwk::decode_jwk(bytes); // leaves the kind to the caller
+        rec.kind = sc::Kind::jwk;
+        return rec;
+    }
     }
     return {};
 }
