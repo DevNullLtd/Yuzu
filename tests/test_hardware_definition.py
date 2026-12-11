@@ -97,7 +97,7 @@ class HardwareEstateDefinitions(unittest.TestCase):
 
     def test_the_linux_leg_is_described_as_read_never_as_planned(self):
         # Only macOS still answers `macos:planned`; a definition that names `linux:planned` describes
-        # a leg that no longer exists.
+        # a leg this build does not have.
         for action in ESTATE:
             with self.subTest(action=action):
                 self.assertNotIn("linux:planned", DEFINITION_TEXT_BY_ACTION[action])
