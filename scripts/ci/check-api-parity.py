@@ -540,12 +540,15 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # and get.fragments-guardian-baseline-param-page are twinned (GET /api/v1/guaranteed-state/baselines and
 # /baselines/{baseline_id}, list_guardian_baselines and get_guardian_baseline). They were planned:#3266, not the
 # generic placeholder, so BASELINE_GENERIC_PLANNED does not move.
-# 195 -> 192 (generic inventory reads on the fleet-read gate): post.api-inventory-query,
+# 195 -> 196 (file search job results route, ADR-1005 2026-12-10 entry): GET
+# /api/v1/file-search/jobs/{param}/results is one more v1-keyed `exception:#10065 revisit:2027-01-31` row;
+# #10065 tracks its MCP tool, which retires the row when it lands.
+# 196 -> 193 (generic inventory reads on the fleet-read gate): post.api-inventory-query,
 # get.api-inventory-tables and get.api-inventory-param-param are twinned (POST /api/v1/inventory/query,
 # GET /api/v1/inventory/tables, GET /api/v1/inventory/{agent_id}/{plugin}; query_inventory,
 # list_inventory_tables, get_agent_inventory). They were the generic placeholder, so
 # BASELINE_GENERIC_PLANNED moves by the same three.
-BASELINE_UNTWINNED = 192
+BASELINE_UNTWINNED = 193
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -670,6 +673,8 @@ STRICT_EXCEPTION_PINS = {
     "post.api-v1-file-search-jobs": (8532, "2027-01-31"),
     "get.api-v1-file-search-jobs-param": (8532, "2027-01-31"),
     "post.api-v1-file-search-jobs-param-cancel": (8532, "2027-01-31"),
+    # #10065: the job results route has no MCP twin yet; ADR-1005 2026-12-10 entry.
+    "get.api-v1-file-search-jobs-param-results": (10065, "2027-01-31"),
 }
 
 # `exception:` rows must read `exception:#<issue> revisit:<YYYY-MM-DD> <reason>`. The rows named

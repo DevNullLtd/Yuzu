@@ -112,6 +112,7 @@ std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* 
     // a lookup that failed walks nothing and says so, once, never as "no certificates there"
     if (!program_data || !program_files || !program_files_x86 || !system_drive)
         plan.push_back(status_source("scan:known_folders", {"inaccessible", "read_failed"}));
+    plan.push_back(container_layers_unsupported_source());
     plan.push_back(user_profiles_source());
     return plan;
 }

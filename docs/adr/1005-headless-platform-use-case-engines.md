@@ -2761,6 +2761,36 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        `docs/user-manual/audit-log.md`.
      - Recorded by the change author; ADR-owner acceptance pending.
 
+   - **2026-12-10 - the file search job results route (`GET
+     /api/v1/file-search/jobs/{id}/results`) is REST only for now; its MCP twin
+     is owed, tracked by #10065, and recorded as an exception.** The route
+     serves a page of the stored match rows of a job and the verdict of each
+     device. It is the one reader of those rows, and it is audited: a served
+     page writes one `response.forensics.read` row, and a refusal for a missing
+     Forensics grant, a caller who is neither the creator nor an administrator,
+     a check that could not be answered, a service-scoped token, an engine
+     principal or a changed principal writes a `file_search_job.results` row
+     (`docs/user-manual/audit-log.md`). The exception and its revisit date were
+     ruled for this change on 2026-12-10, and this entry records that ruling.
+     - **A dated exception.** The v1-keyed row
+       `get.api-v1-file-search-jobs-param-results` in
+       `scripts/ci/api-parity/executions.json` reads
+       `exception:#10065 revisit:2027-01-31`, is pinned in
+       `STRICT_EXCEPTION_PINS`, and counts untwinned, which is why
+       `BASELINE_UNTWINNED` rose by one (197 to 198). The tool is retired from
+       this list, and the baseline lowered, when it lands. It calls
+       `FileSearchJobRunner::results`, so the global `Forensics:Read` check and
+       the audit rows are specified once, and it refuses an engine principal.
+     - **The exception relaxes no control.** The route requires the global
+       `Execution:Execute` grant and refuses a service-scoped token and an engine
+       principal. The runner requires the global `Forensics:Read` grant on every
+       read and answers a caller who is not an administrator the same 404 for
+       another creator's job and for an unknown id. The parity ledger carries the
+       matching paragraph (`docs/api-parity-ledger.md`, "File search job results
+       route with its MCP twin owed"). Wire reference:
+       `docs/user-manual/rest-api.md`; audit rows: `docs/user-manual/audit-log.md`.
+     - Recorded by the change author; ADR-owner acceptance pending.
+
 ## Interim rules (until the named follow-ups ship)
 
 - **No engine principal class exists** until the auth-architecture follow-up lands. Until then, integrations authenticate as themselves via existing API tokens, and the server accepts **no** on-behalf-of assertion on any surface — any such header/field is rejected, not ignored.

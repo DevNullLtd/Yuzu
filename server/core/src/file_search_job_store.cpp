@@ -32,6 +32,10 @@ static_assert(FileSearchJobStore::kMaxMatchRows == 50,
               "migration 1 spells this number in the job_match.seq CHECK");
 static_assert(file_search_job::kMaxMatchRowBytes == 196'608,
               "migration 3 spells this number in the job_match_row_bytes CHECK");
+static_assert(file_search_job::kResultsReasonChars == 256,
+              "the results page read spells this number in left(reason, 256)");
+static_assert(file_search_job::kResultsMaxRows < 1'000'000,
+              "the page read's limit is bound as an int and added to 2");
 static_assert(FileSearchJobStore::kPruneCapPerPass == 5'000,
               "the job statement of the prune spells this number as its LIMIT");
 static_assert(FileSearchJobStore::kRetentionWindowMs == 7'776'000'000LL,
@@ -450,6 +454,75 @@ FileSearchJobStore::get_job_view(const std::string& job_id) {
     v.devices.unknown = to_int(PQgetvalue(res.get(), 0, c++));
     v.devices.failed = to_int(PQgetvalue(res.get(), 0, c++));
     return std::optional<JobView>{std::move(v)};
+}
+
+std::expected<FileSearchJobStore::ResultsPage, FileSearchJobStore::StoreReadError>
+FileSearchJobStore::read_results_page(const std::string& job_id,
+                                      const std::optional<ResultsCursor>& after, int limit,
+                                      std::size_t max_row_bytes) {
+    if (!open_) {
+        note_degrade(Dir::read, kReasonNotOpen);
+        return std::unexpected(StoreReadError::store_not_open);
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        note_degrade(Dir::read, kReasonPoolTimeout);
+        return std::unexpected(StoreReadError::pool_acquire_timeout);
+    }
+    limit = std::clamp(limit, 1, file_search_job::kResultsMaxRows);
+    // The row CHECK (migration 3) keeps every stored row within kMaxMatchRowBytes, so a cap at
+    // least that large always leaves the first entry in the page.
+    max_row_bytes = std::max(max_row_bytes, file_search_job::kMaxMatchRowBytes);
+    // ONE statement, so the page is one snapshot. `dev` takes the devices from the cursor's device
+    // on, `entry` joins each to its match rows after the cursor (a device with none is one entry
+    // with a NULL row) and cuts at limit + 1 entries, so the caller can tell a last page from a full
+    // one. The only device candidate the join can drop is the cursor's own, once it has nothing
+    // after the cursor, so limit + 2 candidates always leave limit + 1 entries when that many
+    // exist. The outer SELECT keeps the entries whose running stored-row bytes stay within the cap:
+    // a prefix, since the running sum only grows. $2 is the cursor's device ('' = the first page)
+    // and $3 its last served seq (-1 = none).
+    static constexpr const char* kPageSql =
+        "WITH dev AS (SELECT agent_id, state, left(reason, 256) AS reason, coverage, matches, "
+        "row_capped FROM file_search_job_store.job_device WHERE job_id = $1 AND agent_id >= $2 "
+        "ORDER BY agent_id LIMIT $4::int + 2), "
+        "entry AS (SELECT dev.*, m.seq, m.\"row\", coalesce(octet_length(m.\"row\"), 0) AS len "
+        "FROM dev LEFT JOIN file_search_job_store.job_match m ON m.job_id = $1 "
+        "AND m.agent_id = dev.agent_id AND (dev.agent_id <> $2 OR m.seq > $3::int) "
+        "WHERE dev.agent_id <> $2 OR m.seq IS NOT NULL "
+        "ORDER BY dev.agent_id, m.seq LIMIT $4::int + 1) "
+        "SELECT agent_id, state, reason, coverage, matches, row_capped, seq, \"row\", fetched "
+        "FROM (SELECT entry.*, sum(len) OVER (ORDER BY agent_id, seq) AS run, "
+        "count(*) OVER () AS fetched FROM entry) t "
+        "WHERE run <= $5::bigint ORDER BY agent_id, seq";
+    const std::vector<std::string> params{job_id, after ? after->agent_id : std::string(),
+                                          std::to_string(after ? after->after_seq : -1),
+                                          std::to_string(limit), std::to_string(max_row_bytes)};
+    pg::PgResult res = pg::exec_params(lease.get(), kPageSql, params);
+    if (!checked(Dir::read, "read_results_page", res))
+        return std::unexpected(StoreReadError::query_error);
+    const int rows = PQntuples(res.get());
+    ResultsPage page;
+    if (rows == 0)
+        return page; // no entry: an unknown job, or a cursor past the last one
+    const auto fetched = static_cast<int>(to_i64(PQgetvalue(res.get(), 0, 8)));
+    page.more = fetched > limit || rows < fetched; // an entry past the limit, or cut by the cap
+    const int served = std::min(rows, limit);
+    page.entries.reserve(static_cast<std::size_t>(served));
+    for (int i = 0; i < served; ++i) {
+        ResultsEntry e;
+        e.agent_id = PQgetvalue(res.get(), i, 0);
+        e.state = PQgetvalue(res.get(), i, 1);
+        e.reason = PQgetvalue(res.get(), i, 2);
+        e.coverage = PQgetvalue(res.get(), i, 3);
+        e.matches = to_int(PQgetvalue(res.get(), i, 4));
+        e.row_capped = to_bool(PQgetvalue(res.get(), i, 5));
+        if (!PQgetisnull(res.get(), i, 6)) {
+            e.seq = to_int(PQgetvalue(res.get(), i, 6));
+            e.row = PQgetvalue(res.get(), i, 7);
+        }
+        page.entries.push_back(std::move(e));
+    }
+    return page;
 }
 
 std::expected<std::vector<FileSearchJobStore::JobRow>, FileSearchJobStore::StoreReadError>

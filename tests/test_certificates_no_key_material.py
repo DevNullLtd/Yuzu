@@ -46,9 +46,11 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      name, and no file under tests/unit names read_walk_volumes or make_walk_leg (the two functions only a shell
      defines), so no unit test can read the build host's mount table or walk its disks;
   4c. wipes and wiring that no unit test can read (each pinned in code, a comment or a string does not count): in
-     file_reader every buffer a read returns (the sniff, the read, the second read) is followed, as the next
-     statement, by its WipeOnExit guard, and run_slice declares its per-object WipeBytesOnExit before the per-object
-     try; the six shells that build a file leg for discover or scan (discover and scan on Linux, macOS and Windows)
+     file_reader every buffer a read returns (the sniff, the read, the second read, and each read of a signed image's
+     header or signature region) is followed, as the next statement, by its WipeOnExit guard, each signature region's
+     two buffers are declared with their guard before they are filled, run_slice declares its per-object WipeBytesOnExit before the per-object
+     try, and parse_profile_file owns the unwrapped property list and the parsed profile by a guard that is the next statement
+     after each, WipeProfileOnExit cleansing every payload buffer of the profile in its destructor; the six shells that build a file leg for discover or scan (discover and scan on Linux, macOS and Windows)
      build it through `paced(..., ctx.pace)`; run_walk spells the one-walk slot, the stop, the pace hook taken
      from the governor, the busy answer and the walk's cursor label, and walk_stages applies the leg wrappers and the
      source pacing (no unit test links the plugin file);
@@ -71,7 +73,10 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      WipePemBodiesOnThrow bound to the `PemScan&` parameter (a throw anywhere below zeroes the bodies the scan
      holds), and every block is framed in place, `PemBlock& b = scan.blocks.emplace_back();` exactly once and no
      by-value PemBlock local (a body is never held outside the scan the guard covers). The locals are ones no test
-     can read once the function has returned: the order is pinned on the text.
+     can read once the function has returned: the order is pinned on the text;
+  7c. no runtime socket (ADR-3010 container source): no file under the plugin source names `docker.sock`,
+     `containerd.sock`, `podman.sock`, `sockaddr_un` or `AF_UNIX`, in code or in a string. A container store is read from
+     its own metadata files (certificates_container_layers.hpp), never by asking a daemon.
 
   6. the keystore password (ADR-3011): `yuzu_ctx_get_secret(` appears exactly once under the plugin source, in
      certificates_plugin.cpp inside run_slice_action, and the C++ wrapper `get_secret(` nowhere; the identifier
@@ -110,7 +115,7 @@ KEYCHAIN_HPP = ROOT / "agents/core/include/yuzu/agent/keychain_read.hpp"
 SHARED_NAMES = ("cert_der.hpp", "cert_object.hpp", "cert_rows.hpp", "cert_filter.hpp", "cert_x509.hpp",
                 "cert_ssh_blob.hpp", "cert_ssh.hpp", "cert_openpgp.hpp", "cert_keybox.hpp",
                 "sealed_token.hpp", "cert_revocation.hpp", "cert_request.hpp", "cert_cvc.hpp", "cert_cms.hpp",
-                "cert_signed_relatives.hpp", "cert_efi_siglist.hpp")
+                "cert_signed_relatives.hpp", "cert_efi_siglist.hpp", "cert_jwk.hpp")
 WIN_READ = WIN_READ_CPP.name
 
 # The SSH and OpenPGP fixtures hold PUBLIC material only and say where they came from.
@@ -177,7 +182,8 @@ DEFAULT_PASSWORD_IDENT = re.compile(r"\bkDefaultPassword\b")
 PER_FILE_LITERALS = {
     "certificates_scan.hpp": {".p12", ".pfx", ".jks", ".keystore"},
 }
-PKCS12_TEXT_FILES = {"certificates_scan.hpp", "cert_rows.hpp", KEYSTORE_FILE}
+# certificates_profiles.hpp compares the profile payload type token com.apple.security.pkcs12 in place.
+PKCS12_TEXT_FILES = {"certificates_scan.hpp", "cert_rows.hpp", KEYSTORE_FILE, "certificates_profiles.hpp"}
 PRIVATE_KEY_IDENT = re.compile(r"\b\w*[Pp]rivate_?[Kk]ey\w*\b")
 PRIVATE_KEY_IDENT_ALLOWED = {"private_key_hashes"}
 
@@ -259,6 +265,9 @@ KEY_FILE_LITERALS = {".p12", ".pfx", ".pkcs12", ".key", ".p8", ".jks", ".keystor
 # any other file, is still a finding (self_check holds both). Every other rule still applies inside it.
 REFUSAL_FILE = "protocols_legs.hpp"
 REFUSAL_FUNCTION = re.compile(r"\bnames_secret\s*\([^)]*\)\s*\{")
+# ADR-3010 container source: the stores are read from their own metadata files, so no source names a runtime socket or a
+# local socket of any kind.
+RUNTIME_SOCKET = re.compile(r"docker\.sock|containerd\.sock|podman\.sock|\bsockaddr_un\b|\bAF_UNIX\b")
 PKCS11_CALL = re.compile(r"\bC_(?:Login|Initialize|FindObjects\w*|GetAttributeValue|Sign\w*|Decrypt\w*|"
                          r"WrapKey|UnwrapKey|OpenSession)\b|\bdlopen\b|\bdlsym\b")
 
@@ -600,7 +609,8 @@ def _statement_end(ident: str, at: int) -> int:
 
 def read_wipe_guard_findings(name: str, src: str) -> list[str]:
     """ADR-3010 D10c: every buffer a read returns is wiped on every exit after it. In file_reader each read result
-    (the sniff, the read and the second read) is followed, as the very next statement, by its WipeOnExit guard, so a
+    (the sniff, the read, the second read and the range read of a signed image) is followed, as the very next
+    statement, by its WipeOnExit guard, so a
     return, a cut or a throw between the read and the guard cannot exist; run_slice declares the per-object guard
     before the per-object try. No test can read a buffer a function frees at its own exit, so the text is the pin."""
     if name != DISCOVER_FILE:
@@ -608,9 +618,9 @@ def read_wipe_guard_findings(name: str, src: str) -> list[str]:
     ident = lexh.lex(src, keep_strings=False)
     out = []
     decls = list(READ_RESULT_DECL.finditer(ident))
-    if len(decls) != 3:
-        out.append(f"{name}: expected 3 read results in file_reader (the sniff, the read, the second read), found "
-                   f"{len(decls)} (update this gate)")
+    if len(decls) != 4:
+        out.append(f"{name}: expected 4 read results in file_reader (the sniff, the read, the second read and the "
+                   f"range read of a signed image), found {len(decls)} (update this gate)")
     for m in decls:
         rest = ident[_statement_end(ident, m.end()):].lstrip()
         if not re.match(rf"const\s+WipeOnExit\s+\w+\s*\{{\s*{m.group(1)}\.bytes\s*\}}\s*;", rest):
@@ -625,6 +635,87 @@ def read_wipe_guard_findings(name: str, src: str) -> list[str]:
         first_try = re.search(r"\btry\b", tail)
         if not guard or not first_try or guard.start() > first_try.start():
             out.append(f"{name}: run_slice does not declare WipeBytesOnExit{{item.bytes}} before the per-object try")
+    return out
+
+
+RANGE_BLOB_NAMES = ("first", "second")
+
+
+def range_blob_findings(name: str, src: str) -> list[str]:
+    """ADR-3010 D10f and D10c: the two reads of a signature region land in buffers that are declared with their wipe
+    guard, as the next statement and before anything fills them, so a stop, a changed file or a throw between the reads
+    leaves nothing unwiped. The text is the pin: no test can read a local after the function returns."""
+    if name != DISCOVER_FILE:
+        return []
+    ident = lexh.lex(src, keep_strings=False)
+    out = []
+    for blob in RANGE_BLOB_NAMES:
+        declared = re.search(rf"\bstd::string\s+{blob}\s*;\s*const\s+WipeOnExit\s+\w+\s*\{{\s*{blob}\s*\}}\s*;", ident)
+        filled = re.search(rf"\bread_into\s*\([^;]*,\s*{blob}\s*\)", ident)
+        if not declared or not filled or filled.start() < declared.end():
+            out.append(f"{name}: the signature region buffer `{blob}` is not declared with its WipeOnExit guard as the "
+                       "next statement and before read_into fills it")
+    return out
+
+
+LAYER_READS_FILE = "certificates_scan.hpp"
+
+
+def layer_read_wipe_findings(name: str, src: str) -> list[str]:
+    """ADR-3010 D10f and D10c: layer_store_fs.read_small reads a metadata file once and, when it came from more than
+    one chunk call, a second time to compare. Each of the two results (`read`, `again`) is followed, as the very next
+    statement, by its WipeOnExit guard, so a stop, a change or a throw between the reads leaves nothing unwiped. The
+    text is the pin: no test can read a local after the function returns."""
+    if name != LAYER_READS_FILE:
+        return []
+    ident = lexh.lex(src, keep_strings=False)
+    decls = list(re.finditer(r"\brd::ReadResult\s+(\w+)\s*=", ident))
+    out = []
+    if sorted(m.group(1) for m in decls) != ["again", "read"]:
+        out.append(f"{name}: expected the two read results `read` and `again` in layer_store_fs, found "
+                   f"{[m.group(1) for m in decls]} (update this gate)")
+    for m in decls:
+        rest = ident[_statement_end(ident, m.end()):].lstrip()
+        if not re.match(rf"const\s+(?:cd::)?WipeOnExit\s+\w+\s*\{{\s*{m.group(1)}\.bytes\s*\}}\s*;", rest):
+            out.append(f"{name}: the layer read result `{m.group(1)}` is not followed, as the next statement, by its "
+                       "WipeOnExit guard (a cut or a throw before the guard leaves the metadata unwiped)")
+    return out
+
+
+PROFILE_SCAN_FILE = "certificates_scan.hpp"
+PARSE_PROFILE_FILE = re.compile(r"\bparse_profile_file\s*\([^)]*\)\s*\{")
+WIPE_PROFILE_STRUCT = re.compile(r"\bstruct\s+WipeProfileOnExit\s*\{")
+PROFILE_CLEANSE = re.compile(r"~WipeProfileOnExit\s*\(\s*\)\s*\{\s*for\s*\([^)]*?(\w+)\s*:\s*profile\.certs\s*\)\s*"
+                             r"OPENSSL_cleanse\s*\(\s*\1\.bytes\.data\s*\(\s*\)\s*,\s*\1\.bytes\.size\s*\(\s*\)\s*\)\s*;\s*\}")
+PROFILE_BUFFERS = (  # (what it is, its declaration, the guard that must be the next statement)
+    ("the unwrapped property list of a signed profile", r"\bstd::string\s+unwrapped\s*;",
+     r"const\s+cd::WipeOnExit\s+\w+\s*\{\s*unwrapped\s*\}\s*;"),
+    ("the parsed profile (every payload buffer)", r"\bprofiles::Profile\s+profile\s*=[^;]*;",
+     r"const\s+WipeProfileOnExit\s+\w+\s*\{\s*profile\s*\}\s*;"),
+)
+
+
+def profile_wipe_findings(name: str, src: str) -> list[str]:
+    """ADR-3010 D10c: the plaintext of a profile is wiped on every exit. In parse_profile_file the unwrapped property
+    list and the parsed profile are each owned, as the very next statement after the declaration, by a guard, so a return
+    or a throw after the buffer exists cannot skip the wipe; WipeProfileOnExit's destructor cleanses every payload buffer
+    to its own size. No test can read a buffer a function frees at its own exit, so the text is the pin."""
+    if name != PROFILE_SCAN_FILE:
+        return []
+    ident = lexh.lex(src, keep_strings=False)
+    body = _function_body(ident, PARSE_PROFILE_FILE)
+    if not body:
+        return [f"{name}: parse_profile_file is not found (renamed? update this gate)"]
+    out = []
+    for what, declaration, guard in PROFILE_BUFFERS:
+        decl = re.search(declaration, body)
+        if not decl or not re.match(guard, body[decl.end():].lstrip()):
+            out.append(f"{name}: {what} is not owned, as the next statement after its declaration, by its wipe guard "
+                       "(a return or a throw between them leaves the plaintext unwiped)")
+    struct = _function_body(ident, WIPE_PROFILE_STRUCT)
+    if not PROFILE_CLEANSE.search(struct):
+        out.append(f"{name}: WipeProfileOnExit's destructor does not OPENSSL_cleanse(c.bytes.data(), c.bytes.size()) for "
+                   "every c in profile.certs")
     return out
 
 
@@ -765,6 +856,9 @@ def findings(name: str, src: str) -> list[str]:
         out.append(f"{name}: names {m.group(0)} (no key, identity or password item, no keychain write)")
     for m in PKCS11_CALL.finditer(ident):
         out.append(f"{name}: names {m.group(0)} (no PKCS#11 module is loaded or called)")
+    for m in RUNTIME_SOCKET.finditer(code):
+        out.append(f"{name}: names {m.group(0)} (a container store is read from its own metadata files: no runtime "
+                   "socket is named or opened)")
     refusal = _function_span(code, REFUSAL_FUNCTION) if name == REFUSAL_FILE else None
     for m in LITERAL.finditer(code):
         text = m.group(1)
@@ -942,6 +1036,9 @@ def scan() -> list[str]:
         out.extend(paged_dirs_pin_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(walk_file_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(read_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(range_blob_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(layer_read_wipe_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(profile_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(pem_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(shell_pace_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(wiring_findings(path.name, path.read_text(encoding="utf-8")))
@@ -1066,6 +1163,9 @@ def self_check() -> list[str]:
     for file in sorted(PKCS12_TEXT_FILES):
         if findings(file, 'const char* a[] = {"pkcs12", "PKCS#12 friendly name"};'):
             errs.append(f"self-check: flagged a PKCS#12 spelling in {file}, where it is allowed")
+        for never in ('"-----BEGIN PRIVATE KEY-----"', '".pkcs12"'):
+            if not findings(file, f"const char* a[] = {{{never}}};"):
+                errs.append(f"self-check: did not flag {never} inside {file}, where only a PKCS#12 spelling is allowed")
     if not findings("elsewhere.hpp", 'const char* a[] = {"pkcs12"};'):
         errs.append("self-check: did not flag a PKCS#12 spelling outside the files that may use one")
     # key-derivation work: an entry point only inside a budgeted_* wrapper that asks .admit( first (a positive
@@ -1313,6 +1413,13 @@ def self_check() -> list[str]:
         "    return true;\n"
         "  };\n"
         "}\n"
+        "class RangeReader {\n"
+        "  bool read_into(std::uint64_t offset, std::size_t len, std::string& out) {\n"
+        "    rd::ReadResult r = rd::read_bounded(a, offset, b, leg_.now, leg_.stop, stamp_);\n"
+        "    const WipeOnExit wipe{r.bytes};\n"
+        "    return true;\n"
+        "  }\n"
+        "};\n"
         "SliceResult run_slice(const SliceEnv& env) {\n"
         "  for (std::size_t ii = 0; ii < chunk.items.size(); ++ii) {\n"
         "    Item& item = chunk.items[ii];\n"
@@ -1340,6 +1447,10 @@ def self_check() -> list[str]:
         wipe_good.replace("    const WipeBytesOnExit wipe_item{item.bytes};\n    try { decode(item); } catch (...) {}\n",
                           "    try { decode(item); } catch (...) {}\n    const WipeBytesOnExit wipe_item{item.bytes};\n"),  # after the try
         wipe_good.replace("    rd::ReadResult again = read_whole();\n    const WipeOnExit wipe_again{again.bytes};\n", ""),  # a read result gone
+        wipe_good.replace("    const WipeOnExit wipe{r.bytes};\n", ""),                                 # the range read's guard removed
+        wipe_good.replace("    const WipeOnExit wipe{r.bytes};\n    return true;", "    return true;"),       # the same, spelled differently
+        wipe_good.replace("    const WipeOnExit wipe{r.bytes};\n", "    if (r.stop == 1) return false;\n    const WipeOnExit wipe{r.bytes};\n"),  # a return between
+        wipe_good.replace("    rd::ReadResult r = rd::read_bounded(a, offset, b, leg_.now, leg_.stop, stamp_);\n    const WipeOnExit wipe{r.bytes};\n", ""),  # the range read gone
     )
     for bad in wipe_bad:
         if not read_wipe_guard_findings(DISCOVER_FILE, bad):
@@ -1479,6 +1590,21 @@ def self_check() -> list[str]:
                           ("certificates_scan.hpp", 'auto n = "key4.db";')):
         if not findings(bad_file, bad):
             errs.append(f"self-check: did not flag {bad!r} in {bad_file}")
+    # no runtime socket: each spelling is named wherever it sits, in a path literal or in code, in the plugin's files; a
+    # comment that mentions one, the store's own directory and the store sources' ids are not
+    for token, bad in (("docker.sock", 'const char* s = "/var/run/docker.sock";'),
+                       ("containerd.sock", 'const char* s = "/run/containerd/containerd.sock";'),
+                       ("podman.sock", 'const char* s = "/run/podman/" "podman.sock";'),
+                       ("sockaddr_un", "struct sockaddr_un addr{};"),
+                       ("AF_UNIX", "int fd = socket(AF_UNIX, SOCK_STREAM, 0);")):
+        for bad_file in ("certificates_scan.hpp", "certificates_container_layers.hpp", "certificates_scan_linux.cpp"):
+            if not any(token in f for f in findings(bad_file, bad)):
+                errs.append(f"self-check: did not name the runtime socket {token!r} in {bad!r} in {bad_file}")
+    for good in ("// the daemon's docker.sock is never opened\n", "/* AF_UNIX sockaddr_un */ int x = 0;\n",
+                 'const char* root = "/var/lib/docker";\n', 'auto id = "scan:container_layers:docker_overlay2";\n',
+                 'const char* s = "/var/lib/containers/storage";\n'):
+        if findings("certificates_scan.hpp", good):
+            errs.append(f"self-check: flagged a spelling that is no runtime socket: {good!r}: {findings('certificates_scan.hpp', good)}")
     # the refusal predicate of the protocols report: the key-file literals are allowed inside names_secret() of
     # protocols_legs.hpp and nowhere else (positive controls: still flagged outside it, in another file, and
     # for every other rule inside it)
@@ -1638,6 +1764,110 @@ def self_check() -> list[str]:
     for bad in wipe_bad:
         if not wipe_findings(DISCOVER_FILE, bad):
             errs.append(f"self-check: did not flag a mutated wipe order: {bad!r}")
+    # the two buffers of a signature region: declared with their guard as the next statement, before read_into fills them
+    blob_good = ("const auto read_signatures = [&](int format) -> bool {\n"
+                 "  std::string first;\n"
+                 "  const WipeOnExit wipe_first{first};\n"
+                 "  if (!ranges.read_into(range.offset, len, first)) return emit_gap(path, g);\n"
+                 "  std::string second;\n"
+                 "  const WipeOnExit wipe_second{second};\n"
+                 "  if (!ranges.read_into(range.offset, len, second)) return emit_gap(path, g);\n"
+                 "  return true;\n"
+                 "};\n")
+    if range_blob_findings(DISCOVER_FILE, blob_good):
+        errs.append(f"self-check: flagged the good range buffers: {range_blob_findings(DISCOVER_FILE, blob_good)}")
+    if range_blob_findings("elsewhere.hpp", "int x;\n"):
+        errs.append("self-check: the range buffer rule was applied to a file it is not about")
+    blob_bad = (
+        blob_good.replace("  const WipeOnExit wipe_first{first};\n", ""),                                     # a guard removed
+        blob_good.replace("  const WipeOnExit wipe_second{second};\n", ""),
+        blob_good.replace("  const WipeOnExit wipe_second{second};\n", "  // const WipeOnExit wipe_second{second};\n"),  # a comment only
+        blob_good.replace("  std::string first;\n  const WipeOnExit wipe_first{first};\n",
+                          "  std::string first;\n  int gap = 0;\n  const WipeOnExit wipe_first{first};\n"),  # not the next statement
+        blob_good.replace("  std::string second;\n  const WipeOnExit wipe_second{second};\n  if (!ranges.read_into(range.offset, len, second)) return emit_gap(path, g);\n",
+                          "  if (!ranges.read_into(range.offset, len, second)) return emit_gap(path, g);\n  std::string second;\n  const WipeOnExit wipe_second{second};\n"),  # filled first
+        blob_good.replace("  std::string first;\n", "  std::string first2;\n"),                                # another name
+        "int unrelated;\n",                                                                                   # the reads are gone
+    )
+    for bad in blob_bad:
+        if not range_blob_findings(DISCOVER_FILE, bad):
+            errs.append(f"self-check: did not flag mutated range buffers: {bad!r}")
+    # the layer metadata reads: each of the two results is followed, as the next statement, by its guard
+    layer_good = (
+        "inline layers::StoreFs layer_store_fs(const cd::FileLeg& leg, std::function<bool()> stop) {\n"
+        "  fs.read_small = [leg](std::string_view path, std::size_t cap) {\n"
+        "    cd::rd::ReadResult read = read_whole();\n"
+        "    const cd::WipeOnExit wipe{read.bytes};\n"
+        "    if (chunk_calls > 1) {\n"
+        "      cd::rd::ReadResult again = read_whole();\n"
+        "      const cd::WipeOnExit wipe_again{again.bytes};\n"
+        "    }\n"
+        "  };\n"
+        "}\n")
+    if layer_read_wipe_findings(LAYER_READS_FILE, layer_good):
+        errs.append(f"self-check: flagged the good layer read guards: {layer_read_wipe_findings(LAYER_READS_FILE, layer_good)}")
+    if layer_read_wipe_findings("elsewhere.hpp", "int x;\n"):
+        errs.append("self-check: applied the layer read rule to another file")
+    layer_bad = (
+        layer_good.replace("      const cd::WipeOnExit wipe_again{again.bytes};\n", ""),                      # the second guard gone
+        layer_good.replace("    const cd::WipeOnExit wipe{read.bytes};\n", ""),                               # the first guard gone
+        layer_good.replace("      const cd::WipeOnExit wipe_again{again.bytes};\n",
+                           "      // const cd::WipeOnExit wipe_again{again.bytes};\n"),                       # a comment only
+        layer_good.replace("      const cd::WipeOnExit wipe_again{again.bytes};\n",
+                           "      if (again.stop == 1) return out;\n      const cd::WipeOnExit wipe_again{again.bytes};\n"),  # a return between
+        layer_good.replace("wipe_again{again.bytes}", "wipe_again{read.bytes}"),                              # a guard of the other buffer
+        layer_good.replace("      cd::rd::ReadResult again = read_whole();\n      const cd::WipeOnExit wipe_again{again.bytes};\n", ""),  # the second read gone
+        layer_good + "  cd::rd::ReadResult third = read_whole();\n",                                         # a third, unguarded read
+    )
+    for bad in layer_bad:
+        if not layer_read_wipe_findings(LAYER_READS_FILE, bad):
+            errs.append(f"self-check: did not flag mutated layer read guards: {bad!r}")
+    # a profile's plaintext: the property list a signed profile unwraps to and the parsed payloads are owned by a guard as
+    # the next statement, and the payload guard's destructor cleanses each buffer to its size
+    profile_good = ("struct WipeProfileOnExit {\n"
+                    "  profiles::Profile& profile;\n"
+                    "  ~WipeProfileOnExit() {\n"
+                    "    for (profiles::ProfileCert& c : profile.certs)\n"
+                    "      OPENSSL_cleanse(c.bytes.data(), c.bytes.size());\n"
+                    "  }\n"
+                    "};\n"
+                    "inline cd::ParsedFile parse_profile_file(const std::string& name, std::string& bytes, KdfBudget& budget,\n"
+                    "                                         std::string& scratch) {\n"
+                    "  cd::ParsedFile out;\n"
+                    "  std::string unwrapped;\n"
+                    "  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n"
+                    "  unwrapped.assign(a, b);\n"
+                    "  profiles::Profile profile = profiles::parse_profile(plist);\n"
+                    "  const WipeProfileOnExit wipe_profile{profile};\n"
+                    "  if (profile.binary_plist) return out;\n"
+                    "  return out;\n"
+                    "}\n")
+    if profile_wipe_findings(PROFILE_SCAN_FILE, profile_good):
+        errs.append(f"self-check: flagged the good profile guards: {profile_wipe_findings(PROFILE_SCAN_FILE, profile_good)}")
+    if profile_wipe_findings("elsewhere.hpp", "int x;\n"):
+        errs.append("self-check: the profile wipe rule was applied to a file it is not about")
+    profile_bad = (
+        profile_good.replace("  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n", ""),                         # a guard removed
+        profile_good.replace("  const WipeProfileOnExit wipe_profile{profile};\n", ""),
+        profile_good.replace("  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n", "  // const cd::WipeOnExit wipe_unwrapped{unwrapped};\n"),  # a comment only
+        profile_good.replace("  const WipeProfileOnExit wipe_profile{profile};\n", '  auto s = "const WipeProfileOnExit wipe_profile{profile};";\n'),  # a string only
+        profile_good.replace("wipe_unwrapped{unwrapped}", "wipe_unwrapped{scratch}"),                                 # bound to another buffer
+        profile_good.replace("wipe_profile{profile}", "wipe_profile{out}"),
+        profile_good.replace("  std::string unwrapped;\n  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n",
+                             "  std::string unwrapped;\n  if (a) return out;\n  const cd::WipeOnExit wipe_unwrapped{unwrapped};\n"),  # not the next statement
+        profile_good.replace("  profiles::Profile profile = profiles::parse_profile(plist);\n  const WipeProfileOnExit wipe_profile{profile};\n",
+                             "  profiles::Profile profile = profiles::parse_profile(plist);\n  if (a) return out;\n  const WipeProfileOnExit wipe_profile{profile};\n"),
+        profile_good.replace("    for (profiles::ProfileCert& c : profile.certs)\n      OPENSSL_cleanse(c.bytes.data(), c.bytes.size());\n", ""),  # the cleanse removed
+        profile_good.replace("OPENSSL_cleanse(c.bytes.data(), c.bytes.size())", "OPENSSL_cleanse(c.bytes.data(), 0)"),   # another length
+        profile_good.replace("OPENSSL_cleanse(c.bytes.data(), c.bytes.size())", "OPENSSL_cleanse(c.bytes.data(), c.bytes.size() - 1)"),
+        profile_good.replace("OPENSSL_cleanse(c.bytes.data(), c.bytes.size());", "// OPENSSL_cleanse(c.bytes.data(), c.bytes.size());"),  # a comment only
+        profile_good.replace("for (profiles::ProfileCert& c : profile.certs)", "for (profiles::ProfileCert& c : other)"),  # another range
+        profile_good.replace("parse_profile_file", "parse_profile_text"),                                          # the function renamed
+        profile_good.replace("struct WipeProfileOnExit", "struct WipeProfile"),                                      # the guard renamed
+    )
+    for bad in profile_bad:
+        if not profile_wipe_findings(PROFILE_SCAN_FILE, bad):
+            errs.append(f"self-check: did not flag mutated profile guards: {bad!r}")
     # no object is fetched: each spelling is named in a plugin source and in a shared header (a later object type's
     # header is read by name, so a new header must be listed in SHARED_NAMES: the non-vacuity check names a missing one)
     fetch_plants = ("curl_easy_perform(h);", "CURLcode rc = curl_global_init(0);", "yuzu::http_client c;", "HttpClient c;",

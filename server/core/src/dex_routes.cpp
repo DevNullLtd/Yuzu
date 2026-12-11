@@ -2437,8 +2437,12 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
             answer(render_dex_apps_usage_refusal(controls, reason, detail));
         };
         try {
-            if (group_list_fn_)
-                controls.groups = group_list_fn_();
+            if (group_list_fn_) {
+                if (auto listed = group_list_fn_())
+                    controls.groups = std::move(*listed);
+                else
+                    controls.groups_unreadable = true;
+            }
 
             // Parameter checks, in REST's order. Each is a words panel with no audit row and no read.
             if (scope.empty()) {
@@ -2949,8 +2953,14 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
         // filter correctly while the banner/drill-links echoed the un-normalized
         // input instead of the "1.2.0.0" the store actually matched on.
         const std::string version = yuzu::util::canon_version(raw_version);
-        const std::vector<DexGroupOption> groups =
-            group_list_fn_ ? group_list_fn_() : std::vector<DexGroupOption>{};
+        std::vector<DexGroupOption> groups;
+        bool groups_unreadable = false;
+        if (group_list_fn_) {
+            if (auto listed = group_list_fn_())
+                groups = std::move(*listed);
+            else
+                groups_unreadable = true;
+        }
 
         // group set → the named-group on-the-fly B1 aggregate (DexPerfApi::
         // group_trend, sub-floor suppression at the SAME kDexCohortFloor the
@@ -3042,7 +3052,7 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                 model_values.push_back(c.cohort);
         res.set_content(render_dex_app_perf_trend(app, versions, group, groups, kDexCohortFloor,
                                                   window_days, version, model_values, model,
-                                                  failure_view),
+                                                  failure_view, groups_unreadable),
                         "text/html; charset=utf-8");
     });
 

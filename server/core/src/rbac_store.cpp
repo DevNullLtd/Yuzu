@@ -814,7 +814,11 @@ void RbacStore::seed_defaults() {
                   ") ON CONFLICT DO NOTHING",
                   {std::string(role), std::string(type), std::string(op)}))
             return; // txn destructor rolls back
-        txn.commit();
+        if (!txn.commit())
+            spdlog::error("RbacStore: seed_defaults could not commit the grant {} {}:{}; the "
+                          "commit was not confirmed (a lost answer may still have been "
+                          "applied), so the grant may be missing until the next start: {}",
+                          role, type, op, pg::query_failure_detail("COMMIT", PQerrorMessage(c)));
     };
 
     // Administrator: CRUD on everything + targeted Push + Attest + Rotate
@@ -1007,19 +1011,53 @@ void RbacStore::seed_defaults() {
                             "OR "
                             "   (securable_type = 'Inventory' AND operation = 'Delete') OR "
                             "   (securable_type = 'GuaranteedState' AND operation = 'Delete'))"
-                            ") ON CONFLICT DO NOTHING") &&
-                      exec("DELETE FROM rbac_store.role_permissions WHERE role_name = "
-                          "'ITServiceOwner' AND "
-                          "securable_type = 'Decommission' AND operation = 'Delete' AND EXISTS ("
-                          "  SELECT 1 FROM rbac_store.revoked_seed_defaults WHERE role_name = "
-                          "'ITServiceOwner' AND "
-                          "  securable_type = 'Decommission' AND operation = 'Delete'"
-                          ")")) {
-                // Succeeds (as valid, zero-or-one-row SQL statements) whether
-                // or not an old revocation actually existed to carry forward
-                // -- the WHERE EXISTS clauses correctly no-op either way, so
-                // reaching here always means this boot's attempt is decisive.
-                decommission_migrated = true;
+                            ") ON CONFLICT DO NOTHING")) {
+                pg::PgResult del = pg::exec_params(
+                    c,
+                    "DELETE FROM rbac_store.role_permissions WHERE role_name = "
+                    "'ITServiceOwner' AND "
+                    "securable_type = 'Decommission' AND operation = 'Delete' AND EXISTS ("
+                    "  SELECT 1 FROM rbac_store.revoked_seed_defaults WHERE role_name = "
+                    "'ITServiceOwner' AND "
+                    "  securable_type = 'Decommission' AND operation = 'Delete'"
+                    ")",
+                    std::vector<std::string>{});
+                if (del.status() != PGRES_COMMAND_OK) {
+                    spdlog::error("RbacStore: seed_defaults Decommission carry-forward delete "
+                                  "failed: {}",
+                                  pg::query_failure_detail("DELETE", PQerrorMessage(c)));
+                } else {
+                    // A zero-row DELETE is decisive too (nothing to carry
+                    // forward). A DELETE that removed a grant must advance the
+                    // durable write_generation in this SAME txn, exactly as
+                    // remove_permission does: without it a warm peer on the
+                    // previous build keeps its cached ALLOW on Decommission:Delete
+                    // until its next unrelated RBAC write (#8952 A-up-3a, fail-open
+                    // direction). Only a real deletion bumps, so a routine reboot
+                    // does not flush every peer's permission cache. The marker
+                    // INSERT above makes this branch run once per database.
+                    const char* tuples = PQcmdTuples(del.get());
+                    const bool removed_grant =
+                        tuples != nullptr && *tuples != '\0' && std::string_view(tuples) != "0";
+                    if (!removed_grant) {
+                        decommission_migrated = true;
+                    } else if (rbac_sql::bump_generation_in_txn(c).has_value()) {
+                        decommission_migrated = true;
+                        // The one record of this removal: it removes the seeded grant because an
+                        // operator had revoked a sibling Delete grant of the role (inferred from
+                        // revoked_seed_defaults, not from a revocation of this grant itself),
+                        // applied once per database at the first boot of this build.
+                        spdlog::info("RbacStore: seed_defaults removed the ITServiceOwner "
+                                     "Decommission:Delete grant because an operator had revoked "
+                                     "a sibling Delete grant of the role (write_generation "
+                                     "advanced)");
+                    } else {
+                        spdlog::error("RbacStore: seed_defaults Decommission carry-forward "
+                                      "could not advance write_generation: {}",
+                                      pg::query_failure_detail("write_generation bump",
+                                                               PQerrorMessage(c)));
+                    }
+                }
             }
             // Reassign, don't just call: `commit()` can itself fail (e.g. a
             // connection loss at exactly the COMMIT statement) even after
@@ -1029,8 +1067,13 @@ void RbacStore::seed_defaults() {
             // actually ran, so `decommission_migrated` must reflect that or
             // the trailing grant() below runs unconditionally on a migration
             // that never durably committed.
-            if (decommission_migrated)
+            if (decommission_migrated) {
                 decommission_migrated = txn.commit();
+                if (!decommission_migrated)
+                    spdlog::error("RbacStore: seed_defaults Decommission carry-forward could not "
+                                  "commit; the migration is retried at the next start: {}",
+                                  pg::query_failure_detail("COMMIT", PQerrorMessage(c)));
+            }
             // else: probe, insert, delete, or commit failed -- txn
             // destructor rolls back everything (including a lock-only
             // transaction with no writes); decommission_migrated stays

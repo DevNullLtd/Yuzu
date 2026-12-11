@@ -843,6 +843,7 @@ yuzu_server_core_lib = static_library(
     'src/guardian_ingest.cpp',
     'src/guardian_resilience_schema.cpp',
     'src/guardian_rule_spec.cpp',
+    'src/guardian_rule_scope.cpp',
     'src/guardian_schema_registry.cpp',
     'src/guardian_form_render.cpp',
     'src/guardian_model.cpp',

@@ -450,7 +450,7 @@ from those two settings, not an observed figure. Plan for these requirements:
   fleet, `/readyz` stayed 200 and the circuit breaker never opened in 400 s, and on one server replica
   every dispatch probe was still delivered, so a probe does not rule it out either. Expected from
   the code, not yet measured: `yuzu_gw_upstream_rpc_errors_total{rpc_name="batch_heartbeat"}` rising (about once
-  a second if the server refuses connections, about once every 6 s if the path silently drops them) and the
+  a second if the server refuses connections, about once every 6 s if the path silently drops them; with several upstream endpoints a half-open replica adds about one probe error per 10 to 30 s) and the
   gateway log line `BatchHeartbeat failed`; the same counter rises when the server itself is down, so
   compare gateways. The agent log will not show it. First restore the node's path to the server: in the spike
   agents were routable again 2 to 6 s after the path returned. If that cannot be done soon and other gateway nodes can take
@@ -458,8 +458,13 @@ from those two settings, not an observed figure. Plan for these requirements:
   tried for this fault. Do it only if the counter rises on that node alone (a rise on every gateway means the server is the
   problem), keep the node stopped, and confirm its agents are routable through a survivor. It disconnects every agent on
   the node (agents older than 0.15.0 may wedge), and on a one-gateway deployment it takes the whole fleet offline. Whether a quarantine or
-  other protective action issued in this state reaches the endpoint, and the consequence for dispatch on
-  two server replicas, have not been measured.
+  other protective action issued in this state reaches the endpoint has not been measured. The consequence for
+  dispatch on two server replicas was measured once, on one two-replica rig with a quiet fleet of 60 agents
+  (3 fault runs): the agent stayed dispatchable through the replica that held its session and was refused through
+  the other from the +120 s probe round (it was delivered at +60 s) after the fault until the path returned
+  ([the slice 13.6 record](../ha-spikes/ws13-6-two-replica-probe.md)). That is evidence for that rig only: a second
+  server replica is not supported, and whether this moves inside the safe-to-scale gate is for the project lead
+  (ADR-2002 section 7, "Decided 2026-11-04").
 - **Agents older than 0.15.0** may wedge in their reconnect path and need a restart (see
   [Heartbeat admission](#heartbeat-admission)).
 
@@ -1645,7 +1650,10 @@ listen backlog until one finishes. `/readyz` answers 200 only when every check i
 `not_ready` otherwise: the registry, upstream, agent supervisor and router processes are alive
 (`registry`, `upstream`, `agent_sup`, `router`); the registry's session index table exists
 (`sessions_index`); no upstream channel's latest connection attempt failed on unusable TLS
-files (`upstream_tls_files`); the upstream circuit breaker is not open (`circuit_breaker`, read
+files (`upstream_tls_files`); the upstream circuit breaker is not open (`circuit_breaker`: with one
+upstream endpoint its breaker; with several, ready while at least one endpoint is usable, that is its
+breaker is not open (closed or half open) and a connection of it is up, see [Per-endpoint circuit
+breakers](#per-endpoint-circuit-breakers); read
 from the state the upstream process publishes rather than by a call into it, so it answers at
 once while that process is inside a slow RPC); and
 every configured listener is running (its Ranch listener `{yuzu_grpc, Name}` reports `running`,
@@ -1711,6 +1719,7 @@ client at start, except `upstream_call_timeout_ms` and `upstream_rpc_timeout_ms`
 | `registration_replay_queue_max` | 10000 | 1 to 1000000 | Most agents the replay queue holds when a heartbeat verdict appends to it; there is one pending entry per agent, and an id past the cap is counted in `yuzu_gw_heartbeat_verdict_dropped_total{reason="queue_full"}` (so is an id in a verdict that the heartbeat buffer did not cast because the upstream client's mailbox held more than 100 messages, see "Heartbeat batching interval" below). The cap bounds only verdict appends: a full replay walks the registry in chunks of 500 and is not capped (it is bounded by the number of agents the node holds) |
 | `notify_pending_max` | three per agent-listener connection (sum of `limits.max_connections`), at least 15000 | 1 to 1000000 | Most stream-status notification keys (agent id, session id and stream home id) the upstream client holds while they cannot be sent, counting the sends in flight. The cap counts keys, not agents. When full, a `DISCONNECTED` evicts the oldest held `CONNECTED`; anything else past the cap is refused and counted. The derivation, the drop policy and the memory per key are under "Stream Status Notification" above. `sys.config.prod` and the reference compose config ship 180000 for their 60,000 connections; change it with `max_connections`. Read once at start and logged in the start line of the upstream client |
 | `notify_probe_timeout_ms` | 15000 | 100 to 300000 | The gateway's own deadline for the half-open notification probe. A probe worker that has not reported after this many ms is killed, and the probe fails like any failed probe: its notification goes back to the head of the held queue, the breaker opens again with the doubled backoff, and the next half-open cycle sends a new probe. One WARN `Notify probe worker for <agent> did not answer within <ms>ms and was killed; the notification is held again` is logged per timeout. It bounds the notification probe only, not the call-path RPCs (`ProxyRegister`, `ProxyInventory`, replay), and it does not depend on the upstream client's connect and call bounds. Tuning: 15000 sits above the upstream client's default bounds (a 5000 ms connect and a 5000 ms call), so a healthy upstream answers in milliseconds and a silent one is cut off after one deadline. A `did not answer` WARN that repeats while the server is healthy points at RAISING the value, not lowering it. A value below about 5000 kills probes that would have answered. A killed probe is requeued, so delivery stays at least once. Read once at start (a change needs a gateway restart). Not present in any shipped `sys.config`. A value outside the range, or one that is not an integer, falls back to the default with a WARN that names the key |
+| `upstream_idle_probe` | true | `true` / `false` | With several upstream endpoints, whether the gateway probes a half-open endpoint itself, with an empty `BatchHeartbeat`, whenever no probe of that endpoint is out. `false` leaves a recovered endpoint half open until a call that reports its result reaches it (a quiet fleet may never send one). Ignored with one endpoint. Read when the probe is due. Not present in any shipped `sys.config` |
 | `notify_unacked_retry_base_ms` | 1000 | 10 to 60000 | The first backoff before a notification the server refused (`acknowledged=false`) is sent again; each later delay is a random value between this and three times the previous delay, capped at `notify_unacked_retry_max_ms` (the normal phase; a `CONNECTED` in the slow phase waits `notify_unacked_slow_max_ms` instead, see below). See "When the server does not record a notification". Read once at start |
 | `notify_unacked_retry_max_ms` | 60000 | 100 to 3600000 (raised to the base when below it) | The longest backoff between resends of a refused notification in the normal phase: once the server accepts again, every refused notification still in that phase is sent within about this long. A `CONNECTED` already in the slow phase (refused continuously for `notify_unacked_slow_after_ms`, 15 minutes by default) is sent within `notify_unacked_slow_max_ms` instead (600 s by default). Read once at start |
 | `notify_unacked_disconnected_window_ms` | 120000 | 0 to 3600000 | How long after its first refusal a refused `DISCONNECTED` is still sent again (0: never), then counted lost (`reason="unacknowledged"`). The default is past the server's 90 s route lease, after which the row the `DISCONNECTED` would remove is no longer routable. A refused `CONNECTED` has no window. Read once at start |
@@ -1788,7 +1797,7 @@ out the permits in force (`yuzu_gw_upstream_permit_limit`):
   streams on the gateway's connections; ...`). The other lanes can then hit the
   server's limit too, and a failed stream-status notification counts against the
   circuit breaker as before. Raise the server's `--grpc-max-concurrent-streams`
-  (not the channel's `pool_size`; see "Keep one upstream connection" below).
+  (not the channel's `pool_size`; see "Several connections per channel" below).
 - Each change is logged (`Upstream permits in force: ...` or `Upstream permits
   lowered to the server's stream limit: ...`).
 
@@ -1806,7 +1815,7 @@ There is nothing to configure for this. To give the gateway more upstream capaci
 raise the server's stream limit; raising `upstream_register_concurrency` above what
 the server allows has no effect.
 
-**Keep one upstream connection.** The server's limit applies to each connection on
+**Several connections per channel.** The server's limit applies to each connection on
 its own, and the gateway's HTTP/2 client enforces it per connection, but the gateway
 adds the limits of all the channel's connections together and sizes its permits from
 the total, while each call goes to one connection, round-robin. With one connection
@@ -1815,10 +1824,15 @@ the total, while each call goes to one connection, round-robin. With one connect
 a channel), one connection can be asked for more streams than the server allows on
 it; the gateway then refuses the call itself (`too_many_streams`), and on the
 stream-status lane, which does not retry, that counts against the circuit breaker.
-Keep `pool_size` 1 and one endpoint. A second, smaller window exists even with one
+At the shipped sizes (48 register and 8 inventory permits plus the 61 reserved
+streams: 117) this stays below the C++ server's default limit of 128 per connection,
+so it can only bite against a lowered server limit or raised permit settings. Several endpoints
+are the shape ADR-2002 section 7g designs for, but a second server replica is not
+supported (see "Several core replicas" under [What happens when the server restarts](#what-happens-when-the-server-restarts)),
+so a deployment runs one server replica and keeps `pool_size` 1 and one endpoint. A second, smaller window exists even with one
 connection: after it is lost, the gateway knows no limit until the server's
 `SETTINGS` arrives on the new connection, so the permits go back to the configured
-sizes (48 register and 8 inventory, plus the 61 reserved streams: 117). Against a
+sizes (117 as above). Against a
 server limit below that, the first burst after a redial can exceed it; the server
 resets the excess streams (`REFUSED_STREAM`), and each counts as an ordinary failed
 call (`code="stream_error"`). The C++ default of 128 leaves room. Per-connection
@@ -2017,9 +2031,9 @@ never below the base, see the max row):
 
 | Key | Environment override | Default | Meaning |
 |---|---|---|---|
-| `circuit_breaker_failure_threshold` | `YUZU_GW_CB_FAILURE_THRESHOLD` | 5 (valid range 1 to 1000) | Consecutive failed upstream calls that open the breaker. A value that is not an integer in 1 to 1000 logs `Invalid circuit_breaker_failure_threshold value <V> (expected an integer in 1..1000); using 5` and takes the default; before this check a threshold of 0 opened the breaker on the first failure. An environment override that is not an integer is ignored with the `ENV override` line, as for the timeouts (INFERRED from the code and unit tests, not run on a rig). A failed stream-status notification (CONNECTED or DISCONNECTED) sent while the breaker is closed counts by the same rule as a failed `ProxyRegister` or `ProxyInventory` (see "What counts as a failure" above), and so does a success after failures: it clears the failure count (since #5695 it starts no registration replay; before #5695 it replayed the registrations). A Guardian forward and a heartbeat batch do not count. While the breaker is not closed the notifications are held, not sent (the head held one is the half-open probe), and an answer to a notification sent before the breaker last opened does not count against the breaker, although its notification is still retried or retired as usual (INFERRED from the code and unit tests, not run on a rig) |
-| `circuit_breaker_reset_timeout_ms` | `YUZU_GW_CB_RESET_TIMEOUT_MS` | 10000 (valid range 100 to 3600000) | How long the breaker stays open the first time before it goes half open and allows one probe: a call-path RPC or, when stream-status notifications are held, the head held notification. A successful probe closes the breaker. Since #5695 that starts no registration replay; before #5695 it started the registration replay of every agent the node holds (OBSERVED on a rig). A value that is not an integer in 100 to 3600000 (0, a negative number, a float, a string, more than an hour) logs a WARN that names the key (`Invalid circuit_breaker_reset_timeout_ms value <V> (expected an integer in 100..3600000); using 10000`) and takes the default. The floor is 100 because the probe is timer driven: 0 would stay 0 and make the half open probe a hot loop forever, and a base or cap of 1 ms would still give a probe loop of about 1000 attempts a second. An environment override that is not an integer never reaches that check: `yuzu_gw_app` logs `ENV override: <VAR> has invalid value '<value>', ignoring` and the `sys.config` value (or the default) applies. An environment override that is an integer is stored and checked against the same range when the upstream client starts, so only an out-of-range integer produces the WARN above. A value above 3600000 does not clamp to one hour: it takes the default 10000, with the WARN (INFERRED from the code and unit tests, not run on a rig) |
-| `circuit_breaker_max_reset_timeout_ms` | `YUZU_GW_CB_MAX_RESET_TIMEOUT_MS` | 30000 (valid range 100 to 3600000; 300000 before #5695) | Cap on the open duration, which doubles each time a trip or a failed probe reopens the breaker (10 s, 20 s, then 30 s with the defaults) and returns to the first value when a probe succeeds. 30 s means a server that comes back is used again within about 30 s, while a server that stays down gets one probe (a held notification or a proxied call) twice a minute; the `YuzuGatewayUpstreamCircuitOpened` alert relies on reopens at least every few minutes (its 5-minute window), so an operator who raises the cap above about 4 minutes must widen that rule with it. An invalid value takes the default 30000 with a WARN that names the key (`Invalid circuit_breaker_max_reset_timeout_ms value <V> (expected an integer in 100..3600000); using 30000`), and an environment override that is not an integer is ignored with the `ENV override` line, both as for the reset timeout; a value above 3600000 takes the default, not the limit. When the base is above the cap the effective cap is the base and one WARN is logged, with a different text for each case. An operator-set valid cap below the base logs `circuit_breaker_max_reset_timeout_ms (<Max>) is below circuit_breaker_reset_timeout_ms (<Base>); using <Base> for both`. A cap that is not set, or was rejected as invalid (the default applies), logs `circuit_breaker_reset_timeout_ms (<Base>) is above the default circuit_breaker_max_reset_timeout_ms (<Max>, not set or rejected); the maximum backoff is raised to <Base>. Set circuit_breaker_max_reset_timeout_ms to choose it.` |
+| `circuit_breaker_failure_threshold` | `YUZU_GW_CB_FAILURE_THRESHOLD` | 5 (valid range 1 to 1000) | Consecutive failed upstream calls that open an endpoint's breaker. This and the two timeouts below apply to EACH endpoint's breaker independently (with several upstream endpoints each has its own failure count and backoff; see [Per-endpoint circuit breakers](#per-endpoint-circuit-breakers)). A value that is not an integer in 1 to 1000 logs `Invalid circuit_breaker_failure_threshold value <V> (expected an integer in 1..1000); using 5` and takes the default; before this check a threshold of 0 opened the breaker on the first failure. An environment override that is not an integer is ignored with the `ENV override` line, as for the timeouts (INFERRED from the code and unit tests, not run on a rig). A failed stream-status notification (CONNECTED or DISCONNECTED) sent while the breaker is closed counts by the same rule as a failed `ProxyRegister` or `ProxyInventory` (see "What counts as a failure" above), and so does a success after failures: it clears the failure count (since #5695 it starts no registration replay; before #5695 it replayed the registrations). A Guardian forward and a heartbeat batch do not count. While the breaker is not closed the notifications are held, not sent (the head held one is the half-open probe), and an answer to a notification sent before the breaker last opened does not count against the breaker, although its notification is still retried or retired as usual (INFERRED from the code and unit tests, not run on a rig) |
+| `circuit_breaker_reset_timeout_ms` | `YUZU_GW_CB_RESET_TIMEOUT_MS` | 10000 (valid range 100 to 3600000) | How long an endpoint's breaker stays open the first time before it goes half open and allows one probe: a call-path RPC or, when stream-status notifications are held, the head held notification. A successful probe closes the breaker. Since #5695 that starts no registration replay; before #5695 it started the registration replay of every agent the node holds (OBSERVED on a rig). A value that is not an integer in 100 to 3600000 (0, a negative number, a float, a string, more than an hour) logs a WARN that names the key (`Invalid circuit_breaker_reset_timeout_ms value <V> (expected an integer in 100..3600000); using 10000`) and takes the default. The floor is 100 because the probe is timer driven: 0 would stay 0 and make the half open probe a hot loop forever, and a base or cap of 1 ms would still give a probe loop of about 1000 attempts a second. An environment override that is not an integer never reaches that check: `yuzu_gw_app` logs `ENV override: <VAR> has invalid value '<value>', ignoring` and the `sys.config` value (or the default) applies. An environment override that is an integer is stored and checked against the same range when the upstream client starts, so only an out-of-range integer produces the WARN above. A value above 3600000 does not clamp to one hour: it takes the default 10000, with the WARN (INFERRED from the code and unit tests, not run on a rig) |
+| `circuit_breaker_max_reset_timeout_ms` | `YUZU_GW_CB_MAX_RESET_TIMEOUT_MS` | 30000 (valid range 100 to 3600000; 300000 before #5695) | Cap on the open duration of each endpoint's breaker, which doubles each time a trip or a failed probe reopens the breaker (10 s, 20 s, then 30 s with the defaults) and returns to the first value when a probe succeeds. 30 s means a server that comes back is used again within about 30 s, while a server that stays down gets one probe (a held notification or a proxied call) twice a minute; the `YuzuGatewayUpstreamCircuitOpened` alert relies on reopens at least every few minutes (its 5-minute window), so an operator who raises the cap above about 4 minutes must widen that rule with it. An invalid value takes the default 30000 with a WARN that names the key (`Invalid circuit_breaker_max_reset_timeout_ms value <V> (expected an integer in 100..3600000); using 30000`), and an environment override that is not an integer is ignored with the `ENV override` line, both as for the reset timeout; a value above 3600000 takes the default, not the limit. When the base is above the cap the effective cap is the base and one WARN is logged, with a different text for each case. An operator-set valid cap below the base logs `circuit_breaker_max_reset_timeout_ms (<Max>) is below circuit_breaker_reset_timeout_ms (<Base>); using <Base> for both`. A cap that is not set, or was rejected as invalid (the default applies), logs `circuit_breaker_reset_timeout_ms (<Base>) is above the default circuit_breaker_max_reset_timeout_ms (<Max>, not set or rejected); the maximum backoff is raised to <Base>. Set circuit_breaker_max_reset_timeout_ms to choose it.` |
 
 
 **`YUZU_GW_ADVERTISE_ADDR`** (env var only, no `sys.config` key — consumed by
@@ -2229,7 +2243,7 @@ those) is a dev or UAT posture, and the gateway refuses the unsafe half of it at
 
 | Channel option | Default | Meaning |
 |---|---|---|
-| `pool_size` | 1 | HTTP/2 connections **per endpoint**, 1 to 64 (a value outside that range is replaced by the default and the gateway logs a warning at boot, see [Bad values replaced by defaults](#bad-values-replaced-by-defaults)). One connection is what the grpcbox client held. **Raising it has consequences:** calls go round-robin over the live connections, so behind a layer-4 VIP in front of several server replicas the connections can land on different replicas (see "Several core replicas" under [What happens when the server restarts](#what-happens-when-the-server-restarts)), and after a certificate change the connections redial independently, and the gateway sums the server's per-connection stream limit over them while each connection enforces its own (see "Keep one upstream connection", #6057). Registration and inventory calls run one at a time, so a larger pool does not speed them up. Keep 1 |
+| `pool_size` | 1 | HTTP/2 connections **per endpoint**, 1 to 64 (a value outside that range is replaced by the default and the gateway logs a warning at boot, see [Bad values replaced by defaults](#bad-values-replaced-by-defaults)). One connection is what the grpcbox client held. **Raising it has consequences:** calls go round-robin over the live connections, so behind a layer-4 VIP in front of several server replicas the connections can land on different replicas, which the reconcile tolerates only probabilistically (see "Several core replicas" under [What happens when the server restarts](#what-happens-when-the-server-restarts)), and after a certificate change the connections redial independently, and the gateway sums the server's per-connection stream limit over them while each connection enforces its own (see "Several connections per channel", #6057). Registration and inventory calls run one at a time, so a larger pool does not speed them up. Keep 1 |
 | `connect_timeout` | 5000 | Milliseconds allowed for the TCP connect and, separately, for the TLS handshake, 1 to 600000 |
 | `max_receive_message_bytes` | 16777216 (16 MiB) | The largest response message accepted, up to 1 GiB; a larger one fails the call as soon as the limit is passed |
 
@@ -2286,6 +2300,9 @@ log line, when:
 - `upstream_client` is present but unusable: the log line gives the shape of the first defect
   (`bad_client_config`, `bad_channel`, `bad_endpoint`, `bad_host`, `bad_socket_options`),
   never the value, because SSL options name key files;
+- a channel lists more than 16 endpoints (`{too_many_endpoints, Name, Count, 16}` in the `<Why>` of
+  the line below). The gateway keeps one circuit breaker per endpoint in a fixed-size cell and
+  labels its metrics by endpoint, so the count is bounded; give the channel at most 16;
 - no channel is named `default_channel`. A gateway with none would register no agent and
   forward no heartbeat while `/readyz` answered ready (its `upstream` check only tests that
   the `yuzu_gw_upstream` process is alive, not that the server is reachable). Only the literal
@@ -2417,6 +2434,192 @@ What this warning does **not** cover:
 - Other gateway settings. Each is described where it is introduced; this warning concerns the
   channel options above only. `upstream_tcp_nodelay` and the other boolean environment
   settings log a warning of their own when their value is invalid.
+
+### Per-endpoint circuit breakers
+
+A channel with more than one endpoint (a gateway that dials both replicas of a server pair)
+keeps one circuit breaker **per endpoint**, so a hung replica opens its own breaker and the healthy
+replica keeps serving. With **one** endpoint the endpoint's breaker is the gateway's breaker, with
+the same states, thresholds, generations and log lines.
+This is a part of the work tracked by #5648 and advances it. It does not by itself lift the HA
+safe-to-scale gate, which also needs the recorded rig run described under "How it is checked".
+
+**What counts as an endpoint.** The endpoints of the `default_channel` entry of `upstream_client`
+(at most 16: a channel with more is refused at boot, `{too_many_endpoints, Name, Count, 16}`). An
+endpoint is named in metrics and `/readyz` by its `host:port` as configured. A channel's pool
+connections to one endpoint share its breaker.
+
+**What is charged to which breaker.**
+
+- A call is charged to the endpoint whose connection carried it, including when the call timed
+  out or the connection was lost. The generations of every endpoint are read before the call; a
+  result counts against endpoint E only while E's breaker is not open and its generation is
+  still the one read, so a late timeout from before E last moved is dropped.
+- A call that never reached a connection (every endpoint it may use has none up) is charged to
+  the endpoints it was allowed to use, never to one it avoided. This is what makes a **dead**
+  endpoint beside a **hung** one trip: the hung one opens, and the calls that then find nothing to
+  use open the dead one.
+- Answers that blame the request (INVALID_ARGUMENT, FAILED_PRECONDITION and the others the module
+  doc lists), the re-registration refusal and a local encode failure are never charged.
+
+**Routing.** A call asks the client to avoid every endpoint whose breaker is not closed. There is
+no fallback to an avoided endpoint. An endpoint that is half open is probed by one call at a time
+(a token per endpoint taken by compare-and-swap, held until the probe is decided or its deadline
+passes), or, when no call can be its probe, by the gateway's own idle probe (see "Reading a hung
+server"); every other call goes to a closed endpoint. While an endpoint is closed only an
+idempotent call (the three under Failover) may be the probe, so a live registration is never spent
+on a possibly hung endpoint; with no endpoint closed any call may. With no endpoint closed and no
+probe token free, the call is refused with `circuit_open`.
+
+**Failover.** Three calls are idempotent and are tried **once** more on another endpoint whose
+breaker is **closed** (never a half-open one), inside the caller's deadline, when the first
+attempt fails in a way that counts against a breaker: a re-presented `ProxyRegister`
+(`reregister_session/3`, an owner restart), a replayed `ProxyRegister` and `ProxyInventory`. The
+failed attempt is charged to its endpoint before the retry is made. A **live** `ProxyRegister` (it mints a session and can
+spend a single-use enrollment token), `NotifyStreamStatus` (ordered pairs, with their own held
+store and resend) and `ForwardGuardianMessage` (best effort) are never retried; they still avoid
+endpoints that are not closed, except that the **last gasp of a planned stop** (the final send of
+held stream-status notices) avoids the same endpoints the heartbeat flush does, so a notice is not
+sent to a hung server while a healthy one can carry it, and avoids none when no closed endpoint with
+a connection exists: it is the only chance to send them, so it sends even when no endpoint is closed. A guardian forward is dropped and counted (`circuit_open`) while
+no endpoint is closed and the aggregate breaker is half open, as it is while open. A queued
+registration replay that finds no endpoint it may use waits and asks again, within the replay
+deadline, while any endpoint is not open (it is not consumed as failed); with every endpoint open
+it fails at once. The heartbeat flush passes the same avoid list, but only while a closed endpoint
+that has a connection exists (with none, it avoids nothing), and never takes a probe, because a flush that round-robins onto a hung endpoint stalls every other chunk by its
+timeout and starves the healthy replica's lease renewals.
+
+**The aggregate.** What the rest of the gateway reads as "the breaker" (`circuit_state/0`, the
+proxy gate, the held-notification drain, the replay pump, the `cb_*` fields of
+`sys:get_status(yuzu_gw_upstream)`) is the aggregate of the endpoint breakers: closed while any
+endpoint is closed, half open while none is closed and any is half open, open when all are open.
+It reads breakers only, not connections. Its generation moves whenever the aggregate **enters**
+half open from any state, so a result read before that cannot be mistaken for one of the new half
+open.
+
+**`/readyz`.** With one endpoint the `circuit_breaker` check is the breaker. With
+several, the gateway is ready while **at least one endpoint is usable**: its breaker is not open
+and a connection of it is up. The body adds one object per endpoint, read without a call into the
+upstream process:
+
+```json
+{"status":"ready","checks":{"circuit_breaker":true, ...},
+ "upstream_endpoints":[{"endpoint":"s1:50051","state":"closed","connected":true,"usable":true},
+                       {"endpoint":"s2:50051","state":"open","connected":true,"usable":false}]}
+```
+
+`connected` is `null` when the channel is not running.
+
+**Metrics** (all labelled `endpoint`, at most 16 series each, every series created at 0 at start):
+
+| Metric | Meaning |
+|---|---|
+| `yuzu_gw_upstream_circuit_transitions_total{endpoint,state}` | Transitions of one endpoint's breaker. Pre-seeded for every endpoint and state, so the first open is visible to `increase()`. |
+| `yuzu_gw_upstream_endpoint_failures_total{endpoint}` | Failures charged to the endpoint's breaker. |
+| `yuzu_gw_upstream_endpoint_state{endpoint}` | 0 closed, 1 open, 2 half open. |
+| `yuzu_gw_upstream_endpoint_connection_up{endpoint}` | 1 while a connection of the endpoint is up (a dead endpoint reads closed on the state gauge until calls fail against it). Sampled every `telemetry_gauge_interval_ms`. |
+| `yuzu_gw_upstream_usable_endpoints` | Endpoints usable now; 0 is what makes `/readyz` 503. |
+
+**Alerts.** `YuzuGatewayUpstreamCircuitOpened` is per endpoint (warning): it names the endpoint
+that cannot be reached, and with another endpoint usable it is a degraded pair, not an outage. Its
+labels are `instance` and `endpoint`, and it fires once per open endpoint: routes, silences and
+inhibit rules that match on its labels should match both.
+`YuzuGatewayNoUsableUpstream` (critical) fires when no endpoint is both closed and connected for 3
+minutes: `sum by (instance) ((yuzu_gw_upstream_endpoint_state == bool 0) * on (instance, endpoint)
+yuzu_gw_upstream_endpoint_connection_up) == 0`.
+
+*Usable, in `/readyz`, and in the alert, are two different things.* `/readyz` (and the
+`yuzu_gw_upstream_usable_endpoints` gauge) counts an endpoint as usable when its breaker is not open
+and, with several endpoints, a connection of it is up: a half-open endpoint counts, because it is
+about to be probed. The alert asks for a **closed** and connected endpoint, because a hung pair
+cycles open and half open (one RPC timeout) and would read usable for part of every cycle, resetting
+the alert's hold for ever, and because, with `upstream_idle_probe` off, a half-open endpoint that no call probes stays half
+open and would read usable for ever. So `/readyz` can answer ready while the alert fires, and the gauge is not the
+alert signal.
+
+With **one** endpoint `YuzuGatewayNoUsableUpstream` fires on the same outage as
+`YuzuGatewayUpstreamCircuitOpened`. To page once, add an Alertmanager inhibit rule:
+
+```yaml
+inhibit_rules:
+  - source_matchers: [alertname = "YuzuGatewayNoUsableUpstream"]
+    target_matchers: [alertname = "YuzuGatewayUpstreamCircuitOpened"]
+    equal: [instance]
+```
+
+**Reading a hung server.** A server that is up but not answering shows as
+`yuzu_gw_upstream_rpc_errors_total{code="timeout"}` (a client timeout; the gRPC status 4 is a server answer) rising while that endpoint's
+`yuzu_gw_upstream_endpoint_connection_up` is 1; after the threshold its
+`yuzu_gw_upstream_endpoint_state` is 1 and the other endpoint's stays 0. A server that is gone
+shows `connection_up` 0 and no calls charged to it until it is the only endpoint left to use.
+Pausing a replica (`docker pause`) is a hang; stopping it is a dead endpoint.
+
+A **dead** endpoint beside a healthy one is not a failure of any call: nothing is sent to an
+endpoint with no connection, so its breaker stays closed (state 0) and no rpc error names it. Only
+`yuzu_gw_upstream_endpoint_connection_up` 0 (and `connected: false` in the `/readyz` body) shows it,
+and no alert fires for it while another endpoint serves; alert on `connection_up == 0` for
+`for: 5m` yourself if you want to know (not shipped: a low-severity rule on every restart of a
+replica would be noise). A **half-open** endpoint is probed by a call that reports its result (an idempotent call that can fail over, or a notification) and, whenever no probe of that endpoint is out, by an empty `BatchHeartbeat` the gateway sends to that endpoint alone (the server ingests nothing: it renews no lease, reads no session directory and writes no presence, but the server counts it as one `BatchHeartbeat` call). One probe is out at a time; a probe that reaches no server (a local refusal) reports nothing, and the gateway probes again once its hold has passed; a failed probe reopens the endpoint with the longer timeout and the next half-open cycle probes again, so a recovered replica closes on a quiet fleet without waiting for traffic. The probe proves that the server answers and passes its peer check, not that its database is healthy: a replica that answers it but fails real calls closes, then opens again after the failure threshold (`YuzuGatewayUpstreamCircuitOpened` flags that as flapping). A probe that fails is counted under `yuzu_gw_upstream_rpc_errors_total{rpc_name="batch_heartbeat"}`, the label the heartbeat flush uses, so on a gateway with a hung replica that series gains about one error per half-open cycle (10 to 30 s) on top of the flush's own. The heartbeat flush never takes a probe, and avoids an endpoint that is not closed only while a closed endpoint with a connection exists. `upstream_idle_probe` set to `false` turns the idle probe off.
+
+**How it is checked.** The eunit module `yuzu_gw_upstream_endpoint_tests` runs two real listeners
+behind a real channel and the real upstream process: one hung endpoint, one dead endpoint, dead
+and hung together, a flood of concurrent timeouts, failover against no failover, single-flight
+probes, the heartbeat flush, and a one-endpoint run against a model of a single breaker. The
+`breaker` scenario of `scripts/ha/ha-gateway-two-replica-probe.sh` does the same on the `pair`
+rig with a paused replica. Its run history (five attempts of three runs, 0, 0, 0, 3 and 3 passed, the last two under
+changed pass conditions) is in `docs/ha-spikes/ws13-6-two-replica-probe.md`; the figures in this section come from the
+unit tests and from that one 20-agent single-host rig, not from a production fleet.
+
+**What the exposure is.** `/readyz` (`health_port`, 8081 by default) and `/metrics`
+(`prometheus_port`, 9568) are unauthenticated and bind **all interfaces**; nothing in the gateway
+restricts them. The `upstream_endpoints` field of the `/readyz` body and the `endpoint` metric label
+therefore name the upstream server addresses (`host:port` as configured) to anyone who can reach
+those ports; `/metrics` carries the label as well, so removing the field would not remove the
+exposure. If the server's address is not for the gateway's neighbours,
+restrict the two ports at the network (a firewall, a container network, or publishing them to the
+monitoring and load-balancer networks only), as for any gateway observability port. Keep 8081
+reachable by the load balancer's health check (the two-replica HAProxy configuration,
+`deploy/docker/ha-gateway-failover/haproxy-two-replica.cfg`, checks port 8081) and 9568 reachable by
+Prometheus: restricting both to loopback alone would break both.
+
+**Not covered, known.**
+
+- One endpoint that fronts several replicas (a layer-4 virtual IP, or a name with several
+  addresses) is one endpoint and has ONE breaker and no failover: per-endpoint behaviour needs each replica listed as
+  its own endpoint.
+- During a shared-database brownout both replicas time out, each endpoint's breaker counts its
+  own failures, and the idempotent calls are made twice until a breaker opens, so inventory load
+  can double for that time.
+- A call whose first attempt times out may still be executed by a server that is un-hung later
+  (`grpc-timeout` is relative, so a frozen server starts a fresh clock when it resumes); whether
+  the server stops such a call is not verified.
+- The stream-permit sizing (#6057) assumes one connection's limit; with a pair a stream-limit
+  refusal counts against nothing, but a lowered server limit or larger pools need re-sizing.
+- Endpoints that mix `http` and `https` (the gateway refuses them at boot), and a name that
+  resolves to several addresses behind one endpoint, are not exercised.
+- Quiet-fleet recovery: the idle probe is an empty `BatchHeartbeat`; a server that answers that and fails real calls closes the breaker and opens it again on the next failures.
+- A probe token is held for one RPC timeout plus a second. If the probe is still running when it
+  expires a second probe can go to the same endpoint; the release of a token is a compare-and-swap,
+  so a late result never frees a newer holder's token.
+- A pool of more than one connection per endpoint (`pool_size` above 1) with connections coming and
+  going: the waiting callers that avoid endpoints are tracked apart from the others and are not
+  exercised under churn.
+- After load moves to the healthy endpoint, its stream permits (#6057) are sized for one
+  connection's limit; a `too_many_streams` refusal counts against no breaker, so it is invisible to
+  the breaker but shows as `yuzu_gw_upstream_rpc_errors_total{code="too_many_streams"}`.
+- Hot code upgrade (`code_change`) builds the endpoint breakers from the channel's current
+  configuration: endpoint 1 keeps the breaker the process had, the others start closed. Hot code
+  upgrade is not supported.
+- That a `NotifyStreamStatus` is never retried on another endpoint rests on a source-text test and
+  on reading the code, not on an end-to-end test (a requeued notification is sent again by the
+  held-notification drain, which cannot be told apart from a retry by counting calls).
+- A pick that waited for a connection with nothing avoided names the endpoint from the slot that
+  holds the connection; if the connection was lost in that instant the call is attributed to
+  endpoint 1. This is documented in the code only, with no test.
+- A result that names no endpoint, and an exception out of the client, are charged to endpoint 1
+  and to every endpoint the call was allowed to use respectively; a pick that waited for a
+  connection with nothing avoided can name endpoint 1 for a connection that was lost in that
+  instant (one call, one failure).
 
 ### TLS posture (M1)
 
@@ -3810,7 +4013,7 @@ do not.
 | gateway | INFO | `Flushed N heartbeats in M chunk(s)` | A flush needed more than one chunk (about 3 MiB each), which is expected after a long server outage. It is logged at INFO only when M is greater than 1; a flush of one chunk is logged at DEBUG. The line carries counts only: no log line or metric shows the size of a chunk. |
 | server | INFO | `[gateway] ProxyRegister succeeded: agent=..., session=<the pre-restart session id>` | The server accepted the replay and relearned the session under the id the agent already holds. |
 | server | DEBUG | `[gateway] ProxyRegister: adopted presented session ... (store-confirmed=true)` | The presented session was adopted; `store-confirmed=true` when the routing directory confirmed it. |
-| gateway | WARN | `Circuit breaker: OPEN (will probe in <ms>ms)` | The upstream circuit breaker opened. A verdict that arrives while it is open is dropped and counted in `yuzu_gw_heartbeat_verdict_dropped_total{reason="circuit_open"}`; the matching line `heartbeat verdict named N session(s) while the circuit is open; dropped` is DEBUG, so at the default log level you see the counter and this warning, not that line. While the breaker is open, the whole `/readyz` answer is 503 `not_ready` (`circuit_breaker` is false in its checks), and the shipped guidance is that a load balancer probes `:8081/readyz`, so an open breaker can take this node out of rotation (INFERRED from `yuzu_gw_health.erl`; not run). Wait: do not restart the gateway, unless the repeating-failure signature in the next two rows applies. The replay runs after the breaker goes half open (INFO `Circuit breaker: open -> half_open (allowing probe RPC)`; `/readyz` reads ready again from that point), and the probe closing it logs INFO `Circuit breaker: half_open -> closed (probe succeeded)`. |
+| gateway | WARN | `Circuit breaker: OPEN (will probe in <ms>ms)` | The upstream circuit breaker opened (with several upstream endpoints this is ONE endpoint's breaker: the `Circuit breaker:` lines then end with ` [endpoint host:port]`, with one endpoint they are unchanged, and the gateway keeps serving on the others, see [Per-endpoint circuit breakers](#per-endpoint-circuit-breakers)). A verdict that arrives while it is open is dropped and counted in `yuzu_gw_heartbeat_verdict_dropped_total{reason="circuit_open"}`; the matching line `heartbeat verdict named N session(s) while the circuit is open; dropped` is DEBUG, so at the default log level you see the counter and this warning, not that line. While the breaker is open, the whole `/readyz` answer is 503 `not_ready` (`circuit_breaker` is false in its checks), and the shipped guidance is that a load balancer probes `:8081/readyz`, so an open breaker can take this node out of rotation (INFERRED from `yuzu_gw_health.erl`; not run). Wait: do not restart the gateway, unless the repeating-failure signature in the next two rows applies. The replay runs after the breaker goes half open (INFO `Circuit breaker: open -> half_open (allowing probe RPC)`; `/readyz` reads ready again from that point), and the probe closing it logs INFO `Circuit breaker: half_open -> closed (probe succeeded)`. |
 | gateway | WARN | `Circuit breaker: half_open -> open (probe failed, increasing backoff)` | The probe failed, so the breaker is open again for a longer time (the backoff doubles up to the cap). The probe is either a call-path RPC or, when notifications are held, the head held notification (see "Stream Status Notification"); a notification probe that fails as a breaker failure also logs a `Failed to notify stream status for <agent>` WARN (see that row), and a probe worker that is killed without a result logs a different WARN instead (described in the same row). Read the reason in that line and the `code` label of `yuzu_gw_upstream_rpc_errors_total{rpc_name="notify_stream"}` first (a probe killed at its deadline has neither: it logs the `did not answer within` line (later in this table) instead, and does not move that counter). A transport reason (`timeout`, `econnrefused`, a TLS handshake error) means the server is down, frozen or unreachable from the gateway: escalate to the server and check that it is healthy and reachable. Restarting the gateway does not help and reconnects every agent it holds. The SAME agent id in that line at every cycle is expected in this case too, because a failed probe goes back to the head of the queue (OBSERVED on a rig: the same head was probed again at every half open period while the server stayed down), so a repeating id alone does not identify the cause. A probe whose outcome is neutral (a local encode failure, or a server status that means the request itself was wrong) does not produce this line: see the next row and the `Failed to notify` row. |
 | gateway | WARN | `Evicted held stream status notification for <agent>: it cannot be encoded (<Class>:<Why>); the circuit breaker is not affected` | A held notification that cannot be encoded inside the gateway is not a probe failure, because the request never left it: a local encode exception does not move the breaker at all (see "Known limits"), so it does not produce the `half_open -> open` line. The signature is `Upstream RPC NotifyStreamStatus raised <Class>:<Why>` (for example `error:badarg`) with `yuzu_gw_upstream_rpc_errors_total{rpc_name="notify_stream",code="encode"}` rising, followed, when it was the probe, by this eviction line. The breaker state does not change, the entry is evicted from the store, and the next held notification is probed at once. Nothing blocks behind it and `ProxyRegister` and `ProxyInventory` are not refused because of it (INFERRED from the code and unit tests, not run on a rig). |
 | gateway | WARN | Reading an eviction or a `raised` line | What an eviction means for the agent: an evicted `CONNECTED` leaves the agent acknowledged by the server but not dispatchable until it reconnects, and an evicted `DISCONNECTED` leaves it looking online in the server's registry until its route lease expires. Every field of a notification is bounded, sanitised or minted by the gateway or the server before it is held, so a repeating eviction points at the gateway or its encoder, not at that agent. The agent id appears only in the eviction line: the `raised` and `Register refused` lines carry none, so for those discriminate by the `code` label of `yuzu_gw_upstream_rpc_errors_total`, by the `<Class>:<Why>` reason in the line, and by the ` (N similar line(s) suppressed since the last)` suffix, and treat `code="encode"` as a local encoder fault (see "Known limits"). A gateway restart is not the remedy, because it removes only the held entries and reconnects every agent the node holds. An `Upstream RPC ... raised` line with no eviction line comes from a call-path RPC or from an ordinary notification worker. For a call-path RPC (and for a probe) an exception raised by the request encoder does not move the breaker, whereas any other exception out of the call, every transport error and timeout, and every server status outside the request-fault set (3, 5, 6, 9, 11) is a breaker failure. An ordinary notification worker feeds the breaker by the same rule, but only while the breaker is closed and still in the generation the worker started in. Whatever the breaker state, an encoder exception or a request-fault status retires its entry as lost (`yuzu_gw_upstream_notify_lost_total{reason="rejected"}`), and any other failure puts the entry back at the head of the store to be retried (`yuzu_gw_upstream_notify_requeued_total`); either way it logs `Failed to notify stream status` (next row) (INFERRED from the code and unit tests, not run on a rig). |
@@ -3860,7 +4063,7 @@ do not.
 | gateway | WARN | `gateway grpc handler <Method> failed: class=<class> at <frame>` | A service handler raised, and the call was answered `INTERNAL` (13). The line names only the method, the exception class and the top stack frame, never a request, headers or the exception term. At most one line is written per second per node (`{yuzu_gw, grpc_runner_warn_interval_ms}`, default 1000, `0` logs every failure, an invalid value reads as 1000 silently and one above 3600000 as 3600000); a line that follows suppressed ones ends `(N similar failures not logged since the last line)`. The number of failed calls is not in the log: it is in the status the calls were answered with. |
 | gateway | WARN | `gateway grpc: a <tag> message arrived for stream <id>, which had already ended; dropped` (or `gateway grpc: a process whose stream had already ended exited (<tag>)`) | A message for a stream that had already ended reached its connection: a handler's response frame or status, or the stream's deadline timer, that lost a race with the client resetting the stream. Expected now and then; harmless (the message is dropped). Cowboy used to write one such warning per stream, with the whole message (a response body); the gateway now writes at most one of each kind per second for the whole node (not per connection: a registration storm against a slow server ends one timed-out `Register` per agent connection, each with a late status, and wrote about 15,000 such lines at 25,000 agents when the limit was per connection), with the message's tag only, and a line that follows suppressed ones ends `(N similar line(s) not logged since the last)`, which counts every connection's. A steady stream of them on the management listener means the server is resetting many calls: check for a server restart or a mass cancel, and see the `max_cancel_stream_rate` note under "gRPC listeners"; on the agent listener during a reconnect storm it means agents are giving up on `Register` (see `yuzu_gw_upstream_permit_wait_seconds`). |
 | gateway | INFO | `Upstream channel <name> connection <n> down (<word>); retrying in <ms> ms` | One of the channel's connections to the server went down or could not be opened; the channel reopens it after the delay (100 ms doubling to 5 s, with up to 20% jitter). `<word>` is a socket error such as `econnrefused` or `closed`, a TLS alert name, or `bad_tls_options`. A call made while no connection is up and none is connecting fails at once with the last such word (see [The upstream client](#the-upstream-client)); the circuit breaker counts it. One line per failed attempt, so a server that is down for a minute writes a line per connection every 5 to 6 s once the delay has reached its cap. Expected while the server restarts; a persistent TLS alert word means the certificate, the CA or the hostname is wrong (see the runbooks in [Gateway upstream peer authorization](server-admin.md#gateway-upstream-peer-authorization)). Read from the code, not run. |
-| gateway | CRITICAL | `Refusing to start: the upstream channel configuration {yuzu_gw, upstream_client} is unusable (<Why>)` | `<Why>` names the shape of the first defect (`bad_client_config`, `bad_channel`, `bad_endpoint`, `bad_host`, `bad_socket_options`), never a value. Fix that entry; the pre-flight in [Upgrading](upgrading.md#the-upstream-channel-moves-to-upstream_client--breaking) finds it offline. |
+| gateway | CRITICAL | `Refusing to start: the upstream channel configuration {yuzu_gw, upstream_client} is unusable (<Why>)` | `<Why>` names the shape of the first defect (`bad_client_config`, `bad_channel`, `bad_endpoint`, `bad_host`, `bad_socket_options`, or `{too_many_endpoints, Name, Count, 16}`: a channel with more than 16 endpoints), never a value. Fix that entry; the pre-flight in [Upgrading](upgrading.md#the-upstream-channel-moves-to-upstream_client--breaking) finds it offline. |
 | gateway | CRITICAL | `Refusing to start: the upstream channel uses TLS (https) WITHOUT {verify,verify_peer} and a {cacertfile,...} of its own` | At least one `https` endpoint has no `verify_peer`, or no `cacertfile` / `cacerts` of its own (a missing CA means the operating system's CA store would be trusted). Add both to every `https` endpoint; `YUZU_GW_ALLOW_UNVERIFIED_UPSTREAM=1` is dev/CI only and makes the gateway log a warning at every boot. |
 | gateway | CRITICAL | `Refusing to start: the upstream channel <name> lists both plaintext (http) and TLS (https) endpoints` | One channel mixes schemes, so some calls would travel unencrypted. Give the channel one scheme (two channels cannot help: only `default_channel` is called). No override. |
 | gateway | crash report | `yuzu_gw_sup` fails to start with a child specification error | Two channels share a name, or a channel is named after a registered process (`yuzu_gw_registry`, say). Loud and fail-closed, but the text does not name the duplicate. Give every channel a unique name (seen in a probe; the boot guard does not check it). |
@@ -4604,7 +4807,7 @@ plus the call.
 | Symptom | What you see | Cause | Action |
 |---|---|---|---|
 | Agents slow to come back after a server restart on a large fleet | The server log shows more than one `[gateway] ProxyRegister succeeded` line per agent; agents give up on a `Register` after 30 s; `yuzu_gw_upstream_rpc_duration_ms` for the `register` rpc name has a high mean | Before the `upstream_tcp_nodelay` change, the 43 ms per-`Register` Nagle delay (OBSERVED on a rig, see above); otherwise a slow server: the register pool (48) drains at 48 divided by the server's answer time | Confirm `upstream_tcp_nodelay` is not `false` in the `yuzu_gw` section of `sys.config` (and that no endpoint has a hand-set `{nodelay, false}`); check the server's `ProxyRegister` latency and `yuzu_gw_upstream_permits_waiting{class="register"}`. A slow server shows as `yuzu_gw_upstream_slow` 1 and a duty cycle near 1; see "Slow server" below |
-| Registrations are being refused or abandoned while the gateway is busy | `yuzu_gw_upstream_permit_refused_total{class="register"}` rises (`queue_full` or `deadline`), with `yuzu_gw_upstream_calls_dropped_total{rpc_name="register"}` for the deadline case; agents log `UNAVAILABLE` and retry | Every register permit is held and the wait queue is full, or a request's deadline passed while it waited; nothing is sent for it, so no server session is created for a request nobody waits for | Look at the cause (a slow server `ProxyRegister`, a restart herd; see the table above). The refused agents retry; a sustained `queue_full` with a healthy server points at raising `upstream_register_concurrency` together with the server's stream limit (see "Upstream call permits"; keep the channel's `pool_size` at 1, see "Keep one upstream connection") |
+| Registrations are being refused or abandoned while the gateway is busy | `yuzu_gw_upstream_permit_refused_total{class="register"}` rises (`queue_full` or `deadline`), with `yuzu_gw_upstream_calls_dropped_total{rpc_name="register"}` for the deadline case; agents log `UNAVAILABLE` and retry | Every register permit is held and the wait queue is full, or a request's deadline passed while it waited; nothing is sent for it, so no server session is created for a request nobody waits for | Look at the cause (a slow server `ProxyRegister`, a restart herd; see the table above). The refused agents retry; a sustained `queue_full` with a healthy server points at raising `upstream_register_concurrency` together with the server's stream limit (see "Upstream call permits"; keep the channel's `pool_size` at 1, see "Several connections per channel") |
 
 **Slow server.** A gateway reaches the server through lanes of bounded capacity, and
 "slow" is defined from how often those lanes are full, not from a latency figure.
@@ -4645,8 +4848,8 @@ What it does not tell apart, and does not do:
   service rate is below the rate work arrives, which is the thing measured. The latency histogram in
   the table says which it was.
 - It is one figure for the gateway, not one per upstream endpoint. With several servers behind a
-  channel it does not say which server is slow; per-endpoint state is not exported yet (#5648,
-  #5655).
+  channel it does not say which server is slow; per-endpoint breaker state is exported, see
+  [Per-endpoint circuit breakers](#per-endpoint-circuit-breakers).
 - It does not change what the gateway does. The breaker still counts only failed calls, so a
   server that answers every call in 3 to 5 s never opens it; this is how that case is seen. What
   the gateway should do about it is open (#5681).
@@ -4666,30 +4869,64 @@ What it does not tell apart, and does not do:
   samples; not run against a live server.
 
 **Several core replicas.** The verdict and replay reconcile is correct and
-bounded on one core replica. On several replicas it converges in one round only
-if a gateway's `BatchHeartbeat`, replay `ProxyRegister` and re-announced
-`NotifyStreamStatus` reach the same replica during the reconcile. The shipped
-gateway sends all of these calls through one channel and one endpoint, through a
-layer-4 VIP, and with the default `pool_size` of 1 that is one HTTP/2 connection, as it was
-with grpcbox: unchanged. **Warning:** a channel opens `pool_size` connections per endpoint
-and sends each call on the next live connection, round-robin, so with `pool_size` above 1
-each connection can land on a different replica and two consecutive calls of the
-reconcile can reach different replicas (read from `yuzu_grpc_client_channel`, not run on
-several replicas); keep `pool_size` at 1 where this matters. A multi-endpoint node list (the channel
-round-robins per call) or a layer-7 per-RPC balancer breaks it too. Convergence is
-then probabilistic, not bounded, and the per-session guard bounds the replay
-rate but not the number of rounds. No multi-replica run exists; this is
-inferred from the code. The durable cross-replica session lookup (WS-5,
-#4246 item 3, ADR-2002 section 7f) is the fix for the session-resolution part:
-`BatchHeartbeat`, `ProxyInventory` and `NotifyStreamStatus` now resolve a session
-against the durable directory on any replica. It does not lift the safe-to-scale
-gate: the gate still forbids a second replica, so run exactly one server
-replica (see [ADR-2002](../adr/2002-high-availability-architecture.md),
-section 7c, update 2026-10-04, and section 7f). Deferred:
-the surfaces that read only the local registry (`/api/agents`, the dashboard
+bounded on one core replica. A second server replica is not supported, and the
+safe-to-scale gate is not lifted (see
+[ADR-2002](../adr/2002-high-availability-architecture.md), section 7,
+"Decided 2026-11-04", and section 7g).
+
+What the server now does on any replica (ADR-2002 section 7g, Update 2026-12-02,
+awaiting the project lead's ratification): a `ProxyRegister` replay of a session the
+replica already holds as live is a no-op that keeps placement, and a
+`BatchHeartbeat` lists a session that the replica holds but cannot deliver to, so the
+gateway replays it. The gateway's verdict trigger for a full replay is the response's
+`directory_unknown_session_count` (the route directory does not know the session), not
+the number of ids listed; a count above zero is necessary but not sufficient (the
+listing must be truncated or the count must reach half the batch and a floor, and a
+cooldown applies), and the gateway has two other triggers, loss of its held
+notifications and a manual one. The count is used because a replica that merely lacks a local entry lists a
+session the directory knows (#9214).
+
+What is still open with several upstream servers (a channel with several endpoints, or
+`pool_size` above 1 behind a layer-4 VIP, which the gateway warns about at boot):
+
+- The channel picks a connection per call, so the replay, the re-announced
+  `NotifyStreamStatus` and the verdict can each reach a different replica.
+  Convergence is therefore probabilistic, not bounded, and the per-session guard
+  bounds the replay rate but not the number of rounds. The server's counters
+  `yuzu_server_gateway_route_desync_total{op="renew_leases",outcome="unknown_session"}`
+  and `{op="batch_heartbeat",outcome="replay_no_delivery_path"}` are the two signals
+  that read zero once the reconcile has settled on a replica. Read them together:
+  `replay_no_delivery_path` can rise while `unknown_session` stays at zero, and
+  `unknown_session` also rises for benign reasons (for example after a database outage
+  longer than the lease plus grace, until agents re-announce; see
+  [the metrics reference](metrics.md)). No alert rule is written for a slow or non-converging
+  recovery (the alert on a large drop in connected agents is a different signal), so during a lab run watch `yuzu_agents_connected` and
+  `yuzu_gw_registration_replay_total` by hand.
+- Measured once, in a lab: on one two-replica rig with 20 agents on one host, over 9
+  runs the last rise of `replay_no_delivery_path` came 228 to 859 s after the fleet
+  re-registered (859 s came from a run capped at 900 s, so it is a lower bound; nothing
+  rose after 538 s in the three runs watched for 1800 s), and a 5-run pass at a settle
+  time of 1200 s and a window of 600 s passed 5 of 5 (`converge` and `settletime` in
+  `scripts/ha/ha-gateway-two-replica-probe.sh`). Those figures are that script's lab
+  default for 20 agents on one host. They are not a service level, not a convergence
+  bound for a production fleet, and not yet ratified by the project lead; settle time
+  plausibly grows with fleet size.
+- The no-op skips the device-token revoke sweep, the root-group add, the agent-online
+  publish and the client-leaf signer, because the identity did not change (#9199, #5685).
+- The gateway keeps one circuit breaker per upstream endpoint (#5648; see "Per-endpoint circuit
+  breakers"). With several upstream **endpoints**, failures on one server open only its own breaker
+  and the gateway keeps using the others. A layer-4 VIP in front of several replicas is ONE endpoint
+  with ONE breaker, so failures on any server behind it count against it and can open it for all;
+  `/readyz` then reports not ready even while a healthy server is reachable, and a load balancer
+  probing it can drain the gateway. A second server replica is still not supported.
+
+The durable cross-replica session lookup (WS-5, #4246 item 3, ADR-2002 section 7f)
+resolves a session for `BatchHeartbeat`, `ProxyInventory` and `NotifyStreamStatus`
+against the durable directory on any replica. Run exactly one server replica.
+Deferred: the surfaces that read only the local registry (`/api/agents`, the dashboard
 device list, `yuzu_agents_connected`, the guardian heartbeat reconcile) on a
-replica that has not been hydrated by the replay, and the failover and restart
-validation scenarios (WS-9). The unique index on the directory's `session_id`
+replica that has not been hydrated by the replay, and the remaining failover and
+restart validation scenarios (WS-9). The unique index on the directory's `session_id`
 column (#5683) has shipped (see "Forged or colliding session ids" below).
 
 **Degraded directory reads.** The posture differs per RPC on purpose.

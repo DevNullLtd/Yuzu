@@ -292,3 +292,31 @@ this order: `docker ps -aq --filter name=spike-2r-cap- | xargs -r docker rm -f` 
 wildcard in `rm`), kill the sampler (`kill $(cat <run
 dir>/sampler.pid)`) and any surviving child, then `restore`. Such a run has no `COMPLETE` marker: do not export
 it. The overlay is a lab measurement rig and not a deployment pattern.
+
+## Per-endpoint breaker run (#5648, 2026-12-10)
+
+`ha-gateway-two-replica-probe.sh breaker` on the `pair` rig (20 agents, three gateways, one host), gateway image built from
+the #10090 branch, server and agent images from the earlier `s4-9214` build (this branch changes no C++). One replica
+(`server-2`) is hung with `docker pause`, the fleet is restarted three times during a 90 s hang, then the replica is
+unpaused. Lab run, one host: it advances #5648 and lifts no gate.
+
+| Attempt | Image | Runs | Passed | Why not |
+|---|---|---|---|---|
+| 1 | `43bf5d67b8` | 3 | 0 | the script looked only for the state gauge reading open (sampled every 10 s) and missed it |
+| 2 | `43bf5d67b8`, script fixed to read the open-transitions counter | 3 | 0 | run 1: the recovered endpoint stayed half open 180 s after the unpause, because nothing probed it (see below); runs 2 and 3: no registration reached the hung replica, so nothing was exercised |
+| 3 | idle probe added (gateway image from the working tree of `43bf5d67b8` plus the then-uncommitted fix, tag `s5648b-43bf5d67b8-wip`), registration waves added | 3 | 0 | the breaker checks passed in all three; the run failed only because `unknown_session` and `replay_no_delivery_path` were still required flat inside the 180 s recovery window, and they rise and drain over minutes |
+| 4 | same image as attempt 3 (built before commit `da7b73aa7b`; that commit holds the same code plus later fixes), desync counters reported, not gated | 3 | **3** | the pass is under changed conditions: the open check reads the counter, registration waves were added, and the two desync counters were demoted from gated to reported. Under the original conditions no attempt passed |
+| 5 | gateway image built from the working tree at `da7b73aa7b` plus the first governance round's fixes (idle-probe pacing and re-drive tick, replay wait; then uncommitted, commit `551801fa6e`), tag `s5648c-da7b73aa7b-wip2`; same conditions as attempt 4 | 3 | **3** | hung endpoint opened 5 or 6 times per gateway per run, healthy endpoint 0, non-heartbeat errors +18, +22, +21 |
+
+Finding of attempt 2: with one endpoint closed, the aggregate breaker is closed, so the half-open probe path never ran for a
+half-open endpoint beside it, and every other caller avoids that endpoint: on a quiet fleet a recovered replica stayed half
+open and unused. Fixed by an idle probe (an empty `BatchHeartbeat` to that endpoint alone, one at a time).
+
+Attempt 4, each run: the hung endpoint's breaker opened 5 or 6 times on every gateway, the healthy endpoint's open
+transitions stayed 0 on every gateway, `/readyz` stayed ready, non-heartbeat upstream RPC errors rose (+18 to +23), and every
+endpoint closed again with all 20 agents registered within the 180 s recovery window. `replay_no_delivery_path` rose by 5 to 7
+on replica 1 and `unknown_session` by 0 to 3, and are reported, not gated: they drain over minutes (the settle time), and their
+criterion is `converge`. Not measured: a fleet larger than 20, more than one hang length, late execution of calls on the
+paused replica after the unpause.
+
+The changes of the next review round (commit `70140188dc` and later: the last gasp avoiding what the heartbeat flush avoids, a probe that reached no server reporting nothing, the tick hold, the running-only probe) were NOT rig-run; attempt 5 is the last rig run.

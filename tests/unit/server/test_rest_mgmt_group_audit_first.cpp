@@ -20,6 +20,7 @@
 
 #include "collection_settings_orphan_owner.hpp"
 #include "management_group_store.hpp"
+#include "mgmt_group_body_shape.hpp" // the fixed body-shape refusal text
 #include "mgmt_group_cascade_rows.hpp"
 #include "mgmt_group_error.hpp"
 #include "rest_api_v1.hpp"
@@ -517,6 +518,32 @@ TEST_CASE("POST /management-groups: a lost outcome row keeps the 201 and marks t
     // The attempted row stands alone: "started, outcome unknown".
     REQUIRE(h.audits.size() == 1);
     CHECK(h.audits[0].result == "attempted");
+}
+
+TEST_CASE("GET /management-groups: a store fault answers a retryable 503, never an empty 200",
+          "[pg][rest][mgmt_group][degrade]") {
+    AuditFirstHarness h;
+    {
+        ManagementGroup g;
+        g.name = "rest-list-degrade";
+        g.membership_type = "static";
+        REQUIRE(h.mgmt_bundle->create_group(g).has_value());
+        auto ok = h.sink.Get("/api/v1/management-groups");
+        REQUIRE(ok);
+        CHECK(ok->status == 200);
+        CHECK(nlohmann::json::parse(ok->body)["pagination"]["total"].get<int>() == 1);
+    }
+    drop_mgmt_table(h, "management_group_store.management_groups");
+
+    auto res = h.sink.Get("/api/v1/management-groups");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    auto body = nlohmann::json::parse(res->body);
+    CHECK(body["error"]["retry_after_ms"].is_number());
+    CHECK(res->body.find("management group store unavailable") != std::string::npos);
+    CHECK(res->body.find("\"total\"") == std::string::npos);
+    // No libpq text.
+    CHECK(res->body.find("does not exist") == std::string::npos);
 }
 
 TEST_CASE("POST /management-groups: a store fault on create answers 503 with a fixed message and "
@@ -1412,6 +1439,24 @@ TEST_CASE("the store's duplicate-name answer is exactly kMgmtGroupNameConflict",
     CHECK(create_failure_token(again.error()) == "name_conflict");
 }
 
+TEST_CASE("the store's changed-since-read answer is exactly kMgmtGroupModifiedSinceRead",
+          "[pg][mgmt_group][mgmt-audit-first][mgmt_group_error][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "pin-conflict");
+    const ManagementGroup read = stored_group(h, gid);
+    ManagementGroup first = read;
+    first.description = "first";
+    REQUIRE(h.mgmt_bundle->update_group(first).has_value());
+    ManagementGroup second = read;
+    second.description = "second";
+    auto r = h.mgmt_bundle->update_group(second, &read);
+    REQUIRE_FALSE(r.has_value());
+    // A rewording in management_group_store.cpp would turn the 409 into a 400 on REST and drop the
+    // `conflict` audit token: this pins the constant to the store's literal.
+    CHECK(r.error() == kMgmtGroupModifiedSinceRead);
+    CHECK(create_failure_token(r.error()) == "conflict");
+}
+
 TEST_CASE("validate_new_group: a parent read that FAILED is a store fault, not parent group not "
           "found; a confirmed-absent parent still is",
           "[pg][rest][mgmt_group][mgmt-audit-first]") {
@@ -2282,6 +2327,31 @@ TEST_CASE("PUT /management-groups/{id}: a lost outcome row keeps the update and 
     CHECK(rows[0].result == "attempted");
 }
 
+TEST_CASE("PUT /management-groups/{id}: a body naming no writable field, or an unknown one, is a "
+          "400 with no audit row and no change",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "update-no-field");
+    for (const char* body : {R"({})", R"({"membership":"dynamic"})", R"({"id":"x"})",
+                             R"({"name":"renamed","nmae":"typo"})"}) {
+        INFO("body: " << body);
+        auto res = h.update_group(gid, body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("the body must name at least one of name") != std::string::npos);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    }
+    CHECK(stored_group(h, gid).name == "update-no-field");
+    CHECK(h.rows_of(kUpdate).empty());
+    CHECK(h.audits.empty());
+
+    // The read-only members a GET returns are accepted and ignored beside a real change.
+    auto ok = h.update_group(gid, R"({"description":"d2","id":"ignored","created_by":"u","created_at":1,"updated_at":2,"members":[]})");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK(stored_group(h, gid).description == "d2");
+}
+
 TEST_CASE("PUT /management-groups/{id}: refusals that need no write leave no audit row and "
           "change nothing",
           "[pg][rest][mgmt_group][mgmt-audit-first]") {
@@ -2486,6 +2556,34 @@ TEST_CASE("PUT /management-groups/{id}: a group removed between the read and the
     CHECK(rows[0].result == "attempted");
     CHECK(rows[1].result == "failure");
     CHECK(rows[1].detail == "group_not_found description=changed name=update-raced");
+    CHECK(h.audit_count(kUpdate, "success") == 0);
+}
+
+TEST_CASE("PUT /management-groups/{id}: a group changed by another writer between the read and the "
+          "update is a 409 with a conflict failure row, and the other change survives",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "update-conflict");
+    h.after_attempted_hook = [&h, gid] {
+        ManagementGroup other = stored_group(h, gid);
+        other.description = "written by the other request";
+        CHECK(h.mgmt_bundle->update_group(other).has_value());
+    };
+
+    auto res = h.update_group(gid, R"({"scope_expression":"ostype == \"linux\""})");
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(res->body.find(std::string(kMgmtGroupModifiedSinceRead)) != std::string::npos);
+    const auto stored = stored_group(h, gid);
+    CHECK(stored.description == "written by the other request"); // not reverted
+    CHECK(stored.scope_expression.empty());                      // this request wrote nothing
+
+    const auto rows = h.rows_of(kUpdate);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].target_id == gid);
+    CHECK(rows[1].detail.starts_with("conflict "));
     CHECK(h.audit_count(kUpdate, "success") == 0);
 }
 
@@ -3054,6 +3152,321 @@ TEST_CASE("PUT /management-groups/{id}: a lost failure row still answers the ref
     CHECK(res2->status == 401);
     CHECK(h2.auth_calls == 1);
     CHECK(h2.rows_of(kUpdate).empty());
+}
+
+// ── wrong-typed body on group create and add-member (SG-5, commit 3) ─────────────────────────────
+//
+// Before this change a non-object body or a wrong-typed string field threw out of the handler
+// (`nlohmann::json::value` throws on a type mismatch) after the permission gate. The routes now
+// answer 400 before any accessor, with no audit row and nothing written. TestRouteSink calls the
+// handler directly and does NOT catch an exception, so a red run shows as an uncaught exception
+// here, not as an HTTP status: the 400 and the zero-row assertions are what pin the fix.
+
+TEST_CASE("POST /management-groups: a wrong-typed body is a 400, no audit row, nothing created",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+
+    const std::vector<std::string> bodies = {
+        R"([])",                                            // an array is not an object
+        R"("name")",                                        // nor is a string
+        R"(5)",                                             // nor a number
+        R"(null)",                                          // nor null
+        R"({"name":5})",                                    // numeric name
+        R"({"name":null})",                                 // null name
+        R"({"name":"wt","description":7})",                 // numeric description
+        R"({"name":"wt","parent_id":null})",                // null parent_id
+        R"({"name":"wt","membership_type":true})",          // boolean membership_type
+        R"({"name":"wt","scope_expression":["x"]})",        // array scope_expression
+        R"({"name":"wt","scope_expression":{"a":1}})",      // object scope_expression
+    };
+    for (const auto& body : bodies) {
+        INFO("body: " << body);
+        auto res = h.create(body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("the body must be a JSON object whose name, description, parent_id, "
+                             "membership_type and scope_expression are strings") !=
+              std::string::npos);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    }
+    CHECK_FALSE(h.group_exists("wt"));
+    CHECK(h.audits.empty()); // no row of any verb or result
+}
+
+TEST_CASE("POST /management-groups: a caller without ManagementGroup:Write sees 403 for a "
+          "wrong-typed body (the gate runs first)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    h.perm_override = [](const std::string& type, const std::string& op) {
+        return !(type == "ManagementGroup" && op == "Write");
+    };
+    for (const char* body : {R"([])", R"({"name":5})", R"(null)"}) {
+        INFO("body: " << body);
+        auto res = h.create(body);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+    CHECK(h.audits.empty());
+}
+
+TEST_CASE("POST /management-groups: a well-formed body still creates (the shape check does not "
+          "refuse a good one)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    auto res = h.create(R"({"name":"shape-ok","description":"d","membership_type":"static"})");
+    REQUIRE(res);
+    CHECK(res->status == 201);
+    CHECK(h.group_exists("shape-ok"));
+}
+
+TEST_CASE("POST /management-groups/{id}/members: a wrong-typed agent_id is a 400, no audit row, "
+          "nothing added",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "add-wrong-type");
+
+    for (const char* body : {R"({"agent_id":5})", R"({"agent_id":null})", R"({"agent_id":true})",
+                             R"({"agent_id":["a"]})", R"({"agent_id":{"a":1}})"}) {
+        INFO("body: " << body);
+        auto res = h.add_member(gid, body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("the body must be a JSON object whose agent_id is a string") !=
+              std::string::npos);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    }
+    // A non-object body keeps its existing text and status.
+    for (const char* body : {R"([])", R"("a")", R"(null)"}) {
+        INFO("body: " << body);
+        auto res = h.add_member(gid, body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("invalid JSON: body must be a JSON object") != std::string::npos);
+    }
+    CHECK(h.member_count(gid) == 0);
+    CHECK(h.rows_of(kAdd).empty());
+    CHECK(h.audits.empty());
+}
+
+TEST_CASE("POST /management-groups/{id}/members: a caller without ManagementGroup:Write sees 403 "
+          "for a wrong-typed agent_id (the gate runs first)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "add-wrong-type-403");
+    h.perm_override = [](const std::string& type, const std::string& op) {
+        return !(type == "ManagementGroup" && op == "Write");
+    };
+    auto res = h.add_member(gid, R"({"agent_id":5})");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(h.audits.empty());
+}
+
+// ── membership_type closed set and description / scope_expression bounds (SG-5, commit 6) ────────
+
+TEST_CASE("POST /management-groups: membership_type is held to static or dynamic, description to "
+          "1024 bytes and scope_expression to 4096, with no audit row",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+
+    const auto create_with = [&](const nlohmann::json& extra) {
+        nlohmann::json body = {{"name", "bounds"}};
+        body.update(extra);
+        return h.create(body.dump());
+    };
+
+    SECTION("membership_type outside the set (and the empty string) is a 400") {
+        for (const char* bad : {"manual", "Static", "DYNAMIC", "", " static"}) {
+            INFO("membership_type=" << bad);
+            auto res = create_with({{"membership_type", bad}});
+            REQUIRE(res);
+            CHECK(res->status == 400);
+            CHECK(res->body.find("membership_type must be 'static' or 'dynamic'") !=
+                  std::string::npos);
+        }
+    }
+    SECTION("an absent membership_type still creates a static group; static and dynamic are accepted") {
+        auto absent = h.create(R"({"name":"absent-mt"})");
+        REQUIRE(absent);
+        CHECK(absent->status == 201);
+        auto st = h.create(R"({"name":"static-mt","membership_type":"static"})");
+        REQUIRE(st);
+        CHECK(st->status == 201);
+        auto dyn = h.create(R"({"name":"dynamic-mt","membership_type":"dynamic"})");
+        REQUIRE(dyn);
+        CHECK(dyn->status == 201);
+        h.audits.clear();
+    }
+    SECTION("description at 1024 bytes is accepted, at 1025 is a 400; multibyte counts bytes") {
+        auto ok = create_with({{"name", "d1024"}, {"description", std::string(1024, 'd')}});
+        REQUIRE(ok);
+        CHECK(ok->status == 201);
+        h.audits.clear();
+        auto bad = create_with({{"name", "d1025"}, {"description", std::string(1025, 'd')}});
+        REQUIRE(bad);
+        CHECK(bad->status == 400);
+        CHECK(bad->body.find("description must be at most 1024 bytes") != std::string::npos);
+        // 513 two-byte characters = 1026 bytes: over the bound although only 513 characters.
+        std::string two_byte;
+        for (int i = 0; i < 513; ++i)
+            two_byte += "\xC3\xA9"; // U+00E9
+        auto mb = create_with({{"name", "dmb"}, {"description", two_byte}});
+        REQUIRE(mb);
+        CHECK(mb->status == 400);
+        CHECK_FALSE(h.group_exists("d1025"));
+        CHECK_FALSE(h.group_exists("dmb"));
+    }
+    SECTION("scope_expression at 4096 bytes is accepted, at 4097 is a 400") {
+        auto bad = create_with({{"name", "s4097"}, {"scope_expression", std::string(4097, 's')}});
+        REQUIRE(bad);
+        CHECK(bad->status == 400);
+        CHECK(bad->body.find("scope_expression must be at most 4096 bytes") != std::string::npos);
+        CHECK_FALSE(h.group_exists("s4097"));
+    }
+    // A refusal wrote no row. (The success sections cleared theirs: success rows are expected.)
+    for (const auto& a : h.audits)
+        CHECK(a.result != "denied");
+}
+
+TEST_CASE("PUT /management-groups/{id}: a PRESENT membership_type, description or scope_expression "
+          "is held to the same rules; an omitted field keeps a stored legacy value",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "put-bounds");
+
+    SECTION("membership_type outside the set is a 400 and the group is unchanged") {
+        auto res = h.update_group(gid, R"({"membership_type":"manual"})");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("membership_type must be 'static' or 'dynamic'") != std::string::npos);
+        CHECK(h.mgmt_bundle->get_group(gid)->membership_type == "static");
+    }
+    SECTION("over-long description and scope_expression are a 400") {
+        auto d = h.update_group(gid, nlohmann::json{{"description", std::string(1025, 'd')}}.dump());
+        REQUIRE(d);
+        CHECK(d->status == 400);
+        auto s = h.update_group(gid, nlohmann::json{{"scope_expression", std::string(4097, 's')}}.dump());
+        REQUIRE(s);
+        CHECK(s->status == 400);
+    }
+    SECTION("a stored legacy value stays editable: a PUT that omits the field succeeds") {
+        // A group written before the rule (directly through the store) holding an
+        // out-of-set membership type and an over-long description.
+        ManagementGroup legacy;
+        legacy.name = "legacy-values";
+        legacy.membership_type = "manual";
+        legacy.description = std::string(2000, 'x');
+        legacy.created_by = "tester";
+        auto lid = h.mgmt_bundle->create_group(legacy);
+        REQUIRE(lid.has_value());
+        auto res = h.update_group(*lid, R"({"name":"legacy-renamed"})");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        auto after = h.mgmt_bundle->get_group(*lid);
+        REQUIRE(after.has_value());
+        CHECK(after->membership_type == "manual");
+        CHECK(after->description.size() == 2000);
+    }
+    SECTION("a stored legacy value sent back unchanged is accepted, a different bad one is not") {
+        ManagementGroup legacy;
+        legacy.name = "legacy-echo";
+        legacy.membership_type = "manual";
+        legacy.description = std::string(2000, 'x');
+        legacy.created_by = "tester";
+        auto lid = h.mgmt_bundle->create_group(legacy);
+        REQUIRE(lid.has_value());
+        auto same = h.update_group(
+            *lid, nlohmann::json{{"membership_type", "manual"},
+                                 {"description", std::string(2000, 'x')},
+                                 {"name", "legacy-echo-renamed"}}
+                      .dump());
+        REQUIRE(same);
+        CHECK(same->status == 200);
+        auto changed = h.update_group(
+            *lid, nlohmann::json{{"description", std::string(2001, 'x')}}.dump());
+        REQUIRE(changed);
+        CHECK(changed->status == 400);
+        auto other_type = h.update_group(*lid, R"({"membership_type":"other"})");
+        REQUIRE(other_type);
+        CHECK(other_type->status == 400);
+    }
+    SECTION("a caller without ManagementGroup:Write sees 403 (the gate runs first)") {
+        h.perm_override = [](const std::string& type, const std::string& op) {
+            return !(type == "ManagementGroup" && op == "Write");
+        };
+        auto res = h.update_group(gid, R"({"membership_type":"manual"})");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+}
+
+// ── PUT /management-groups/{id}: a wrong-typed or non-object body (B-qe-2) ─────────────────
+//
+// The create route has a route-level case for these shapes; the update route's own shape check
+// (the same helper, a different handler) had none. Every body below is valid JSON, so none is the
+// "invalid JSON" refusal: each lands on the fixed shape text. The group exists, so the 404 cannot
+// answer first. A refusal writes no audit row of any verb or result (the same claim the create
+// case makes: the check runs before any row) and changes nothing.
+
+TEST_CASE("PUT /management-groups/{id}: a non-object or wrong-typed body is a 400 with the fixed "
+          "shape text, no audit row, and the stored group unchanged",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "put-wrong-shape");
+    const ManagementGroup before = stored_group(h, gid);
+
+    const std::vector<std::string> bodies = {
+        R"([])",                                   // an array is not an object
+        R"("x")",                                  // nor is a string
+        R"(null)",                                 // nor null
+        R"(5)",                                    // nor a number
+        R"({"name":5})",                           // numeric name
+        R"({"membership_type":null})",             // null membership_type: present, not a string
+        R"({"description":["x"]})",                // array description
+        R"({"name":"renamed","parent_id":7})",     // one good field does not excuse a bad one
+    };
+    for (const auto& body : bodies) {
+        INFO("body: " << body);
+        auto res = h.update_group(gid, body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find(std::string(kMgmtGroupWriteBodyShapeText)) != std::string::npos);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    }
+
+    const ManagementGroup after = stored_group(h, gid);
+    CHECK(after.name == before.name);
+    CHECK(after.description == before.description);
+    CHECK(after.parent_id == before.parent_id);
+    CHECK(after.membership_type == before.membership_type);
+    CHECK(after.scope_expression == before.scope_expression);
+    CHECK(after.updated_at == before.updated_at);
+    CHECK(h.rows_of(kUpdate).empty());
+    CHECK(h.audits.empty()); // no row of any verb or result, denied included
+
+    // An accepted twin of the first and the last body: the same field with a string value passes
+    // the shape check and updates the group.
+    auto ok = h.update_group(gid, R"({"name":"put-wrong-shape-ok","description":"d"})");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK(stored_group(h, gid).name == "put-wrong-shape-ok");
+}
+
+TEST_CASE("PUT /management-groups/{id}: a caller without ManagementGroup:Write sees 403 for a "
+          "non-object body (the gate runs before the shape check)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "put-wrong-shape-gate");
+    h.perm_override = [](const std::string& type, const std::string& op) {
+        return !(type == "ManagementGroup" && op == "Write");
+    };
+    for (const char* body : {R"([])", R"(null)", R"({"name":5})"}) {
+        INFO("body: " << body);
+        auto res = h.update_group(gid, body);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+    CHECK(h.audits.empty());
 }
 
 // -- #7274: a confirmed group delete reaps the group's collection settings and history ------------

@@ -67,6 +67,7 @@
 #include <libpq-fe.h>
 
 #include <algorithm>
+#include <chrono>
 #include <expected>
 #include <string>
 #include <string_view>
@@ -306,6 +307,39 @@ TEST_CASE("arming_check composition: enforced RBAC with an unreadable grant stor
     CHECK_FALSE(none.has_value());
 }
 
+TEST_CASE("arming_check composition: an unconfirmed enforcement view permits a held grant, and no "
+          "grant is UNAVAILABLE, never DENIED",
+          "[server][routes][mcp][pg]") {
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    TWINS_RBAC(rbac);
+    REQUIRE_FALSE(rbac.is_rbac_enabled());
+    REQUIRE(rbac.assign_role(PrincipalRole{"user", "alice", "Administrator"}).has_value());
+    auto never = []() -> ArmingResult { return false; };
+    const auto ask = [&](const char* who) {
+        return schedule_arming_permitted(registry, &rbac, who, "filesystem", "exists", {}, never);
+    };
+    // A fresh view, RBAC off: the legacy rule, whatever the grants say.
+    CHECK(ask("nobody").value());
+    CHECK_FALSE(ask("engine:vuln").value());
+    // The grants still read, but the flag cannot be confirmed past the stale-serve bound.
+    {
+        yuzu::server::pg::PgConn c{PQconnectdb(twins_db_fx_.dsn().c_str())};
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult dr{
+            PQexec(c.get(), "DELETE FROM rbac_store.rbac_meta WHERE key = 'rbac_enabled'")};
+        REQUIRE(dr.ok());
+    }
+    rbac.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+    REQUIRE(rbac_enforcement_label(&rbac) == RbacEnforcementLabel::kDegraded);
+    for (const char* who : {"nobody", "engine:vuln"}) {
+        INFO("principal " << who);
+        const auto answer = ask(who);
+        REQUIRE_FALSE(answer.has_value());
+        CHECK(std::string_view{answer.error()} == kRbacErrEnforcementUnconfirmed);
+    }
+    CHECK(ask("alice").value());
+}
+
 TEST_CASE("arming_check composition: a creator the auth store can never resolve is DENIED, an "
           "auth-store fault is UNAVAILABLE (WP06 F53)",
           "[server][routes][mcp]") {
@@ -360,6 +394,47 @@ TEST_CASE("stored_creator_is_admin: one answer for the arming check, the dispatc
         return std::unexpected(AuthDBError::QueryFailed);
     };
     CHECK_FALSE(stored_creator_is_admin("", spy, held).value());
+    CHECK_FALSE(read_called);
+}
+
+TEST_CASE("stored_creator_exists: an account that resolves exists whatever its role, and a store "
+          "fault is unavailable",
+          "[server][routes][mcp]") {
+    using yuzu::server::ArmingResult;
+    using yuzu::server::AuthDBError;
+    using yuzu::server::StoredUserRead;
+    using yuzu::server::stored_creator_exists;
+    const auto fails = [](AuthDBError e) -> StoredUserRead {
+        return [e](const std::string&) -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+            return std::unexpected(e);
+        };
+    };
+    const ArmingResult denied{false};
+    const ArmingResult held{std::unexpected(std::string("auth store not wired"))};
+
+    for (const auto role : {yuzu::server::auth::Role::admin, yuzu::server::auth::Role::user}) {
+        const StoredUserRead reads = [role](const std::string& name)
+            -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+            yuzu::server::auth::UserEntry user;
+            user.username = name;
+            user.role = role;
+            return user;
+        };
+        CHECK(stored_creator_exists("alice", reads, denied).value());
+    }
+    CHECK_FALSE(stored_creator_exists("ghost", fails(AuthDBError::UserNotFound), held).value());
+    CHECK_FALSE(stored_creator_exists("bad name", fails(AuthDBError::InvalidUsername), held).value());
+    CHECK_FALSE(stored_creator_exists("alice", fails(AuthDBError::QueryFailed), denied).has_value());
+    CHECK_FALSE(stored_creator_exists("alice", {}, denied).value());
+    CHECK_FALSE(stored_creator_exists("alice", {}, held).has_value());
+    // An empty name is false and reads nothing.
+    bool read_called = false;
+    const StoredUserRead spy = [&read_called](const std::string&)
+        -> std::expected<yuzu::server::auth::UserEntry, AuthDBError> {
+        read_called = true;
+        return std::unexpected(AuthDBError::QueryFailed);
+    };
+    CHECK_FALSE(stored_creator_exists("", spy, held).value());
     CHECK_FALSE(read_called);
 }
 

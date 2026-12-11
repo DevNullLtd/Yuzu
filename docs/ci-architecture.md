@@ -5376,7 +5376,7 @@ also take
 failing when `meson test --suite agent --test-args '[tag]'` appends a second
 positional spec. It does not make that a targeted run: Catch2 binds the extra
 spec to the LAST comma-separated OR term only, so it is exact only for the
-comma-free shards C, D, E and F, it widens shards A and B, and a mistyped tag is no longer loud. Run the binary
+comma-free shards C, D and F, it widens shards A, B and E, and a mistyped tag is not loud. Run the binary
 directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 `docs/build-guide.md` "Direct binary invocation"). Repro (2026-10-01, Linux
 `build-linux/tests/yuzu_agent_tests`, `<shard spec> '[nonexistent_zzz]'
@@ -5408,7 +5408,9 @@ standalone on
 the Windows rig (`yuzu_agent_tests.exe "[f2sentinel]"`, one box, author-reported, 2026-11-30,
 measured at commit 05790d14ab (65 s at 7314cb4898 and 66 s at 40fd941ddd, with one case fewer), not a CI run; 28% of E's 240 s). The 89-case selection has not been timed standalone: the 66 s figure is the standalone one, taken at 84 cases, and the 77.6 s figure for E in the concurrent whole-suite runs below is a different arrangement, taken on the final tree of that round without a case count. Re-measure it whenever a case
 is added to E. The budget is at most 100 s standalone on the rig; past that E is split, never
-given a longer timeout. No contention figure was measured for any agent shard: the only
+given a longer timeout. E also runs the `[cert_bounds]` cases (the certificates plugin's costliest
+bound and hostile-input cases, cross-platform, about 20 s on the Windows MSVC debug leg), which
+count toward the same budget; the E counts and times here are for `[f2sentinel]` alone. No contention figure was measured for any agent shard: the only
 contention factor in this document, about 2.1x, is the server `~[pg]` suite's (above), so
 E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s), that assumes
 the agent shards degrade like the server suite, not a measurement.
