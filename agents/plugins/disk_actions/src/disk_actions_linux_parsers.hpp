@@ -281,7 +281,7 @@ inline void whole_disks(const BlockDev& d, const Index& ix, std::set<std::string
     return false;
 }
 
-inline void close(partitions::Report& rep, const yuzu::shared::ConstraintAccumulator& acc,
+inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccumulator& acc,
                   std::string_view action, bool unavailable) {
     partitions::impl::finalize(rep, acc,
                                unavailable ? partitions::Level::Unavailable
@@ -324,7 +324,7 @@ inline void close(partitions::Report& rep, const yuzu::shared::ConstraintAccumul
         if (unresolved)
             acc.add_failure(impl::token("volumes", "unresolved_member"));
     }
-    impl::close(rep, acc, "volumes", unavailable);
+    impl::conclude(rep, acc, "volumes", unavailable);
     return rep;
 }
 
@@ -360,7 +360,7 @@ inline void close(partitions::Report& rep, const yuzu::shared::ConstraintAccumul
         if (unresolved)
             acc.add_failure(impl::token("partitions", "unresolved_member"));
     }
-    impl::close(rep, acc, "partitions", unavailable);
+    impl::conclude(rep, acc, "partitions", unavailable);
     return rep;
 }
 
@@ -462,7 +462,7 @@ split_lvm_name(std::string_view dm_name) {
         if (!rep.data_rows.empty())
             acc.add_failure(impl::token("topology", "uncaptured_layout"));
     }
-    impl::close(rep, acc, "topology", unavailable);
+    impl::conclude(rep, acc, "topology", unavailable);
     return rep;
 }
 
