@@ -1920,7 +1920,7 @@ groups:
             more than 10,000 unhandled messages at every sample for 3 minutes:
             it is not keeping up, and every agent whose traffic passes through
             it waits (yuzu_gw_process_queue_wait_seconds says how long). A burst
-            that drains within those 3 minutes, such as a fleet reconnecting,
+            that drains within those 3 minutes, typically a fleet reconnecting,
             does not fire this. ACTION, by process: upstream, upstream_channel or
             heartbeat_buffer, the server is slow or unreachable (check the
             server and YuzuGatewayUpstreamSlow); registry, agent_sup or pg,
@@ -1941,26 +1941,38 @@ groups:
       # has caught up. Refusals that go on mean session starts are not
       # finishing; YuzuGatewayProcessBacklogged may not fire in that state and
       # /readyz does not report it. So this fires when refusals for that reason
-      # were counted in every 2-minute window for 3 minutes. The series is
-      # pre-seeded at 0 (yuzu_gw_telemetry.erl), so the first refusal of a
+      # were counted in every 2-minute window for 3 minutes. At a 15 s scrape
+      # that can be after about 90 s of refusals, and the expression stays true
+      # for up to about 2 minutes after the last one; it is not true while
+      # refusals are counted less often than about once per 2-minute window.
+      # No job matcher, like the other yuzu_gw_* rules: the series is selected
+      # by its name under whatever job name the gateway is scraped. The series
+      # is pre-seeded at 0 (yuzu_gw_telemetry.erl), so the first refusal of a
       # gateway process is a 0 -> 1 step that increase() sees, and a restart
       # (the counter back at 0) is not an increase.
       - alert: YuzuGatewayOwnerStartBacklogShedding
         expr: |
-          sum by (job, instance) (increase(yuzu_gw_register_refused_total{job="yuzu-gateway",reason="owner_start_backlog"}[2m])) > 0
+          sum by (job, instance) (increase(yuzu_gw_register_refused_total{reason="owner_start_backlog"}[2m])) > 0
         for: 3m
         labels:
           severity: warning
         annotations:
-          summary: "Gateway {{ $labels.instance }}: Register has been refused for 3 minutes because session starts are not finishing"
+          summary: "Gateway {{ $labels.instance }}: Register keeps being refused because session starts are not finishing"
           description: >-
-            {{ $labels.instance }} has kept refusing new Register calls
-            (UNAVAILABLE) for 3 minutes because as many agent sessions are
-            being started as owner_start_backlog_max allows
+            {{ $labels.instance }} has been refusing new Register calls
+            (UNAVAILABLE) because as many agent sessions are being started as
+            owner_start_backlog_max allows
             (yuzu_gw_register_refused_total{reason="owner_start_backlog"}):
-            session starts are not finishing. Refused agents retry by
-            themselves, and refusals that stop within the hold, as when the
-            gateway catches up with a fleet reconnect, do not fire this.
+            session starts are not finishing. This fires once such refusals
+            have been counted in every 2-minute window for 3 minutes; at a
+            15 s scrape that can be after about 90 s of refusals, and it can
+            stay firing for up to about 2 minutes after the last one. Refused
+            agents retry by themselves, and a run of refusals that ends sooner
+            does not fire this; such a run is typically the gateway catching
+            up with a fleet reconnect. It stays silent when refusals are
+            counted less often than about once per 2-minute window: then
+            yuzu_gw_owner_starts_inflight staying up and the agent_sup mailbox
+            or queue wait are the signals to look at.
             YuzuGatewayProcessBacklogged may not fire in this state, and
             /readyz does not report it. ACTION:
             read yuzu_gw_owner_starts_inflight, yuzu_gw_process_mailbox_len for
