@@ -104,6 +104,17 @@ inline Bytes signed_data(std::string_view econtent_type, const Bytes& econtent,
     return sequence(cat({oid(content_type), tlv(0xA0, sd)}));
 }
 
+/// `signed_data` with an indefinite length on every constructed value of the CMS framing down to the eContent (the
+/// ContentInfo, its `[0]`, the SignedData, the encapContentInfo and the eContent `[0]`); `econtent` is written as given.
+inline Bytes signed_data_indefinite(std::string_view econtent_type, const Bytes& econtent) {
+    const auto open = [](unsigned char tag, const Bytes& content) {
+        return cat({Bytes{tag, 0x80}, content, Bytes{0x00, 0x00}});
+    };
+    const Bytes encap = open(0x30, cat({oid(econtent_type), open(0xA0, econtent)}));
+    const Bytes sd = open(0x30, cat({integer({3}), tlv(0x31, algorithm("2.16.840.1.101.3.4.2.1")), encap, tlv(0x31, Bytes{})}));
+    return open(0x30, cat({oid("1.2.840.113549.1.7.2"), open(0xA0, sd)}));
+}
+
 /// A ContentInfo of another content type (data), which is not a SignedData.
 inline Bytes data_content_info() {
     return sequence(cat({oid("1.2.840.113549.1.7.1"), tlv(0xA0, octets(bytes_of("hello")))}));

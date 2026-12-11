@@ -85,6 +85,14 @@ RestartSec=10
 TimeoutStopSec=60
 WorkingDirectory=/var/lib/yuzu-agent
 StateDirectory=yuzu-agent
+# The directory the agent publishes its per-start user-session sockets in (docs/user-session-bridge.md,
+# "Linux"). systemd makes it, owned by this unit's account, and the helper checks that it is a directory
+# only its owner can write in and that the socket's listener is that owner: /run is root's, so a socket
+# anywhere else is refused. The name is not yuzu-agent: /run/yuzu-agent is the root-owned directory of the
+# container-runtime proxy contract (docs/agent-privilege-model.md), and a unit that made it would take it.
+# It is removed when the agent stops, and every socket in it with it.
+RuntimeDirectory=yuzu-agent-session
+RuntimeDirectoryMode=0755
 
 # Security hardening
 NoNewPrivileges=true
