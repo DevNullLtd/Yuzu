@@ -53871,14 +53871,17 @@ TEST_CASE("MCP inventory tools: query_inventory on the shared model",
         CHECK(ts.audit_log.empty()); // a refused call writes no row
     }
 
-    SECTION("a null arguments value reads like an empty object") {
+    SECTION("a null arguments value is refused by the dispatcher for every tool") {
         const nlohmann::json req = {{"jsonrpc", "2.0"},
                                     {"method", "tools/call"},
                                     {"id", 1},
                                     {"params", {{"name", "query_inventory"}, {"arguments", nullptr}}}};
         auto res = ts.call(req.dump());
         REQUIRE(res);
-        CHECK(mcp_inventory_keys(mcp_inventory_text(nlohmann::json::parse(res->body))) == all);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == -32602);
+        CHECK(body["error"]["message"] == "arguments must be a JSON object");
     }
 
     SECTION("a too-deep row is excluded and counted, a many-key row is served, and next_offset "

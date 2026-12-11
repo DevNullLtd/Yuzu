@@ -8,6 +8,7 @@
 #include "inventory_model.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
@@ -278,7 +279,7 @@ TEST_CASE("request ids: a NUL or another byte below 0x20 is refused on every par
     const std::string unit_sep = "ab\x1f";
     const std::string newline = "ab\ncd";
     // GENERATE reruns the whole case per value, so every SECTION below runs for every byte.
-    const std::string bad = GENERATE_COPY(values<std::string>({nul, unit_sep, newline, std::string("\x01")}));
+    const std::string bad = GENERATE_COPY(Catch::Generators::values<std::string>({nul, unit_sep, newline, std::string("\x01")}));
     {
         INFO(bad.size());
         SECTION("query agent_id") {
