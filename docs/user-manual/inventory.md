@@ -1193,6 +1193,14 @@ a position count, so a long run of out-of-scope rows costs proportionally more t
 a statement timeout there degrades the page to a 503 (tracked in #5698). A continuation that would pass over more than 100 000 out-of-scope rows since the last row served is refused (the dashboard shows the same text as a notice) (`cursor refused: more than 100000 rows outside the caller's scope were passed since the last row served; narrow the filter (name, version or agent_id) and restart from the first page, or page with a scope of at most 10000 devices`): in page mode that is 25 consecutive empty pages of the maximum size, and an export, which reads up to 10 000 rows per request, reaches it after a few continuations. The limit is checked when a cursor is presented, so a `next_cursor` the server handed out can itself be refused on use; narrow the filter and restart from the first page, or page with a scope of at most 10 000 devices. Keep paging until
 `next_cursor` is `null`.
 
+### Generic inventory blobs, and why the store is usually empty
+
+The generic blob store (`InventoryStore`) holds one stored JSON text per device and source for sources that have no typed store of their own. It is read by `GET /api/v1/inventory/tables`, `GET /api/v1/inventory/{agent_id}/{plugin}`, `POST /api/v1/inventory/query` and `/evaluate`, the legacy `/api/inventory/*` routes, the MCP tools `query_inventory`, `list_inventory_tables` and `get_agent_inventory`, and the `from-inventory-query` result-set producer.
+
+**On a stock deployment this store is empty, and an empty answer from those reads is normal, not a fault.** The agent's daily sync registers five sources (`installed_software`, `app_perf`, `device_ci`, `software_licensing` and `app_usage`), and every one of them is a typed source that is skipped by this store. The only writer of the generic store is the gateway-proxied inventory report (`ProxyInventory`), and it stores only a report key that is not a typed source (the direct `ReportInventory` path has no generic write). So rows appear only when a source outside the typed set reports through a gateway. Typed software data is read through the software routes and `query_installed_software`, not these.
+
+Reads of this store are confined to the caller's own devices (the scope is applied inside the query, before `limit` and `offset`), the MCP tools are gated on `Inventory:Read`, and a row whose stored text nests deeper than the shared depth bound is left out of a read and counted (see Troubleshooting below).
+
 ### Exporting the installed-software inventory
 
 `GET /api/v1/inventory/software/export?format=jsonl|csv|xlsx` writes every installed-software row
@@ -1720,7 +1728,7 @@ and its stored record is deleted 37 days after its last contact.
 
 Inventory reads are governed by the **`Inventory`** RBAC securable
 (`Inventory:Read`), granted by default to the Administrator, ITServiceOwner,
-PlatformEngineer, Viewer, and Operator roles. (The gate applies to the
+PlatformEngineer, Viewer, Operator and ForensicsAnalyst roles. (The gate applies to the
 inventory REST/MCP surfaces; direct database access is governed by your Postgres
 credentials.)
 
@@ -1881,6 +1889,8 @@ above checks nesting depth on the raw wire bytes and never attempts a JSON
 parse, so a syntactically malformed but shallow blob passes it untouched, is
 stored, and is caught only at read time as `parse_error_excluded` - there is
 no write-time signal for that shape.
+
+**A generic inventory read is missing a row, `results_excluded_by_poison` or `results_excluded_by_size` is non-zero, or `GET /api/v1/inventory/{agent_id}/{plugin}` answers `404` for a device that reported.** The row was left out on read, and the counts say so: `results_excluded_by_poison` is the number of rows whose stored text nests deeper than the shared depth bound (the single-record read answers `404` for such a row, the same as for an absent one), and `results_excluded_by_size` is the number of rows too large for the response budget on their own. Ingest rejects an over-depth blob (the `rejected_depth` outcome above, with the `YuzuInventoryGenericBlobRejectedDepth` alert), so a row that is excluded on read was stored before that guard existed or was written to the database directly. There is no metric for the read-side exclusion. On the versioned REST routes and the MCP tools the count in the response is the only signal; the legacy `/api/inventory/*` routes and the evaluator (`POST /api/v1/inventory/evaluate`, `from-inventory-query`) also write a WARN log line naming the agent and plugin (`excluding agent=<id> plugin=<name> - data_json nests too deeply`). To clear it, find the row in the database (`inventory_store` schema) and delete it; a replacement with a valid depth is served on the next read. A row outside the caller's management-group scope also reads as `404` or as no row, with no count: check the caller's scope before suspecting the data.
 
 **A `need_full` spike right after deploying the blob-v2 release is expected.**
 The v2 contract reformats the canonical content hash (12 fields instead of 4),
