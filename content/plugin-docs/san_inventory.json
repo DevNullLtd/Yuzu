@@ -130,7 +130,7 @@
         },
         {
           "description": "Port World Wide Name, 16 lower-case hex digits with no separators. Status rows: the action name.",
-          "example": "10000090fa9b3c1d",
+          "example": "0123456789abcdef",
           "name": "port_wwn",
           "platforms": [
             "windows",
@@ -142,7 +142,7 @@
         },
         {
           "description": "Node World Wide Name, 16 lower-case hex digits with no separators. Status rows: the level (unsupported).",
-          "example": "20000090fa9b3c1d",
+          "example": "fedcba9876543210",
           "name": "node_wwn",
           "platforms": [
             "windows",
@@ -166,7 +166,7 @@
         },
         {
           "description": "Driver name, or \"-\". Absent on status rows.",
-          "example": "lpfc",
+          "example": "example_fc",
           "name": "driver",
           "platforms": [
             "windows",
@@ -234,7 +234,7 @@
         },
         {
           "description": "Initiator name of this device; it can contain the host name. Status rows: the action name.",
-          "example": "iqn.1991-05.com.microsoft:host01",
+          "example": "iqn.2001-04.com.example:host1",
           "name": "initiator_name",
           "platforms": [
             "windows",

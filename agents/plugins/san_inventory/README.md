@@ -71,10 +71,10 @@ Rows are pipe-delimited and the first field is the row kind. Every answer is the
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
 | `row_kind` | string | `status` `fc_hba` | Windows, Linux, macOS | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), fc_hba (one per adapter port read). |
-| `port_wwn` | string | - | Windows, Linux, macOS | `10000090fa9b3c1d` | Port World Wide Name, 16 lower-case hex digits with no separators. Status rows: the action name. |
-| `node_wwn` | string | - | Windows, Linux, macOS | `20000090fa9b3c1d` | Node World Wide Name, 16 lower-case hex digits with no separators. Status rows: the level (unsupported). |
+| `port_wwn` | string | - | Windows, Linux, macOS | `0123456789abcdef` | Port World Wide Name, 16 lower-case hex digits with no separators. Status rows: the action name. |
+| `node_wwn` | string | - | Windows, Linux, macOS | `fedcba9876543210` | Node World Wide Name, 16 lower-case hex digits with no separators. Status rows: the level (unsupported). |
 | `model` | string | - | Windows, Linux, macOS | `-` | Adapter model, or "-". Status rows: the reason token (<os>:planned). |
-| `driver` | string | - | Windows, Linux, macOS | `lpfc` | Driver name, or "-". Absent on status rows. |
+| `driver` | string | - | Windows, Linux, macOS | `example_fc` | Driver name, or "-". Absent on status rows. |
 | `source` | string | - | Windows, Linux, macOS | `sysfs` | Where the row was read from. Absent on status rows. |
 | `speed` | string | - | Windows, Linux, macOS | `16 Gbit` | Current link speed as the OS reports it, or "-". Not stored in the device record. Absent on status rows. |
 | `state` | string | - | Windows, Linux, macOS | `Online` | Current port state as the OS reports it, or "-". Not stored in the device record. Absent on status rows. |
@@ -84,7 +84,7 @@ Rows are pipe-delimited and the first field is the row kind. Every answer is the
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
 | `row_kind` | string | `status` `iscsi` | Windows, Linux, macOS | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), iscsi (one per session read). |
-| `initiator_name` | string | - | Windows, Linux, macOS | `iqn.1991-05.com.microsoft:host01` | Initiator name of this device; it can contain the host name. Status rows: the action name. |
+| `initiator_name` | string | - | Windows, Linux, macOS | `iqn.2001-04.com.example:host1` | Initiator name of this device; it can contain the host name. Status rows: the action name. |
 | `target` | string | - | Windows, Linux, macOS | `iqn.2001-05.com.example:storage.disk1` | Target name. Status rows: the level (unsupported). |
 | `portal` | string | - | Windows, Linux, macOS | `192.0.2.10:3260` | Target portal address, or "-". Status rows: the reason token (<os>:planned). |
 | `source` | string | - | Windows, Linux, macOS | `sysfs` | Where the row was read from. Absent on status rows. |
