@@ -2832,6 +2832,22 @@ TEST_CASE("from-inventory-query: a poisoned stored data_json refuses the request
     CHECK(saw_poison_failure);
 }
 
+TEST_CASE("POST /api/v1/inventory/evaluate: a body that is not a JSON object is 400, not an exception",
+          "[pg][result_set][inventory][inventory_eval]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    for (const char* bad : {"[]", "null", "5", R"("x")", "true"}) {
+        INFO(bad);
+        int status = 0;
+        h.post("/api/v1/inventory/evaluate", bad, status);
+        CHECK(status == 400);
+    }
+}
+
 // #4496: the healthy-only sibling of the test above - proves the refusal is
 // specific to an actual poisoned record, not a false-positive that fires on
 // every from-inventory-query call after this fix.

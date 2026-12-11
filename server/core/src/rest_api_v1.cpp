@@ -16184,7 +16184,7 @@ void RestApiV1::register_routes(
                           return;
                       }
                       auto body = nlohmann::json::parse(req.body, nullptr, false);
-                      if (body.is_discarded()) {
+                      if (body.is_discarded() || !body.is_object()) {
                           res.status = 400;
                           res.set_content(detail::a4_error(res, "invalid JSON"), "application/json");
                           return;
@@ -16269,6 +16269,7 @@ void RestApiV1::register_routes(
                           &inv_truncated);
                       if (!records_raw) {
                           res.status = 503;
+                          res.set_header("Retry-After", "5");
                           res.set_content(
                               detail::a4_error(res, "inventory store degraded",
                                                {.retry_after_ms = 5000,

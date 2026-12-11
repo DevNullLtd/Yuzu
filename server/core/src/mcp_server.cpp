@@ -1020,7 +1020,8 @@ static const ToolDef kTools[] = {
      "caller reads only its own devices' rows (the scope is applied before `limit` and `offset`, so "
      "a page is full of them and `scope_basis` is `authority_scoped`). A service-scoped token is "
      "refused. A degraded read is a retryable error (`retry_after_ms`); a store that is not "
-     "available answers a plain internal error. Never an empty result.",
+     "available answers a plain internal error; neither is ever an empty result, while an empty result from a "
+     "healthy store is normal (the generic store is empty on a stock deployment).",
      R"({"type":"object","properties":{"agent_id":{"type":"string","maxLength":256,"description":"Only this agent's rows"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's rows"},"since":{"type":"integer","minimum":0,"description":"Inclusive lower bound on the collection time, epoch seconds"},"until":{"type":"integer","minimum":1,"description":"Inclusive upper bound on the collection time, epoch seconds"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Page size, 1..1000. Above 1000 is clamped to 1000; below 1 or not an integer is an error"},"offset":{"type":"integer","minimum":0,"maximum":100000,"default":0,"description":"Rows to skip; use the previous page's next_offset. Never clamped: above 100000 is an error"}}})",
      R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_offset":{"type":["integer","null"],"description":"The offset of the next page, or null when there is none to name"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_offset","results_excluded_by_poison"]})j"},
 
@@ -1030,7 +1031,8 @@ static const ToolDef kTools[] = {
      "not listed; use their typed tools. Requires Inventory:Read; a management-group-confined caller "
      "sees the counts and times over its own devices only (`scope_basis` is `authority_scoped`). A "
      "service-scoped token is refused. A degraded read is a retryable error (`retry_after_ms`); a "
-     "store that is not available answers a plain internal error. Never an empty list.",
+     "store that is not available answers a plain internal error; neither is ever an empty list, while an "
+     "empty list from a healthy store is normal (the generic store is empty on a stock deployment).",
      R"({"type":"object","properties":{}})",
      R"j({"type":"object","properties":{"tables":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"agent_count":{"type":"integer"},"last_collected":{"type":"integer"}},"required":["plugin","agent_count","last_collected"]}},"scope_basis":{"type":"string","description":"authority_scoped when the list was narrowed to the caller's authority"}},"required":["tables"]})j"},
 
@@ -1045,7 +1047,8 @@ static const ToolDef kTools[] = {
      "argument is an error, never ignored. Requires Inventory:Read; an agent outside a "
      "management-group-confined caller's scope reads as one with no data (an empty `results`). A "
      "service-scoped token is refused. A degraded read is a retryable error (`retry_after_ms`); a "
-     "store that is not available answers a plain internal error. Never an empty result.",
+     "store that is not available answers a plain internal error; neither is ever an empty result, while an empty result from a "
+     "healthy store is normal (the generic store is empty on a stock deployment).",
      R"({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Agent ID"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's row"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":1000,"description":"Page size, 1..1000. Above 1000 is clamped to 1000; below 1 or not an integer is an error"},"offset":{"type":"integer","minimum":0,"maximum":100000,"default":0,"description":"Rows to skip; use the previous page's next_offset"}},"required":["agent_id"]})",
      R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_offset":{"type":["integer","null"],"description":"The offset of the next page, or null when there is none to name"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_offset","results_excluded_by_poison"]})j"},
 
@@ -15447,9 +15450,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 // Strict, shared parsing (inventory_model.hpp): a wrong-typed argument and a
                 // `limit` below 1 or non-integer are -32602, never silently dropped (a dropped
-                // `agent_id` would widen the read to every device). A null `arguments` is `{}`.
-                const auto parsed = inventory_read::parse_query_args(
-                    args.is_null() ? nlohmann::json::object() : args);
+                // `agent_id` would widen the read to every device). A null `arguments` never
+                // reaches here: the dispatcher refuses it for every tool.
+                const auto parsed = inventory_read::parse_query_args(args);
                 if (!parsed) {
                     res.set_content(error_response(id, kInvalidParams, parsed.error().message),
                                     "application/json");

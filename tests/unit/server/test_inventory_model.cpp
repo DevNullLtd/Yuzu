@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -433,7 +434,7 @@ TEST_CASE("project_record: text that is not valid JSON is a JSON string", "[inve
         CHECK(parsed.get<std::string>() == bom);
     }
     SECTION("a complete value followed by a NUL and more bytes is not JSON: the NUL ends nlohmann's input") {
-        for (const std::string bad : {std::string("{\"a\":1}\0,\"evil\":1}", 17), std::string("{}\0", 3),
+        for (const std::string bad : {std::string("{\"a\":1}\0,\"evil\":1}", 18), std::string("{}\0", 3),
                                       std::string("[1]\0[2", 6)}) {
             const auto parsed = json::parse(data_bytes(bad), nullptr, false);
             REQUIRE(parsed.is_string());
