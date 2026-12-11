@@ -9870,9 +9870,9 @@ may be present on a given response alongside `result_truncated_by_cap`.
 
 | Status | Reason |
 |---|---|
-| 400 | Invalid JSON, a wrong-typed `agent_id` or `combine`, an `agent_id` holding a byte below `0x20` or over 256 bytes, more than 500 conditions, or an invalid condition |
+| 400 | A body that is not valid JSON or not a JSON object, a wrong-typed `agent_id` or `combine`, an `agent_id` holding a byte below `0x20` or over 256 bytes, more than 500 conditions, or an invalid condition |
 | 403 | A service-scoped API token (audit action `inventory.generic.access_denied`, no `permission` in the body; an earlier build admitted a token narrowed to its service and wrote no row), or the caller lacks `Inventory:Read` (audit action `auth.fleet_read_required`) |
-| 503 | Permission lookup unavailable, or a store read that failed (`retry_after_ms` is set); a store that is not open at all, or a fleet-read check that is not wired, answers `503` without retry advice |
+| 503 | Permission lookup unavailable, or a store read that failed (`retry_after_ms` is set, and a `Retry-After: 5` header); a store that is not open at all, or a fleet-read check that is not wired, answers `503` without retry advice |
 
 #### `GET /api/v1/inventory/software`
 
