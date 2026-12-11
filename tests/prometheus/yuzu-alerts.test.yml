@@ -4622,7 +4622,7 @@ tests:
           - exp_labels: {instance: g1, rpc_name: proxy_register, severity: warning}
             exp_annotations:
               summary: "The server refused this gateway's upstream call as unauthenticated (proxy_register on g1)"
-              description: "g1 received gRPC status 16 (UNAUTHENTICATED) on proxy_register for at least 2 minutes. On the gateway-upstream service that is either the server's peer-authorization guard refusing this gateway's certificate or, under --agent-reregistration-proof=enforce, the server's uniform refusal of one agent's re-registration (the gateway counts it as code 16 too, and does not treat it as a breaker failure). Tell them apart first: if yuzu_register_reregistration_total{mode=\"enforce\"} refusals are rising while yuzu_server_gateway_peer_denied_total is flat, the gateway and its pin are healthy and YuzuAgentReregistrationRefused is the alert to follow. For the guard, look at the server side for the reason: yuzu_server_gateway_peer_denied_total by reason, or the server log line \"gateway peer denied\" with the spki= prefix of the key the gateway presented, then follow the YuzuGatewayPeerDenied remedies (a pin that does not match the gateway's current certificate key, a certificate that expired while the connection was open, a certificate without serverAuth). Status 16 is an RPC result, not a transport failure, so the gateway does not redial by itself. If the cause was on the server side (a pin or acknowledgement), fix it, restart the serving replicas, and do not restart the gateways first unless the checks below fail, because on agents without the #5183 fix (shipped in 0.15.0) a gateway restart leaves released agents wedged; see \"What happens when the server restarts\" in docs/user-manual/gateway.md. Only on a gateway that has the #1197 consumer (#5383) does the gateway then recover through its replay path. Check three separate things: the registration counts with sum(yuzu_gw_agents_current) - sum(yuzu_agents_connected{job=\"yuzu-server\"}) (summed across all gateway nodes and all replicas; the server gauge also counts direct agents and counts registration, not placement), no rise in the raw yuzu_gw_upstream_rpc_errors_total{rpc_name=\"notify_stream\",code=\"16\"} or yuzu_gw_upstream_notify_dropped_total, and a read-only command to a sample agent that returns a result (the exact request is in the runbook). Agreeing counts alone do not prove placement. If the cause is on the gateway side (a certificate that expired or was renewed, a rotated key), the gateway presents its current files only when it redials, and a server restart forces a redial, so first check whether it already has: read yuzu_server_gateway_peer_denied_total and yuzu_gw_upstream_rpc_errors_total{code=\"16\"} twice, a minute apart, and see that they have stopped rising, and compute the SPKI prefix of the certificate file the gateway is configured with. A redial can still present the old certificate for about 2 minutes after the files change (Erlang ssl PEM cache; measured on OTP 28.4.2 with a stub, not on a Yuzu gateway). Restart that gateway node, one at a time, only if denials continue and its agents can take the disconnect, because unless the agents run a build with the #5183 fix (shipped in 0.15.0) a gateway restart leaves released agents wedged. For placement loss after a refusal window, restart the agent service on the unreachable agents (the observed fix), and restart the gateway node only if many agents behind one node are affected and the checks still fail. This alert stays active for about 11 minutes after the last refusal (a 10 minute window, so the gateway's circuit breaker, which can leave up to 300 seconds between two calls it makes, cannot blank it): check that the counter is flat rather than waiting for it to clear. See docs/user-manual/server-admin.md \"Gateway upstream peer authorization\"."
+              description: "g1 received gRPC status 16 (UNAUTHENTICATED) on proxy_register for at least 2 minutes. On the gateway-upstream service that is either the server's peer-authorization guard refusing this gateway's certificate or, under --agent-reregistration-proof=enforce, the server's uniform refusal of one agent's re-registration (the gateway counts it as code 16 too, and does not treat it as a breaker failure). Tell them apart first: if yuzu_register_reregistration_total{mode=\"enforce\"} refusals are rising while yuzu_server_gateway_peer_denied_total is flat, the gateway and its pin are healthy and YuzuAgentReregistrationRefused is the alert to follow. For the guard, look at the server side for the reason: yuzu_server_gateway_peer_denied_total by reason, or the server log line \"gateway peer denied\" with the spki= prefix of the key the gateway presented, then follow the YuzuGatewayPeerDenied remedies (a pin that does not match the gateway's current certificate key, a certificate that expired while the connection was open, a certificate without serverAuth). Status 16 is an RPC result, not a transport failure, so the gateway does not redial by itself. If the cause was on the server side (a pin or acknowledgement), fix it, restart the serving replicas, and do not restart the gateways first unless the checks below fail, because on agents without the #5183 fix (shipped in 0.15.0) a gateway restart leaves released agents wedged; see \"What happens when the server restarts\" in docs/user-manual/gateway.md. Only on a gateway that has the #1197 consumer (#5383) does the gateway then recover through its replay path. Check three separate things: the registration counts with sum(yuzu_gw_agents_current) - sum(yuzu_agents_connected{job=\"yuzu-server\"}) (summed across all gateway nodes and all replicas; the server gauge also counts direct agents and counts registration, not placement), no rise in the raw yuzu_gw_upstream_rpc_errors_total{rpc_name=\"notify_stream\",code=\"16\"} or yuzu_gw_upstream_notify_dropped_total, and a read-only command to a sample agent that returns a result (the exact request is in the runbook). Agreeing counts alone do not prove placement. If the cause is on the gateway side (a certificate that expired or was renewed, a rotated key), the gateway presents its current files only when it redials, and a server restart forces a redial, so first check whether it already has: read yuzu_server_gateway_peer_denied_total and yuzu_gw_upstream_rpc_errors_total{code=\"16\"} twice, a minute apart, and see that they have stopped rising, and compute the SPKI prefix of the certificate file the gateway is configured with. A redial can still present the old certificate for about 2 minutes after the files change (Erlang ssl PEM cache; measured on OTP 28.4.2 with a stub, not on a Yuzu gateway). Restart that gateway node, one at a time, only if denials continue and its agents can take the disconnect, because unless the agents run a build with the #5183 fix (shipped in 0.15.0) a gateway restart leaves released agents wedged. For placement loss after a refusal window, restart the agent service on the unreachable agents (the observed fix), and restart the gateway node only if many agents behind one node are affected and the checks still fail. This alert stays active for about 11 minutes after the last refusal (a 10 minute window, so an upstream endpoint's circuit breaker, which can leave up to 300 seconds between two calls it makes, cannot blank it): check that the counter is flat rather than waiting for it to clear. See docs/user-manual/server-admin.md \"Gateway upstream peer authorization\"."
               runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/server-admin.md#gateway-upstream-peer-authorization"
 
   # CASE T -- sustained TLS handshake failures fire the warning after the 5m
@@ -5193,15 +5193,15 @@ tests:
   - interval: 1m
     name: gateway circuit opened - open then closed within 3m stays quiet
     input_series:
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="open"}'
         values: "0x5 1x30"
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="closed"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="closed"}'
         values: "0x7 1x28"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened"}'
         eval_time: 6m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened"}'
         eval_time: 8m
@@ -5219,9 +5219,9 @@ tests:
   - interval: 1m
     name: gateway circuit opened - open with no close for 3m fires
     input_series:
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="open"}'
         values: "0x5 1+1x25"
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="closed"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="closed"}'
         values: "0x30"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened"}'
@@ -5230,17 +5230,17 @@ tests:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending"}'
         eval_time: 8m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing"}'
         eval_time: 9m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing"}'
         eval_time: 25m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
 
   # CASE C -- a flapping server, up just often enough to close the breaker
@@ -5251,22 +5251,22 @@ tests:
   - interval: 1m
     name: gateway circuit opened - a flapping breaker that mostly fails still fires
     input_series:
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="open"}'
         values: "0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13 13"
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="half_open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="half_open"}'
         values: "0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13"
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="closed"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="closed"}'
         values: "0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing"}'
         eval_time: 12m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing"}'
         eval_time: 24m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
 
   # CASE D -- the first open of a fresh process (no series before it starts at
@@ -5275,9 +5275,9 @@ tests:
   - interval: 1m
     name: gateway circuit opened - first open of a fresh process fires
     input_series:
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="open"}'
         values: "_x5 0x1 1x20"
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="closed"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="closed"}'
         values: "_x5 0x22"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened"}'
@@ -5286,12 +5286,12 @@ tests:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending"}'
         eval_time: 7m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="pending", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing"}'
         eval_time: 10m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50051", severity="warning"}'
             value: 1
 
   # CASE E -- a crash-looping gateway: each life seeds `open` at 0, opens once
@@ -5300,24 +5300,189 @@ tests:
   - interval: 1m
     name: gateway circuit opened - a gateway that opens once per life fires
     input_series:
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="open"}'
         values: "0 1 _ 0 1 _ 0 1 _ 0 1 _ 0 1 _ 0 1 _ 0 1 _"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing"}'
         eval_time: 10m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50051", severity="warning"}'
+            value: 1
+
+  # CASE G -- one endpoint of a pair hung (#5648): s1 opens at t6 and keeps
+  # reopening, s2 never moves. Only s1 is named; the alert for it fires at 9m and
+  # nothing is ever raised for s2.
+  - interval: 1m
+    name: gateway circuit opened - one endpoint of a pair opens, the other is not named
+    input_series:
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="open"}'
+        values: "0x5 1+1x25"
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="closed"}'
+        values: "0x30"
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s2:50051",state="open"}'
+        values: "0x30"
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s2:50051",state="closed"}'
+        values: "0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50051", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", endpoint="s2:50051"}'
+        eval_time: 20m
+        exp_samples: []
+
+  # -- YuzuGatewayNoUsableUpstream (#5648) -------------------------------------
+  #
+  # The rule fires when no endpoint is BOTH closed (state 0) AND connected, read from
+  # yuzu_gw_upstream_endpoint_state and _connection_up, NOT from
+  # yuzu_gw_upstream_usable_endpoints (which counts half_open as usable and so
+  # flaps for a hung pair). Each case below goes red against the usable-gauge rule.
+
+  # CASE 1 -- a HUNG pair: both breakers cycle open (1) and half_open (2), never
+  # closed, connections up; the readyz-style usable gauge alternates 0 and 1 (a
+  # half_open endpoint reads usable). The rule must FIRE (pending at t4m, firing at
+  # t7m) even though the usable gauge keeps resetting any hold on it.
+  - interval: 1m
+    name: gateway no usable upstream - a flapping hung pair fires
+    input_series:
+      - series: 'yuzu_gw_upstream_endpoint_state{job="yuzu-gateway",instance="g1",endpoint="s1:50055"}'
+        values: "1 2 1 2 1 2 1 2 1 2 1 2 1 2 1 2 1 2 1 2 1 2"
+      - series: 'yuzu_gw_upstream_endpoint_connection_up{job="yuzu-gateway",instance="g1",endpoint="s1:50055"}'
+        values: "1x22"
+      - series: 'yuzu_gw_upstream_endpoint_state{job="yuzu-gateway",instance="g1",endpoint="s2:50055"}'
+        values: "2 1 2 1 2 1 2 1 2 1 2 1 2 1 2 1 2 1 2 1 2 1"
+      - series: 'yuzu_gw_upstream_endpoint_connection_up{job="yuzu-gateway",instance="g1",endpoint="s2:50055"}'
+        values: "1x22"
+      - series: 'yuzu_gw_upstream_usable_endpoints{job="yuzu-gateway",instance="g1"}'
+        values: "0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", alertstate="pending"}'
+        eval_time: 2m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", alertstate="pending", instance="g1", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", alertstate="firing"}'
+        eval_time: 6m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", alertstate="firing", instance="g1", severity="critical"}'
+            value: 1
+
+  # CASE 2 -- a DEAD pair: both breakers closed (nothing was ever charged: no calls
+  # reach an endpoint without a connection) and neither connected. Fires.
+  - interval: 1m
+    name: gateway no usable upstream - a dead pair (closed, not connected) fires
+    input_series:
+      - series: 'yuzu_gw_upstream_endpoint_state{job="yuzu-gateway",instance="g1",endpoint="s1:50055"}'
+        values: "0x12"
+      - series: 'yuzu_gw_upstream_endpoint_connection_up{job="yuzu-gateway",instance="g1",endpoint="s1:50055"}'
+        values: "0x12"
+      - series: 'yuzu_gw_upstream_endpoint_state{job="yuzu-gateway",instance="g1",endpoint="s2:50055"}'
+        values: "0x12"
+      - series: 'yuzu_gw_upstream_endpoint_connection_up{job="yuzu-gateway",instance="g1",endpoint="s2:50055"}'
+        values: "0x12"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", alertstate="firing"}'
+        eval_time: 6m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", alertstate="firing", instance="g1", severity="critical"}'
+            value: 1
+
+  # CASE 3 -- ONE endpoint (N=1): open for the outage fires; a healthy one is quiet.
+  - interval: 1m
+    name: gateway no usable upstream - a single endpoint open fires, a healthy one is quiet
+    input_series:
+      - series: 'yuzu_gw_upstream_endpoint_state{job="yuzu-gateway",instance="g1",endpoint="s1:50055"}'
+        values: "1x12"
+      - series: 'yuzu_gw_upstream_endpoint_connection_up{job="yuzu-gateway",instance="g1",endpoint="s1:50055"}'
+        values: "1x12"
+      - series: 'yuzu_gw_upstream_endpoint_state{job="yuzu-gateway",instance="g2",endpoint="s1:50055"}'
+        values: "0x12"
+      - series: 'yuzu_gw_upstream_endpoint_connection_up{job="yuzu-gateway",instance="g2",endpoint="s1:50055"}'
+        values: "1x12"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", alertstate="firing"}'
+        eval_time: 6m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", alertstate="firing", instance="g1", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", instance="g2"}'
+        eval_time: 10m
+        exp_samples: []
+
+  # CASE 4 -- a pair with one usable endpoint stays quiet whatever the other does:
+  # g1 has s1 closed+connected and s2 open; g2 has s1 closed+connected and s2
+  # half_open for good (a quiet fleet nothing probes); g3 has s1 open and s2 closed
+  # but NOT connected (that is no usable endpoint: it fires).
+  - interval: 1m
+    name: gateway no usable upstream - one closed connected endpoint keeps a pair quiet
+    input_series:
+      - series: 'yuzu_gw_upstream_endpoint_state{job="yuzu-gateway",instance="g1",endpoint="s1:50055"}'
+        values: "0x12"
+      - series: 'yuzu_gw_upstream_endpoint_connection_up{job="yuzu-gateway",instance="g1",endpoint="s1:50055"}'
+        values: "1x12"
+      - series: 'yuzu_gw_upstream_endpoint_state{job="yuzu-gateway",instance="g1",endpoint="s2:50055"}'
+        values: "1x12"
+      - series: 'yuzu_gw_upstream_endpoint_connection_up{job="yuzu-gateway",instance="g1",endpoint="s2:50055"}'
+        values: "1x12"
+      - series: 'yuzu_gw_upstream_endpoint_state{job="yuzu-gateway",instance="g2",endpoint="s1:50055"}'
+        values: "0x12"
+      - series: 'yuzu_gw_upstream_endpoint_connection_up{job="yuzu-gateway",instance="g2",endpoint="s1:50055"}'
+        values: "1x12"
+      - series: 'yuzu_gw_upstream_endpoint_state{job="yuzu-gateway",instance="g2",endpoint="s2:50055"}'
+        values: "2x12"
+      - series: 'yuzu_gw_upstream_endpoint_connection_up{job="yuzu-gateway",instance="g2",endpoint="s2:50055"}'
+        values: "1x12"
+      - series: 'yuzu_gw_upstream_endpoint_state{job="yuzu-gateway",instance="g3",endpoint="s1:50055"}'
+        values: "1x12"
+      - series: 'yuzu_gw_upstream_endpoint_connection_up{job="yuzu-gateway",instance="g3",endpoint="s1:50055"}'
+        values: "1x12"
+      - series: 'yuzu_gw_upstream_endpoint_state{job="yuzu-gateway",instance="g3",endpoint="s2:50055"}'
+        values: "0x12"
+      - series: 'yuzu_gw_upstream_endpoint_connection_up{job="yuzu-gateway",instance="g3",endpoint="s2:50055"}'
+        values: "0x12"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", alertstate="firing", instance="g3", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayNoUsableUpstream", instance=~"g1|g2"}'
+        eval_time: 10m
+        exp_samples: []
+
+  # CASE 5 -- a pair, s1 open for good, s2 closing and reopening (closes while s1
+  # stays open): the per-endpoint CircuitOpened rule must name ONLY s1. `unless on
+  # (instance, endpoint)` regressing to `on (instance)` would let s2's closes
+  # suppress s1's alert and this case would go red.
+  - interval: 1m
+    name: gateway circuit opened - an endpoint's closes do not suppress another endpoint's alert
+    input_series:
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50055",state="open"}'
+        values: "0x5 1+1x25"
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50055",state="closed"}'
+        values: "0x30"
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s2:50055",state="open"}'
+        values: "0+1x30"
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s2:50055",state="closed"}'
+        values: "0+1x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", endpoint="s1:50055"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened", alertstate="firing", instance="g1", endpoint="s1:50055", severity="warning"}'
             value: 1
 
   # CASE F -- a healthy gateway (every seeded series at 0, never moving) is quiet.
   - interval: 1m
     name: gateway circuit opened - seeded zero series stay quiet
     input_series:
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="open"}'
         values: "0x40"
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="half_open"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="half_open"}'
         values: "0x40"
-      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",state="closed"}'
+      - series: 'yuzu_gw_upstream_circuit_transitions_total{job="yuzu-gateway",instance="g1",endpoint="s1:50051",state="closed"}'
         values: "0x40"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamCircuitOpened"}'

@@ -106,3 +106,10 @@ build_target fuzz_cert_keystore \
   "-I$SRC_DIR/agents/shared" \
   "-I$SRC_DIR/agents/plugins/certificates/src" \
   "$SRC_DIR/tests/fuzz/fuzz_cert_keystore.cpp"
+
+# The carried-certificate readers (cert_cms.hpp, cert_jwk.hpp under agents/shared). cert_jwk.hpp needs nlohmann
+# json (on the include path above) and, through cert_rows.hpp and row_field.hpp, <yuzu/string_utils.hpp> from the
+# SDK include directory. It uses no libcrypto and no libxml2.
+build_target fuzz_cert_carried \
+  "-I$SRC_DIR/sdk/include" \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_carried.cpp"

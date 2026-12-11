@@ -28,10 +28,13 @@
 /// response store, with the record that follows it; one job's verdict and admission calls, at most
 /// six store calls (for a job on trial that passes: its trial rows, the window write, the
 /// advance, the completion probe, the in-flight count and the ready read); and one claim with its
-/// dispatch, its trial-window write and its revert. Each store call is a pool wait (2 s for a
-/// read, 3 s for a write) and then statements the pool's `statement_timeout` bounds (30 s by
-/// default, pg/pg_pool.hpp). A database that is slow and still answers can therefore hold the
-/// schedule thread well past the budget: only failures, not slowness, trip the failure bound.
+/// dispatch, its trial-window write and its revert and, for a slice the chokepoint refused, the
+/// read that confirms the refusal (of the RBAC and auth stores, the auth store or the plugin
+/// config store, by the reason) and, on a definite no, the job store write that ends the job with
+/// the audit store write of its end row. Each store call is a pool wait (up to 2 s for a read, 3 s
+/// for a write, 4 s for an audit row) and then statements the pool's `statement_timeout` bounds
+/// (30 s by default, pg/pg_pool.hpp). A database that is slow and still answers can therefore hold
+/// the schedule thread well past the budget: only failures, not slowness, trip the failure bound.
 ///
 /// The active jobs are read a page at a time (`FileSearchJobStore::kActivePageRows`), oldest
 /// first, from a resume point the runner keeps in memory. The point moves past a job when that
@@ -47,8 +50,8 @@
 /// reads nothing and dispatches nothing, and slices already sent keep running on their devices.
 ///
 /// Authority, asked again on every tick (once per creator, however many of its jobs are active,
-/// except the approval cover, which is asked of each job that holds one). Every answer is
-/// three-state:
+/// except the approval cover, which is asked of each job that holds one, and the read that
+/// confirms a refused slice, which is asked for each refused job). Every answer is three-state:
 ///   - stored rows are read only while the job's creator holds global
 ///     Forensics:Read, and the job runs only while its creator is an
 ///     administrator or, for a job created under an approval, while that approval still covers it
@@ -61,9 +64,13 @@
 ///   - a slice is dispatched as the creator, through the same confined dispatch
 ///     chokepoint as any operator dispatch, and for a job under an approval as covered by that
 ///     ticket (`ApprovalProvenance::Ticket`, the fourth stamping site of dispatch_caller.hpp). A
-///     refusal there sends nothing and the
-///     claim is reverted. It never ends the job, because the chokepoint fails
-///     closed and cannot tell a refusal from a store it could not read.
+///     refusal there sends nothing and the claim is reverted. The chokepoint fails closed, so its
+///     refusal alone ends nothing: the runner then asks the three-state read behind the reason
+///     (`file_search_job::refusal_ask`). A definite "no" ends the job `failed`:
+///     `file_retrieval_read_denied` (the creator may not send the search),
+///     `creator_account_not_found` (no such account, or a deactivated one) or `kill_switched`
+///     (the search is off for every OS). Anything else (a reason that asks nothing, a read that
+///     could not answer or is not wired, or one that answers permitted) holds the job.
 ///
 /// The trial window (file_search_job_rules.hpp, kCanaryWindowMs) opens at the first trial
 /// dispatch the chokepoint did not refuse, sent or not, and not at creation, so a job that was
@@ -114,6 +121,16 @@ struct ChunkRead {
     /// A read bound was reached: the chunks are not the whole answer.
     bool saturated{false};
 };
+
+class PluginConfigStore; // plugin_config_store.hpp
+
+/// The production `Deps::kill_switch_allows`: `PluginConfigStore::kill_switch_decision_checked` as
+/// a Boolean, false = off for every OS by a row that was read. A switch that could not be read is
+/// unexpected, never false, and so is a null store (the chokepoint then has no kill switch and
+/// never refuses a slice as kill-switched).
+[[nodiscard]] std::expected<bool, std::string>
+file_search_job_kill_switch_allows(const PluginConfigStore* store, std::string_view plugin,
+                                   std::string_view action);
 
 /// The production `Deps::approval_covers`: the already-spent ticket `approval_id` of kind
 /// `ApprovalOrigin::kFileSearchJob` and definition `file_search_job::kApprovalDefinitionId` still
@@ -263,15 +280,31 @@ public:
         /// May the stored creator send the slice's own pair (`file_search.search`, which the
         /// dispatch chokepoint gates on `FileRetrieval:Read`) with this job's `root`, `pattern` and
         /// `kinds`? The shape of `ScheduleRunner::ArmingCheckFn`, bound to the same
-        /// `schedule_arming` the schedule runner and the command outbox ask. true = yes; false = the
-        /// chokepoint would refuse it; unexpected = could not be determined. Asked by `create` and
-        /// `precheck` so a creator whose every slice would be refused is told so before an approval
-        /// is minted or spent. The tick does not ask it: the chokepoint decides each send. Unset =
-        /// unanswerable.
+        /// `schedule_arming` the schedule runner and the command outbox ask. true = yes; false =
+        /// the chokepoint would refuse it; unexpected = could not be determined. Asked by `create`
+        /// and `precheck` so a creator whose every slice would be refused is told so before an
+        /// approval is minted or spent. The chokepoint decides each send: the tick asks this only
+        /// to confirm a slice the chokepoint refused for permission, with the parameters that were
+        /// dispatched. Unset = unanswerable.
         std::function<std::expected<bool, std::string>(
             const std::string& principal, const std::string& plugin, const std::string& action,
             const std::unordered_map<std::string, std::string>& parameters)>
             arming_check;
+        /// Does the account of the stored creator still exist? Asked only to confirm a slice the
+        /// chokepoint refused as an anonymous operator. false = no such account, or a deactivated
+        /// one; unexpected = the auth store could not answer. Unset = unanswerable.
+        std::function<std::expected<bool, std::string>(const std::string& username)> creator_exists;
+        /// Is `plugin.action` on for some OS? Asked only to confirm a slice the chokepoint refused
+        /// as kill-switched. false = off for every OS; unexpected = the switch could not be read.
+        /// Unset = unanswerable. The production binding is `file_search_job_kill_switch_allows`.
+        std::function<std::expected<bool, std::string>(std::string_view plugin,
+                                                       std::string_view action)>
+            kill_switch_allows;
+        /// A refused slice whose refusal the read behind it did not confirm: the job id, the denial
+        /// token and why. The job is held. Unset = ignored.
+        std::function<void(const std::string& job_id, std::string_view denial_token,
+                           const std::string& what)>
+            on_refusal_unconfirmed;
     };
 
     explicit FileSearchJobRunner(Deps deps);
@@ -466,6 +499,11 @@ private:
     /// the free slots of its pending rows. False when it was cut.
     [[nodiscard]] bool admit(FileSearchJobStore::JobRow& job,
                              const std::vector<FileSearchJobStore::DeviceRow>& trial, Pass& pass);
+    /// A slice of `job` that the chokepoint refused for `reason`: asks the read behind the reason
+    /// and ends the job on a definite "no". Otherwise the job is held.
+    void rule_on_refusal(const FileSearchJobStore::JobRow& job, detail::DispatchDenialReason reason,
+                         const std::unordered_map<std::string, std::string>& parameters,
+                         const Pass& pass);
 
     Deps d_;
     /// The last job whose turn ended whole; the next page starts after it. Tick-only state.

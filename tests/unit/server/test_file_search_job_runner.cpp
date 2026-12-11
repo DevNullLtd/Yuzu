@@ -24,6 +24,7 @@
 #include <yuzu/server/auth.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <yuzu/metrics.hpp>
 
@@ -269,6 +270,14 @@ public:
     std::map<std::string, AdminAnswer> admin; // by creator; absent = an administrator
     std::vector<std::string> admin_asked;
     std::map<std::string, AdminAnswer> arming; // dispatch permission by creator; absent = permitted
+    std::vector<std::unordered_map<std::string, std::string>> arming_asked; ///< parameters, in order
+    std::function<void()> on_arming; ///< called by the fake arming check; may throw
+    std::map<std::string, AdminAnswer> exists; // account by creator; absent = it exists
+    std::vector<std::string> exists_asked;
+    AdminAnswer kill_allows{true}; ///< the fake kill switch read
+    int kill_asks{0};
+    bool wire_refusal_reads{true}; ///< false: a runner with no account or kill switch read
+    std::vector<std::pair<std::string, std::string>> unconfirmed; ///< job id, denial token
     std::vector<Sent> sent;
     std::function<ConfinedDispatchOutcome(const Sent&)> on_dispatch; // unset = delivered
     std::map<std::string, ChunkRead> answers; // by execution id; absent = no row stored
@@ -376,10 +385,35 @@ public:
                                                 const std::string&)>{},
             .arming_check =
                 [this](const std::string& principal, const std::string&, const std::string&,
-                       const std::unordered_map<std::string, std::string>&) -> AdminAnswer {
+                       const std::unordered_map<std::string, std::string>& parameters)
+                    -> AdminAnswer {
+                arming_asked.push_back(parameters);
+                if (on_arming)
+                    on_arming();
                 const auto it = arming.find(principal);
                 return it == arming.end() ? AdminAnswer{true} : it->second;
             },
+            .creator_exists =
+                wire_refusal_reads
+                    ? std::function<AdminAnswer(const std::string&)>(
+                          [this](const std::string& username) -> AdminAnswer {
+                              exists_asked.push_back(username);
+                              const auto it = exists.find(username);
+                              return it == exists.end() ? AdminAnswer{true} : it->second;
+                          })
+                    : std::function<AdminAnswer(const std::string&)>{},
+            .kill_switch_allows =
+                wire_refusal_reads
+                    ? std::function<AdminAnswer(std::string_view, std::string_view)>(
+                          [this](std::string_view, std::string_view) -> AdminAnswer {
+                              ++kill_asks;
+                              return kill_allows;
+                          })
+                    : std::function<AdminAnswer(std::string_view, std::string_view)>{},
+            .on_refusal_unconfirmed =
+                [this](const std::string& job_id, std::string_view token, const std::string&) {
+                    unconfirmed.emplace_back(job_id, std::string(token));
+                },
         }};
     }
 
@@ -1009,15 +1043,16 @@ TEST_CASE("FileSearchJobRunner: a 150-device job tries five, then at most the in
     }
 }
 
-TEST_CASE("FileSearchJobRunner: a dispatch refusal reverts the claim and ends nothing",
+TEST_CASE("FileSearchJobRunner: a refusal the follow-up read does not confirm reverts the claim "
+          "and ends nothing",
           "[pg][file_search_job]") {
     RunnerPg fx;
     auto runner = fx.make_runner();
     const auto first = fx.create(runner, agents(5, "a-"), "alice");
     fx.now += 1;
     const auto second = fx.create(runner, agents(3, "b-"), "bob");
-    // The chokepoint cannot tell a refusal from a store it could not read, and the runner does
-    // not branch on the reason, so one reason is enough.
+    // The fake arming check still answers permitted, so the refusal is not confirmed and the job
+    // is held.
     int first_sends = 0;
     fx.on_dispatch = [&](const Sent& slice) {
         if (slice.agent_ids.front().starts_with("a-") && ++first_sends == 3) {
@@ -1045,6 +1080,201 @@ TEST_CASE("FileSearchJobRunner: a dispatch refusal reverts the claim and ends no
     runner.tick();
     CHECK(fx.count_state(first, "in_flight") == 5);
     CHECK(fx.job(first).status == "running");
+}
+
+namespace {
+
+ConfinedDispatchOutcome refused(yuzu::server::detail::DispatchDenialReason reason) {
+    ConfinedDispatchOutcome outcome;
+    outcome.denied =
+        yuzu::server::detail::DispatchDenial{.reason = reason, .securable = "FileRetrieval"};
+    return outcome;
+}
+
+} // namespace
+
+TEST_CASE("FileSearchJobRunner: a permission refusal the arming check confirms ends the job",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto first = fx.create(runner, agents(8, "a-"), "alice");
+    fx.now += 1;
+    const auto second = fx.create(runner, agents(3, "b-"), "bob");
+    fx.arming.insert_or_assign("alice", AdminAnswer{false});
+    fx.on_dispatch = [](const Sent& slice) {
+        return slice.agent_ids.front().starts_with("a-")
+                   ? refused(yuzu::server::detail::DispatchDenialReason::Forbidden)
+                   : delivered();
+    };
+
+    runner.tick();
+    CHECK(fx.job(first).status == "failed");
+    CHECK(fx.job(first).reason == "file_retrieval_read_denied");
+    CHECK(fx.count_state(first, "unknown") == 8);
+    for (const auto& d : fx.devices(first))
+        CHECK(d.reason == "job_failed");
+    CHECK_FALSE(fx.job(first).canary_deadline_ms.has_value());
+    REQUIRE(fx.ends.size() == 1);
+    CHECK(fx.ends.front().applied);
+    CHECK(fx.audit_log.of("file_search_job.end").size() == 1);
+    CHECK(fx.unconfirmed.empty());
+    CHECK(fx.count_state(second, "in_flight") == 3); // the next job still gets its turn
+    // Asked with the very parameters that were refused.
+    REQUIRE_FALSE(fx.sent.empty());
+    REQUIRE_FALSE(fx.arming_asked.empty());
+    CHECK(fx.arming_asked.back() == fx.sent.front().parameters);
+}
+
+TEST_CASE("FileSearchJobRunner: a refused slice ends the job only on a definite no from the read "
+          "behind its reason",
+          "[pg][file_search_job]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const AdminAnswer unreadable{std::unexpected(std::string("not read"))};
+    RunnerPg fx;
+    Reason reason = Reason::AnonymousOperator;
+    std::string ends_as; // empty = held and reported unconfirmed
+    std::optional<AdminAnswer> arming_after_create; // `create` asks the arming check too
+
+    SECTION("anonymous operator, the account is gone") {
+        fx.exists.insert_or_assign("alice", AdminAnswer{false});
+        ends_as = "creator_account_not_found";
+    }
+    SECTION("anonymous operator, the account cannot be read") {
+        fx.exists.insert_or_assign("alice", unreadable);
+    }
+    SECTION("anonymous operator, no account read is wired") { fx.wire_refusal_reads = false; }
+    SECTION("anonymous operator, the account exists") {}
+    SECTION("kill switch, off for every OS") {
+        reason = Reason::KillSwitched;
+        fx.kill_allows = false;
+        ends_as = "kill_switched";
+    }
+    SECTION("kill switch, cannot be read") {
+        reason = Reason::KillSwitched;
+        fx.kill_allows = unreadable;
+    }
+    SECTION("kill switch, no read is wired") {
+        reason = Reason::KillSwitched;
+        fx.wire_refusal_reads = false;
+    }
+    SECTION("kill switch, reads on") { reason = Reason::KillSwitched; }
+    SECTION("permission, the arming check answers permitted") { reason = Reason::Forbidden; }
+    SECTION("permission, the arming check cannot answer") {
+        reason = Reason::Forbidden;
+        arming_after_create = unreadable;
+    }
+
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+    if (arming_after_create)
+        fx.arming.insert_or_assign("alice", *arming_after_create);
+    fx.on_dispatch = [reason](const Sent&) { return refused(reason); };
+
+    runner.tick();
+    CHECK(fx.sent.size() == 1);
+    CHECK(fx.job(job).reason == ends_as);
+    if (ends_as.empty()) {
+        CHECK(fx.job(job).status == "running");
+        CHECK(fx.count_state(job, "pending") == 3); // the claim was reverted
+        REQUIRE(fx.unconfirmed.size() == 1);
+        CHECK(fx.unconfirmed.front().first == job);
+        CHECK(fx.unconfirmed.front().second == yuzu::server::detail::to_string(reason));
+        CHECK(fx.ends.empty());
+    } else {
+        CHECK(fx.job(job).status == "failed");
+        CHECK(fx.unconfirmed.empty());
+    }
+}
+
+TEST_CASE("FileSearchJobRunner: a refusal reason with no question reads nothing and holds the job",
+          "[pg][file_search_job]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const Reason reason = GENERATE(Reason::ApprovalRequired, Reason::SecretUnavailable);
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+    const std::size_t asked_at_create = fx.arming_asked.size();
+    fx.on_dispatch = [reason](const Sent&) { return refused(reason); };
+
+    runner.tick();
+    CHECK(fx.arming_asked.size() == asked_at_create);
+    CHECK(fx.exists_asked.empty());
+    CHECK(fx.kill_asks == 0);
+    CHECK(fx.unconfirmed.empty());
+    CHECK(fx.job(job).status == "running");
+    CHECK(fx.count_state(job, "pending") == 3);
+}
+
+TEST_CASE("FileSearchJobRunner: a held refused job asks again and ends once the answer is definite",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+    fx.on_dispatch = [](const Sent&) {
+        return refused(yuzu::server::detail::DispatchDenialReason::Forbidden);
+    };
+    // The confirming read throws: the claim is already reverted, and the job stays active.
+    fx.on_arming = [] { throw std::runtime_error("arming boom"); };
+    runner.tick();
+    REQUIRE(fx.errors.size() == 1);
+    CHECK(fx.errors.front().first == job);
+    CHECK(fx.job(job).status == "running");
+    CHECK(fx.count_state(job, "pending") == 3);
+
+    fx.on_arming = nullptr;
+    fx.arming.insert_or_assign("alice", AdminAnswer{std::unexpected(std::string("not read"))});
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.job(job).status == "running");
+    CHECK(fx.unconfirmed.size() == 1);
+
+    fx.arming.insert_or_assign("alice", AdminAnswer{false});
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.job(job).status == "failed");
+    CHECK(fx.job(job).reason == "file_retrieval_read_denied");
+}
+
+TEST_CASE("FileSearchJobRunner: a refused slice whose revert the store cannot apply",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(1));
+    // Fails only the write `revert_claim` makes.
+    fx.exec("CREATE FUNCTION file_search_job_store.fault() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION 'injected fault'; END $$");
+    fx.exec("CREATE TRIGGER fault BEFORE UPDATE ON file_search_job_store.job_device "
+            "FOR EACH ROW WHEN (OLD.state = 'in_flight' AND NEW.state = 'pending') "
+            "EXECUTE FUNCTION file_search_job_store.fault()");
+    fx.on_dispatch = [](const Sent&) {
+        return refused(yuzu::server::detail::DispatchDenialReason::Forbidden);
+    };
+
+    SECTION("a definite no ends the job, and the end settles the device") {
+        fx.arming.insert_or_assign("alice", AdminAnswer{false});
+        runner.tick();
+        CHECK(fx.job(job).status == "failed");
+        CHECK(fx.job(job).reason == "file_retrieval_read_denied");
+        CHECK(fx.count_state(job, "in_flight") == 0);
+        CHECK(fx.count_state(job, "unknown") == 1);
+    }
+    SECTION("an unanswerable read holds the job, and the answer timeout frees the device") {
+        fx.arming.insert_or_assign("alice", AdminAnswer{std::unexpected(std::string("not read"))});
+        runner.tick();
+        CHECK(fx.job(job).status == "running");
+        CHECK(fx.count_state(job, "in_flight") == 1);
+        CHECK(fx.unconfirmed.size() == 1);
+
+        fx.exec("DROP TRIGGER fault ON file_search_job_store.job_device");
+        fx.on_dispatch = nullptr;
+        fx.now += fsj::kSliceAnswerTimeoutMs + 1;
+        runner.tick();
+        const auto device = fx.device(job, agents(1).front());
+        CHECK(device.stalls == 1);
+        CHECK(device.reason == "answer_timeout");
+        CHECK(device.state == "in_flight"); // and it is tried again
+        CHECK(fx.sent.size() == 2);
+    }
 }
 
 TEST_CASE("FileSearchJobRunner: a budget that never covers the list still reaches every job",
@@ -2135,7 +2365,8 @@ TEST_CASE("FileSearchJobRunner: the trial window opens at the first dispatch, no
     SECTION("held by an authority that cannot answer") {
         fx.visibility.insert_or_assign("alice", unknown());
     }
-    SECTION("refused by the dispatch chokepoint") {
+    // The fake arming check answers permitted, so the refusal is not confirmed.
+    SECTION("refused by the dispatch chokepoint, unconfirmed by the arming check") {
         fx.on_dispatch = [](const Sent&) {
             ConfinedDispatchOutcome outcome;
             outcome.denied = yuzu::server::detail::DispatchDenial{
