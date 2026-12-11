@@ -334,9 +334,12 @@ STDERR_TAIL = 2000
 # Any other OSError is about git, as is one with no errno: git missing, not executable or not a
 # program this system can run, a link loop or a file where a directory should be on its path,
 # or a binary that is busy. On Windows a git.exe that is not a program is EINVAL (read here as
-# git's), and an argument list too long is WinError 206, which Python reports as ENOENT; the
-# arguments run_git passes are fixed, so that one does not arise.
+# git's), but so are two system faults, which are therefore named by their Windows error code
+# (SYSTEM_WINERRORS); and an argument list too long is WinError 206, which Python reports as
+# ENOENT (the arguments run_git passes are fixed, so that one does not arise).
 SYSTEM_ERRNOS = (errno.EMFILE, errno.ENFILE, errno.E2BIG, errno.ENOMEM, errno.EAGAIN)
+# ERROR_NO_SYSTEM_RESOURCES and ERROR_COMMITMENT_LIMIT (the paging file is too small).
+SYSTEM_WINERRORS = (1450, 1455)
 
 
 def stderr_tail(raw):
@@ -344,7 +347,8 @@ def stderr_tail(raw):
     err = (raw or b"").decode("utf-8", "replace").strip()
     if len(err) <= STDERR_TAIL:
         return err
-    return f"[{len(err) - STDERR_TAIL} of {len(err)} characters dropped from the start] ...{err[-STDERR_TAIL:]}"
+    dropped = f"[{len(err) - STDERR_TAIL} of {len(err)} characters dropped from the start]"
+    return f"{dropped} ...{err[-STDERR_TAIL:]}"
 
 
 def run_git(root, *args, env=None, note=""):
@@ -366,7 +370,7 @@ def run_git(root, *args, env=None, note=""):
         detail = f": {err}" if err else ""
         raise RuntimeError(f"git {args[0]} failed in {root}{detail}{note}; this lint needs a git checkout") from e
     except OSError as e:
-        if e.errno in SYSTEM_ERRNOS:
+        if e.errno in SYSTEM_ERRNOS or getattr(e, "winerror", None) in SYSTEM_WINERRORS:
             raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; the system could "
                                f"not start a process, which is not a fault of git (the error says why)") from e
         # git missing from PATH, not executable, or not a program this system can run
@@ -668,8 +672,9 @@ def tag_mover_problems(name, doc):
 # tests/test_image_vuln_gate.py counts mentions in other places (jobs_of() keeps every line of a
 # job but one that is only a comment), so the remedy names both.
 MENTION_COUNTS = ("A mention in a `run` counts as a call (a comment or an echo, say), and "
-                  "tests/test_image_vuln_gate.py counts one anywhere in the job but a line that is only a "
-                  "comment (a step name, say): if the job does not move a tag, reword every mention instead.")
+                  "tests/test_image_vuln_gate.py counts one anywhere in the job except on a line that is only "
+                  "a comment, so a step name counts too: if the job does not move a tag, reword every mention "
+                  "instead.")
 # Where else a new published image must be listed. tests/test_image_vuln_gate.py
 # (publish_job_list_errors) and tests/test_image_publish.py check these lists against release.yml
 # (#9726), but the refusal names them so the author need not wait for those failures (in CI they run
@@ -1011,9 +1016,9 @@ class SelfTest(unittest.TestCase):
         cases["tag mover's refusal names the other image lists"] = (
             r + NEW_PUBLISH_JOB, "GATED_PUSH_JOBS. " + MENTION_COUNTS + " " + NEW_IMAGE_LISTS)
         self.assertEqual(MENTION_COUNTS, "A mention in a `run` counts as a call (a comment or an echo, say), and "
-                                         "tests/test_image_vuln_gate.py counts one anywhere in the job but a line "
-                                         "that is only a comment (a step name, say): if the job does not move a "
-                                         "tag, reword every mention instead.")
+                                         "tests/test_image_vuln_gate.py counts one anywhere in the job except on a "
+                                         "line that is only a comment, so a step name counts too: if the job does "
+                                         "not move a tag, reword every mention instead.")
         cases["a mention of the tag mover in an echo counts"] = (
             r + NEW_PUBLISH_JOB.replace('run: exec scripts/ci/image-publish.sh tag "$RUNNER_TEMP/g" b 1 "$REF" "$TAG"',
                                         "run: echo 'image-publish.sh tag runs in release.yml'"),
@@ -1561,9 +1566,15 @@ class SelfTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, r"Not a directory.*; this lint needs git$"):
                     run_git(ROOT, "ls-files", env={"PATH": path_file})
         self.assertEqual(set(SYSTEM_ERRNOS), {errno.EMFILE, errno.ENFILE, errno.E2BIG, errno.ENOMEM, errno.EAGAIN})
-        for code in SYSTEM_ERRNOS:
-            error = OSError(code, os.strerror(code))
-            with self.subTest(errno=errno.errorcode[code]), \
+        self.assertEqual(SYSTEM_WINERRORS, (1450, 1455))
+        # On Windows CPython reports both as EINVAL, the errno of a git.exe that is not a program,
+        # so only the Windows code tells them apart (set by hand here, as only Windows sets it).
+        system_errors = [OSError(code, os.strerror(code)) for code in SYSTEM_ERRNOS]
+        for winerror in SYSTEM_WINERRORS:
+            system_errors.append(OSError(errno.EINVAL, os.strerror(errno.EINVAL)))
+            system_errors[-1].winerror = winerror
+        for error in system_errors:
+            with self.subTest(errno=errno.errorcode[error.errno], winerror=getattr(error, "winerror", None)), \
                     mock.patch(f"{__name__}.run_bounded", side_effect=error), \
                     self.assertRaises(RuntimeError) as cm:
                 run_git(ROOT, "ls-files")
