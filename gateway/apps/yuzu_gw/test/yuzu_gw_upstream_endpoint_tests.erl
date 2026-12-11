@@ -75,6 +75,10 @@ real_channel_test_() ->
       {timeout, 60, fun flush_avoids_nothing_when_the_closed_endpoint_is_down/0}},
      {"the planned stop's last gasp sends a held notice even when every endpoint is open",
       {timeout, 60, fun last_gasp_sends_with_no_closed_endpoint/0}},
+     {"the last gasp sends every held notice to the healthy endpoint while the other is hung and open",
+      {timeout, 60, fun last_gasp_avoids_a_hung_endpoint/0}},
+     {"the last gasp avoids nothing when no endpoint is closed and connected",
+      {timeout, 60, fun last_gasp_plan_avoids_nothing_without_a_closed_endpoint/0}},
      {"a guardian forward is dropped, counted, while no endpoint is closed",
       {timeout, 60, fun guardian_forward_dropped_with_no_closed_endpoint/0}},
      {"the heartbeat flush avoids an endpoint whose breaker is open and takes no probe",
@@ -282,15 +286,51 @@ last_gasp_sends_with_no_closed_endpoint() ->
         ?assertEqual(1, rpc_calls(a, notify) + rpc_calls(b, notify))
     end).
 
+%% One hung (open, still connected) and one healthy: the last gasp must not round-robin held
+%% notices onto the hung server, where they would time out and be counted lost.
+last_gasp_avoids_a_hung_endpoint() ->
+    with_world(#{threshold => 1}, fun() ->
+        set_mode(b, hang),
+        ok = drive_until(fun() -> state(2) =:= open end, fun reg/0),
+        ?assertEqual(closed, state(1)),
+        Snap = #{1 => 0, 2 => 0},
+        %% a is closed and connected, b is open and still connected: a notice of the last gasp goes
+        %% to a alone, not round-robin onto the hung server.
+        ?assertMatch(#{avoid := [2], targets := [1], probe := undefined},
+                     yuzu_gw_upstream:last_gasp_plan(Snap)),
+        %% (a planned call honours `avoid' and `targets': see the heartbeat flush and failover cases)
+        ok
+    end).
+
+%% Nothing closed with a connection: nothing is avoided (the call must be sent).
+last_gasp_plan_avoids_nothing_without_a_closed_endpoint() ->
+    with_world(#{threshold => 1}, fun() ->
+        set_mode(a, hang), set_mode(b, hang),
+        ok = drive_until(fun() -> lists:all(fun(S) -> S =:= open end, states()) end, fun reg/0),
+        ?assertMatch(#{avoid := [], targets := [1, 2]}, yuzu_gw_upstream:last_gasp_plan(#{1 => 0, 2 => 0}))
+    end).
+
 guardian_forward_dropped_with_no_closed_endpoint() ->
     with_world(#{threshold => 1, reset => 600, max_reset => 600}, fun() ->
         set_mode(a, hang), set_mode(b, hang),
         ok = drive_until(fun() -> lists:all(fun(S) -> S =/= closed end, states()) end, fun reg/0),
         ok = wait_until(fun() -> lists:member(half_open, states()) end),
-        Before = counter({a, guardian}) + counter({b, guardian}),
-        yuzu_gw_upstream:forward_guardian_message(<<"agent-9">>, #{plugin => <<"__guard__">>}),
-        receive after 300 -> ok end,
-        ?assertEqual(Before, counter({a, guardian}) + counter({b, guardian}))
+        Test = self(),
+        Handler = {?MODULE, guardian_drop, erlang:unique_integer([positive])},
+        ok = telemetry:attach(Handler, [yuzu, gw, guardian, forward_dropped],
+                              fun(_E, _M, Meta, _C) -> Test ! {forward_dropped, Meta} end, undefined),
+        try
+            Before = counter({a, guardian}) + counter({b, guardian}),
+            %% The aggregate is half_open with no endpoint closed: the forward is dropped and
+            %% COUNTED at the gate. (Without the gate it would be counted accepted and then refused
+            %% locally with circuit_open; no listener sees either, so the counter is the evidence.)
+            yuzu_gw_upstream:forward_guardian_message(<<"agent-9">>, #{plugin => <<"__guard__">>}),
+            Meta = receive {forward_dropped, M} -> M after 5000 -> timeout end,
+            ?assertMatch(#{reason := <<"circuit_open">>}, Meta),
+            ?assertEqual(Before, counter({a, guardian}) + counter({b, guardian}))
+        after
+            telemetry:detach(Handler)
+        end
     end).
 
 heartbeat_flush_avoids_open_endpoint() ->

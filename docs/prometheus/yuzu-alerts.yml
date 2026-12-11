@@ -1648,9 +1648,9 @@ groups:
         # half_open series of EVERY configured endpoint at 0 when the gateway
         # starts, so the FIRST open of an endpoint is a 0 -> 1 step that
         # increase() sees (an unseeded first open is invisible to it).
-        # Known gap, only with upstream_idle_probe=false or an endpoint that answers no
-        # probe (the gateway probes a half_open endpoint with an empty BatchHeartbeat
-        # when no call does): a half_open breaker that nothing decides makes no
+        # Known gap, only with upstream_idle_probe=false (otherwise the gateway probes a
+        # half_open endpoint with an empty BatchHeartbeat when no call does, and an
+        # unanswered probe reopens it): a half_open breaker that nothing decides makes no
         # transition, so clause 1 clears 5 minutes after the last open while the
         # breaker is still not closed; yuzu_gw_upstream_endpoint_state still reads 2.
         # INITIAL thresholds, to be tuned on a real deployment.
@@ -1682,8 +1682,8 @@ groups:
             own alerts cover it. A server that is up but hung (a frozen process, a
             stuck database) shows as yuzu_gw_upstream_rpc_errors_total rising with
             code="timeout" while yuzu_gw_upstream_endpoint_connection_up for it
-            is 1. A half-open endpoint is probed by the gateway (an empty BatchHeartbeat when
-            nothing else is waiting), so it closes within about one probe after the server
+            is 1. A half-open endpoint is probed by the gateway (an empty BatchHeartbeat whenever
+            no probe of that endpoint is out), so it closes within about one probe after the server
             answers; one that stays at 2 with connection_up 1 is answering no probe. A dead endpoint beside a healthy one is never
             charged, so its breaker stays closed and only connection_up 0 shows it. For
             a server that is reachable but failing, read
@@ -1709,8 +1709,8 @@ groups:
         # /readyz calls usable, which counts a half_open endpoint (it is about to be
         # probed), so a hung pair cycling open (10-30 s) and half_open (one RPC timeout)
         # reads 1 for part of every cycle and would reset this rule's 3-minute hold
-        # for ever; and a half_open endpoint that answers no probe stays
-        # half_open and reads usable for ever. Here a half_open endpoint is not
+        # for ever; and, with upstream_idle_probe=false, a half_open endpoint nothing probes
+        # stays half_open and reads usable for ever. Here a half_open endpoint is not
         # closed, so those cases fire. The converse is accepted: /readyz can answer
         # 200 (a half_open endpoint, about to be probed) while this fires, and a
         # half_open endpoint beside a closed one never fires it.

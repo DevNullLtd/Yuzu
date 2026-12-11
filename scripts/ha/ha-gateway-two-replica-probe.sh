@@ -738,10 +738,14 @@ cmd_settletime() {
 #     the hang really cost calls;
 #   - at least one gateway opened the HUNG endpoint's breaker (otherwise nothing was exercised);
 # then `docker unpause`, and within the recovery time every gateway's two endpoints read closed again, every
-# agent is registered again (no route loss), and both ADR-2002 §7g gate counters did not rise on either replica.
+# agent is registered again (no route loss). The two ADR-2002 §7g gate counters (unknown_session and
+# replay_no_delivery_path) are REPORTED per replica, not required flat: this scenario restarts the whole fleet
+# while a replica hangs, so they rise and drain over minutes, longer than the recovery window; their criterion
+# is `converge`, after its settle time.
 # It needs a rig made with `up --upstream pair`. The RUN COUNT is part of the result (runs=, passed=): one run is
 # an anecdote. A pass is evidence for this rig, this fleet size and this run count only; it advances #5648 and
-# lifts no gate. NOT RUN by the commit that added it (no rig was up): the first run is the first test of this code.
+# lifts no gate. Run history: docs/ha-spikes/ws13-6-two-replica-probe.md (five attempts of three runs: 0, 0, 0, 3 and
+# 3 passed; the last two under changed pass conditions).
 HUNG_REPLICA=server-2
 HUNG_ENDPOINT="server-2:50055"
 HEALTHY_ENDPOINT="server:50055"

@@ -422,7 +422,7 @@
 %%%                                          100..60000)
 %%%   upstream_idle_probe                 - with several endpoints, probe a half_open
 %%%                                          endpoint with an empty BatchHeartbeat
-%%%                                          when no call does (default true)
+%%%                                          whenever none is out (default true)
 %%%   upstream_{register,replay,inventory}_concurrency,
 %%%   upstream_{register,inventory}_queue_max - permits and wait queues, see
 %%%                                          yuzu_gw_upstream_regulator
@@ -485,7 +485,7 @@
 %% their states for /readyz and the gauges, the endpoints a caller that sends no
 %% breaker result (the heartbeat flush) should avoid, and the endpoint labels.
 -export([endpoint_states/0, avoid_set/0, endpoint_labels/0]).
--export([do_rpc/6, take_probe_token/2]).  %% for testing (the failover and avoid rules of one call; the probe token)
+-export([do_rpc/6, take_probe_token/2, last_gasp_plan/1]).  %% for testing (the failover and avoid rules of one call; the probe token)
 -export([classify_tls_error/1]).  %% for testing (R-3 TLS-error classifier)
 -export([call_timeout/0]).        %% for testing (upstream_call_timeout_ms validation)
 %% The streams the lanes other than the permit pools can hold open on the
@@ -520,7 +520,7 @@
 -define(MIN_CALL_TIMEOUT_MS, 100).
 -define(MAX_CALL_TIMEOUT_MS, 300000).
 -define(DEFAULT_RPC_TIMEOUT_MS, 5000).
-%% The pause before an idle probe that reached no server reports, so it cannot repeat at the speed of a local refusal.
+%% The margin after a probe token's hold before the idle-probe tick looks again.
 -define(IDLE_PROBE_PAUSE_MS, 1000).
 -define(MAX_RPC_TIMEOUT_MS, 60000).
 %% Kept back from a caller's deadline for its answer to travel back to the agent,
@@ -3106,7 +3106,7 @@ probe_idle_half_open(State) ->
 %% answers or the token's hold passes); a failed probe reopens the endpoint, and its next
 %% half_open cycle sends another. With one endpoint there is no token and every call passes
 %% while half_open, so nothing is sent.
-idle_probe(PE, Token, #state{eps = Eps} = State) when map_size(Eps) > 1 ->
+idle_probe(PE, Token, #state{eps = Eps, mode = running} = State) when map_size(Eps) > 1 ->
     case application:get_env(yuzu_gw, upstream_idle_probe, true) of
         false -> release_probe(token_of(PE, State), Token), State;
         _     -> start_idle_probe(PE, Token, State)
@@ -3129,22 +3129,28 @@ start_idle_probe(PE, Token, #state{eps = Eps} = State) ->
         %% breaker neither counts it a failure nor a success) is read as a success here, or a
         %% half_open endpoint that answers every probe that way would be probed again at once,
         %% for ever. A call that never reached a server (a local refusal, an encode fault) is
-        %% no answer: it is reported after a pause, so it cannot loop at the speed of a local
-        %% refusal.
-        R = case R0 of
-                {ok, _}                  -> R0;
-                {local_error, _}         -> timer:sleep(?IDLE_PROBE_PAUSE_MS), R0;
-                {error, too_many_streams} -> timer:sleep(?IDLE_PROBE_PAUSE_MS), R0;
-                _ -> case is_breaker_failure(R0) of
-                         true  -> R0;
-                         false -> {ok, #{}}
-                     end
-            end,
-        gen_server:cast(?SERVER, {rpc_result, Gen, R, Info})
+        %% no answer and is not reported at all: the token expires and the tick probes again.
+        case R0 of
+            {ok, _} ->
+                gen_server:cast(?SERVER, {rpc_result, Gen, R0, Info});
+            {local_error, _} ->
+                ok;   %% no answer and no verdict: the token expires and the tick re-probes
+            {error, too_many_streams} ->
+                ok;   %% a local refusal is no verdict on the server either
+            _ ->
+                R = case is_breaker_failure(R0) of
+                        true  -> R0;
+                        false -> {ok, #{}}
+                    end,
+                gen_server:cast(?SERVER, {rpc_result, Gen, R, Info})
+        end
     end),
     %% Nothing else runs drain on a quiet fleet: if the worker never reports (it was killed),
     %% this wakes the process once the probe's token has expired, and the endpoint is probed again.
-    _ = erlang:send_after(Timeout + ?PROBE_TOKEN_SLACK_MS + ?IDLE_PROBE_PAUSE_MS, self(), idle_probe_tick),
+    %% The token is held for the longer of the two probe deadlines (the notification probe's
+    %% when it was taken in drain/1's half_open clause), so the tick waits for that.
+    Hold = max(Timeout, State#state.notify_probe_timeout_ms),
+    _ = erlang:send_after(Hold + ?PROBE_TOKEN_SLACK_MS + ?IDLE_PROBE_PAUSE_MS, self(), idle_probe_tick),
     State.
 
 %% The endpoint a half_open probe is sent to, with its probe token taken: the
@@ -3213,6 +3219,16 @@ drain_unacked(#state{notify_pids = Pids, notify_unacked_pids = UPids} = State) -
             end
     end.
 
+%% The plan of a notice sent during the last gasp: avoid what avoid_set/0 avoids, so a notice
+%% is not sent to a hung server while a healthy one can carry it, and nothing when no closed
+%% endpoint has a connection (a call planned the usual way would answer circuit_open and the
+%% notice would be counted lost unsent).
+-spec last_gasp_plan(#{pos_integer() => non_neg_integer()}) -> map().
+last_gasp_plan(Snap) ->
+    Avoid = avoid_set(),
+    All = lists:sort(maps:keys(Snap)),
+    #{avoid => Avoid, targets => All -- Avoid, snap => Snap, probe => undefined}.
+
 %% One notification send on its own monitored worker. The result goes to this
 %% process before the worker exits, so it is in the mailbox ahead of the 'DOWN'
 %% that frees the slot.
@@ -3226,13 +3242,14 @@ spawn_notify(Key, {AgentId, Notification} = Ev, #state{notify_pids = Pids, cb_ge
         %% Never retried (ordered pairs, fenced by stream_home_id; the gateway holds,
         %% acknowledges and resends its own), never a probe; it avoids endpoints that
         %% are not closed.
-        %% The last gasp (mode `flushing') is the only chance to send what is held, so it
-        %% avoids no endpoint: with no endpoint closed a planned call would answer
-        %% circuit_open and count the notice lost without sending it.
+        %% The last gasp (mode `flushing') is the only chance to send what is held, and a
+        %% planned call with no endpoint closed would answer circuit_open and count the notice
+        %% lost without sending it. So it avoids exactly what avoid_set/0 does: the endpoints
+        %% that are not closed while a closed endpoint with a connection exists (a notice
+        %% is not sent to a hung server while a healthy one can carry it), and NOTHING when
+        %% there is none.
         Mode = case Flushing of
-                   true  -> #{plan => #{avoid => [], targets => lists:sort(maps:keys(Snap)),
-                                        snap => Snap, probe => undefined},
-                              failover => none};
+                   true  -> #{plan => last_gasp_plan(Snap), failover => none};
                    false -> #{probe => false, failover => none, snap => Snap}
                end,
         {R, Info} = do_rpc('NotifyStreamStatus', Notification, notify_stream, #{}, Timeout, Mode),
