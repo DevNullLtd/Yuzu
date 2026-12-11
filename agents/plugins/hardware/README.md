@@ -59,7 +59,7 @@ flowchart LR
 - **`drivers_inventory` / Linux** — signed state is derived from the per-module taint flag E only; signer, INF, hardware id and date have no Linux source
 - **`machine_id` / macOS** — no OS machine identifier beyond the hardware UUID `system` already reports: one unsupported status row, macos:os_machine_id:absent
 - **`machine_id` / Linux** — not read yet: one unsupported status row, linux:planned
-- **`memory` / macOS** — one aggregate row: total, memory type and manufacturer; no per-DIMM breakdown (macOS has no public per-DIMM API)
+- **`memory` / macOS** — one aggregate row, no per-DIMM breakdown (macOS has no public per-DIMM API); type and manufacturer are read where system_profiler reports its two top-level fields (measured on one Apple Silicon host), else unknown and - with macos:system_profiler_memory:aggregate_fields_absent
 - **`memory` / Linux** — falls back to the aggregate MemTotal from /proc/meminfo (no per-DIMM detail) when dmidecode is unavailable or unprivileged
 - **`swap` / Linux** — not read yet: one unsupported status row, linux:planned
 <!-- END GENERATED -->
