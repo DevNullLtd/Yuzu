@@ -269,14 +269,16 @@ machine-health audit exemption" bullet above (Workstream E) narrowed
 piecemeal, and is the durable fix that `docs/user-manual/server-admin.md`'s
 matching PR2 Upgrade Notes entry's own **"This note does not claim the
 underlying class is fully closed"** caveat anticipated. **For any
-assessment period that ends before 2026-08-18, treat a service-scoped token
+assessment period that includes any time before 2026-08-18, treat a service-scoped token
 as having had the reach of its minting principal's `ITServiceOwner`
 grants, not the reach of its own service tag, on any route gated solely
 by `require_permission`/`require_scoped_permission` that lacked its own
-per-request confinement.** Three items remain open: (1)
+per-request confinement.** Three items stand: (1)
 whoever can set an agent's `service` tag effectively moves that agent's
-scope membership, and that write path is not hardened (ADR-1006
-Consequences); (2) a known remainder of the per-file `deny_service_scoped_*`
+scope membership; the pre-write-tag race on that write and the agent's own
+`Register` sync path are hardened (#3289, ADR-1006 Consequences), so what
+remains is that a holder of a legitimate `Tag:Write` can move an agent
+between services; (2) a known remainder of the per-file `deny_service_scoped_*`
 family (`PreflightRoutes`, `schedule_routes.*`, and inline checks in
 device/network/inventory/Echo routes) names a `.permission` that
 cannot admit a service-scoped caller — the same false-self-remediation
@@ -536,7 +538,9 @@ staging/execution (`DeploymentRoutes`) —
 intersects its resolved
 target set against ONE derived visibility decision (`derive_exec_visible` →
 `dispatch_confined_arms`) before sending; no surface keeps its own
-arm-classification copy. A service-scoped token is confined to
+arm-classification copy. **For any assessment period that includes any time before 2026-08-14
+(`14f4e8969c`), `/auto` deployment staging and execution (`DeploymentRoutes`)
+dispatched under system authority with no per-device confinement.** A service-scoped token is confined to
 devices tagged with its own service on every one of those surfaces; a global
 administrator, a JIT-elevated session, or a legacy-RBAC-disabled admin remains
 full-fleet (their actual authority, not a bypass); the derivation fails
