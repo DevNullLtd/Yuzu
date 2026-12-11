@@ -1358,8 +1358,9 @@ add_agent_monitor(AgentId, MonRef, #state{monitor_refs = Mons, agent_mons = ByAg
                 agent_mons = ByAgent#{AgentId => MonRef}}.
 
 %% A DOWN for MonRef: the monitor is spent. The by-agent entry goes only if it
-%% is this monitor (it always is: a replaced monitor is demonitored with its
-%% DOWN flushed).
+%% is this monitor (it always is: a replaced monitor is demonitored and leaves
+%% both maps, so a DOWN it had already queued is ignored by handle_info/2,
+%% which looks the reference up).
 remove_agent_monitor(AgentId, MonRef, #state{monitor_refs = Mons, agent_mons = ByAgent} = State) ->
     ByAgent2 = case ByAgent of
         #{AgentId := MonRef} -> maps:remove(AgentId, ByAgent);

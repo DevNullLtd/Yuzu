@@ -91,7 +91,8 @@
 
     %% Registers refused at the edge, before any upstream call (#4632)
     [yuzu, gw, register, refused],
-    %% Owner starts ended because their Subscribe stream was gone
+    %% Owner starts abandoned before registering: their Subscribe stream was
+    %% gone, or the gateway had stopped waiting for them to register
     [yuzu, gw, agent, stale_start],
     [yuzu, gw, owner_starts, in_flight],
 
@@ -320,7 +321,8 @@ handle_event([yuzu, gw, register, refused], #{count := N}, Meta, _Config) ->
     end,
     prometheus_counter:inc(yuzu_gw_register_refused_total, [Reason], N);
 
-%% An owner start that ended before registering: its Subscribe stream was gone.
+%% An owner start abandoned before registering: its Subscribe stream was gone,
+%% or the gateway had stopped waiting for it to register.
 handle_event([yuzu, gw, agent, stale_start], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_agent_stale_starts_total, N);
 handle_event([yuzu, gw, owner_starts, in_flight], #{count := N}, _Meta, _Config) ->
