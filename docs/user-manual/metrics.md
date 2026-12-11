@@ -2313,7 +2313,7 @@ marker with its consumer is tracked in #6933). An agent whose heartbeat carries 
 status tags (or an oversized tag) has **all** its tags dropped by the gateway and vanishes from
 every dedup count; the gateway counts this as
 `yuzu_gw_heartbeat_buffer_dropped_total{reason="heartbeat_oversize"}`, which no shipped alert
-watches yet (#6934).
+watches yet (#9775).
 
 ### Agent KV store heartbeat tags
 
@@ -3767,7 +3767,8 @@ tag limit loses.
 **Heartbeat tag limit.** The gateway screens each heartbeat before it forwards it. A heartbeat with
 more than 512 status tags, a tag key or value over 64 KiB, or tags over 256 KiB in all has **every one
 of its status tags removed**, and is normally still forwarded without them
-(`yuzu_gw_heartbeat_buffer_dropped_total{reason="heartbeat_oversize"}` counts it). For this family that
+(`yuzu_gw_heartbeat_buffer_dropped_total{reason="heartbeat_oversize"}` counts it, and no shipped alert
+watches that counter yet: #9775). For this family that
 means an agent over the limit loses both Registry and File sets, and every other tag-fed gauge, for
 that beat, and **no `..._tag_rejected` gauge moves**: a whole absent set is skipped, neither measured
 nor rejected. The agent only leaves `_reporting`, so a fall in `_reporting` with `_tag_rejected` at `0`
