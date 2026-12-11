@@ -2260,7 +2260,7 @@ and levels the agent sends.
   token). A section
   whose row count already disagrees reports the count token alone, and an `unavailable` or
   `permission_denied` section is never compared.
-  Chassis, board and DIMM serial numbers are personal data on the same footing as the
+  Chassis, board and DIMM serial numbers, the Fibre Channel port and node WWNs and the iSCSI initiator, target and portal values (declared, and read on no OS in this build) are personal data on the same footing as the
   device serial and system UUID. Agents keep working unchanged; upgrade the server
   before the agents.
 - **Bulk pull.** To read every stored record without one call per device, page through

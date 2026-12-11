@@ -650,7 +650,9 @@ sync, defeating the hash-skip protocol.
   read that stays hung or keeps failing keeps it from updating.
 - **Scope / privacy.** Machine-scope only (no per-user data), but serial/UUID/MAC
   are device-persistent identifiers — treat as potentially personal data where a
-  device is person-assigned. The same **`--inventory-disable`** flag suppresses
+  device is person-assigned. The `fc_hba` and `iscsi` sections declare Fibre Channel port and
+  node WWNs and iSCSI initiator, target and portal values, identifiers of the same kind; no OS is
+  read for them in this build. The same **`--inventory-disable`** flag suppresses
   `device_ci` along with the other sources (it gates the whole daily-sync thread). A volume
   or partition mount point under a user profile or under `/Volumes` is replaced with
   `[redacted]` before it is sent. That removes one route to a personal name and is not a
