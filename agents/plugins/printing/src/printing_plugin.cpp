@@ -12,6 +12,10 @@
  *                    name/title — see printing_parsers.hpp's file banner for
  *                    the retention posture), status, submitted_at (ISO-8601
  *                    UTC), size in bytes.
+ *   "printer_connections" — one row per printer connection of the signed-in user, in the
+ *                    same row shape as "printers". A session action (see kSessionActions): on
+ *                    Windows it runs in each signed-in user's session, never in the daemon, and
+ *                    the rows name that user; on macOS and Linux it answers one unsupported row.
  *   "clear_queue" — cancels EXACTLY ONE job (`printer` + `job_id`, both
  *                   required) via SetJobW(JOB_CONTROL_CANCEL) on Windows or
  *                   an IPP Cancel-Job over the CUPS Unix domain socket on
@@ -120,6 +124,23 @@ namespace {
 
 using namespace yuzu::printing;
 
+// Descriptor notes shared by both kActionDescriptors tables (the tables are per OS leg of the build,
+// the declaration is not).
+constexpr const char* kLocalPrintersNote =
+    "local printers only; a signed-in user's printer connections are answered by printer_connections";
+constexpr const char* kConnectionsWindowsNote =
+    "runs in each signed-in user's session, never in the agent service; rows name that user; "
+    "not_reachable when nobody is signed in";
+constexpr const char* kConnectionsUnsupportedNote =
+    "Windows only: a CUPS queue belongs to the system and is listed by printers";
+
+// The one action that runs in a signed-in user's session. Never #ifdef'd: os_mask says where it applies,
+// so the declaration is read from the real library on every OS. On Linux and macOS the action stays in
+// the daemon and answers kPrinterConnectionsUnsupportedRow.
+const YuzuSessionAction kSessionActions[] = {
+    {"printer_connections", YUZU_SESSION_OS_WINDOWS, 30, nullptr},
+};
+
 std::atomic<uint32_t> g_request_id{1};
 
 uint32_t next_request_id() {
@@ -131,6 +152,10 @@ uint32_t next_request_id() {
 // Used to open the handle for every read (EnumJobsW/GetJobW). Confirmed by
 // P93-2's the-rig measurement (admin and SYSTEM, both cancel paths below).
 constexpr DWORD kReadDesiredAccess = PRINTER_ACCESS_USE;
+
+// The two EnumPrintersW flag sets printing_parsers.hpp names (that header includes no SDK header).
+static_assert(kDaemonPrinterEnumFlags == static_cast<uint32_t>(PRINTER_ENUM_LOCAL));
+static_assert(kSessionPrinterEnumFlags == static_cast<uint32_t>(PRINTER_ENUM_CONNECTIONS));
 
 // Round-3 review Should-fix: failure tokens for the Windows leg, mirroring
 // the POSIX leg's <os>:<source>:<detail> taxonomy (kTokConnectFailed et al.
@@ -149,9 +174,10 @@ constexpr std::string_view kTokOpenPrinterFailed = "windows:winspool:open_printe
 
 // Round-3 review Should-fix: EnumPrintersW/EnumJobsW are plain synchronous
 // calls with no cancellation of their own. PRINTER_ENUM_CONNECTIONS
-// specifically requests enumeration of network-connected printer mappings,
-// which Windows documents as able to block for an extended period against
-// an unreachable print server -- bounding the WAIT (yuzu::shared::
+// (printer_connections, in the user's session) specifically requests
+// enumeration of network-connected printer mappings, which Windows documents
+// as able to block for an extended period against an unreachable print
+// server -- bounding the WAIT (yuzu::shared::
 // bounded_call, agents/shared/bounded_wait.hpp) keeps a stuck spooler from
 // pinning this plugin's dispatch thread indefinitely. This is an
 // availability bound only, not the dism_bounded_call.hpp plugin-unload UAF
@@ -293,11 +319,10 @@ struct JobEnumRaw {
 // empty); a first call that FAILS with needed==0 is a real error, never
 // silently treated as "no printers" (contrast the pre-fix version, which
 // returned an indistinguishable empty result either way).
-[[nodiscard]] PrinterEnumRaw enum_printers_raw_impl() {
+[[nodiscard]] PrinterEnumRaw enum_printers_raw_impl(DWORD flags) {
     PrinterEnumRaw result;
     DWORD needed = 0, returned = 0;
-    if (EnumPrintersW(PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS, nullptr, 2, nullptr, 0,
-                       &needed, &returned)) {
+    if (EnumPrintersW(flags, nullptr, 2, nullptr, 0, &needed, &returned)) {
         result.ok = true; // zero-size success: genuinely no printers
         return result;
     }
@@ -306,8 +331,8 @@ struct JobEnumRaw {
         return result;
     }
     std::vector<std::byte> buf(needed);
-    if (!EnumPrintersW(PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS, nullptr, 2,
-                        reinterpret_cast<LPBYTE>(buf.data()), needed, &needed, &returned)) {
+    if (!EnumPrintersW(flags, nullptr, 2, reinterpret_cast<LPBYTE>(buf.data()), needed, &needed,
+                        &returned)) {
         result.last_error = GetLastError();
         return result;
     }
@@ -328,9 +353,10 @@ struct JobEnumRaw {
 // both fold into the same not-ok, no-GetLastError() outcome as a genuine
 // win32 failure -- the caller's CONSTRAINED path doesn't need to
 // distinguish them, and PrinterEnumRaw's default-constructed ok=false
-// already means exactly that.
-[[nodiscard]] PrinterEnumRaw enum_printers_raw() {
-    auto result = bounded_call_tracked(enum_printers_raw_impl);
+// already means exactly that. The worker captures `flags` by value and owns
+// every buffer it fills, so an abandoned call touches nothing of the caller's.
+[[nodiscard]] PrinterEnumRaw enum_printers_raw(DWORD flags) {
+    auto result = bounded_call_tracked([flags] { return enum_printers_raw_impl(flags); });
     return result ? std::move(*result) : PrinterEnumRaw{};
 }
 
@@ -435,12 +461,14 @@ constexpr DWORD kMaxJobsPerPrinter = 5000;
     return std::format("EnumPrintersW failed, GetLastError={}", last_error);
 }
 
-int do_printers(yuzu::CommandContext& ctx) {
-    const auto raw = enum_printers_raw();
+// One read for `printers` (the daemon's local printers) and `printer_connections` (the signed-in
+// user's connections, in that user's session): the same rows, the same typed status.
+int write_printer_rows(yuzu::CommandContext& ctx, DWORD flags) {
+    const auto raw = enum_printers_raw(flags);
     if (!raw.ok) {
         ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
                                format_printer_enum_failure(raw.last_error));
-        ctx.write_output(std::format("printer|unavailable|{}", kTokEnumPrintersFailed));
+        ctx.write_output(format_printer_unavailable_row(kTokEnumPrintersFailed));
         return 0;
     }
     const std::wstring default_name = default_printer_name_raw();
@@ -467,9 +495,17 @@ int do_printers(yuzu::CommandContext& ctx) {
     return 0;
 }
 
+int do_printers(yuzu::CommandContext& ctx) {
+    return write_printer_rows(ctx, kDaemonPrinterEnumFlags);
+}
+
+int do_printer_connections(yuzu::CommandContext& ctx) {
+    return write_printer_rows(ctx, kSessionPrinterEnumFlags);
+}
+
 int do_jobs(yuzu::CommandContext& ctx, const yuzu::Params& params) {
     const std::string filter_printer{params.get("printer")};
-    const auto raw_printers = enum_printers_raw();
+    const auto raw_printers = enum_printers_raw(kDaemonPrinterEnumFlags);
     if (!raw_printers.ok) {
         ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
                                format_printer_enum_failure(raw_printers.last_error));
@@ -694,7 +730,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "IPP CUPS-Get-Printers over the CUPS Unix socket (cpp-httplib)",
          "localhost:631 fallback for reads when no socket is found"},
         /* .windows_leg = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "winspool EnumPrintersW level 2", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "winspool EnumPrintersW level 2", kLocalPrintersNote},
     },
     {
         /* .action      = */ "jobs",
@@ -705,7 +741,15 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "IPP Get-Jobs (which-jobs=not-completed) over the CUPS Unix socket",
          "localhost:631 fallback for reads when no socket is found"},
         /* .windows_leg = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "winspool EnumJobsW level 2", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "winspool EnumJobsW level 2", kLocalPrintersNote},
+    },
+    {
+        /* .action      = */ "printer_connections",
+        /* .linux_leg   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, kConnectionsUnsupportedNote},
+        /* .macos_leg   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, kConnectionsUnsupportedNote},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+winspool EnumPrintersW level 2",
+         kConnectionsWindowsNote},
     },
     {
         /* .action      = */ "clear_queue",
@@ -1041,6 +1085,13 @@ int do_clear_queue(yuzu::CommandContext& ctx, const yuzu::Params& params) {
     return d.rc;
 }
 
+int do_printer_connections(yuzu::CommandContext& ctx) {
+    ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                           "printer_connections is Windows only");
+    ctx.write_output(std::string{kPrinterConnectionsUnsupportedRow});
+    return 1;
+}
+
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "printers",
@@ -1051,7 +1102,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "IPP CUPS-Get-Printers over the CUPS Unix socket (cpp-httplib)",
          "localhost:631 fallback for reads when no socket is found"},
         /* .windows_leg = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "winspool EnumPrintersW level 2", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "winspool EnumPrintersW level 2", kLocalPrintersNote},
     },
     {
         /* .action      = */ "jobs",
@@ -1062,7 +1113,15 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "IPP Get-Jobs (which-jobs=not-completed) over the CUPS Unix socket",
          "localhost:631 fallback for reads when no socket is found"},
         /* .windows_leg = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "winspool EnumJobsW level 2", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "winspool EnumJobsW level 2", kLocalPrintersNote},
+    },
+    {
+        /* .action      = */ "printer_connections",
+        /* .linux_leg   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, kConnectionsUnsupportedNote},
+        /* .macos_leg   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, kConnectionsUnsupportedNote},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+winspool EnumPrintersW level 2",
+         kConnectionsWindowsNote},
     },
     {
         /* .action      = */ "clear_queue",
@@ -1102,7 +1161,7 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"printers", "jobs", "clear_queue", nullptr};
+        static const char* acts[] = {"printers", "jobs", "printer_connections", "clear_queue", nullptr};
         return acts;
     }
 
@@ -1111,6 +1170,11 @@ public:
     }
     size_t action_descriptor_count() const noexcept override {
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
+    }
+
+    const YuzuSessionAction* session_actions() const noexcept override { return kSessionActions; }
+    size_t session_action_count() const noexcept override {
+        return sizeof(kSessionActions) / sizeof(kSessionActions[0]);
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override { return {}; }
@@ -1154,6 +1218,8 @@ public:
             return do_printers(ctx);
         if (action == "jobs")
             return do_jobs(ctx, params);
+        if (action == "printer_connections")
+            return do_printer_connections(ctx);
         if (action == "clear_queue")
             return do_clear_queue(ctx, params);
 

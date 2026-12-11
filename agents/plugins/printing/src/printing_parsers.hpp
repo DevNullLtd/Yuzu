@@ -282,6 +282,13 @@ inline constexpr uint32_t kJobStatusRestart = 0x00000800;
 
 } // namespace winspool_bits
 
+/// The EnumPrintersW `Flags` each reader passes. The agent daemon lists the printers installed on the
+/// device (PRINTER_ENUM_LOCAL); a printer connection belongs to one user's profile, so it is listed only
+/// by `printer_connections`, which runs in that user's session (PRINTER_ENUM_CONNECTIONS). The two
+/// values are checked against <winspool.h> in printing_plugin.cpp.
+inline constexpr uint32_t kDaemonPrinterEnumFlags = 0x2;
+inline constexpr uint32_t kSessionPrinterEnumFlags = 0x4;
+
 /// PRINTER_INFO_2's `Status`/`cJobs` -> the same idle/processing/stopped/
 /// unknown vocabulary the IPP leg reports (never a fourth Windows-only
 /// state) — an error/offline/not-available/paused printer reports
@@ -325,6 +332,17 @@ inline constexpr uint32_t kJobStatusRestart = 0x00000800;
                         yuzu::util::safe_output_field(r.make_model), yuzu::util::safe_output_field(r.uri),
                         r.queued_jobs);
 }
+
+/// The row a printer read answers when the enumeration itself failed or timed out: never zero rows with
+/// an OK status. Every row of `printers` and `printer_connections` starts with the key `printer`.
+[[nodiscard]] inline std::string format_printer_unavailable_row(std::string_view token) {
+    return std::format("printer|unavailable|{}", yuzu::util::safe_output_field(token));
+}
+
+/// The row `printer_connections` answers on macOS and Linux, where a CUPS queue is a property of the
+/// system and is listed by `printers`.
+inline constexpr std::string_view kPrinterConnectionsUnsupportedRow =
+    "printer|unsupported|windows_only";
 
 [[nodiscard]] inline std::string format_job_row(const JobRow& r) {
     return std::format("job|{}|{}|{}|{}|{}|{}|{}", yuzu::util::safe_output_field(r.printer), r.job_id,
