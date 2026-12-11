@@ -2,7 +2,8 @@
  * disk_actions_macos_parsers.hpp -- the pure layer of the macOS `partitions` and `topology`
  * answers.
  *
- * No OS call, no I/O, no OS header: neutral structs in, a partitions::Report out.
+ * No OS call, no I/O, no OS header: neutral structs in, a partitions::Report out, and the step
+ * from a finished run (the runner's result struct only) to a parsed value or a token.
  * disk_actions_macos_plist.hpp turns `diskutil -plist` bytes into the structs and
  * disk_actions_macos.cpp runs the tool.
  *
@@ -26,13 +27,20 @@
 
 #include "disk_actions_partitions.hpp" // Report, Level, finalize, parse_u64
 
+#include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/agent/subprocess_runner.hpp> // SubprocessResult; nothing here runs a process
+
+#include <subprocess_degradation.hpp>
+
 #include <algorithm>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -87,6 +95,30 @@ struct SliceId {
 }
 
 } // namespace impl
+
+/// One `diskutil` read, from the finished run to the parsed value or the whole provenance token
+/// (`prefix` and the cause). A deadline or cancel carries the shared bounded cause, which makes
+/// the daily collector skip the cycle (ADR-3008 D4). `parse` is called for a usable run only.
+template <class Parse>
+[[nodiscard]] auto diskutil_run_result(const yuzu::agent::SubprocessResult& r,
+                                       std::string_view prefix, Parse parse)
+    -> std::expected<typename std::invoke_result_t<Parse, std::string_view>::value_type,
+                     std::string> {
+    using yuzu::agent::TerminationReason;
+    const auto why = r.termination_reason;
+    auto cause = yuzu::shared::subprocess_failure_cause(
+        why == TerminationReason::spawn_error,
+        why == TerminationReason::deadline || why == TerminationReason::cancelled,
+        why == TerminationReason::exited, r.exit_code, r.output_truncated,
+        yuzu::agent::bounded_cause(yuzu::agent::BoundedStatus::TimedOut));
+    if (cause.empty()) {
+        auto parsed = parse(r.output);
+        if (parsed)
+            return std::move(*parsed);
+        cause = parsed.error();
+    }
+    return std::unexpected(std::string{prefix} + cause);
+}
 
 /// `failure_token` non-empty: the source could not be read, no rows.
 [[nodiscard]] inline partitions::Report

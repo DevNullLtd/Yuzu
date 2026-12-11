@@ -41,12 +41,9 @@
 #include "disk_actions_macos_plist.hpp"
 #include "disk_actions_parsers.hpp" // the shared degradation-precedence decision
 
-#include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/scoped_cfref.hpp>
 #include <yuzu/agent/scoped_ioobject.hpp>
 #include <yuzu/agent/subprocess_runner.hpp>
-
-#include <subprocess_degradation.hpp>
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOBSD.h>
@@ -215,18 +212,6 @@ std::string physical_whole_disk_of(io_registry_entry_t media) {
 constexpr std::chrono::seconds kDiskutilDeadline{10};
 static_assert(2 * kDiskutilDeadline < std::chrono::seconds{60});
 
-/// "" for a usable run. A deadline or cancel carries the shared bounded cause, which makes the
-/// daily collector skip the cycle (ADR-3008 D4).
-std::string diskutil_failure_cause(const yuzu::agent::SubprocessResult& r) {
-    using yuzu::agent::TerminationReason;
-    const auto why = r.termination_reason;
-    return yuzu::shared::subprocess_failure_cause(
-        why == TerminationReason::spawn_error,
-        why == TerminationReason::deadline || why == TerminationReason::cancelled,
-        why == TerminationReason::exited, r.exit_code, r.output_truncated,
-        yuzu::agent::bounded_cause(yuzu::agent::BoundedStatus::TimedOut));
-}
-
 /// The error is the full provenance token.
 std::expected<std::vector<macos::PhysicalDisk>, std::string> read_physical_disks() {
     // disk_actions/read_physical_disks#1 -- read-only, no operator input
@@ -234,14 +219,7 @@ std::expected<std::vector<macos::PhysicalDisk>, std::string> read_physical_disks
     const auto res = yuzu::agent::run_bounded_subprocess(
         {"/usr/sbin/diskutil", "list", "-plist", "internal", "physical"},
         yuzu::agent::SubprocessOptions{.deadline = kDiskutilDeadline});
-    auto cause = diskutil_failure_cause(res);
-    if (cause.empty()) {
-        auto parsed = macos::parse_physical_disks(res.output);
-        if (parsed)
-            return std::move(*parsed);
-        cause = parsed.error();
-    }
-    return std::unexpected("macos:diskutil_list:" + cause);
+    return macos::diskutil_run_result(res, "macos:diskutil_list:", macos::parse_physical_disks);
 }
 
 std::expected<std::vector<macos::ApfsContainer>, std::string> read_apfs_containers() {
@@ -250,14 +228,8 @@ std::expected<std::vector<macos::ApfsContainer>, std::string> read_apfs_containe
     const auto res = yuzu::agent::run_bounded_subprocess(
         {"/usr/sbin/diskutil", "apfs", "list", "-plist"},
         yuzu::agent::SubprocessOptions{.deadline = kDiskutilDeadline});
-    auto cause = diskutil_failure_cause(res);
-    if (cause.empty()) {
-        auto parsed = macos::parse_apfs_containers(res.output);
-        if (parsed)
-            return std::move(*parsed);
-        cause = parsed.error();
-    }
-    return std::unexpected("macos:diskutil_apfs_list:" + cause);
+    return macos::diskutil_run_result(res, "macos:diskutil_apfs_list:",
+                                      macos::parse_apfs_containers);
 }
 
 partitions::Report partitions_report() {

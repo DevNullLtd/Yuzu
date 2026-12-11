@@ -5,16 +5,14 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
-#include <yuzu/agent/bounded_status.hpp>
-
-#include <subprocess_degradation.hpp>
-
 #include "disk_actions_macos_parsers.hpp"
 #if defined(__APPLE__)
 #include "disk_actions_macos_plist.hpp"
 #endif
 
+#include <expected>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace yuzu::disk_actions;
@@ -258,19 +256,65 @@ TEST_CASE("macos topology: a failed source carries its token and claims nothing 
     }
 }
 
-TEST_CASE("macos disk tokens: only the timeout is a bounded cause",
+TEST_CASE("macos disk tokens: a finished run maps to a value or the whole token",
           "[disk_actions][macos_parsers]") {
-    using yuzu::agent::bounded_cause;
-    using yuzu::agent::BoundedStatus;
     using yuzu::agent::carries_bounded_cause;
-    const std::string prefix = "macos:diskutil_list:";
-    const auto timed_out = yuzu::shared::subprocess_failure_cause(
-        false, true, false, -1, false, bounded_cause(BoundedStatus::TimedOut));
-    CHECK(carries_bounded_cause(build_partitions_report({}, prefix + timed_out).reason));
-    for (const char* cause : {"spawn_error", "exit_1", "terminated", "output_truncated",
-                              "plist_unparseable", "shape_unrecognised"}) {
-        CAPTURE(cause);
-        CHECK_FALSE(carries_bounded_cause(build_partitions_report({}, prefix + cause).reason));
+    using yuzu::agent::SubprocessResult;
+    using yuzu::agent::TerminationReason;
+    struct Case {
+        const char* name;
+        TerminationReason why;
+        bool tool_ran;
+        int exit_code;
+        bool truncated;
+        const char* cause; ///< what follows the prefix; empty for a parsed run
+        bool parses;       ///< whether the parse is reached
+    };
+    constexpr TerminationReason kExit = TerminationReason::exited;
+    for (const Case c : {
+             Case{"deadline", TerminationReason::deadline, true, -1, false, "deadline_exceeded",
+                  false},
+             Case{"cancelled", TerminationReason::cancelled, true, -1, false, "deadline_exceeded",
+                  false},
+             Case{"deadline before the tool ran", TerminationReason::deadline, false, -1, false,
+                  "deadline_exceeded", false},
+             Case{"spawn error", TerminationReason::spawn_error, false, -1, false, "spawn_error",
+                  false},
+             Case{"signalled", TerminationReason::signaled, true, -1, false, "terminated", false},
+             Case{"line limit", TerminationReason::line_limit, true, -1, false, "terminated",
+                  false},
+             Case{"non-zero exit", kExit, true, 1, false, "exit_1", false},
+             Case{"truncated", kExit, true, 0, true, "output_truncated", false},
+             Case{"parse error", kExit, true, 0, false, "shape_unrecognised", true},
+             Case{"parsed", kExit, true, 0, false, "", true},
+         }) {
+        CAPTURE(c.name);
+        SubprocessResult r;
+        r.termination_reason = c.why;
+        r.tool_ran = c.tool_ran;
+        r.timed_out = c.why == TerminationReason::deadline || c.why == TerminationReason::cancelled;
+        r.exit_code = c.exit_code;
+        r.output_truncated = c.truncated;
+        r.output = "bytes";
+        const std::string want{c.cause};
+        int parsed = 0;
+        const auto got = macos::diskutil_run_result(
+            r, "macos:diskutil_list:",
+            [&](std::string_view bytes) -> std::expected<std::string, std::string_view> {
+                ++parsed;
+                if (!want.empty())
+                    return std::unexpected("shape_unrecognised");
+                return std::string{bytes};
+            });
+        CHECK(parsed == (c.parses ? 1 : 0));
+        if (want.empty()) {
+            REQUIRE(got.has_value());
+            CHECK(*got == "bytes");
+            continue;
+        }
+        REQUIRE_FALSE(got.has_value());
+        CHECK(got.error() == "macos:diskutil_list:" + want);
+        CHECK(carries_bounded_cause(got.error()) == (want == "deadline_exceeded"));
     }
 }
 
