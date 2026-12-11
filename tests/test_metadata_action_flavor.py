@@ -1521,6 +1521,9 @@ class SelfTest(unittest.TestCase):
         with mock.patch(f"{__name__}.run_bounded", side_effect=timeout):
             with self.assertRaisesRegex(RuntimeError, r"within \d+ s in .*; its stderr so far: waiting for fsmonitor$"):
                 run_git(ROOT, "ls-files")
+            # An overrun carries the `note`, after the stderr.
+            with self.assertRaisesRegex(RuntimeError, r"; its stderr so far: waiting for fsmonitor \(NOTE\)$"):
+                run_git(ROOT, "ls-files", note=" (NOTE)")
         # A flood of stderr keeps only its tail, on a timeout and on a failure.
         flood = b"x" * (STDERR_TAIL + 500) + b"END"
         for exc in (subprocess.TimeoutExpired(["git"], GIT_TIMEOUT, stderr=flood),
@@ -1587,7 +1590,7 @@ class SelfTest(unittest.TestCase):
             with self.subTest(errno=errno.errorcode[error.errno], winerror=getattr(error, "winerror", None)), \
                     mock.patch(f"{__name__}.run_bounded", side_effect=error), \
                     self.assertRaises(RuntimeError) as cm:
-                run_git(ROOT, "ls-files")
+                run_git(ROOT, "ls-files", note=" (NOTE)")  # a start failure carries no note
             self.assertEqual(str(cm.exception), f"git could not be started for `git ls-files` in {ROOT}: {error}; "
                                                 f"the system could not start a process, which is not a fault of "
                                                 f"git (the error says why)")
