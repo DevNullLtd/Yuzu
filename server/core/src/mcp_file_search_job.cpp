@@ -4,7 +4,7 @@
 #include "file_search_job_rules.hpp"
 #include "forensics_read_audit.hpp" // ForensicsSurface
 #include "mcp_jsonrpc.hpp"          // kInvalidParams / kInternalError / kPermissionDenied / kTierDenied
-#include "mcp_policy.hpp"           // tier_allows
+#include "mcp_policy.hpp"           // tier_allows, requires_approval
 #include "model_param_helpers.hpp"  // Params
 #include "rest_audit.hpp"           // detail::try_persist_audit
 #include "web_utils.hpp"            // audit_token
@@ -231,8 +231,9 @@ std::optional<Answer> create(const Deps& d, const Caller& c, const nlohmann::jso
                                               const std::string& detail_text) {
             return rows.write(routes::kCreateVerb, result, "", detail_text);
         };
-        const auto rule = c.tier == "supervised" ? routes::ApprovalRule::approval_always
-                                                 : routes::ApprovalRule::role_or_approval;
+        const auto rule = requires_approval(c.tier, "Execution", "Execute")
+                              ? routes::ApprovalRule::approval_always
+                              : routes::ApprovalRule::role_or_approval;
         const routes::StartOutcome started = routes::start(
             p, d.metrics, rule, *parsed, c.session.username,
             routes::make_origin(d.event_for_session, c.request, c.session), audit);
