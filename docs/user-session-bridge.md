@@ -1436,8 +1436,8 @@ agent library's own wait driven by a small program in place of the daemon, and a
   is the first to evaluate them); fast user switching, one user id with two audit sessions, and XPC from
   a second user's helper (unit-tested only); `kickstart` into the graphical session of a user who is
   not on the console and that helper's Mach dial (the unit tests cover the listing, the target rule
-  and the routing; the real-Mac run is in the pull request that added the reach); uninstall with a directory account signed in (a stubbed process table only); the
-  login-window state; and any macOS other than the one measured (the floor is 13.3: the three
+  and the routing; the real-Mac run is in the pull request that added the reach); uninstall with a
+  directory account signed in (a stubbed process table only); the login-window state; and any macOS other than the one measured (the floor is 13.3: the three
   Objective-C++ binaries are inspected for a 13.3 deployment target, none was run there).
 - **Proved by unit tests only, not on a real host:** several users signed in at once, sign-out and
   sign-in, a reboot with a survey open, and DPI scales other than the test host's (the layout
