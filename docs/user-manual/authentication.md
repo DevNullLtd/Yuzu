@@ -1481,7 +1481,7 @@ MCP (Model Context Protocol) tokens are API tokens with an additional `mcp_tier`
 |---|---|
 | `readonly` | Read-only tools only (list agents, query audit log, check compliance, etc.) |
 | `operator` | Read-only tools + tag writes + auto-approved instruction executions |
-| `supervised` | All operations, but destructive actions require admin approval via the approval workflow, except the closed exempt list of MCP tools (currently only `cancel_execution`; see "Tier details" in `mcp.md`) |
+| `supervised` | All operations, but destructive actions require admin approval via the approval workflow, except the closed exempt list of MCP tools (`cancel_execution`, `create_file_search_job` and `cancel_file_search_job`; see "Tier details" in `mcp.md`) |
 
 Tier enforcement happens *before* RBAC checks. A tier can block an operation even when RBAC would permit it; conversely, if the tier permits but RBAC denies, the request is still blocked. Both layers must allow.
 
