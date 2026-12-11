@@ -202,14 +202,21 @@ whose normal schedulers were all busy read about 0.3; it now reads about 1.
 ### YuzuGatewayOwnerStartBacklogShedding
 
 Warning. Fires when
-`sum by (job, instance) (increase(yuzu_gw_register_refused_total{job="yuzu-gateway",reason="owner_start_backlog"}[2m])) > 0`
-has held for 3 minutes: the gateway keeps refusing `Register` (`UNAVAILABLE`)
-because as many agent sessions are being started as `owner_start_backlog_max`
-allows, and those session starts are not finishing. Refused agents retry by
-themselves, and refusals that stop within the hold, as when the gateway
-catches up with a fleet reconnect, do not fire it. `YuzuGatewayProcessBacklogged` may not fire in this
-state, and `/readyz` does not report it. The alert clears once no refusal has
-been counted for 2 minutes.
+`sum by (job, instance) (increase(yuzu_gw_register_refused_total{reason="owner_start_backlog"}[2m])) > 0`
+has held for 3 minutes, that is, once refusals for the bound have been counted
+in every 2-minute window for 3 minutes: the gateway has been refusing `Register`
+(`UNAVAILABLE`) because as many agent sessions are being started as
+`owner_start_backlog_max` allows, and those session starts are not finishing.
+At a 15 s scrape that can be after about 90 s of refusals, and the alert can
+stay firing for up to about 2 minutes after the last refusal. Refused agents
+retry by themselves, and a run of refusals that ends sooner does not fire it;
+such a run is typically the gateway catching up with a fleet reconnect. The
+alert stays silent when refusals are counted less often than about once per
+2-minute window: then `yuzu_gw_owner_starts_inflight` staying up and the
+`agent_sup` mailbox or queue wait (`yuzu_gw_process_mailbox_len`,
+`yuzu_gw_process_queue_wait_seconds`) are the signals to look at.
+`YuzuGatewayProcessBacklogged` may not fire in this state, and `/readyz` does
+not report it.
 
 1. Read `yuzu_gw_owner_starts_inflight`: it is the number the gateway compares
    with `owner_start_backlog_max` (default 4000) before it accepts a
@@ -280,7 +287,7 @@ peer node) or because it is a histogram; every other family exists from start.
 | `yuzu_gw_upstream_notify_coalesced_total` | counter | | Held notifications replaced by a newer one for the same session |
 | `yuzu_gw_upstream_notify_dropped_total` | counter | `reason` | Notifications refused at a full store |
 | `yuzu_gw_register_refused_total` | counter | `reason` | Registers the edge refused before any upstream call: `agent_id_length` (answered `INVALID_ARGUMENT`), and, while the gateway is shedding load, `owner_start_backlog` (as many agent sessions are being started as `owner_start_backlog_max` allows, or more), answered `UNAVAILABLE`. Alert: `YuzuGatewayOwnerStartBacklogShedding` |
-| `yuzu_gw_owner_starts_inflight` | gauge | (none) | Agent sessions being started (asked for by a Subscribe, registration not yet decided): the number compared with `owner_start_backlog_max` before a Register is accepted. It can also include starts whose `Subscribe` stream has ended and that have not been removed yet (they are removed when a later `Register` is checked against the bound). Sampled every `telemetry_gauge_interval_ms` |
+| `yuzu_gw_owner_starts_inflight` | gauge | (none) | Agent sessions being started (asked for by a Subscribe, registration not yet decided): the number compared with `owner_start_backlog_max` before a Register is accepted. It can also include starts whose `Subscribe` stream has ended and that have not been removed yet (they are removed when the gateway reaches them, or, once more than two minutes old, when a later `Register` is checked against the bound). Sampled every `telemetry_gauge_interval_ms` |
 | `yuzu_gw_agent_stale_starts_total` | counter | (none) | Session starts abandoned before registering: the Subscribe stream that asked for the session had already gone (the request waited longer than the agent did), or the gateway had stopped waiting for the session to register. A start whose record the gateway removes because it is old and its stream has ended is logged as a warning and counted only if the session's process is started after that |
 | `yuzu_gw_registration_replay_total` | counter | | Registration replay attempts |
 | `yuzu_gw_registration_replay_queue_depth` | gauge | `node` | Agents queued for registration replay |

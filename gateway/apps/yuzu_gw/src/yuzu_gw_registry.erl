@@ -1368,7 +1368,8 @@ remove_agent_monitor(AgentId, MonRef, #state{monitor_refs = Mons, agent_mons = B
     end,
     State#state{monitor_refs = maps:remove(MonRef, Mons), agent_mons = ByAgent2}.
 
-%% Drop the monitor of AgentId, if any, and any DOWN it already queued.
+%% Drop the monitor of AgentId, if any; a DOWN it already queued is ignored by
+%% handle_info/2.
 drop_agent_monitor(AgentId, #state{monitor_refs = Mons, agent_mons = ByAgent} = State) ->
     case maps:take(AgentId, ByAgent) of
         {MonRef, ByAgent2} ->
