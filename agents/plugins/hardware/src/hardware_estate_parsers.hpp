@@ -208,8 +208,10 @@ inline void note_walk_fault(const yuzu::shared::smbios::SmbiosTable& table, Repo
 
 } // namespace detail
 
-/// chassis|<type>|<serial>|<asset_tag>|<source>
-[[nodiscard]] inline Report chassis_report(const yuzu::shared::smbios::SmbiosTable& table) {
+/// chassis|<type>|<serial>|<asset_tag>|<source>. `source` names where the table bytes came from
+/// (the Windows RSMB read, or one of the Linux table rungs).
+[[nodiscard]] inline Report chassis_report(const yuzu::shared::smbios::SmbiosTable& table,
+                                           std::string_view source = kSourceSmbios) {
     using namespace yuzu::shared::smbios;
     if (auto bad = detail::undecoded(table, table.chassis, "smbios:chassis_malformed")) {
         if (bad->outcome == Outcome::ok)
@@ -221,13 +223,14 @@ inline void note_walk_fault(const yuzu::shared::smbios::SmbiosTable& table, Repo
     Report r;
     r.rows.push_back("chassis|" + (name ? yuzu::util::safe_output_field(*name) : std::string{"-"}) +
                      "|" + clean_identity_opt(c.serial) + "|" + clean_identity_opt(c.asset_tag) + "|" +
-                     std::string{kSourceSmbios});
+                     std::string{source});
     detail::note_walk_fault(table, r);
     return r;
 }
 
 /// baseboard|<vendor>|<product>|<serial>|<source>
-[[nodiscard]] inline Report baseboard_report(const yuzu::shared::smbios::SmbiosTable& table) {
+[[nodiscard]] inline Report baseboard_report(const yuzu::shared::smbios::SmbiosTable& table,
+                                             std::string_view source = kSourceSmbios) {
     using namespace yuzu::shared::smbios;
     if (auto bad = detail::undecoded(table, table.baseboard, "smbios:baseboard_malformed")) {
         if (bad->outcome == Outcome::ok)
@@ -238,7 +241,7 @@ inline void note_walk_fault(const yuzu::shared::smbios::SmbiosTable& table, Repo
     Report r;
     r.rows.push_back("baseboard|" + clean_identity_opt(b.manufacturer) + "|" +
                      clean_identity_opt(b.product) + "|" + clean_identity_opt(b.serial) + "|" +
-                     std::string{kSourceSmbios});
+                     std::string{source});
     detail::note_walk_fault(table, r);
     return r;
 }
@@ -251,8 +254,11 @@ struct MachineIdRead {
     std::uint32_t win32_error = 0;    ///< meaningful when `value` is empty
 };
 
-/// machine_id|<hash_hex>|<algorithm>|<source>. The raw id is hashed here and goes no further.
-[[nodiscard]] inline Report machine_id_report(const MachineIdRead& read) {
+/// machine_id|<hash_hex>|<algorithm>|<source>. The raw id is hashed here and goes no further. The
+/// failure tokens are the Windows registry's; a leg that classifies its own read (Linux) calls this
+/// only with a value it has validated and names its own `source`.
+[[nodiscard]] inline Report machine_id_report(const MachineIdRead& read,
+                                              std::string_view source = kSourceRegistry) {
     if (!read.value) {
         const std::uint32_t e = read.win32_error;
         const std::string tok = "windows:machine_guid:";
@@ -272,7 +278,7 @@ struct MachineIdRead {
         return Report::failure(Outcome::unavailable, "windows:machine_guid:empty");
     Report r;
     r.rows.push_back("machine_id|" + *h + "|" + std::string{yuzu::shared::kMachineIdHashAlgorithm} +
-                     "|" + std::string{kSourceRegistry});
+                     "|" + std::string{source});
     return r;
 }
 
@@ -315,15 +321,17 @@ struct PageFileSetting {
 /// on-demand row, and the device-record writer drops it from the daily record. No page file at
 /// all is a definitive answer (ok, zero rows), not a failure. `setting_token` is a failure token
 /// from the optional Win32_PageFileSetting query ("" when it was fine); it constrains the section
-/// because the total may then be the allocation rather than the configured maximum.
+/// because the total may then be the allocation rather than the configured maximum. `source` names
+/// the read (WMI by default, /proc/swaps on Linux).
 [[nodiscard]] inline Report swap_report(const std::vector<PageFile>& files,
                                         const std::vector<PageFileSetting>& settings,
-                                        std::string_view setting_token = {}) {
+                                        std::string_view setting_token = {},
+                                        std::string_view source = kSourceWmi) {
     Report r;
     for (const auto& pf : files) {
         r.rows.push_back("swap|" + yuzu::util::safe_output_field(pf.name) + "|" +
                          std::to_string(stable_swap_total_mb(pf, settings)) + "|" +
-                         std::to_string(pf.current_usage_mb) + "|" + std::string{kSourceWmi});
+                         std::to_string(pf.current_usage_mb) + "|" + std::string{source});
     }
     if (!setting_token.empty()) {
         r.outcome = Outcome::constrained;
