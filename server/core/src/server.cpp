@@ -15313,8 +15313,9 @@ private:
     /// The ONE arming check, used by the schedule runner, the outbox delivery loop and the file
     /// search job runner (its create, and its tick's ruling on a slice refused for permission; a
     /// hand-copied lambda is how they would drift). Tri-state: permitted / denied /
-    /// UNAVAILABLE (a transient auth-store fault while resolving the creator's role): the caller
-    /// holds, it never records "authority denied" for an infrastructure fault. The creator's
+    /// UNAVAILABLE (a transient auth-store or RBAC-store fault, or no grant held while the RBAC
+    /// enforcement state is unconfirmed): the caller holds, it never records "authority denied"
+    /// for an infrastructure fault. The creator's
     /// legacy admin role is read LAZILY and fresh (never cached); JIT elevation does not count (a
     /// background fire has no session). No auth store wired, or no creator = denied (fail closed).
     [[nodiscard]] yuzu::server::ArmingResult schedule_arming(const std::string& principal,

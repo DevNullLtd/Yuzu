@@ -31,7 +31,12 @@
 ///     provenance is still known;
 ///   * a missing or unopened `RbacStore` (UNAVAILABLE: the occurrence is held, not denied).
 ///
-/// RBAC legacy-open (`rbac_enforcement_in_effect()` false) applies the legacy rule of
+/// ONE `rbac_enforcement_label()` snapshot picks the rule. On `kDegraded` (the cached flag says
+/// RBAC is off and cannot be confirmed) the grant is read: a held grant permits, and no grant is
+/// UNAVAILABLE (`kRbacErrEnforcementUnconfirmed`), never a denial, because RBAC may be off, where
+/// the legacy rule can permit what no grant does.
+///
+/// RBAC legacy-open (the snapshot is `kDisabled`: off, on a fresh view) applies the legacy rule of
 /// `require_permission` for non-Read operations (a mirror of it for this seam, not a call into
 /// it): a READ-class pair admits any human, but every NON-Read pair needs the
 /// principal's CURRENT legacy admin role (a creator demoted from admin, or whose JIT elevation
@@ -58,8 +63,9 @@
 namespace yuzu::server {
 
 /// The arming decision: `true` = may arm, `false` = DENIED, `unexpected(why)` = the answer could NOT
-/// be determined (a transient auth-store fault): the caller HOLDS the occurrence and retries, it
-/// never records "authority denied" for an infrastructure fault. A plain `bool` converts to it, so
+/// be determined (a transient auth-store or RBAC-store fault, or no grant held while the RBAC
+/// enforcement state is unconfirmed): the caller HOLDS the occurrence and retries, it never records
+/// "authority denied" for an infrastructure fault. A plain `bool` converts to it, so
 /// a callback returning `bool` is a valid arming check.
 using ArmingResult = std::expected<bool, std::string>;
 
@@ -166,7 +172,9 @@ using StoredUserRead = std::function<std::expected<auth::UserEntry, AuthDBError>
     // infrastructure fault). Nothing is dispatched either way.
     if (rbac == nullptr || !rbac->is_open())
         return std::unexpected(std::string("rbac store not available"));
-    if (!rbac_enforcement_in_effect(rbac)) {
+    // ONE snapshot per decision: never this read plus a second enforcement read.
+    const RbacEnforcementLabel enforcement = rbac_enforcement_label(rbac);
+    if (enforcement == RbacEnforcementLabel::kDisabled) {
         // Legacy-open (RBAC off): never an engine principal; a non-Read pair needs the creator's
         // CURRENT admin role (the same rule `require_permission`'s legacy branch applies to
         // non-Read operations). Read pairs never consult the auth store.
@@ -176,11 +184,15 @@ using StoredUserRead = std::function<std::expected<auth::UserEntry, AuthDBError>
             return true;
         return legacy_admin ? legacy_admin() : ArmingResult{false};
     }
-    // Enforced RBAC: a pool timeout, an open breaker or a query error is UNAVAILABLE (held), a
-    // definitive "no" is a denial. The Boolean `check_permission` would fold both into false.
-    return rbac->check_permission_checked(
+    // Enforced, or unconfirmed (`kDegraded`): the grant is read. A pool timeout, an open breaker or
+    // a query error is UNAVAILABLE (held); the Boolean `check_permission` would fold it into false.
+    auto granted = rbac->check_permission_checked(
         principal, std::string(effective_securable(*classified, &parameters)),
         std::string(yuzu::server::authz::to_string(classified->operation)));
+    // A "no" is a denial only on a confirmed view; a "yes" and a failed read pass through.
+    if (enforcement == RbacEnforcementLabel::kDegraded && granted && !*granted)
+        return std::unexpected(std::string(kRbacErrEnforcementUnconfirmed));
+    return granted;
 }
 
 } // namespace yuzu::server

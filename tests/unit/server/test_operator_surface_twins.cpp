@@ -67,6 +67,7 @@
 #include <libpq-fe.h>
 
 #include <algorithm>
+#include <chrono>
 #include <expected>
 #include <string>
 #include <string_view>
@@ -304,6 +305,39 @@ TEST_CASE("arming_check composition: enforced RBAC with an unreadable grant stor
     // No store wired: also unavailable (held), not a recorded denial.
     auto none = schedule_arming_permitted(registry, nullptr, "alice", "filesystem", "exists", {}, never);
     CHECK_FALSE(none.has_value());
+}
+
+TEST_CASE("arming_check composition: an unconfirmed enforcement view permits a held grant, and no "
+          "grant is UNAVAILABLE, never DENIED",
+          "[server][routes][mcp][pg]") {
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    TWINS_RBAC(rbac);
+    REQUIRE_FALSE(rbac.is_rbac_enabled());
+    REQUIRE(rbac.assign_role(PrincipalRole{"user", "alice", "Administrator"}).has_value());
+    auto never = []() -> ArmingResult { return false; };
+    const auto ask = [&](const char* who) {
+        return schedule_arming_permitted(registry, &rbac, who, "filesystem", "exists", {}, never);
+    };
+    // A fresh view, RBAC off: the legacy rule, whatever the grants say.
+    CHECK(ask("nobody").value());
+    CHECK_FALSE(ask("engine:vuln").value());
+    // The grants still read, but the flag cannot be confirmed past the stale-serve bound.
+    {
+        yuzu::server::pg::PgConn c{PQconnectdb(twins_db_fx_.dsn().c_str())};
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult dr{
+            PQexec(c.get(), "DELETE FROM rbac_store.rbac_meta WHERE key = 'rbac_enabled'")};
+        REQUIRE(dr.ok());
+    }
+    rbac.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+    REQUIRE(rbac_enforcement_label(&rbac) == RbacEnforcementLabel::kDegraded);
+    for (const char* who : {"nobody", "engine:vuln"}) {
+        INFO("principal " << who);
+        const auto answer = ask(who);
+        REQUIRE_FALSE(answer.has_value());
+        CHECK(std::string_view{answer.error()} == kRbacErrEnforcementUnconfirmed);
+    }
+    CHECK(ask("alice").value());
 }
 
 TEST_CASE("arming_check composition: a creator the auth store can never resolve is DENIED, an "
