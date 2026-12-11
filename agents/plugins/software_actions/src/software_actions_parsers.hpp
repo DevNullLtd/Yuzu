@@ -571,8 +571,9 @@ template <typename Lookup>
 /// short of the time the host leaves (`time_left_ms`, -1 when it set none), so
 /// the wait ends before the call's own deadline. The runner starts its clock
 /// after it has launched the child and, once the deadline kills it, drains
-/// the output for up to 2 s more; 5 s is the room the launch and the answer
-/// need (guide section 12.2 rule 7). Unrounded. nullopt when 7 s or less
+/// the output for up to 2 s more; 5 s is the reserve this function allows for
+/// the launch and the answer (guide section 12.2 rule 7): launch time is not
+/// bounded or subtracted by the runner. Unrounded. nullopt when 7 s or less
 /// remain: no child is spawned.
 [[nodiscard]] inline std::optional<std::chrono::milliseconds>
 winget_child_deadline(std::int64_t time_left_ms) {
