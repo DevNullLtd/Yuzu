@@ -1684,7 +1684,7 @@ groups:
             code="timeout" while yuzu_gw_upstream_endpoint_connection_up for it
             is 1. A half-open endpoint is probed by the gateway (an empty BatchHeartbeat whenever
             no probe of that endpoint is out), so it closes within about one probe after the server
-            answers; one that stays at 2 with connection_up 1 is answering no probe. A dead endpoint beside a healthy one is never
+            answers; one that stays at 2 with connection_up 1 is not being probed (upstream_idle_probe=false). A dead endpoint beside a healthy one is never
             charged, so its breaker stays closed and only connection_up 0 shows it. For
             a server that is reachable but failing, read
             yuzu_gw_upstream_rpc_errors_total by code (16 = the server refuses

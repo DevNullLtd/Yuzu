@@ -75,7 +75,7 @@ real_channel_test_() ->
       {timeout, 60, fun flush_avoids_nothing_when_the_closed_endpoint_is_down/0}},
      {"the planned stop's last gasp sends a held notice even when every endpoint is open",
       {timeout, 60, fun last_gasp_sends_with_no_closed_endpoint/0}},
-     {"the last gasp sends every held notice to the healthy endpoint while the other is hung and open",
+     {"the last gasp's call mode is the last-gasp plan, which avoids a hung open endpoint beside a healthy one",
       {timeout, 60, fun last_gasp_avoids_a_hung_endpoint/0}},
      {"the last gasp avoids nothing when no endpoint is closed and connected",
       {timeout, 60, fun last_gasp_plan_avoids_nothing_without_a_closed_endpoint/0}},
@@ -298,8 +298,12 @@ last_gasp_avoids_a_hung_endpoint() ->
         %% to a alone, not round-robin onto the hung server.
         ?assertMatch(#{avoid := [2], targets := [1], probe := undefined},
                      yuzu_gw_upstream:last_gasp_plan(Snap)),
-        %% (a planned call honours `avoid' and `targets': see the heartbeat flush and failover cases)
-        ok
+        %% The notice worker takes its mode from notify_call_mode/2: the last gasp uses the plan above,
+        %% any other send the usual non-probing plan. (Pins the call site: spawn_notify/3 calls it.)
+        ?assertEqual(#{plan => yuzu_gw_upstream:last_gasp_plan(Snap), failover => none},
+                     yuzu_gw_upstream:notify_call_mode(true, Snap)),
+        ?assertEqual(#{probe => false, failover => none, snap => Snap},
+                     yuzu_gw_upstream:notify_call_mode(false, Snap))
     end).
 
 %% Nothing closed with a connection: nothing is avoided (the call must be sent).
@@ -832,6 +836,8 @@ never_retry_set_is_lexical() ->
     ?assertEqual(2, Count("#{plan => Plan, failover => none}")),
     ?assertEqual(0, Count("'NotifyStreamStatus', Notification, notify_stream, #{}, Timeout,\n"
                           "                           #{probe => true")),
+    %% The notice worker takes its mode from notify_call_mode/2 (the last gasp's plan lives there).
+    ?assertEqual(1, Count("Mode = notify_call_mode(Flushing, Snap)")),
     %% No worker is given a failover together with its plan or its mode.
     ?assertEqual(0, Count("#{plan => Plan, failover => {until")),
     ?assertEqual(0, Count("probe => false, failover => {until")).

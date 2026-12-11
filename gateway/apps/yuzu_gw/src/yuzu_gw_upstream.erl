@@ -485,7 +485,7 @@
 %% their states for /readyz and the gauges, the endpoints a caller that sends no
 %% breaker result (the heartbeat flush) should avoid, and the endpoint labels.
 -export([endpoint_states/0, avoid_set/0, endpoint_labels/0]).
--export([do_rpc/6, take_probe_token/2, last_gasp_plan/1]).  %% for testing (the failover and avoid rules of one call; the probe token)
+-export([do_rpc/6, take_probe_token/2, last_gasp_plan/1, notify_call_mode/2]).  %% for testing (the failover and avoid rules of one call; the probe token)
 -export([classify_tls_error/1]).  %% for testing (R-3 TLS-error classifier)
 -export([call_timeout/0]).        %% for testing (upstream_call_timeout_ms validation)
 %% The streams the lanes other than the permit pools can hold open on the
@@ -2060,9 +2060,10 @@ handle_info(notify_hwm_tick, #state{notify_pending = Pending, notify_hwm_cur = C
     {noreply, State1};
 
 handle_info(idle_probe_tick, State) ->
-    {noreply, settle(State)};
+    Before = notify_counts(State),
+    {noreply, report_notify_counts(Before, settle(State))};
 handle_info(circuit_half_open, State) ->
-    %% The timer message of a build with one breaker: endpoint 1.
+    %% A timer message that names no endpoint: endpoint 1.
     handle_info({circuit_half_open, 1}, State);
 handle_info({circuit_half_open, E}, #state{eps = Eps} = State) when is_map_key(E, Eps) ->
     logger:info("Circuit breaker: open -> half_open (allowing probe RPC)~s", [ep_tag(E, State)]),
@@ -2083,7 +2084,7 @@ handle_info({circuit_half_open, _E}, State) ->
 %% recorded probe (a duplicate, or one that was already resolved) is ignored.
 handle_info({notify_probe_result, Pid, Gen, Result},
             #state{notify_probe = #{pid := Pid}} = State) ->
-    %% A result that names no endpoint (an earlier build's message): endpoint 1.
+    %% A result that names no endpoint: endpoint 1.
     handle_info({notify_probe_result, Pid, Gen, Result, undefined}, State);
 handle_info({notify_probe_result, Pid, Gen, Result, Info},
             #state{notify_probe = #{pid := Pid}} = State) ->
@@ -2161,7 +2162,7 @@ handle_info({notify_probe_timeout, _Pid, _Gen}, State) ->
 %% `unacknowledged' answer. The notice itself is settled the same way whatever
 %% its generation.
 handle_info({notify_result, Pid, Result}, State) ->
-    %% A result that names no endpoint (an earlier build's message): endpoint 1.
+    %% A result that names no endpoint: endpoint 1.
     handle_info({notify_result, Pid, Result, undefined}, State);
 handle_info({notify_result, Pid, Result, Info}, #state{notify_pids = Pids} = State) ->
     Before = notify_counts(State),
@@ -3053,7 +3054,8 @@ peer_addr_size(_Addr) -> 0.
 drain(#state{mode = flushed} = State) ->
     State;
 drain(#state{mode = flushing, cb_state = CbState} = State) when CbState =/= closed ->
-    %% The last gasp sends whatever the breaker says: it is the only chance.
+    %% The last gasp sends whatever the AGGREGATE breaker says: it is the only chance (which
+    %% endpoints a notice may use is last_gasp_plan/1's decision).
     %% The breaker is not consulted or moved (count_flushed/2).
     Drained = drain(State#state{cb_state = closed}),
     Drained#state{cb_state = CbState};
@@ -3219,6 +3221,15 @@ drain_unacked(#state{notify_pids = Pids, notify_unacked_pids = UPids} = State) -
             end
     end.
 
+%% How a stream-status notice is sent: during the last gasp (Flushing) by the last-gasp plan, any
+%% other time by the usual call plan, which never probes and avoids endpoints that are not closed.
+%% A function of its own so a test can pin the call site, not only the plan it uses.
+-spec notify_call_mode(boolean(), #{pos_integer() => non_neg_integer()}) -> map().
+notify_call_mode(true, Snap) ->
+    #{plan => last_gasp_plan(Snap), failover => none};
+notify_call_mode(false, Snap) ->
+    #{probe => false, failover => none, snap => Snap}.
+
 %% The plan of a notice sent during the last gasp: avoid what avoid_set/0 avoids, so a notice
 %% is not sent to a hung server while a healthy one can carry it, and nothing when no closed
 %% endpoint has a connection (a call planned the usual way would answer circuit_open and the
@@ -3248,10 +3259,7 @@ spawn_notify(Key, {AgentId, Notification} = Ev, #state{notify_pids = Pids, cb_ge
         %% that are not closed while a closed endpoint with a connection exists (a notice
         %% is not sent to a hung server while a healthy one can carry it), and NOTHING when
         %% there is none.
-        Mode = case Flushing of
-                   true  -> #{plan => last_gasp_plan(Snap), failover => none};
-                   false -> #{probe => false, failover => none, snap => Snap}
-               end,
+        Mode = notify_call_mode(Flushing, Snap),
         {R, Info} = do_rpc('NotifyStreamStatus', Notification, notify_stream, #{}, Timeout, Mode),
         Result = ack_result(R),
         log_notify_result(AgentId, Result),
