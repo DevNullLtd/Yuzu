@@ -14186,11 +14186,11 @@ curl -X DELETE https://yuzu-server:8080/api/settings/users/admin \
 
 A file search job runs one `file_search` search on each of up to 10,000 named devices, in slices, as the account that created it, and goes on across scheduler turns until every device has settled or the job's 24-hour window ends it. These four routes create, read, cancel and read the results of a job. The job runner behind them owns every authority decision (who may create, the approval, the Forensics grant, who may read, cancel or read results), and the routes map its answers to the statuses below. The status body holds the job's own request, its state and the number of devices in each state, and no match row; the match rows are served only by the results route.
 
-Every route requires `Execution:Execute`, checked as a **global** grant (a grant limited to management groups does not pass). A service-scoped API token and an engine principal are refused with `403` before that check. A cookie session must name this site in `Origin` or `Referer` on a `POST` (`403`, audited `csrf.denied`). The credentials of one request must resolve to the same principal twice (`401`, `reason: "principal_changed"`). The MCP twins are owed; until they land the routes are the only surface. The results route is a `GET` and has no write gate.
+Every route requires `Execution:Execute`, checked as a **global** grant (a grant limited to management groups does not pass). A service-scoped API token and an engine principal are refused with `403` before that check. A cookie session must name this site in `Origin` or `Referer` on a `POST` (`403`, audited `csrf.denied`). The credentials of one request must resolve to the same principal twice (`401`, `reason: "principal_changed"`). Each route has an MCP tool twin with the same fields, checks, `reason` tokens and audit rows ([mcp.md](mcp.md) states each tool's gates); a supervised-tier MCP token is refused on the routes and uses the tools. The results route is a `GET` and has no write gate.
 
 #### `POST /api/v1/file-search/jobs`
 
-Starts a job, or asks for the approval it needs.
+Starts a job, or asks for the approval it needs. MCP twin: `create_file_search_job`, where a supervised-tier administrator needs the approval too.
 
 **Request body** (a JSON object; any field not listed, such as `scope` or `group`, is refused with `400` by name):
 
@@ -14251,7 +14251,7 @@ An approval that cannot be used for the request (not yet approved, expired, spen
 
 #### `GET /api/v1/file-search/jobs/{id}`
 
-Reads a job's state and its device counts. The route does not check `Forensics:Read`: the body holds the job's own request, its state and the counts by device state, and no match row. The creator reads its own job and an administrator (the stored role) any job; an unknown id and another creator's job are the same `404`, `reason: "not_found"`. A read writes no audit row.
+MCP twin: `get_file_search_job`. Reads a job's state and its device counts. The route does not check `Forensics:Read`: the body holds the job's own request, its state and the counts by device state, and no match row. The creator reads its own job and an administrator (the stored role) any job; an unknown id and another creator's job are the same `404`, `reason: "not_found"`. A read writes no audit row.
 
 ```json
 {"data": {"job_id": "9f2c41d07a6b83e5", "status": "running", "reason": "", "root": "/srv", "pattern": "*.log", "kinds": "files",
@@ -14266,7 +14266,7 @@ Errors: `401` (`principal_changed`), `403` (`Execution:Execute` missing, a servi
 
 #### `POST /api/v1/file-search/jobs/{id}/cancel`
 
-Stops new claims. Once the call has answered, no device of the job is claimed again; a slice whose claim committed before the cancel may still be sent, and its answer is never recorded. Devices still `pending` or `in_flight` become `unknown` with reason `job_cancelled`. The creator may cancel the job it created and an administrator (the stored role) any job; for anyone else an unknown id and another creator's job are the same `404` (`not_found`), and a refused cancel writes a `denied` audit row. Cancelling a job that has already ended answers `200` with its stored status and `changed: false` and writes no row. The call carries no body but needs `Content-Length` (`411` otherwise).
+MCP twin: `cancel_file_search_job`. Stops new claims. Once the call has answered, no device of the job is claimed again; a slice whose claim committed before the cancel may still be sent, and its answer is never recorded. Devices still `pending` or `in_flight` become `unknown` with reason `job_cancelled`. The creator may cancel the job it created and an administrator (the stored role) any job; for anyone else an unknown id and another creator's job are the same `404` (`not_found`), and a refused cancel writes a `denied` audit row. Cancelling a job that has already ended answers `200` with its stored status and `changed: false` and writes no row. The call carries no body but needs `Content-Length` (`411` otherwise).
 
 ```json
 {"data": {"job_id": "9f2c41d07a6b83e5", "status": "cancelled", "reason": "cancelled", "changed": true}, "meta": {"api_version": "v1"}}
@@ -14278,7 +14278,7 @@ Errors: `401`, `403` (as above, and a cookie write that does not name this site)
 
 #### `GET /api/v1/file-search/jobs/{id}/results`
 
-Reads one page of a job's stored match rows, with the verdict of every device. It is the one reader of the stored rows. Beyond the gate every route shares, it needs a **global** `Forensics:Read` grant, decided afresh on each call: without it the answer is `403`, `reason: "forensics_read_required"`, and no row, no device id and no count is returned. When the grant cannot be decided (an authorization store that does not answer) the answer is `503`, `reason: "unavailable"`, retryable in 5 s: it is never an empty page. The creator reads its own job and an administrator (the stored role) any job; for anyone else an unknown id and another creator's job are the same `404`, `reason: "not_found"`, and the refused read writes a `denied` audit row. A service-scoped token is refused.
+MCP twin: `get_file_search_job_results`. Reads one page of a job's stored match rows, with the verdict of every device. This reader, on its two surfaces, is the one reader of the stored rows. Beyond the gate every route shares, it needs a **global** `Forensics:Read` grant, decided afresh on each call: without it the answer is `403`, `reason: "forensics_read_required"`, and no row, no device id and no count is returned. When the grant cannot be decided (an authorization store that does not answer) the answer is `503`, `reason: "unavailable"`, retryable in 5 s: it is never an empty page. The creator reads its own job and an administrator (the stored role) any job; for anyone else an unknown id and another creator's job are the same `404`, `reason: "not_found"`, and the refused read writes a `denied` audit row. A service-scoped token is refused.
 
 **Query parameters.** Any other name, and any repeated name, is refused `400` (`reason: "invalid_request"`); an unknown name is echoed cut to 64 bytes and neutralised.
 
@@ -14298,7 +14298,7 @@ Reads one page of a job's stored match rows, with the verdict of every device. I
  "meta": {"api_version": "v1"}}
 ```
 
-**Size.** A page is also cut so the whole response body stays within 4 MiB: when a page would be larger the server serves fewer entries, always at least the first, and sets `next_cursor`. A page is therefore never larger than the cap, whatever the limit, and a short page with a `next_cursor` is not an error. Stored text that is not valid UTF-8 is served with the Unicode replacement character, and a device `reason` is cut to 256 characters.
+**Size.** A page is also cut so the whole response body stays within 4 MiB: when a page would be larger the server serves fewer entries, always at least the first, and sets `next_cursor`. A page is therefore never larger than the cap, whatever the limit, and a short page with a `next_cursor` is not an error. The MCP tool cuts its pages smaller, at about 1 MiB of stored row bytes. Stored text that is not valid UTF-8 is served with the Unicode replacement character, and a device `reason` is cut to 256 characters.
 
 **What a page is.** A page reflects the moment it was read. Pages of a job that is still active are separate reads: a device can settle, and rows can arrive, between two of them. Page a finished job when a consistent answer is needed. `status` `complete` on the status route means every device settled, not that every device answered, so a reader must gate on each device's `state` and `coverage` and treat `unknown` and `failed` devices as no answer.
 
