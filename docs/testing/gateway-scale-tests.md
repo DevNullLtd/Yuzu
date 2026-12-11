@@ -162,7 +162,7 @@ Each case also checks invariants that involve no timing:
 | every case that registers its agents first | no registration is replayed during that setup (the server lost nothing) |
 
 `gateway_crash` counts every `Register` attempt to the new gateway that did
-not succeed as a failure. Since the bound on agent sessions being started
+not succeed as a failure. Because of the bound on agent sessions being started
 (`owner_start_backlog_max`, default 4000; see the Gateway guide), the gateway
 refuses `Register` on purpose (`UNAVAILABLE`) while that many sessions are
 being started, and the simulated fleet reconnects in step. The CI size is 500

@@ -1917,10 +1917,14 @@ not measured). See
 [Heartbeat Batching](#heartbeat-batching).
 
 **Bound on agent sessions being started** (application env keys; set them in the
-`yuzu_gw` section of `sys.config`; both are read when they are used, so a change
-with `application:set_env/3` on a running gateway takes effect at once. A value
-outside the valid range is logged when the gateway starts; one set on a running
-gateway is not logged, and reads as the default):
+`yuzu_gw` section of `sys.config`). Both are read when they are used, so a change
+with `application:set_env/3` on a running gateway takes effect at once. That
+change alone leaves no record: it is not logged, and the gateway reads
+`sys.config` when it next starts. The change that leaves a record is the one in
+`sys.config`; it takes effect when the gateway starts, so restart the gateway
+for it only if its agents can take the disconnect: agents without the #5183 fix
+stay wedged after it. A value outside the valid range is logged when the gateway
+starts; one set on a running gateway is not logged, and reads as the default.
 
 | Key | Default | Valid range | Meaning |
 |---|---|---|---|
@@ -1941,30 +1945,28 @@ just below it.
 What is counted, and for how long. A session being started is counted from the
 moment its `Subscribe` asks for it until its registration is decided, and it
 stays counted for as long as that `Subscribe` is still waiting. While the agent
-supervisor is held up that is however long it lasts: if the bound is met, the
-sessions waiting for the supervisor keep it met and new `Register` calls stay
-refused. While the
-registry is held up, a start stays counted for at most the registration wait
-(35 s, a fixed value in the code) and then leaves the count whether or not the
-registry has handled it; if refusals stop while
+supervisor is held up, that is for as long as the hold-up lasts: if the bound is
+met, the sessions waiting for the supervisor keep it met and new `Register`
+calls stay refused. While the registry is held up, a start stays counted for at
+most the registration wait (35 s, a fixed value in the code) and then leaves the
+count whether or not the registry has handled it; if refusals stop while
 `yuzu_gw_process_mailbox_len{process="registry"}` stays high, the registry is
-the cause. A session
-whose `Subscribe` stream has ended (its agent gave up) is no longer waited
-for: it leaves the count when the gateway reaches it and finds the stream gone
-(`yuzu_gw_agent_stale_starts_total`), or, once it is more than two minutes
-old, at a later `Register` (the gateway looks for such sessions when it checks a
-`Register` against the bound, not on a timer). The gateway does not reopen
-for sessions that are still waited for. While the agent supervisor is held up,
-agents whose session starts are waiting keep their connections and their
-heartbeats are accepted (see [Heartbeat admission](#heartbeat-admission)): they
-are served when the supervisor resumes and do not register elsewhere in the
+the cause. A session whose `Subscribe` stream has ended (its agent gave up) is
+no longer waited for: it leaves the count when the gateway reaches it and finds
+the stream gone (`yuzu_gw_agent_stale_starts_total`), or, once it is more than
+two minutes old, at a later `Register` (the gateway looks for such sessions when
+it checks a `Register` against the bound, not on a timer). The gateway does not
+reopen for sessions that are still waited for. While the agent supervisor is
+held up, agents whose session starts are waiting keep their connections and
+their heartbeats are accepted (see [Heartbeat admission](#heartbeat-admission)):
+they are served when the supervisor resumes and do not register elsewhere in the
 meantime, and new `Register` calls are refused. If the supervisor does not
 resume, restarting the gateway releases them and disconnects every agent the
 gateway holds, so restart it only if its agents can take the disconnect: agents
 without the #5183 fix stay wedged after it. The number itself is exported as
 `yuzu_gw_owner_starts_inflight`, and the alert
-`YuzuGatewayOwnerStartBacklogShedding` fires when the refusals have gone on
-for 3 minutes (see [its runbook](metrics.md#yuzugatewayownerstartbacklogshedding)).
+`YuzuGatewayOwnerStartBacklogShedding` fires when the refusals have gone on for
+3 minutes (see [its runbook](metrics.md#yuzugatewayownerstartbacklogshedding)).
 
 What the bound does not do. It does not promise that a registration it let
 through is served: an agent that gives up before its turn has its session
