@@ -116,6 +116,16 @@ inline constexpr std::array<CommandCapability, 32> kPluginActionCatalogueC{{
         .risk_tier = authz::RiskTier::Low,
         .execute_gate = ExecuteGate::None,
     },
+    {
+        .plugin = "network_config",
+        .action = "mapped_drives",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Infrastructure",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .execute_gate = ExecuteGate::None,
+    },
 
     // ── netprobe (agents/plugins/netprobe/src/netprobe_plugin.cpp) ──
     // Active RTT/loss/DNS-timing probes to operator-chosen targets — read
