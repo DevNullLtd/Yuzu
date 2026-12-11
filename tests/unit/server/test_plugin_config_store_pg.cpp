@@ -1313,8 +1313,9 @@ TEST_CASE("PluginConfigStore: an exhausted lease yields no kill-switch decision 
         held.push_back(std::move(lease));
     }
     REQUIRE(w.store.is_open());
-    // kill_switch_decision and action_allowed are this read collapsed: not
-    // re-asserted here, each would cost a further deterministic 300 ms wait.
+    // action_allowed is kill_switch_decision(...).has_value(): not re-asserted
+    // here, it would cost a further deterministic 300 ms wait.
+    CHECK_FALSE(w.store.kill_switch_decision("p", "a").has_value());
     const auto checked = w.store.kill_switch_decision_checked("p", "a");
     REQUIRE_FALSE(checked.has_value());
     CHECK(checked.error() == PluginConfigStore::Error::Unavailable);
