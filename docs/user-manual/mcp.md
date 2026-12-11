@@ -2086,7 +2086,7 @@ only a reviewer deciding pending approvals (or the 7-day expiry) frees a slot: a
 the queue instead of retrying. A principal that already holds about 25 pending approvals gets
 `-32004` `approval_cap_reached` (also `retry_after_ms: null`, on `create_file_search_job` too) until
 its own pending requests are decided or expire, and a store fault while creating the approval is
-`-32603` `approval_submit_failed` with `retry_after_ms: 5000`.
+`-32603` `approval_submit_failed` with `retry_after_ms: 5000` (`null` on `create_file_search_job`).
 
 ### -32602: Invalid params
 
