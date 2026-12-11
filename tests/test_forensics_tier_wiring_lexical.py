@@ -200,6 +200,10 @@ REQUIRED: list[tuple[str, str, str]] = [
      r"file_search_job_routes::Deps\{.{0,2500}?\.metrics=&metrics_,(?P<k>\." + _VF + r"=" + _VF + r"),\.ports=",
      "the file search job results route must receive the visibility resolver (an unwired one answers 503, "
      "never a read)"),
+    ("file-search-job-mcp-deps",
+     r"(?P<k>mcp_server_->set_file_search_job_deps\(\{\.ports=file_search_job_ports,)",
+     "the MCP file search job tools must be wired with the ports the routes use (their results tool "
+     "asks the resolver the mcp-fn row pins)"),
     ("workflow-set",
      r"(?P<k>wf_deps\.forensics_plugins=" + _FP + r";).*?workflow_routes_->register_routes\(",
      "the workflow routes (executions drawer, bundle paths) must receive the plugin set"),
@@ -338,11 +342,14 @@ COUNTED: list[tuple[str, str, int, str]] = [
      "the agent gRPC listener starts at exactly one site (ORDER_ANCHORS measures against it)"),
     ("anchor-web-thread", r"(?P<k>web_thread_=std::thread\()", 1,
      "the web thread starts at exactly one site (ORDER_ANCHORS measures against it)"),
+    ("file-search-job-ports", r"(?P<k>file_search_job_routes::make_ports\()", 1,
+     "the file search job ports are bound once and shared by the routes and the MCP tools"),
 ]
 
 # COUNTED rows whose count is EXACT, not a minimum: a second occurrence of one of these anchors
 # would let the "before" ordering rows be satisfied against the wrong site.
-COUNTED_EXACT: frozenset[str] = frozenset({"anchor-listener-start", "anchor-web-thread"})
+COUNTED_EXACT: frozenset[str] = frozenset(
+    {"anchor-listener-start", "anchor-web-thread", "file-search-job-ports"})
 
 # Spellings that open an unwired hatch. Each must NOT occur.
 FORBIDDEN: list[tuple[str, str, str]] = [

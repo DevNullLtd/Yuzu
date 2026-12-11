@@ -13068,8 +13068,8 @@ public:
         }
 
         // The file search job runner ticks on the schedule thread joined above and is called by the
-        // web handlers of the file search job routes through their ports, which hold it by raw
-        // pointer: `web_server_->stop()` only stops accepting, so an admitted handler may still be
+        // web handlers of the file search job routes and their MCP tools through their ports, which
+        // hold it by raw pointer: `web_server_->stop()` only stops accepting, so an admitted handler may still be
         // running until the listener join just done. It borrows file_search_job_store_,
         // response_store_, rbac_store_, auth_db_ and plugin_config_store_, all torn down later.
         file_search_job_runner_.reset();
@@ -21366,7 +21366,8 @@ private:
                           "counter");
         metrics_.counter("yuzu_file_search_job_approval_unavailable_total");
         metrics_.describe("yuzu_file_search_job_results_total",
-                          "Answers of GET /api/v1/file-search/jobs/{id}/results by result: served, "
+                          "Answers of GET /api/v1/file-search/jobs/{id}/results and the MCP tool "
+                          "get_file_search_job_results by result: served, "
                           "or the refusal token (forensics_read_required, not_found, unavailable, "
                           "audit_unavailable), or invalid_request for a refused query; an "
                           "unwired route counts as unavailable. A refusal by the shared gate "
@@ -26680,6 +26681,10 @@ private:
         // built above, before this registration. The listener JOIN in the stop sequence, not
         // `web_server_->stop()` (which only stops accepting), keeps a handler from outliving the
         // runner and the approval manager: both are reset after it.
+        // Shared with the MCP twins (set_file_search_job_deps below): one binding, so there is
+        // one place that mints and spends.
+        const auto file_search_job_ports = yuzu::server::file_search_job_routes::make_ports(
+            file_search_job_runner_.get(), file_search_job_store_.get(), approval_manager_.get());
         {
             HttplibRouteSink file_search_job_sink{*web_server_};
             yuzu::server::file_search_job_routes::register_file_search_job_routes(
@@ -26703,9 +26708,7 @@ private:
                         },
                     .metrics = &metrics_,
                     .forensics_visibility_fn = forensics_visibility_fn,
-                    .ports = yuzu::server::file_search_job_routes::make_ports(
-                        file_search_job_runner_.get(), file_search_job_store_.get(),
-                        approval_manager_.get()),
+                    .ports = file_search_job_ports,
                 });
         }
 
@@ -26888,6 +26891,12 @@ private:
             // #2146: execute_instruction_definition runs the SAME pipeline, over the SAME
             // bindings, as POST /api/v1/instructions/{id}/execute (instr_exec_ports above).
             mcp_server_->set_instruction_execute_ports(instr_exec_ports);
+            // The file search job twins: the routes' ports, audit-as-session and event seams.
+            mcp_server_->set_file_search_job_deps(
+                {.ports = file_search_job_ports,
+                 .audit_as_session = auth_routes_->audit_as_session_fn(),
+                 .event_for_session = auth_routes_->audit_event_for_session_fn(),
+                 .metrics = &metrics_});
             // Legacy-equivalent events for cancel_execution, record_execution_rerun and
             // execute_instruction_definition (event_emit.hpp).
             mcp_server_->set_emit_event_fn(emit_event_fn);
