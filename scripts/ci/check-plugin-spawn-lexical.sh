@@ -82,7 +82,8 @@
 #     runs the real runner under a caller-chosen task name, and ADR-3008 lets no plugin call a
 #     `_for_test` seam); on macOS kick_session_helper (the launchctl start of the helper) and the
 #     XPC and Mach lookups that open a service endpoint (xpc_connection_create_mach_service,
-#     xpc_connection_create, bootstrap_look_up);
+#     xpc_connection_create, bootstrap_look_up); on Linux rendezvous_accept (the daemon's side of
+#     the per-start socket) and dial_rendezvous (the helper's side of it);
 #   * string-literal words `asuser`, `runuser` and `kickstart` (launchctl asuser, runuser, the
 #     launchctl verb that starts the helper);
 #   * raw Unix-domain socket spellings, as a bare identifier (no call needed to create one):
@@ -510,7 +511,7 @@ SESSION_CALL_RE = re.compile("|".join([
     r"RunEx", r"run_session_task", r"register_session_task", r"run_session_task_for_test",
     r"run_named_session_task_for_test",
     r"kick_session_helper", r"xpc_connection_create_mach_service", r"xpc_connection_create",
-    r"bootstrap_look_up",
+    r"bootstrap_look_up", r"rendezvous_accept", r"dial_rendezvous",
 ]))
 # A raw Unix-domain socket needs no call to be named: the address family or the address type is
 # the whole decision, so these count as bare identifiers.
@@ -552,6 +553,11 @@ SESSION_BRIDGE_ALLOWLIST = {
     "agents/core/src/mac_session_trigger.hpp": None,
     "agents/core/src/session_bridge_mac.mm": None,
     "agents/core/src/session_bridge_mac_rules.hpp": frozenset({"kickstart"}),
+    # Linux: the backend is the one file that publishes the per-start socket, accepts the helper on
+    # it and dials it (the byte channel it hands over, session_unix_channel.hpp, never names an
+    # address family and stays outside this list).
+    "agents/core/src/session_bridge_linux.cpp": None,
+    "agents/core/src/session_bridge_linux.hpp": None,
 }
 # Pre-existing sites, frozen by file AND token (a new token in the same file still fails). None is
 # session IPC: each reads an OS-owned service through a client the file already shipped.
@@ -1213,7 +1219,7 @@ def run_selftest():
                        "CreateNamedPipeA", "CreateNamedPipeW", "WTSSendMessageA", "WTSSendMessageW",
                        "RunEx", "run_session_task", "register_session_task", "kick_session_helper",
                        "xpc_connection_create_mach_service", "xpc_connection_create",
-                       "bootstrap_look_up"]
+                       "bootstrap_look_up", "rendezvous_accept", "dial_rendezvous"]
         sess_dir = os.path.join(tmp, "session_family", "agents", "plugins", "fixture_plugin", "src")
         os.makedirs(sess_dir)
         with open(os.path.join(sess_dir, "fixture_plugin.cpp"), "w") as f:
@@ -1233,9 +1239,11 @@ def run_selftest():
         split_dir = os.path.join(tmp, "session_split", "agents", "plugins", "fixture_plugin", "src")
         os.makedirs(split_dir)
         with open(os.path.join(split_dir, "fixture_plugin.cpp"), "w") as f:
-            f.write("void s() { kick_session_hel\\\nper(0); xpc_connection_create_mach_serv\\\nice(0); }\n")
+            f.write("void s() { kick_session_hel\\\nper(0); xpc_connection_create_mach_serv\\\nice(0);"
+                    " rendezvous_acce\\\npt(0); dial_rendezv\\\nous(0); }\n")
         split_found = {tok for _r, _l, tok in scan_session(os.path.join(tmp, "session_split"), {})}
-        for expected in ("kick_session_helper", "xpc_connection_create_mach_service"):
+        for expected in ("kick_session_helper", "xpc_connection_create_mach_service",
+                         "rendezvous_accept", "dial_rendezvous"):
             if expected not in split_found:
                 print(f"SELFTEST FAILED: the split spelling of `{expected}` was NOT flagged: {sorted(split_found)}")
                 return 1
@@ -1253,6 +1261,10 @@ def run_selftest():
             "agents/core/src/session_bridge_mac.mm":
                 "void u() { xpc_connection_create_mach_service(n, q, 1); kick_session_helper(1, d); }\n",
             "agents/core/src/session_bridge_mac_rules.hpp": 'const char* k = "kickstart";\n',
+            "agents/core/src/session_bridge_linux.cpp":
+                "void r() { sockaddr_un a; int f = socket(AF_UNIX, 1, 0); rendezvous_accept(d, 1, u, p);"
+                " dial_rendezvous(d, 1, b); }\n",
+            "agents/core/src/session_bridge_linux.hpp": "struct sockaddr_un; void q() { rendezvous_accept(d); }\n",
         }.items():
             os.makedirs(os.path.join(ok_root, os.path.dirname(rel)), exist_ok=True)
             with open(os.path.join(ok_root, rel), "w") as f:
@@ -1268,6 +1280,10 @@ def run_selftest():
             ("agents/core/src/session_bridge_mac_rules.hpp", "void x() { kick_session_helper(1, d); }\n",
              "kick_session_helper"),
             ("agents/core/src/session_bridge.cpp", 'const char* k = "kickstart";\n', "kickstart"),
+            ("agents/core/src/session_unix_channel.hpp", "void c() { sockaddr_un a; }\n", "sockaddr_un"),
+            ("agents/core/src/session_unix_channel.hpp", "int c = socket(AF_UNIX, 1, 0);\n", "AF_UNIX"),
+            ("agents/core/src/session_helper.cpp", "void h() { dial_rendezvous(d, 1, b); }\n",
+             "dial_rendezvous"),
             ("agents/shared/macos_console_user.hpp", 'const char* e = "kickstart";\n', "kickstart"),
             ("agents/plugins/printing/src/printing_plugin.cpp",
              "void m() { xpc_connection_create_mach_service(n, q, 0); }\n",
