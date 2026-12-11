@@ -512,9 +512,9 @@ TEST_CASE("winget_child_env: forwards exactly the five profile variables that ar
     const auto env = winget_child_env([&](std::string_view name) -> std::string {
         asked.emplace_back(name);
         if (name == "LOCALAPPDATA")
-            return "C:\\Users\\a\\AppData\\Local";
+            return "D:\\profile\\Local";
         if (name == "TEMP")
-            return "C:\\Users\\a\\AppData\\Local\\Temp";
+            return "D:\\profile\\Local\\Temp";
         if (name == "APPDATA")
             return ""; // set but empty: left out
         if (name == "PATH")
@@ -523,15 +523,15 @@ TEST_CASE("winget_child_env: forwards exactly the five profile variables that ar
     });
     REQUIRE(env.size() == 2);
     CHECK(env[0].first == "LOCALAPPDATA");
-    CHECK(env[0].second == "C:\\Users\\a\\AppData\\Local");
+    CHECK(env[0].second == "D:\\profile\\Local");
     CHECK(env[1].first == "TEMP");
     CHECK(asked == std::vector<std::string>{"LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP"});
 }
 
 TEST_CASE("winget_path_from: empty stays empty, a value gains the alias path", "[software_actions]") {
     CHECK(winget_path_from("").empty());
-    CHECK(winget_path_from("C:\\Users\\a\\AppData\\Local") ==
-          "C:\\Users\\a\\AppData\\Local\\Microsoft\\WindowsApps\\winget.exe");
+    CHECK(winget_path_from("D:\\profile\\Local") ==
+          "D:\\profile\\Local\\Microsoft\\WindowsApps\\winget.exe");
 }
 
 TEST_CASE("winget rows: the key is fixed ASCII and a non-ASCII name stays in the value",
