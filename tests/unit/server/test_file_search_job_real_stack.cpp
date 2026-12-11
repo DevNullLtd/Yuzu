@@ -1511,6 +1511,32 @@ TEST_CASE("MCP: an approved ticket presented with another request is refused and
               .at("status") == "started");
 }
 
+TEST_CASE("MCP: an unconfirmed request for 101 devices is refused at both tiers and makes nothing",
+          "[pg][file_search_job][mcp]") {
+    std::vector<std::string> ids;
+    for (int i = 0; i < 101; ++i)
+        ids.push_back("agent-" + std::to_string(1000 + i));
+    for (const char* tier : {"operator", "supervised"}) {
+        INFO(tier);
+        Stack fx;
+        auto runner = fx.make_runner();
+        Mcp mcp(fx, runner, tier);
+
+        const auto body = json::parse(mcp.raw("create_file_search_job", Api::body_for(ids)));
+        REQUIRE(body.contains("error"));
+        CHECK(body.at("error").at("code") == yuzu::server::mcp::kInvalidParams);
+        CHECK(body.at("error").at("data").at("reason") == "confirmation_required");
+        CHECK(pending_approvals(fx) == 0);
+        CHECK(active_jobs(fx) == 0);
+
+        // With confirm the same request is judged on its merits.
+        const auto confirmed = mcp.ok("create_file_search_job",
+                                      Api::body_for(ids, "/srv", "*.log", {}, /*confirm=*/true));
+        CHECK(confirmed.at("status") ==
+              (std::string_view(tier) == "supervised" ? "pending_approval" : "started"));
+    }
+}
+
 TEST_CASE("MCP and REST spend each other's approval ids", "[pg][file_search_job][mcp]") {
     Stack fx;
     auto runner = fx.make_runner();

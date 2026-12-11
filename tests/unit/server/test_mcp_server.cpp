@@ -71132,6 +71132,25 @@ TEST_CASE("MCP file search job: a service-scoped token is refused on all four to
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
     yuzu::test::ExecutionOwnerRig r{db.dsn()};
     const auto token = r.mint("mina", "A", "operator");
+TEST_CASE("MCP file search job: the create schema's bounds equal the constants the sequence "
+          "enforces",
+          "[mcp][bounds][file_search_job]") {
+    namespace api = yuzu::server::file_search_job_api;
+    const auto& tools = yuzu::server::mcp::input_schemas_for_test();
+    const auto row = std::ranges::find(tools, "create_file_search_job",
+                                       &yuzu::server::mcp::ToolSchemaRowOwned::name);
+    REQUIRE(row != tools.end());
+    const auto schema = nlohmann::json::parse(row->schema_json);
+    const auto& props = schema.at("properties");
+    CHECK(props.at("agent_ids").at("maxItems").get<std::size_t>() == api::kMaxJobTargets);
+    CHECK(props.at("agent_ids").at("items").at("maxLength").get<std::size_t>() ==
+          yuzu::server::auth::kMaxAgentIdLength);
+    CHECK(props.at("root").at("maxLength").get<std::size_t>() == fsj_rules::kMaxRootBytes);
+    CHECK(props.at("pattern").at("maxLength").get<std::size_t>() == fsj_rules::kMaxPatternBytes);
+    CHECK(props.at("approval_id").at("maxLength").get<std::size_t>() ==
+          fsj_rules::kMaxApprovalIdBytes);
+}
+
     for (const auto& tool : file_search_job_tool_list()) {
         INFO(tool.name);
         FileSearchJobFakes fakes;
