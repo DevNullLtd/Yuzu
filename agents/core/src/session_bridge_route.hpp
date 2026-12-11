@@ -273,6 +273,10 @@ enum class ListingState { usable, unavailable, too_many };
 struct SessionListing {
     ListingState state{ListingState::unavailable};
     std::vector<SessionTarget> targets;
+    /// Signed-in sessions that are not the ones `targets` names (macOS: a user who is not on the console).
+    /// A call reaches one only when it names that account; an unnamed call and a survey read `targets`
+    /// alone. Windows and Linux leave it empty.
+    std::vector<SessionTarget> background;
 };
 
 // ── The uid account key (macOS and Linux) ────────────────────────────────────
@@ -308,7 +312,8 @@ struct SessionListing {
     return std::ranges::equal(a, b, {}, fold, fold);
 }
 
-/// The sessions a call reaches: every one listed, or those of `session_user` when it is not empty.
+/// The sessions a call reaches: every one in `targets`, or, when `session_user` is not empty, those of
+/// that account in `targets` and in `background`. A call that names nobody never reaches `background`.
 /// The error is the refusal text when there are too many to reach.
 [[nodiscard]] inline std::expected<std::vector<SessionTarget>, std::string>
 select_targets(const SessionListing& listing, std::string_view session_user) {
@@ -316,6 +321,10 @@ select_targets(const SessionListing& listing, std::string_view session_user) {
     for (const auto& t : listing.targets)
         if (session_user.empty() || same_account(t.account, session_user))
             out.push_back(t);
+    if (!session_user.empty() && listing.state == ListingState::usable)
+        for (const auto& t : listing.background)
+            if (same_account(t.account, session_user))
+                out.push_back(t);
     if (listing.state == ListingState::too_many || out.size() > kMaxCallSessions)
         return std::unexpected("too many sessions (limit 32)");
     return out;
