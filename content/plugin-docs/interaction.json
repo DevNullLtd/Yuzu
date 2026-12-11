@@ -117,7 +117,7 @@
           "support": "supported"
         },
         "macos": {
-          "fallback": "runs in the console user's session, or in the session of the user session_user names when that user is signed in off the console (a form there is not seen until the user switches back to it); not_reachable when nobody is signed in on the console, when the named user is not signed in, when the session helper is not installed, or when this build carries no signing identity for it",
+          "fallback": "runs in the console user's session, whatever session_user names; not_reachable when nobody is signed in on the console, when session_user names a user who is not the console user, when the session helper is not installed, or when this build carries no signing identity for it",
           "mechanism": "user_session_bridge+native_form",
           "rung": "1",
           "support": "supported"
