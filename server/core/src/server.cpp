@@ -13069,9 +13069,10 @@ public:
 
         // The file search job runner ticks on the schedule thread joined above and is called by the
         // web handlers of the file search job routes and their MCP tools through their ports, which
-        // hold it by raw pointer: `web_server_->stop()` only stops accepting, so an admitted handler may still be
-        // running until the listener join just done. It borrows file_search_job_store_,
-        // response_store_, rbac_store_, auth_db_ and plugin_config_store_, all torn down later.
+        // hold it by raw pointer: `web_server_->stop()` only stops accepting, so an admitted
+        // handler may still be running until the listener join just done. It borrows
+        // file_search_job_store_, response_store_, rbac_store_, auth_db_ and plugin_config_store_,
+        // all torn down later.
         file_search_job_runner_.reset();
 
         // The web listener is joined (or was never started), so nothing registers on or reads
