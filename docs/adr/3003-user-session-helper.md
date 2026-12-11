@@ -360,3 +360,13 @@ The `file_search` plugin gains two optional filters, `version` and `product`. Wi
 - No new privilege is taken and no helper is involved. A per-user read of file content, or of per-session state, still needs the helper tiers decided above and is not covered by this Update.
 
 This Update changes nothing about the three-tier partition, the no-arbitrary-exec invariant or the de-escalation-only principle.
+
+## Update (2026-12-11) -- the user-session bridge: a named macOS user outside the console session
+
+This Update amends two sentences of the macOS Update of 2026-12-09. A clause not named here is as the earlier text states it.
+
+**Decision 3, "every operation is bound to a named session identity", for macOS: the second sentence is replaced.** The sentence it replaces: "The only session a call reaches is the one on the console whose login is done, and root is never one." In its place: a call reaches the session on the console whose login is done; a call whose `session_user` names the short account name of a user who is signed in off the console (login done, user id not 0, no console session of the same user id) also reaches that user's session; a call that names nobody, and every survey, reach the console session only; root is never one. One user id has one background target, because launchd has one `gui/<uid>` domain per user id. The session id stays the audit session id and the account's identity stays the account key `uid:<decimal>`.
+
+**Context, the `interaction` bullet for macOS: its words "in the signed-in console user's session" are replaced.** In their place: in the console user's session, or, for a call that names a user signed in off the console, in that user's session. A form drawn in a session that is not on the console is not seen until that user switches back to it, and the call ends at its deadline.
+
+**What does not change.** The peer proof: the code-signing requirement refuses other code, and the daemon admits a helper only for the user id it started and only when the connection's audit session id is the target's. The helper runs as the signed-in user and the daemon acquires no privilege. There is still no primitive that runs a command as a user, and the trigger is the same `launchctl` start. Naming an account selects among sessions the daemon already lists; it adds no route to a session.
