@@ -40,7 +40,7 @@ inline constexpr std::size_t kDeviceCiMaxFieldLen = 1024;
 ///
 /// Derivation, not a transport figure. A p99 large host (every registered kind populated,
 /// ordinary row widths) is about 25 KiB. Filling every kind to its row cap with a p99.9-wide row
-/// is the registry-derived sum below, about 75 KiB; the 96 KiB ceiling leaves headroom over that
+/// is the registry-derived sum below, about 77 KiB; the 96 KiB ceiling leaves headroom over that
 /// figure, and the `static_assert` after the table fails the build when a cap or a row budget
 /// is changed without reconsidering the ceiling (the sum must stay within 80% of it).
 ///
@@ -48,7 +48,7 @@ inline constexpr std::size_t kDeviceCiMaxFieldLen = 1024;
 /// fixed sorted order (so the blob and its hash are stable day to day), marks the section
 /// `constrained` with kept-of-total counts, and, if the blob would still exceed the ceiling,
 /// trims whole sections' tail rows in this order, least valuable first: topology, partition,
-/// volume, dimm, disk, cpu. The scalar record and the per-section status records are never
+/// volume, iscsi, fc_hba, dimm, disk, cpu. The scalar record and the per-section status records are never
 /// trimmed; their clamp-bound worst case (device_ci_untrimmed_worst_case, below) is
 /// `static_assert`ed under the ceiling, so the base fields always land. Trimmed rows are not
 /// stored. The server drops and nacks a blob over the ceiling as a backstop for a non-conforming
@@ -103,6 +103,11 @@ struct DeviceCiSectionDef {
 // only (76 to 85 wire bytes, 2026-11-04) and ASSUMED for Linux and macOS; topology is ASSUMED
 // (no captures yet); swap has no capture either (its legs are planned only), so its floor is its
 // shortest possible row. Re-measure those three as their legs land.
+//
+// fc_hba and iscsi have no capture (their legs are planned only): their caps, budgets and floors
+// are ASSUMED, to be re-measured as the legs land. The link speed of an fc_hba and the session
+// state of both kinds are volatile and deliberately absent from the daily row (ADR-0016
+// hash-stability rule); the on-demand action row carries them after the stored columns.
 inline constexpr DeviceCiSectionDef kDeviceCiSections[] = {
     {"chassis", nullptr, "", 0, 0, 0, 0},
     {"baseboard", nullptr, "", 0, 0, 0, 0},
@@ -120,6 +125,8 @@ inline constexpr DeviceCiSectionDef kDeviceCiSections[] = {
     {"partition", "device_ci_partition", "disk,partition,size_bytes,type,mount_points,detail", 6,
      192, 120, 95},
     {"topology", "device_ci_topology", "topo_kind,name,uuid,members,detail", 5, 96, 144, 110},
+    {"fc_hba", "device_ci_fc_hba", "port_wwn,node_wwn,model,driver,source", 5, 8, 96, 56},
+    {"iscsi", "device_ci_iscsi", "initiator_name,target,portal,source", 4, 6, 200, 65},
 };
 
 inline constexpr std::size_t kDeviceCiSectionCount = std::size(kDeviceCiSections);
