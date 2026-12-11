@@ -498,6 +498,16 @@ TEST_CASE("estate: dimm row formatter escapes the slot and keeps the column orde
     CHECK(est::format_dimm_row("A\nB", 1, "DDR4", 1, "-", "-", "-").find('\n') == std::string::npos);
 }
 
+TEST_CASE("estate: dimm_type_name maps the SMBIOS memory type codes", "[hardware_estate]") {
+    CHECK(est::dimm_type_name(20) == "DDR2");
+    CHECK(est::dimm_type_name(24) == "DDR3");
+    CHECK(est::dimm_type_name(26) == "DDR4");
+    CHECK(est::dimm_type_name(34) == "DDR5");
+    CHECK(est::dimm_type_name(0) == "unknown");
+    CHECK(est::dimm_type_name(25) == "unknown");
+    CHECK(est::dimm_type_name(0xFFFF) == "unknown");
+}
+
 // -- swap: the constraint precedence the Windows TU delegates here --------------------------------------
 
 TEST_CASE("estate: swap constraint precedence", "[hardware_estate]") {

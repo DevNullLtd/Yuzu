@@ -591,22 +591,7 @@ int do_memory(yuzu::CommandContext& ctx) {
                   auto capacity = wmi_row_uint64(row, "Capacity");
                   auto speed = wmi_row_uint32(row, "Speed");
                   auto smbios_type = wmi_row_uint32(row, "SMBIOSMemoryType");
-                  // SMBIOSMemoryType: 26=DDR4, 34=DDR5, 24=DDR3, 20=DDR2
-                  const char* type_str = "unknown";
-                  switch (smbios_type) {
-                  case 20:
-                      type_str = "DDR2";
-                      break;
-                  case 24:
-                      type_str = "DDR3";
-                      break;
-                  case 26:
-                      type_str = "DDR4";
-                      break;
-                  case 34:
-                      type_str = "DDR5";
-                      break;
-                  }
+                  const auto type_str = yuzu::hardware::estate::dimm_type_name(smbios_type);
                   auto size_mb = capacity / (1024 * 1024);
                   // The module's own identity strings; OEM filler and empty -> "-". The pure
                   // formatter escapes `slot` (WMI text) like the appended identity columns.

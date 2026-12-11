@@ -448,6 +448,18 @@ inline constexpr std::uint32_t kArchX64 = 9;
     return r;
 }
 
+/// SMBIOS memory type code (Win32_PhysicalMemory.SMBIOSMemoryType, type 17 byte 0x12) -> the `type`
+/// column. One mapping for the Windows WMI read and the Linux type-17 read.
+[[nodiscard]] constexpr std::string_view dimm_type_name(unsigned smbios_memory_type) noexcept {
+    switch (smbios_memory_type) {
+    case 20: return "DDR2";
+    case 24: return "DDR3";
+    case 26: return "DDR4";
+    case 34: return "DDR5";
+    default: return "unknown";
+    }
+}
+
 /// `dimm|slot|size_mb|type|speed_mhz|manufacturer|part_number|serial`. `slot` (DeviceLocator) is WMI
 /// text and is escaped here; the three identity columns arrive already cleaned by
 /// dimm_identity_field; `type` is a fixed enum string.
