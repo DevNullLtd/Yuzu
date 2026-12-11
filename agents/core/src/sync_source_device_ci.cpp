@@ -453,11 +453,11 @@ constexpr std::string_view kRedactedMount = "[redacted]";
 
 // Path roots, compared after any drive letter, lower-cased, with '\' folded to '/', on a segment
 // boundary. The first three name an account; /Volumes holds user-chosen labels (the boot volume's
-// name included), so every entry under it goes. The Linux volumes and partitions legs emit no mount
-// points yet; the leg that does must add the roots it reports under a user name here
-// (/media/<user>, /run/media/<user>) and say so in the ADR-0016 "Mount points" paragraph.
+// name included), so every entry under it goes. /media and /run/media are where a Linux desktop
+// mounts removable media, under the user's name (/media/<user>) and a user-chosen label, so every
+// entry under them goes too (the ADR-0016 "Mount points" paragraph lists the roots).
 constexpr std::string_view kPersonalMountRoots[] = {"/users", "/documents and settings", "/home",
-                                                    "/volumes"};
+                                                    "/volumes", "/media",  "/run/media"};
 
 bool mount_entry_is_personal(std::string_view entry) {
     std::string p(entry);

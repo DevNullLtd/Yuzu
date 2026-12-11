@@ -40,6 +40,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -216,7 +217,11 @@ TEST_CASE("disk_actions plugin: volumes action row shape", "[disk_actions][actio
     CHECK(result.rc == 0);
 
     const auto rows = captured_rows(result.captured);
+#if !defined(__linux__)
+    // Linux answers zero rows on a host whose mounts are not block devices (a container's overlay
+    // root); every other leg always emits a row, the unsupported placeholder included.
     REQUIRE_FALSE(rows.empty());
+#endif
 
     for (const auto& r : rows) {
         const auto f = split_fields_escape_aware(r);
@@ -258,15 +263,12 @@ TEST_CASE("disk_actions: a degraded read reports through the typed status seam",
     INFO("provenance: " << smart.result_provenance);
     CHECK(smart.result_provenance.rfind("macos:iokit:", 0) == 0);
 #elif defined(__linux__)
-    // K5 + spec F5: the Linux legs are not implemented, which is UNAVAILABLE
+    // K5 + spec F5: the Linux smart leg is not implemented, which is UNAVAILABLE
     // ("this platform cannot do this"), never CONSTRAINED ("partial data") --
     // there is no data at all.
     auto smart = dispatcher.run(plugin->descriptor, "smart");
     CHECK(smart.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
     CHECK(smart.result_provenance == "linux:smart");
-    auto vols = dispatcher.run(plugin->descriptor, "volumes");
-    CHECK(vols.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
-    CHECK(vols.result_provenance == "linux:volumes");
 #else
     // Windows: a healthy admin host reads every drive, so no degradation is
     // guaranteed. What IS guaranteed is that the status is never a value the
@@ -409,16 +411,7 @@ TEST_CASE("disk_actions: macOS reports real mount points, not an empty join",
 }
 #endif // __APPLE__
 
-#if defined(_WIN32)
-constexpr const char* kPlannedToken = "windows:planned";
-#elif defined(__APPLE__)
-constexpr const char* kPlannedToken = "macos:planned";
-#else
-constexpr const char* kPlannedToken = "linux:planned";
-#endif
-
-TEST_CASE("disk_actions plugin: partitions is read on Windows, otherwise partitions and topology "
-          "are declared PLANNED",
+TEST_CASE("disk_actions plugin: partitions and topology descriptors state what each OS reads",
           "[disk_actions][descriptors]") {
     auto plugin = load_disk_actions_plugin();
     if (!plugin) {
@@ -432,10 +425,13 @@ TEST_CASE("disk_actions plugin: partitions is read on Windows, otherwise partiti
         const std::string_view name{a.action};
         INFO("action: " << name);
         if (name == "partitions" || name == "topology") {
-            for (const auto* leg : {&a.linux_leg, &a.macos_leg}) {
-                CHECK(leg->support == YUZU_SUPPORT_PLANNED);
-                CHECK(leg->rung == 1);
-            }
+            CHECK(a.macos_leg.support == YUZU_SUPPORT_PLANNED);
+            CHECK(a.macos_leg.rung == 1);
+            // H.12: the Linux legs read mountinfo and sysfs. Partitions and volumes are supported;
+            // topology is constrained until an LVM, md or multipath layout has been captured.
+            CHECK(a.linux_leg.rung == 1);
+            CHECK(a.linux_leg.support ==
+                  (name == "partitions" ? YUZU_SUPPORT_SUPPORTED : YUZU_SUPPORT_CONSTRAINED));
             // H.5b: the Windows partitions leg is read (constrained: it cannot see the Microsoft
             // Reserved partition or a folder mount point); Windows topology has no source ruled.
             CHECK(a.windows_leg.rung == 1);
@@ -447,14 +443,22 @@ TEST_CASE("disk_actions plugin: partitions is read on Windows, otherwise partiti
             CHECK(a.windows_leg.support == YUZU_SUPPORT_SUPPORTED);
         } else {
             CHECK(name == "volumes");
-            CHECK(a.linux_leg.support == YUZU_SUPPORT_UNSUPPORTED);
+            CHECK(a.linux_leg.support == YUZU_SUPPORT_SUPPORTED);
+            CHECK(a.linux_leg.rung == 1);
             CHECK(a.macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
             CHECK(a.windows_leg.support == YUZU_SUPPORT_CONSTRAINED);
         }
     }
 }
 
-TEST_CASE("disk_actions plugin: partitions and topology answer one typed planned status row",
+#if !defined(__linux__)
+#if defined(_WIN32)
+constexpr const char* kPlannedToken = "windows:planned";
+#else
+constexpr const char* kPlannedToken = "macos:planned";
+#endif
+
+TEST_CASE("disk_actions plugin: an action with no leg on this OS answers one typed planned status row",
           "[disk_actions][actions]") {
     auto plugin = load_disk_actions_plugin();
     if (!plugin) {
@@ -478,6 +482,48 @@ TEST_CASE("disk_actions plugin: partitions and topology answer one typed planned
         CHECK(result.result_provenance == kPlannedToken);
     }
 }
+#endif
+
+#if defined(__linux__)
+// H.12: the real Linux legs against this host. Shapes only: the values are the machine's, and a
+// container host may have no block-device mount and no partitions.
+TEST_CASE("disk_actions plugin: Linux partitions and topology lead with one status row, volumes "
+          "answers a typed result",
+          "[disk_actions][actions][linux_storage]") {
+    auto plugin = load_disk_actions_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::LocalDispatcher dispatcher;
+    const auto typed_ok = [](const auto& r) {
+        return r.result_status == YUZU_RESULT_STATUS_UNDECLARED ||
+               r.result_status == YUZU_RESULT_STATUS_CONSTRAINED ||
+               r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE;
+    };
+    for (const auto& [name, kind, fields] :
+         {std::tuple{"partitions", "partition", std::size_t{7}},
+          std::tuple{"topology", "topology", std::size_t{6}}}) {
+        INFO("action: " << name);
+        auto result = dispatcher.run(plugin->descriptor, name);
+        CHECK(result.rc == 0);
+        CHECK(typed_ok(result));
+        const auto rows = captured_rows(result.captured);
+        REQUIRE_FALSE(rows.empty());
+        CHECK(rows[0].starts_with(std::string{"status|"} + name + "|"));
+        CHECK(std::count_if(rows.begin(), rows.end(),
+                            [](const std::string& r) { return r.starts_with("status|"); }) == 1);
+        for (std::size_t i = 1; i < rows.size(); ++i) {
+            const auto f = split_fields_escape_aware(rows[i]);
+            CHECK(f.size() == fields);
+            CHECK(f[0] == kind);
+        }
+    }
+    auto vols = dispatcher.run(plugin->descriptor, "volumes");
+    CHECK(vols.rc == 0);
+    CHECK(typed_ok(vols));
+}
+#endif
 
 #if defined(_WIN32)
 // H.5b: the real leg, against this host's WMI. Shapes only -- the values are the machine's.

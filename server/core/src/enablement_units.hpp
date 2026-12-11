@@ -193,8 +193,8 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"diagnostics", "connection_info", kWin | kLin | kMac},
     {"discovery", "scan_subnet", kWin | kLin | kMac},
     {"disk_actions", "smart", kWin | kMac},
-    {"disk_actions", "volumes", kWin | kMac},
-    // partitions/topology: planned on every leg (applicable); the leg PRs may move some to unsupported.
+    {"disk_actions", "volumes", kWin | kLin | kMac},
+    // partitions/topology: applicable on every OS (read on Linux and, for partitions, Windows; planned elsewhere).
     {"disk_actions", "partitions", kWin | kLin | kMac},
     {"disk_actions", "topology", kWin | kLin | kMac},
     {"disk_space", "free", kWin | kLin | kMac},

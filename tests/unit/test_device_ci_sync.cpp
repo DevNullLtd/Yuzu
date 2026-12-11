@@ -582,6 +582,10 @@ TEST_CASE("redact_mount_points: user-profile and /Volumes entries are replaced a
     CHECK(run("C:/Users/Bob/mnt") == R{"[redacted]", true});
     CHECK(run("c:\\documents and settings\\bob") == R{"[redacted]", true});
     CHECK(run("/Volumes/Backup") == R{"[redacted]", true});
+    CHECK(run("/media/alice/stick") == R{"[redacted]", true});
+    CHECK(run("/run/media/alice/stick") == R{"[redacted]", true});
+    CHECK(run("/media") == R{"[redacted]", true});
+    CHECK(run("/data,/run/media/bob/disk") == R{"/data,[redacted]", true});
 
     // macOS can spell the firmlinked user tree under the Data volume; the bare volume stays.
     CHECK(run("/System/Volumes/Data/Users/alice") == R{"[redacted]", true});
@@ -593,6 +597,9 @@ TEST_CASE("redact_mount_points: user-profile and /Volumes entries are replaced a
     // The root match is on a segment boundary.
     CHECK(run("/Usersx/a") == R{"/Usersx/a", false});
     CHECK(run("/Volumes2") == R{"/Volumes2", false});
+    CHECK(run("/mediafoo/a") == R{"/mediafoo/a", false});
+    CHECK(run("/run/mediax") == R{"/run/mediax", false});
+    CHECK(run("/run") == R{"/run", false});
 
     // A list keeps its clean entries and its order.
     CHECK(run("/,/Volumes/Data") == R{"/,[redacted]", true});
