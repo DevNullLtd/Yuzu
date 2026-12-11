@@ -141,7 +141,7 @@ ONE_SITE: list[tuple[str, str, str, str]] = [
 ORDER: list[tuple[str, str, str, str, list[str], str]] = [
     ("results-order-runner", RUNNER_CPP, "FileSearchJobRunner::results(", "FileSearchJobRunner::view(",
      ["if (!d_.audit)", "if (!reader)", "reader->has_value()", "find_for(job_id, actor)", "->read_results_page(",
-      "results_fit(page.entries, job_id)", "d_.audit(row(kForensicsReadVerb", "return page;"],
+      "results_fit(page.entries, job_id, request.page_bytes)", "d_.audit(row(kForensicsReadVerb", "return page;"],
      "no row is read before the audit sink and the Forensics answer are judged, and no page is returned before its read row"),
     ("results-order-route", ROUTES_CPP, "void handle_results(", "void handle_cancel(",
      ["if (!wired(d) || !d.forensics_visibility_fn || !d.ports.results)", "admit(d, req, res, kResultsVerb",
