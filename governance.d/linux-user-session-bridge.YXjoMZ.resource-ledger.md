@@ -30,3 +30,12 @@ This supersedes the sentence above the table's end that says no thread is create
 Row 2 also: while a start waits, `path_` moves between the published and the staging name at each re-publish (SBL:176-182) and names the file at every step; the destructor stays the only unlink (SBL:97).
 
 Correction to row 14: the login-session read waits inside its deadline for a read already in flight (`SlotWait::within_deadline`, agents/core/src/win_bounded_run.hpp) and answers busy only when that wait does not get the slot.
+
+Added in review, read from the code at 249b7ac360. IFL = agents/plugins/interaction/src/interaction_form_linux.cpp, SR = agents/core/src/subprocess_runner.cpp. Rows 1 to 14 are unchanged at this commit: the files they cite have not changed since 44c3831c2d.
+
+| # | Resource | Owner type | Acquired | Released | Transfer | Failure / early-return cleanup | Status |
+|---|---|---|---|---|---|---|---|
+| 15 | zenity child process, its process group and output pipes (`interaction/linux_zenity_form#1`) | `run_bounded_subprocess` (`ChildGuard` and the runner's fd owners in SR), in the helper | IFL `run_zenity` | reaped by the runner before it returns | captured output is moved into `ToolRun`; no handle leaves the runner | spawn failure returns `ran = false`; at the deadline the process group is killed (SIGKILL, no soft grace) and the reap is bounded, with a detached reaper behind it; an unwinding exception runs `ChildGuard` | confirmed |
+| 16 | notify-send child process, its process group and output pipes (`interaction/linux_notify_send#1`) | as row 15 | IFL `run_notify_send` | as row 15 | as row 15 | as row 15 | confirmed |
+
+Helper hard exit (rows 15 and 16): `hard_exit` (row 11) runs no destructor, so a tool still running then is not ended by the runner. It stays in the control group of `yuzu-session-helper.service`, which sets no `KillMode=`, so systemd's default (`control-group`) ends it when the service stops.
