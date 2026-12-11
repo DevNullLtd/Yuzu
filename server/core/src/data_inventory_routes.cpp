@@ -1,6 +1,7 @@
 #include "data_inventory_routes.hpp"
 
 #include "http_route_sink.hpp"
+#include "inventory_model.hpp" // inventory_read::effective_agent_set
 #include "inventory_store.hpp"
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
 #include "on_behalf_guard.hpp" // onbehalf::sanitize_for_log
@@ -12,12 +13,47 @@
 
 namespace yuzu::server::data_inventory {
 
+namespace {
+
+constexpr const char* kUnavailableBody =
+    R"({"error":{"code":503,"message":"service unavailable"},"meta":{"api_version":"v1"}})";
+
+/// The shared head of every handler: the service-scoped deny, then the fleet-read gate. Returns
+/// true and sets `scope` to the gate's scope when the caller was admitted; false means the
+/// response is already written (401/403/503) and the handler must return. An unwired closure is
+/// a 503, never an unrestricted read. The deny runs FIRST because the gate ADMITS a service-scoped
+/// token narrowed to its minter's authority, and a service-scoped token reaches no generic
+/// inventory read.
+bool admit(const Deps& deps, const httplib::Request& req, httplib::Response& res,
+           authz::VisibleSet& scope) {
+    if (!deps.deny_service_scoped_fn || !deps.fleet_read_fn) {
+        spdlog::error("data_inventory: a gate closure is unwired - misconfigured call site; "
+                      "failing closed");
+        res.status = 503;
+        res.set_content(kUnavailableBody, "application/json");
+        return false;
+    }
+    // Arguments are (action, message, target_type, target_id), in that order.
+    if (deps.deny_service_scoped_fn(req, res, "inventory.generic.access_denied",
+                                    "service-scoped tokens may not read the generic inventory",
+                                    "Inventory", ""))
+        return false;
+    auto gate = deps.fleet_read_fn(req, res, "Inventory", "Read");
+    if (!gate.admitted)
+        return false;
+    scope = std::move(gate.scope);
+    return true;
+}
+
+} // namespace
+
 void register_data_inventory_routes(HttpRouteSink& sink, Deps deps) {
     // -- Inventory REST endpoints (Issue 7.17) --------------------------------
 
     // GET /api/inventory/tables — list available inventory data types
     sink.Get("/api/inventory/tables", [deps](const httplib::Request& req, httplib::Response& res) {
-        if (!deps.perm_fn(req, res, "Inventory", "Read"))
+        authz::VisibleSet scope = authz::deny_all();
+        if (!admit(deps, req, res, scope))
             return;
         if (!deps.store || !deps.store->is_open()) {
             res.status = 503;
@@ -26,7 +62,8 @@ void register_data_inventory_routes(HttpRouteSink& sink, Deps deps) {
                 "application/json");
             return;
         }
-        auto tables = deps.store->list_tables(std::nullopt);
+        auto tables =
+            deps.store->list_tables(inventory_read::effective_agent_set(scope, std::string()));
         if (!tables) {
             res.status = 503;
             res.set_content(
@@ -47,7 +84,8 @@ void register_data_inventory_routes(HttpRouteSink& sink, Deps deps) {
     // GET /api/inventory/:agent_id/:plugin — get inventory for agent+plugin
     sink.Get(R"(/api/inventory/([^/]+)/([^/]+))",
             [deps](const httplib::Request& req, httplib::Response& res) {
-        if (!deps.perm_fn(req, res, "Inventory", "Read"))
+        authz::VisibleSet scope = authz::deny_all();
+        if (!admit(deps, req, res, scope))
             return;
         if (!deps.store || !deps.store->is_open()) {
             res.status = 503;
@@ -58,7 +96,8 @@ void register_data_inventory_routes(HttpRouteSink& sink, Deps deps) {
         }
         auto agent_id = req.matches[1].str();
         auto plugin = req.matches[2].str();
-        auto record = deps.store->get(agent_id, plugin, std::nullopt);
+        auto record = deps.store->get(agent_id, plugin,
+                                        inventory_read::effective_agent_set(scope, agent_id));
         if (!record.has_value()) {
             res.status = 503;
             res.set_content(
@@ -112,7 +151,8 @@ void register_data_inventory_routes(HttpRouteSink& sink, Deps deps) {
 
     // POST /api/inventory/query — query inventory across agents
     sink.Post("/api/inventory/query", [deps](const httplib::Request& req, httplib::Response& res) {
-        if (!deps.perm_fn(req, res, "Inventory", "Read"))
+        authz::VisibleSet scope = authz::deny_all();
+        if (!admit(deps, req, res, scope))
             return;
         if (!deps.store || !deps.store->is_open()) {
             res.status = 503;
@@ -155,7 +195,8 @@ void register_data_inventory_routes(HttpRouteSink& sink, Deps deps) {
         }
 
         bool inventory_truncated = false;
-        auto records = deps.store->query(q, std::nullopt, &inventory_truncated);
+        auto records = deps.store->query(q, inventory_read::effective_agent_set(scope, q.agent_id),
+                                         &inventory_truncated);
         if (!records) {
             res.status = 503;
             res.set_content(

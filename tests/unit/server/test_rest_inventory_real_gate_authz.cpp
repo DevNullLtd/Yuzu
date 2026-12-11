@@ -21,11 +21,16 @@
  * these routes through the same gate; their cases live at the chokepoint
  * (test_engine_principal_integration.cpp, the `require_fleet_read` engine cases).
  *
+ * The legacy routes (GET /api/inventory/tables, GET /api/inventory/{agent}/{plugin},
+ * POST /api/inventory/query) are registered on the same sink over the same stores and gate, and
+ * covered by the "legacy inventory (real gate)" cases at the end of the file.
+ *
  * Mutations each case kills are stated in a comment on the case.
  */
 
 #include "audit_store.hpp"
 #include "auth_routes.hpp"
+#include "data_inventory_routes.hpp"
 #include "inventory_store.hpp"
 #include "pg/pg_pool.hpp"
 #include "rest_api_v1.hpp"
@@ -36,6 +41,7 @@
 #include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -79,6 +85,7 @@ enum class Wire {
     Real,         // production wiring: perm_fn = require_permission, fleet_read_fn = require_fleet_read
     Unwired,      // fleet_read_fn left empty
     DegradedRbac, // the gate is built over an AuthRoutes with no management-group store
+    UnwiredDeny,  // legacy routes only: the service-scoped deny closure left empty
 };
 
 struct Rig {
@@ -184,6 +191,22 @@ struct Rig {
                             /*auth_db=*/nullptr, /*directory_sync=*/nullptr,
                             /*stream_budget=*/nullptr, /*exec_visible_fn=*/{},
                             /*list_read_fn=*/{}, fleet_read_fn);
+
+        // The legacy /api/inventory/* routes on the same stores, with production's wiring:
+        // the same fleet-read closure and `deny_service_scoped_session` for the deny closure.
+        data_inventory::Deps legacy;
+        legacy.fleet_read_fn = fleet_read_fn;
+        if (wire != Wire::UnwiredDeny) {
+            legacy.deny_service_scoped_fn =
+                [this](const httplib::Request& req, httplib::Response& res,
+                       const std::string& action, const std::string& message,
+                       const std::string& target_type, const std::string& target_id) -> bool {
+                return auth->deny_service_scoped_session(req, res, action, message, target_type,
+                                                         target_id);
+            };
+        }
+        legacy.store = store;
+        data_inventory::register_data_inventory_routes(sink, legacy);
     }
 
     void seed() {
@@ -233,6 +256,14 @@ struct Rig {
     Resp single(const std::string& token, const std::string& agent, const std::string& plugin) {
         return call(token, "GET", "/api/v1/inventory/" + agent + "/" + plugin);
     }
+    // The legacy routes: same stores and gate, frozen response shapes (`results`, `tables`).
+    Resp lquery(const std::string& token, const std::string& body = "{}") {
+        return call(token, "POST", "/api/inventory/query", body);
+    }
+    Resp ltables(const std::string& token) { return call(token, "GET", "/api/inventory/tables"); }
+    Resp lsingle(const std::string& token, const std::string& agent, const std::string& plugin) {
+        return call(token, "GET", "/api/inventory/" + agent + "/" + plugin);
+    }
     Resp evaluate(const std::string& token, const std::string& extra = {}) {
         const std::string body =
             R"({"conditions":[{"plugin":"hw","field":"m","op":"contains","value":"MARK"}])" +
@@ -259,6 +290,23 @@ Keys keys_of(const json& body) {
     Keys out;
     for (const auto& r : body.at("data"))
         out.push_back(r.at("agent_id").get<std::string>() + "/" + r.at("plugin").get<std::string>());
+    return out;
+}
+
+// "agent/plugin" of every record in a LEGACY response's `results`, in served order.
+Keys lkeys_of(const json& body) {
+    Keys out;
+    for (const auto& r : body.at("results"))
+        out.push_back(r.at("agent_id").get<std::string>() + "/" + r.at("plugin").get<std::string>());
+    return out;
+}
+
+// plugin -> agent_count of a LEGACY `tables` response, sorted.
+std::vector<std::pair<std::string, int>> ltable_counts(const json& body) {
+    std::vector<std::pair<std::string, int>> out;
+    for (const auto& row : body.at("tables"))
+        out.emplace_back(row.at("plugin").get<std::string>(), row.at("agent_count").get<int>());
+    std::sort(out.begin(), out.end());
     return out;
 }
 
@@ -563,6 +611,225 @@ TEST_CASE("inventory REST (real gate): a degraded inventory store is a 503 with 
             REQUIRE(res.j.is_object());
             CHECK(res.j.at("error").at("retry_after_ms") == 5000);
             CHECK_FALSE(res.j.contains("data"));
+        }
+    }
+}
+
+// ── The legacy /api/inventory/* routes over the same real gate ───────────────────────────────────
+// Frozen shapes ({results,count,...}, {tables,count}) and the legacy error envelope; the gate,
+// the scope pushdown and the deny-first refusal are the versioned routes'. No `offset` here.
+
+// Kills (each applied alone to production, this case went red, then reverted): the gate scope
+// replaced by nullopt on the legacy tables handler (agent_count line), on the single handler (the
+// foreign 404 line) and on the query handler (the exact-key, count and named-device lines); a
+// perm_fn stacked in front of the gate (the group-only caller would 403, as before).
+TEST_CASE("legacy inventory (real gate): a global caller reads the whole generic store, a "
+          "group-only caller exactly its own devices",
+          "[inventory_reads][authz][pg][security][data_inventory_routes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
+    Rig r{db.dsn()};
+    const auto gary = r.mint("gary");
+    const auto bob = r.mint("bob");
+
+    auto gq = r.lquery(gary);
+    REQUIRE(gq.status == 200);
+    CHECK(lkeys_of(gq.j) == kFleetOrder);
+    CHECK(ltable_counts(r.ltables(gary).j) ==
+          std::vector<std::pair<std::string, int>>{{"hw", 4}, {"net", 3}});
+    CHECK(r.lsingle(gary, "alice-agent", "hw").status == 200);
+
+    // bob's grant is REAL and NOT global (positive control for the filtered 200s below).
+    REQUIRE(r.rig.rbac.check_scoped_permission("bob", "Inventory", "Read", "bob-agent",
+                                               &r.rig.mgmt));
+    REQUIRE_FALSE(r.rig.rbac.check_permission("bob", "Inventory", "Read"));
+
+    auto q = r.lquery(bob);
+    REQUIRE(q.status == 200);
+    CHECK(lkeys_of(q.j) == kBobOrder);
+    CHECK(q.j.at("count") == 3);
+    CHECK(has_none_of(q.body, kForeign));
+
+    auto t = r.ltables(bob);
+    REQUIRE(t.status == 200);
+    CHECK(ltable_counts(t.j) == std::vector<std::pair<std::string, int>>{{"hw", 2}, {"net", 1}});
+    CHECK(has_none_of(t.body, kForeign));
+
+    CHECK(r.lsingle(bob, "bob-agent", "hw").status == 200);
+    // A device outside the scope is the same 404, byte for byte, as one that does not exist.
+    auto foreign = r.lsingle(bob, "alice-agent", "hw");
+    auto absent = r.lsingle(bob, "ghost-agent", "hw");
+    CHECK(foreign.status == 404);
+    CHECK(absent.status == 404);
+    CHECK(foreign.body == absent.body);
+    CHECK(has_none_of(foreign.body, kForeign));
+
+    // A named foreign device on query is empty, never the foreign rows.
+    auto named = r.lquery(bob, R"({"agent_id":"carl-agent"})");
+    REQUIRE(named.status == 200);
+    CHECK(named.j.at("results").empty());
+    CHECK(has_none_of(named.body, kForeign));
+
+    // A confined page is FULL after confinement: the six foreign rows sort ahead of bob's.
+    // Kills: confinement moved to a post-filter.
+    auto page = r.lquery(bob, R"({"limit":2})");
+    REQUIRE(page.status == 200);
+    CHECK(lkeys_of(page.j) == Keys{"bob-agent-2/hw", "bob-agent/net"});
+
+    // Reads are unaudited on success, and a named out-of-scope device writes no denial row.
+    CHECK(r.audit_rows("inventory.generic.access_denied").empty());
+}
+
+// Kills: the empty-set short circuit flipped to nullopt; the scope replaced by nullopt on tables
+// (empty `tables` line) or on the single read (404 line), each applied alone.
+TEST_CASE("legacy inventory (real gate): a caller whose group has no members reads nothing, "
+          "never the fleet and never a 403",
+          "[inventory_reads][authz][pg][security][data_inventory_routes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
+    Rig r{db.dsn()};
+    const auto erin = r.mint("erin");
+
+    auto q = r.lquery(erin);
+    REQUIRE(q.status == 200);
+    CHECK(q.j.at("results").empty());
+    auto t = r.ltables(erin);
+    REQUIRE(t.status == 200);
+    CHECK(t.j.at("tables").empty());
+    CHECK(r.lsingle(erin, "bob-agent", "hw").status == 404);
+}
+
+TEST_CASE("legacy inventory (real gate): no grant at all is a 403 on all 3 routes and reads "
+          "nothing",
+          "[inventory_reads][authz][pg][security][data_inventory_routes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
+    Rig r{db.dsn()};
+    const auto dave = r.mint("dave");
+
+    for (const auto& res : {r.lquery(dave), r.ltables(dave), r.lsingle(dave, "bob-agent", "hw")}) {
+        CHECK(res.status == 403);
+        CHECK(has_none_of(res.body, {"MARK-", "bob-agent"}));
+    }
+}
+
+// Kills (each applied alone to production, this case went red, then reverted): removing the
+// deny-first call (the gate ADMITS a narrowed token and answers 200); the closure's arguments
+// passed in another order (the row's target_type and detail go wrong: the legacy closure is
+// (action, message, target_type, target_id), asserted on the row below). Moving the call after
+// the gate would leave gate_calls non-zero.
+TEST_CASE("legacy inventory (real gate): a service-scoped token is refused deny-first on all 3 "
+          "routes, one inventory.generic.access_denied row each",
+          "[inventory_reads][authz][audit][pg][security][data_inventory_routes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
+    Rig r{db.dsn()};
+    // gary holds a global Inventory:Read grant: the token is refused anyway, because it is scoped.
+    const auto scoped = r.mint("gary", "printers");
+
+    const auto results = {r.lquery(scoped), r.ltables(scoped), r.lsingle(scoped, "bob-agent", "hw")};
+    for (const auto& res : results) {
+        CHECK(res.status == 403);
+        REQUIRE(res.j.is_object());
+        REQUIRE(res.j.contains("error"));
+        // No grant would admit this token, so the body names no permission to ask for.
+        CHECK_FALSE(res.j["error"].contains("permission"));
+        CHECK(res.body.find("Inventory:Read") == std::string::npos);
+        CHECK(has_none_of(res.body, {"MARK-"}));
+    }
+    CHECK(r.gate_calls == 0); // deny-first: the fleet-read gate was never entered
+
+    auto denied = r.audit_rows("inventory.generic.access_denied");
+    REQUIRE(denied.size() == 3);
+    for (const auto& row : denied) {
+        CHECK(row.result == "denied");
+        CHECK(row.target_type == "Inventory");
+        CHECK(row.target_id.empty());
+        CHECK(row.principal == "gary");
+        CHECK(row.detail.find("service-scoped tokens may not read the generic inventory") !=
+              std::string::npos);
+    }
+    CHECK(r.audit_rows("auth.permission_required").empty());
+
+    // A service token whose minter holds NOTHING is refused the same way, deny-first.
+    CHECK(r.lquery(r.mint("dave", "printers")).status == 403);
+    CHECK(r.gate_calls == 0);
+}
+
+TEST_CASE("legacy inventory (real gate): with RBAC enforcement off an authenticated caller "
+          "reads unconfined, and a service-scoped token is still refused",
+          "[inventory_reads][authz][pg][security][data_inventory_routes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
+    Rig r{db.dsn()};
+    r.rig.rbac.set_rbac_enabled(false);
+    const auto dave = r.mint("dave");
+
+    auto q = r.lquery(dave);
+    REQUIRE(q.status == 200);
+    CHECK(lkeys_of(q.j) == kFleetOrder);
+    CHECK(r.lquery(r.mint("dave", "printers")).status == 403);
+}
+
+// The gate's own 503 (A4 envelope, retry_after_ms) on an RBAC degrade, never a 403 and never an
+// empty 200.
+TEST_CASE("legacy inventory (real gate): a degraded RBAC read is a 503 with retry_after_ms on "
+          "all 3 routes",
+          "[inventory_reads][authz][pg][security][data_inventory_routes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
+    Rig r{db.dsn(), Wire::DegradedRbac};
+    const auto bob = r.mint("bob");
+
+    for (const auto& res : {r.lquery(bob), r.ltables(bob), r.lsingle(bob, "bob-agent", "hw")}) {
+        CHECK(res.status == 503);
+        REQUIRE(res.j.is_object());
+        CHECK(res.j.at("error").at("retry_after_ms") == 5000);
+        CHECK_FALSE(res.j.contains("results"));
+        CHECK_FALSE(res.j.contains("tables"));
+        CHECK(has_none_of(res.body, {"MARK-"}));
+    }
+}
+
+// An unwired closure is a 503 on every route with the legacy envelope, never an unrestricted
+// read. Kills: treating an unwired deny closure as "no deny" (applied alone: the route answers 200
+// instead of 503).
+TEST_CASE("legacy inventory (real gate): an unwired fleet-read gate or deny closure is a 503 and "
+          "no store read",
+          "[inventory_reads][authz][pg][security][data_inventory_routes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
+    // One Rig per database (the rig creates fixed role names), so one wiring per run.
+    const auto wire = GENERATE(Wire::Unwired, Wire::UnwiredDeny);
+    Rig r{db.dsn(), wire};
+    const auto gary = r.mint("gary");
+    for (const auto& res : {r.lquery(gary), r.ltables(gary), r.lsingle(gary, "bob-agent", "hw")}) {
+        CHECK(res.status == 503);
+        REQUIRE(res.j.is_object());
+        CHECK(res.j.at("error").at("message") == "service unavailable");
+        CHECK(res.j.at("error").at("code") == 503);
+        CHECK_FALSE(res.j.contains("results"));
+        CHECK(has_none_of(res.body, {"MARK-"}));
+    }
+}
+
+// A store that cannot be read keeps the LEGACY envelope (no A4 retry_after_ms), never an empty 200
+// or a 404, for the global and the group-only caller alike.
+TEST_CASE("legacy inventory (real gate): a degraded inventory store keeps the legacy 503 "
+          "envelope for an admitted caller",
+          "[inventory_reads][authz][pg][security][data_inventory_routes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
+    pg::PgPool tiny{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(tiny.valid());
+    InventoryStore degraded{tiny};
+    REQUIRE(degraded.is_open());
+    Rig r{db.dsn(), Wire::Real, &degraded};
+    auto held = tiny.acquire();
+    REQUIRE(held);
+    const auto gary = r.mint("gary");
+    const auto bob = r.mint("bob");
+
+    for (const auto& token : {gary, bob}) {
+        for (const auto& res :
+             {r.lquery(token), r.ltables(token), r.lsingle(token, "bob-agent", "hw")}) {
+            CHECK(res.status == 503);
+            REQUIRE(res.j.is_object());
+            CHECK(res.j.at("error").at("message") == "inventory store degraded");
+            CHECK_FALSE(res.j.at("error").contains("retry_after_ms"));
+            CHECK_FALSE(res.j.contains("results"));
         }
     }
 }

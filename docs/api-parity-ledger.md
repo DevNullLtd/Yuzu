@@ -249,12 +249,12 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | ota | 15 | 1 | 14 |
 | enrollment | 21 | 4 | 17 |
 | crypto | 5 | 5 | 0 |
-| other | 82 | 34 | 48 |
-| **Total** | **358** | **163** | **195** |
+| other | 82 | 37 | 45 |
+| **Total** | **358** | **166** | **192** |
 
 Registered `/api/vN/*` routes: 318. OpenAPI `paths` entries: 317. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 257.
 
-Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 195. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 66.
+Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 192. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 63.
 
 <!-- END GENERATED -->
 

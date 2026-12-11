@@ -20034,10 +20034,12 @@ private:
 
         // #2542 PR-11: the 3-route generic plugin-data Inventory API
         // (Issue 7.17: /api/inventory/{tables,query,:agent_id/:plugin}),
-        // extracted onto the same inline_sink seam. Only needs perm_fn.
+        // extracted onto the same inline_sink seam. Gated on the fleet-read gate
+        // (`fleet_read_fn`, defined above) behind the service-scoped deny closure.
         yuzu::server::data_inventory::register_data_inventory_routes(
             inline_sink, yuzu::server::data_inventory::Deps{
-                             .perm_fn = perm_fn,
+                             .fleet_read_fn = fleet_read_fn,
+                             .deny_service_scoped_fn = deny_service_scoped_fn,
                              .store = inventory_store_.get(),
                          });
 

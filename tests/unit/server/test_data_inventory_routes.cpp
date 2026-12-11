@@ -4,6 +4,11 @@
 /// httplib acceptor, #438), mirroring test_custom_properties_routes.cpp's /
 /// test_schedule_routes.cpp's Harness shape.
 ///
+/// The gate here is a FAKE (`fleet_read_fn` and the service-scoped deny closure are lambdas), so
+/// these cases pin the module's own contract: the order of the two closures, the arguments the
+/// deny closure receives, that an unwired closure is a 503, and that the gate's scope reaches the
+/// store. The REAL gate over real stores is test_rest_inventory_real_gate_authz.cpp.
+///
 /// Split by whether a case needs a live Postgres-backed `InventoryStore` (it
 /// has no virtual seam — `Deps::store` is a concrete pointer): every
 /// gate-denial pin and the null/closed-store 503 degrade run WITHOUT
@@ -27,8 +32,11 @@
 
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 using namespace yuzu::server;
 using json = nlohmann::json;
@@ -46,29 +54,79 @@ namespace {
 struct Harness {
     InventoryStore* store{nullptr};
 
-    bool perm_allow{true};
-    std::string last_perm_type, last_perm_op;
+    // Fake fleet-read gate: `gate_allow` false answers 403; otherwise it admits with `scope`.
+    bool gate_allow{true};
+    authz::VisibleSet scope{}; // nullopt = unrestricted
+    std::string last_gate_type, last_gate_op;
+    int gate_calls{0};
+
+    // Fake service-scoped deny closure: `deny_token` true refuses the call (403) like the real one.
+    bool deny_token{false};
+    int deny_calls{0};
+    std::string last_deny_action, last_deny_message, last_deny_target_type, last_deny_target_id;
+    // Order of the two closures across one request ("deny" then "gate").
+    std::vector<std::string> order;
+
+    bool wire_gate{true};
+    bool wire_deny{true};
 
     yuzu::server::test::TestRouteSink sink;
 
     void wire() {
         data_inventory::Deps deps;
         deps.store = store;
-        deps.perm_fn = [this](const httplib::Request&, httplib::Response& res,
-                              const std::string& type, const std::string& op) {
-            last_perm_type = type;
-            last_perm_op = op;
-            if (!perm_allow) {
+        if (wire_gate) {
+            deps.fleet_read_fn = [this](const httplib::Request&, httplib::Response& res,
+                                        const std::string& type,
+                                        const std::string& op) -> authz::FleetReadGate {
+                ++gate_calls;
+                order.emplace_back("gate");
+                last_gate_type = type;
+                last_gate_op = op;
+                if (!gate_allow) {
+                    res.status = 403;
+                    res.set_content(R"({"error":{"code":403,"message":"denied"}})",
+                                    "application/json");
+                    return {};
+                }
+                return {.admitted = true, .scope = scope};
+            };
+        }
+        if (wire_deny) {
+            deps.deny_service_scoped_fn = [this](const httplib::Request&, httplib::Response& res,
+                                                 const std::string& action,
+                                                 const std::string& message,
+                                                 const std::string& target_type,
+                                                 const std::string& target_id) {
+                ++deny_calls;
+                order.emplace_back("deny");
+                last_deny_action = action;
+                last_deny_message = message;
+                last_deny_target_type = target_type;
+                last_deny_target_id = target_id;
+                if (!deny_token)
+                    return false;
                 res.status = 403;
-                res.set_content(R"({"error":{"code":403,"message":"denied"}})",
+                res.set_content(R"({"error":{"code":403,"message":"service-scoped"}})",
                                 "application/json");
-                return false;
-            }
-            return true;
-        };
+                return true;
+            };
+        }
         data_inventory::register_data_inventory_routes(sink, deps);
     }
 };
+
+// Each case runs against all three routes.
+const std::vector<std::pair<std::string, std::string>> kRoutes{
+    {"GET", "/api/inventory/tables"},
+    {"GET", "/api/inventory/agent-1/some_plugin"},
+    {"POST", "/api/inventory/query"},
+};
+
+std::unique_ptr<httplib::Response> hit(Harness& h, const std::string& method,
+                                       const std::string& path) {
+    return method == "GET" ? h.sink.Get(path) : h.sink.Post(path, "{}");
+}
 
 } // namespace
 
@@ -83,52 +141,95 @@ TEST_CASE("data_inventory_routes: registers exactly 3 routes",
 
 // ── Gate pinning (no Postgres needed) ───────────────────────────────────────
 
-TEST_CASE("data_inventory_routes: all 3 routes gate on Inventory:Read",
+TEST_CASE("data_inventory_routes: all 3 routes gate on Inventory:Read through the fleet-read "
+          "gate",
           "[server][routes][data_inventory_routes]") {
-    {
+    for (const auto& [method, path] : kRoutes) {
+        INFO(path);
         Harness h;
         h.wire();
-        auto r = h.sink.Get("/api/inventory/tables");
+        auto r = hit(h, method, path);
         REQUIRE(r);
-        CHECK(h.last_perm_type == "Inventory");
-        CHECK(h.last_perm_op == "Read");
-    }
-    {
-        Harness h;
-        h.wire();
-        auto r = h.sink.Get("/api/inventory/agent-1/some_plugin");
-        REQUIRE(r);
-        CHECK(h.last_perm_type == "Inventory");
-        CHECK(h.last_perm_op == "Read");
-    }
-    {
-        Harness h;
-        h.wire();
-        auto r = h.sink.Post("/api/inventory/query", "{}");
-        REQUIRE(r);
-        CHECK(h.last_perm_type == "Inventory");
-        CHECK(h.last_perm_op == "Read");
+        CHECK(h.gate_calls == 1);
+        CHECK(h.last_gate_type == "Inventory");
+        CHECK(h.last_gate_op == "Read");
     }
 }
 
-TEST_CASE("data_inventory_routes: a perm_fn denial 403s before the store is touched "
+// Kills: swapping the deny closure's arguments for the versioned helper's order (the audit row
+// would carry the wrong action or target type); dropping the deny call; running the gate first.
+TEST_CASE("data_inventory_routes: a service-scoped token is refused deny-first, with the "
+          "closure's (action, message, target_type, target_id) arguments spelled out",
+          "[server][routes][data_inventory_routes][security]") {
+    for (const auto& [method, path] : kRoutes) {
+        INFO(path);
+        Harness h;
+        h.deny_token = true;
+        h.wire();
+        auto r = hit(h, method, path);
+        REQUIRE(r);
+        CHECK(r->status == 403);
+        CHECK(h.deny_calls == 1);
+        CHECK(h.last_deny_action == "inventory.generic.access_denied");
+        CHECK(h.last_deny_message == "service-scoped tokens may not read the generic inventory");
+        CHECK(h.last_deny_target_type == "Inventory");
+        CHECK(h.last_deny_target_id.empty());
+        // Deny-first: the fleet-read gate (which ADMITS a narrowed token) was never entered.
+        CHECK(h.gate_calls == 0);
+    }
+    // For an ordinary caller the order is deny, then gate.
+    Harness h;
+    h.wire();
+    REQUIRE(h.sink.Get("/api/inventory/tables"));
+    CHECK(h.order == std::vector<std::string>{"deny", "gate"});
+}
+
+TEST_CASE("data_inventory_routes: a gate denial 403s before the store is touched "
           "(null store, no crash)",
           "[server][routes][data_inventory_routes]") {
     Harness h;
-    h.perm_allow = false;
+    h.gate_allow = false;
     h.wire();
 
-    auto r1 = h.sink.Get("/api/inventory/tables");
-    REQUIRE(r1);
-    CHECK(r1->status == 403);
+    for (const auto& [method, path] : kRoutes) {
+        INFO(path);
+        auto r = hit(h, method, path);
+        REQUIRE(r);
+        CHECK(r->status == 403);
+    }
+}
 
-    auto r2 = h.sink.Get("/api/inventory/agent-1/some_plugin");
-    REQUIRE(r2);
-    CHECK(r2->status == 403);
-
-    auto r3 = h.sink.Post("/api/inventory/query", "{}");
-    REQUIRE(r3);
-    CHECK(r3->status == 403);
+// An unwired closure is a misconfigured call site: a 503, never an unrestricted read. Either
+// closure missing refuses, and neither case reaches the other closure or the store.
+TEST_CASE("data_inventory_routes: an unwired gate or deny closure is a 503, never an "
+          "unrestricted read",
+          "[server][routes][data_inventory_routes][security]") {
+    SECTION("fleet-read gate unwired") {
+        for (const auto& [method, path] : kRoutes) {
+            INFO(path);
+            Harness h;
+            h.wire_gate = false;
+            h.wire();
+            auto r = hit(h, method, path);
+            REQUIRE(r);
+            CHECK(r->status == 503);
+            CHECK(r->body.find("service unavailable") != std::string::npos);
+            CHECK(h.deny_calls == 0);
+        }
+    }
+    SECTION("service-scoped deny closure unwired") {
+        for (const auto& [method, path] : kRoutes) {
+            INFO(path);
+            Harness h;
+            h.wire_deny = false;
+            h.wire();
+            auto r = hit(h, method, path);
+            REQUIRE(r);
+            CHECK(r->status == 503);
+            CHECK(r->body.find("service unavailable") != std::string::npos);
+            CHECK(h.gate_calls == 0);
+        }
+    }
 }
 
 TEST_CASE("data_inventory_routes: a null store answers 503 on every route without crashing",
@@ -169,7 +270,8 @@ struct PgHarness {
     std::optional<yuzu::server::pg::PgPool> pool;
     std::unique_ptr<InventoryStore> store;
 
-    bool perm_allow{true};
+    // The fake gate admits every caller with this scope (nullopt = unrestricted).
+    authz::VisibleSet scope{};
 
     yuzu::server::test::TestRouteSink sink; // LAST — see file header.
 
@@ -186,8 +288,14 @@ struct PgHarness {
 
         data_inventory::Deps deps;
         deps.store = store.get();
-        deps.perm_fn = [this](const httplib::Request&, httplib::Response&, const std::string&,
-                              const std::string&) { return perm_allow; };
+        deps.fleet_read_fn = [this](const httplib::Request&, httplib::Response&,
+                                    const std::string&,
+                                    const std::string&) -> authz::FleetReadGate {
+            return {.admitted = true, .scope = scope};
+        };
+        deps.deny_service_scoped_fn = [](const httplib::Request&, httplib::Response&,
+                                         const std::string&, const std::string&,
+                                         const std::string&, const std::string&) { return false; };
         data_inventory::register_data_inventory_routes(sink, deps);
     }
 };
@@ -447,6 +555,74 @@ TEST_CASE("POST /api/inventory/query: a poisoned record is excluded, a healthy m
     // #4496: the signal this test was missing before - without it, this
     // response is byte-for-byte identical to "no poisoned record existed".
     CHECK(body["results_excluded_by_poison"] == 1);
+}
+
+// Kills: the gate's scope replaced by nullopt on any one handler (applied alone to production
+// code): tables counts the hidden device, query returns its rows, the single read serves it.
+// Kills: confinement moved to a post-filter (the limit-1 page would be empty: the hidden rows are
+// newer and sort first). The REAL gate (group-only caller, RBAC states) is
+// test_rest_inventory_real_gate_authz.cpp; this case pins that the scope reaches the store.
+TEST_CASE("data_inventory_routes: the gate's scope is the store's pushdown on all 3 routes",
+          "[server][routes][data_inventory_routes][rest][pg][security]") {
+    PgHarness h;
+    h.store->upsert("agent-vis", "p1", R"({"m":"visible"})", 100);
+    h.store->upsert("agent-hid", "p1", R"({"m":"HIDDEN-p1"})", 300);
+    h.store->upsert("agent-hid", "p2", R"({"m":"HIDDEN-p2"})", 301);
+
+    const auto agents_of = [](const std::string& body) {
+        std::vector<std::string> out;
+        const auto j = json::parse(body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        for (const auto& r : j.at("results"))
+            out.push_back(r.at("agent_id").get<std::string>());
+        return out;
+    };
+
+    SECTION("an engaged scope reads only its own devices") {
+        h.scope = authz::VisibleSet{std::unordered_set<std::string>{"agent-vis"}};
+        auto q = h.sink.Post("/api/inventory/query", "{}");
+        REQUIRE(q);
+        REQUIRE(q->status == 200);
+        CHECK(agents_of(q->body) == std::vector<std::string>{"agent-vis"});
+        CHECK(q->body.find("HIDDEN") == std::string::npos);
+
+        // A full page after confinement, though the hidden rows sort ahead of the visible one.
+        auto paged = h.sink.Post("/api/inventory/query", R"({"limit":1})");
+        REQUIRE(paged);
+        CHECK(agents_of(paged->body) == std::vector<std::string>{"agent-vis"});
+
+        auto t = h.sink.Get("/api/inventory/tables");
+        REQUIRE(t);
+        REQUIRE(t->status == 200);
+        const auto tj = json::parse(t->body);
+        REQUIRE(tj.at("tables").size() == 1);
+        CHECK(tj.at("tables")[0].at("plugin") == "p1");
+        CHECK(tj.at("tables")[0].at("agent_count") == 1);
+
+        CHECK(h.sink.Get("/api/inventory/agent-vis/p1")->status == 200);
+        // A hidden device reads exactly like one that does not exist.
+        auto hidden = h.sink.Get("/api/inventory/agent-hid/p1");
+        auto ghost = h.sink.Get("/api/inventory/agent-ghost/p1");
+        REQUIRE(hidden);
+        REQUIRE(ghost);
+        CHECK(hidden->status == 404);
+        CHECK(hidden->body == ghost->body);
+    }
+    SECTION("a present-empty scope reads nothing, never the fleet") {
+        h.scope = authz::VisibleSet{std::unordered_set<std::string>{}};
+        auto q = h.sink.Post("/api/inventory/query", "{}");
+        REQUIRE(q);
+        CHECK(agents_of(q->body).empty());
+        auto t = h.sink.Get("/api/inventory/tables");
+        REQUIRE(t);
+        CHECK(json::parse(t->body).at("tables").empty());
+        CHECK(h.sink.Get("/api/inventory/agent-hid/p1")->status == 404);
+    }
+    SECTION("an unrestricted gate reads the whole store") {
+        auto q = h.sink.Post("/api/inventory/query", "{}");
+        REQUIRE(q);
+        CHECK(agents_of(q->body).size() == 3);
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

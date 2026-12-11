@@ -540,7 +540,12 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # and get.fragments-guardian-baseline-param-page are twinned (GET /api/v1/guaranteed-state/baselines and
 # /baselines/{baseline_id}, list_guardian_baselines and get_guardian_baseline). They were planned:#3266, not the
 # generic placeholder, so BASELINE_GENERIC_PLANNED does not move.
-BASELINE_UNTWINNED = 195
+# 195 -> 192 (generic inventory reads on the fleet-read gate): post.api-inventory-query,
+# get.api-inventory-tables and get.api-inventory-param-param are twinned (POST /api/v1/inventory/query,
+# GET /api/v1/inventory/tables, GET /api/v1/inventory/{agent_id}/{plugin}; query_inventory,
+# list_inventory_tables, get_agent_inventory). They were the generic placeholder, so
+# BASELINE_GENERIC_PLANNED moves by the same three.
+BASELINE_UNTWINNED = 192
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -558,7 +563,9 @@ GENERIC_PLANNED_ISSUE = 2146
 # 69 -> 68 (per-device live read serves all 22 kinds, ADR-1005 2026-11-30 entry): get.fragments-device-live-run became twinned.
 # 68 -> 66 (DEX per-device perf and procperf reads, ADR-1005 2026-12-08 entry): get.fragments-dex-device-perf
 # and get.fragments-dex-device-procperf became twinned.
-BASELINE_GENERIC_PLANNED = 66
+# 66 -> 63 (generic inventory reads, see the BASELINE_UNTWINNED note): the three legacy /api/inventory
+# rows became twinned.
+BASELINE_GENERIC_PLANNED = 63
 
 # A revisit date outside this window is a typo (9999-12-31), a shape error. A date at or before
 # today + REVISIT_WARN_DAYS only produces ONE aggregated warning, never a failure.
