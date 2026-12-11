@@ -538,8 +538,8 @@ staging/execution (`DeploymentRoutes`) —
 intersects its resolved
 target set against ONE derived visibility decision (`derive_exec_visible` →
 `dispatch_confined_arms`) before sending; no surface keeps its own
-arm-classification copy. **For any assessment period that includes any time before 2026-08-14
-(`14f4e8969c`), `/auto` deployment staging and execution (`DeploymentRoutes`)
+arm-classification copy. **For any assessment period that includes any time before the merge of
+`14f4e8969c` (authored 2026-08-14, merged 2026-08-15), `/auto` deployment staging and execution (`DeploymentRoutes`)
 dispatched under system authority with no per-device confinement.** A service-scoped token is confined to
 devices tagged with its own service on every one of those surfaces; a global
 administrator, a JIT-elevated session, or a legacy-RBAC-disabled admin remains
