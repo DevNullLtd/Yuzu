@@ -2005,7 +2005,8 @@ void AuthManager::drop_local_sessions_of_user(const std::string& username) noexc
     }
 }
 
-std::optional<Session> AuthManager::validate_session(const std::string& token) const {
+std::optional<Session> AuthManager::validate_session(const std::string& token,
+                                                     SessionTouch touch) const {
     // Reject overly-long tokens early to prevent DoS via map key exhaustion (#630).
     // This check intentionally fires BEFORE the mutex acquire below — rejecting
     // obviously invalid tokens without contention reduces lock contention under
@@ -2025,7 +2026,7 @@ std::optional<Session> AuthManager::validate_session(const std::string& token) c
     // A store-less deployment (config-file-only, most unit tests) keeps the
     // legacy in-memory body below, byte-for-byte.
     if (session_store_)
-        return validate_session_durable(token, idle_enabled);
+        return validate_session_durable(token, idle_enabled, touch);
 
     std::shared_lock lock(mu_);
 
@@ -2060,7 +2061,8 @@ std::optional<Session> AuthManager::validate_session(const std::string& token) c
     const auto touch_granularity =
         idle_enabled ? (std::min)(session_inactivity_ / 4, std::chrono::seconds(30))
                      : std::chrono::seconds(0);
-    const bool need_touch = idle_enabled && !idle_expired &&
+    // `SessionTouch::kNone` (a stream recheck) adjudicates identically but never slides.
+    const bool need_touch = idle_enabled && !idle_expired && touch == SessionTouch::kSlide &&
                             (now - it->second.last_activity_at >= touch_granularity);
 
     // Copy the session BEFORE any lock manipulation to avoid a dangling
@@ -2192,7 +2194,8 @@ bool AuthManager::stored_binding_read_confirmed(const DurableMfaProof& proof) co
 }
 
 std::optional<Session> AuthManager::validate_session_durable(const std::string& token,
-                                                             bool idle_enabled) const {
+                                                             bool idle_enabled,
+                                                             SessionTouch touch) const {
     // Refresh cross-replica cache coherence BEFORE consulting the cache: a
     // create/invalidate/elevate/mfa mutation on any replica advances the durable
     // generation (a restore or failover can also lower it); either change clears
@@ -2310,12 +2313,15 @@ std::optional<Session> AuthManager::validate_session_durable(const std::string& 
     if (from_store && !session_account_admits(key, *session_copy))
         return std::nullopt;
 
-    // 5. Slide the activity window (throttled), mirror it durably, and (re)cache.
+    // 5. Slide the activity window (throttled, kSlide only), mirror it durably, and (re)cache.
     const auto touch_granularity =
         idle_enabled ? (std::min)(session_inactivity_ / 4, std::chrono::seconds(30))
                      : std::chrono::seconds(0);
+    // `SessionTouch::kNone` (a stream recheck) skips the slide and the durable mirror; the
+    // cache-epoch guarded insert below still runs, so the adjudication is otherwise identical.
     const bool need_touch =
-        idle_enabled && (steady_now - session_copy->steady_last_activity >= touch_granularity);
+        idle_enabled && touch == SessionTouch::kSlide &&
+        (steady_now - session_copy->steady_last_activity >= touch_granularity);
     if (need_touch) {
         session_copy->steady_last_activity = steady_now; // activity is now (monotonic)
         session_copy->last_activity_at = wall_now;       // keep the wall value in sync

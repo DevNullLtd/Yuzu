@@ -596,7 +596,7 @@ std::optional<auth::Session> AuthRoutes::resolve_session_unbound(const httplib::
     // Guard against oversized cookie values before passing to validate_session (#630).
     if (token.size() > auth::kMaxSessionTokenLength)
         return std::nullopt;
-    auto session = auth_mgr_.validate_session(token);
+    auto session = auth_mgr_.validate_session(token, auth::SessionTouch::kSlide);
     if (session) {
         // Lazily reap a passively-lapsed JIT elevation on the cookie chokepoint
         // (residual-risk follow-up A, security review 2026-06-30): there is no
@@ -746,7 +746,7 @@ auth::CredentialCheck AuthRoutes::revalidate_stream(const httplib::Request& req,
         return R::kRevoked;
     }
     if (!cookie.empty()) {
-        if (auto session = auth_mgr_.validate_session(cookie)) {
+        if (auto session = auth_mgr_.validate_session(cookie, auth::SessionTouch::kSlide)) {
             // A credential that now resolves to a DIFFERENT principal is a rebind, and
             // a rebind revokes the stream's authority: the stream carries the original
             // principal's messages and must not survive the change.
@@ -5285,7 +5285,7 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // session — for the audit row we re-validate to capture the
         // role the user actually holds (group-mapping may have made
         // them admin).
-        auto effective_role = auth_mgr_.validate_session(session_token)
+        auto effective_role = auth_mgr_.validate_session(session_token, auth::SessionTouch::kSlide)
                                   .transform([](const auth::Session& s) {
                                       return auth::role_to_string(s.role);
                                   })
@@ -5915,7 +5915,7 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // pattern) to capture the RESOLVED role — group-mapping may have made this
         // login an admin — rather than hard-coding "user" and hiding an admin SAML
         // login from the audit trail.
-        auto saml_effective_role = auth_mgr_.validate_session(session_token)
+        auto saml_effective_role = auth_mgr_.validate_session(session_token, auth::SessionTouch::kSlide)
                                        .transform([](const auth::Session& s) {
                                            return auth::role_to_string(s.role);
                                        })
@@ -6225,7 +6225,7 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
                             "application/json");
             return;
         }
-        auto session = auth_mgr_.validate_session(token);
+        auto session = auth_mgr_.validate_session(token, auth::SessionTouch::kSlide);
         if (!session) {
             res.status = 401;
             res.set_content(detail::a4_denial(res, 401, "unauthorized"), "application/json");
@@ -6653,7 +6653,7 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
                       res.set_content(detail::a4_denial(res, 401, "unauthorized"), "application/json");
                       return;
                   }
-                  auto session = auth_mgr_.validate_session(token);
+                  auto session = auth_mgr_.validate_session(token, auth::SessionTouch::kSlide);
                   if (!session) {
                       res.status = 401;
                       res.set_content(detail::a4_denial(res, 401, "unauthorized"), "application/json");

@@ -63,6 +63,8 @@
 #include <unordered_map>
 #include <vector>
 
+using yuzu::server::auth::SessionTouch;
+
 using namespace yuzu::server;
 using json = nlohmann::json;
 
@@ -1945,7 +1947,7 @@ TEST_CASE("approval integration: the gate agrees with a session minted and re-st
     // A login-time proof is stamped from the database clock; alice's enrolment is an hour old.
     const auto token = mgr.create_local_session_for_test("alice", auth::Role::admin, true);
     REQUIRE_FALSE(token.empty());
-    auto live = mgr.validate_session(token);
+    auto live = mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(live.has_value());
     g.h.session = live;
     g.durable = mgr.read_durable_mfa_proof(token, "alice");
@@ -1960,7 +1962,7 @@ TEST_CASE("approval integration: the gate agrees with a session minted and re-st
     const auto next = g.submit();
     REQUIRE(g.authdb->mfa_disable("alice").has_value());
     g.enroll("alice");
-    live = mgr.validate_session(token);
+    live = mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(live.has_value());
     g.h.session = live;
     g.durable = mgr.read_durable_mfa_proof(token, "alice");
@@ -1984,7 +1986,7 @@ TEST_CASE("approval integration: the gate agrees with a session minted and re-st
     REQUIRE(mgr.mark_session_mfa_verified(
         token, yuzu::server::LocalMfaProof{.factor_gen = fresh_status->factor_gen,
                                            .verified_ms = fresh_status->db_now_ms}));
-    live = mgr.validate_session(token);
+    live = mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(live.has_value());
     g.h.session = live;
     g.durable = mgr.read_durable_mfa_proof(token, "alice");
@@ -2077,7 +2079,7 @@ TEST_CASE("approval integration: enrol then approve at once passes for a bound s
             REQUIRE(mgr.mark_session_mfa_verified(token,
                                                   yuzu::server::LocalMfaProof{0, st->db_now_ms}));
         }
-        auto live = mgr.validate_session(token);
+        auto live = mgr.validate_session(token, SessionTouch::kSlide);
         REQUIRE(live.has_value());
         g.h.session = live;
         g.durable = mgr.read_durable_mfa_proof(token, user);

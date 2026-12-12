@@ -52,6 +52,8 @@
 #include <string>
 #include <vector>
 
+using yuzu::server::auth::SessionTouch;
+
 using namespace yuzu::server;
 using yuzu::server::auth::AuthManager;
 using yuzu::server::auth::Role;
@@ -3378,7 +3380,7 @@ struct ChainFixture {
         auto& req = *pass_req;
         req.set_header("Cookie", "yuzu_session=" + token);
         const StepUpSessionFn resolver = [this](const httplib::Request& r) {
-            return mgr.validate_session(AuthRoutes::extract_session_cookie(r));
+            return mgr.validate_session(AuthRoutes::extract_session_cookie(r), SessionTouch::kSlide);
         };
         const DurableProofFn durable = durable_fn();
         const StepUpChokepointDeps deps{.resolve_session = &resolver,
@@ -3402,7 +3404,7 @@ struct ChainFixture {
         if (result != StepUpChokepointResult::kPassed)
             return std::nullopt;
         StepUpAdmission admitted;
-        const auto session = mgr.validate_session(token);
+        const auto session = mgr.validate_session(token, SessionTouch::kSlide);
         REQUIRE(session.has_value());
         REQUIRE(detail::consume_step_up_pass(*pass_req, *session,
                                              "POST /api/settings/mfa/recovery-codes", &admitted));
@@ -3422,7 +3424,7 @@ struct ChainFixture {
         const auto result = gate(token, "/api/settings/mfa/recovery-codes", res);
         if (result != StepUpChokepointResult::kPassed)
             return false;
-        const auto session = mgr.validate_session(token);
+        const auto session = mgr.validate_session(token, SessionTouch::kSlide);
         REQUIRE(session.has_value());
         httplib::Response in_handler_res;
         // Counts the stored-proof reads the in-handler wrapper performs: a consumed pass reads
@@ -3657,7 +3659,7 @@ TEST_CASE("a proof stamped fresh but durably old is refused by the generic gate 
     // This replica's cache entry, populated BEFORE the stored instant moves: a raw write does not
     // advance the session write generation, so the cache keeps serving its seconds-old anchor,
     // exactly the state of a replica whose monotonic clock paused.
-    const auto cached = f.mgr.validate_session(token);
+    const auto cached = f.mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(cached.has_value());
     REQUIRE(cached->steady_mfa_verified.time_since_epoch().count() != 0);
     CHECK(std::chrono::steady_clock::now() - cached->steady_mfa_verified < 30s);

@@ -136,6 +136,21 @@ enum class CredentialReadMode : int {
     kAuthoritative,
 };
 
+/// Whether a session validation counts as ACTIVITY. Passed explicitly (no default) to
+/// `AuthManager::validate_session`, so each caller states whether the read may slide the idle
+/// window.
+///
+/// `kNone` runs the identical adjudication as `kSlide` (the absolute expiry, the idle verdict
+/// including the authoritative re-read, the account gate and the cache-epoch guarded insert) and
+/// skips ONLY the two writes that record activity: the in-memory slide of `last_activity_at` /
+/// `steady_last_activity`, and the durable `SessionStore::touch_activity` mirror. A held-open
+/// stream that rechecks its cookie every tick uses it, so an open page cannot keep an idle
+/// session alive (#7815).
+enum class SessionTouch : int {
+    kSlide, ///< an ordinary request: the read counts as activity
+    kNone,  ///< a recheck: adjudicate, never record activity
+};
+
 struct UserEntry {
     std::string username;
     Role role;
@@ -1184,8 +1199,9 @@ public:
                              std::int64_t now_ms);
 
     /// Look up a session by cookie token. An empty token (no cookie) and an over-long one
-    /// never match; both return nullopt before any cache or store access.
-    std::optional<Session> validate_session(const std::string& token) const;
+    /// never match; both return nullopt before any cache or store access. `touch` says whether
+    /// a valid answer counts as activity (`SessionTouch`); the verdict is the same either way.
+    std::optional<Session> validate_session(const std::string& token, SessionTouch touch) const;
 
     /// Authoritative read of `token`'s durable MFA proof for the approver freshness gate
     /// (#6079). Always goes to `SessionStore::find` (never the validate cache), so a cached
@@ -1217,8 +1233,8 @@ private:
     /// the store-less deployment keeps the legacy body unchanged. A degraded
     /// authoritative read for an uncached token fails the request (401), never a
     /// silent grant.
-    std::optional<Session> validate_session_durable(const std::string& token,
-                                                    bool idle_enabled) const;
+    std::optional<Session> validate_session_durable(const std::string& token, bool idle_enabled,
+                                                    SessionTouch touch) const;
 
     /// Account gate for a session built from a store row (the only way a session reaches the
     /// `validate_session_durable` cache). Closed three-way on `auth_source`: `local` is

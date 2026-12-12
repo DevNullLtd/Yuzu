@@ -8639,7 +8639,7 @@ void SettingsRoutes::register_routes(
                       if (auth_mgr_ && session->auth_source == "local") {
                           const auto cookie_token = AuthRoutes::extract_session_cookie(req);
                           if (!cookie_token.empty()) {
-                              const auto cookie_session = auth_mgr_->validate_session(cookie_token);
+                              const auto cookie_session = auth_mgr_->validate_session(cookie_token, auth::SessionTouch::kSlide);
                               if (cookie_session && cookie_session->auth_source == "local" &&
                                   cookie_session->username == session->username) {
                                   if (stamp_fault_hook_) // test seam, empty in production
