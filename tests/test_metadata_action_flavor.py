@@ -890,10 +890,10 @@ def overrun_verdict(ready, faults, stall, drain):
     the kill and the call's return. That window holds run_bounded's drain of what the child
     wrote, and after a drain that ran out also its wait for the child. A failed check is retried
     only when that stall was at least the drain, which could explain it; otherwise it fails at
-    once, ready or not. With no failed check, a case not ready proves nothing: retried. Two
-    causes are not measured and read as a fault (a false red): a child starved on its own, so
-    still exiting when the wait ends (its reap check, #10158), and a late writer that died before
-    writing (the stderr check).
+    once, ready or not. With no failed check, a case not ready proves nothing: retried. Besides
+    a stall of the caller's thread alone (see StallMeter), two causes are not measured and read
+    as a fault (a false red): a child starved on its own, so still exiting when the wait ends
+    (its reap check, #10158), and a late writer that died before writing (the stderr check).
     """
     if faults:
         return "retry" if stall >= drain else "fail"
@@ -1577,7 +1577,8 @@ class SelfTest(unittest.TestCase):
             # late-write case catches it only when that read took bytes the drain should have had.)
             self.assertEqual(order, [(0, True), (1, True)],
                              f"run_bounded did not read, then kill, then read the still-open stderr: got {order}, "
-                             "each read as (kills so far, stderr still open); want (0, True) then (1, True)")
+                             "each read as (kills so far, stderr still open; always True on Windows); "
+                             "want (0, True) then (1, True)")
             return cm.exception.stderr, meter.longest(kills[0], returned)
 
         # A child that overruns: killed and reaped, and its stderr so far kept. Each case runs at
@@ -1597,7 +1598,8 @@ class SelfTest(unittest.TestCase):
         # bound holds under any load; the upper bound leaves the longest correct attempt (a 5 s
         # timeout and two 2 s drains) 6 s of margin, so only a stall of over 6 s inside one call
         # trips it. overrun() also checks, without timing, that the reads came before and after the
-        # kill on open pipes, that the one after it was given the whole drain, and that none raised.
+        # kill, the one after it on a stderr still open (POSIX), that it was given the whole drain,
+        # and that none raised.
         def killed_child(timeout, drain):
             with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
                 marker = os.path.join(tmp, "ready")
@@ -1660,10 +1662,11 @@ class SelfTest(unittest.TestCase):
         # A child whose stderr gets more after the kill: its grandchild, holding the pipes, writes
         # once the test sees run_bounded kill the child, then exits, closing them. Only the drain
         # can read those bytes, so a run_bounded that skips its drain read, or ends it before that
-        # close, fails here with no stall involved (one that cuts its time short, kills late, or
-        # closes the pipes itself fails in overrun()). A correct drain read ends at that close, after the write, and the stderr
-        # check is made only when it did: a drain read that ran out of time (the writer starved
-        # past it, or the test process stalled for it) proves nothing and is retried.
+        # close, fails here with no stall involved (one that cuts its time short or kills late fails
+        # in overrun(), as, on POSIX, does one that closes the pipes itself). A correct drain read
+        # ends at that close, after the write, and the stderr check is made only when it did: a
+        # drain read that ran out of time (the writer starved past it, or the test process stalled
+        # for it) proves nothing and is retried.
         def late_write(timeout, drain):
             with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
                 spawned, killed = os.path.join(tmp, "spawned"), os.path.join(tmp, "killed")
