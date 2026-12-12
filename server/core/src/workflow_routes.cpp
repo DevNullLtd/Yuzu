@@ -24,6 +24,7 @@
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
 #include "mcp_policy.hpp"  // mcp::requires_approval (approval_gated_hint)
 #include "principal_quota_gate.hpp" // detail::adopt_quota_slot_into_stream (UP-1)
+#include "principal_class.hpp" // principal_class_resolved: the attach-time class of the close row (#7815)
 #include "product_pack_model.hpp" // #4029: shared row/detail builders + error classifiers
 #include "rest_a4_envelope.hpp"     // detail::error_json_a4, make_correlation_id
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial (deny_service_scoped_scope_estimate) —
@@ -42,6 +43,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <deque>
 #include <chrono>
 #include <cstring>
 #include <expected>
@@ -1641,6 +1643,35 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  }
 
                  auto sink_state = std::make_shared<detail::SseSinkState>();
+
+                 // #7815: the stream authority watch and the close facts, captured now while the
+                 // credential is still good. Built AFTER the lease (a throw here returns it) and
+                 // BEFORE the bus subscription (nothing below can then leak a listener: a
+                 // subscription pins its channel against GC until the releaser unsubscribes it,
+                 // and the releaser exists only once the provider is installed).
+                 //
+                 // The provider outlives this handler, so it rechecks with its OWN copy of the
+                 // request (credential headers). Never read `matches` on the copy: its iterators
+                 // point into the original request's path.
+                 auto attach_request = std::make_shared<const httplib::Request>(req);
+                 auto watch = std::make_shared<stream_revalidate::StreamAuthorityWatch>(
+                     stream_revalidate::make_stream_watch(
+                         stream_authority_api, attach_request, session->username,
+                         {{"Execution", "Read"}},
+                         std::vector<stream_revalidate::ScopeSet>{gate.scope}));
+                 stream_revalidate::StreamCloseInfo close_info;
+                 close_info.surface = detail::SseSurface::kDashboardExec;
+                 close_info.request = attach_request.get();
+                 close_info.principal = {session->username,
+                                         auth::role_to_string(auth::effective_role(*session)),
+                                         std::string(principal_class_resolved(req))};
+                 close_info.target_type = "Execution";
+                 close_info.target_id = exec_id; // raw id, as execution.live_subscribe names it
+                 close_info.correlation_id = detail::ensure_correlation_id(res);
+                 // The close ends the body cleanly (done() then true), and the socket must close
+                 // with it rather than idle in keep-alive holding a worker no lease counts.
+                 res.set_header("Connection", "close");
+
                  // Replay ring-buffer events newer than the client's
                  // Last-Event-ID header (browser EventSource sets this on
                  // auto-reconnect). No header = cursor 0 = the whole ring buffer is
@@ -1690,27 +1721,58 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  // adopt_quota_slot_into_stream in principal_quota_gate.hpp).
                  res.set_chunked_content_provider(
                      "text/event-stream",
-                     [sink_state, stream_budget](size_t offset, httplib::DataSink& s) -> bool {
+                     [sink_state, stream_budget, watch, stream_authority_api, close_info](
+                         size_t offset, httplib::DataSink& s) -> bool {
                          // Re-implement the existing sse_content_provider in-line
                          // with id-aware framing. We can't reuse `format_sse`
                          // verbatim because it doesn't emit `id:`; the prefixed
                          // `<id>\n<data>` payload we queued above carries the id
                          // we need to peel off here.
-                         std::unique_lock<std::mutex> lk(sink_state->mu);
-                         // #2703 Gate 7 item 2: shutdown close-signal, same
-                         // predicate shape as the /events and /api/v1/events
-                         // siblings — see StreamBudget::closing()'s doc comment.
-                         sink_state->cv.wait_for(lk, std::chrono::seconds(3), [&] {
-                             return !sink_state->queue.empty() || sink_state->closed.load() ||
-                                    (stream_budget && stream_budget->closing());
-                         });
-                         if (sink_state->closed.load() ||
-                             (stream_budget && stream_budget->closing()))
-                             return false;
-                         while (!sink_state->queue.empty()) {
-                             auto ev = std::move(sink_state->queue.front());
-                             sink_state->queue.pop_front();
+                         //
+                         // #7815: drain-swap. The queue is swapped out under the sink mutex and
+                         // everything after (the authority recheck, the audit row, every socket
+                         // write) runs with it released, so a stalled reader or a slow auth store
+                         // never blocks a publisher (publishers take the bus mutex, then this
+                         // one). The wait is shortened to the watch's next check.
+                         std::deque<detail::SseEvent> batch;
+                         {
+                             std::unique_lock<std::mutex> lk(sink_state->mu);
+                             // #2703 Gate 7 item 2: shutdown close-signal, same
+                             // predicate shape as the /events and /api/v1/events
+                             // siblings — see StreamBudget::closing()'s doc comment.
+                             sink_state->cv.wait_for(
+                                 lk, watch->wait_hint(std::chrono::seconds(3)), [&] {
+                                     return !sink_state->queue.empty() ||
+                                            sink_state->closed.load() ||
+                                            (stream_budget && stream_budget->closing());
+                                 });
+                             if (sink_state->closed.load() ||
+                                 (stream_budget && stream_budget->closing()))
+                                 return false;
+                             batch.swap(sink_state->queue);
+                         }
 
+                         // A close is final. httplib does not call a provider again after it
+                         // has ended the body, but a second call must still write nothing and
+                         // audit nothing (one close, one row, one count).
+                         if (watch->closed())
+                             return false;
+
+                         // The recheck, only when due, with NO mutex held. A close decision
+                         // discards the swapped frames unwritten: they were projected under the
+                         // authority that has just been lost or changed. They stay in the bus
+                         // ring, so a reconnect that is still authorised replays them under its
+                         // own scope.
+                         auto& authority = *watch;
+                         const auto decision = authority.on_pass();
+                         if (decision.action ==
+                             stream_revalidate::StreamAuthorityWatch::Action::kClose) {
+                             batch.clear();
+                             return stream_revalidate::close_stream(s, *stream_authority_api,
+                                                                    close_info, decision);
+                         }
+
+                         for (auto& ev : batch) {
                              // Split <id>\n<data>
                              std::string id_part, data_part;
                              if (auto nl = ev.data.find('\n'); nl != std::string::npos) {
@@ -1726,15 +1788,21 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                              constexpr std::size_t kMaxSlice = 8192;
                              while (rem > 0) {
                                  auto n = std::min(rem, kMaxSlice);
-                                 if (!s.write(p, n))
+                                 if (!s.write(p, n)) {
+                                     stream_revalidate::note_client_disconnect(
+                                         *stream_authority_api, detail::SseSurface::kDashboardExec);
                                      return false;
+                                 }
                                  p += n;
                                  rem -= n;
                              }
                          }
                          static const char* keepalive = "event: heartbeat\ndata: \n\n";
-                         if (!s.write(keepalive, std::strlen(keepalive)))
+                         if (!s.write(keepalive, std::strlen(keepalive))) {
+                             stream_revalidate::note_client_disconnect(
+                                 *stream_authority_api, detail::SseSurface::kDashboardExec);
                              return false;
+                         }
                          (void)offset;
                          return true;
                      },
