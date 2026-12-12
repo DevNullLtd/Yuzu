@@ -31,8 +31,9 @@
 ///  - **Ingest (`upsert`)**: FAIL-SOFT. A transient lease/query failure logs
 ///    a warning and returns — never throws, never blocks the gRPC/gateway
 ///    ingest thread. The next changed/full report re-sends the same blob
-///    (bounded by the weekly full floor), so a dropped write self-heals
-///    (mirrors `SoftwareInventoryStore`'s ingest posture).
+///    (bounded by the weekly full floor), so a write dropped by such a failure
+///    self-heals (mirrors `SoftwareInventoryStore`'s ingest posture). A refused
+///    key (see `upsert`) is refused again on every report and does not.
 ///  - **Reads (`list_tables`, `get`, `query`, `get_agent_inventory`,
 ///    `count`)**: AUTHORITATIVE. A store/pool/query failure is reported as a
 ///    degrade — `std::nullopt` for the list/count reads, `std::unexpected(
@@ -80,6 +81,10 @@ namespace yuzu::server {
 /// what guarantees every NEWLY stored key fits a page cursor token (`inventory_model.hpp`,
 /// `kMaxCursorChars`); a longer name is refused at ingest.
 inline constexpr std::size_t kMaxPluginBytes = 128;
+
+/// Hard ceiling on the rows one `query` materialises, whatever `limit` the caller names, so the
+/// store can never allocate an unbounded result set.
+inline constexpr int kInventoryQueryRowCap = 100000;
 
 struct InventoryRecord {
     std::string agent_id;
@@ -190,12 +195,12 @@ public:
     /// Upsert inventory data for an agent+plugin pair. FAIL-SOFT ingest: a
     /// lease/query failure is logged and this returns without throwing — the
     /// agent's next changed/full report re-sends the same blob (a drop bumps
-    /// `yuzu_inventory_ingest_dropped_total`). A blank (empty/whitespace-only)
-    /// `agent_id` or `plugin` is REJECTED (logged, no write) — never persisted
-    /// as an un-erasable orphan the decommission cascade's empty-id guard
-    /// could never reach (GDPR). An `agent_id` over `auth::kMaxAgentIdLength` or a `plugin` over
-    /// `kMaxPluginBytes` is likewise rejected (logged sampled, counted `invalid_key`, no write): the
-    /// key must fit a page cursor token. A `collected_at` of zero or below (not supplied, or
+    /// `yuzu_inventory_ingest_dropped_total`). A refused key, below, does not recover that way. A
+    /// blank (empty/whitespace-only) `agent_id` or `plugin` is REJECTED (logged, no write) — never
+    /// persisted as an un-erasable orphan the decommission cascade's empty-id guard could never
+    /// reach (GDPR). An `agent_id` over `auth::kMaxAgentIdLength` or a `plugin` over
+    /// `kMaxPluginBytes` is likewise rejected (logged sampled, counted `invalid_key`, no write):
+    /// the key must fit a page cursor token. A `collected_at` of zero or below (not supplied, or
     /// nonsense) is replaced by the server receipt time, and a future one is clamped to it. If data
     /// already exists for (agent_id,
     /// plugin), it is replaced ONLY when `collected_at` is not older than the

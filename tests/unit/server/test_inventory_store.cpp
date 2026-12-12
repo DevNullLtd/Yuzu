@@ -1457,6 +1457,78 @@ TEST_CASE("InventoryStore keyset: a cursor walk reaches every stored row once, c
     CHECK(cursor_walk(store, 2) == expected);
 }
 
+TEST_CASE("InventoryStore keyset: the order and the cursor position are byte order whatever the "
+          "column collation is",
+          "[pg][inventory][inventory_keyset]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inventory_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    InventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    // On a database that already sorts like "C" a missing COLLATE "C" changes nothing, so the two
+    // id columns of this throwaway clone are given a collation that does not: 'a' < 'B' there.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        std::string collation;
+        for (const char* candidate : {"und-x-icu", "en-US-x-icu", "en_US.utf8"}) {
+            const std::string quoted = std::string("\"") + candidate + "\"";
+            auto probe = pg::exec_params(
+                lease.get(), ("SELECT 'a' COLLATE " + quoted + " < 'B' COLLATE " + quoted).c_str(),
+                std::vector<std::string>{});
+            if (probe.status() == PGRES_TUPLES_OK &&
+                std::string(PQgetvalue(probe.get(), 0, 0)) == "t") {
+                collation = quoted;
+                break;
+            }
+        }
+        if (collation.empty())
+            SKIP("no non-byte collation (ICU or en_US) is available on this cluster");
+        auto alter = pg::exec_params(
+            lease.get(),
+            ("ALTER TABLE inventory_store.inventory_data ALTER COLUMN agent_id TYPE text COLLATE " +
+             collation + ", ALTER COLUMN plugin TYPE text COLLATE " + collation)
+                .c_str(),
+            std::vector<std::string>{});
+        REQUIRE(alter.status() == PGRES_COMMAND_OK);
+    }
+
+    // Byte order: 'B' (0x42) < '_' (0x5f) < 'a' (0x61) < 'x'. All rows share one collected_at, so
+    // only the two ids order them.
+    SECTION("cut by the row limit, on agent_id and on plugin") {
+        for (const char* agent : {"a", "_", "B"})
+            seed_blob(pool, agent, "p", 2, 1000);
+        for (const char* plugin : {"a", "_", "B"})
+            seed_blob(pool, "x", plugin, 2, 1000);
+        const std::vector<std::string> expected{"B/p", "_/p", "a/p", "x/B", "x/_", "x/a"};
+        CHECK(cursor_walk(store, 1) == expected);
+        CHECK(cursor_walk(store, 2) == expected);
+        CHECK(cursor_walk(store, 4) == expected);
+    }
+    SECTION("cut by the byte budget") {
+        for (const char* agent : {"a", "_", "B"})
+            seed_blob(pool, agent, "p", 3 * 1024 * 1024, 1000);
+        InventoryPageInfo info;
+        auto first = store.query({}, std::nullopt, nullptr, &info);
+        REQUIRE(first.has_value());
+        CHECK(info.byte_capped);
+        CHECK(keys_of(*first) == std::vector<std::string>{"B/p", "_/p"});
+        CHECK(cursor_walk(store, 10) == std::vector<std::string>{"B/p", "_/p", "a/p"});
+    }
+    SECTION("a first row over the byte budget") {
+        seed_blob(pool, "B", "p", 9 * 1024 * 1024, 1000);
+        seed_blob(pool, "a", "p", 2, 1000);
+        seed_blob(pool, "_", "p", 2, 1000);
+        InventoryPageInfo info;
+        auto first = store.query({}, std::nullopt, nullptr, &info);
+        REQUIRE(first.has_value());
+        CHECK(first->empty());
+        REQUIRE(info.first_candidate.has_value());
+        CHECK(*info.first_candidate == InventoryRowKey{1000, "B", "p"});
+        CHECK(cursor_walk(store, 10) == std::vector<std::string>{"_/p", "a/p"});
+    }
+}
+
 TEST_CASE("InventoryStore upsert: a key over the cursor bound is refused and counted, at the bound "
           "it is stored",
           "[pg][inventory]") {

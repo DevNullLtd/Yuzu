@@ -169,6 +169,9 @@ constexpr std::string_view kCursorPrefix = "i1";
 // One shared bound: the request-side cap and the decode-side cap are the same number, so a token
 // this server mints is never longer than a cursor a request parser would admit.
 static_assert(kMaxCursorChars == keyset::kCursorMaxBytes);
+// A read asking for one row past the evaluation cap must not be clamped by the store, or a cut
+// result would look whole.
+static_assert(kEvalRowCap + 1 <= kInventoryQueryRowCap);
 } // namespace
 
 std::string cursor_fingerprint(const std::string& agent_id, const std::string& plugin,
