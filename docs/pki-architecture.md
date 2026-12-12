@@ -507,6 +507,19 @@ pieces of code:
   only, ALPN `h2`. The cipher suites follow the certificate's key type unless `ciphers`
   is set: ECDHE-ECDSA AEAD suites for an EC key (the generated certificates), ECDHE-RSA
   AES-GCM suites for an RSA key. FIPS mode is not claimed.
+  `ktls => true` (agent listener only, off by default) moves the termination into
+  OpenSSL plus Linux kernel TLS (`yuzu_gw_ktls`, a NIF); it changes no trust
+  decision. It accepts only the agent listener's two postures, one-way and
+  witnessing (`witness_client_cert`: the NIF requests a certificate, never requires
+  or judges it, and still checks key possession, as on the `ssl` path), refuses a
+  mutual-TLS map and the management listener at boot, and never falls back to
+  `ssl`. It never carries an `auth_fun`, so the never-an-auth_fun-on-`:50051` rule
+  is unaffected. It does change the cryptographic module: the handshake runs in
+  the host's (in the image, the image's) OpenSSL with the default provider, and
+  record encryption in the Linux kernel crypto API; FIPS mode is claimed for
+  neither. It sends only the chain in `certfile`, so a leaf issued by an
+  intermediate needs a full-chain `certfile`. Experimental, image-only. Details:
+  `docs/user-manual/gateway.md`, "Kernel TLS on the agent listener".
 - **Its upstream channel** to the C++ server is a channel of the gateway's own
   gRPC client (`yuzu_grpc_client` over gun, `{yuzu_gw, [{upstream_client, ...}]}`;
   until 2026-10-11 a grpcbox client channel under `{grpcbox, [{client, ...}]}`),

@@ -92,3 +92,5 @@ in `tests/fuzz/corpus/`.
 
 (The batch-fuzzing + corpus-pruning leg shipped as `cflite-batch.yml` —
 see above.)
+
+The gateway kTLS handshake NIF (`gateway/apps/yuzu_gw/c_src/`) is fuzzed separately, by `.github/workflows/gateway-ktls-fuzz.yml` and `scripts/ci/gateway-ktls-fuzz.sh`, not by ClusterFuzzLite.

@@ -1044,6 +1044,38 @@ merge discipline — it is a repair prompt, not a gate); while it is open,
 coverage staleness silently degrades PR-time pruning **within** the 30-day
 window the age gate above doesn't cover, so treat it as same-week work.
 
+### Gateway kTLS fuzzing (`gateway-ktls-fuzz.yml`)
+
+libFuzzer over the gateway's kTLS handshake NIF (`gateway/apps/yuzu_gw/c_src/yuzu_gw_ktls_nif.c`, the C that parses
+TLS records from unauthenticated agents), under ASan + UBSan + LSan, via `scripts/ci/gateway-ktls-fuzz.sh` (its header
+and `docs/erlang-gateway-build.md`, "The kTLS NIF"). It is separate from ClusterFuzzLite because the NIF needs OpenSSL 3
+and a current `<linux/tls.h>`, which the pinned OSS-Fuzz base-builder lacks; a hosted `ubuntu-24.04` runner gets both
+from apt. Not a required status check.
+
+| Trigger | Seconds per mode (two modes run concurrently) |
+|---|---|
+| `pull_request` to dev/main touching the NIF, `c_src/fuzz/`, the script or the workflow | 240 |
+| push to dev on the same paths | 900 |
+| `schedule`, 03:17 UTC daily, checks out **dev** (main lags and lacks the NIF until a release) | 1800 |
+| `workflow_dispatch` (`seconds`, 1..3000) | 900 by default |
+
+`schedule` and `workflow_dispatch` fire only once the workflow file is on main; until then the PR and push-to-dev legs
+are the only live ones. The corpus persists in the GHA cache as an additive cache (daily time-bucket key, restored from
+the three named previous days, saved only by non-PR runs whose fuzz step passed, after the merge-minimise). The
+repository is public and the NIF parses unauthenticated bytes, so no run, of any trigger, publishes a reproducer or a
+crash location (`SECURITY.md`): nothing is uploaded, the step log carries only each mode's statistics, never a sanitizer
+report, and the logs left on the runner are redacted of input bytes (`KTLS_FUZZ_REDACT_INPUTS=1`). Reproduce locally
+with the script, which prints the reports when run by hand. A red non-PR run opens or comments on a
+`gateway-ktls-fuzz-broken` issue, which a human closes after the fix; a memory-safety finding is triaged under
+`SECURITY.md`, not in that issue. Each mode's statistics and corpus size go to the job summary.
+
+Accepted residual (owner Nathan, 2026-12-06): a red run, and the issue it opens, is public, so anyone can see THAT a
+failure exists and when; not where or how. No CI leg is set up to run the live kernel-TLS eunit tests or the NIF's
+kernel paths on a real kernel (nothing sets `YUZU_REQUIRE_KTLS_TESTS`): a self-hosted Big Tam job (needs `libssl-dev`
+and the `tls` module) is deferred to wave 2. Installing `libssl-dev` on Big Tam does not change what the release
+packages carry: `release.yml` `build-gateway` sets `YUZU_GW_KTLS_NIF=disabled`, and its "Assert no kTLS NIF in the
+gateway packages" step fails the release if the NIF is in the tarball, `.deb` or `.rpm`.
+
 ### Capability matrix drift gate (`check-capability-matrix.sh`, #2204)
 
 Runs on every Linux CI leg immediately after `Build`, once

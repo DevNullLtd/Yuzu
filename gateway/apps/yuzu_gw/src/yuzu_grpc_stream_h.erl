@@ -172,7 +172,7 @@ start(StreamId, Req, Env) ->
     %% The listener role a close of this connection is counted under.
     put(?LISTENER_KEY, maps:get(listener, Env, other)),
     St0 = #st{max_message = MaxMessage},
-    case authenticate(maps:get(auth_fun, Env, undefined), maps:get(cert, Req, undefined)) of
+    case authenticate(maps:get(auth_fun, Env, undefined), peer_cert(Req)) of
         false ->
             reject(St0, ?GRPC_STATUS_UNAUTHENTICATED, <<"unauthenticated">>);
         true ->
@@ -244,6 +244,16 @@ max_connection_memory_bytes(MaxMessage, Limits) ->
             Explicit
     end.
 
+%% The client certificate of the connection: what Cowboy read from an ssl
+%% socket, or, on the kTLS agent listener (whose socket is plain gen_tcp after
+%% the handshake, so Cowboy reads none), the leaf yuzu_gw_ktls_transport's
+%% handshake left in this connection process. `undefined' when neither has one.
+peer_cert(Req) ->
+    case maps:get(cert, Req, undefined) of
+        undefined -> yuzu_gw_ktls_transport:peer_cert();
+        Der -> Der
+    end.
+
 %% The authentication is the first thing that happens to a stream, ahead of
 %% even the method lookup: a refused peer learns nothing about the service. A
 %% listener with an auth_fun refuses a peer with no certificate and an auth_fun
@@ -301,7 +311,7 @@ call(StreamId, Req, Headers, Route, Timeout, Env, St0) ->
     Conn = self(),
     Peer = maps:get(peer, Req, undefined),
     Ctx = yuzu_grpc:new_ctx(Headers, Conn, Peer, origin(Env, Peer, Req, Headers),
-                            maps:get(cert, Req, undefined), maps:get(witness, Env, false)),
+                            peer_cert(Req), maps:get(witness, Env, false)),
     Stream = #yuzu_grpc_stream{conn = Conn, stream_id = StreamId, ctx = Ctx,
                                method = Path, pb = Pb, output = Output,
                                send_timeout = maps:get(send_timeout_ms, Limits,

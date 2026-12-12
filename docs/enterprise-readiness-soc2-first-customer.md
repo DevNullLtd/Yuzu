@@ -820,7 +820,7 @@ that ended `error`; the row definitions are in
 
 ### Required Features / Controls
 
-- TLS/mTLS enforcement in production profiles.
+- TLS/mTLS enforcement in production profiles. (The gateway's experimental kernel-TLS mode, `ktls`, is off by default and outside the production profiles; its crypto module differs, see `docs/pki-architecture.md`.)
 - Security headers baseline (CSP, frame protections, strict transport settings where applicable).
 - Hardened deployment templates (systemd/container) with least privilege and filesystem protections.
 - Dependency and image scanning gates in CI.

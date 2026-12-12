@@ -4379,6 +4379,17 @@ test('shell bell script behaviour',
   timeout: 60,
 )
 
+# Gateway kTLS fuzz script: no log it leaves carries a crashing input (redact()
+# cut out of scripts/ci/gateway-ktls-fuzz.sh and run against a synthetic
+# libFuzzer log, including the fail-closed path), plus lexical pins on the EXIT
+# trap and the workflow's unconditional redaction.
+test('gateway ktls fuzz redaction',
+  _python3_test,
+  args: [files('test_gateway_ktls_fuzz_redaction.py')],
+  suite: ['docs'],
+  timeout: 60,
+)
+
 # Instructions executions drawer: runs the live-update functions cut from
 # server/core/src/instruction_ui.cpp under node against a fake DOM, timers, EventSource and htmx
 # (#3844: the final re-read after completion or a closed stream); skips (77) without node.

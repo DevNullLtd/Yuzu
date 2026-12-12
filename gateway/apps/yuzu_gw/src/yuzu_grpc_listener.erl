@@ -21,6 +21,24 @@
 %%%                  is optional; when it is unset the suites follow the key type
 %%%                  of certfile (see ssl_opts/1) and when it is set it is used
 %%%                  as given.
+%%%                  ktls => true runs the handshake in OpenSSL (the NIF
+%%%                  yuzu_gw_ktls_nif, through yuzu_gw_ktls_transport) and then
+%%%                  leaves the connection to kernel TLS, so no ssl processes or
+%%%                  TLS state are kept per connection. Default false: OTP ssl.
+%%%                  Only on a listener that routes the AgentService and not the
+%%%                  ManagementService (and so has no auth_fun), only one per
+%%%                  node, and only with one of the agent listener's two
+%%%                  postures: one-way (verify_none) or witnessing
+%%%                  (witness_client_cert, which the NIF honours the same way:
+%%%                  request, never require, never judge). A mutual-TLS map
+%%%                  (verify_peer with fail_if_no_peer_cert) is refused: the NIF
+%%%                  verifies no chain. TLS 1.2 with the AES-256-GCM suites of
+%%%                  `ciphers' only (yuzu_gw_ktls:ktls_ciphers/0); a `ciphers'
+%%%                  with none of them is refused. The listener refuses to start
+%%%                  when the NIF is not built or not loadable, or when the
+%%%                  kernel refuses TCP_ULP "tls" (no `tls' module); it never
+%%%                  falls back to OTP ssl. The context is rebuilt when the
+%%%                  certificate, key or CA file changes (checked every 60 s).
 %%%   auth_fun       optional fun(Der) -> {true, Id} | true | false, run on the
 %%%                  peer certificate before anything else happens to a stream
 %%%                  (yuzu_grpc_stream_h). Only on a listener with `tls', and
@@ -92,7 +110,7 @@
 %%% than ignored, so a typo or a key of the former grpcbox shape (transport_opts,
 %%% listen_opts, grpc_opts, pool_opts, ssl) never starts a listener that is not the one
 %%% configured. The `tls' map takes certfile, keyfile, cacertfile, verify,
-%%% fail_if_no_peer_cert and ciphers; `listen' takes port, ip and socket_opts
+%%% fail_if_no_peer_cert, ciphers, witness_client_cert and ktls; `listen' takes port, ip and socket_opts
 %%% (which may not set the bind address or port, nor the renegotiation options
 %%% ssl_opts/1 fixes: client renegotiation is refused on every TLS listener).
 %%%
@@ -148,7 +166,9 @@
 -define(ENTRY_KEYS, [name, service_protos, services, listen, tls, auth_fun, origin,
                      http2, limits, acceptors]).
 -define(TLS_KEYS, [certfile, keyfile, cacertfile, verify, fail_if_no_peer_cert, ciphers,
-                   witness_client_cert]).
+                   witness_client_cert, ktls]).
+%% How often a kTLS listener looks for a changed certificate, key or CA file.
+-define(KTLS_RELOAD_MS, 60000).
 -define(LISTEN_KEYS, [port, ip, socket_opts]).
 -define(LIMIT_KEYS, [max_message_bytes, send_timeout_ms, max_connections,
                      max_connection_memory_bytes, request_timeout_ms]).
@@ -383,13 +403,15 @@ handle_cast(_Msg, State) ->
 -spec handle_info(term(), map()) -> {noreply, map()} | {stop, listener_down, map()}.
 handle_info({'DOWN', Mon, process, _Pid, _Reason}, #{mon := Mon} = State) ->
     {stop, listener_down, State};
+handle_info(ktls_reload, #{ktls := Ktls} = State) ->
+    {noreply, State#{ktls => ktls_reload(Ktls)}};
 handle_info(_Info, State) ->
     {noreply, State}.
 
 -spec terminate(term(), map()) -> ok.
 terminate(_Reason, #{ref := Ref}) when Ref =/= undefined ->
     _ = (catch cowboy:stop_listener(Ref)),
-    ok;
+    ok = yuzu_gw_ktls_transport:clear_ctx(self());
 terminate(_Reason, _State) ->
     ok.
 
@@ -404,19 +426,165 @@ listen(#{name := Name} = Entry, Routes) ->
     Proto = protocol_opts(Entry, Routes),
     Started = case Tls of
         undefined -> cowboy:start_clear(Ref, Trans, Proto);
+        #{ktls := true} -> start_ktls(Ref, Tls, Trans, Proto);
         _ -> cowboy:start_tls(Ref, Trans, Proto)
     end,
     case Started of
+        {ok, Sup, Ktls} ->
+            up(Name, Entry, Ref, Tls, Sup, #{ktls => Ktls});
         {ok, Sup} ->
-            Mon = erlang:monitor(process, Sup),
-            logger:info("gateway grpc listener ~p up on port ~p (tls=~p, auth_fun=~p, origin=~p)",
-                        [Name, ranch:get_port(Ref), Tls =/= undefined,
-                         maps:is_key(auth_fun, Entry),
-                         maps:get(mode, maps:get(origin, Entry, #{mode => transport}))]),
-            {ok, #{ref => Ref, sup => Sup, mon => Mon}};
+            up(Name, Entry, Ref, Tls, Sup, #{});
         {error, Reason} ->
+            ok = yuzu_gw_ktls_transport:clear_ctx(self()),
             {stop, {listen_failed, Reason}}
     end.
+
+up(Name, Entry, Ref, Tls, Sup, Extra) ->
+    Mon = erlang:monitor(process, Sup),
+    logger:info("gateway grpc listener ~p up on port ~p (tls=~p, ktls=~p, auth_fun=~p, origin=~p)",
+                [Name, ranch:get_port(Ref), Tls =/= undefined, maps:is_key(ktls, Extra),
+                 maps:is_key(auth_fun, Entry),
+                 maps:get(mode, maps:get(origin, Entry, #{mode => transport}))]),
+    {ok, Extra#{ref => Ref, sup => Sup, mon => Mon}}.
+
+%% cowboy:start_clear/3 with yuzu_gw_ktls_transport in place of ranch_tcp, and
+%% Cowboy's own defaults for the two options start_clear/3 adds (its 512-byte
+%% socket buffer with a dynamic buffer when the entry sets neither `buffer' nor
+%% `dynamic_buffer', and a supervisor connection type). Before binding: the NIF
+%% must load, the context must build, and the kernel must take TCP_ULP "tls";
+%% any of them failing refuses the listener (never an ssl fallback).
+start_ktls(Ref, Tls0, Trans0, Proto0) ->
+    case yuzu_gw_ktls_transport:owner() of
+        Owner when is_pid(Owner), Owner =/= self() ->
+            case is_process_alive(Owner) of
+                true -> {error, {ktls_listener_exists, Owner}};
+                false ->
+                    %% the owner was killed (terminate/2 never ran), so its
+                    %% Ranch listener may still be accepting under ranch_sup;
+                    %% stop it, or the restart below fails `already_started'
+                    %% and leaves that orphan refusing every handshake
+                    _ = (catch cowboy:stop_listener(Ref)),
+                    start_ktls1(Ref, Tls0, Trans0, Proto0)
+            end;
+        _ ->
+            start_ktls1(Ref, Tls0, Trans0, Proto0)
+    end.
+
+start_ktls1(Ref, Tls0, Trans0, Proto0) ->
+    Tls = ktls_tls(Tls0),
+    Token = yuzu_gw_ktls:files_token(Tls),
+    maybe
+        {ok, Ctx} ?= yuzu_gw_ktls:new_ctx(Tls),
+        ok ?= yuzu_gw_ktls:probe_kernel(),
+        ok = yuzu_gw_ktls_transport:set_kernel_ok(true),
+        ok = yuzu_gw_ktls_transport:set_ctx(self(), Ctx),
+        #{socket_opts := SocketOpts} = Trans0,
+        {Trans, Dyn} = case {maps:is_key(dynamic_buffer, Proto0),
+                             lists:keymember(buffer, 1, SocketOpts)} of
+                           {false, false} ->
+                               {Trans0#{socket_opts => [{buffer, 512} | SocketOpts]},
+                                {512, 131072}};
+                           {false, true} -> {Trans0, false};
+                           {true, _} -> {Trans0, maps:get(dynamic_buffer, Proto0)}
+                       end,
+        Proto = Proto0#{connection_type => supervisor, dynamic_buffer => Dyn},
+        {ok, Sup} ?= ranch:start_listener(Ref, yuzu_gw_ktls_transport,
+                                          Trans#{connection_type => supervisor},
+                                          cowboy_clear, Proto),
+        {ok, Sup, #{tls0 => Tls0, token => Token, failed => undefined,
+                    timer => ktls_reload_timer()}}
+    end.
+
+%% The map's `ciphers', or (unset) the defaults for the certificate's key type,
+%% read again at every reload so a rotation from an EC to an RSA key (or back)
+%% does not keep suites the new key cannot serve.
+ktls_tls(Tls0) ->
+    Tls0#{ciphers => maps:get(ciphers, Tls0, default_ciphers(maps:get(certfile, Tls0)))}.
+
+ktls_reload_timer() ->
+    erlang:send_after(?KTLS_RELOAD_MS, self(), ktls_reload).
+
+%% A changed certificate, key or CA file: build a new context and install it
+%% for the handshakes that start from now on (connections already handed to
+%% the kernel are not affected). A file that cannot be read now, or a context
+%% that does not build, keeps the current one and is tried again next time; a
+%% WARNING is logged once when that state is entered (and once more for each
+%% further distinct failure), not every 60 s, and a NOTICE when it clears.
+ktls_reload(#{tls0 := Tls0} = Ktls) ->
+    ok = ktls_kernel_check(),
+    %% the default suites come from a separate read of the certificate: take
+    %% the token on both sides of it, and only act on a tick where they agree,
+    %% so a key-type swap landing between the reads cannot pair the new key
+    %% with the old suites (the next tick sees the settled files)
+    Before = yuzu_gw_ktls:files_token(Tls0),
+    Tls = ktls_tls(Tls0),
+    case yuzu_gw_ktls:files_token(Tls) of
+        Before -> ktls_reload(Tls, Before, Ktls);
+        _ -> Ktls#{timer => ktls_reload_timer()}
+    end.
+
+ktls_reload(Tls, Seen, #{token := Token, failed := Failed} = Ktls) ->
+    {Next, Failed1} = case Seen of
+        Token ->
+            {Token, cleared(Failed)};
+        unreadable ->
+            Failed =:= unreadable orelse
+                logger:warning("gateway kTLS listener: a certificate, key or CA file "
+                               "cannot be read; keeping the current context until it can"),
+            {Token, unreadable};
+        New ->
+            %% the build is retried every tick (the NIF reads the files again,
+            %% and a failure the content does not decide, such as EMFILE, can
+            %% pass); only the WARNING is once per distinct content
+            case yuzu_gw_ktls:new_ctx(Tls) of
+                {ok, Ctx} ->
+                    ok = yuzu_gw_ktls_transport:set_ctx(self(), Ctx),
+                    logger:notice("gateway kTLS listener: certificate files changed; "
+                                  "new handshakes use them"),
+                    {New, undefined};
+                {error, {Class, _}} ->
+                    %% the class only: the detail can name a file
+                    New =:= Failed orelse
+                        logger:warning("gateway kTLS listener: certificate files changed "
+                                       "but the new context does not build (~0p); keeping "
+                                       "the current one", [Class]),
+                    {Token, New}
+            end
+    end,
+    Ktls#{token => Next, failed => Failed1, timer => ktls_reload_timer()}.
+
+%% A `tls' module unloaded after boot fails every key install; re-probe each
+%% tick and report it through readiness (yuzu_gw_ktls_transport:ready/0).
+ktls_kernel_check() ->
+    %% ready/0 checks the NIF separately; only a loaded one can tell us about
+    %% the kernel. A clean probe turns the flag on, and only the kernel's own
+    %% refusal of TCP_ULP "tls" turns it off: a probe that failed for another
+    %% reason (a loopback socket error, EMFILE) says nothing about the kernel,
+    %% so it keeps the last answer and the next tick probes again.
+    Prev = yuzu_gw_ktls_transport:kernel_ok(),
+    Ok = case yuzu_gw_ktls_nif:loaded() of
+             true ->
+                 try yuzu_gw_ktls:probe_kernel() of
+                     ok -> true;
+                     {error, {ktls_kernel_refused, _}} -> false;
+                     _ -> Prev
+                 catch _:_ -> Prev
+                 end;
+             _ -> Prev
+         end,
+    case Prev of
+        Ok -> ok;
+        true -> logger:warning("gateway kTLS listener: the kernel no longer takes "
+                               "TCP_ULP \"tls\" (module unloaded?); not ready");
+        false -> logger:notice("gateway kTLS listener: the kernel takes kernel TLS again")
+    end,
+    yuzu_gw_ktls_transport:set_kernel_ok(Ok).
+
+cleared(undefined) -> undefined;
+cleared(_) ->
+    logger:notice("gateway kTLS listener: the certificate files are readable again "
+                  "and unchanged; still serving the current context"),
+    undefined.
 
 transport_opts(Entry, Tls) ->
     #{port := Port} = Listen = maps:get(listen, Entry),
@@ -425,6 +593,8 @@ transport_opts(Entry, Tls) ->
         ++ maps:get(socket_opts, Listen, [])
         ++ case Tls of
                undefined -> [];
+               %% the socket stays gen_tcp; TLS is the handshake's (start_ktls/4)
+               #{ktls := true} -> [];
                _ -> ssl_opts(Tls)
            end,
     #{num_acceptors => maps:get(acceptors, Entry, 4),
@@ -686,7 +856,8 @@ check_tls(Entry) ->
         Tls when is_map(Tls) ->
             first_error([fun() -> check_keys(tls, Tls, ?TLS_KEYS, ?LEGACY_TLS_KEYS) end,
                          fun() -> check_tls_paths(Tls) end,
-                         fun() -> check_tls_values(Tls) end]);
+                         fun() -> check_tls_values(Tls) end,
+                         fun() -> check_ktls(Entry, Tls) end]);
         _ ->
             {error, bad_tls}
     end.
@@ -701,6 +872,7 @@ check_tls_values(Tls) ->
     case [Key || {Key, Valid} <- [{verify, fun(V) -> V =:= verify_peer orelse V =:= verify_none end},
                                   {fail_if_no_peer_cert, fun is_boolean/1},
                                   {witness_client_cert, fun is_boolean/1},
+                                  {ktls, fun is_boolean/1},
                                   {ciphers, fun valid_ciphers/1}],
                  maps:is_key(Key, Tls), not Valid(maps:get(Key, Tls))] of
         [] -> check_witness(Tls);
@@ -720,6 +892,41 @@ check_witness(#{witness_client_cert := true} = Tls) ->
         _ -> {error, {bad_tls_values, [witness_client_cert]}}
     end;
 check_witness(_) ->
+    ok.
+
+%% kTLS is the agent listener's alone, in one of its two postures (see the
+%% module doc): one-way, or witnessing. The EFFECTIVE verify and
+%% fail_if_no_peer_cert are read with ssl_opts/1's defaults, as check_witness/1
+%% does, so a kTLS map that sets neither (mutual TLS by default) is refused.
+check_ktls(Entry, #{ktls := true} = Tls) ->
+    Verify = maps:get(verify, Tls, verify_peer),
+    Posture = {Verify, maps:get(fail_if_no_peer_cert, Tls, Verify =:= verify_peer),
+               maps:get(witness_client_cert, Tls, false)},
+    AgentOnly = routes_agent(Entry) andalso not routes_service(Entry, ?MGMT_SERVICE)
+        andalso not maps:is_key(auth_fun, Entry),
+    %% delay_send leaves the last flight queued in the driver when TLS_TX is
+    %% installed (yuzu_gw_ktls:flushed/1 would then refuse every handshake)
+    DelaySend = case maps:get(listen, Entry, undefined) of
+                    #{socket_opts := Opts} when is_list(Opts) ->
+                        lists:member({delay_send, true}, Opts);
+                    _ -> false
+                end,
+    case {AgentOnly, Posture} of
+        {false, _} -> {error, ktls_only_on_agent_listener};
+        {true, _} when DelaySend -> {error, ktls_delay_send};
+        {true, {verify_none, false, false}} -> check_ktls_ciphers(Tls);
+        {true, {verify_peer, false, true}} -> check_ktls_ciphers(Tls);
+        {true, _} -> {error, ktls_requires_one_way_or_witness}
+    end;
+check_ktls(_Entry, _Tls) ->
+    ok.
+
+check_ktls_ciphers(#{ciphers := Ciphers}) ->
+    case [C || C <- Ciphers, lists:member(C, yuzu_gw_ktls:ktls_ciphers())] of
+        [] -> {error, {ktls_no_cipher, {supported, yuzu_gw_ktls:ktls_ciphers()}}};
+        _ -> ok
+    end;
+check_ktls_ciphers(_) ->
     ok.
 
 valid_ciphers([_ | _] = Ciphers) ->
