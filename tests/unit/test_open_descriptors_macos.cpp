@@ -338,7 +338,7 @@ TEST_CASE("MAC-09 socket endpoints come from the socket answer; a socket held by
                        .endpoint = {"udp", "127.0.0.1", 5000, "127.0.0.1", 5001, ""}}; // connected UDP
     fake.entries.push_back({5, kMacFdSocket});
     fake.sockets[5] = {.id = 902, .ip = true,
-                       .endpoint = {"udp", "0.0.0.0", 5002, "*", 0, ""}}; // unconnected UDP
+                       .endpoint = {"udp", "0.0.0.0", 5002, "0.0.0.0", 0, ""}}; // unconnected UDP
     fake.entries.push_back({6, kMacFdSocket});
     fake.sockets[6] = {.id = 903, .ip = false}; // AF_UNIX
     DescriptorBudget budget;
@@ -352,7 +352,7 @@ TEST_CASE("MAC-09 socket endpoints come from the socket answer; a socket held by
     CHECK(connected.remote_addr == "127.0.0.1");
     CHECK(connected.remote_port == 5001);
     const auto& unconnected = join.endpoints.at(row_of(p, 5).endpoint_index);
-    CHECK(unconnected.remote_addr == "*");
+    CHECK(unconnected.remote_addr == "0.0.0.0"); // what socket_info_of yields: the zero address
     CHECK(unconnected.remote_port == 0);
     CHECK(row_of(p, 6).endpoint_state == EndpointState::not_ip);
     CHECK(join.endpoints.size() == 3);

@@ -169,7 +169,7 @@ TEST_CASE("linux descriptors: a clean walk returns every row with its kind, name
 TEST_CASE("linux descriptors: a name is kept byte for byte and never decides the kind",
           "[open_descriptors][agent]") {
     FakeProc fake;
-    const std::string planted = std::string{"/tmp/a\nb\x1b[31m\xff"} + std::string(1, '\0') + "z";
+    const std::string planted = std::string{"/tmp/a\nb|c\x1b[31m\xff"} + std::string(1, '\0') + "z";
     fake.file(3, planted, 21);
     fake.file(4, "/tmp/socket:[100]", 22);  // a regular file whose name looks like a socket
     fake.file(5, "/tmp/x (deleted)", 23, 1); // a live file literally named so
@@ -373,7 +373,9 @@ TEST_CASE("LX-06 a different start time at the close is another process", "[open
     FakeProc broken;
     broken.file(3, "/a");
     broken.stats = {ok(stat_line()), ok("garbage")};
-    CHECK(run(broken).outcome == ProcessOutcome::unreadable);
+    const auto unreadable = run(broken);
+    CHECK(unreadable.outcome == ProcessOutcome::unreadable);
+    CHECK(unreadable.rows.empty()); // the rows read between the two stat reads are not returned
 }
 
 // ── LX-07, LX-08: a descriptor that goes away or changes ────────────────────
