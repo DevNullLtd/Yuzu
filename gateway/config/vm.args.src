@@ -39,10 +39,26 @@
 ## does not size an async thread pool; +A above does that.)
 +SDcpu 0:0
 
-## Memory allocator tuning for many small processes
-+MBas aobf
+## Binary and ETS allocator strategy (+MBas, +MEas): deliberately left at the
+## VM default since 2026-12-07. Until then both were set to `aobf`, which also
+## turns off carrier abandoning (acul 0, and with it +Muacful below), so
+## partly used carriers that a reconnect storm grew stayed with their allocator
+## instance instead of being pooled and given back. (Likely the cause: the
+## comparison changed the strategy and acul together, so the two effects were
+## not measured apart.) In a three-run-per-setting comparison at 5,000 idle
+## TLS agents (development build with the kTLS transport, one Linux host,
+## 2026-12-06), memory two minutes after a full drop and reconnect sat about
+## 10% above its pre-storm level with `aobf` and level with it (about 0%) on
+## the default strategy; ETS carriers kept after the storm fell from about
+## +117 MiB to +20 MiB. Idle memory and reconnect time did not differ
+## measurably; mean idle CPU was slightly higher on the default strategy
+## (0.25 against 0.24 cores at 5,000), within run-to-run spread. At 20,000
+## agents the drop-level comparison could not be judged (the pre-storm level
+## was still rising), though ETS carriers kept after the storm were again far
+## lower without `aobf` (+38 MiB against +524 MiB).
+
+## Largest multiblock carrier size for the binary allocator (KiB).
 +MBlmbcs 512
-+MEas aobf
 
 ## Idle-memory allocator settings. Most of a gateway's agents are idle, each
 ## holding a small process heap; these settings let the VM give back pages it
@@ -64,6 +80,8 @@
 ##               carrier is cached briefly before it is unmapped.
 ##   +Muacful de  free blocks in poorly used pooled carriers are handed back
 ##               to the OS (off by default; `de` is the VM's chosen limit).
+##               Since 2026-12-07 this also reaches the binary and ETS
+##               allocators, which `aobf` had excluded.
 ##   +Mumadtn true  hand them back with madvise(MADV_DONTNEED). On Linux that
 ##               takes the pages out of resident memory when it is called; the
 ##               default MADV_FREE leaves them counted until the host is short
@@ -81,7 +99,8 @@
 ##     busy-wait flags were compared: two runs with busy-wait on and two with
 ##     it off stayed above the pre-drop level by the same amount, within
 ##     run-to-run spread. No run without the allocator flags exists, so
-##     whether they change this is not known.
+##     whether they change this is not known. These figures were measured
+##     with +MBas aobf and +MEas aobf, since removed (see above).
 ##   - With +MHsbct 8, garbage collection of process heaps larger than 8 KiB
 ##     costs more CPU during bursts: a synthetic burst over 20,000 processes
 ##     whose heaps grew past 8 KiB at once was about 8 times slower on glibc

@@ -1547,10 +1547,34 @@ agents were back (9.5% to 16.2% without it; the range pools the shipped design w
 two variants, a second settled pass and collecting every process, that measured the
 same). Most of the remainder is VM allocator carriers the storm grew (binary, ETS and
 fixed-size allocations, which garbage collection does not move), so neither variant
-changed it measurably. Size gateway memory for that post-storm level, about a tenth
-above the level before the storm at 5,000 agents, not for the pre-storm level. The
+changed it measurably. Those figures were measured with the `aobf` allocator strategy
+this release no longer sets; see the update below. Size gateway memory for the
+post-storm level, not for the pre-storm level. The
 effect at 20,000 agents and above has not been measured: check
 `yuzu_gw_beam_memory_bytes` and the container working set after a reconnect drill.
+
+*Update 2026-12-07: the binary and ETS allocators are on the VM's default strategy.*
+The figures above were measured with `+MBas aobf` and `+MEas aobf` in `vm.args`. Those
+two flags also switch off the VM's carrier abandoning (and with it `+Muacful` for those
+two allocators), which is the likely reason the binary and ETS carriers the storm grew
+were kept: the comparison below changed the strategy and carrier abandoning together, so
+their effects were not measured apart. They are removed from this release's `vm.args`
+(`+MBlmbcs 512` stays). The comparison used the scale suite's `idle_memory` case
+(`docs/testing/gateway-scale-tests.md`), extended with a full drop and reconnect by a
+development harness that is not in this release, at 5,000 TLS agents, three runs each on
+one Linux host with a development build using the kTLS transport (2026-12-06). Memory
+two minutes after the agents were back was about 10% above its pre-storm level with the
+two flags and level with it (about 0%) without them; ETS carriers kept after the storm
+fell from about 117 MiB to about 20 MiB. Idle memory and reconnect time did not change
+measurably, and idle CPU stayed within run-to-run spread. At 20,000 agents the
+post-storm figure could not be judged, because the pre-storm level was still rising in
+every run; ETS carriers kept after the storm were again much lower without the flags
+(about 38 MiB against about 524 MiB). Peak memory during the storm was not higher
+without the flags at 5,000 agents (about 2.4 GiB against 2.5 GiB all-in) and within
+run-to-run spread at 20,000 (about 7.8 GiB with them, 7.9 GiB without). Not measured:
+the release's own TLS transport (not kTLS), the Alpine (musl) image, and command fan-out
+bursts. These are single-host figures, not sizing figures: keep sizing for the
+post-storm level and check it with a reconnect drill.
 
 *Which builds trim.* The `malloc_trim` call is a small NIF compiled only when the
 gateway is built on glibc Linux: the chiselled image (`Dockerfile.gateway.chisel`) and
@@ -2065,9 +2089,13 @@ memory the VM gives up is not the same (see "Glibc and musl" below).
 | Flag | What it does | Why |
 |---|---|---|
 | `+MHsbct 8` | A process heap larger than 8 KiB gets a carrier of its own, mapped from the OS, up to 256 per scheduler allocator instance. Past that the carrier comes from the C library's `malloc`. A freed carrier is cached briefly before it is unmapped. | A heap that grew for a moment (a registration, a large command) does not leave its pages held in a shared carrier. |
-| `+Muacful de` | Free blocks in poorly used pooled carriers are handed back to the OS (off by default; `de` uses the VM's chosen limit). | Returns memory the VM still holds but no longer uses. |
+| `+Muacful de` | Free blocks in poorly used pooled carriers are handed back to the OS (off by default; `de` uses the VM's chosen limit). Since 2026-12-07 this also covers the binary and ETS allocators. | Returns memory the VM still holds but no longer uses. |
 | `+Mumadtn true` | Pages are handed back with `madvise(MADV_DONTNEED)` rather than the default `MADV_FREE`. | On Linux a `MADV_FREE` page stays counted in resident memory until the host is short of memory, so the cgroup and RSS would not show the return. |
 | `+sbwt none`, `+sbwtdcpu none`, `+sbwtdio none` | Normal, dirty CPU and dirty I/O schedulers go to sleep as soon as they run out of work instead of spinning first. | With tens of thousands of quiet connections the spinning is most of the gateway's idle CPU. |
+
+The file also sets `+MBlmbcs 512` and, since 2026-12-07, leaves the binary and ETS
+allocator strategy at the VM default (it no longer sets `+MBas aobf` and `+MEas aobf`);
+the reason and the measurement are under "What a pass cannot return".
 
 *What the figures cover.* They come from a development build with the kTLS transport
 and hibernating idle connections, not this release's configuration, on one Linux host
@@ -2094,7 +2122,10 @@ for them. The Alpine image has not been measured.
   5,000 agents only). The busy-wait flags were compared:
   two runs with busy-wait on and two with it off stayed above the pre-drop level by
   the same amount, within run-to-run spread. No run without the allocator flags
-  exists, so it is not known whether they change this. See "Giving memory back after
+  exists, so it is not known whether they change this. These figures were also
+  measured with `+MBas aobf` and `+MEas aobf`, which this release no longer sets
+  (see "What a pass cannot return"); at 20,000 agents the drop has not been
+  re-measured without them. See "Giving memory back after
   a drop".
 - *Bursts.* With `+MHsbct 8`, garbage collection of process heaps larger than 8 KiB
   costs more CPU during bursts: a synthetic burst over 20,000 processes whose heaps
