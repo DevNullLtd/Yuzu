@@ -4347,6 +4347,25 @@ TEST_CASE("scan plan: the delivered password reaches a machine root of the plan 
     }
 }
 
+TEST_CASE("scan plan: a passwd with a line that cannot be read withholds the password and says so on scan:users",
+          "[certificates_scan][passwords][plan][users]") {
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    const std::string whole = "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n";
+    const std::string partly = "root:x:0:0:root:/root:/bin/sh\nshort:line\nalice:x:1000:1000::/home/alice:/bin/sh\n";
+    for (const bool read_whole : {true, false}) {
+        INFO((read_whole ? "a passwd read whole" : "a passwd with a short line"));
+        FakeTree tree;
+        tree.files["/opt/app/k.p12"] = sealed;
+        const auto make_leg = [&tree](std::vector<std::string>) { return tree.leg(); };
+        std::vector<cd::Source> plan = scan::linux_scan_plan("", read_whole ? whole : partly, make_leg, op::kPassword);
+        CHECK(std::ranges::count_if(plan, [](const cd::Source& src) { return src.id == "scan:users"; }) == (read_whole ? 0 : 1));
+        const Slice slice = run_slice_rows(std::move(plan), request_with({}, cd::kScanSourceKinds));
+        CHECK(any_row_has(slice, "operator_password") == read_whole); // the password reaches no directory of a list that is not whole
+        CHECK(has_coverage(coverage_of(slice), "partial", "keystore_locked") == !read_whole);
+        CHECK(has_coverage(coverage_of(slice), "partial", "walk_budget") == !read_whole); // the one scan:users row
+    }
+}
+
 TEST_CASE("scan plan: a mount table that cannot be read fails every root and both container stores",
           "[certificates_scan][roots][mount_table]") {
     // ADR-3010 D10a. The Linux plan is built from the two tables its shell read, so the rule runs here with no /proc.

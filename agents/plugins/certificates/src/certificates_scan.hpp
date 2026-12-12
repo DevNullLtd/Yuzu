@@ -1804,21 +1804,17 @@ linux_scan_plan(const std::optional<std::string>& mountinfo, const std::optional
         mounts = yuzu::shared::network_mount_points(*mountinfo, /*strict=*/true);
     const cd::FileLeg leg = make_leg(std::move(mounts));
 
-    // The local users (uid 0 and from 1000, at most kMaxScanUsers). A file that cannot be read is one failed source;
-    // past the limit, or for a home whose path cannot be used, the rest is a gap on a source of its own.
-    LocalUsers users;
-    std::optional<cd::Source> users_gap;
-    if (passwd) {
-        users = local_user_homes(*passwd);
-        if (users.truncated || users.dropped != 0)
-            users_gap = status_source("scan:users", {"partial", "walk_budget"}, /*finished_gap=*/true);
-    } else {
-        users_gap = status_source("scan:users", {"inaccessible", "read_failed"});
-    }
-
-    // the accounts every root is classified against: every passwd account, a service account's home included, and the
-    // accounts the plan reads; a passwd that is not whole makes no directory machine
+    // The local users (uid 0 and from 1000, at most kMaxScanUsers), and the accounts every root is classified against: every
+    // passwd account, a service account's home included. A passwd that is not whole makes no directory machine, so the delivered
+    // password reaches none: the `scan:users` row says so. A file that cannot be read is one failed source; past the limit, for
+    // a home whose path cannot be used, or for a line that cannot be read, the rest is a gap on a source of its own.
+    const LocalUsers users = passwd ? local_user_homes(*passwd) : LocalUsers{};
     const auto accounts = std::make_shared<const Accounts>(linux_accounts(passwd, users.users));
+    std::optional<cd::Source> users_gap;
+    if (!passwd)
+        users_gap = status_source("scan:users", {"inaccessible", "read_failed"});
+    else if (users.truncated || users.dropped != 0 || !accounts->complete)
+        users_gap = status_source("scan:users", {"partial", "walk_budget"}, /*finished_gap=*/true);
     push_root_sources(plan, linux_roots(users.users), table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{"inaccessible", "read_failed"}),
                       leg, operator_password, accounts);
     // The two container stores, always: their ids do not depend on what a store holds (a cursor names the plan), and the
