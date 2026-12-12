@@ -808,7 +808,7 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"devices":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"hostname":{"type":"string"},"os":{"type":"string"},"arch":{"type":"string"},"agent_version":{"type":"string"},"online":{"type":"boolean"}},"required":["agent_id","hostname","os","arch","agent_version","online"]}}},"required":["devices"]})j"},
 
     {"list_echo_capture_sources_devices",
-     "List the operator-scoped device picker for the Echo capture-sources (ADR-0015 "
+     "List the operator-scoped device picker for the Echo capture-sources (ADR-3015 "
      "enable/disable) frame. Same row shape as list_echo_process_tree_devices — "
      "`online` is always true today, same reason. Requires Infrastructure:Read. "
      "Read-only twin of GET /fragments/echo/capture-sources's device picker / "

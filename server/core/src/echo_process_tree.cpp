@@ -940,7 +940,7 @@ std::string render_echo_read_notes(const EchoReadNotes& notes, const std::string
     return h;
 }
 
-// ── Device DNS/ARP panels (ADR-0015) — device-level, NOT per process ──────────
+// ── Device DNS/ARP panels (ADR-3015) — device-level, NOT per process ──────────
 
 namespace {
 
@@ -1024,7 +1024,7 @@ std::string render_echo_arp_panel(const std::vector<EchoArpHourRow>& rows, std::
         notes);
 }
 
-// ── Capture-sources frame (ADR-0015) ─────────────────────────────────────────
+// ── Capture-sources frame (ADR-3015) ─────────────────────────────────────────
 
 std::string render_echo_capture_sources(const std::string& device, const std::string& status_output) {
     // status: config|<key>|<value>

@@ -16349,7 +16349,7 @@ The **agentic-first (A1) structured surface** for the same destructive purge —
 
 #### `GET /api/v1/echo/capture-sources`
 
-**API-parity read twin (#4027).** Same shape and gates as `GET /api/v1/echo/process-tree` above — JSON twin of the operator-scoped device list `GET /fragments/echo/capture-sources` renders into its host picker (ADR-0015).
+**API-parity read twin (#4027).** Same shape and gates as `GET /api/v1/echo/process-tree` above — JSON twin of the operator-scoped device list `GET /fragments/echo/capture-sources` renders into its host picker (ADR-3015).
 
 **Permission:** `Infrastructure:Read`. Same service-scoped-token 403 as the process-tree twin.
 
@@ -16373,7 +16373,7 @@ The **agentic-first (A1) structured surface** for the same destructive purge —
 
 #### `GET /fragments/echo/capture-sources`
 
-Render the **Capture sources** frame body for `/echo` (ADR-0015): an operator-scoped device picker plus a target the per-source toggle table loads into on host change.
+Render the **Capture sources** frame body for `/echo` (ADR-3015): an operator-scoped device picker plus a target the per-source toggle table loads into on host change.
 
 **Permission:** `Infrastructure:Read`.
 
@@ -16401,7 +16401,7 @@ Apply staged capture-source enable/disable changes. The dashboard stages toggles
 
 #### `GET /fragments/echo/process-tree/device-net`
 
-Self-re-issuing poll that dispatches read-only `echo.sql` over `$DNS_Hourly` + `$ARP_Hourly` to the selected host, for one hour, and renders the device-level **DNS-cache** and **ARP-table** panels embedded in the process-tree pane (ADR-0015). **Device-level, not per-process** (the DNS cache carries no pid).
+Self-re-issuing poll that dispatches read-only `echo.sql` over `$DNS_Hourly` + `$ARP_Hourly` to the selected host, for one hour, and renders the device-level **DNS-cache** and **ARP-table** panels embedded in the process-tree pane (ADR-3015). **Device-level, not per-process** (the DNS cache carries no pid).
 
 **Permission:** `Infrastructure:Read` (scoped) + `Execution:Execute`. **Audit:** `echo.dns.read` **and** `echo.arp.read` (distinct verbs — separately countable) at dispatch (`hour=<epoch> command_id=<id>`) and again when the rows are rendered (`hour=<epoch> rows=<n>`, or a `failure` row with the hour only); a service-scoped token is refused before dispatch with one `failure` row per verb, `detail` `service_scoped_refused`.
 

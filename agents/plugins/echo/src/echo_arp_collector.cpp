@@ -1,5 +1,5 @@
 // echo_arp_collector.cpp — host ARP / neighbour-table enumeration for the Echo
-// `arp` capture source (ADR-0015). The impure platform shell only: the snapshot
+// `arp` capture source (ADR-3015). The impure platform shell only: the snapshot
 // is diffed in echo_diff.cpp (compute_arp_events) and persisted in echo_db.cpp
 // (insert_arp_events). Follows the core capture-source pattern (no per-source
 // header; types + decls in echo_collectors.hpp) — see docs/echo-implementer.md

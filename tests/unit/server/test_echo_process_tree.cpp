@@ -839,10 +839,10 @@ TEST_CASE("echo normalize_echo_os: maps to a closed audit-safe set", "[echo][tre
 }
 
 // =============================================================================
-// Device DNS / ARP panels (ADR-0015) — parsers + current-state reduction + escape
+// Device DNS / ARP panels (ADR-3015) — parsers + current-state reduction + escape
 
 // =============================================================================
-// Device DNS / ARP panels (ADR-0015) — hourly activity + escape
+// Device DNS / ARP panels (ADR-3015) — hourly activity + escape
 // =============================================================================
 
 TEST_CASE("render_echo_dns_panel: only the selected hour; counts shown; fields escaped",

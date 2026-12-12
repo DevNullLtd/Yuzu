@@ -152,7 +152,7 @@ struct SoftwareInfo {
     std::string install_date;
 };
 
-// One host ARP / neighbour-table entry (ADR-0015). Snapshot type for the `arp`
+// One host ARP / neighbour-table entry (ADR-3015). Snapshot type for the `arp`
 // capture source; diffed into ArpEvent rows. Diff key = (interface, ip_address,
 // mac_address); entry_type is a value field. All fields agent-controlled.
 struct ArpEntry {
@@ -162,7 +162,7 @@ struct ArpEntry {
     std::string entry_type; // dynamic, static, incomplete, other, unknown
 };
 
-// One host DNS resolver-cache entry (ADR-0015). Snapshot type for the `dns`
+// One host DNS resolver-cache entry (ADR-3015). Snapshot type for the `dns`
 // capture source; diffed into DnsEvent rows. Diff key = (name, record_type,
 // data); ttl_remaining_s is a value field (changes every tick, never keyed).
 // The cache is system-wide and carries NO pid — there is no process attribution.
@@ -348,7 +348,7 @@ std::vector<UserSession> enumerate_users();
 void enumerate_machine_software(std::vector<SoftwareInfo>& out);
 
 /**
- * Enumerate the host ARP / neighbour table (ADR-0015). Implemented on Windows
+ * Enumerate the host ARP / neighbour table (ADR-3015). Implemented on Windows
  * (GetIpNetTable2/AF_UNSPEC), Linux (/proc/net/arp), and macOS (the shared
  * NET_RT_FLAGS/RTF_LLINFO sysctl fetch) -- see os-capability-matrix.md for the
  * platform-specific field constraints (e.g. macOS's entry_type is always
@@ -363,7 +363,7 @@ void enumerate_machine_software(std::vector<SoftwareInfo>& out);
 std::vector<ArpEntry> enumerate_arp();
 
 /**
- * Enumerate the host DNS resolver cache (ADR-0015). Windows: DnsGetCacheDataTable.
+ * Enumerate the host DNS resolver cache (ADR-3015). Windows: DnsGetCacheDataTable.
  * Hard-capped at kDnsEntryCap entries (warn on truncation). The cache is
  * system-wide (no process attribution). Returns `{}` off Windows for now.
  */
@@ -481,7 +481,7 @@ std::vector<MapDriveHistoryRow> parse_win_security_logons(const std::string& tex
  *  connect events (ts = log line time). */
 std::vector<MapDriveHistoryRow> parse_samba_logs(const std::string& text);
 
-/// Per-cycle collection caps (ADR-0015 §"Memory bound"). The collector stops
+/// Per-cycle collection caps (ADR-3015 §"Memory bound"). The collector stops
 /// enumerating at the cap and logs a truncation warning rather than growing
 /// unbounded.
 inline constexpr std::size_t kArpEntryCap = 2048;

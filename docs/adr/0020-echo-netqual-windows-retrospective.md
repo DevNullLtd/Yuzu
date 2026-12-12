@@ -3,7 +3,7 @@
 **Status:** Accepted
 **Date:** 2026-07-03
 **Authors:** Alex Young
-**Relates to:** ADR-0015 (ARP/DNS capture sources), `docs/echo-implementer.md`,
+**Relates to:** ADR-3015 (ARP/DNS capture sources), `docs/echo-implementer.md`,
 `docs/user-manual/network.md` (netqual tier), ADR-0003 (telemetry capture model)
 
 > **Naming (2026-10).** The feature this record describes was renamed to Echo, and this file was

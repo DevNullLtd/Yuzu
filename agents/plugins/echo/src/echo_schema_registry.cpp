@@ -364,7 +364,7 @@ const std::vector<CaptureSourceDef>& build_sources() {
             .granularities = {},
         },
 
-        // ── ARP / address-resolution table (ADR-0015) ─────────────────────
+        // ── ARP / address-resolution table (ADR-3015) ─────────────────────
         // Host L2 adjacency: IP<->MAC bindings per interface. Snapshot-diff
         // appeared/removed keyed on the (interface, ip_address, mac_address)
         // binding — a changing entry_type on the same binding is a value update,
@@ -400,7 +400,7 @@ const std::vector<CaptureSourceDef>& build_sources() {
             .granularities = {},
         },
 
-        // ── DNS resolution cache (ADR-0015) ───────────────────────────────
+        // ── DNS resolution cache (ADR-3015) ───────────────────────────────
         // Host DNS resolver-cache STATE (not per-process queries — the cache is
         // system-wide and carries no pid; per-process attribution via the
         // Microsoft-Windows-DNS-Client ETW provider is a deferred follow-up, so

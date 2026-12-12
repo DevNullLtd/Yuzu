@@ -334,7 +334,7 @@ TEST_CASE("Echo diff: TCP post-restart with empty previous yields all-connected"
     }
 }
 
-TEST_CASE("Echo warehouse roll-up: arp/dns are hourly only (ADR-0015)",
+TEST_CASE("Echo warehouse roll-up: arp/dns are hourly only (ADR-3015)",
           "[echo][warehouse][rollup][arp][dns]") {
     // ARP/DNS keep an hourly tier only -- assert there is no daily/monthly view and no step to
     // one (so a future incorrect granularity is caught).

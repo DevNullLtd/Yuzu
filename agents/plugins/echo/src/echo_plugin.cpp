@@ -2261,7 +2261,7 @@ private:
             note_health("netqual", skip_token(netqual_state));
         }
 
-        // ARP diff (ADR-0015). Implemented on Windows, Linux, and macOS -- see the
+        // ARP diff (ADR-3015). Implemented on Windows, Linux, and macOS -- see the
         // registry (echo_schema_registry.cpp) for the platform-specific field
         // constraints. Non-fatal on insert failure — the core legs above
         // already committed, so a failure here must not misreport a healthy tick;
@@ -2322,7 +2322,7 @@ private:
             note_health("arp", skip_token(arp_state));
         }
 
-        // DNS-cache diff (ADR-0015). Device-level resolver-cache state; NOT
+        // DNS-cache diff (ADR-3015). Device-level resolver-cache state; NOT
         // per-process (no pid). Same non-fatal / advance-on-success discipline as
         // the arp leg.
         const auto dns_state = yuzu::echo::source_enabled_state(*db_, "dns");
@@ -3813,7 +3813,7 @@ private:
         } else if (type_filter == "software") {
             sql = select("software", "software_hourly", "name") + where + tail;
         } else if (type_filter == "arp") {
-            // ADR-0015. detail_json carries a human summary (ip @ mac [iface]); the
+            // ADR-3015. detail_json carries a human summary (ip @ mac [iface]); the
             // full row is available via echo.sql over $ARP_Hourly.
             sql = select("arp", "arp_hourly",
                          "(ip_address || ' @ ' || mac_address || ' [' || interface || ']')") +
@@ -3931,9 +3931,9 @@ private:
                 view = "user_hourly";
             else if (type_filter == "software")
                 view = "software_hourly";
-            else if (type_filter == "arp") // ADR-0015
+            else if (type_filter == "arp") // ADR-3015
                 view = "arp_hourly";
-            else if (type_filter == "dns") // ADR-0015
+            else if (type_filter == "dns") // ADR-3015
                 view = "dns_hourly";
             else if (type_filter == "mapdrive") // §3.8
                 view = "mapdrive_hourly";

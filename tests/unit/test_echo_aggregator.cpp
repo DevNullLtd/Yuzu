@@ -479,7 +479,7 @@ TEST_CASE("Echo #538: every snapshot-diff source clears its mapped baseline",
     const Case cases[] = {{"process", "process"}, {"tcp", "network"},
                           {"service", "service"}, {"user", "user"},
                           {"software", "software"},
-                          {"arp", "arp"},         {"dns", "dns"}}; // ADR-0015 snapshot-diff sources
+                          {"arp", "arp"},         {"dns", "dns"}}; // ADR-3015 snapshot-diff sources
 
     yuzu::test::TempDbFile tmp{std::string_view{"yuzu_test_echo_538_parity_"}};
     auto opened = yuzu::test::open_echo_db(tmp.path);
@@ -683,8 +683,8 @@ TEST_CASE("Echo #538: diff_state_key mapping is the single source of truth", "[e
     CHECK(diff_state_key("service") == "service");
     CHECK(diff_state_key("user") == "user");
     CHECK(diff_state_key("software") == "software");
-    CHECK(diff_state_key("arp") == "arp"); // ADR-0015
-    CHECK(diff_state_key("dns") == "dns"); // ADR-0015
+    CHECK(diff_state_key("arp") == "arp"); // ADR-3015
+    CHECK(diff_state_key("dns") == "dns"); // ADR-3015
     CHECK(diff_state_key("mapdrive") == "mapdrive"); // §3.8
     // No snapshot-diff baseline: disabling these is a state no-op.
     CHECK(diff_state_key("perf").empty());
