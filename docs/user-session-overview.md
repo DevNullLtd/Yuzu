@@ -18,8 +18,11 @@ only (section 9).
   what they answer.
 - It does this by starting a small helper program inside that person's own session, only when there
   is something to show, and by treating everything the helper sends back as untrusted.
-- Today one plugin uses it, `interaction` (notifications, message boxes, input prompts and surveys),
-  on Windows, macOS and Linux.
+- Today two plugins use it. `interaction` (notifications, message boxes, input prompts and surveys)
+  runs on Windows, macOS and Linux. `software_actions` uses it on Windows only, for
+  `list_upgradable`: winget is installed per user, so each signed-in person's upgrade list is read in
+  that person's own session and the answer names the person. With nobody signed in, the answer is
+  `status|not_reachable`.
 
 ## 2. Why it exists
 
@@ -424,7 +427,7 @@ Who may do what through Yuzu:
   hybrid host, the shipped daemon with the shipped helper on a real host, and the helper's memory and
   wake-ups. The unit files, the one second hold between starts and the package scripts' steps were run on
   systemd 239 to 255 in containers with stand-in programs.
-- **Plugins using the bridge:** `interaction`. Other plugins are not built. ADR-3003 names the
+- **Plugins using the bridge:** `interaction`, and `software_actions` (Windows `list_upgradable`). Other plugins are not built. ADR-3003 names the
   macOS Wi-Fi scan and macOS location as possible users. The foreground-application usage plugin
   needs a helper that stays running, which this on-demand design does not give, and needs its own
   decision (#2744).
