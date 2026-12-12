@@ -130,8 +130,8 @@ successful_notifications_replay_nothing() ->
     _ = register_agents(2),
     server_answers(fun(_) -> ok end),
     [ok = notify(connected, I) || I <- lists:seq(1, 3)],
-    ok = wait_until(fun() -> notify_count() =:= 3 end),
-    ok = wait_until(fun notifications_settled/0),
+    ok = explain_timeout(wait_until(fun() -> notify_count() =:= 3 end)),
+    ok = explain_timeout(wait_until(fun notifications_settled/0)),
     %% Room for a replay drip to start, were one wrongly armed.
     timer:sleep(100),
     ?assertEqual(0, proxy_register_count()),
@@ -345,6 +345,24 @@ notifications_settled() ->
         #{notify_inflight := 0} -> true;
         _ -> false
     end.
+
+%% A wait that timed out says what it saw: how many notifications reached the
+%% server (fewer than expected and more than expected point at different code),
+%% for which agents, and the upstream's lanes and breaker.
+explain_timeout(ok) ->
+    ok;
+explain_timeout({error, timeout}) ->
+    error({timeout, #{notify_count => notify_count(),
+                      notify_agents => [maps:get(agent_id, R, undefined)
+                                        || R <- calls(<<"NotifyStreamStatus">>)],
+                      other_calls => [P || {_, {yuzu_grpc_client, unary, [_, P | _]}, _}
+                                               <- meck:history(yuzu_grpc_client),
+                                           is_binary(P),
+                                           binary:match(P, <<"NotifyStreamStatus">>) =:= nomatch],
+                      lanes => catch yuzu_gw_upstream:lane_snapshot(),
+                      circuit => catch yuzu_gw_upstream:circuit_state(),
+                      pending => catch yuzu_gw_notify_queue:size(up_field(notify_pending)),
+                      notify_pids => catch up_field(notify_pids)}}).
 
 calls(Method) ->
     [Req || {_, {yuzu_grpc_client, unary, [_, Path, Req, _, _]}, _}
