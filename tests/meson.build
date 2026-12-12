@@ -680,6 +680,10 @@ agent_test_exe = executable(
     'unit/test_installed_apps_registry_walk.cpp', # #4711: Uninstall-hive walk against a process-suffixed scratch key: ok/absent/failed/mixed (Windows-only; no-op TU elsewhere)
     'unit/test_bundle_id_read.cpp',            # #4710: agent-core bounded bundle-id pass driver (portable; the CF reader is injected)
     'unit/test_proc_snapshot_read.cpp',        # SRE-1: agent-core bounded process snapshot driver (portable; the reader is injected; one real-API case on Windows)
+    'unit/test_process_detail_linux.cpp',      # process detail read: /proc parsers, row assembly over an injected source, pid list (agents/shared/process_detail.hpp), fixtures; [process_detail][agent]
+    'unit/test_process_detail_win.cpp',        # process detail read: Windows snapshot walk, handle-facts settle and list over fixture buffers (agents/shared/process_detail_win.hpp), portable; [process_detail][agent]
+    'unit/test_process_detail_macos.cpp',      # process detail read: libproc record mapping, rusage bracket, descriptor count and pid list over plain mirrors (agents/shared/process_detail.hpp), portable; [process_detail][agent]
+    'unit/test_process_detail_read.cpp',       # process detail read: a spent deadline on the real function, and one real listing (agents/core process_detail_read.hpp); [process_detail][bounded_os_call][agent]
     'unit/test_bounded_single_flight.cpp',      # the shared single-flight slot, bounded driver and status mapping (portable; the call is injected)
     'unit/test_binary_version_read.cpp',        # agent-core bounded binary version read: the driver over an injected reader, and real files under a temp tree (POSIX; Windows drive and Volume GUID roots); [bounded_os_call][agent]
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)
@@ -4180,12 +4184,15 @@ test('agent-only release lint',
 # already requires PyYAML at configure (server/core/meson.build), so the SKIP is
 # reached only where the server is not built, or where PyYAML was removed after
 # configure. Docs Lint runs it with
-# YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip.
+# YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip. It takes about 9 s on
+# Linux and 17 s on Windows; the timeout leaves room for its overrun self-tests
+# to retry under load, and the file checks that
+# (test_overrun_budget_fits_meson_timeout).
 test('metadata-action latest flavor lint',
   _python3_test,
   args: [files('test_metadata_action_flavor.py')],
   suite: 'docs',
-  timeout: 30,
+  timeout: 60,
 )
 
 # Agent-bundle release verification (#7529): build-agent-bundle.sh must verify
@@ -5312,6 +5319,16 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
 test('plugin bounded OS call lexical gate (ADR-3008)',
   _python3_test,
   args: [files('test_bounded_os_call_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# The full-listing process detail reader looks at every process: one limited open, a token query,
+# a libproc flavour allow-list, the no-follow /proc route and no plugin include are pinned in source
+# text. Lexical; carries its own mutation self-test.
+test('process detail reader lexical gate',
+  _python3_test,
+  args: [files('test_process_detail_read_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )
