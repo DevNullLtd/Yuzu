@@ -207,8 +207,8 @@ The Linux sample was captured on 2026-09-06 and the Windows sample on 2026-12-12
 
 ```
 == action=scan
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5003637)
+CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5004945)
+CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5003637)
 INFO|config|UAC (User Account Control)|Enabled
 CRITICAL|config|SMBv1 Protocol|Enabled - vulnerable to EternalBlue/WannaCry (MS17-010)
 INFO|config|Auto-Logon|Disabled
@@ -220,8 +220,8 @@ INFO|scan|Coverage|per-user installs of 11 signed-out profile(s) were not read
 [result_status] CONSTRAINED / PARTIAL / windows:vuln_scan:user_hives_signed_out_not_read
 
 == action=cve_scan
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5003637)
+CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5004945)
+CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5003637)
 INFO|scan|Coverage|per-user installs of 11 signed-out profile(s) were not read
 [result_status] CONSTRAINED / PARTIAL / windows:vuln_scan:user_hives_signed_out_not_read
 
@@ -247,15 +247,15 @@ summary|COVERAGE|per-user installs of 11 signed-out profile(s) were not read
 [result_status] CONSTRAINED / PARTIAL / windows:vuln_scan:user_hives_signed_out_not_read
 
 == action=inventory
-7-Zip 26.04 (x64 edition)|192.0.2.110
+7-Zip 26.04 (x64 edition)|26.04.00.0
 7-Zip 26.05 (x64)|26.05
 AMD Chipset Software|5.11.14.2053
 AMD DVR64|1.0.2
-AMD GPIO2 Driver|192.0.2.111
+AMD GPIO2 Driver|2.2.0.130
 AMD Install Manager|26.20.26316.0352
-AMD Interface Driver|192.0.2.112
-AMD MicroPEP Driver|192.0.2.113
-AMD PSP Driver|192.0.2.114
+AMD Interface Driver|2.0.0.14
+AMD MicroPEP Driver|1.0.42.0
+AMD PSP Driver|5.25.0.0
 AMD Settings|2025.0526.0334.2068
 AMD Software|25.6.1
 AMD WVR64|1.0.2

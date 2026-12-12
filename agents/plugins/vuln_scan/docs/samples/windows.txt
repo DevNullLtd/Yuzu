@@ -1,7 +1,7 @@
 captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · elevated administrator session (non-interactive scheduled task) · leg-hash 2a66d9271297
 == action=scan
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5003637)
+CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5004945)
+CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5003637)
 INFO|config|UAC (User Account Control)|Enabled
 CRITICAL|config|SMBv1 Protocol|Enabled - vulnerable to EternalBlue/WannaCry (MS17-010)
 INFO|config|Auto-Logon|Disabled
@@ -13,8 +13,8 @@ INFO|scan|Coverage|per-user installs of 11 signed-out profile(s) were not read
 [result_status] CONSTRAINED / PARTIAL / windows:vuln_scan:user_hives_signed_out_not_read
 
 == action=cve_scan
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5003637)
+CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5004945)
+CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5003637)
 INFO|scan|Coverage|per-user installs of 11 signed-out profile(s) were not read
 [result_status] CONSTRAINED / PARTIAL / windows:vuln_scan:user_hives_signed_out_not_read
 
@@ -40,15 +40,15 @@ summary|COVERAGE|per-user installs of 11 signed-out profile(s) were not read
 [result_status] CONSTRAINED / PARTIAL / windows:vuln_scan:user_hives_signed_out_not_read
 
 == action=inventory
-7-Zip 26.04 (x64 edition)|192.0.2.110
+7-Zip 26.04 (x64 edition)|26.04.00.0
 7-Zip 26.05 (x64)|26.05
 AMD Chipset Software|5.11.14.2053
 AMD DVR64|1.0.2
-AMD GPIO2 Driver|192.0.2.111
+AMD GPIO2 Driver|2.2.0.130
 AMD Install Manager|26.20.26316.0352
-AMD Interface Driver|192.0.2.112
-AMD MicroPEP Driver|192.0.2.113
-AMD PSP Driver|192.0.2.114
+AMD Interface Driver|2.0.0.14
+AMD MicroPEP Driver|1.0.42.0
+AMD PSP Driver|5.25.0.0
 AMD Settings|2025.0526.0334.2068
 AMD Software|25.6.1
 AMD WVR64|1.0.2
@@ -60,11 +60,11 @@ CMake|4.3.4
 Ccache|4.14.1
 Copilot|159.0.4402.55
 DiagnosticsHub_CollectionService|17.14.36412
-Eclipse Temurin JDK with Hotspot 21.0.13+9 (x64)|192.0.2.115
+Eclipse Temurin JDK with Hotspot 21.0.13+9 (x64)|21.0.13.9
 Erlang OTP 28.4.2 (16.3.1)|28.4.2
-Git|192.0.2.116
+Git|2.55.0.5
 GitHub CLI|2.102.0
-IBM MQ (Installation1)|192.0.2.117
+IBM MQ (Installation1)|9.4.5.0
 Inno Setup version 6.7.3|6.7.3
 Kits Configuration Installer|10.1.26100.7705
 Logi Download Assistant|2.0.1020
@@ -86,7 +86,7 @@ Microsoft .NET Runtime - 9.0.22 (x64)|72.88.61666
 Microsoft .NET Runtime - 9.0.22 (x64)|9.0.22.36622
 Microsoft .NET Runtime - 9.0.22 (x86)|72.88.61666
 Microsoft .NET Runtime - 9.0.22 (x86)|9.0.22.36622
-Microsoft Build of OpenJDK  192.0.2.118+1 (x64)|192.0.2.119
+Microsoft Build of OpenJDK  21.0.12.1+1 (x64)|21.0.12.101
 Microsoft Edge|159.0.4402.55
 Microsoft Edge WebView2 Runtime|158.0.4370.61
 Microsoft OneDrive|26.218.1108.0006
@@ -104,8 +104,8 @@ Microsoft Visual Studio Setup Configuration|3.12.2140.44225
 Microsoft Visual Studio Setup WMI Provider|3.12.2140.44225
 Microsoft Windows Application Compatibility Fix Database|
 Node.js|24.20.0
-Notepad++ (64-bit x64)|192.0.2.120
-Oracle AI Database 26ai Free|192.0.2.121
+Notepad++ (64-bit x64)|8.9.8.1
+Oracle AI Database 26ai Free|23.0.0.0
 Photos|26.218.1108.0006
 PostgreSQL 18 |18.4-2
 Python 3.14.6 (64-bit)|3.14.6150.0
@@ -129,7 +129,7 @@ Universal CRT Redistributable|10.1.26100.7705
 Universal CRT Tools x64|10.1.26100.7705
 Universal CRT Tools x86|10.1.26100.7705
 Universal General MIDI DLS Extension SDK|10.1.26100.7705
-VS Script Debugging Common|192.0.2.122
+VS Script Debugging Common|17.0.157.0
 Visual Studio Build Tools 2022|17.14.41
 WinAppDeploy|10.1.26100.7705
 WinRT Intellisense Desktop - Other Languages|10.1.26100.7705
@@ -154,7 +154,7 @@ Windows Mobile Extension SDK|10.1.26100.7705
 Windows Mobile Extension SDK Contracts|10.1.26100.7705
 Windows SDK|10.1.26100.7705
 Windows SDK ARM64 Desktop Tools|10.1.26100.7705
-Windows SDK AddOn|192.0.2.123
+Windows SDK AddOn|10.1.0.0
 Windows SDK Desktop Headers arm64|10.1.26100.7705
 Windows SDK Desktop Headers x64|10.1.26100.7705
 Windows SDK Desktop Headers x86|10.1.26100.7705
@@ -185,7 +185,7 @@ Windows SDK for Windows Store Apps Metadata|10.1.26100.7705
 Windows SDK for Windows Store Apps Tools|10.1.26100.7705
 Windows SDK for Windows Store Managed Apps Libs|10.1.26100.7705
 Windows Software Development Kit - Windows 10.0.26100.7705|10.1.26100.7705
-Windows Subsystem for Linux|192.0.2.109
+Windows Subsystem for Linux|3.0.5.0
 Windows Team Extension SDK|10.1.26100.7705
 Windows Team Extension SDK Contracts|10.1.26100.7705
 vcpp_crt.redist.clickonce|14.44.35211

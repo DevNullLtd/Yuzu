@@ -838,8 +838,8 @@
           },
           "row_count": 10,
           "rows": [
-            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5004945)",
-            "CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5003637)",
+            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5004945)",
+            "CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5003637)",
             "INFO|config|UAC (User Account Control)|Enabled",
             "CRITICAL|config|SMBv1 Protocol|Enabled - vulnerable to EternalBlue/WannaCry (MS17-010)",
             "INFO|config|Auto-Logon|Disabled"
@@ -858,8 +858,8 @@
           },
           "row_count": 3,
           "rows": [
-            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5004945)",
-            "CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5003637)",
+            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5004945)",
+            "CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5003637)",
             "INFO|scan|Coverage|per-user installs of 11 signed-out profile(s) were not read"
           ],
           "truncated": false
@@ -916,11 +916,11 @@
           },
           "row_count": 163,
           "rows": [
-            "7-Zip 26.04 (x64 edition)|192.0.2.110",
+            "7-Zip 26.04 (x64 edition)|26.04.00.0",
             "7-Zip 26.05 (x64)|26.05",
             "AMD Chipset Software|5.11.14.2053",
             "AMD DVR64|1.0.2",
-            "AMD GPIO2 Driver|192.0.2.111"
+            "AMD GPIO2 Driver|2.2.0.130"
           ],
           "truncated": false
         }
