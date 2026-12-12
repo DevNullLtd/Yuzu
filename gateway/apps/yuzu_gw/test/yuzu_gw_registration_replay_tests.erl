@@ -1312,13 +1312,14 @@ triggered_fires_once_per_appending_cast() ->
 notify_pressure_holds_the_head_unstamped() ->
     watch(),
     A = bind_agent(<<"e19">>),
-    %% 1 once the test is over: a worker that enters the mock then does not block.
+    %% 1 once the test is over: a worker blocked in the mock, or one that
+    %% enters it later, then returns within 10 ms.
     Open = atomics:new(1, []),
     mock_unary(fun(<<"NotifyStreamStatus">>, _Req, _Hdr) ->
                        case atomics:get(Open, 1) of
                            1 -> ok;
                            0 -> notify({notify_entered, self()}),
-                                receive release -> ok after 10000 -> ok end
+                                await_release(Open, erlang:monotonic_time(millisecond) + 10000)
                        end,
                        {ok, #{}, #{}};
                   (M, R, H) -> default_rpc(M, R, H)
@@ -1328,14 +1329,14 @@ notify_pressure_holds_the_head_unstamped() ->
                         <<"notify-agent-", (integer_to_binary(I))/binary>>,
                         <<"notify-session">>, connected, <<"peer">>, <<"home">>)
              end,
-    Workers = [begin
-                   Notify(I),
-                   receive {notify_entered, W} -> W
-                   after 3000 -> erlang:error({notify_worker_not_started, I})
-                   end
-               end || I <- lists:seq(1, 10)],
-    [Notify(I) || I <- lists:seq(11, 20)],
     Outcome = try
+                  Workers = [begin
+                                 Notify(I),
+                                 receive {notify_entered, W} -> W
+                                 after 3000 -> erlang:error({notify_worker_not_started, I})
+                                 end
+                             end || I <- lists:seq(1, 10)],
+                  [Notify(I) || I <- lists:seq(11, 20)],
                   ok = yuzu_gw_upstream:replay_sessions([sid(A)]),
                   sync(),
                   ?assertMatch([{_, _, _}], up_get(replay_queue)),
@@ -1348,40 +1349,52 @@ notify_pressure_holds_the_head_unstamped() ->
               catch
                   Class:Reason:Stack -> {raised, Class, Reason, Stack}
               end,
-    %% Released whatever the outcome, and before a failure is raised, so a
-    %% failure here is never hidden behind a worker that would not stop.
-    ok = release_notify_workers(Open, Workers),
+    %% Released whatever the outcome. After a failure, a failure of the release
+    %% itself is not raised: the test's own failure is the one reported.
     case Outcome of
-        {raised, C, R, St} -> erlang:raise(C, R, St);
-        _                  -> ok
+        {raised, C, R, St} ->
+            _ = (catch release_notify_workers(Open)),
+            erlang:raise(C, R, St);
+        _ ->
+            ok = release_notify_workers(Open)
     end.
 
-%% Let every notify worker finish, the ones blocked in the mock now and the
-%% ones the upstream starts for the notifications it still holds, and wait
-%% until it has none in flight and holds nothing.
-release_notify_workers(Open, Workers) ->
+%% How a worker in E19's mock waits: for its own release, or for the gate to
+%% open, or for 10 s, whichever comes first.
+await_release(Open, Deadline) ->
+    receive
+        release -> ok
+    after 10 ->
+        case atomics:get(Open, 1) =:= 1
+                 orelse erlang:monotonic_time(millisecond) >= Deadline of
+            true  -> ok;
+            false -> await_release(Open, Deadline)
+        end
+    end.
+
+%% Open the gate, so every notify worker returns (the ones blocked in the mock
+%% now and the ones the upstream starts for what it still holds), and wait
+%% until the upstream has none in flight and holds nothing.
+release_notify_workers(Open) ->
     atomics:put(Open, 1, 1),
-    [W ! release || W <- Workers],
     release_notify_workers_until(erlang:monotonic_time(millisecond) + 5000).
 
-%% A worker that read the gate before it opened may still announce itself, so
-%% every announcement is answered until nothing is in flight or held.
 release_notify_workers_until(Deadline) ->
+    %% Announcements still in the mailbox are only noise now.
     receive
-        {notify_entered, W} ->
-            W ! release,
-            release_notify_workers_until(Deadline)
+        {notify_entered, _} -> release_notify_workers_until(Deadline)
     after 10 ->
-        Pids = up_get(notify_pids),
-        Held = yuzu_gw_notify_queue:size(up_get(notify_pending)),
-        case {Pids, Held} of
-            {Empty, 0} when map_size(Empty) =:= 0 ->
+        %% One read of the state, so both fields describe the same moment.
+        State = sys:get_state(yuzu_gw_upstream),
+        Pids = element(up_index(notify_pids), State),
+        Held = yuzu_gw_notify_queue:size(element(up_index(notify_pending), State)),
+        case {map_size(Pids), Held} of
+            {0, 0} ->
                 ok;
-            _ ->
+            {InFlight, _} ->
                 case erlang:monotonic_time(millisecond) < Deadline of
                     true  -> release_notify_workers_until(Deadline);
-                    false -> erlang:error({notify_workers_still_running,
-                                           map_size(Pids), Held})
+                    false -> erlang:error({notify_workers_still_running, InFlight, Held})
                 end
         end
     end.
