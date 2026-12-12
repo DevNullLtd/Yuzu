@@ -2155,10 +2155,11 @@ public:
                           "`forbidden` authorization verdict. `POST` and `DELETE "
                           "/api/v1/quarantine` (#6065) are a third emitter: each runs the "
                           "same pre-dispatch check before writing or releasing a record. "
-                          "`secret_not_configured` and `secret_unavailable` (ADR-3011) are a "
-                          "refusal to attach the secret a dispatch named: the reference is not a "
-                          "configured secret, or the secret could not be read (or its evidence "
-                          "row could not be stored).",
+                          "`secret_not_configured`, `secret_unavailable` and `secret_not_utf8` "
+                          "(ADR-3011) are a refusal to attach the secret a dispatch named: the "
+                          "reference is not a configured secret, the secret could not be read (or "
+                          "its evidence row could not be stored), or the stored value is not "
+                          "valid UTF-8.",
                           "counter");
         for (auto reason : yuzu::server::detail::kAllDispatchDenialReasons) {
             metrics_.counter("yuzu_server_dispatch_denied_total",
@@ -20017,12 +20018,32 @@ private:
         // `handle_create_schedule(AuthRoutes&, ...)` free function from this
         // same site — see schedule_routes.hpp's file header for the full
         // history.
+        // ADR-3011: what POST /api/schedules needs to judge a stored schedule's parameters: the
+        // definition the schedule names and the catalogue row of its (plugin, action), the two
+        // lookups the runner makes before arming. It only fetches; the decision is
+        // `schedule::decide_schedule_reference`.
+        const yuzu::server::schedule::DefinitionLookupFn schedule_definition_lookup =
+            [this](const std::string& definition_id)
+            -> yuzu::server::schedule::ScheduleDefinitionLookup {
+            using Lookup = yuzu::server::schedule::ScheduleDefinitionLookup;
+            if (!instruction_store_)
+                return {Lookup::Result::kStoreFault, std::nullopt};
+            const auto def = instruction_store_->get_definition(definition_id);
+            if (!def)
+                return {Lookup::Result::kStoreFault, std::nullopt};
+            if (!*def)
+                return {Lookup::Result::kAbsent, std::nullopt};
+            const auto cap = capability_registry_.classify((*def)->plugin, (*def)->action);
+            return {Lookup::Result::kFound,
+                    cap ? std::optional<yuzu::server::CommandCapability>(*cap) : std::nullopt};
+        };
         yuzu::server::schedule::register_schedule_routes(
             inline_sink, yuzu::server::schedule::Deps{
                              .perm_fn = perm_fn,
                              .resolve_session_fn = resolve_session_fn,
                              .audit_fn = audit_fn,
                              .schedule_engine = schedule_engine_.get(),
+                             .secret_ref_lookup_fn = schedule_definition_lookup,
                              .metrics = &metrics_,
                          });
 
