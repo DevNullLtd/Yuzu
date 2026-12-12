@@ -262,7 +262,6 @@ Read the table by its first column. `OK` means the read was complete, and then z
 | `UNAVAILABLE` / `PARTIAL` (rc 1) | partial | `windows:winhttp:ie_proxy_config_failed` | Windows `proxy`, `WinHttpGetIEProxyConfigForCurrentUser` failed for that user; the row is `proxy_type\|unavailable` |
 | `UNAVAILABLE` / `PARTIAL` (rc 1) | partial | `windows:wnet:open_failed` / `windows:wnet:enum_failed` | Windows `mapped_drives`, `WNetOpenEnumW` failed, or `WNetEnumResourceW` failed part-way (or one entry was larger than the 16 KiB buffer); the row is `drive\|unavailable\|<token>` and no drive row is written |
 | `CONSTRAINED` / `PARTIAL` | partial | `windows:wnet:row_cap` | Windows `mapped_drives`, the user has more than 256 connected drives; the first 256 are reported |
-| `UNAVAILABLE` / `PARTIAL` (rc 1) | partial | `network_config:session_action_internal_error` | `proxy` or `mapped_drives` on any OS, an exception escaped the action (e.g. an allocation failure); an `error\|<action>: internal error` row is written |
 | `UNAVAILABLE` / `PARTIAL` | partial | `network_config:no_resolver_cache_tool` | Linux `dns_cache`, neither `resolvectl` nor `systemd-resolve` available/usable |
 | — (forwarded) | — | — | Linux `dns_cache`, a `resolvectl`/`systemd-resolve` subprocess failure is forwarded via `yuzu::agent::forward_runner_failure` (its own CONSTRAINED/UNAVAILABLE classification; not independently verified here — see Caveats) |
 | `CONSTRAINED`/`UNAVAILABLE` / `PARTIAL` | partial | `network_config:arp_row_cap_reached`, `network_config:proc_net_arp_unreadable`, `network_config:proc_net_arp_read_error` | Linux `arp`, 20k-row cap hit, or `/proc/net/arp` unreadable/errored |
@@ -533,7 +532,6 @@ The Linux `arp` block shows zero rows with no `[not captured]` or `[rc]` marker:
 | `windows:wnet:open_failed` | `WNetOpenEnumW` failed; the agent log has one warning with the Win32 error | Read the error in the log |
 | `windows:wnet:enum_failed` | `WNetEnumResourceW` failed part-way, or one connection entry was larger than the 16 KiB buffer | Read the error in the log; no drive row is written, so the answer is never a short list read as complete |
 | `windows:wnet:row_cap` | the user has more than 256 connected drives | The first 256 are reported; the rest are not read |
-| `network_config:session_action_internal_error` | an exception escaped `proxy` or `mapped_drives` (for example an allocation failure); the row is `error\|<action>: internal error` | Report it with the agent log; the helper keeps serving the next call |
 
 ## Source and tests
 

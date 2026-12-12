@@ -1348,24 +1348,6 @@ int do_mapped_drives(yuzu::CommandContext& ctx) {
     return 0;
 }
 
-// The two session actions run inside the user's session helper, and the SDK trampoline does not
-// catch: an exception that left the plugin (an allocation failure while building rows) would end
-// that helper. It is answered as an internal error with a typed status instead.
-int run_session_action(yuzu::CommandContext& ctx, std::string_view action,
-                       int (*read)(yuzu::CommandContext&)) {
-    try {
-        return read(ctx);
-    } catch (...) {
-        try {
-            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                                  "network_config:session_action_internal_error");
-            ctx.write_output(std::format("error|{}: internal error", action));
-        } catch (...) {
-        }
-        return 1;
-    }
-}
-
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
 //
 // Windows reads every leg through native, in-process Win32 APIs (rung 1).
@@ -1550,7 +1532,7 @@ public:
         if (action == "dns_servers")
             return do_dns_servers(ctx);
         if (action == "proxy")
-            return run_session_action(ctx, action, do_proxy);
+            return do_proxy(ctx);
         if (action == "dns_cache")
             return do_dns_cache(ctx);
         if (action == "arp")
@@ -1558,7 +1540,7 @@ public:
         if (action == "routes")
             return do_routes(ctx);
         if (action == "mapped_drives")
-            return run_session_action(ctx, action, do_mapped_drives);
+            return do_mapped_drives(ctx);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;
