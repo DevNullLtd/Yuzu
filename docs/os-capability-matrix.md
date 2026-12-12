@@ -675,7 +675,10 @@ implementation is.
 | network_config | dns_servers | windows | supported | 1 | GetAdaptersAddresses | - |
 | network_config | proxy | linux | constrained | 1 | environment variables | reads the *_proxy variables from the agent process's own environment only; a system-wide, desktop-session or package-manager proxy the agent did not inherit is not reported |
 | network_config | proxy | macos | constrained | 1 | SCDynamicStoreCopyProxies | reports the HTTP proxy and PAC URL, checking the primary network service first and then each scoped per-interface service; HTTPS/SOCKS/FTP proxies are not reported, so a host configured with only those reads as none |
-| network_config | proxy | windows | supported | 1 | WinHttpGetIEProxyConfigForCurrentUser | - |
+| network_config | proxy | windows | supported | 1 | user_session_bridge+winhttp_ie_proxy_config | runs in each signed-in user's session; not_reachable when nobody is signed in or the installer task is absent; answers that user's setting |
+| network_config | mapped_drives | linux | unsupported | - | - | - |
+| network_config | mapped_drives | macos | unsupported | - | - | - |
+| network_config | mapped_drives | windows | supported | 1 | user_session_bridge+wnet_enum | runs in each signed-in user's session; not_reachable when nobody is signed in or the installer task is absent; answers that user's setting |
 | network_config | dns_cache | linux | constrained | 2 | resolvectl via direct-argv runner | falls back to systemd-resolve statistics, or reports unavailable, when resolvectl is absent |
 | network_config | dns_cache | macos | unsupported | - | - | - |
 | network_config | dns_cache | windows | supported | 1 | DnsGetCacheDataTable (dnsapi.dll) | - |
@@ -744,10 +747,13 @@ implementation is.
 | power_health | set_power_plan | windows | supported | 1 | PowrProf PowerSetActiveScheme | - |
 | printing | printers | linux | supported | 1 | IPP CUPS-Get-Printers over the CUPS Unix socket (cpp-httplib) | localhost:631 fallback for reads when no socket is found |
 | printing | printers | macos | supported | 1 | IPP CUPS-Get-Printers over the CUPS Unix socket (cpp-httplib) | localhost:631 fallback for reads when no socket is found |
-| printing | printers | windows | supported | 1 | winspool EnumPrintersW level 2 | - |
+| printing | printers | windows | supported | 1 | winspool EnumPrintersW level 2 | local printers only; a signed-in user's printer connections are answered by printer_connections |
 | printing | jobs | linux | supported | 1 | IPP Get-Jobs (which-jobs=not-completed) over the CUPS Unix socket | localhost:631 fallback for reads when no socket is found |
 | printing | jobs | macos | supported | 1 | IPP Get-Jobs (which-jobs=not-completed) over the CUPS Unix socket | localhost:631 fallback for reads when no socket is found |
-| printing | jobs | windows | supported | 1 | winspool EnumJobsW level 2 | - |
+| printing | jobs | windows | supported | 1 | winspool EnumJobsW level 2 | local printers only; a signed-in user's printer connections are answered by printer_connections |
+| printing | printer_connections | linux | unsupported | - | - | Windows only: a CUPS queue belongs to the system and is listed by printers |
+| printing | printer_connections | macos | unsupported | - | - | Windows only: a CUPS queue belongs to the system and is listed by printers |
+| printing | printer_connections | windows | supported | 1 | user_session_bridge+winspool EnumPrintersW level 2 | runs in each signed-in user's session, never in the agent service; rows name that user; not_reachable when nobody is signed in |
 | printing | clear_queue | linux | constrained | 1 | IPP Cancel-Job on one job id over the CUPS Unix socket with Authorization: PeerCred | measured in a Debian/Ubuntu cupsd container: container root/@SYSTEM (SystemGroup root lpadmin) cancelling another user's job succeeds (status 0x0000, I93-7) — but the production Linux agent runs unprivileged (docs/agent-privilege-model.md), never root or @SYSTEM, so an ordinary non-owning cancel is correctly refused (403) before Cancel-Job is ever reached; reliable only for a job the agent's own identity owns |
 | printing | clear_queue | macos | constrained | 1 | IPP Cancel-Job on one job id over the CUPS Unix socket with Authorization: PeerCred | PROVISIONAL — cupsd.conf Cancel-Job policy requires @OWNER/@AUTHKEY(system.print.operator)/@admin/@lpadmin (no @SYSTEM); header accepted by cupsd, authorisation outcome for a non-owned job UNMEASURED |
 | printing | clear_queue | windows | supported | 1 | winspool SetJobW JOB_CONTROL_CANCEL on one job id | cancel measured only under Administrators and SYSTEM (SYSTEM is today's agent identity, #1442); a least-privileged identity cancelling any job (its own or another user's) is unmeasured, and that a PRINTER_ACCESS_USE handle suffices for it is an extrapolation - see docs/agent-privilege-model.md |
@@ -960,19 +966,19 @@ implementation is.
 | virtualization | runtime_posture | windows | unsupported | - | - | Linux-only: container-runtime posture is read from Linux paths and a unix socket |
 | vuln_scan | scan | linux | supported | 3 | popen(pkg-manager+iptables/nft/ufw) | - |
 | vuln_scan | scan | macos | constrained | 2 | argv(system_profiler+security-checks) | Homebrew formulae and casks are not scanned |
-| vuln_scan | scan | windows | supported | 1 | win32_registry | - |
+| vuln_scan | scan | windows | constrained | 1 | win32_registry | per-user installs are read for users whose registry hive is loaded; signed-out profiles are counted and not read |
 | vuln_scan | cve_scan | linux | supported | 3 | popen(dpkg-query/rpm/pacman/apk) | - |
 | vuln_scan | cve_scan | macos | constrained | 2 | argv(system_profiler) | Homebrew formulae and casks are not scanned |
-| vuln_scan | cve_scan | windows | supported | 1 | win32_registry | - |
+| vuln_scan | cve_scan | windows | constrained | 1 | win32_registry | per-user installs are read for users whose registry hive is loaded; signed-out profiles are counted and not read |
 | vuln_scan | config_scan | linux | supported | 3 | popen(iptables/nft/ufw)+procfs | - |
 | vuln_scan | config_scan | macos | constrained | 2 | argv(spctl/fdesetup/csrutil/socketfilterfw/systemsetup/defaults) | output parsing unverified on macOS 13-15; unreadable tools report Unknown/UNREADABLE |
 | vuln_scan | config_scan | windows | supported | 1 | win32_registry | - |
 | vuln_scan | summary | linux | supported | 3 | popen(pkg-manager+iptables/nft/ufw) | - |
 | vuln_scan | summary | macos | constrained | 2 | argv(system_profiler+security-checks) | Homebrew formulae and casks are not scanned |
-| vuln_scan | summary | windows | supported | 1 | win32_registry | - |
+| vuln_scan | summary | windows | constrained | 1 | win32_registry | per-user installs are read for users whose registry hive is loaded; signed-out profiles are counted and not read |
 | vuln_scan | inventory | linux | supported | 3 | popen(dpkg-query/rpm/pacman/apk) | - |
 | vuln_scan | inventory | macos | constrained | 2 | argv(system_profiler) | Homebrew formulae and casks are not scanned |
-| vuln_scan | inventory | windows | supported | 1 | win32_registry | - |
+| vuln_scan | inventory | windows | constrained | 1 | win32_registry | per-user installs are read for users whose registry hive is loaded; signed-out profiles are counted and not read |
 | wifi | list_networks | linux | constrained | 1 | NetworkManager D-Bus (sd-bus) | reads NetworkManager's cached AccessPoints and does not itself initiate a scan (falls through to nmcli, which rescans, when NM reports no finished scan); then falls back to nmcli via the argv runner (rung 2), then an iw/iwlist text dump. Not yet exercised against a real Wi-Fi radio |
 | wifi | list_networks | macos | constrained | 2 | airport -s / system_profiler via argv runner | airport was removed in macOS 14 (Sonoma); the system_profiler SPAirPortDataType fallback needs Location Services authorisation a background daemon may lack, so an unauthorised modern host yields no networks and an honest wifi\|info sentinel |
 | wifi | list_networks | windows | supported | 1 | WlanGetAvailableNetworkList | - |
