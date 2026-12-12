@@ -57,6 +57,7 @@
 
 #include <cert_cms.hpp>
 #include <cert_jwk.hpp>
+#include <file_search_volume_plan.hpp>
 #include <network_fstype.hpp>
 
 #include <openssl/crypto.h>
@@ -70,6 +71,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -88,6 +90,7 @@ namespace cms = ::yuzu::shared::cert::cms;
 namespace jwk = ::yuzu::shared::cert::jwk;
 namespace profiles = ::yuzu::certificates_profiles;
 namespace layers = ::yuzu::certificates_layers;
+namespace fsr = ::yuzu::shared::file_search;
 
 // ---- candidates ----
 
@@ -933,19 +936,30 @@ inline constexpr std::array<RootSpec, 2> kLinuxUserKeyRoots = {{
 
 static_assert(kLinuxUserKeyRoots.size() == 2, "scan_source holds one KeyDirRule per entry, in this order: .ssh, .gnupg");
 
-/// The key directory a directory below a root (its path from the root, `/` separated) is or sits in: the index into
-/// kLinuxUserKeyRoots of the OUTERMOST component that is one of its names, compared in ASCII lower case, or nothing. A
-/// root that reads files by the general candidate rule reads such a directory by that entry's rule instead (scan_source).
-[[nodiscard]] inline std::optional<std::size_t> user_key_dir_of(std::string_view dir_below_root) {
-    while (!dir_below_root.empty()) {
-        const std::size_t slash = dir_below_root.find('/');
-        const std::string component = lower_of(std::string(dir_below_root.substr(0, slash)));
+/// Where the OUTERMOST key directory of a path ends: `rule` indexes kLinuxUserKeyRoots and `path.substr(0, end)` is the key
+/// directory itself. The components are compared in ASCII lower case.
+struct KeyDirAt {
+    std::size_t rule;
+    std::size_t end;
+};
+[[nodiscard]] inline std::optional<KeyDirAt> outermost_key_dir(std::string_view path) {
+    for (std::size_t at = 0; at <= path.size();) {
+        const std::size_t slash = path.find('/', at);
+        const std::size_t end = slash == std::string_view::npos ? path.size() : slash;
+        const std::string component = lower_of(std::string(path.substr(at, end - at)));
         for (std::size_t i = 0; i < kLinuxUserKeyRoots.size(); ++i)
             if (component == kLinuxUserKeyRoots[i].path)
-                return i;
-        dir_below_root = slash == std::string_view::npos ? std::string_view{} : dir_below_root.substr(slash + 1);
+                return KeyDirAt{i, end};
+        at = end + 1;
     }
     return std::nullopt;
+}
+
+/// The key directory a directory below a root (its path from the root, `/` separated) is or sits in: the index into
+/// kLinuxUserKeyRoots of the OUTERMOST component that is one of its names, compared in ASCII lower case, or nothing.
+[[nodiscard]] inline std::optional<std::size_t> user_key_dir_of(std::string_view dir_below_root) {
+    const auto key = outermost_key_dir(dir_below_root);
+    return key ? std::optional<std::size_t>(key->rule) : std::nullopt;
 }
 
 /// True when `path` is `base` or lies below it, on a component boundary (`/a/b` is below `/a`; `/ab` is not).
@@ -1061,6 +1075,145 @@ struct LocalUsers {
             break;
         }
         out.users.push_back({std::string(f[0]), std::string(home), uid});
+    }
+    return out;
+}
+
+// ---- who can write where: the one classifier (ADR-3010 D10c) ----
+//
+// One question decides the keystore password, the parser, the owner rule and the user-directory prune of every file the scan
+// and the walk read: WHO CAN WRITE THE DIRECTORY the file is in. A directory below an account's home is that account's;
+// a `.ssh` or `.gnupg` directory is read by name under the owner rule; anything else is the machine's, and only a machine
+// directory is handed the delivered password. The answer is by the directory, never by the table a root came from.
+
+/// What a directory is. `key`: the outermost component of its path is a `.ssh` or `.gnupg`. `user`: it is, or lies below,
+/// the home of a local account. `machine`: everything else, and only when the accounts of the device are known whole.
+enum class DirClass { machine, user, key };
+
+/// The accounts of this device as the OS's own list says, the one input of classify_dir that is not a path. Linux: every
+/// /etc/passwd account's home, a service account's included, and the accounts whose roots the plan reads. Windows: the
+/// profile directories of the ProfileList (labels, `/D:/Profiles/alice`). macOS: nothing; a home is a path rule.
+struct Accounts {
+    fsr::Os os = fsr::Os::linux_os;
+    /// False when the list could not be had whole (an unreadable, truncated or partly unparsed passwd): no directory is
+    /// machine, so the delivered password reaches none.
+    bool complete = true;
+    std::set<std::string, std::less<>> homes{};  ///< Linux: absolute, normalised, never `/`
+    std::vector<std::string> profile_roots{};    ///< Windows: the labels of the profile directories
+    std::vector<LocalUser> scanned{};            ///< Linux: the accounts the plan reads: each has a dedicated root per key directory
+};
+
+/// A macOS path below a volume mounted at `/Volumes/<name>`, spelled as that volume spells it (its own root is `/`):
+/// `/Volumes/X/Users/jsmith` is `/Users/jsmith`. The path itself when it is not below such a volume, or is the volume's
+/// own root.
+[[nodiscard]] constexpr std::string_view without_volume(std::string_view path) noexcept {
+    constexpr std::string_view kVolumes = "/Volumes/";
+    if (!path.starts_with(kVolumes))
+        return path;
+    const std::size_t slash = path.find('/', kVolumes.size());
+    return slash == std::string_view::npos || slash == kVolumes.size() ? path : path.substr(slash);
+}
+
+struct DirVerdict {
+    DirClass cls = DirClass::machine;
+    std::optional<std::size_t> key_rule{}; ///< key: the index into kLinuxUserKeyRoots of the outermost key directory
+    std::string_view key_root{};           ///< key: that directory's path, a view into the classified path
+    /// key: the index into Accounts::scanned of the account whose dedicated root reads this directory, when the outermost
+    /// key directory is that account's own `.ssh` or `.gnupg`. No other root reads it.
+    std::optional<std::size_t> account{};
+    /// The delivered keystore password is tried in a machine directory and nowhere else.
+    [[nodiscard]] bool password() const noexcept { return cls == DirClass::machine; }
+};
+
+/// Whether `dir` is, or lies below, a user's home under the rule of `accounts.os`. Linux: below the home of any account the
+/// list names. macOS: the path rule (`/Users/<name>`, `/private/var/root`, the same below a volume). Windows: the
+/// `/<volume>/Users/<name>` label rule, or a profile directory the ProfileList names, wherever it is kept.
+[[nodiscard]] inline bool in_home(std::string_view dir, const Accounts& accounts) {
+    switch (accounts.os) {
+    case fsr::Os::linux_os:
+        for (std::size_t at = dir.find('/', 1); at != std::string_view::npos; at = dir.find('/', at + 1))
+            if (accounts.homes.contains(dir.substr(0, at)))
+                return true;
+        return accounts.homes.contains(dir);
+    case fsr::Os::macos:
+        return fsr::is_user_profile_path(dir, fsr::Os::macos) || fsr::is_user_profile_path(without_volume(dir), fsr::Os::macos);
+    case fsr::Os::windows: {
+        const std::string label = "/" + std::string(dir);
+        return fsr::is_user_profile_path(label, fsr::Os::windows) || fsr::under_user_root(label, accounts.profile_roots);
+    }
+    }
+    return false;
+}
+
+/// The one classifier. `dir` is absolute, in the walker's form. A user directory of Windows or macOS is never entered, so
+/// nothing below one is a key directory there: user first. On Linux a home is read, and a key directory in it is read by
+/// name under its owner rule: key first.
+[[nodiscard]] inline DirVerdict classify_dir(std::string_view dir, const Accounts& accounts) {
+    DirVerdict v;
+    const bool home = in_home(dir, accounts);
+    if (home && accounts.os != fsr::Os::linux_os) {
+        v.cls = DirClass::user;
+        return v;
+    }
+    if (const auto key = outermost_key_dir(dir)) {
+        v.cls = DirClass::key;
+        v.key_rule = key->rule;
+        v.key_root = dir.substr(0, key->end);
+        const std::string_view name = kLinuxUserKeyRoots[key->rule].path;
+        for (std::size_t i = 0; i < accounts.scanned.size() && !v.account; ++i) {
+            const LocalUser& u = accounts.scanned[i];
+            if (v.key_root.size() == u.home.size() + 1 + name.size() && v.key_root.starts_with(u.home) &&
+                v.key_root[u.home.size()] == '/' && v.key_root.substr(u.home.size() + 1) == name)
+                v.account = i;
+        }
+        return v;
+    }
+    // an incomplete list cannot say a directory is the machine's: it is read, but never with the password
+    v.cls = home || !accounts.complete ? DirClass::user : DirClass::machine;
+    return v;
+}
+
+/// The Linux accounts of an /etc/passwd text, every one whatever its uid (a service account's home is its own: #9756):
+/// each home once, `/`, `/nonexistent` and an empty home left out as no home. A line that cannot be read (fewer than seven
+/// fields, a uid that is no number) or a home that is no valid root leaves the list incomplete; so does a passwd that could
+/// not be read (`nullopt`). `scanned` are the accounts the plan reads (local_user_homes).
+[[nodiscard]] inline Accounts linux_accounts(const std::optional<std::string>& passwd, std::vector<LocalUser> scanned) {
+    Accounts out;
+    out.scanned = std::move(scanned);
+    if (!passwd) {
+        out.complete = false;
+        return out;
+    }
+    std::string_view rest = *passwd;
+    while (!rest.empty()) {
+        const std::size_t eol = rest.find('\n');
+        std::string_view line = rest.substr(0, eol);
+        rest = eol == std::string_view::npos ? std::string_view{} : rest.substr(eol + 1);
+        if (line.empty())
+            continue;
+        std::array<std::string_view, 7> f{};
+        std::size_t n = 0;
+        while (n < f.size()) {
+            const std::size_t colon = line.find(':');
+            f[n++] = line.substr(0, colon);
+            if (colon == std::string_view::npos)
+                break;
+            line = line.substr(colon + 1);
+        }
+        if (n < 7 || f[2].empty() || f[2].size() > 10 || !std::ranges::all_of(f[2], [](char c) { return c >= '0' && c <= '9'; })) {
+            out.complete = false;
+            continue;
+        }
+        std::string_view home = f[5];
+        if (home.size() > 1 && home.back() == '/')
+            home.remove_suffix(1);
+        if (home.empty() || home == "/" || home == "/nonexistent")
+            continue;
+        if (!valid_root(home)) {
+            out.complete = false;
+            continue;
+        }
+        out.homes.emplace(home);
     }
     return out;
 }

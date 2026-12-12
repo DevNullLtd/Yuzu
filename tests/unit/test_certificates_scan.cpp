@@ -1539,6 +1539,122 @@ TEST_CASE("scan roots: the local users of a passwd text, capped, filtered and co
     CHECK(shared.users[0].uid == 1001);
 }
 
+// ---- the one classifier (classify_dir): who can write the directory a file is in ----
+
+namespace {
+
+/// The Linux accounts of a passwd text, scanned as the plan scans them (uid 0 and from 1000).
+scan::Accounts accounts_of_passwd(const std::string& passwd) {
+    return scan::linux_accounts(passwd, scan::local_user_homes(passwd).users);
+}
+
+const std::string kClassifierPasswd =
+    "root:x:0:0::/root:/bin/sh\n"
+    "alice:x:1000:1000::/home/alice:/bin/sh\n"
+    "svc:x:300:300::/srv/svc:/bin/false\n"   // a service account: below the scanned uid range, its home is still its own
+    "rootfs:x:1001:1001::/:/bin/sh\n"        // an account whose home is `/` is no home
+    "nobody:x:65534:65534::/nonexistent:/bin/false\n";
+
+}  // namespace
+
+TEST_CASE("scan classifier: a directory is machine, user or key by who can write it, on Linux",
+          "[certificates_scan][classifier]") {
+    const scan::Accounts accounts = accounts_of_passwd(kClassifierPasswd);
+    REQUIRE(accounts.complete);
+    const auto cls = [&](std::string_view dir) { return scan::classify_dir(dir, accounts).cls; };
+    CHECK(cls("/opt/app") == scan::DirClass::machine);
+    CHECK(cls("/opt") == scan::DirClass::machine);
+    CHECK(cls("/srv/app") == scan::DirClass::machine);
+    CHECK(cls("/") == scan::DirClass::machine);                // an account whose home is `/` does not make the machine a home
+    CHECK(cls("/home/alice") == scan::DirClass::user);
+    CHECK(cls("/home/alice/.mozilla/firefox") == scan::DirClass::user);
+    CHECK(cls("/home/alicia") == scan::DirClass::machine);     // a component boundary, not a prefix
+    CHECK(cls("/srv/svc") == scan::DirClass::user);            // a home below a machine root (#9756)
+    CHECK(cls("/srv/svc/deep/nested") == scan::DirClass::user);
+    CHECK(cls("/root") == scan::DirClass::user);
+    // a key directory: the outermost .ssh or .gnupg component, whoever's home it is under
+    const scan::DirVerdict ssh = scan::classify_dir("/home/alice/.ssh", accounts);
+    CHECK(ssh.cls == scan::DirClass::key);
+    CHECK(ssh.key_rule == 0u);
+    REQUIRE(ssh.account.has_value());
+    CHECK(accounts.scanned[*ssh.account].name == "alice");
+    CHECK(ssh.key_root == "/home/alice/.ssh");
+    CHECK_FALSE(ssh.password());
+    const scan::DirVerdict gnupg = scan::classify_dir("/home/alice/.gnupg/private-keys-v1.d", accounts);
+    CHECK(gnupg.cls == scan::DirClass::key);
+    CHECK(gnupg.key_rule == 1u);
+    CHECK(gnupg.account.has_value());
+    const scan::DirVerdict foreign = scan::classify_dir("/etc/x/.ssh", accounts); // nobody's home: not dedicated
+    CHECK(foreign.cls == scan::DirClass::key);
+    CHECK_FALSE(foreign.account.has_value());
+    CHECK(scan::classify_dir("/srv/svc/.ssh", accounts).cls == scan::DirClass::key); // a service account is not scanned
+    CHECK_FALSE(scan::classify_dir("/srv/svc/.ssh", accounts).account.has_value());
+    // the outermost component names the rule, in both nestings
+    const scan::DirVerdict nested = scan::classify_dir("/home/alice/.ssh/sub/.gnupg", accounts);
+    CHECK(nested.key_rule == 0u);
+    CHECK(nested.key_root == "/home/alice/.ssh");
+    CHECK(nested.account.has_value());
+    CHECK(scan::classify_dir("/opt/.gnupg/home/alice/.ssh", accounts).key_rule == 1u);
+    CHECK_FALSE(scan::classify_dir("/opt/.gnupg/home/alice/.ssh", accounts).account.has_value());
+    // only a machine directory is handed the password
+    CHECK(scan::classify_dir("/opt/app", accounts).password());
+    CHECK_FALSE(scan::classify_dir("/srv/svc/x", accounts).password());
+    CHECK_FALSE(scan::classify_dir("/home/alice", accounts).password());
+}
+
+TEST_CASE("scan classifier: an account table that is not whole makes no directory machine",
+          "[certificates_scan][classifier]") {
+    for (const std::string& bad : {std::string("short:x:1004\n"), std::string("nouid:x:abc:1000::/home/n:/bin/sh\n"),
+                                   std::string("rel:x:1003:1003::home/rel:/bin/sh\n"),
+                                   std::string("dbl:x:1007:1007::/home//dbl:/bin/sh\n")}) {
+        INFO(bad);
+        const scan::Accounts accounts = accounts_of_passwd(kClassifierPasswd + bad);
+        CHECK_FALSE(accounts.complete);
+        CHECK(scan::classify_dir("/opt/app", accounts).cls == scan::DirClass::user);
+        CHECK_FALSE(scan::classify_dir("/opt/app", accounts).password());
+        CHECK(scan::classify_dir("/etc/x/.ssh", accounts).cls == scan::DirClass::key); // a key directory is still read by name
+    }
+    // a passwd that could not be read is the same
+    const scan::Accounts unread = scan::linux_accounts(std::nullopt, {});
+    CHECK_FALSE(unread.complete);
+    CHECK_FALSE(scan::classify_dir("/opt/app", unread).password());
+    // the control: a whole table, with a blank line, gives a machine directory
+    CHECK(scan::classify_dir("/opt/app", accounts_of_passwd(kClassifierPasswd + "\n")).password());
+}
+
+TEST_CASE("scan classifier: macOS keeps its path rule, a home below a volume included",
+          "[certificates_scan][classifier]") {
+    scan::Accounts mac;
+    mac.os = scan::fsr::Os::macos;
+    const auto cls = [&](std::string_view dir) { return scan::classify_dir(dir, mac).cls; };
+    CHECK(cls("/opt/app") == scan::DirClass::machine);
+    CHECK(cls("/Library/Application Support/x") == scan::DirClass::machine);
+    CHECK(cls("/Users/alice") == scan::DirClass::user);
+    CHECK(cls("/Users/alice/Documents") == scan::DirClass::user);
+    CHECK(cls("/Volumes/Ext/Users/alice/x") == scan::DirClass::user);
+    CHECK(cls("/private/var/root/x") == scan::DirClass::user);
+    CHECK(cls("/Users/Shared") == scan::DirClass::machine);
+    CHECK(cls("/Users/alice/.ssh") == scan::DirClass::user); // a user directory is never entered: nothing below it is a key root
+    CHECK(cls("/opt/x/.ssh") == scan::DirClass::key);
+}
+
+TEST_CASE("scan classifier: a Windows profile directory is user wherever the ProfileList keeps it",
+          "[certificates_scan][classifier]") {
+    scan::Accounts win;
+    win.os = scan::fsr::Os::windows;
+    const auto cls = [&](std::string_view dir) { return scan::classify_dir(dir, win).cls; };
+    CHECK(cls("C:/Users/bob") == scan::DirClass::user); // the label rule needs no list
+    CHECK(cls("C:/Users/bob/AppData") == scan::DirClass::user);
+    CHECK(cls("C:/Users/Public") == scan::DirClass::machine);
+    CHECK(cls("C:/ProgramData/Profiles/alice") == scan::DirClass::machine); // no list names it yet
+    win.profile_roots = {"/C:/ProgramData/Profiles/alice"};
+    CHECK(cls("C:/ProgramData/Profiles/alice") == scan::DirClass::user);
+    CHECK(cls("c:/programdata/profiles/ALICE/x") == scan::DirClass::user);
+    CHECK(cls("C:/ProgramData/Profiles/alicia") == scan::DirClass::machine);
+    CHECK(cls("C:/ProgramData/App") == scan::DirClass::machine);
+    CHECK(cls("C:/ProgramData/Profiles/alice/.ssh") == scan::DirClass::user);
+}
+
 TEST_CASE("scan roots: a per-user root's rows carry the account name, a machine root's carry none",
           "[certificates_scan][roots][rows]") {
     const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
