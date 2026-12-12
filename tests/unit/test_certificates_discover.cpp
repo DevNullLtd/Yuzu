@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <new>
@@ -1841,4 +1842,175 @@ TEST_CASE("discover slices: an SSH blob its decoder refuses is not delivered and
     REQUIRE(coverage != answers[0].rows.end());
     CHECK(col(*coverage)[3] == "partial");
     CHECK(col(*coverage)[4] == "unreadable_file");
+}
+
+// ---- the per-directory rule of a file source (FileRoot::dir_rule) ----
+
+namespace {
+
+/// A file source over an injected tree: path -> bytes, each file's stamp owner and link count, each directory's listed owner.
+struct DirRuleTree {
+    std::map<std::string, std::string> files;
+    std::map<std::string, std::uint64_t> file_owner;
+    std::map<std::string, std::uint64_t> links;
+    std::map<std::string, std::uint64_t> dir_owner;
+    std::set<std::string> opened;
+
+    [[nodiscard]] cd::FileLeg leg() {
+        cd::FileLeg l;
+        l.fs.list = [this](const std::string& dir, std::size_t) {
+            cd::fsw::ListResult r;
+            std::set<std::string> dirs;
+            for (const auto& [path, bytes] : files) {
+                if (!path.starts_with(dir + "/"))
+                    continue;
+                const std::string rest = path.substr(dir.size() + 1);
+                cd::fsw::DirEntry e;
+                if (const auto slash = rest.find('/'); slash != std::string::npos) {
+                    if (!dirs.insert(rest.substr(0, slash)).second)
+                        continue;
+                    e.name = rest.substr(0, slash);
+                    e.type = cd::fsw::DirEntry::Type::dir;
+                } else {
+                    e.name = rest;
+                    e.type = cd::fsw::DirEntry::Type::file;
+                }
+                r.entries.push_back(std::move(e));
+            }
+            if (const auto o = dir_owner.find(dir); o != dir_owner.end())
+                r.owner = o->second;
+            return r;
+        };
+        l.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+        l.read_chunk = [this](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+            cd::rd::Chunk c;
+            const auto it = files.find(path);
+            if (it == files.end()) {
+                c.status = cd::rd::ReadStatus::not_found;
+                return c;
+            }
+            opened.insert(path);
+            const std::size_t at = static_cast<std::size_t>(std::min<std::uint64_t>(offset, it->second.size()));
+            const std::size_t n = std::min(max_bytes, it->second.size() - at);
+            c.status = cd::rd::ReadStatus::ok;
+            c.bytes = it->second.substr(at, n);
+            c.eof = n < max_bytes;
+            c.stamp.size = it->second.size();
+            c.stamp.mtime_s = 1;
+            if (const auto o = file_owner.find(path); o != file_owner.end())
+                c.stamp.owner = o->second;
+            if (const auto k = links.find(path); k != links.end())
+                c.stamp.links = k->second;
+            return c;
+        };
+        l.now = [] { return std::chrono::steady_clock::now(); };
+        l.fs.now = l.now;
+        return l;
+    }
+};
+
+/// A root whose parser delivers one object for every file it is handed, so a file that was opened and parsed is one item.
+cd::FileRoot one_object_root(const std::string& root) {
+    cd::FileRoot r;
+    r.id = "test:" + root;
+    r.kind = "file";
+    r.root = root;
+    r.store_id = root;
+    r.parse = [](const std::string&, std::string&) {
+        cd::ParsedFile parsed;
+        parsed.objects.push_back(cd::FileObject{{0x30, 0x00}});
+        return parsed;
+    };
+    return r;
+}
+
+struct DirRuleRun {
+    std::vector<std::string> paths;
+    std::vector<cd::SourceStatus> gaps;
+};
+
+DirRuleRun run_to_end(cd::FileRoot root, DirRuleTree& tree) {
+    DirRuleRun out;
+    const cd::ReadFn read = cd::file_reader(std::move(root), tree.leg());
+    std::string position;
+    for (int guard = 0; guard < 100; ++guard) {
+        cd::Chunk c = read(position, 256, 1u << 24);
+        REQUIRE(c.ok);
+        for (const auto& item : c.items)
+            out.paths.push_back(item.occ.store_or_path);
+        for (const auto& gap : c.gaps)
+            out.gaps.push_back(gap);
+        if (c.finished)
+            return out;
+        position = c.end_position;
+    }
+    FAIL("the walk did not finish");
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("file source dir_rule: a skipped directory is neither opened nor reported, its siblings are read",
+          "[certificates_discover][dir_rule]") {
+    DirRuleTree tree;
+    tree.files = {{"/r/a.pem", "a"}, {"/r/other/b.pem", "b"}, {"/r/other/deep/c.pem", "c"}, {"/r/kept/d.pem", "d"}};
+    cd::DirRule skip;
+    skip.skip = true;
+    cd::FileRoot root = one_object_root("/r");
+    root.depth = 4;
+    root.dir_rule = [&skip](std::string_view dir) { return dir.starts_with("/r/other") ? &skip : nullptr; };
+    const DirRuleRun run = run_to_end(root, tree);
+    CHECK(std::ranges::is_sorted(run.paths));
+    CHECK(run.paths == std::vector<std::string>{"/r/a.pem", "/r/kept/d.pem"});
+    CHECK(run.gaps.empty()); // a skipped directory is another source's, not a gap
+    CHECK_FALSE(tree.opened.contains("/r/other/b.pem"));
+    CHECK_FALSE(tree.opened.contains("/r/other/deep/c.pem"));
+    // the control: the same root with no rule reads all four
+    DirRuleTree open;
+    open.files = tree.files;
+    root.dir_rule = {};
+    CHECK(run_to_end(root, open).paths.size() == 4);
+}
+
+TEST_CASE("file source dir_rule: the rule's names, parser and owner rule replace the root's for its directory only",
+          "[certificates_discover][dir_rule]") {
+    DirRuleTree tree;
+    tree.files = {{"/r/plain.pem", "p"}, {"/r/k/ok.pem", "k"}, {"/r/k/foreign.pem", "k"}, {"/r/k/second_link.pem", "k"},
+                  {"/r/k/skipme.txt", "k"}};
+    tree.dir_owner["/r/k"] = 1000;
+    for (const char* path : {"/r/k/ok.pem", "/r/k/second_link.pem"})
+        tree.file_owner[path] = 1000;
+    tree.file_owner["/r/k/foreign.pem"] = 2000;
+    for (const char* path : {"/r/k/ok.pem", "/r/k/foreign.pem"})
+        tree.links[path] = 1;
+    tree.links["/r/k/second_link.pem"] = 2;
+    int rule_parses = 0;
+    cd::DirRule rule;
+    rule.dir_owner = true;
+    rule.admit = [](const std::string& name) { return name.ends_with(".pem") ? cd::Admit::read : cd::Admit::skip; };
+    rule.parse = [&rule_parses](const std::string&, std::string&) {
+        ++rule_parses;
+        cd::ParsedFile parsed;
+        parsed.objects.push_back(cd::FileObject{{0x30, 0x00}});
+        return parsed;
+    };
+    cd::FileRoot root = one_object_root("/r");
+    root.depth = 2;
+    root.dir_rule = [&rule](std::string_view dir) { return dir == "/r/k" ? &rule : nullptr; };
+    const DirRuleRun run = run_to_end(root, tree);
+    // root or the containing directory's owner, and one link: the foreign owner and the second link are refused, never parsed
+    CHECK(run.paths == std::vector<std::string>{"/r/k/ok.pem", "/r/plain.pem"});
+    CHECK(rule_parses == 1);
+    CHECK(std::ranges::count_if(run.gaps, [](const cd::SourceStatus& g) { return g.reason == "owner_or_link_refused"; }) == 2);
+    CHECK_FALSE(tree.opened.contains("/r/k/skipme.txt")); // the rule's admit, not the root's, judged the name
+    // a directory whose owner the listing does not say refuses every file in it before any read
+    DirRuleTree unknown;
+    unknown.files = {{"/r/k/ok.pem", "k"}};
+    unknown.file_owner["/r/k/ok.pem"] = 1000;
+    unknown.links["/r/k/ok.pem"] = 1;
+    const DirRuleRun refused = run_to_end(root, unknown);
+    CHECK(refused.paths.empty());
+    REQUIRE(refused.gaps.size() == 1);
+    CHECK(refused.gaps[0].reason == "owner_or_link_refused");
+    CHECK(unknown.opened.empty());
 }

@@ -934,7 +934,7 @@ inline constexpr std::array<RootSpec, 2> kLinuxUserKeyRoots = {{
     {".gnupg", 1},
 }};
 
-static_assert(kLinuxUserKeyRoots.size() == 2, "scan_source holds one KeyDirRule per entry, in this order: .ssh, .gnupg");
+static_assert(kLinuxUserKeyRoots.size() == 2, "general_dir_rule holds one DirRule per entry, in this order: .ssh, .gnupg");
 
 /// Where the OUTERMOST key directory of a path ends: `rule` indexes kLinuxUserKeyRoots and `path.substr(0, end)` is the key
 /// directory itself. The components are compared in ASCII lower case.
@@ -1243,26 +1243,29 @@ struct DirVerdict {
     return status_source("scan:user_profiles", {"not_attempted", "user_dir_unmeasured"});
 }
 
-/// FileRoot::key_dir of a root that reads files by the general candidate rule (a `scan` root with no `admit` rule and
+/// FileRoot::dir_rule of a root that reads files by the general candidate rule (a `scan` root with no `admit` rule and
 /// every `walk` disk unit): a directory named `.ssh` or `.gnupg` (compared in ASCII lower case) at or below it, or a
 /// directory inside one, is read as the dedicated roots read theirs, by file name only, never by the candidate rule or
 /// the sniff, and under the owner and one-link rule with the owner of the file's own directory (ADR-3010 D4). The
 /// root's own path counts: a root that is itself in or below such a directory (a disk mounted there) reads every
-/// directory under that directory's rule, since its components are the outermost. The one definition of that rule for
-/// both actions.
-[[nodiscard]] inline std::function<const cd::KeyDirRule*(std::string_view)> general_key_dir(std::string_view root) {
-    return [at_root = user_key_dir_of(root),
-            rules = std::array<cd::KeyDirRule, 2>{{{ssh::ssh_user_dir_admit, ssh::key_dir_parser(), ssh::ssh_key_sibling},
-                                                  {ssh::gnupg_dir_admit, ssh::key_dir_parser(), {}}}}](
-               std::string_view below) -> const cd::KeyDirRule* {
-        const auto i = at_root ? at_root : user_key_dir_of(below);
+/// directory under that directory's rule, since its components are the outermost. A directory at or below one of `left_to`
+/// is another root's: nothing in it is opened. The one definition of that rule for both actions.
+[[nodiscard]] inline std::function<const cd::DirRule*(std::string_view)> general_dir_rule(std::string_view root,
+                                                                                          std::vector<std::string> left_to = {}) {
+    return [base = std::string(root), at_root = user_key_dir_of(root), left = std::move(left_to), skip = cd::DirRule{.skip = true},
+            rules = std::array<cd::DirRule, 2>{{{false, ssh::ssh_user_dir_admit, ssh::key_dir_parser(), ssh::ssh_key_sibling, true},
+                                               {false, ssh::gnupg_dir_admit, ssh::key_dir_parser(), {}, true}}}](
+               std::string_view dir) -> const cd::DirRule* {
+        if (std::ranges::any_of(left, [&](const std::string& k) { return at_or_below(dir, k); }))
+            return &skip;
+        const auto i = at_root ? at_root : user_key_dir_of(dir.substr((std::min)(dir.size(), base.size())));
         return i ? &rules[*i] : nullptr;
     };
 }
 
 /// The file source of one root: the shared file source with the scan's candidate rule, sniff, parser and the #9364
 /// control, under the id `scan:<path>`. A root with no `admit` rule reads a per-user key directory below it by file name
-/// only and under the owner and one-link rule (FileRoot::key_dir), and leaves to a dedicated root of the plan the key
+/// only and under the owner and one-link rule (FileRoot::dir_rule), and leaves to a dedicated root of the plan the key
 /// directory that root reads (ScanRoot::left_to). The root's path must be valid (valid_root): the callers check it.
 [[nodiscard]] inline cd::FileRoot scan_file_root(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password) {
     cd::FileRoot fr;
@@ -1277,16 +1280,10 @@ struct DirVerdict {
     fr.depth = root.depth;
     fr.user = root.user;
     fr.admit = root.admit ? root.admit : std::function<cd::Admit(const std::string&)>(candidate);
-    if (!root.admit) {
-        // a directory a dedicated root of the plan reads is left to it: each file is read by one source
-        if (!root.left_to.empty())
-            fr.skip_dir = [base = root.path, left = root.left_to](std::string_view below) {
-                const std::string dir = base + std::string(below);
-                return std::ranges::any_of(left, [&](const std::string& k) { return at_or_below(dir, k); });
-            };
-        // any other key directory below it is read as the dedicated roots read theirs (general_key_dir)
-        fr.key_dir = general_key_dir(root.path);
-    }
+    // a directory a dedicated root of the plan reads is left to it, and any other key directory below the root is read as
+    // the dedicated roots read theirs: each file is read by one source
+    if (!root.admit)
+        fr.dir_rule = general_dir_rule(root.path, root.left_to);
     fr.owner = root.owner;
     if (root.key_sibling)
         fr.key_sibling = ssh::ssh_key_sibling;
