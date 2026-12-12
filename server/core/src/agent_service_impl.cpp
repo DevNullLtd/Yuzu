@@ -1733,9 +1733,15 @@ grpc::Status AgentServiceImpl::Subscribe(
             continue;
 
         // Response ingest admission (response_ingest_gate.hpp): this frame's store and tracker
-        // writes run only once a permit is free; until then this stream is read no further
-        // (backpressure to the agent). Held to the end of this iteration; never drops.
-        const auto ingest_permit = ingest_gate_.enter();
+        // writes run only once a permit is free (FIFO among direct streams; the gateway path keeps
+        // its reserved share); until then this stream is read no further (backpressure to the
+        // agent). Held to the end of this iteration. A wait past the budget drops the frame on the
+        // counted, operator-visible path and touches no database.
+        const auto ingest_permit = ingest_gate_.enter(IngestPath::kDirect);
+        if (!ingest_permit.admitted()) {
+            note_ingest_gate_timeout(resp.command_id(), agent_id);
+            continue;
+        }
 
         if (resp.status() == pb::CommandResponse::RUNNING) {
             // Intercept __timing__ metadata
@@ -2220,8 +2226,14 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
                                                 const pb::CommandResponse& resp) {
     const GatewayFrameScope from_gateway; // #2673: read by notify_exec_tracker
     // Response ingest admission (response_ingest_gate.hpp), shared with the direct Subscribe
-    // loop: the calling forwarder stops reading its gateway stream until a permit is free.
-    const auto ingest_permit = ingest_gate_.enter();
+    // loop: the calling forwarder stops reading its gateway stream until a permit of the gateway
+    // path is free (direct streams cannot take its reserved share). A wait past the budget drops
+    // the frame on the counted path, well inside the gateway's 30 s send-stall.
+    const auto ingest_permit = ingest_gate_.enter(IngestPath::kGateway);
+    if (!ingest_permit.admitted()) {
+        note_ingest_gate_timeout(resp.command_id(), agent_id);
+        return;
+    }
     if (resp.status() == pb::CommandResponse::RUNNING) {
         // Intercept __timing__ metadata
         if (resp.output().starts_with("__timing__|")) {
@@ -2537,6 +2549,23 @@ void AgentServiceImpl::note_unverified_frame(const std::string& command_id,
                      UnverifiedFrameRegistry::kDefaultMaxAgeSeconds, yuzu::log_id_token(agent_id));
 }
 
+void AgentServiceImpl::note_ingest_gate_timeout(const std::string& command_id,
+                                                const std::string& agent_id) {
+    metrics_
+        .counter("yuzu_server_response_ingest_dropped_total", {{"reason", "ingest_gate_timeout"}})
+        .increment();
+    // No database here: the frame timed out because the database is the bottleneck. The
+    // in-memory record makes every later read of this pair report it as not fully stored.
+    if (!command_id.empty())
+        note_unverified_frame(command_id, agent_id);
+    static RefusalLogThrottle gate_log(std::chrono::seconds(60));
+    if (gate_log.should_warn(agent_id))
+        spdlog::warn("[ingest] response frame for command={} agent={} dropped: no ingest permit "
+                     "within the wait budget (the database is saturated; the frame is counted on "
+                     "ingest_dropped_total{{reason=ingest_gate_timeout}})",
+                     yuzu::log_id_token(command_id), yuzu::log_id_token(agent_id));
+}
+
 bool AgentServiceImpl::unverified_frame_seen(const std::string& command_id,
                                              const std::string& agent_id) {
     return unverified_frames_.contains(command_id, agent_id, steady_seconds_now());
@@ -2561,6 +2590,15 @@ void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
     auto* tracker = execution_tracker_.load(std::memory_order_acquire);
     if (!tracker)
         return;
+    // Response ingest admission: a frame whose store gave its permit back for a connection retry
+    // and did not regain it before its deadline runs no further database work. The store counted
+    // it (ingest_dropped_total{reason=ingest_gate_timeout}); the in-memory record makes the pair
+    // read as not fully stored, as for a lost answer whose tracker row could not be written.
+    if (ingest_gate_.this_thread_lost_slot()) {
+        if (!command_id.empty())
+            note_unverified_frame(command_id, agent_id);
+        return;
+    }
     // HA WS-1(1b): the execution id was resolved ONCE for this frame from the PG-backed
     // command_execution record (shared across replicas), not an in-process map — a response
     // landing on a different server instance than the one that dispatched it still resolves. An

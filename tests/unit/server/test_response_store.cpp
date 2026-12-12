@@ -4313,3 +4313,47 @@ TEST_CASE("ResponseStore: an ingest write whose every acquire times out is count
                           {{"reason", "pool_acquire_timeout"}})
               .value() == 1);
 }
+
+// The connection-retry yield (response_ingest_gate.hpp): before each retry the store calls the
+// wired hook, which gives the caller's ingest permit back; a hook that cannot regain it abandons
+// the write, counted ingest_gate_timeout (not pool_acquire_timeout), with nothing written.
+TEST_CASE("ResponseStore: the ingest retry yield runs before each retry and can abandon it",
+          "[pg][response_store][ingest_retry]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    yuzu::MetricsRegistry metrics;
+    ResponseStore store(pool, /*retention_days=*/0);
+    REQUIRE(store.is_open());
+    store.set_metrics(&metrics);
+    int yields = 0;
+    bool regain = true;
+    store.set_ingest_retry_yield([&] {
+        ++yields;
+        return regain;
+    });
+    {
+        auto lease = pool.try_acquire_for(std::chrono::milliseconds{2000});
+        REQUIRE(lease);
+        StoredResponse resp;
+        resp.instruction_id = "cmd-yield";
+        resp.agent_id = "agent-y";
+        resp.status = 1;
+        CHECK(store.store(resp) == StoreOutcome::Failed); // every acquire times out
+        CHECK(yields == 2);                                // once before each of the 2 retries
+        regain = false;
+        yields = 0;
+        CHECK(store.store(resp) == StoreOutcome::Failed);
+        CHECK(yields == 1); // abandoned at the first retry
+        CHECK(store.finalize_terminal_status("cmd-yield", "agent-y", 1, "", "", 0) ==
+              ResponseStore::FinalizeResult::Error);
+    }
+    CHECK(metrics.counter("yuzu_server_response_ingest_dropped_total",
+                          {{"reason", "pool_acquire_timeout"}})
+              .value() == 1);
+    CHECK(metrics.counter("yuzu_server_response_ingest_dropped_total",
+                          {{"reason", "ingest_gate_timeout"}})
+              .value() == 2);
+    auto rows = store.get_by_instruction("cmd-yield", kAllRows);
+    REQUIRE(rows.has_value());
+    CHECK(rows->empty());
+}

@@ -2892,7 +2892,8 @@ public:
         metrics_.describe("yuzu_server_response_ingest_dropped_total",
                           "Response result rows that did not persist (fail-soft ingest, ADR-0039), "
                           "by reason (store_not_open/pool_acquire_timeout/query_error/"
-                          "malformed_identity_field/per_agent_cap/unverified_registry_overflow) "
+                          "malformed_identity_field/per_agent_cap/unverified_registry_overflow/"
+                          "ingest_gate_timeout) "
                           "- the executions ladder still tracks the "
                           "command; a sustained non-zero rate means drawer/Echo result history is "
                           "silently lossy. malformed_identity_field is distinct: an "
@@ -2909,9 +2910,12 @@ public:
                           "write failed: closed, or failed twice; only the latter logs "
                           "'upsert failed twice', a closed tracker or store leaves only the "
                           "store_not_open count; a failed terminal finalize is "
-                          "counted in no reason here, its evidence is the "
+                          "counted in no reason here (except ingest_gate_timeout), its evidence is the "
                           "finalize_terminal_status log line), or an over-long agent id; the "
-                          "affected answers are reported as not fully stored instead",
+                          "affected answers are reported as not fully stored instead"
+                          ". ingest_gate_timeout: a frame that got no response ingest permit "
+                          "within its 10 s wait budget (the database is saturated), dropped "
+                          "before any database work and reported as not fully stored",
                           "counter");
         metrics_.describe("yuzu_server_response_read_degrade_total",
                           "Response reads that returned a degrade (nullopt, not empty) rather than "
@@ -2937,7 +2941,7 @@ public:
         // spurious always-zero series for a reason it can never emit.
         for (const auto reason :
              {"store_not_open", "pool_acquire_timeout", "query_error", "malformed_identity_field",
-              "per_agent_cap", "unverified_registry_overflow"})
+              "per_agent_cap", "unverified_registry_overflow", "ingest_gate_timeout"})
             metrics_.counter("yuzu_server_response_ingest_dropped_total", {{"reason", reason}});
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
             metrics_.counter("yuzu_server_response_read_degrade_total",
@@ -7974,6 +7978,12 @@ public:
                 cfg_.postgres_pool_size > 0 ? cfg_.postgres_pool_size : 16;
             const auto ingest_cap = yuzu::server::resolve_response_ingest_capacity(effective_pool);
             agent_service_.set_response_ingest_capacity(ingest_cap);
+            // A store retrying a timed-out connection acquire gives its permit back meanwhile.
+            if (response_store_)
+                response_store_->set_ingest_retry_yield(
+                    [gate = &agent_service_.response_ingest_gate()] {
+                        return gate->yield_for_retry();
+                    });
             metrics_.describe("yuzu_server_response_ingest_capacity",
                               "Response frames that may run their database writes at once "
                               "(half the PostgreSQL pool); the rest wait on their stream",
@@ -7982,28 +7992,46 @@ public:
                 .set(static_cast<double>(ingest_cap));
             metrics_.describe("yuzu_server_response_ingest_waited_total",
                               "Response frames that waited for an ingest permit (the gate was "
-                              "full); none is dropped by the wait",
+                              "full), by path (direct/gateway) and result (admitted/timeout; a "
+                              "timeout is dropped and counted on "
+                              "ingest_dropped_total{reason=ingest_gate_timeout})",
                               "counter");
             metrics_.describe("yuzu_server_response_ingest_wait_seconds_total",
-                              "Total time response frames spent waiting for an ingest permit",
+                              "Total time response frames spent waiting for an ingest permit, by "
+                              "path",
                               "counter");
             metrics_.describe("yuzu_server_response_ingest_waiting",
                               "Response frames waiting for an ingest permit after the last "
-                              "admission",
+                              "wait ended",
                               "gauge");
-            metrics_.counter("yuzu_server_response_ingest_waited_total");
-            metrics_.counter("yuzu_server_response_ingest_wait_seconds_total");
+            for (const auto path : {yuzu::server::IngestPath::kDirect,
+                                    yuzu::server::IngestPath::kGateway}) {
+                const std::string label = yuzu::server::ingest_path_label(path);
+                for (const auto result : {"admitted", "timeout"})
+                    metrics_.counter("yuzu_server_response_ingest_waited_total",
+                                     {{"path", label}, {"result", result}});
+                metrics_.counter("yuzu_server_response_ingest_wait_seconds_total",
+                                 {{"path", label}});
+            }
             metrics_.gauge("yuzu_server_response_ingest_waiting").set(0);
             agent_service_.set_response_ingest_wait_observer(
-                [this](std::chrono::steady_clock::duration waited, std::size_t waiting_after) {
-                    metrics_.counter("yuzu_server_response_ingest_waited_total").increment();
-                    metrics_.counter("yuzu_server_response_ingest_wait_seconds_total")
+                [this](yuzu::server::IngestPath path, std::chrono::steady_clock::duration waited,
+                       bool admitted, std::size_t waiting_after) {
+                    const std::string label = yuzu::server::ingest_path_label(path);
+                    metrics_
+                        .counter("yuzu_server_response_ingest_waited_total",
+                                 {{"path", label}, {"result", admitted ? "admitted" : "timeout"}})
+                        .increment();
+                    metrics_.counter("yuzu_server_response_ingest_wait_seconds_total",
+                                     {{"path", label}})
                         .increment(std::chrono::duration<double>(waited).count());
                     metrics_.gauge("yuzu_server_response_ingest_waiting")
                         .set(static_cast<double>(waiting_after));
                 });
-            spdlog::info("[Ingest] response ingest concurrency {} (postgres pool size {})",
-                         ingest_cap, effective_pool);
+            spdlog::info("[Ingest] response ingest concurrency {} ({} reserved for each of the "
+                         "direct and gateway paths; postgres pool size {}; wait budget {} ms)",
+                         ingest_cap, yuzu::server::resolve_response_ingest_reserve(ingest_cap),
+                         effective_pool, yuzu::server::kResponseIngestWaitBudget.count());
         }
         // #4990: the live "output" bus publishes no Forensics-tier row (unset fails closed).
         agent_service_.set_forensics_plugin_set(forensics_plugins());

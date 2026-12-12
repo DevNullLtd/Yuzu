@@ -402,7 +402,7 @@ TEST_CASE("process_gateway_response: waits for an ingest permit and then stores 
     h.svc.record_command_dispatch("cmd-gate", "echo", "", "exec-gate");
     h.svc.set_response_ingest_capacity(1);
 
-    auto held = h.svc.response_ingest_gate().enter();
+    auto held = h.svc.response_ingest_gate().enter(yuzu::server::IngestPath::kGateway);
     std::atomic<bool> returned{false};
     std::thread frame_thread([&] {
         auto resp = GatewayResponseHarness::make_response("cmd-gate", apb::CommandResponse::SUCCESS);
@@ -426,6 +426,36 @@ TEST_CASE("process_gateway_response: waits for an ingest permit and then stores 
     REQUIRE(rows->size() == 1);
     CHECK((*rows)[0].status == static_cast<int>(apb::CommandResponse::SUCCESS));
     CHECK(h.svc.response_ingest_gate().in_use() == 0);
+}
+
+// A gateway frame that gets no permit within the wait budget is dropped on the counted path:
+// nothing stored, ingest_dropped_total{reason=ingest_gate_timeout} incremented, and the pair is
+// recorded as not fully stored (the in-memory unverified-frame record), with no database work.
+TEST_CASE("process_gateway_response: a frame past the ingest wait budget is dropped and counted",
+          "[pg][agent_service][ingest_gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+    h.svc.record_command_dispatch("cmd-late", "echo", "", "exec-late");
+    h.svc.set_response_ingest_capacity(1);
+    h.svc.set_response_ingest_wait_budget(std::chrono::milliseconds{100});
+
+    auto held = h.svc.response_ingest_gate().enter(yuzu::server::IngestPath::kDirect);
+    std::thread frame_thread([&] {
+        auto resp = GatewayResponseHarness::make_response("cmd-late", apb::CommandResponse::SUCCESS);
+        h.svc.process_gateway_response("agent-1", resp);
+    });
+    frame_thread.join(); // returns after the budget, without the permit
+    { auto release = std::move(held); }
+    CHECK(h.metrics
+              .counter("yuzu_server_response_ingest_dropped_total",
+                       {{"reason", "ingest_gate_timeout"}})
+              .value() == 1);
+    CHECK(h.svc.response_recorded_unverified("cmd-late", "agent-1"));
+    auto rows = h.responses.query_by_execution("exec-late", kAllRows);
+    REQUIRE(rows.has_value());
+    CHECK(rows->empty());
 }
 
 // ── #4672 — gateway-forward terminal-failure synthesis resolves the

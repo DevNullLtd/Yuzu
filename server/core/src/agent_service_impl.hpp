@@ -206,10 +206,18 @@ public:
     /// frames, direct and gateway, run their store/tracker writes at once; the others wait on
     /// their reading thread (backpressure), never dropped. 0 = unbounded. Set at boot.
     void set_response_ingest_capacity(std::size_t capacity) { ingest_gate_.set_capacity(capacity); }
+    void set_response_ingest_wait_budget(std::chrono::milliseconds budget) {
+        ingest_gate_.set_wait_budget(budget);
+    }
     void set_response_ingest_wait_observer(ResponseIngestGate::WaitObserver obs) {
         ingest_gate_.set_wait_observer(std::move(obs));
     }
     [[nodiscard]] ResponseIngestGate& response_ingest_gate() noexcept { return ingest_gate_; }
+    /// Whether the in-memory record reports (command, agent) as possibly not fully stored.
+    [[nodiscard]] bool response_recorded_unverified(const std::string& command_id,
+                                                    const std::string& agent_id) {
+        return unverified_frame_seen(command_id, agent_id);
+    }
     /// #4990: the Forensics plugin set. The live `/events` `output` stream is shared by every
     /// dashboard session, so rows of a Forensics-tier plugin are never published to it. Borrowed;
     /// set before the listener starts. Unset (nullptr) FAILS CLOSED: no output row is published,
@@ -707,6 +715,8 @@ private:
                                                const std::string& claimed_agent_id);
     ResponseStore* response_store_{nullptr};
     ResponseIngestGate ingest_gate_; // see set_response_ingest_capacity
+    // A frame whose permit wait ran out: counted drop + in-memory unverified record, no DB work.
+    void note_ingest_gate_timeout(const std::string& command_id, const std::string& agent_id);
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990, borrowed
     TagStore* tag_store_{nullptr};
     std::weak_ptr<AnalyticsEventStore> analytics_store_;

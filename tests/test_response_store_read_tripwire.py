@@ -89,6 +89,7 @@ NOT_READS = frozenset({
     "is_open",
     "retention_days",
     "set_metrics",
+    "set_ingest_retry_yield",  # wiring: the ingest gate's retry yield hook, no stored data
     "store",                 # ingest
     "finalize_terminal_status",
     "shorten_ttl",           # retention shortening of the reconciler's own status replies (#7627)

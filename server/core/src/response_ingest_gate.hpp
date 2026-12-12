@@ -9,32 +9,52 @@
 /// thread that read it, each a bounded acquire on the ONE shared PostgreSQL pool. A fleet-wide
 /// question answered by thousands of agents at once put thousands of acquirers on a pool of 16:
 /// most gave up at the ingest acquire bound and the answer was lost (2026-12-12 load test: 641 of
-/// 1,000 and 642 of 5,000 stored at --postgres-pool-size=16; `ResponseStore: store failed ...
-/// acquire timed out`, and the tracker's finalize/claim/offload writes failing the same way). The
-/// gate turns that overload into WAITING on the reading thread instead of failing at the pool:
-/// at most `capacity` frames hold or wait for pool connections; the others wait here, holding
-/// none, and their streams are read no further meanwhile (backpressure on the agent's or the
-/// gateway's stream; gRPC flow control carries it to the sender). Nothing is dropped by the gate.
+/// 1,000 and 642 of 5,000 stored at --postgres-pool-size=16). The gate turns that overload into
+/// WAITING on the reading thread: at most `capacity` frames hold or wait for pool connections; the
+/// others wait here, holding none, and their streams are read no further meanwhile (backpressure;
+/// gRPC flow control carries it to the sender).
 ///
-/// The capacity defaults to half the pool (`resolve_response_ingest_capacity`), so ingest can
-/// never take the whole pool from authorization, audit and the dashboard. It is a cap, not a
-/// reserve. Per-frame ordering is unchanged: a stream's frames are processed in order by the one
-/// thread that reads it, and that thread waits here before each.
+/// FAIRNESS (the threat model includes a hostile agent inside the estate):
+///   - Admission is FIFO per path (direct agent streams; gateway forwarding streams): a waiter is
+///     admitted only after every earlier waiter of its path, and a newcomer never barges past a
+///     waiter. A freed permit is handed to the head waiter directly (no thundering herd).
+///   - Each path may hold at most `capacity - reserve` permits, so `reserve` permits are always
+///     left for the OTHER path: flooding direct streams cannot take the gateway forwarders' share,
+///     and a flood through a gateway cannot take every direct agent's. Default capacity 8 (half of
+///     the default pool of 16): reserve 2, so each path holds at most 6 and is guaranteed 2. With
+///     capacity 1 there is no reserve (both paths share the one permit, still FIFO within each).
+///   - One stream is read by one thread, which holds at most ONE permit (a nested entry on the
+///     same thread passes through without taking another) and must re-queue at the tail of its
+///     path for its next frame. So a flooding stream holds at most 1 permit and, with k other
+///     streams of its path waiting, is admitted at most once per k+1 admissions of that path.
+///   - One gateway forwarding stream carries every agent of its batch, in order, on one thread:
+///     a flooding agent inside a batch still delays the other agents of THAT batch (the per-pair
+///     row cap bounds what it can store, not how many frames it sends). Not addressed here.
 ///
-/// Re-entrant per thread: a thread already inside the gate passes straight through (a frame's
-/// processing can synchronously reach another ingest, e.g. a dispatch whose gateway forward is
-/// resolved inline), so the gate can never deadlock on itself.
+/// DEADLINE. A frame waits at most `wait_budget` (default 10 s) in total for its permit,
+/// including any re-admission after a store's connection-retry yield (`yield_for_retry`). Past it
+/// the frame is NOT processed: the caller takes the counted, operator-visible drop path
+/// (`yuzu_server_response_ingest_dropped_total{reason="ingest_gate_timeout"}` plus the in-memory
+/// unverified-frame record, which makes the pair read as not fully stored). 10 s is chosen
+/// against the gateway's 30 s send-stall (yuzu_grpc_stream send_timeout): the gateway ends a
+/// forwarding stream the server has not read for 30 s, and the gap between two reads is this wait
+/// plus the frame's own bounded database work (store up to 3 x 500 ms acquires, tracker writes
+/// bounded at 2 s each). 10 s of waiting leaves over half of the 30 s for that work, so a
+/// saturated server sheds single frames before the gateway ends a whole batch's stream.
 ///
-/// Waits are unbounded by design (never drop): a permit is always released, because every
-/// database call under it is bounded (statement timeout, bounded acquires). The wait is counted
-/// (`yuzu_server_response_ingest_waited_total`) and the number waiting is a gauge
-/// (`yuzu_server_response_ingest_waiting`), so a saturated ingest is visible.
+/// RETRY YIELD. A store whose connection acquire timed out gives its permit back before trying
+/// again (`yield_for_retry`) and re-queues at the tail, so a permit is never held across the
+/// retry. If re-admission misses the frame's deadline, the thread has LOST its slot: the store
+/// reports `ingest_gate_timeout`, and the frame's tracker work is skipped
+/// (`this_thread_lost_slot`), so that work never runs without a permit.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <functional>
+#include <list>
 #include <mutex>
 
 namespace yuzu::server {
@@ -44,51 +64,90 @@ namespace yuzu::server {
     return static_cast<std::size_t>(std::max(1, pool_size / 2));
 }
 
+/// Permits each path leaves for the other: a quarter of the capacity, at least one; none at 1.
+[[nodiscard]] constexpr std::size_t resolve_response_ingest_reserve(std::size_t capacity) noexcept {
+    return capacity >= 2 ? std::max<std::size_t>(1, capacity / 4) : 0;
+}
+
+inline constexpr std::chrono::milliseconds kResponseIngestWaitBudget{10'000};
+
+enum class IngestPath : std::size_t { kDirect = 0, kGateway = 1 };
+
+[[nodiscard]] constexpr const char* ingest_path_label(IngestPath p) noexcept {
+    return p == IngestPath::kDirect ? "direct" : "gateway";
+}
+
+namespace detail {
+// Per-thread gate state (outside the class: GCC refuses a nested aggregate with default member
+// initializers as an in-class static's initializer).
+struct IngestGateThreadState {
+    const void* gate = nullptr;
+    std::size_t nesting = 0; // nested entries on top of the first
+    IngestPath path = IngestPath::kDirect;
+    std::chrono::steady_clock::time_point deadline{};
+    bool lost = false; // the slot was given back for a retry and not regained
+};
+} // namespace detail
+
 class ResponseIngestGate {
 public:
-    /// Called after a wait, with how long it took and how many were still waiting. Optional;
-    /// called WITHOUT the gate's lock held. Must not throw (a throw is swallowed).
-    using WaitObserver =
-        std::function<void(std::chrono::steady_clock::duration waited, std::size_t waiting_after)>;
+    using Clock = std::chrono::steady_clock;
+    /// Called after every admission that had to wait (admitted or timed out), WITHOUT the gate's
+    /// lock held. Must not throw (a throw is swallowed).
+    using WaitObserver = std::function<void(IngestPath path, Clock::duration waited, bool admitted,
+                                            std::size_t waiting_after)>;
 
     /// `capacity` 0 means unbounded (the gate admits everyone; the unit-test default).
-    explicit ResponseIngestGate(std::size_t capacity = 0) noexcept : capacity_(capacity) {}
+    explicit ResponseIngestGate(std::size_t capacity = 0,
+                                std::chrono::milliseconds wait_budget = kResponseIngestWaitBudget)
+        : capacity_(capacity), reserve_(resolve_response_ingest_reserve(capacity)),
+          wait_budget_(wait_budget) {}
     ResponseIngestGate(const ResponseIngestGate&) = delete;
     ResponseIngestGate& operator=(const ResponseIngestGate&) = delete;
 
-    /// Set once at boot, before any stream is served (a later change applies to later entries).
+    /// Set at boot, before any stream is served.
     void set_capacity(std::size_t capacity) {
-        {
-            std::lock_guard lock(mu_);
-            capacity_ = capacity;
-        }
-        cv_.notify_all();
+        std::lock_guard lock(mu_);
+        capacity_ = capacity;
+        reserve_ = resolve_response_ingest_reserve(capacity);
+        dispatch_locked();
+    }
+    void set_wait_budget(std::chrono::milliseconds budget) {
+        std::lock_guard lock(mu_);
+        wait_budget_ = budget;
     }
     void set_wait_observer(WaitObserver obs) {
         std::lock_guard lock(mu_);
         observer_ = std::move(obs);
     }
 
-    /// RAII admission. Move-only; releases exactly once.
+    /// RAII admission. Move-only; releases exactly once. `admitted()` false = the wait timed out
+    /// (or this thread lost its slot): the caller must not run the frame's database work.
     class Permit {
     public:
         Permit() = default;
-        Permit(Permit&& o) noexcept : gate_(o.gate_) { o.gate_ = nullptr; }
+        Permit(Permit&& o) noexcept : gate_(o.gate_), admitted_(o.admitted_) {
+            o.gate_ = nullptr;
+            o.admitted_ = false;
+        }
         Permit& operator=(Permit&& o) noexcept {
             if (this != &o) {
                 release();
                 gate_ = o.gate_;
+                admitted_ = o.admitted_;
                 o.gate_ = nullptr;
+                o.admitted_ = false;
             }
             return *this;
         }
         Permit(const Permit&) = delete;
         Permit& operator=(const Permit&) = delete;
         ~Permit() { release(); }
+        [[nodiscard]] bool admitted() const noexcept { return admitted_; }
 
     private:
         friend class ResponseIngestGate;
-        explicit Permit(ResponseIngestGate* g) noexcept : gate_(g) {}
+        Permit(ResponseIngestGate* g, bool admitted) noexcept : gate_(g), admitted_(admitted) {}
         void release() noexcept {
             if (gate_ != nullptr) {
                 gate_->leave();
@@ -96,79 +155,188 @@ public:
             }
         }
         ResponseIngestGate* gate_ = nullptr;
+        bool admitted_ = false;
     };
 
-    /// Waits until a permit is free (or passes through if this thread already holds one).
-    [[nodiscard]] Permit enter() {
-        if (held_by_this_thread_ == this) {
-            ++nesting_;
-            return Permit{this};
+    /// Waits (FIFO within `path`) until a permit is free or the wait budget runs out. A thread
+    /// already inside the gate passes straight through, whatever `path` it names.
+    [[nodiscard]] Permit enter(IngestPath path) {
+        if (tls_.gate == this) {
+            ++tls_.nesting;
+            return Permit{this, !tls_.lost};
         }
-        WaitObserver obs;
-        std::chrono::steady_clock::duration waited{};
-        std::size_t waiting_after = 0;
+        if (tls_.gate != nullptr)
+            return Permit{nullptr,
+                          true}; // inside ANOTHER gate: one gate per thread (production has
+                                 // one); not gated here rather than clobbering its state
+        Clock::time_point deadline;
         {
-            std::unique_lock lock(mu_);
-            if (capacity_ != 0 && in_use_ >= capacity_) {
-                const auto start = std::chrono::steady_clock::now();
-                ++waiting_;
-                cv_.wait(lock, [this] { return capacity_ == 0 || in_use_ < capacity_; });
-                --waiting_;
-                waited = std::chrono::steady_clock::now() - start;
-                waiting_after = waiting_;
-                obs = observer_;
-            }
-            ++in_use_;
+            std::lock_guard lock(mu_);
+            deadline = Clock::now() + wait_budget_;
         }
-        held_by_this_thread_ = this;
-        nesting_ = 0;
-        if (obs) {
-            try {
-                obs(waited, waiting_after);
-            } catch (...) { // NOLINT(bugprone-empty-catch): observability only
-            }
-        }
-        return Permit{this};
+        if (!acquire_slot(path, deadline))
+            return Permit{};
+        tls_ = Tls{this, 0, path, deadline, false};
+        return Permit{this, true};
+    }
+
+    /// For a store about to retry a timed-out connection acquire: give this thread's permit back
+    /// and re-queue at the tail of its path, within the frame's original deadline. True when the
+    /// thread holds a permit again (or never held one: an ungated caller simply retries); false
+    /// when re-admission missed the deadline: the thread has LOST its slot, the retry must be
+    /// abandoned and the frame dropped.
+    bool yield_for_retry() {
+        if (tls_.gate != this)
+            return true;
+        if (tls_.lost)
+            return false;
+        release_slot(tls_.path);
+        if (acquire_slot(tls_.path, tls_.deadline))
+            return true;
+        tls_.lost = true;
+        return false;
+    }
+
+    /// True on a thread whose frame lost its slot in `yield_for_retry`: skip further DB work.
+    [[nodiscard]] bool this_thread_lost_slot() const noexcept {
+        return tls_.gate == this && tls_.lost;
     }
 
     [[nodiscard]] std::size_t capacity() const {
         std::lock_guard lock(mu_);
         return capacity_;
     }
+    [[nodiscard]] std::size_t reserve() const {
+        std::lock_guard lock(mu_);
+        return reserve_;
+    }
     [[nodiscard]] std::size_t in_use() const {
         std::lock_guard lock(mu_);
         return in_use_;
     }
+    [[nodiscard]] std::size_t in_use(IngestPath p) const {
+        std::lock_guard lock(mu_);
+        return in_use_path_[idx(p)];
+    }
     [[nodiscard]] std::size_t waiting() const {
         std::lock_guard lock(mu_);
-        return waiting_;
+        return queue_[0].size() + queue_[1].size();
+    }
+    [[nodiscard]] std::size_t waiting(IngestPath p) const {
+        std::lock_guard lock(mu_);
+        return queue_[idx(p)].size();
     }
 
 private:
+    struct Waiter {
+        std::condition_variable cv;
+        bool admitted = false;
+    };
+    using Tls = detail::IngestGateThreadState;
+
+    static constexpr std::size_t idx(IngestPath p) noexcept { return static_cast<std::size_t>(p); }
+
+    [[nodiscard]] bool can_admit_locked(IngestPath p) const noexcept {
+        if (capacity_ == 0)
+            return true;
+        return in_use_ < capacity_ && in_use_path_[idx(p)] < capacity_ - reserve_;
+    }
+    void admit_locked(IngestPath p) noexcept {
+        ++in_use_;
+        ++in_use_path_[idx(p)];
+    }
+
+    // Hand free permits to the head waiters, alternating between the paths when both can go.
+    void dispatch_locked() {
+        for (bool progress = true; progress;) {
+            progress = false;
+            for (std::size_t n = 0; n < 2; ++n) {
+                const auto p = static_cast<IngestPath>((next_path_ + n) % 2);
+                auto& q = queue_[idx(p)];
+                if (!q.empty() && can_admit_locked(p)) {
+                    Waiter* w = q.front();
+                    q.pop_front();
+                    admit_locked(p);
+                    w->admitted = true;
+                    w->cv.notify_one(); // under the lock: the waiter cannot return before this
+                    next_path_ = (idx(p) + 1) % 2;
+                    progress = true;
+                }
+            }
+        }
+    }
+
+    bool acquire_slot(IngestPath path, Clock::time_point deadline) {
+        WaitObserver obs;
+        bool admitted = false;
+        Clock::duration waited{};
+        std::size_t waiting_after = 0;
+        {
+            std::unique_lock lock(mu_);
+            auto& q = queue_[idx(path)];
+            if (q.empty() && can_admit_locked(path)) {
+                admit_locked(path);
+                return true;
+            }
+            const auto start = Clock::now();
+            Waiter w;
+            const auto it = q.insert(q.end(), &w);
+            w.cv.wait_until(lock, deadline, [&w] { return w.admitted; });
+            admitted = w.admitted;
+            if (!admitted)
+                q.erase(it); // dispatch removes an admitted waiter; a timed-out one removes itself
+            waited = Clock::now() - start;
+            waiting_after = queue_[0].size() + queue_[1].size();
+            obs = observer_;
+        }
+        if (obs) {
+            try {
+                obs(path, waited, admitted, waiting_after);
+            } catch (...) { // NOLINT(bugprone-empty-catch): observability only
+            }
+        }
+        return admitted;
+    }
+
+    void release_slot(IngestPath path) {
+        std::lock_guard lock(mu_);
+        --in_use_;
+        --in_use_path_[idx(path)];
+        dispatch_locked();
+    }
+
     void leave() noexcept {
-        if (nesting_ > 0) {
-            --nesting_;
+        if (tls_.gate != this)
+            return;
+        if (tls_.nesting > 0) {
+            --tls_.nesting;
             return;
         }
-        held_by_this_thread_ = nullptr;
-        {
-            std::lock_guard lock(mu_);
-            --in_use_;
+        const bool held = !tls_.lost;
+        const IngestPath path = tls_.path;
+        tls_ = Tls{};
+        if (held) {
+            try {
+                release_slot(path);
+            } catch (
+                ...) { // NOLINT(bugprone-empty-catch): std::mutex::lock failing is fatal anyway
+            }
         }
-        cv_.notify_one();
     }
 
     mutable std::mutex mu_;
-    std::condition_variable cv_;
     std::size_t capacity_;
+    std::size_t reserve_;
+    std::chrono::milliseconds wait_budget_;
     std::size_t in_use_ = 0;
-    std::size_t waiting_ = 0;
+    std::array<std::size_t, 2> in_use_path_{};
+    std::array<std::list<Waiter*>, 2> queue_;
+    std::size_t next_path_ = 0;
     WaitObserver observer_;
 
-    // The gate this thread is inside, and how many nested entries it has made on top of the
-    // first. A Permit must be released on the thread that took it (every use is a scope).
-    static inline thread_local const ResponseIngestGate* held_by_this_thread_ = nullptr;
-    static inline thread_local std::size_t nesting_ = 0;
+    // The gate this thread is inside. A Permit must be released on the thread that took it (every
+    // use is a scope).
+    static inline thread_local Tls tls_{};
 };
 
 } // namespace yuzu::server
