@@ -62,6 +62,7 @@ on:
       - 'agents/shared/cert_signed_relatives*'
       - 'agents/shared/cert_efi_siglist*'
       - 'agents/plugins/certificates/src/certificates_keystore_*'
+      - 'agents/shared/cert_jwk*'
       - 'agents/shared/network_fstype*'
       - 'agents/shared/device_load_reading*'
       - 'agents/shared/battery_parsers*'

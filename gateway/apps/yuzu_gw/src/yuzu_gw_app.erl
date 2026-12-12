@@ -903,15 +903,16 @@ warn_replaced_options() ->
 %% probabilistically, not in a bounded number of rounds (ADR-2002 7g Update
 %% 2026-12-02; measured only on a lab rig). Allowed, and said at boot. The
 %% text must not claim more than the ADR does: a second server replica is not
-%% supported, and the gateway still has ONE circuit breaker (#5648).
+%% supported. Each endpoint has its own circuit breaker (#5648); a VIP is one endpoint, so
+%% failures on any replica behind it count against its one breaker.
 warn_multi_connection(Channels) ->
     [logger:warning("Upstream channel ~s holds ~b connections (pool_size ~b, ~b endpoint(s)): "
                     "its calls go round-robin over them. Several upstream servers are the "
                     "shape ADR-2002 7g designs for, but a second server replica is not "
                     "supported. Behind a layer-4 VIP or with several endpoints, one gateway's "
                     "calls reach different replicas, so the registration reconcile converges "
-                    "only probabilistically, and the gateway has one circuit breaker, so failures "
-                    "on one server can open it for all. Keep one connection per gateway "
+                    "only probabilistically; each endpoint has its own circuit breaker, but a VIP is one "
+                    "endpoint, so failures on any server behind it can open it for all. Keep one connection per gateway "
                     "(docs/user-manual/gateway.md 'Several core replicas').",
                     [N, Size * length(Es), Size, length(Es)])
      || #{name := N, pool_size := Size, endpoints := Es} <- Channels, Size * length(Es) > 1],

@@ -387,6 +387,7 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
     // own, so the owner is that of the file's own directory
     fr.key_dir = scan::general_key_dir(unit.walk_root);
     fr.sniff_hit = scan::sniff_hit;
+    fr.parse_signature = scan::signature_parser(); // a signed image on a disk is read by range, as a `scan` root reads it
     fr.verify_multi_chunk = true;
     fr.paged_dirs = true;
     fr.links_are_gaps = links_are_gaps;
