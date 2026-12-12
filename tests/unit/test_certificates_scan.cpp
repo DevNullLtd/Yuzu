@@ -3690,6 +3690,40 @@ TEST_CASE("scan roots: a home under a general root is read once, by its key dire
     CHECK(control.reads.contains("/srv/alice/.ssh/notes"));
 }
 
+TEST_CASE("scan roots: a root that starts inside a dedicated key directory leaves it to the dedicated root (#9730)",
+          "[certificates_scan][roots][ssh][openpgp][general_root]") {
+    const std::string pub = key_line_of("ed25519") + "\n";
+    const std::vector<scan::LocalUser> users = {{"alice", "/srv/alice", 1000}};
+    const auto accounts = accounts_for(users);
+    FakeTree tree;
+    tree.files["/srv/alice/.ssh/authorized_keys"] = pub;
+    tree.files["/srv/alice/.ssh/sub/known_hosts"] = "h.example.org " + pub;
+    tree.files["/srv/alice/.gnupg/sub/trustedkeys.gpg"] = text_of(sfx::kBob.binary);
+    own_dir(tree, "/srv/alice/.ssh", kAliceUid);
+    own_dir(tree, "/srv/alice/.ssh/sub", kAliceUid);
+    own_dir(tree, "/srv/alice/.gnupg/sub", kAliceUid);
+    own(tree, "/srv/alice/.ssh/authorized_keys");
+    own(tree, "/srv/alice/.ssh/sub/known_hosts");
+    own(tree, "/srv/alice/.gnupg/sub/trustedkeys.gpg");
+    // the roots of the plan, and roots a caller can name: the key directory itself, and a directory inside each
+    std::vector<scan::ScanRoot> roots = scan::linux_roots(users);
+    for (const char* inside : {"/srv/alice/.ssh", "/srv/alice/.ssh/sub", "/srv/alice/.gnupg/sub"})
+        roots.push_back({inside, 3});
+    Walked all;
+    for (const scan::ScanRoot& root : roots) {
+        auto w = walk_all(scan::scan_source(root, tree.leg(), nullptr, accounts).read);
+        for (auto& i : w.items)
+            all.items.push_back(std::move(i));
+    }
+    REQUIRE(all.items.size() == 3);
+    for (const auto& i : all.items) {
+        CHECK(i.occ.user == "alice");
+        CHECK((i.occ.source_id.ends_with("/.ssh") || i.occ.source_id.ends_with("/.gnupg"))); // the dedicated roots made every row
+    }
+    for (const auto& [path, calls] : tree.reads)
+        CHECK(calls == 1); // one source read each file
+}
+
 TEST_CASE("scan roots: the key directory names are one table, and a directory is left to a dedicated root on a component boundary",
           "[certificates_scan][roots][ssh][openpgp][general_root]") {
     // the outermost component that names a key directory decides, in ASCII lower case
